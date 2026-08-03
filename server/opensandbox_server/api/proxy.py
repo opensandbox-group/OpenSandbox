@@ -160,7 +160,7 @@ async def _proxy_http_request(
     full_path: str,
 ) -> StreamingResponse:
     _schedule_proxy_renew(request, sandbox_id)
-    endpoint = lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
+    endpoint = await lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
     query_string = request.url.query
     target_url = _build_proxy_target_url(endpoint, full_path, query_string, websocket=False)
     client: httpx.AsyncClient = request.app.state.http_client
@@ -310,7 +310,7 @@ async def _proxy_websocket_request(
     _schedule_proxy_renew(websocket, sandbox_id)
 
     try:
-        endpoint = lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
+        endpoint = await lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
     except HTTPException as exc:
         logger.warning(
             "Rejecting websocket proxy request for sandbox=%s port=%s: %s",

@@ -111,7 +111,7 @@ async def create_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def list_sandboxes(
+async def list_sandboxes(
     state: Optional[List[str]] = Query(None, description="Filter by lifecycle state. Pass multiple times for OR logic."),
     metadata: Optional[str] = Query(None, description="Arbitrary metadata key-value pairs for filtering (URL encoded)."),
     page: int = Query(1, ge=1, description="Page number for pagination"),
@@ -161,7 +161,7 @@ def list_sandboxes(
     logger.info("ListSandboxes: %s", request.filter)
 
     # Delegate to the service layer for filtering and pagination
-    return sandbox_service.list_sandboxes(request)
+    return await sandbox_service.list_sandboxes(request)
 
 
 @router.get(
@@ -176,7 +176,7 @@ def list_sandboxes(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox(
+async def get_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
@@ -197,7 +197,7 @@ def get_sandbox(
         HTTPException: If sandbox not found or access denied
     """
     # Delegate to the service layer for sandbox lookup
-    return sandbox_service.get_sandbox(sandbox_id)
+    return await sandbox_service.get_sandbox(sandbox_id)
 
 
 @router.patch(
@@ -214,7 +214,7 @@ def get_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def patch_sandbox_metadata(
+async def patch_sandbox_metadata(
     sandbox_id: str,
     patch: PatchSandboxMetadataRequest = Body(...),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -224,7 +224,7 @@ def patch_sandbox_metadata(
     Non-null adds/replaces, null deletes, absent keeps.
     Read-modify-write without optimistic locking — concurrent PATCH may drop updates.
     """
-    return sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
+    return await sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
 
 
 @router.delete(
@@ -239,7 +239,7 @@ def patch_sandbox_metadata(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def delete_sandbox(
+async def delete_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
@@ -259,7 +259,7 @@ def delete_sandbox(
         HTTPException: If sandbox not found or deletion fails
     """
     # Delegate to the service layer for deletion
-    sandbox_service.delete_sandbox(sandbox_id)
+    await sandbox_service.delete_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -355,7 +355,7 @@ def resume_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def renew_sandbox_expiration(
+async def renew_sandbox_expiration(
     sandbox_id: str,
     request: RenewSandboxExpirationRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -378,7 +378,7 @@ def renew_sandbox_expiration(
         HTTPException: If sandbox not found or renewal fails
     """
     # Delegate to the service layer for expiration updates
-    return sandbox_service.renew_expiration(sandbox_id, request)
+    return await sandbox_service.renew_expiration(sandbox_id, request)
 
 
 # ============================================================================
@@ -512,7 +512,7 @@ def delete_snapshot(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox_endpoint(
+async def get_sandbox_endpoint(
     request: Request,
     sandbox_id: str,
     port: int,
@@ -561,7 +561,7 @@ def get_sandbox_endpoint(
         )
 
     # Delegate to the service layer for endpoint resolution
-    endpoint = sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
+    endpoint = await sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
 
     if use_server_proxy:
         # Prefer configured external address when available.
