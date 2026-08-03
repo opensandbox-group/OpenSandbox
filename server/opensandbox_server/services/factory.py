@@ -22,6 +22,7 @@ from typing import Optional
 
 from opensandbox_server.config import AppConfig, get_config
 from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.flux import FluxSandboxService
 from opensandbox_server.services.k8s import KubernetesSandboxService
 from opensandbox_server.services.fast_sandbox import FastSandboxService
 from opensandbox_server.services.sandbox_service import SandboxService
@@ -47,6 +48,9 @@ def create_sandbox_service(
     implementations = {
         "docker": DockerSandboxService,
         "kubernetes": KubernetesSandboxService,
+        "flux": FluxSandboxService,
+        # Future implementations can be added here:
+        # "containerd": ContainerdSandboxService,
     }
 
     if selected_type not in implementations:

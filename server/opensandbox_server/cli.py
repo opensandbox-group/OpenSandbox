@@ -382,6 +382,7 @@ def main() -> None:
         host=server_cfg.host,
         port=server_cfg.port,
         reload=args.reload,
+        workers=1 if args.reload else server_cfg.workers,
         log_config=log_config,
         timeout_keep_alive=server_cfg.timeout_keep_alive,
         backlog=server_cfg.backlog,

@@ -1,0 +1,38 @@
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_sandbox_timeout_seconds = 86400
+
+[log]
+level = "INFO"
+
+# Select the flux runtime (parallel to "docker" and "kubernetes").
+[runtime]
+type = "flux"
+execd_image = "opensandbox/execd:v1.0.20"
+
+[storage]
+allowed_host_paths = []
+volume_default_size = "1Gi"
+
+# Optional: Kubernetes config for K8sClient, used by update_expiration
+# (direct CR patch of spec.expireTime). Omit to disable sandbox renewal.
+[kubernetes]
+kubeconfig_path = "~/.kube/config"
+namespace = "flux-system"
+
+# Required: flux-sandbox controller gRPC endpoint and settings.
+[flux_sandbox]
+endpoint = "flux-sandbox-controller.flux-system.svc:9091"
+timeout_seconds = 15
+# Optional bearer token for flux backend authentication.
+# auth_token = "your-token"
+use_tls = false
+
+[ingress]
+mode = "direct"
+
+[egress]
+image = "opensandbox/egress:v1.1.3"
+mode = "dns"
