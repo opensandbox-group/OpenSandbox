@@ -485,6 +485,15 @@ class ServerConfig(BaseModel):
             "under high concurrency."
         ),
     )
+    workers: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Number of uvicorn worker processes. Each worker has its own "
+            "event loop and threadpool, increasing concurrent request capacity. "
+            "Note: incompatible with reload=True."
+        ),
+    )
     loop: Literal["auto", "uvloop", "asyncio"] = Field(
         default="auto",
         description=(
@@ -659,6 +668,36 @@ class AgentSandboxRuntimeConfig(BaseModel):
     )
 
 
+class FluxSandboxRuntimeConfig(BaseModel):
+    """Flux-sandbox runtime configuration.
+
+    Required when ``runtime.type = 'flux'``. The OpenSandbox Server connects
+    to the flux-sandbox controller's gRPC ``SandboxProviderService`` via this
+    endpoint.
+    """
+
+    endpoint: str = Field(
+        ...,
+        description=(
+            "Flux sandbox controller gRPC endpoint, "
+            "e.g. 'flux-sandbox.flux-system.svc:9091'."
+        ),
+    )
+    timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        description="gRPC call timeout in seconds.",
+    )
+    auth_token: Optional[str] = Field(
+        default=None,
+        description="Optional bearer token for flux backend authentication.",
+    )
+    use_tls: bool = Field(
+        default=False,
+        description="Whether to use a TLS-secured gRPC channel.",
+    )
+
+
 class StorageConfig(BaseModel):
     """Volume and storage configuration for sandbox mounts."""
 
@@ -716,7 +755,7 @@ class EgressConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     """Runtime selection (docker, kubernetes, etc.)."""
 
-    type: Literal["docker", "kubernetes"] = Field(
+    type: Literal["docker", "kubernetes", "flux"] = Field(
         ...,
         description="Active sandbox runtime implementation.",
     )
@@ -870,6 +909,7 @@ class AppConfig(BaseModel):
     runtime: RuntimeConfig = Field(..., description="Sandbox runtime configuration.")
     kubernetes: Optional[KubernetesRuntimeConfig] = None
     agent_sandbox: Optional["AgentSandboxRuntimeConfig"] = None
+    flux_sandbox: Optional["FluxSandboxRuntimeConfig"] = None
     ingress: Optional[IngressConfig] = None
     docker: DockerConfig = Field(default_factory=DockerConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
@@ -903,6 +943,18 @@ class AppConfig(BaseModel):
             elif self.agent_sandbox is not None:
                 raise ValueError(
                     "agent_sandbox block requires kubernetes.workload_provider = 'agent-sandbox'."
+                )
+        elif self.runtime.type == "flux":
+            # First-class flux runtime: requires [flux_sandbox] config block.
+            # [kubernetes] is optional (enables K8sClient for update_expiration
+            # CR patching); agent_sandbox is not applicable.
+            if self.flux_sandbox is None:
+                raise ValueError(
+                    "flux_sandbox block is required when runtime.type = 'flux'."
+                )
+            if self.agent_sandbox is not None:
+                raise ValueError(
+                    "agent_sandbox block must be omitted when runtime.type = 'flux'."
                 )
         else:
             raise ValueError(f"Unsupported runtime type '{self.runtime.type}'.")
@@ -1015,6 +1067,8 @@ __all__ = [
     "StorageConfig",
     "StoreConfig",
     "KubernetesRuntimeConfig",
+    "AgentSandboxRuntimeConfig",
+    "FluxSandboxRuntimeConfig",
     "EgressConfig",
     "EGRESS_MODE_DNS",
     "EGRESS_MODE_DNS_NFT",
