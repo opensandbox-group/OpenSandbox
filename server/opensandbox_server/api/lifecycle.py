@@ -165,7 +165,7 @@ async def create_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def list_sandboxes(
+async def list_sandboxes(
     state: Optional[List[str]] = Query(None, description="Filter by lifecycle state. Pass multiple times for OR logic."),
     metadata: Optional[str] = Query(None, description="Arbitrary metadata key-value pairs for filtering (URL encoded)."),
     page: int = Query(1, ge=1, description="Page number for pagination"),
@@ -187,7 +187,8 @@ def list_sandboxes(
 
     logger.debug(f"ListSandboxes: {request.filter}")
 
-    return sandbox_service.list_sandboxes(request)
+    # Delegate to the service layer for filtering and pagination
+    return await sandbox_service.list_sandboxes(request)
 
 
 @router.get(
@@ -202,7 +203,7 @@ def list_sandboxes(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox(
+async def get_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
@@ -212,7 +213,8 @@ def get_sandbox(
     Returns the complete sandbox information including image specification,
     status, metadata, and timestamps.
     """
-    return sandbox_service.get_sandbox(sandbox_id)
+    # Delegate to the service layer for sandbox lookup
+    return await sandbox_service.get_sandbox(sandbox_id)
 
 
 @router.patch(
@@ -229,7 +231,7 @@ def get_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def patch_sandbox_metadata(
+async def patch_sandbox_metadata(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
     patch: PatchSandboxMetadataRequest = Body(...),
@@ -243,9 +245,7 @@ def patch_sandbox_metadata(
     so a concurrent PATCH may revert a value another PATCH changed or resurrect a key it deleted;
     a PATCH on an fsb sandbox sends only its own keys, fenced by the sandbox UID and generation.
     """
-    sandbox = sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
-    schedule_lifecycle_history_metadata(background_tasks, sandbox)
-    return sandbox
+    return await sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
 
 
 @router.delete(
@@ -260,7 +260,7 @@ def patch_sandbox_metadata(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def delete_sandbox(
+async def delete_sandbox(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -279,11 +279,8 @@ def delete_sandbox(
     currently no API operation that confirms execution termination; see
     issue #2396.
     """
-    final_sandbox = load_sandbox_for_history_delete(
-        lambda: sandbox_service.get_sandbox(sandbox_id)
-    )
-    sandbox_service.delete_sandbox(sandbox_id)
-    schedule_lifecycle_history_delete(background_tasks, sandbox_id, final_sandbox)
+    # Delegate to the service layer for deletion
+    await sandbox_service.delete_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -373,7 +370,7 @@ def resume_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def renew_sandbox_expiration(
+async def renew_sandbox_expiration(
     sandbox_id: str,
     request: RenewSandboxExpirationRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -385,9 +382,8 @@ def renew_sandbox_expiration(
     This may shorten, preserve, or extend the current expiration.
     The creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
-    return renew_with_lifecycle_history(
-        sandbox_id, lambda: sandbox_service.renew_expiration(sandbox_id, request)
-    )
+    # Delegate to the service layer for expiration updates
+    return await sandbox_service.renew_expiration(sandbox_id, request)
 
 
 
@@ -556,22 +552,8 @@ async def get_sandbox_endpoint(
             },
         )
 
-    if use_server_proxy and port == DEFAULT_EXECD_PORT:
-        cfg = get_config()
-        execd_cfg = getattr(cfg, "execd", None)
-        if execd_cfg and getattr(execd_cfg, "auth_signing_key_file", None):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_PARAMETER,
-                    "message": (
-                        "use_server_proxy is not supported for execd endpoints when "
-                        "execd.auth_signing_key_file is enabled."
-                    ),
-                },
-            )
-
-    endpoint = await resolve_public_endpoint(sandbox_service, sandbox_id, port, expires)
+    # Delegate to the service layer for endpoint resolution
+    endpoint = await sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
 
     if use_server_proxy:
         # Prefer configured external address when available (it is the full

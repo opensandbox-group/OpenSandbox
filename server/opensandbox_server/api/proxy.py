@@ -482,28 +482,10 @@ async def _proxy_http_request(
     sandbox_id: str,
     port: int,
     full_path: str,
-    *,
-    internal: bool = False,
-) -> Response:
-    resolve_internal = get_config().proxy.resolve_internal
-    if not internal:
-        _reject_proxy_if_execd_auth_enabled(port)
-        # Only the external /proxy/{port} path is deprecated; internal callers
-        # such as network-policy and credential-vault routes are supported
-        # control-plane operations and must not consume the one-time warning.
-        _warn_proxy_deprecated()
-    # get_endpoint does blocking Docker/Kubernetes I/O; keep it off the event loop.
-    endpoint = await asyncio.to_thread(
-        lifecycle.sandbox_service.get_endpoint,
-        sandbox_id,
-        port,
-        resolve_internal=resolve_internal,
-        use_proxy_host=not resolve_internal,
-    )
-    if not internal:
-        _verify_secure_access(endpoint, request.headers)
-        _schedule_proxy_renew(request, sandbox_id)
-    query_string = request.scope.get("query_string", b"").decode()
+) -> StreamingResponse:
+    _schedule_proxy_renew(request, sandbox_id)
+    endpoint = await lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
+    query_string = request.url.query
     target_url = _build_proxy_target_url(endpoint, full_path, query_string, websocket=False)
     client: httpx.AsyncClient = request.app.state.http_client
 
@@ -774,10 +756,10 @@ async def _proxy_websocket_request(
     _warn_proxy_deprecated()
 
     try:
-        _reject_proxy_if_execd_auth_enabled(port)
-        resolve_internal = get_config().proxy.resolve_internal
-        endpoint = await asyncio.to_thread(
-            lifecycle.sandbox_service.get_endpoint,
+        endpoint = await lifecycle.sandbox_service.get_endpoint(sandbox_id, port, resolve_internal=True)
+    except HTTPException as exc:
+        logger.warning(
+            "Rejecting websocket proxy request for sandbox=%s port=%s: %s",
             sandbox_id,
             port,
             resolve_internal=resolve_internal,
