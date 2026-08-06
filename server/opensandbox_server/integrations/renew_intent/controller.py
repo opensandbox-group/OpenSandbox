@@ -57,9 +57,9 @@ class AccessRenewController:
         self._sandbox_service = sandbox_service
         self._extension_service = extension_service
 
-    def _try_renew_sync(self, sandbox_id: str, *, source: str) -> bool:
+    async def _try_renew(self, sandbox_id: str, *, source: str) -> bool:
         try:
-            sandbox = self._sandbox_service.get_sandbox(sandbox_id)
+            sandbox = await self._sandbox_service.get_sandbox(sandbox_id)
         except HTTPException:
             return False
 
@@ -69,7 +69,7 @@ class AccessRenewController:
         if sandbox.expires_at is None:
             return False
 
-        extend = self._extension_service.get_access_renew_extend_seconds(sandbox_id)
+        extend = await self._extension_service.get_access_renew_extend_seconds(sandbox_id)
         if extend is None:
             return False
 
@@ -83,7 +83,7 @@ class AccessRenewController:
 
         req = RenewSandboxExpirationRequest(expires_at=new_expires)
         try:
-            self._sandbox_service.renew_expiration(sandbox_id, req)
+            await self._sandbox_service.renew_expiration(sandbox_id, req)
         except HTTPException as exc:
             detail_s = _http_detail_str(exc.detail)
             line, ex = renew_bundle(
@@ -117,13 +117,13 @@ class AccessRenewController:
         logger.info(f"renew_intent {line}", extra=ex)
         return True
 
-    def attempt_renew_sync(self, sandbox_id: str, *, source: str = RENEW_SOURCE_SERVER_PROXY) -> bool:
-        """Run gates + renew (sync)."""
-        return self._try_renew_sync(sandbox_id, source=source)
+    async def attempt_renew(self, sandbox_id: str, *, source: str = RENEW_SOURCE_SERVER_PROXY) -> bool:
+        """Run gates + renew (async)."""
+        return await self._try_renew(sandbox_id, source=source)
 
     async def renew_after_gates(self, sandbox_id: str, *, source: str) -> None:
-        """Run renew in a worker thread (caller holds per-sandbox serialization)."""
-        await asyncio.to_thread(self._try_renew_sync, sandbox_id, source=source)
+        """Run renew (caller holds per-sandbox serialization)."""
+        await self._try_renew(sandbox_id, source=source)
 
     async def process_intent_after_lock(self, intent: RenewIntent) -> None:
         await self.renew_after_gates(intent.sandbox_id, source=RENEW_SOURCE_REDIS_QUEUE)

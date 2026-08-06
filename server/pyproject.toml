@@ -55,6 +55,8 @@ dependencies = [
     "tomli; python_version < \"3.11\"",
     "uvicorn[standard]",
     "websockets>=14.0",
+    "grpcio>=1.60.0",
+    "protobuf>=4.25.0",
 ]
 
 [project.urls]

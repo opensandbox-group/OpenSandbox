@@ -17,23 +17,28 @@ Authentication middleware for OpenSandbox Lifecycle API.
 
 This module implements API Key authentication as specified in the OpenAPI spec.
 API keys are configured via config.toml and validated against the OPEN-SANDBOX-API-KEY header.
+
+Implemented as a pure ASGI middleware (not BaseHTTPMiddleware) to avoid the
+per-request stream/task_group/coroutine overhead that BaseHTTPMiddleware
+imposes under high concurrency.
 """
 
+import json
 import re
-from typing import Callable, Optional
-
-from fastapi import Request, Response, status
-from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from typing import Optional
 
 from opensandbox_server.config import AppConfig, get_config
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 SANDBOX_API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
 
+# Lowercase bytes for ASGI header comparison.
+_API_KEY_HEADER_LB = SANDBOX_API_KEY_HEADER.lower().encode()
 
-class AuthMiddleware(BaseHTTPMiddleware):
+
+class AuthMiddleware:
     """
-    Middleware for API Key authentication.
+    Pure ASGI middleware for API Key authentication.
 
     Validates the OPEN-SANDBOX-API-KEY header for all requests except health check.
     Returns 401 Unauthorized if authentication fails.
@@ -53,15 +58,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return False
         return bool(AuthMiddleware._PROXY_PATH_RE.match(path))
 
-    def __init__(self, app, config: Optional[AppConfig] = None):
+    def __init__(self, app: ASGIApp, config: Optional[AppConfig] = None) -> None:
         """
         Initialize authentication middleware.
 
         Args:
-            app: FastAPI application instance
+            app: ASGI application instance
             config: Optional application configuration (for dependency injection)
         """
-        super().__init__(app)
+        self.app = app
         self.config = config or get_config()
         # Read the API key directly from config; suitable for dev/test usage
         self.valid_api_keys = self._load_api_keys()
@@ -80,55 +85,86 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return {api_key}
         return set()
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        """
-        Process each request and validate authentication.
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        Args:
-            request: Incoming HTTP request
-            call_next: Next middleware or route handler
+        path = scope["path"]
 
-        Returns:
-            Response: HTTP response
-        """
         # Skip authentication for exempt paths
-        if any(request.url.path.startswith(path) for path in self.EXEMPT_PATHS):
-            return await call_next(request)
+        if any(path.startswith(exempt) for exempt in self.EXEMPT_PATHS):
+            await self.app(scope, receive, send)
+            return
 
         # Skip authentication only for the exact proxy-to-sandbox route shape
         # (no path traversal, no loose substring match)
-        if self._is_proxy_path(request.url.path):
-            return await call_next(request)
+        if self._is_proxy_path(path):
+            await self.app(scope, receive, send)
+            return
 
         # If no API keys are configured, skip authentication
         if not self.valid_api_keys:
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         # Extract API key from header
-        api_key = request.headers.get(SANDBOX_API_KEY_HEADER)
+        api_key = _get_header(scope, _API_KEY_HEADER_LB)
 
         # Validate API key
         if not api_key:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
+            await _send_json_response(
+                send,
+                status_code=401,
+                body={
                     "code": "MISSING_API_KEY",
                     "message": "Authentication credentials are missing. "
-                              f"Provide API key via {SANDBOX_API_KEY_HEADER} header.",
+                    f"Provide API key via {SANDBOX_API_KEY_HEADER} header.",
                 },
             )
+            return
 
         # Enforce strict comparison whenever API keys are configured
-        if self.valid_api_keys and api_key not in self.valid_api_keys:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
+        if api_key not in self.valid_api_keys:
+            await _send_json_response(
+                send,
+                status_code=401,
+                body={
                     "code": "INVALID_API_KEY",
                     "message": "Authentication credentials are invalid. "
-                              "Check your API key and try again.",
+                    "Check your API key and try again.",
                 },
             )
+            return
 
         # Authentication successful, proceed to next middleware/handler
-        response = await call_next(request)
-        return response
+        await self.app(scope, receive, send)
+
+
+def _get_header(scope: Scope, name_lower_bytes: bytes) -> str | None:
+    """Read a header from the ASGI scope by its lowercase bytes name."""
+    for key, value in scope.get("headers", []):
+        if key == name_lower_bytes:
+            return value.decode()
+    return None
+
+
+async def _send_json_response(send: Send, status_code: int, body: dict) -> None:
+    """Send a JSON response directly via the ASGI send callable."""
+    payload = json.dumps(body).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode()),
+            ],
+        }
+    )
+    await send(
+        {
+            "type": "http.response.body",
+            "body": payload,
+        }
+    )

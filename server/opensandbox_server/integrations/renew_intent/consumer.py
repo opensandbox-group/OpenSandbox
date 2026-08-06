@@ -300,12 +300,9 @@ class RenewIntentConsumer:
                 and (now - st.last_success_monotonic) < self._min_interval
             ):
                 return
-            ok = await asyncio.to_thread(
-                partial(
-                    self._controller.attempt_renew_sync,
-                    work.sandbox_id,
-                    source=work.source,
-                )
+            ok = await self._controller.attempt_renew(
+                work.sandbox_id,
+                source=work.source,
             )
             if ok:
                 st.last_success_monotonic = time.monotonic()
