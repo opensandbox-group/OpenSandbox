@@ -1,8 +1,11 @@
+# 性能测试配置：grpc.aio 异步 gRPC + uvicorn 多 worker（6 workers）
+# 推荐：3 replicas × 6 workers = 18 worker 进程
+
 [server]
 host = "0.0.0.0"
 port = 8080
 max_sandbox_timeout_seconds = 86400
-workers = 4
+workers = 6
 thread_pool_size = 200
 timeout_keep_alive = 30
 limit_concurrency = 0

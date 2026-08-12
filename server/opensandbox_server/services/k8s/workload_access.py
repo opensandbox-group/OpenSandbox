@@ -36,13 +36,13 @@ def _get_workload_or_404(
     return workload
 
 
-def _delete_workload_or_404(
+async def _delete_workload_or_404(
     workload_provider: Any,
     namespace: str,
     sandbox_id: str,
 ) -> None:
     try:
-        workload_provider.delete_workload(
+        await workload_provider.delete_workload(
             sandbox_id=sandbox_id,
             namespace=namespace,
         )
