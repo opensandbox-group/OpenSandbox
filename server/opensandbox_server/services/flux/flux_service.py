@@ -1,3 +1,17 @@
+# Copyright 2026 Alibaba Group Holding Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import asyncio
 import logging
 import time
@@ -150,9 +164,10 @@ class FluxSandboxService(SandboxService, ExtensionService):
         """
         Poll the flux backend until the sandbox reaches Running/Allocated.
 
-        The flux provider maps CR phase ``Bound`` → state ``Allocated``, so a
-        freshly created sandbox (which returns ``Bound`` synchronously) is
-        treated as ready on the first poll — matching the K8s runtime behavior.
+        Note: in the current flux runtime, ``create_sandbox`` skips this poll
+        loop entirely — the CreateSandbox gRPC returns phase=Running directly.
+        This method is retained for compatibility and for potential future use
+        where a create-wait loop is needed.
 
         Raises:
             HTTPException: 400 if unschedulable, 504 on timeout.
@@ -371,15 +386,15 @@ class FluxSandboxService(SandboxService, ExtensionService):
 
         # --- Assemble response directly (skip create-wait polling) ---
         # flux controller's CreateSandbox gRPC is synchronous — it returns
-        # phase=Bound only after the agent has created the runtime container.
-        # Bound maps to Allocated (treated as ready by the Server), so there
-        # is no need to poll get_workload+get_status. Skipping the poll loop
-        # halves the gRPC call count (1 create instead of 1 create + N polls),
-        # which is critical for high-concurrency performance.
+        # phase=Running only after the agent has created the runtime container.
+        # Running maps directly to the Running state, so there is no need to
+        # poll get_workload+get_status. Skipping the poll loop halves the gRPC
+        # call count (1 create instead of 1 create + N polls), which is
+        # critical for high-concurrency performance.
         #
         # The phase and message come directly from the CreateSandbox gRPC
         # response (carried in workload_info), mapped via _map_flux_phase.
-        phase = workload_info.get("phase", "Bound")
+        phase = workload_info.get("phase", "Running")
         state, reason, _ = _map_flux_phase(phase)
         status_info = _normalize_create_status({
             "state": state,
@@ -464,11 +479,9 @@ class FluxSandboxService(SandboxService, ExtensionService):
     async def delete_sandbox(self, sandbox_id: str) -> None:
         """Delete a sandbox by ID. Raises 404 if not found."""
         try:
-            workload = await self.workload_provider.get_workload(
-                sandbox_id=sandbox_id, namespace=self.namespace
+            await _delete_workload_or_404(
+                self.workload_provider, self.namespace, sandbox_id
             )
-            if not workload:
-                raise _build_sandbox_not_found_error(sandbox_id)
             logger.info("Deleted flux sandbox: %s", sandbox_id)
         except HTTPException:
             raise

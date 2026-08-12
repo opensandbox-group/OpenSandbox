@@ -17,7 +17,6 @@ package opensandbox
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"math/rand"
@@ -129,20 +128,20 @@ const retryAfterCap = 60 * time.Second
 const wakeDefaultRetryAfter = time.Second
 
 // DefaultRetryConfig returns a retry configuration suitable for most SDK
-// consumers: 3 retries, 500ms initial backoff, 2x multiplier, 30s cap, and
-// the OSEP-0024 wake retry enabled (5 attempts / 60s budget).
+// consumers: 5 retries, 200ms initial backoff, 2x multiplier, 30s cap.
 func DefaultRetryConfig() RetryConfig {
 	return RetryConfig{
-		MaxRetries:     3,
-		InitialBackoff: 500 * time.Millisecond,
+		MaxRetries:     5,
+		InitialBackoff: 200 * time.Millisecond, // short initial backoff for transient failures under high concurrency
 		MaxBackoff:     30 * time.Second,
 		Multiplier:     2.0,
 		Jitter:         0.25,
 		RetryableStatusCodes: []int{
-			http.StatusTooManyRequests,
-			http.StatusBadGateway,
-			http.StatusServiceUnavailable,
-			http.StatusGatewayTimeout,
+			http.StatusTooManyRequests,     // 429
+			http.StatusBadGateway,          // 502
+			http.StatusServiceUnavailable,  // 503
+			http.StatusGatewayTimeout,      // 504
+			http.StatusInternalServerError, // 500
 		},
 		WakeRetryEnabled:    nil, // enabled by default
 		WakeMaxAttempts:     DefaultWakeMaxAttempts,
@@ -256,6 +255,9 @@ func isPreSendError(err error) bool {
 func isTransientErrorForMethod(err error, cfg *RetryConfig, method string) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
