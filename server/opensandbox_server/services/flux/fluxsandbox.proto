@@ -152,7 +152,7 @@ message CreateSandboxResponse {
   // The Sandbox-Agent-Pod endpoint (host:port) the SDK can reach.
   string agent_pod_endpoint = 3;
 
-  // Current sandbox phase observed at create time, e.g. "Bound".
+  // Current sandbox phase observed at create time, e.g. "Running".
   string phase = 4;
 
   // Human-readable message accompanying the phase.
