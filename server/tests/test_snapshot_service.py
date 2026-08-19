@@ -96,7 +96,7 @@ class StubSnapshotRuntime:
     def get_snapshot_status(self, snapshot_id: str):
         return None
 
-    def delete_snapshot(self, snapshot_id: str, image: str | None = None) -> None:
+    def delete_snapshot(self, snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
         self.delete_calls.append((snapshot_id, image))
 
     def inspect_snapshot(self, snapshot_id: str, image: str | None = None) -> SnapshotRuntimeStatus:
@@ -137,8 +137,8 @@ def test_snapshot_service_persists_create_and_get(tmp_path) -> None:
     created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint-before-import"))
     fetched = service.get_snapshot(created.id)
 
-    assert created.status.state == "Creating"
-    assert created.status.reason == "snapshot_accepted"
+    assert created.status.state == "Failed"
+    assert created.status.reason == "snapshot_runtime_missing_result"
     assert fetched.id == created.id
     assert fetched.sandbox_id == "sbx-001"
     assert runtime.calls == [(created.id, "sbx-001")]
@@ -215,8 +215,8 @@ def test_snapshot_service_marks_snapshot_ready_from_worker(tmp_path) -> None:
     created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint-before-import"))
     stored = repo.get(created.id)
 
-    assert created.status.state == "Creating"
-    assert created.status.reason == "snapshot_accepted"
+    assert created.status.state == "Ready"
+    assert created.image == "opensandbox-snapshots:snap-ready"
     assert stored is not None
     assert stored.status.state == SnapshotState.READY
     assert stored.restore_config.image == "opensandbox-snapshots:snap-ready"
@@ -247,8 +247,7 @@ def test_snapshot_service_marks_snapshot_failed_from_worker(tmp_path) -> None:
     created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint-before-import"))
     stored = repo.get(created.id)
 
-    assert created.status.state == "Creating"
-    assert created.status.reason == "snapshot_accepted"
+    assert created.status.state == "Failed"
     assert stored is not None
     assert stored.status.state == SnapshotState.FAILED
     assert stored.status.reason == "snapshot_runtime_timeout"
@@ -267,7 +266,7 @@ def test_snapshot_service_marks_snapshot_failed_when_worker_returns_none(tmp_pat
     created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint-before-import"))
     stored = repo.get(created.id)
 
-    assert created.status.state == "Creating"
+    assert created.status.state == "Failed"
     assert stored is not None
     assert stored.status.state == SnapshotState.FAILED
     assert stored.status.reason == "snapshot_runtime_missing_result"
@@ -346,18 +345,23 @@ def test_snapshot_service_rejects_delete_while_creating(tmp_path) -> None:
         snapshot_executor=executor,
     )
 
-    created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint"))
-    with pytest.raises(HTTPException) as exc_info:
-        service.delete_snapshot(created.id)
+    # Simulate a snapshot that is still CREATING (e.g. interrupted during server
+    # restart recovery). The sync create path no longer returns CREATING, so we
+    # seed the record directly to exercise the delete-while-creating guard.
+    record = _snapshot_record("snap-creating", SnapshotState.CREATING)
+    repo.create(record)
 
-    stored = repo.get(created.id)
+    with pytest.raises(HTTPException) as exc_info:
+        service.delete_snapshot("snap-creating")
+
+    stored = repo.get("snap-creating")
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["code"] == "SNAPSHOT::INVALID_STATE"
     assert stored is not None
     assert stored.status.state == SnapshotState.CREATING
     assert runtime.delete_calls == []
-    assert len(executor.submitted) == 1
+    assert len(executor.submitted) == 0
 
 
 def test_snapshot_service_deletes_runtime_artifact_before_metadata(tmp_path) -> None:
@@ -381,7 +385,7 @@ def test_snapshot_service_deletes_runtime_artifact_before_metadata(tmp_path) -> 
         runtime.calls.append((snapshot_id, sandbox_id))
         return ready_status
 
-    def delete_snapshot(snapshot_id: str, image: str | None = None) -> None:
+    def delete_snapshot(snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
         stored = repo.get(snapshot_id)
         assert stored is not None
         assert stored.status.state == SnapshotState.DELETING
@@ -413,7 +417,7 @@ def test_snapshot_service_propagates_snapshot_delete_conflict(tmp_path) -> None:
     )
     repo.create(record)
 
-    def delete_snapshot(snapshot_id: str, image: str | None = None) -> None:
+    def delete_snapshot(snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
         raise HTTPException(
             status_code=409,
             detail={
@@ -534,6 +538,7 @@ def test_snapshot_service_worker_does_not_overwrite_transitioned_snapshot(tmp_pa
         reason="external_transition",
         message="Snapshot was transitioned by another worker.",
     )
+    failed_record.restore_config = SnapshotRestoreConfig(image=None)
     repo.update(failed_record)
 
     service._create_snapshot_worker(_snapshot_record(created.id, SnapshotState.CREATING))

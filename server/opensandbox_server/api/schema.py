@@ -654,6 +654,15 @@ class Snapshot(BaseModel):
         None,
         description="Optional human-readable snapshot name",
     )
+    image: Optional[str] = Field(
+        None,
+        description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    team_id: Optional[str] = Field(
+        None,
+        alias="teamId",
+        description="E2B team ID associated with this snapshot",
+    )
     status: SnapshotStatus = Field(
         ...,
         description="Current snapshot lifecycle status and detailed state information",

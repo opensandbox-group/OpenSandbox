@@ -34,12 +34,13 @@ def _sample_snapshot(now: datetime, snapshot_id: str = "snap-001") -> Snapshot:
         id=snapshot_id,
         sandboxId="sbx-001",
         name="checkpoint-before-import",
-        status=SnapshotStatus(state="Creating"),
+        image="registry.example.com/snapshots/snap-001",
+        status=SnapshotStatus(state="Ready"),
         createdAt=now,
     )
 
 
-def test_create_snapshot_returns_202_and_location_header(
+def test_create_snapshot_returns_201_and_location_header(
     client: TestClient,
     auth_headers: dict,
     monkeypatch,
@@ -61,9 +62,10 @@ def test_create_snapshot_returns_202_and_location_header(
         json={"name": "checkpoint-before-import"},
     )
 
-    assert response.status_code == 202
+    assert response.status_code == 201
     assert response.headers["location"] == "/v1/snapshots/snap-001"
     assert response.json()["sandboxId"] == "sbx-001"
+    assert response.json()["image"] == "registry.example.com/snapshots/snap-001"
     assert calls[0][0] == "sbx-001"
     assert calls[0][1].name == "checkpoint-before-import"
 
@@ -86,7 +88,7 @@ def test_create_snapshot_accepts_empty_body(
 
     response = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers)
 
-    assert response.status_code == 202
+    assert response.status_code == 201
 
 
 def test_list_snapshots_parses_filters_and_pagination(
@@ -159,7 +161,7 @@ def test_delete_snapshot_returns_204_and_calls_service(
 
     class StubService:
         @staticmethod
-        def delete_snapshot(snapshot_id: str) -> None:
+        def delete_snapshot(snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
             calls.append(snapshot_id)
 
     monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
@@ -178,7 +180,7 @@ def test_delete_snapshot_returns_409_when_snapshot_delete_conflicts(
 ) -> None:
     class StubService:
         @staticmethod
-        def delete_snapshot(snapshot_id: str) -> None:
+        def delete_snapshot(snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -227,7 +229,7 @@ def test_snapshot_routes_can_use_persisted_service(
             return None
 
         @staticmethod
-        def delete_snapshot(snapshot_id: str, image: str | None = None) -> None:
+        def delete_snapshot(snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
             return None
 
     service = PersistedSnapshotService(
@@ -238,7 +240,7 @@ def test_snapshot_routes_can_use_persisted_service(
     monkeypatch.setattr(lifecycle, "snapshot_service", service)
 
     created = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers)
-    assert created.status_code == 202
+    assert created.status_code == 201
 
     listing = client.get("/v1/snapshots", headers=auth_headers)
     assert listing.status_code == 200
