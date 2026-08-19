@@ -162,13 +162,13 @@ class PersistedSnapshotService(SnapshotService):
             self.recover_unfinished_snapshots()
 
     def create_snapshot(self, sandbox_id: str, request: CreateSnapshotRequest) -> Snapshot:
-        sandbox = self._sandbox_service.get_sandbox(sandbox_id)
-        namespace = self._get_tenant_namespace()
-        self._ensure_source_sandbox_state(
-            sandbox_id,
-            sandbox,
-            namespace=namespace,
-        )
+        # FluxSandboxService.get_sandbox is async; use get_sandbox_sync if available
+        # (for use in sync ThreadPoolExecutor contexts).
+        if hasattr(self._sandbox_service, 'get_sandbox_sync'):
+            sandbox = self._sandbox_service.get_sandbox_sync(sandbox_id)
+        else:
+            sandbox = self._sandbox_service.get_sandbox(sandbox_id)
+        self._ensure_source_sandbox_running(sandbox)
 
         if not self._snapshot_runtime.supports_create_snapshot():
             raise HTTPException(
@@ -225,8 +225,41 @@ class PersistedSnapshotService(SnapshotService):
             return self._to_snapshot_response(record)
 
         self._snapshot_repository.create(record)
-        self._submit_snapshot_worker(record)
-        return self._to_snapshot_response(record)
+
+        # Create the snapshot synchronously so the response carries the final
+        # state and image (the runtime returns a terminal SnapshotRuntimeStatus).
+        try:
+            runtime_status = self._snapshot_runtime.create_snapshot(
+                record.id,
+                record.source_sandbox_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "Failed to create snapshot %s from sandbox %s: %s",
+                record.id,
+                record.source_sandbox_id,
+                exc,
+            )
+            runtime_status = SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_failed",
+                message=str(exc),
+            )
+
+        if runtime_status is None:
+            runtime_status = SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_missing_result",
+                message="Snapshot runtime did not return a final status.",
+            )
+
+        self._complete_snapshot(record, runtime_status)
+
+        # Re-read the record to return the persisted final state with image.
+        final_record = self._snapshot_repository.get(record.id)
+        if final_record is None:
+            final_record = record
+        return self._to_snapshot_response(final_record)
 
     def _create_snapshot_synchronously(self, record: SnapshotRecord) -> SnapshotRecord:
         """Create the runtime object first, then persist the row."""
@@ -451,33 +484,17 @@ class PersistedSnapshotService(SnapshotService):
             if record is None:
                 return
 
-        try:
-            if has_inflight_snapshot_restore(snapshot_id):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": "SNAPSHOT::DELETE_CONFLICT",
-                        "message": "snapshot image cannot be deleted due to a conflict",
-                    },
-                )
-            self._invoke_runtime_delete_snapshot(
-                snapshot_id,
-                image=record.restore_config.image,
-                namespace=record.namespace,
-                source_sandbox_id=record.source_sandbox_id,
-                restore_config=record.restore_config,
-            )
-        except HTTPException as exc:
-            # A conflict (the image is still used by a sandbox restored from it)
-            # rejects the delete: the snapshot is intact, so it goes back to the
-            # state it had. Left Deleting, it could no longer be restored and
-            # startup recovery would delete it once the image is free. Only the
-            # request that moved the row to Deleting may undo it: one that found
-            # it Deleting (on its read or by losing that compare-and-set) would
-            # discard another request's delete that recovery still has to finish.
-            if exc.status_code == status.HTTP_409_CONFLICT and won_cas:
-                self._restore_snapshot_state(record, previous)
-            raise
+        # team_id is an E2B/flux-specific parameter; only the FluxSnapshotRuntime
+        # accepts it. Docker/K8s runtimes keep the original delete_snapshot
+        # signature and would raise TypeError if team_id were passed. We
+        # conditionally pass it via kwargs only when it is set.
+        kwargs = {"image": record.restore_config.image}
+        if record.restore_config.team_id:
+            kwargs["team_id"] = record.restore_config.team_id
+        self._snapshot_runtime.delete_snapshot(
+            snapshot_id,
+            **kwargs,
+        )
         self._snapshot_repository.delete(snapshot_id)
 
     def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
@@ -1065,37 +1082,7 @@ class PersistedSnapshotService(SnapshotService):
                 namespace=record.namespace,
                 name=record.name,
                 description=record.description,
-                # The runtime-confirmed artifact class wins on READY; the
-                # request mode stays as the fallback for runtimes that
-                # cannot report one.
-                mode=normalize_snapshot_mode(effective_mode),
-                restore_config=SnapshotRestoreConfig(
-                    image=runtime_status.image,
-                    backend=runtime_status.backend or record.restore_config.backend,
-                    # A bound Full snapshot captures pool defaults as None.
-                    limits=(
-                        record.restore_config.limits
-                        if is_bound_full
-                        else record.restore_config.limits or runtime_status.resource_limits
-                    ),
-                    runtime_envs=record.restore_config.runtime_envs,
-                    execd_auth_enabled=record.restore_config.execd_auth_enabled,
-                    create_source=(
-                        record.restore_config.create_source
-                        if runtime_status.reason == SNAPSHOT_PUBLISHING_REASON
-                        else None
-                    ),
-                    manifest_ref=(
-                        runtime_status.manifest_ref or record.restore_config.manifest_ref
-                    ),
-                    artifact_digest=(
-                        runtime_status.artifact_digest or record.restore_config.artifact_digest
-                    ),
-                    fsb_snapshot_id=(
-                        runtime_status.fsb_snapshot_id or record.restore_config.fsb_snapshot_id
-                    ),
-                    pool_ref=record.restore_config.pool_ref or runtime_status.pool_ref,
-                ),
+                restore_config=SnapshotRestoreConfig(image=runtime_status.image, team_id=runtime_status.team_id),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.READY,
                     reason=runtime_status.reason,
@@ -1254,7 +1241,8 @@ class PersistedSnapshotService(SnapshotService):
             id=record.id,
             sandbox_id=record.source_sandbox_id,
             name=record.name,
-            mode=mode,
+            image=record.restore_config.image,
+            teamId=record.restore_config.team_id,
             status=SnapshotStatus(
                 state=record.status.state.value,
                 reason=record.status.reason,

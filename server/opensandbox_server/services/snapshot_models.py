@@ -67,36 +67,7 @@ class SnapshotRestoreConfig:
     """
 
     image: str | None = None
-    backend: str | None = None
-    # Source sandbox's per-sandbox limits, replayed on restore.
-    limits: dict[str, str] | None = None
-    # None denotes legacy/unknown configuration; {} is a captured empty env.
-    runtime_envs: dict[str, str] | None = None
-    execd_auth_enabled: bool = False
-    # Persisted alongside captured source metadata while a submission can replay.
-    create_source: SnapshotCreateSource | None = None
-    # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
-    manifest_ref: str | None = None
-    # Hex-encoded sha256 digest of the published snapshot manifest document.
-    artifact_digest: str | None = None
-    # Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
-    fsb_snapshot_id: str | None = None
-    # Source SandboxPool name owning the snapshot's registry credential scope.
-    pool_ref: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        values = asdict(self)
-        for key in _OPTIONAL_RESTORE_CONFIG_FIELDS:
-            if values.get(key) is None:
-                del values[key]
-        return values
-
-    @classmethod
-    def from_dict(cls, values: Mapping[str, Any]) -> "SnapshotRestoreConfig":
-        config = {item.name: values[item.name] for item in fields(cls) if item.name in values}
-        if (source := config.get("create_source")) is not None:
-            config["create_source"] = SnapshotCreateSource(uid=source["uid"], image=source["image"])
-        return cls(**config)
+    team_id: str | None = None
 
 
 @dataclass(slots=True)

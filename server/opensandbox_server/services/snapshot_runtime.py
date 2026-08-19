@@ -37,6 +37,7 @@ from opensandbox_server.services.snapshot_models import (
 class SnapshotRuntimeStatus:
     state: SnapshotState
     image: Optional[str] = None
+    team_id: Optional[str] = None
     reason: Optional[str] = None
     message: Optional[str] = None
     # Backend marker persisted into restore_config on READY (e.g. "fsb") so

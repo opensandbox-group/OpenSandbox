@@ -5,7 +5,7 @@ import warnings
 
 from opensandbox_server.services.flux import fluxsandbox_pb2 as fluxsandbox__pb2
 
-GRPC_GENERATED_VERSION = '1.80.0'
+GRPC_GENERATED_VERSION = '1.82.1'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -25,7 +25,7 @@ if _version_not_supported:
     )
 
 
-class SandboxProviderServiceStub(object):
+class SandboxProviderServiceStub:
     """SandboxProviderService mirrors the OpenSandbox Server-side SandboxProvider
     methods that a custom runtime backend must implement.
 
@@ -71,9 +71,29 @@ class SandboxProviderServiceStub(object):
                 request_serializer=fluxsandbox__pb2.PatchSandboxRequest.SerializeToString,
                 response_deserializer=fluxsandbox__pb2.PatchSandboxResponse.FromString,
                 _registered_method=True)
+        self.PauseSandbox = channel.unary_unary(
+                '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/PauseSandbox',
+                request_serializer=fluxsandbox__pb2.PauseSandboxRequest.SerializeToString,
+                response_deserializer=fluxsandbox__pb2.PauseSandboxResponse.FromString,
+                _registered_method=True)
+        self.ResumeSandbox = channel.unary_unary(
+                '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/ResumeSandbox',
+                request_serializer=fluxsandbox__pb2.ResumeSandboxRequest.SerializeToString,
+                response_deserializer=fluxsandbox__pb2.ResumeSandboxResponse.FromString,
+                _registered_method=True)
+        self.CreateSandboxSnapshot = channel.unary_unary(
+                '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/CreateSandboxSnapshot',
+                request_serializer=fluxsandbox__pb2.CreateSandboxSnapshotRequest.SerializeToString,
+                response_deserializer=fluxsandbox__pb2.CreateSandboxSnapshotResponse.FromString,
+                _registered_method=True)
+        self.DeleteSandboxSnapshot = channel.unary_unary(
+                '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/DeleteSandboxSnapshot',
+                request_serializer=fluxsandbox__pb2.DeleteSandboxSnapshotRequest.SerializeToString,
+                response_deserializer=fluxsandbox__pb2.DeleteSandboxSnapshotResponse.FromString,
+                _registered_method=True)
 
 
-class SandboxProviderServiceServicer(object):
+class SandboxProviderServiceServicer:
     """SandboxProviderService mirrors the OpenSandbox Server-side SandboxProvider
     methods that a custom runtime backend must implement.
 
@@ -152,6 +172,40 @@ class SandboxProviderServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PauseSandbox(self, request, context):
+        """Pauses a running sandbox, releasing CPU/memory resources while preserving
+        disk and memory snapshot. The sandbox can be resumed later via ResumeSandbox.
+        Corresponds to WorkloadProvider.pause_sandbox(...).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ResumeSandbox(self, request, context):
+        """Resumes a previously paused sandbox. The backend restores the sandbox from
+        its last snapshot. Corresponds to WorkloadProvider.resume_sandbox(...).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateSandboxSnapshot(self, request, context):
+        """Creates a reusable snapshot template from a running sandbox (checkpoint).
+        The sandbox remains running after the snapshot is taken.
+        Corresponds to SnapshotRuntime.create_snapshot(...).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteSandboxSnapshot(self, request, context):
+        """Deletes a previously created snapshot template.
+        Corresponds to SnapshotRuntime.delete_snapshot(...).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SandboxProviderServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -185,6 +239,26 @@ def add_SandboxProviderServiceServicer_to_server(servicer, server):
                     request_deserializer=fluxsandbox__pb2.PatchSandboxRequest.FromString,
                     response_serializer=fluxsandbox__pb2.PatchSandboxResponse.SerializeToString,
             ),
+            'PauseSandbox': grpc.unary_unary_rpc_method_handler(
+                    servicer.PauseSandbox,
+                    request_deserializer=fluxsandbox__pb2.PauseSandboxRequest.FromString,
+                    response_serializer=fluxsandbox__pb2.PauseSandboxResponse.SerializeToString,
+            ),
+            'ResumeSandbox': grpc.unary_unary_rpc_method_handler(
+                    servicer.ResumeSandbox,
+                    request_deserializer=fluxsandbox__pb2.ResumeSandboxRequest.FromString,
+                    response_serializer=fluxsandbox__pb2.ResumeSandboxResponse.SerializeToString,
+            ),
+            'CreateSandboxSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateSandboxSnapshot,
+                    request_deserializer=fluxsandbox__pb2.CreateSandboxSnapshotRequest.FromString,
+                    response_serializer=fluxsandbox__pb2.CreateSandboxSnapshotResponse.SerializeToString,
+            ),
+            'DeleteSandboxSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteSandboxSnapshot,
+                    request_deserializer=fluxsandbox__pb2.DeleteSandboxSnapshotRequest.FromString,
+                    response_serializer=fluxsandbox__pb2.DeleteSandboxSnapshotResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'fluxsandboxcontroller.sandbox.v1.SandboxProviderService', rpc_method_handlers)
@@ -193,7 +267,7 @@ def add_SandboxProviderServiceServicer_to_server(servicer, server):
 
 
  # This class is part of an EXPERIMENTAL API.
-class SandboxProviderService(object):
+class SandboxProviderService:
     """SandboxProviderService mirrors the OpenSandbox Server-side SandboxProvider
     methods that a custom runtime backend must implement.
 
@@ -355,6 +429,114 @@ class SandboxProviderService(object):
             '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/PatchSandbox',
             fluxsandbox__pb2.PatchSandboxRequest.SerializeToString,
             fluxsandbox__pb2.PatchSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PauseSandbox(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/PauseSandbox',
+            fluxsandbox__pb2.PauseSandboxRequest.SerializeToString,
+            fluxsandbox__pb2.PauseSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ResumeSandbox(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/ResumeSandbox',
+            fluxsandbox__pb2.ResumeSandboxRequest.SerializeToString,
+            fluxsandbox__pb2.ResumeSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateSandboxSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/CreateSandboxSnapshot',
+            fluxsandbox__pb2.CreateSandboxSnapshotRequest.SerializeToString,
+            fluxsandbox__pb2.CreateSandboxSnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteSandboxSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/fluxsandboxcontroller.sandbox.v1.SandboxProviderService/DeleteSandboxSnapshot',
+            fluxsandbox__pb2.DeleteSandboxSnapshotRequest.SerializeToString,
+            fluxsandbox__pb2.DeleteSandboxSnapshotResponse.FromString,
             options,
             channel_credentials,
             insecure,

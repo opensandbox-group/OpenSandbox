@@ -1,4 +1,4 @@
-syntax = "proto3";
+﻿syntax = "proto3";
 
 package fluxsandboxcontroller.sandbox.v1;
 
@@ -61,6 +61,24 @@ service SandboxProviderService {
   // means add or replace. The backend must protect system labels prefixed with
   // "opensandbox.io/" from deletion.
   rpc PatchSandbox(PatchSandboxRequest) returns (PatchSandboxResponse);
+
+  // Pauses a running sandbox, releasing CPU/memory resources while preserving
+  // disk and memory snapshot. The sandbox can be resumed later via ResumeSandbox.
+  // Corresponds to WorkloadProvider.pause_sandbox(...).
+  rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
+
+  // Resumes a previously paused sandbox. The backend restores the sandbox from
+  // its last snapshot. Corresponds to WorkloadProvider.resume_sandbox(...).
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+
+  // Creates a reusable snapshot template from a running sandbox (checkpoint).
+  // The sandbox remains running after the snapshot is taken.
+  // Corresponds to SnapshotRuntime.create_snapshot(...).
+  rpc CreateSandboxSnapshot(CreateSandboxSnapshotRequest) returns (CreateSandboxSnapshotResponse);
+
+  // Deletes a previously created snapshot template.
+  // Corresponds to SnapshotRuntime.delete_snapshot(...).
+  rpc DeleteSandboxSnapshot(DeleteSandboxSnapshotRequest) returns (DeleteSandboxSnapshotResponse);
 }
 
 // CreateSandboxRequest contains the same logical arguments as
@@ -557,3 +575,77 @@ message PatchSandboxResponse {
   // The updated sandbox object after applying the patch.
   optional Sandbox sandbox = 2;
 }
+
+// --- Pause / Resume ---
+
+// PauseSandboxRequest identifies the sandbox to pause.
+message PauseSandboxRequest {
+  // Unique OpenSandbox sandbox identifier.
+  string sandbox_id = 1;
+
+  // Kubernetes namespace or equivalent backend isolation scope.
+  string namespace = 2;
+}
+
+// PauseSandboxResponse is empty on success.
+message PauseSandboxResponse {}
+
+// ResumeSandboxRequest identifies the sandbox to resume.
+message ResumeSandboxRequest {
+  // Unique OpenSandbox sandbox identifier.
+  string sandbox_id = 1;
+
+  // Kubernetes namespace or equivalent backend isolation scope.
+  string namespace = 2;
+}
+
+// ResumeSandboxResponse is empty on success.
+// The caller (OpenSandbox Server) re-queries via GetSandbox after resume
+// to obtain the updated sandbox state (phase, endpoints, etc.).
+message ResumeSandboxResponse {}
+
+// --- Snapshot Create / Delete ---
+
+// CreateSandboxSnapshotRequest identifies the sandbox to snapshot.
+message CreateSandboxSnapshotRequest {
+  // Unique OpenSandbox sandbox identifier.
+  string sandbox_id = 1;
+
+  // Kubernetes namespace or equivalent backend isolation scope.
+  string namespace = 2;
+}
+
+// CreateSandboxSnapshotResponse returns the snapshot result.
+message CreateSandboxSnapshotResponse {
+  // Snapshot image URI (the Template Manager-generated snapshotID).
+  // Used as the image field in OpenSandbox Server's SnapshotRecord.
+  string image = 1;
+
+  // Snapshot state: "ready", "creating", or "failed".
+  string state = 2;
+
+  // Machine-readable status reason, e.g. "snapshot_runtime_ready".
+  string reason = 3;
+
+  // Human-readable status description.
+  string message = 4;
+
+  // E2B team ID (from sandbox annotation e2b.dev/team-id). Stored by the
+  // OpenSandbox Server and passed back in DeleteSandboxSnapshotRequest so the
+  // controller can supply it as the team_id query parameter to the Template
+  // Manager delete/resolve endpoints.
+  string team_id = 5;
+}
+
+// DeleteSandboxSnapshotRequest identifies the snapshot to delete.
+message DeleteSandboxSnapshotRequest {
+  // Snapshot image URI, corresponding to CreateSandboxSnapshotResponse.image.
+  string image = 1;
+
+  // E2B team ID, corresponding to CreateSandboxSnapshotResponse.team_id.
+  // Required by the Template Manager DELETE endpoint as a query parameter.
+  string team_id = 2;
+}
+
+// DeleteSandboxSnapshotResponse is empty on success.
+message DeleteSandboxSnapshotResponse {}

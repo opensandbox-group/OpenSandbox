@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
-from opensandbox_server.services.snapshot_runtime import NoopSnapshotRuntime, SnapshotRuntime
+from opensandbox_server.services.snapshot_runtime import SnapshotRuntime
 
 
 def create_snapshot_runtime(
@@ -91,10 +91,17 @@ def create_snapshot_runtime(
         return CompositeSnapshotRuntime(kubernetes_runtime, fsb_runtime)
 
     if runtime_type == "flux":
-        # Flux runtime does not yet implement snapshot support.
-        # Snapshot create/list/get/delete REST endpoints will return a clear
-        # "not supported" error from the snapshot service layer.
-        return NoopSnapshotRuntime()
+        from opensandbox_server.services.flux.snapshot_runtime import FluxSnapshotRuntime
+
+        flux_config = getattr(active_config, "flux_sandbox", None)
+        if flux_config is None:
+            raise ValueError("flux_sandbox configuration is required for snapshot support.")
+        return FluxSnapshotRuntime(
+            endpoint=flux_config.endpoint,
+            auth_token=flux_config.auth_token,
+            timeout_seconds=flux_config.timeout_seconds,
+            use_tls=flux_config.use_tls,
+        )
 
     raise ValueError(f"Unsupported snapshot runtime type: {runtime_type}")
 

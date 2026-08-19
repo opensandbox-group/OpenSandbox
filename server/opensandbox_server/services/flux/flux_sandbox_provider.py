@@ -65,6 +65,8 @@ class FluxSandboxProvider(WorkloadProvider):
         # the running event loop.
         self._channel = None
         self._stub = None
+        self._sync_channel = None
+        self._sync_stub = None
         # Metadata for optional bearer-token auth.
         self._metadata = ()
         if cfg.auth_token:
@@ -97,11 +99,35 @@ class FluxSandboxProvider(WorkloadProvider):
                 cfg.endpoint, cfg.use_tls,
             )
 
+    def _ensure_sync_channel(self):
+        """Lazily create a synchronous gRPC channel for use in ThreadPoolExecutor."""
+        if self._sync_stub is None:
+            cfg = self.flux_config
+            if cfg.use_tls:
+                self._sync_channel = grpc.secure_channel(cfg.endpoint, grpc.ssl_channel_credentials())
+            else:
+                self._sync_channel = grpc.insecure_channel(cfg.endpoint)
+            self._sync_stub = fluxsandbox_pb2_grpc.SandboxProviderServiceStub(self._sync_channel)
+            logger.info(
+                "FluxSandboxProvider sync gRPC channel created: endpoint=%s, tls=%s",
+                cfg.endpoint, cfg.use_tls,
+            )
+
     async def _call(self, method_name, request):
         """Invoke an async gRPC method with the configured timeout and auth metadata."""
         self._ensure_channel()
         method = getattr(self._stub, method_name)
         return await method(
+            request,
+            timeout=self.timeout_seconds,
+            metadata=self._metadata,
+        )
+
+    def _call_sync(self, method_name, request):
+        """Invoke a synchronous gRPC method with the configured timeout and auth metadata."""
+        self._ensure_sync_channel()
+        method = getattr(self._sync_stub, method_name)
+        return method(
             request,
             timeout=self.timeout_seconds,
             metadata=self._metadata,
@@ -219,6 +245,28 @@ class FluxSandboxProvider(WorkloadProvider):
                 workload["metadata"]["labels"][SANDBOX_ID_LABEL] = sandbox_id
         return workload
 
+    def get_workload_sync(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+        """Synchronous version of get_workload for use in ThreadPoolExecutor."""
+        req = fluxsandbox_pb2.GetSandboxRequest(
+            sandbox_id=sandbox_id,
+            namespace=namespace or "",
+        )
+        try:
+            resp = self._call_sync("GetSandbox", req)
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                return None
+            raise RuntimeError(f"flux get_sandbox failed: {e.details()}") from e
+
+        if not resp.found or resp.sandbox is None:
+            return None
+        workload = _proto_sandbox_to_dict(resp.sandbox)
+        if sandbox_id:
+            workload.setdefault("metadata", {}).setdefault("labels", {})
+            if not workload["metadata"]["labels"].get(SANDBOX_ID_LABEL):
+                workload["metadata"]["labels"][SANDBOX_ID_LABEL] = sandbox_id
+        return workload
+
     # ------------------------------------------------------------------
     # delete_workload
     # ------------------------------------------------------------------
@@ -235,6 +283,34 @@ class FluxSandboxProvider(WorkloadProvider):
                 logger.info("flux delete_sandbox: %s already gone", sandbox_id)
                 return
             raise RuntimeError(f"flux delete_sandbox failed: {e.details()}") from e
+
+    async def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
+        """Pause a running sandbox via flux-sandbox gRPC PauseSandbox.
+
+        Raises ValueError if the sandbox is not found.
+        Raises RuntimeError if the gRPC call fails.
+        """
+        req = fluxsandbox_pb2.PauseSandboxRequest(sandbox_id=sandbox_id)
+        try:
+            await self._call("PauseSandbox", req)
+        except grpc.aio.AioRpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                raise ValueError(f"Sandbox {sandbox_id} not found") from e
+            raise RuntimeError(f"Pause sandbox failed: {e.details()}") from e
+
+    async def resume_sandbox(self, sandbox_id: str, namespace: str) -> None:
+        """Resume a paused sandbox via flux-sandbox gRPC ResumeSandbox.
+
+        Raises ValueError if the sandbox is not found.
+        Raises RuntimeError if the gRPC call fails.
+        """
+        req = fluxsandbox_pb2.ResumeSandboxRequest(sandbox_id=sandbox_id)
+        try:
+            await self._call("ResumeSandbox", req)
+        except grpc.aio.AioRpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                raise ValueError(f"Sandbox {sandbox_id} not found") from e
+            raise RuntimeError(f"Resume sandbox failed: {e.details()}") from e
 
     # ------------------------------------------------------------------
     # list_workloads
@@ -391,14 +467,20 @@ class FluxSandboxProvider(WorkloadProvider):
 # State mapping: flux CR phase -> OpenSandbox generic state
 # ======================================================================
 _FLUX_PHASE_MAP: Dict[str, Dict[str, str]] = {
-    "Pending":     {"state": "Pending",    "reason": "CREATING",  "message": "Sandbox is being created"},
-    "":            {"state": "Pending",    "reason": "CREATING",  "message": "Sandbox is being created"},
-    "Bound":       {"state": "Allocated",  "reason": "IP_ASSIGNED", "message": "Sandbox slot is reserved"},
-    "Running":     {"state": "Running",    "reason": "RUNNING",   "message": "Sandbox is running"},
-    "Failed":      {"state": "Failed",     "reason": "FAILED",    "message": "Sandbox failed"},
-    "Lost":        {"state": "Failed",     "reason": "LOST",      "message": "Sandbox runtime is lost"},
-    "Terminating": {"state": "Terminated", "reason": "TERMINATING", "message": "Sandbox is terminating"},
-    "Deleted":     {"state": "Terminated", "reason": "DELETED",   "message": "Sandbox has been deleted"},
+    "Pending":       {"state": "Pending",    "reason": "CREATING",  "message": "Sandbox is being created"},
+    "":              {"state": "Pending",    "reason": "CREATING",  "message": "Sandbox is being created"},
+    "Bound":         {"state": "Allocated",  "reason": "IP_ASSIGNED", "message": "Sandbox slot is reserved"},
+    "Running":       {"state": "Running",    "reason": "RUNNING",   "message": "Sandbox is running"},
+    "Failed":        {"state": "Failed",     "reason": "FAILED",    "message": "Sandbox failed"},
+    "Lost":          {"state": "Failed",     "reason": "LOST",      "message": "Sandbox runtime is lost"},
+    "Terminating":   {"state": "Terminated", "reason": "TERMINATING", "message": "Sandbox is terminating"},
+    "Deleted":       {"state": "Terminated", "reason": "DELETED",   "message": "Sandbox has been deleted"},
+    "Pausing":       {"state": "Pending",    "reason": "PAUSING",   "message": "Sandbox is being paused"},
+    "Paused":        {"state": "Paused",     "reason": "PAUSED",    "message": "Sandbox is paused"},
+    "PauseFailed":   {"state": "Failed",     "reason": "PAUSE_FAILED", "message": "Sandbox pause failed"},
+    "Resuming":      {"state": "Pending",    "reason": "RESUMING",  "message": "Sandbox is being resumed"},
+    "ResumeFailed":  {"state": "Failed",     "reason": "RESUME_FAILED", "message": "Sandbox resume failed"},
+    "Snapshotting":  {"state": "Running",   "reason": "SNAPSHOTTING", "message": "Sandbox is being snapshotted"},
 }
 
 

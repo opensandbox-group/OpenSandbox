@@ -298,7 +298,7 @@ async def delete_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
-def pause_sandbox(
+async def pause_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
@@ -308,7 +308,8 @@ def pause_sandbox(
     Pauses a running sandbox while preserving its state.
     Poll GET /sandboxes/{sandboxId} to track state transition through Pausing and eventually Paused.
     """
-    sandbox_service.pause_sandbox(sandbox_id)
+    # Delegate to the service layer for pause orchestration
+    await sandbox_service.pause_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -336,7 +337,7 @@ def pause_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
-def resume_sandbox(
+async def resume_sandbox(
     sandbox_id: str,
     request: ResumeSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -349,10 +350,8 @@ def resume_sandbox(
     Other Failed sandboxes return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
-    if request is not None and request.timeout is not None:
-        sandbox_service.resume_sandbox_with_timeout(sandbox_id, request.timeout)
-    else:
-        sandbox_service.resume_sandbox(sandbox_id)
+    # Delegate to the service layer for resume orchestration
+    await sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -392,9 +391,9 @@ async def renew_sandbox_expiration(
     tags=["Snapshots"],
     response_model=Snapshot,
     response_model_exclude_none=True,
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_201_CREATED,
     responses={
-        202: {"description": "Snapshot creation accepted"},
+        201: {"description": "Snapshot created"},
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},

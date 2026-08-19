@@ -362,9 +362,12 @@ class SQLiteSnapshotRepository:
             self._datetime_to_str(record.updated_at),
         )
 
-    def _to_update_tuple(self, record: SnapshotRecord) -> tuple[object, ...]:
-        """Column values in UPDATE SET order (no leading id)."""
-        return self._to_db_tuple(record)[1:]
+    @staticmethod
+    def _restore_config_to_dict(config: SnapshotRestoreConfig) -> dict[str, str | None]:
+        return {
+            "image": config.image,
+            "team_id": config.team_id,
+        }
 
     @staticmethod
     def _datetime_to_str(value: datetime | None) -> str | None:
@@ -389,8 +392,10 @@ class SQLiteSnapshotRepository:
             namespace=row["namespace"],
             name=row["name"],
             description=row["description"],
-            mode=row["mode"],
-            restore_config=SnapshotRestoreConfig.from_dict(restore_config),
+            restore_config=SnapshotRestoreConfig(
+                image=restore_config.get("image"),
+                team_id=restore_config.get("team_id"),
+            ),
             status=SnapshotStatusRecord(
                 state=SnapshotState(row["state"]),
                 reason=row["reason"],

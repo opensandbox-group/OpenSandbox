@@ -1576,15 +1576,14 @@ class Snapshot(BaseModel):
         default=None,
         description="Optional human-readable snapshot name",
     )
-    mode: Literal["full", "rootfsOnly"] = Field(
-        default="full",
-        description=(
-            "Artifact class of the snapshot: 'full' is the runtime's most "
-            "complete capture (memory and process state on fast-sandbox; "
-            "filesystem-only on Docker and Kubernetes), 'rootfsOnly' is the "
-            "writable filesystem only. Snapshots created before this field "
-            "existed report 'full'."
-        ),
+    image: Optional[str] = Field(
+        None,
+        description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    team_id: Optional[str] = Field(
+        None,
+        alias="teamId",
+        description="E2B team ID associated with this snapshot",
     )
     status: SnapshotStatus = Field(
         ...,
