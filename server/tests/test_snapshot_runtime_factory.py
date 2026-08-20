@@ -64,3 +64,18 @@ def test_create_snapshot_runtime_requires_docker_client_for_docker() -> None:
 
     with pytest.raises(ValueError, match="docker_client is required"):
         create_snapshot_runtime(config)
+
+
+def test_create_snapshot_runtime_selects_flux_runtime() -> None:
+    from opensandbox_server.config import FluxSandboxRuntimeConfig
+
+    config = AppConfig(
+        runtime=RuntimeConfig(type="flux", execd_image="opensandbox/execd:test"),
+        flux_sandbox=FluxSandboxRuntimeConfig(endpoint="localhost:9091", timeout_seconds=5.0),
+    )
+
+    runtime = create_snapshot_runtime(config)
+
+    from opensandbox_server.services.flux.snapshot_runtime import FluxSnapshotRuntime
+
+    assert isinstance(runtime, FluxSnapshotRuntime)

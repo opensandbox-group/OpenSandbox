@@ -47,6 +47,7 @@ class SnapshotRestoreConfig:
     """
 
     image: str | None = None
+    team_id: str | None = None
 
 
 @dataclass(slots=True)

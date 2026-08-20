@@ -334,6 +334,11 @@ class FluxSandboxService(SandboxService, ExtensionService):
         )
         apply_access_renew_extend_seconds_to_mapping(context.annotations, request.extensions)
         apply_extensions_to_annotations(context.annotations, request.extensions)
+        # Inject team_id from snapshot restore into annotations so the scheduler
+        # can pass it as the team_id query param to TemplateManager.ResolveSnapshot.
+        team_id = (request.extensions or {}).get("e2b.dev/team-id")
+        if team_id:
+            context.annotations["e2b.dev/team-id"] = team_id
         t_context = time.perf_counter()
 
         # --- Create the backend workload via gRPC ---
@@ -449,6 +454,23 @@ class FluxSandboxService(SandboxService, ExtensionService):
             logger.error("Error getting sandbox %s: %s", sandbox_id, e)
             raise _build_k8s_api_error("get sandbox", e) from e
 
+    def get_sandbox_sync(self, sandbox_id: str) -> Sandbox:
+        """Synchronous version of get_sandbox for use in ThreadPoolExecutor contexts
+        (e.g. PersistedSnapshotService.create_snapshot). Uses a synchronous gRPC stub
+        instead of the async grpc.aio channel."""
+        try:
+            workload = self.workload_provider.get_workload_sync(
+                sandbox_id=sandbox_id, namespace=self.namespace
+            )
+            if not workload:
+                raise _build_sandbox_not_found_error(sandbox_id)
+            return _build_sandbox_from_workload(workload, self.workload_provider)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Error getting sandbox %s: %s", sandbox_id, e)
+            raise _build_k8s_api_error("get sandbox", e) from e
+
     # ------------------------------------------------------------------
     # list_sandboxes
     # ------------------------------------------------------------------
@@ -490,11 +512,11 @@ class FluxSandboxService(SandboxService, ExtensionService):
             raise _build_k8s_api_error("delete sandbox", e) from e
 
     # ------------------------------------------------------------------
-    # pause / resume (not supported by flux)
+    # pause / resume
     # ------------------------------------------------------------------
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    async def pause_sandbox(self, sandbox_id: str) -> None:
         try:
-            self.workload_provider.pause_sandbox(sandbox_id, self.namespace)
+            await self.workload_provider.pause_sandbox(sandbox_id, self.namespace)
         except NotImplementedError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -521,9 +543,9 @@ class FluxSandboxService(SandboxService, ExtensionService):
                 detail={"code": SandboxErrorCodes.K8S_API_ERROR, "message": f"Failed to pause sandbox: {e}"},
             )
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    async def resume_sandbox(self, sandbox_id: str) -> None:
         try:
-            self.workload_provider.resume_sandbox(sandbox_id, self.namespace)
+            await self.workload_provider.resume_sandbox(sandbox_id, self.namespace)
         except NotImplementedError:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

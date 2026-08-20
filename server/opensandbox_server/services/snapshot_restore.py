@@ -83,6 +83,13 @@ def resolve_sandbox_image_from_request(request: CreateSandboxRequest) -> CreateS
     request.snapshot_id = snapshot_id
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
+    # Inject team_id from the snapshot record into extensions so the flux
+    # service can add it to Pod annotations. The scheduler needs it as the
+    # team_id query parameter for TemplateManager.ResolveSnapshot.
+    if snapshot.restore_config.team_id:
+        if request.extensions is None:
+            request.extensions = {}
+        request.extensions["e2b.dev/team-id"] = snapshot.restore_config.team_id
     return request
 
 

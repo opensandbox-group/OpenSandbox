@@ -115,7 +115,12 @@ class PersistedSnapshotService(SnapshotService):
             self.recover_unfinished_snapshots()
 
     def create_snapshot(self, sandbox_id: str, request: CreateSnapshotRequest) -> Snapshot:
-        sandbox = self._sandbox_service.get_sandbox(sandbox_id)
+        # FluxSandboxService.get_sandbox is async; use get_sandbox_sync if available
+        # (for use in sync ThreadPoolExecutor contexts).
+        if hasattr(self._sandbox_service, 'get_sandbox_sync'):
+            sandbox = self._sandbox_service.get_sandbox_sync(sandbox_id)
+        else:
+            sandbox = self._sandbox_service.get_sandbox(sandbox_id)
         self._ensure_source_sandbox_running(sandbox)
 
         if not self._snapshot_runtime.supports_create_snapshot():
@@ -143,12 +148,41 @@ class PersistedSnapshotService(SnapshotService):
             updated_at=now,
         )
         self._snapshot_repository.create(record)
-        future = self._snapshot_executor.submit(
-            self._create_snapshot_worker,
-            record,
-        )
-        future.add_done_callback(self._log_worker_failure)
-        return self._to_snapshot_response(record)
+
+        # Create the snapshot synchronously so the response carries the final
+        # state and image (the runtime returns a terminal SnapshotRuntimeStatus).
+        try:
+            runtime_status = self._snapshot_runtime.create_snapshot(
+                record.id,
+                record.source_sandbox_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "Failed to create snapshot %s from sandbox %s: %s",
+                record.id,
+                record.source_sandbox_id,
+                exc,
+            )
+            runtime_status = SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_failed",
+                message=str(exc),
+            )
+
+        if runtime_status is None:
+            runtime_status = SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_missing_result",
+                message="Snapshot runtime did not return a final status.",
+            )
+
+        self._complete_snapshot(record, runtime_status)
+
+        # Re-read the record to return the persisted final state with image.
+        final_record = self._snapshot_repository.get(record.id)
+        if final_record is None:
+            final_record = record
+        return self._to_snapshot_response(final_record)
 
     def list_snapshots(self, request: ListSnapshotsRequest) -> ListSnapshotsResponse:
         pagination = request.pagination or self._default_pagination()
@@ -210,9 +244,16 @@ class PersistedSnapshotService(SnapshotService):
             if record is None:
                 return
 
+        # team_id is an E2B/flux-specific parameter; only the FluxSnapshotRuntime
+        # accepts it. Docker/K8s runtimes keep the original delete_snapshot
+        # signature and would raise TypeError if team_id were passed. We
+        # conditionally pass it via kwargs only when it is set.
+        kwargs = {"image": record.restore_config.image}
+        if record.restore_config.team_id:
+            kwargs["team_id"] = record.restore_config.team_id
         self._snapshot_runtime.delete_snapshot(
             snapshot_id,
-            image=record.restore_config.image,
+            **kwargs,
         )
         self._snapshot_repository.delete(snapshot_id)
 
@@ -432,7 +473,7 @@ class PersistedSnapshotService(SnapshotService):
                 source_sandbox_id=record.source_sandbox_id,
                 name=record.name,
                 description=record.description,
-                restore_config=SnapshotRestoreConfig(image=runtime_status.image),
+                restore_config=SnapshotRestoreConfig(image=runtime_status.image, team_id=runtime_status.team_id),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.READY,
                     reason=runtime_status.reason,
@@ -509,6 +550,8 @@ class PersistedSnapshotService(SnapshotService):
             id=record.id,
             sandboxId=record.source_sandbox_id,
             name=record.name,
+            image=record.restore_config.image,
+            teamId=record.restore_config.team_id,
             status=SnapshotStatus(
                 state=record.status.state.value,
                 reason=record.status.reason,

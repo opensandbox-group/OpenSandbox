@@ -278,6 +278,7 @@ class SQLiteSnapshotRepository:
     def _restore_config_to_dict(config: SnapshotRestoreConfig) -> dict[str, str | None]:
         return {
             "image": config.image,
+            "team_id": config.team_id,
         }
 
     @staticmethod
@@ -294,6 +295,7 @@ class SQLiteSnapshotRepository:
             description=row["description"],
             restore_config=SnapshotRestoreConfig(
                 image=restore_config.get("image"),
+                team_id=restore_config.get("team_id"),
             ),
             status=SnapshotStatusRecord(
                 state=SnapshotState(row["state"]),
