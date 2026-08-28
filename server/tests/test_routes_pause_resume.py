@@ -16,6 +16,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 
 
 def test_pause_route_calls_service_and_returns_202(
@@ -30,7 +31,7 @@ def test_pause_route_calls_service_and_returns_202(
         def pause_sandbox(sandbox_id: str) -> None:
             calls.append(sandbox_id)
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post("/v1/sandboxes/sbx-001/pause", headers=auth_headers)
 
@@ -50,7 +51,7 @@ def test_resume_route_calls_service_and_returns_202(
         def resume_sandbox(sandbox_id: str) -> None:
             calls.append(sandbox_id)
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post("/v1/sandboxes/sbx-001/resume", headers=auth_headers)
 
@@ -71,7 +72,7 @@ def test_pause_route_propagates_service_http_error(
                 detail={"code": "SANDBOX_NOT_FOUND", "message": f"Sandbox {sandbox_id} not found"},
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post("/v1/sandboxes/missing/pause", headers=auth_headers)
 

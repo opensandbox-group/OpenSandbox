@@ -19,6 +19,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import ImageSpec, Sandbox, SandboxStatus
 from opensandbox_server.services.sandbox_service import SandboxService
 
@@ -72,13 +73,7 @@ class TestPatchMetadataRoute:
                 assert patch == {"project": "new-project", "version": "2.0"}
                 return sandbox
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
-        recorded: list = []
-
-        def _record(background_tasks, patched):  # type: ignore[no-untyped-def]
-            recorded.append(patched)
-
-        monkeypatch.setattr(lifecycle, "schedule_lifecycle_history_metadata", _record)
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/sbx-001/metadata",
@@ -97,7 +92,7 @@ class TestPatchMetadataRoute:
                 assert patch == {"deprecated-key": None}
                 return sandbox
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/sbx-001/metadata",
@@ -115,7 +110,7 @@ class TestPatchMetadataRoute:
                 assert patch == {"project": "new", "team": None, "env": "production"}
                 return sandbox
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/sbx-001/metadata",
@@ -133,7 +128,7 @@ class TestPatchMetadataRoute:
                 assert patch == {}
                 return sandbox
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/sbx-001/metadata",
@@ -151,7 +146,7 @@ class TestPatchMetadataRoute:
                     detail={"code": "SANDBOX_NOT_FOUND", "message": f"Sandbox {sandbox_id} not found"},
                 )
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/missing-id/metadata",
@@ -172,7 +167,7 @@ class TestPatchMetadataRoute:
                     },
                 )
 
-        monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+        monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
         resp = client.patch(
             "/v1/sandboxes/sbx-001/metadata",
