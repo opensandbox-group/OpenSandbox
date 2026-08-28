@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import CreateSandboxResponse, SandboxStatus
 
 
@@ -42,7 +43,7 @@ def test_create_sandbox_returns_202_and_service_payload(
                 entrypoint=["python", "-c", "print('Hello from sandbox')"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -80,7 +81,7 @@ def test_create_sandbox_manual_cleanup_omits_none_fields(
                 entrypoint=["python", "-c", "print('Hello from sandbox')"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     sample_sandbox_request.pop("timeout", None)
 
     response = client.post(
@@ -132,7 +133,7 @@ def test_create_sandbox_accepts_snapshot_id_without_entrypoint(
                 entrypoint=None,
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -169,7 +170,7 @@ def test_create_sandbox_accepts_snapshot_id_with_entrypoint(
                 entrypoint=["python", "app.py"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -198,7 +199,7 @@ def test_delete_sandbox_returns_204_and_calls_service(
         def delete_sandbox(sandbox_id: str) -> None:
             calls.append(sandbox_id)
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.delete("/v1/sandboxes/sbx-001", headers=auth_headers)
 

@@ -22,6 +22,7 @@ from websockets.typing import Origin
 
 import opensandbox_server.api.proxy as proxy_api
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import Endpoint
 from opensandbox_server.middleware.auth import SANDBOX_API_KEY_HEADER
 from opensandbox_server.services.constants import OPEN_SANDBOX_EGRESS_AUTH_HEADER, OPEN_SANDBOX_INGRESS_HEADER
@@ -148,7 +149,7 @@ def test_proxy_forwards_filtered_headers_and_query(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
@@ -214,7 +215,7 @@ def test_proxy_root_path_forwards_endpoint_headers_and_query(
                 headers={OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-44772"},
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(chunks=[b"root-ok"])
@@ -257,7 +258,7 @@ def test_proxy_does_not_auto_inject_secure_access_header(
                 },
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(chunks=[b"root-ok"])
@@ -296,7 +297,7 @@ def test_proxy_forwards_client_supplied_secure_access_header(
                 },
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(chunks=[b"root-ok"])
@@ -336,7 +337,7 @@ def test_proxy_forwards_get_request_with_query_params(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
@@ -375,7 +376,7 @@ def test_proxy_forwards_delete_request_with_body(
         def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
@@ -409,7 +410,7 @@ def test_proxy_filters_response_hop_by_hop_headers(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
@@ -450,7 +451,7 @@ def test_proxy_streams_raw_body_for_content_encoded_response(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService)
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService))
 
     decoded_body = b"<html>vnc</html>"
     encoded_body = gzip.compress(decoded_body)
@@ -489,7 +490,7 @@ def test_proxy_rejects_websocket_upgrade(
         def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     _set_http_client(client, _FakeAsyncClient())
 
     response = client.get(
@@ -511,7 +512,7 @@ def test_proxy_rejects_websocket_upgrade_for_post_and_mixed_case_header(
         def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     _set_http_client(client, _FakeAsyncClient())
 
     response = client.post(
@@ -540,7 +541,7 @@ def test_proxy_websocket_relays_messages_and_forwards_safe_headers(
                 headers={OPEN_SANDBOX_INGRESS_HEADER: "sbx-123-44772"},
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     backend = _FakeBackendWebSocket()
     connector = _FakeWebSocketConnector(backend)
     monkeypatch.setattr(proxy_api.websockets, "connect", connector)
@@ -586,7 +587,7 @@ def test_proxy_maps_connect_error_to_502(
         def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     fake_client = _FakeAsyncClient()
     fake_client.raise_connect_error = True
     _set_http_client(client, fake_client)
@@ -610,7 +611,7 @@ def test_proxy_maps_unexpected_error_to_500(
         def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     fake_client = _FakeAsyncClient()
     fake_client.raise_generic_error = True
     _set_http_client(client, fake_client)
@@ -639,7 +640,7 @@ def test_proxy_forwards_18080_without_server_side_egress_auth_check(
                 headers={OPEN_SANDBOX_EGRESS_AUTH_HEADER: "endpoint-token"},
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
         status_code=401,
@@ -673,7 +674,7 @@ def test_proxy_forwards_egress_auth_header_for_18080(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:18080")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(
@@ -706,7 +707,7 @@ def test_proxy_active_credential_vault_returns_sidecar_forbidden(
             assert resolve_internal is True
             return Endpoint(endpoint="10.57.1.91:18080")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     fake_client = _FakeAsyncClient()
     fake_client.response = _FakeStreamingResponse(

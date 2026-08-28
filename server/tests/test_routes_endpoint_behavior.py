@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import Endpoint
 
 
@@ -33,7 +34,7 @@ def test_get_endpoint_returns_service_result(
             calls.append((sandbox_id, port))
             return Endpoint(endpoint="10.57.1.91:40109/proxy/44772")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
@@ -55,7 +56,7 @@ def test_get_endpoint_use_server_proxy_rewrites_url(
         def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109/proxy/44772")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
@@ -77,7 +78,7 @@ def test_get_endpoint_use_server_proxy_prefers_server_eip(
         def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
             return Endpoint(endpoint="10.57.1.91:40109/proxy/44772")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     monkeypatch.setattr(
         lifecycle,
         "get_config",
@@ -107,7 +108,7 @@ def test_get_endpoint_rejects_server_proxy_with_expires(
         def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
             raise AssertionError("signed endpoint resolution should not run")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
@@ -146,7 +147,7 @@ def test_get_endpoint_passes_expires_to_service(
             captured.update({"sandbox_id": sandbox_id, "port": port, **kwargs})
             return Endpoint(endpoint="sandbox.example.com")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
@@ -171,7 +172,7 @@ def test_get_endpoint_unsigned_when_expires_omitted(
             captured.update(kwargs)
             return Endpoint(endpoint="sandbox.example.com")
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
