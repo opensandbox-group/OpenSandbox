@@ -18,6 +18,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import ImageSpec, Sandbox, SandboxStatus
 
 
@@ -42,7 +43,7 @@ def test_get_sandbox_returns_service_payload(
                 createdAt=now,
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get("/v1/sandboxes/sbx-001", headers=auth_headers)
 
@@ -69,7 +70,7 @@ def test_get_sandbox_propagates_not_found(
                 },
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get("/v1/sandboxes/missing", headers=auth_headers)
 
@@ -100,7 +101,7 @@ def test_get_sandbox_omits_none_fields(
                 createdAt=now,
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get("/v1/sandboxes/sbx-manual", headers=auth_headers)
 

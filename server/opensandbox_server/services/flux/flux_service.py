@@ -61,8 +61,8 @@ from opensandbox_server.services.signing import (
     encode_expires_b36,
 )
 from opensandbox_server.services.k8s.workload_access import (
-    _delete_workload_or_404,
     _get_workload_or_404,
+    _delete_workload_or_404_async,
 )
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.validators import (
@@ -501,7 +501,7 @@ class FluxSandboxService(SandboxService, ExtensionService):
     async def delete_sandbox(self, sandbox_id: str) -> None:
         """Delete a sandbox by ID. Raises 404 if not found."""
         try:
-            await _delete_workload_or_404(
+            await _delete_workload_or_404_async(
                 self.workload_provider, self.namespace, sandbox_id
             )
             logger.info("Deleted flux sandbox: %s", sandbox_id)

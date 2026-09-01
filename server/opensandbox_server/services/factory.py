@@ -23,6 +23,7 @@ import logging
 from typing import Optional
 
 from opensandbox_server.config import AppConfig, get_config
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.flux import FluxSandboxService
 from opensandbox_server.services.k8s import KubernetesSandboxService
@@ -71,4 +72,13 @@ def create_sandbox_service(
         )
 
     implementation_class = implementations[selected_type]
-    return implementation_class(config=active_config)
+    service = implementation_class(config=active_config)
+
+    # Flux implements the awaited lifecycle surface natively (grpc.aio).
+    # Docker/K8s are still synchronous; wrap them so the async API layer
+    # (lifecycle/proxy/renew_intent) can uniformly `await` the service.
+    if selected_type in ("docker", "kubernetes"):
+        service = AsyncSandboxServiceAdapter(service)
+        logger.info("Wrapped %s service in AsyncSandboxServiceAdapter", selected_type)
+
+    return service

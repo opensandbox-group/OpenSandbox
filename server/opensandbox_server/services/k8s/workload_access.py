@@ -36,11 +36,36 @@ def _get_workload_or_404(
     return workload
 
 
-async def _delete_workload_or_404(
+def _delete_workload_or_404(
     workload_provider: Any,
     namespace: str,
     sandbox_id: str,
 ) -> None:
+    """Delete a workload via a *synchronous* provider (K8s providers).
+
+    Reverted to sync: KubernetesSandboxService.delete_sandbox calls this
+    without await, so the async version silently leaked the returned
+    coroutine — the delete "succeeded" but the workload was never removed
+    (and the 404 branch / PVC cleanup never ran).
+    """
+    try:
+        workload_provider.delete_workload(
+            sandbox_id=sandbox_id,
+            namespace=namespace,
+        )
+    except Exception as exc:
+        if _is_not_found_error(exc):
+            raise _build_sandbox_not_found_error(sandbox_id) from exc
+        raise
+
+
+async def _delete_workload_or_404_async(
+    workload_provider: Any,
+    namespace: str,
+    sandbox_id: str,
+) -> None:
+    """Async variant for providers whose delete_workload is a coroutine
+    (FluxSandboxService via grpc.aio)."""
     try:
         await workload_provider.delete_workload(
             sandbox_id=sandbox_id,

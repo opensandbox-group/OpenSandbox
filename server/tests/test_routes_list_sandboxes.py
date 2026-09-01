@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import (
     ImageSpec,
     ListSandboxesResponse,
@@ -61,7 +62,7 @@ def test_list_sandboxes_parses_filters_and_pagination(
                 ),
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes",
@@ -122,7 +123,7 @@ def test_list_sandboxes_keeps_blank_metadata_values(
                 ),
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get(
         "/v1/sandboxes",
@@ -165,7 +166,7 @@ def test_list_sandboxes_omits_none_fields(
                 ),
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.get("/v1/sandboxes", headers=auth_headers)
 
@@ -239,7 +240,7 @@ def test_list_sandboxes_runs_in_threadpool_for_concurrency(
                 ),
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", SlowService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(SlowService()))
 
     def call() -> int:
         return client.get("/v1/sandboxes", headers=auth_headers).status_code
