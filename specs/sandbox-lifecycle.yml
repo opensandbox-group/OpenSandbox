@@ -500,13 +500,12 @@ paths:
                 value:
                   name: checkpoint-before-import
       responses:
-        '202':
+        '201':
           description: |
-            Snapshot creation accepted.
+            Snapshot created.
 
-            The returned snapshot includes `status.state: "Creating"`.
-            Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-            transitions to `Ready` or `Failed`.
+            The returned snapshot includes the final `status.state` ("Ready" or "Failed")
+            and, when ready, the `image` reference for restoring sandboxes.
           content:
             application/json:
               schema:
@@ -902,6 +901,14 @@ components:
         name:
           type: string
           description: Optional human-readable snapshot name
+
+        image:
+          type: string
+          description: Snapshot image reference for restoring a sandbox from this snapshot
+
+        teamId:
+          type: string
+          description: E2B team ID associated with this snapshot
 
         status:
           $ref: '#/components/schemas/SnapshotStatus'

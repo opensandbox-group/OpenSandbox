@@ -117,11 +117,11 @@ class Sandbox:
         self,
         sandbox_id: str,
         sandbox_service: Sandboxes,
-        filesystem_service: Filesystem,
-        command_service: Commands,
-        health_service: Health,
-        metrics_service: Metrics,
-        egress_service: Egress,
+        filesystem_service: Filesystem | None,
+        command_service: Commands | None,
+        health_service: Health | None,
+        metrics_service: Metrics | None,
+        egress_service: Egress | None,
         connection_config: ConnectionConfig,
         diagnostics_service: Diagnostics | None = None,
         isolated_service: IsolationService | None = None,
@@ -160,6 +160,10 @@ class Sandbox:
 
         Allows writing, reading, listing, and deleting files and directories.
         """
+        if self._filesystem_service is None:
+            raise SandboxException(
+                "files not available for snapshot-restored sandboxes (no execd)"
+            )
         return self._filesystem_service
 
     @property
@@ -169,6 +173,10 @@ class Sandbox:
 
         Allows running shell commands, capturing output, and managing processes.
         """
+        if self._command_service is None:
+            raise SandboxException(
+                "commands not available for snapshot-restored sandboxes (no execd)"
+            )
         return self._command_service
 
     @property
@@ -178,6 +186,10 @@ class Sandbox:
 
         Allows retrieving resource usage statistics (CPU, memory) and other performance metrics.
         """
+        if self._metrics_service is None:
+            raise SandboxException(
+                "metrics not available for snapshot-restored sandboxes (no execd)"
+            )
         return self._metrics_service
 
     @property
@@ -185,6 +197,10 @@ class Sandbox:
         """
         Provides access to sandbox-scoped Credential Vault operations.
         """
+        if self._egress_service is None:
+            raise SandboxException(
+                "credential_vault not available for snapshot-restored sandboxes (no egress)"
+            )
         return self._egress_service
 
     @property
@@ -405,6 +421,8 @@ class Sandbox:
 
     async def _ping(self) -> bool:
         """Check if the sandbox is alive."""
+        if self._health_service is None:
+            return False
         try:
             return await self._health_service.ping(self.id)
         except Exception:
@@ -586,30 +604,40 @@ class Sandbox:
             )
             sandbox_id = response.id
 
-            execd_endpoint = await sandbox_service.get_sandbox_endpoint(
-                response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
-            )
-            egress_endpoint = await sandbox_service.get_sandbox_endpoint(
-                response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-            )
+            is_snapshot_restore = snapshot_id is not None
+            if not is_snapshot_restore:
+                execd_endpoint = await sandbox_service.get_sandbox_endpoint(
+                    response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
+                )
+                egress_endpoint = await sandbox_service.get_sandbox_endpoint(
+                    response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                )
+            else:
+                execd_endpoint = None
+                egress_endpoint = None
 
             sandbox = cls(
                 sandbox_id=response.id,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
-                egress_service=factory.create_egress_service(egress_endpoint),
+                filesystem_service=factory.create_filesystem_service(execd_endpoint) if execd_endpoint else None,
+                command_service=factory.create_command_service(execd_endpoint) if execd_endpoint else None,
+                health_service=factory.create_health_service(execd_endpoint) if execd_endpoint else None,
+                metrics_service=factory.create_metrics_service(execd_endpoint) if execd_endpoint else None,
+                egress_service=factory.create_egress_service(egress_endpoint) if egress_endpoint else None,
                 diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(execd_endpoint),
+                isolated_service=factory.create_isolated_session_service(execd_endpoint) if execd_endpoint else None,
                 connection_config=config,
                 custom_health_check=health_check,
             )
 
-            if not skip_health_check:
+            if not is_snapshot_restore and not skip_health_check:
                 await sandbox.check_ready(ready_timeout, health_check_polling_interval)
                 logger.info("Sandbox %s is ready", sandbox.id)
+            elif is_snapshot_restore:
+                logger.info(
+                    "Sandbox %s created from snapshot (execd services skipped, no health check)",
+                    sandbox.id,
+                )
             else:
                 logger.info(
                     "Sandbox %s created (skip_health_check=true, sandbox may not be ready yet)",

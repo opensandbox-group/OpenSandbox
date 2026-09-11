@@ -522,10 +522,20 @@ class SandboxModelConverter:
         if isinstance(name, Unset):
             name = None
 
+        image = api_snapshot.image
+        if isinstance(image, Unset):
+            image = None
+
+        team_id = api_snapshot.team_id
+        if isinstance(team_id, Unset):
+            team_id = None
+
         return SnapshotInfo(
             id=api_snapshot.id,
             sandbox_id=api_snapshot.sandbox_id,
             name=name,
+            image=image,
+            team_id=team_id,
             status=SnapshotStatus(
                 state=api_snapshot.status.state,
                 reason=reason,
