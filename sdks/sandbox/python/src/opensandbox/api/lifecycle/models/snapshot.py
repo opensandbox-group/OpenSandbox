@@ -42,6 +42,8 @@ class Snapshot:
         status (SnapshotStatus): Detailed snapshot status information with lifecycle state and transition details.
         created_at (datetime.datetime): Snapshot creation timestamp
         name (str | Unset): Optional human-readable snapshot name
+        image (str | Unset): Snapshot image reference for restoring a sandbox from this snapshot
+        team_id (str | Unset): E2B team ID associated with this snapshot
     """
 
     id: str
@@ -49,6 +51,8 @@ class Snapshot:
     status: SnapshotStatus
     created_at: datetime.datetime
     name: str | Unset = UNSET
+    image: str | Unset = UNSET
+    team_id: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         id = self.id
@@ -60,6 +64,10 @@ class Snapshot:
         created_at = self.created_at.isoformat()
 
         name = self.name
+
+        image = self.image
+
+        team_id = self.team_id
 
         field_dict: dict[str, Any] = {}
 
@@ -73,6 +81,10 @@ class Snapshot:
         )
         if name is not UNSET:
             field_dict["name"] = name
+        if image is not UNSET:
+            field_dict["image"] = image
+        if team_id is not UNSET:
+            field_dict["teamId"] = team_id
 
         return field_dict
 
@@ -91,12 +103,18 @@ class Snapshot:
 
         name = d.pop("name", UNSET)
 
+        image = d.pop("image", UNSET)
+
+        team_id = d.pop("teamId", UNSET)
+
         snapshot = cls(
             id=id,
             sandbox_id=sandbox_id,
             status=status,
             created_at=created_at,
             name=name,
+            image=image,
+            team_id=team_id,
         )
 
         return snapshot

@@ -605,6 +605,14 @@ class SnapshotInfo(BaseModel):
         alias="sandbox_id",
     )
     name: str | None = Field(default=None, description="Optional snapshot name")
+    image: str | None = Field(
+        default=None,
+        description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    team_id: str | None = Field(
+        default=None,
+        description="E2B team ID associated with this snapshot",
+    )
     status: SnapshotStatus = Field(description="Current status of the snapshot")
     created_at: datetime = Field(description="Creation timestamp", alias="created_at")
 

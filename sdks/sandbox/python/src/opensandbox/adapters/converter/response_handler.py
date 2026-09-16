@@ -135,6 +135,10 @@ def handle_api_error(response_obj: Any, operation_name: str = "API call") -> Non
                     code=str(parsed_code),
                     message=str(parsed_message or ""),
                 )
+        else:
+            content = getattr(response_obj, "content", None)
+            if content:
+                error_message = f"{operation_name} failed: HTTP {status_code} ({content.decode('utf-8', errors='replace')[:500]})"
 
         raise SandboxApiException(
             message=error_message,
