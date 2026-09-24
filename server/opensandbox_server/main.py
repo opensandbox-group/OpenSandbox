@@ -25,7 +25,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -52,6 +52,7 @@ from opensandbox_server.services.runtime_resolver import (  # noqa: E402
 )
 
 logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -122,7 +123,7 @@ app = FastAPI(
     title="OpenSandbox Lifecycle API",
     version="0.1.0",
     description="The Sandbox Lifecycle API coordinates how untrusted workloads are created, "
-                "executed, paused, resumed, and finally disposed.",
+    "executed, paused, resumed, and finally disposed.",
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
@@ -183,6 +184,33 @@ async def sandbox_http_exception_handler(request: Request, exc: HTTPException):
         status_code=exc.status_code,
         content=content,
         headers=exc.headers,
+    )
+
+
+@app.exception_handler(RuntimeError)
+async def runtime_error_exception_handler(request: Request, exc: RuntimeError) -> JSONResponse:
+    """
+    Convert unhandled provider RuntimeErrors into the standard error schema.
+
+    Runtime backends (flux/k8s/docker) signal provisioning failures -- e.g.
+    template resource drift, unknown template, failed template build, backend
+    gRPC errors -- by raising RuntimeError. Without this handler those would
+    propagate to FastAPI's default 500 path, which replies with a bare
+    ``text/plain`` body and hides the cause from SDK callers. Log the full
+    traceback for operators, then return the standard ``ErrorResponse`` JSON
+    with the message preserved.
+    """
+    logger.error(
+        "Unhandled RuntimeError on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc,
+        exc_info=True,
+    )
+    content = _normalize_error_detail(str(exc))
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=content,
     )
 
 
