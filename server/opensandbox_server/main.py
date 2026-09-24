@@ -20,8 +20,8 @@ from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 import httpx
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -171,50 +171,6 @@ from opensandbox_server.services.runtime_resolver import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
-class _DateHeaderFastAPI(FastAPI):
-    """Keep Date handling outside Starlette's server error middleware."""
-
-    def build_middleware_stack(self) -> ASGIApp:
-        return DateHeaderMiddleware(super().build_middleware_stack())
-
-
-async def _shutdown_lifespan_resources(app: FastAPI) -> None:
-    """Tear down background workers, services, repositories, and HTTP clients safely."""
-    from opensandbox_server.api.templates import close_template_service  # noqa: E402
-
-    async def _run_step(label: str, fn: Callable[[], Any]) -> None:
-        try:
-            res = fn()
-            if inspect.isawaitable(res):
-                await res
-        except Exception:
-            logger.exception(f"Lifespan shutdown step failed: {label}")
-
-    idle_sweeper = getattr(app.state, "idle_pause_sweeper", None)
-    if idle_sweeper is not None:
-        await _run_step("idle_pause_sweeper.stop", idle_sweeper.stop)
-    consumer = getattr(app.state, "renew_intent_consumer", None)
-    if consumer is not None:
-        await _run_step("renew_intent_consumer.stop", consumer.stop)
-    await _run_step("shutdown_otel_tracing", shutdown_otel_tracing)
-    await _run_step("shutdown_otel_metrics", shutdown_otel_metrics)
-    aclose = getattr(sandbox_service, "aclose", None)
-    if inspect.iscoroutinefunction(aclose):
-        await _run_step("sandbox_service.aclose", aclose)
-    else:
-        await _run_step("sandbox_service.close", sandbox_service.close)
-    await _run_step("snapshot_service.close", snapshot_service.close)
-    await _run_step("close_snapshot_repository", close_snapshot_repository)
-    await _run_step("drain_lifecycle_history_renewals", drain_lifecycle_history_renewals)
-    await _run_step("close_lifecycle_history_repository", close_lifecycle_history_repository)
-    await _run_step("close_template_service", close_template_service)
-    if tenant_provider is not None:
-        await _run_step("tenant_provider.close", tenant_provider.close)
-    http_client = getattr(app.state, "http_client", None)
-    if http_client is not None:
-        await _run_step("http_client.aclose", http_client.aclose)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if tenant_provider is None:
@@ -327,7 +283,7 @@ app = _DateHeaderFastAPI(
     title="OpenSandbox Lifecycle API",
     version=API_CONTRACT_VERSION,
     description="The Sandbox Lifecycle API coordinates how untrusted workloads are created, "
-                "executed, paused, resumed, and finally disposed.",
+    "executed, paused, resumed, and finally disposed.",
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
@@ -456,77 +412,31 @@ async def sandbox_http_exception_handler(request: Request, exc: StarletteHTTPExc
     )
 
 
-def _format_validation_error(error: dict[str, Any]) -> str:
-    """Render one pydantic error as ``body.items[0].name: <msg>``."""
-    loc = tuple(error.get("loc", ()))
-    if error.get("type") == "json_invalid":
-        # The trailing int is a character offset into the body, not a list index.
-        loc = loc[:1]
-    location = ""
-    for part in loc:
-        if isinstance(part, int):
-            location += f"[{part}]"
-        else:
-            location += f".{part}" if location else str(part)
-    message = error.get("msg") or "Invalid value"
-    return f"{location}: {message}" if location else message
-
-
-@app.exception_handler(RequestValidationError)
-async def request_validation_exception_handler(
-    request: Request, exc: RequestValidationError
-):
+@app.exception_handler(RuntimeError)
+async def runtime_error_exception_handler(request: Request, exc: RuntimeError) -> JSONResponse:
     """
-    Return validation errors as the spec's 400 ErrorResponse.
+    Convert unhandled provider RuntimeErrors into the standard error schema.
 
-    Only each error's location and message are used: pydantic v2 error entries
-    also carry ``input`` (the whole submitted object) and ``ctx``, which on
-    Credential Vault bodies would echo write-only credential values back to the
-    caller (and any intermediate logging).
+    Runtime backends (flux/k8s/docker) signal provisioning failures -- e.g.
+    template resource drift, unknown template, failed template build, backend
+    gRPC errors -- by raising RuntimeError. Without this handler those would
+    propagate to FastAPI's default 500 path, which replies with a bare
+    ``text/plain`` body and hides the cause from SDK callers. Log the full
+    traceback for operators, then return the standard ``ErrorResponse`` JSON
+    with the message preserved.
     """
-    message = "; ".join(_format_validation_error(error) for error in exc.errors())
-    return JSONResponse(
-        status_code=400,
-        content={
-            "code": SandboxErrorCodes.INVALID_PARAMETER,
-            "message": message or "The request was invalid or malformed.",
-        },
+    logger.error(
+        "Unhandled RuntimeError on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc,
+        exc_info=True,
     )
-
-
-_build_openapi = app.openapi
-
-
-def _openapi_without_validation_422() -> dict[str, Any]:
-    """
-    Document request validation failures as 400 ErrorResponse, as returned at runtime.
-
-    FastAPI adds a 422 HTTPValidationError response to every operation that has
-    parameters or a body; the handler above never sends it.
-    """
-    if app.openapi_schema is not None:
-        return app.openapi_schema
-    schema = _build_openapi()
-    for path_item in schema.get("paths", {}).values():
-        for operation in path_item.values():
-            responses = operation.get("responses", {})
-            # Transparent proxy routes already cover every status with "default".
-            if responses.pop("422", None) is not None and "default" not in responses:
-                # Routes that declare their own 400 usually give only a description.
-                bad_request = responses.setdefault(
-                    "400", {"description": "The request was invalid or malformed"}
-                )
-                bad_request.setdefault(
-                    "content",
-                    {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
-                )
-    schemas = schema.get("components", {}).get("schemas", {})
-    schemas.pop("HTTPValidationError", None)
-    schemas.pop("ValidationError", None)
-    return schema
-
-
-app.openapi = _openapi_without_validation_422  # type: ignore[method-assign]
+    content = _normalize_error_detail(str(exc))
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=content,
+    )
 
 
 @app.get("/health")
