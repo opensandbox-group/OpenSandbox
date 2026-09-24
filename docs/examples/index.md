@@ -39,15 +39,13 @@ Ready-to-run examples demonstrating SDK workflows, coding agents, browser/deskto
 
 | Example | Description |
 |---------|-------------|
-| [Code Interpreter](/examples/code-interpreter) | Multi-language Jupyter execution via the Code Interpreter SDK (local & K8s Pool) |
-| [Scheduled Client Pool](/examples/client-pool-schedule) | Time-of-day idle capacity scaling with Go `SandboxPool.Resize` |
-| [AIO Sandbox](/examples/aio-sandbox) | Run and connect to `agent-infra/sandbox` via custom port resolution |
-| [Agent Sandbox](/examples/agent-sandbox) | Kubernetes `kubernetes-sigs/agent-sandbox` (`v1beta1`) workload provider |
-| [Agentgateway Egress](/examples/agentgateway-egress) | Centralized outbound control with `agentgateway` and Egress Forward Mode |
-| [AKS + Kata](/examples/aks-kata) | Azure AKS deployment combining Kata VMs, Ingress Secure Access, Egress, and Credential Vault |
-| [ACK + PeerPods](/examples/ack-peerpods) | Confidential Containers Intel TDX PodVMs (`kata-remote`) on Alibaba Cloud ACK |
-| [Windows](/examples/windows) | Windows 11 guest VM inside OpenSandbox via KVM/QEMU (`dockur/windows`) |
-| [Harbor Evaluation](/examples/harbor-evaluation) | Run Harbor agent benchmarks with one isolated sandbox per trial |
+| [Code Interpreter](/examples/code-interpreter) | End-to-end Code Interpreter SDK workflow |
+| [AIO Sandbox](/examples/aio-sandbox) | All-in-One sandbox setup |
+| [Agent Sandbox](/examples/agent-sandbox) | Kubernetes agent-sandbox integration |
+| [AKS + Kata](/examples/aks-kata) | AKS deployment with Kata VM isolation, ingress, egress, and Credential Vault |
+| [Windows](/examples/windows) | Windows sandbox via KVM/QEMU |
+| [RL Training](/examples/rl-training) | DQN CartPole reinforcement learning |
+| [Flux-sandbox E2B](/examples/flux-sandbox-e2b) | E2B-mode sandbox: control plane via SDK, exec/files over envd's Connect RPC |
 
 ## Storage
 
