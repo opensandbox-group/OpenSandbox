@@ -207,6 +207,7 @@ export default defineConfig({
             { text: "Agent Sandbox", link: "/examples/agent-sandbox" },
             { text: "Windows", link: "/examples/windows" },
             { text: "RL Training", link: "/examples/rl-training" },
+            { text: "Flux-sandbox E2B", link: "/examples/flux-sandbox-e2b" },
           ],
         },
         {

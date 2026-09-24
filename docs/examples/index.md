@@ -50,6 +50,7 @@ Fundamental sandbox operations and SDK workflows.
 | [AKS + Kata](/examples/aks-kata) | AKS deployment with Kata VM isolation, ingress, egress, and Credential Vault |
 | [Windows](/examples/windows) | Windows sandbox via KVM/QEMU |
 | [RL Training](/examples/rl-training) | DQN CartPole reinforcement learning |
+| [Flux-sandbox E2B](/examples/flux-sandbox-e2b) | E2B-mode sandbox: control plane via SDK, exec/files over envd's Connect RPC |
 
 ## Storage
 
