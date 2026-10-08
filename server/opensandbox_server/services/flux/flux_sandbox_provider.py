@@ -412,18 +412,31 @@ class FluxSandboxProvider(WorkloadProvider):
         status = workload.get("status") or {}
         endpoints = status.get("endpoints") or []
         service_fqdn = status.get("service_fqdn")
+        portmap = _parse_portmap(status.get("portmap"))
 
-        # Look for a port-specific endpoint first.
-        for ep in endpoints:
-            if ep.get("port") == port and ep.get("endpoint"):
-                return Endpoint(endpoint=ep["endpoint"])
+        # Hostport network mode (E2B expose-ports): the runtime returns the
+        # node IP as the endpoint address and exposes sandbox ports via host
+        # ports. Map the requested sandbox port to its host port; an unmapped
+        # port keeps the requested port (CNI compatibility per requirement
+        # 4.6). When a portmap exists we are in hostport mode — do NOT fall
+        # back to service_fqdn/agent-pod endpoints, which are not valid access
+        # paths for E2B hostport sandboxes.
+        if portmap:
+            host_port = portmap.get(str(port), port)
+            addr = _portmap_endpoint_address(endpoints)
+            if addr:
+                return Endpoint(endpoint=_join_host_port(addr, host_port))
+            return Endpoint(endpoint=str(host_port))
 
-        # Fall back to service FQDN or any available endpoint address.
+        # CNI mode: endpoints carry bare addresses (no port, the execd port is
+        # fixed server-side), so join the address with the requested port.
+        # Accept legacy address:port entries via _strip_port for compatibility.
         for ep in endpoints:
             if ep.get("endpoint"):
-                return Endpoint(endpoint=ep["endpoint"])
+                addr = _strip_port(ep["endpoint"])
+                return Endpoint(endpoint=_join_host_port(addr, port))
         if service_fqdn:
-            return Endpoint(endpoint=f"{service_fqdn}:{port}" if ":" not in service_fqdn else service_fqdn)
+            return Endpoint(endpoint=_join_host_port(_strip_port(service_fqdn), port))
         return None
 
     # ------------------------------------------------------------------
@@ -548,6 +561,7 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
     last_transition = None
     endpoints: List[Dict[str, Any]] = []
     service_fqdn = ""
+    portmap = ""
     if status is not None:
         phase = status.phase
         reason = status.reason
@@ -562,6 +576,15 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
                 "headers": dict(ep.headers),
             })
         service_fqdn = status.service_fqdn
+        # E2B hostport mode: the controller publishes the sandbox-port→host-port
+        # mapping in status.extra.portmap; absent in CNI mode. Over the wire
+        # extra is a google.protobuf.Struct, not a dict — read it through the
+        # fields map (a plain .get() would raise AttributeError).
+        portmap = ""
+        if status.HasField("extra"):
+            v = status.extra.fields.get("portmap")
+            if v is not None and v.WhichOneof("kind") == "string_value":
+                portmap = v.string_value
 
     return {
         "metadata": {
@@ -590,8 +613,64 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
             "last_transition_at": last_transition,
             "endpoints": endpoints,
             "service_fqdn": service_fqdn,
+            "portmap": portmap,
         },
     }
+
+
+# ======================================================================
+# Portmap helpers (E2B hostport network mode, requirement 4)
+# ======================================================================
+def _parse_portmap(raw: Any) -> Dict[str, int]:
+    """Parse the CR status.portmap string ("8080:20123,9090:45678") into a
+    {sandboxPort: hostPort} dict. Malformed entries are skipped. Empty/absent
+    input → {} (CNI network mode)."""
+    result: Dict[str, int] = {}
+    if not raw or not isinstance(raw, str):
+        return result
+    for item in raw.split(","):
+        item = item.strip()
+        if not item or ":" not in item:
+            continue
+        sandbox_port, _, host_port = item.partition(":")
+        sandbox_port = sandbox_port.strip()
+        host_port = host_port.strip()
+        if not sandbox_port.isdigit() or not host_port.isdigit():
+            continue
+        result[sandbox_port] = int(host_port)
+    return result
+
+
+def _portmap_endpoint_address(endpoints: List[Dict[str, Any]]) -> str:
+    """Return the endpoint address (IP without port) for hostport mode. The
+    runtime endpoint address is the node IP (PodSandboxStatus.Network.Ip);
+    prefer it over any other listed address."""
+    for ep in endpoints:
+        endpoint = ep.get("endpoint")
+        if not endpoint:
+            continue
+        addr = _strip_port(endpoint)
+        if addr:
+            return addr
+    return ""
+
+
+def _strip_port(endpoint: str) -> str:
+    """Strip a trailing :port from an address. IPv6 literal addresses
+    ([::1]:80 form) keep their bracketed host part."""
+    if endpoint.count(":") > 1 and not endpoint.startswith("["):
+        # Bare IPv6 literal without port — return as-is.
+        return endpoint
+    host, _, _ = endpoint.rpartition(":")
+    return host if host else endpoint
+
+
+def _join_host_port(addr: str, port: Any) -> str:
+    """Join an address and port, bracketing bare IPv6 literals."""
+    addr = str(addr)
+    if addr.count(":") > 1 and not addr.startswith("["):
+        addr = f"[{addr}]"
+    return f"{addr}:{port}"
 
 
 # ======================================================================
