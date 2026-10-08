@@ -196,9 +196,21 @@ class TestGetEndpointInfoPortmap:
     def test_mapped_port_returns_node_ip_host_port(self) -> None:
         wl = _workload_with_status({
             "phase": "Running",
-            "endpoints": [{"port": 8080, "endpoint": "172.16.5.23:8080", "protocol": "", "headers": {}}],
+            "endpoints": [{"port": 49983, "endpoint": "172.16.5.23", "protocol": "", "headers": {}}],
             "service_fqdn": "sb-ep.default.svc",
             "portmap": "8080:20123,9090:45678",
+        })
+        ep = self._provider().get_endpoint_info(wl, 8080, "sb-ep")
+        assert ep is not None
+        assert ep.endpoint == "172.16.5.23:20123"
+
+    def test_mapped_port_accepts_legacy_address_port(self) -> None:
+        # Older schedulers serialized endpoints as address:port; the address
+        # must still be extracted cleanly.
+        wl = _workload_with_status({
+            "phase": "Running",
+            "endpoints": [{"port": 49983, "endpoint": "172.16.5.23:49983", "protocol": "", "headers": {}}],
+            "portmap": "8080:20123",
         })
         ep = self._provider().get_endpoint_info(wl, 8080, "sb-ep")
         assert ep is not None
@@ -209,7 +221,7 @@ class TestGetEndpointInfoPortmap:
         # at its original (requested) port.
         wl = _workload_with_status({
             "phase": "Running",
-            "endpoints": [{"port": 8080, "endpoint": "172.16.5.23:8080", "protocol": "", "headers": {}}],
+            "endpoints": [{"port": 49983, "endpoint": "172.16.5.23", "protocol": "", "headers": {}}],
             "portmap": "8080:20123",
         })
         ep = self._provider().get_endpoint_info(wl, 3000, "sb-ep")
@@ -249,24 +261,36 @@ class TestGetEndpointInfoCNI:
         provider.ingress_config = None
         return provider
 
-    def test_exact_port_match(self) -> None:
+    def test_bare_address_joins_requested_port(self) -> None:
+        # Endpoints carry bare addresses (no port); the requested port is
+        # joined to the address.
+        wl = _workload_with_status({
+            "phase": "Running",
+            "endpoints": [{"port": 44772, "endpoint": "agent-svc-0", "protocol": "", "headers": {}}],
+        })
+        ep = self._provider().get_endpoint_info(wl, 8080, "sb-ep")
+        assert ep is not None
+        assert ep.endpoint == "agent-svc-0:8080"
+
+    def test_legacy_address_port_strips_endpoint_port(self) -> None:
+        # Legacy address:port entries must not inherit the endpoint port.
+        wl = _workload_with_status({
+            "phase": "Running",
+            "endpoints": [{"port": 8080, "endpoint": "10.244.0.5:8080", "protocol": "", "headers": {}}],
+        })
+        ep = self._provider().get_endpoint_info(wl, 3000, "sb-ep")
+        assert ep is not None
+        assert ep.endpoint == "10.244.0.5:3000"
+
+    def test_fallback_rewrites_port_to_requested(self) -> None:
+        # Multiple endpoints: the first available address is reused, but the
+        # port must be the requested one (not inherited from the endpoint).
         wl = _workload_with_status({
             "phase": "Running",
             "endpoints": [
                 {"port": 8080, "endpoint": "10.244.0.5:8080", "protocol": "", "headers": {}},
                 {"port": 9000, "endpoint": "10.244.0.5:9000", "protocol": "", "headers": {}},
             ],
-        })
-        ep = self._provider().get_endpoint_info(wl, 9000, "sb-ep")
-        assert ep is not None
-        assert ep.endpoint == "10.244.0.5:9000"
-
-    def test_fallback_rewrites_port_to_requested(self) -> None:
-        # Legacy fallback: an unrelated endpoint's address is reused, but the
-        # port must be the requested one (not inherited from the endpoint).
-        wl = _workload_with_status({
-            "phase": "Running",
-            "endpoints": [{"port": 8080, "endpoint": "10.244.0.5:8080", "protocol": "", "headers": {}}],
         })
         ep = self._provider().get_endpoint_info(wl, 3000, "sb-ep")
         assert ep is not None

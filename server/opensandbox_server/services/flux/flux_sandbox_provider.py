@@ -428,16 +428,9 @@ class FluxSandboxProvider(WorkloadProvider):
                 return Endpoint(endpoint=_join_host_port(addr, host_port))
             return Endpoint(endpoint=str(host_port))
 
-        # CNI mode: look for a port-specific endpoint first (the endpoints
-        # carry address:port; match on the requested port).
-        for ep in endpoints:
-            if ep.get("port") == port and ep.get("endpoint"):
-                return Endpoint(endpoint=ep["endpoint"])
-
-        # Fall back to service FQDN or any available endpoint address. The
-        # legacy fallback returns the endpoint address without rewriting the
-        # port: the caller asked for `port`, so the answer must address that
-        # port (previously an unrelated endpoint port was inherited).
+        # CNI mode: endpoints carry bare addresses (no port, the execd port is
+        # fixed server-side), so join the address with the requested port.
+        # Accept legacy address:port entries via _strip_port for compatibility.
         for ep in endpoints:
             if ep.get("endpoint"):
                 addr = _strip_port(ep["endpoint"])
