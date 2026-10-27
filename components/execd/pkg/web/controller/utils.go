@@ -81,40 +81,9 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 		return nil
 	}
 
-	uid := -1
-	if owner != "" {
-		userInfo, lookupErr := user.Lookup(owner)
-		if lookupErr == nil {
-			var err error
-			uid, err = strconv.Atoi(userInfo.Uid)
-			if err != nil {
-				return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
-			}
-		} else {
-			var ok bool
-			uid, ok = parseOwnershipID(owner)
-			if !ok {
-				return fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
-			}
-		}
-	}
-
-	gid := -1
-	if group != "" {
-		groupInfo, lookupErr := user.LookupGroup(group)
-		if lookupErr == nil {
-			var err error
-			gid, err = strconv.Atoi(groupInfo.Gid)
-			if err != nil {
-				return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
-			}
-		} else {
-			var ok bool
-			gid, ok = parseOwnershipID(group)
-			if !ok {
-				return fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
-			}
-		}
+	uid, gid, err := lookupOwnership(owner, group)
+	if err != nil {
+		return err
 	}
 
 	if err := os.Chown(absPath, uid, gid); err != nil {
@@ -128,6 +97,49 @@ func parseOwnershipID(value string) (int, bool) {
 	id, err := strconv.ParseUint(value, 10, 32)
 	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
 	return int(id), err == nil && id != 1<<32-1
+}
+
+// lookupOwnership resolves an owner and a group to numeric IDs without
+// changing anything. A name that is not a known user or group is accepted as a
+// numeric ID. An empty value resolves to -1, which os.Chown leaves as is.
+func lookupOwnership(owner string, group string) (int, int, error) {
+	uid := -1
+	if owner != "" {
+		userInfo, lookupErr := user.Lookup(owner)
+		if lookupErr == nil {
+			var err error
+			uid, err = strconv.Atoi(userInfo.Uid)
+			if err != nil {
+				return 0, 0, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+			}
+		} else {
+			var ok bool
+			uid, ok = parseOwnershipID(owner)
+			if !ok {
+				return 0, 0, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+			}
+		}
+	}
+
+	gid := -1
+	if group != "" {
+		groupInfo, lookupErr := user.LookupGroup(group)
+		if lookupErr == nil {
+			var err error
+			gid, err = strconv.Atoi(groupInfo.Gid)
+			if err != nil {
+				return 0, 0, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+			}
+		} else {
+			var ok bool
+			gid, ok = parseOwnershipID(group)
+			if !ok {
+				return 0, 0, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+			}
+		}
+	}
+
+	return uid, gid, nil
 }
 
 func RenameFile(item model.RenameFileItem) error {
