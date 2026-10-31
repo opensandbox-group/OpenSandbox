@@ -74,9 +74,6 @@ Server image with tag (prepend v to semver if missing)
 {{- define "opensandbox-server.serverImage" -}}
 {{- $tag := .Values.server.image.tag | default .Chart.AppVersion }}
 {{- $finalTag := $tag }}
-{{- if and (not (hasPrefix "v" $tag)) (regexMatch "^[0-9]+\\.[0-9]+\\.[0-9]+" $tag) }}
-{{- $finalTag = printf "v%s" $tag }}
-{{- end }}
 {{- printf "%s:%s" .Values.server.image.repository $finalTag }}
 {{- end }}
 
