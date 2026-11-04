@@ -109,6 +109,21 @@ def test_delete_snapshot_grpc_error():
         rt.delete_snapshot("snap-1", image="snap-1")
 
 
+def test_delete_snapshot_without_image_is_noop():
+    rt = _make_runtime()
+    rt._stub = MagicMock()
+    rt._stub.DeleteSandboxSnapshot = MagicMock(return_value=MagicMock())
+
+    # A record without an image (e.g. a FAILED create, whose image is only
+    # persisted on success) has nothing addressable on the Template Manager
+    # side. Deleting must be a no-op instead of an "image is required"
+    # InvalidArgument round-trip that sticks the record in Deleting forever.
+    rt.delete_snapshot("snap-1", image=None)
+    rt.delete_snapshot("snap-1", image="")
+
+    rt._stub.DeleteSandboxSnapshot.assert_not_called()
+
+
 def test_inspect_snapshot_with_image():
     rt = _make_runtime()
     result = rt.inspect_snapshot("snap-1", image="snap-1")

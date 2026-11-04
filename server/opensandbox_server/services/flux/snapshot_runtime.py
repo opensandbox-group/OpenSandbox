@@ -98,9 +98,22 @@ class FluxSnapshotRuntime:
         return None
 
     def delete_snapshot(self, snapshot_id: str, image: Optional[str] = None, team_id: Optional[str] = None) -> None:
+        if not image:
+            # A snapshot record without an image (e.g. a FAILED create — the
+            # image is only persisted when the runtime reports Ready) has no
+            # addressable artifact on the Template Manager side. Deleting is
+            # a no-op so callers can drop the metadata record instead of
+            # sticking it in Deleting on the controller's "image is required"
+            # InvalidArgument. Note this may leave an unaddressable template
+            # behind if the failed create did register one.
+            logger.info(
+                "Deleting snapshot %s without an image; skipping flux-side cleanup",
+                snapshot_id,
+            )
+            return
         try:
             self._stub.DeleteSandboxSnapshot(
-                fluxsandbox_pb2.DeleteSandboxSnapshotRequest(image=image or "", team_id=team_id or ""),  # type: ignore[attr-defined]
+                fluxsandbox_pb2.DeleteSandboxSnapshotRequest(image=image, team_id=team_id or ""),  # type: ignore[attr-defined]
                 timeout=self._timeout,
                 metadata=self._metadata,
             )

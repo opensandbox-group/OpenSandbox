@@ -476,6 +476,49 @@ def test_snapshot_service_recovers_delete_after_runtime_cleanup_succeeds(tmp_pat
     assert repo.get("snap-delete-crash") is None
 
 
+def test_snapshot_service_deletes_failed_snapshot_without_image(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+    )
+
+    # A FAILED snapshot never persisted an image (the runtime only reports
+    # one on success). Deleting it must drop the metadata record without
+    # requiring an addressable runtime artifact.
+    record = _snapshot_record("snap-failed", SnapshotState.FAILED)
+    repo.create(record)
+
+    service.delete_snapshot("snap-failed")
+
+    assert repo.get("snap-failed") is None
+    assert runtime.delete_calls == [("snap-failed", None)]
+
+
+def test_snapshot_service_recovers_stuck_deleting_snapshot_without_image(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+
+    # Simulate a snapshot stuck in Deleting after a runtime delete failure
+    # on a record that never had an image.
+    record = _snapshot_record("snap-stuck", SnapshotState.DELETING)
+    repo.create(record)
+
+    # The constructor runs recover_unfinished_snapshots; the stuck record
+    # must be cleared instead of being retried forever.
+    PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+
+    assert repo.get("snap-stuck") is None
+    assert runtime.delete_calls == [("snap-stuck", None)]
+
+
 def test_snapshot_service_worker_cleans_up_snapshot_deleted_during_creation(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = StubSnapshotRuntime()
