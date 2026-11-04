@@ -236,6 +236,7 @@ OpenSandbox provides examples covering SDK usage, agent integrations, browser au
 - **[code-interpreter](docs/examples/code-interpreter.md)** - End-to-end Code Interpreter SDK workflow in a sandbox.
 - **[aio-sandbox](docs/examples/aio-sandbox.md)** - All-in-One sandbox setup using the OpenSandbox SDK.
 - **[agent-sandbox](docs/examples/agent-sandbox.md)** - Example integration for running OpenSandbox workloads on Kubernetes with [kubernetes-sigs/agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox).
+- **[flux-sandbox-e2b](docs/examples/flux-sandbox-e2b.md)** - E2B-mode sandbox: control plane via the SDK, exec/files over envd's Connect RPC (standard library only).
 - **Volumes** — [Docker PVC / named volumes](docs/examples/docker-pvc-volume-mount.md), [Docker OSSFS](docs/examples/docker-ossfs-volume-mount.md), [Kubernetes PVC](docs/examples/kubernetes-pvc-volume-mount.md): persistent and shared storage patterns.
 
 #### 🤖 Coding Agent Integrations

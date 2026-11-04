@@ -187,6 +187,36 @@ def test_create_sandbox_accepts_snapshot_id_with_entrypoint(
     assert calls[0].entrypoint == ["python", "app.py"]
 
 
+def test_create_sandbox_provider_runtime_error_returns_structured_500(
+    client: TestClient,
+    auth_headers: dict,
+    sample_sandbox_request: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        async def create_sandbox(request) -> CreateSandboxResponse:
+            raise RuntimeError(
+                "template resource drift: template ram-mb 2048 (huge-pages=true) "
+                "does not match SubSandboxGroup hugepages total"
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
+
+    response = client.post(
+        "/v1/sandboxes",
+        headers=auth_headers,
+        json=sample_sandbox_request,
+    )
+
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    payload = response.json()
+    assert payload["code"] == "GENERAL::UNKNOWN_ERROR"
+    assert "template resource drift" in payload["message"]
+    assert "ram-mb 2048" in payload["message"]
+
+
 def test_delete_sandbox_returns_204_and_calls_service(
     client: TestClient,
     auth_headers: dict,
