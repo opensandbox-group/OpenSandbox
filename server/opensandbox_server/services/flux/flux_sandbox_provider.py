@@ -18,9 +18,10 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import grpc.aio
-from google.protobuf import timestamp_pb2
+from google.protobuf import json_format, timestamp_pb2
 
 from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.config import EGRESS_MODE_DNS, INGRESS_MODE_GATEWAY
@@ -36,6 +37,45 @@ logger = logging.getLogger(__name__)
 _FLUX_GROUP = "sandbox.flux.io"
 _FLUX_VERSION = "v1alpha1"
 _FLUX_PLURAL = "sandboxes"
+
+# Kata L7 ingress port (SandboxSched 0008 §6.4): every sandbox port is reached
+# through the agent pod IP at this single port, with the target port encoded in
+# the request path.
+_KATA_PROXY_PORT = 44772
+
+
+def _status_extra(status: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the provider extra map carried by the status observation."""
+    extra = status.get("extra")
+    return extra if isinstance(extra, dict) else {}
+
+
+def _is_proxy_routed(status: Dict[str, Any]) -> bool:
+    """Whether the sandbox endpoint uses the Kata path-based proxy shape.
+
+    The marker is persisted by SandboxSched in status.extra["proxyRouted"];
+    the proto has no typed field for it.
+    """
+    extra = _status_extra(status)
+    return extra.get("proxyRouted") is True or extra.get("proxyRouted") == "true"
+
+
+def _base_without_port(base: str) -> str:
+    """Strip an existing ":port" suffix from a host or bracketed IPv6 base."""
+    if not base:
+        return base
+    try:
+        parsed = urlsplit(f"//{base}")
+        port = parsed.port
+    except ValueError:
+        # Unparsable port: keep the base untouched rather than mangling it.
+        return base
+    if port is None:
+        return base
+    host = parsed.hostname or ""
+    if ":" in host:
+        return f"[{host}]"
+    return host
 
 
 class FluxSandboxProvider(WorkloadProvider):
@@ -413,6 +453,25 @@ class FluxSandboxProvider(WorkloadProvider):
         endpoints = status.get("endpoints") or []
         service_fqdn = status.get("service_fqdn")
 
+        # Kata (SandboxSched 0008 §6.4): a proxyRouted sandbox is addressed
+        # through the agent's L7 ingress on the fixed port, with the real
+        # sandbox port encoded in the path. The base is the per-pod Service
+        # name carried as the endpoint address (or the service FQDN).
+        if _is_proxy_routed(status):
+            base = ""
+            for ep in endpoints:
+                if ep.get("endpoint"):
+                    base = ep["endpoint"]
+                    break
+            if not base and service_fqdn:
+                base = service_fqdn
+            if base:
+                return Endpoint(
+                    endpoint=f"{_base_without_port(base)}:{_KATA_PROXY_PORT}"
+                    f"/sandboxes/{sandbox_id}/{port}"
+                )
+            return None
+
         # Look for a port-specific endpoint first.
         for ep in endpoints:
             if ep.get("port") == port and ep.get("endpoint"):
@@ -548,6 +607,10 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
     last_transition = None
     endpoints: List[Dict[str, Any]] = []
     service_fqdn = ""
+    # Status extra carries the provider observations (endpoints/portmap and
+    # the Kata proxyRouted marker). SandBoxes created by older servers may
+    # return an unset Struct; the return value below always reads this map.
+    status_extra: Dict[str, Any] = {}
     if status is not None:
         phase = status.phase
         reason = status.reason
@@ -562,6 +625,14 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
                 "headers": dict(ep.headers),
             })
         service_fqdn = status.service_fqdn
+
+        if status.HasField("extra"):
+            try:
+                status_extra = json_format.MessageToDict(
+                    status.extra, preserving_proto_field_name=True
+                )
+            except (TypeError, ValueError):  # pragma: no cover - defensive
+                logger.warning("failed to decode status.extra for sandbox %s", name)
 
     return {
         "metadata": {
@@ -590,6 +661,7 @@ def _proto_sandbox_to_dict(sb: fluxsandbox_pb2.Sandbox) -> Dict[str, Any]:
             "last_transition_at": last_transition,
             "endpoints": endpoints,
             "service_fqdn": service_fqdn,
+            "extra": status_extra,
         },
     }
 
