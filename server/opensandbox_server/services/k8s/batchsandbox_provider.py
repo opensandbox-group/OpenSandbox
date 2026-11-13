@@ -63,6 +63,11 @@ from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
 
 logger = logging.getLogger(__name__)
 
+# OSEP-0015 §5: the restore pod's CRI image reference is the checkpoint-import
+# reference `osb-vm-snap/<snapshotName>`; the checkpoint agent registers it
+# into the node image store during warm/restore before the pod is admitted.
+VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
+
 
 class BatchSandboxProvider(WorkloadProvider):
     """Workload provider for BatchSandbox CRDs."""
@@ -107,7 +112,7 @@ class BatchSandboxProvider(WorkloadProvider):
         self,
         sandbox_id: str,
         namespace: str,
-        image_spec: ImageSpec,
+        image_spec: Optional[ImageSpec],
         entrypoint: List[str],
         env: Dict[str, str],
         resource_limits: Dict[str, str],
@@ -140,6 +145,14 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError("restoreFromSnapshot is not supported with volumes.")
         if restore_from_snapshot and network_policy is not None:
             raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
+
+        if restore_from_snapshot and image_spec is None:
+            # VM restore carries no OCI image from the caller; the pod template
+            # still needs a CRI reference and OSEP-0015 §5 pins it to the
+            # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
+            # the checkpoint agent registers into the node image store before
+            # the pod is admitted.
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{restore_from_snapshot}")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")

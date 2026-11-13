@@ -73,6 +73,12 @@ type BatchSandboxReconciler struct {
 	StatusRVExpectation expectations.ResourceVersionExpectation
 	// ResumePullSecret is the K8s Secret name for pulling snapshot images during resume.
 	ResumePullSecret string
+	// RestoreExecutor drives VM snapshot restores for BatchSandboxes carrying
+	// spec.restoreFromSnapshot. When nil the default (Phase 1 Mock) executor
+	// is used; production wires the runtime-backed executor here.
+	RestoreExecutor RestoreExecutor
+	// DefaultRestoreExecutor overrides the fallback executor; test seam.
+	DefaultRestoreExecutor RestoreExecutor
 }
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
@@ -160,6 +166,13 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if !taskStrategy.NeedTaskScheduling() {
 			return ctrl.Result{}, nil
 		}
+	}
+
+	// Restore dispatch: BatchSandboxes carrying spec.restoreFromSnapshot are
+	// owned by the restore branch until they reach a terminal phase; normal
+	// pod scaling must not race the restore (OSEP-0015 §11).
+	if result, handled, err := r.dispatchRestore(ctx, batchSbx); handled {
+		return result, err
 	}
 
 	// Pause/Resume dispatch: handles pause/resume intent before normal scaling.

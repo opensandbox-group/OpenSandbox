@@ -14,18 +14,43 @@
 
 """
 Helpers for resolving sandbox create requests from snapshots.
+
+Two restore contracts live here:
+
+- Rootfs snapshots keep the legacy image-backed resolution: the persisted
+  snapshot image is injected into ``request.image``.
+- VM snapshots (OSEP-0015) resolve to a *restore marker context* only. The
+  request keeps ``image=None``; the ``restoreFromSnapshot`` marker on the new
+  BatchSandbox carries the restore contract, and the controller-side restore
+  branch owns the lifecycle. This module never fabricates an OCI image for a
+  VM snapshot.
 """
 
 from __future__ import annotations
+
+import json
+import logging
 
 from fastapi import HTTPException, status
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
-from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.constants import SnapshotErrorCodes
+from opensandbox_server.services.helpers import parse_memory_limit, parse_nano_cpus
+from opensandbox_server.services.snapshot_models import (
+    SnapshotRecord,
+    SnapshotRestoreConfig,
+    SnapshotState,
+    SnapshotType,
+)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
+
+# Frozen resource units (OSEP-0015 §8): CPU in millicores, memory in MiB.
+_MIB = 1024 * 1024
 
 
 def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> None:
@@ -34,13 +59,197 @@ def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> No
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail={
-                "code": "SNAPSHOT::CAPABILITY_NOT_SUPPORTED",
+                "code": SnapshotErrorCodes.CAPABILITY_NOT_SUPPORTED,
                 "message": (
                     "VMSnapshot restore requires the Kubernetes BatchSandbox "
                     "runtime integration and an explicit feature gate."
                 ),
             },
         )
+
+
+def _raise_runtime_incompatible(message: str) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": SnapshotErrorCodes.RUNTIME_INCOMPATIBLE,
+            "message": message,
+        },
+    )
+
+
+def _normalize_cpu_millicores(raw) -> int | None:
+    """CPU quantity → millicores; None when unset or unparseable."""
+    if raw is None:
+        return None
+    nano = parse_nano_cpus(str(raw))
+    if nano is None:
+        return None
+    # Round half-up to whole millicores; frozen values are whole millicores.
+    return (nano + 500_000) // 1_000_000
+
+
+def _normalize_memory_mib(raw) -> int | None:
+    """Memory quantity → MiB; None when unset or unparseable."""
+    if raw is None:
+        return None
+    total_bytes = parse_memory_limit(str(raw))
+    if total_bytes is None:
+        return None
+    return (total_bytes + _MIB // 2) // _MIB
+
+
+def _frozen_int(resource_values: dict | None, key: str) -> int | None:
+    if not resource_values:
+        return None
+    raw = resource_values.get(key)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_cpu(millicores: int) -> str:
+    if millicores % 1000 == 0:
+        return str(millicores // 1000)
+    return f"{millicores}m"
+
+
+def _format_memory(mib: int) -> str:
+    if mib % 1024 == 0:
+        return f"{mib // 1024}Gi"
+    return f"{mib}Mi"
+
+
+def _ensure_vm_restore_resources(
+    request: CreateSandboxRequest,
+    restore_config: SnapshotRestoreConfig,
+) -> None:
+    """
+    Enforce the frozen CPU/memory contract (OSEP-0015 §8).
+
+    Explicit caller values must equal the checkpoint-frozen values exactly —
+    a vmstate restore cannot resize the VM. Values the caller omitted are
+    inherited from the frozen template so the restored VM matches the
+    checkpoint layout.
+    """
+    frozen_cpu = _frozen_int(restore_config.resources, "cpu")
+    frozen_memory = _frozen_int(restore_config.resources, "memory")
+    limits = dict(request.resource_limits.root or {}) if request.resource_limits else {}
+
+    caller_cpu = _normalize_cpu_millicores(limits.get("cpu"))
+    if caller_cpu is not None and frozen_cpu is not None and caller_cpu != frozen_cpu:
+        _raise_runtime_incompatible(
+            f"Snapshot cpu is frozen at {_format_cpu(frozen_cpu)} "
+            f"but the request asked for {limits['cpu']}; VM snapshot restore "
+            "cannot resize the checkpointed VM."
+        )
+    caller_memory = _normalize_memory_mib(limits.get("memory"))
+    if caller_memory is not None and frozen_memory is not None and caller_memory != frozen_memory:
+        _raise_runtime_incompatible(
+            f"Snapshot memory is frozen at {_format_memory(frozen_memory)} "
+            f"but the request asked for {limits['memory']}; VM snapshot restore "
+            "cannot resize the checkpointed VM."
+        )
+
+    # Inherit frozen values the caller did not provide.
+    if frozen_cpu is not None and caller_cpu is None:
+        limits["cpu"] = _format_cpu(frozen_cpu)
+    if frozen_memory is not None and caller_memory is None:
+        limits["memory"] = _format_memory(frozen_memory)
+    if limits:
+        request.resource_limits.root = limits
+
+
+def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
+    extensions = request.extensions or {}
+    raw = extensions.get("runtimeFingerprint")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _ensure_vm_restore_fingerprint(
+    request: CreateSandboxRequest,
+    restore_config: SnapshotRestoreConfig,
+) -> None:
+    """
+    Runtime fingerprint equality is a hard scheduling gate (OSEP-0015 §10).
+
+    When the caller supplies an expected fingerprint it must match the frozen
+    fingerprint field-for-field; a mismatch must not degrade into a cold start
+    or a cross-version restore.
+    """
+    frozen = restore_config.runtime_fingerprint
+    expected = _caller_runtime_fingerprint(request)
+    if not frozen or not expected:
+        return
+    for key, value in expected.items():
+        if str(frozen.get(key)) != str(value):
+            _raise_runtime_incompatible(
+                f"Runtime fingerprint mismatch for '{key}': snapshot froze "
+                f"'{frozen.get(key)}' but the request expected '{value}'."
+            )
+
+
+def _resolve_vm_snapshot_restore(
+    request: CreateSandboxRequest,
+    snapshot: SnapshotRecord,
+    *,
+    runtime_type: str,
+    vm_snapshot_restore_enabled: bool,
+) -> CreateSandboxRequest:
+    """
+    Resolve a VM snapshot restore request to its marker context.
+
+    Unlike the Rootfs resolver this never fills ``request.image``: the restore
+    contract travels on the BatchSandbox ``restoreFromSnapshot`` marker and the
+    controller restore branch owns the lifecycle. Only control-plane validation
+    (state gate, frozen resource equality, fingerprint gate) happens here.
+    """
+    ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
+
+    _ensure_vm_restore_resources(request, snapshot.restore_config)
+    _ensure_vm_restore_fingerprint(request, snapshot.restore_config)
+
+    request.image = None
+    request.snapshot_id = snapshot.id
+    if request.extensions is None:
+        request.extensions = {}
+    request.extensions["snapshotType"] = SnapshotType.VM_SNAPSHOT.value
+    if not request.entrypoint:
+        request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
+    return request
+
+
+def _resolve_rootfs_restore(
+    request: CreateSandboxRequest,
+    snapshot: SnapshotRecord,
+) -> CreateSandboxRequest:
+    """Legacy Rootfs image-backed resolution (unchanged contract)."""
+    restore_image = (snapshot.restore_config.image or "").strip()
+    if not restore_image:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
+                "message": f"Snapshot {snapshot.id} does not have a restorable image.",
+            },
+        )
+
+    request.image = ImageSpec(uri=restore_image)
+    request.snapshot_id = snapshot.id
+    # The persisted snapshot type is authoritative. Do not let a caller
+    # supplied extension upgrade a Rootfs snapshot into the VM restore path.
+    if request.extensions is not None:
+        request.extensions.pop("snapshotType", None)
+    return request
 
 
 def resolve_sandbox_image_from_request(
@@ -50,10 +259,11 @@ def resolve_sandbox_image_from_request(
     vm_snapshot_restore_enabled: bool = False,
 ) -> CreateSandboxRequest:
     """
-    Normalize a sandbox create request to an effective image-backed request.
+    Normalize a sandbox create request from a snapshot.
 
-    When `snapshotId` is used, this resolves the snapshot from server
-    persistence and injects `request.image` from `restore_config.image`.
+    Rootfs snapshots resolve to an effective image-backed request. VM
+    snapshots resolve to a restore marker context (``request.image`` stays
+    None) validated against the frozen checkpoint metadata.
     """
 
     has_image = request.image is not None and bool(request.image.uri.strip())
@@ -76,7 +286,7 @@ def resolve_sandbox_image_from_request(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
-                "code": "SNAPSHOT::NOT_FOUND",
+                "code": SnapshotErrorCodes.SNAPSHOT_NOT_FOUND,
                 "message": f"Snapshot {snapshot_id} not found",
             },
         )
@@ -91,31 +301,15 @@ def resolve_sandbox_image_from_request(
         )
 
     if snapshot.snapshot_type is SnapshotType.VM_SNAPSHOT:
-        ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
-        # The image is only a CRI placeholder until controller/runtime
-        # integration is implemented; it must never be treated as an OCI image.
-        request.image = ImageSpec(uri=f"{DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX}{snapshot_id}")
-        request.snapshot_id = snapshot_id
-        if request.extensions is None:
-            request.extensions = {}
-        request.extensions["snapshotType"] = SnapshotType.VM_SNAPSHOT.value
+        request = _resolve_vm_snapshot_restore(
+            request,
+            snapshot,
+            runtime_type=runtime_type,
+            vm_snapshot_restore_enabled=vm_snapshot_restore_enabled,
+        )
     else:
-        restore_image = (snapshot.restore_config.image or "").strip()
-        if not restore_image:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
-                    "message": f"Snapshot {snapshot_id} does not have a restorable image.",
-                },
-            )
+        request = _resolve_rootfs_restore(request, snapshot)
 
-        request.image = ImageSpec(uri=restore_image)
-        request.snapshot_id = snapshot_id
-        # The persisted snapshot type is authoritative. Do not let a caller
-        # supplied extension upgrade a Rootfs snapshot into the VM restore path.
-        if request.extensions is not None:
-            request.extensions.pop("snapshotType", None)
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
     # Inject team_id from the snapshot record into extensions so the flux
@@ -131,7 +325,6 @@ def resolve_sandbox_image_from_request(
 __all__ = [
     "DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT",
     "DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX",
-    "VM_SNAPSHOT_RESTORE_ENV",
     "ensure_vm_snapshot_restore_supported",
     "resolve_sandbox_image_from_request",
 ]

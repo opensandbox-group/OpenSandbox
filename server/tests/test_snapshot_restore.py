@@ -112,7 +112,7 @@ def test_vm_snapshot_restore_rejects_non_kubernetes_runtime() -> None:
     assert exc_info.value.detail["code"] == "SNAPSHOT::CAPABILITY_NOT_SUPPORTED"
 
 
-def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monkeypatch, tmp_path) -> None:
+def _vm_snapshot_repo(tmp_path, *, state=SnapshotState.READY, resources=None, runtime_fingerprint=None, runtime_class_name="kata-firecracker"):
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     repo.create(
         SnapshotRecord(
@@ -121,23 +121,43 @@ def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monk
             snapshot_type=SnapshotType.VM_SNAPSHOT,
             restore_config=SnapshotRestoreConfig(
                 artifact=None,
-                runtime_class_name="kata-firecracker",
+                runtime_fingerprint=runtime_fingerprint,
+                resources=resources,
+                runtime_class_name=runtime_class_name,
             ),
             status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
+                state=state,
                 last_transition_at=datetime.now(timezone.utc),
             ),
         )
     )
+    return repo
+
+
+def _vm_restore_request(**resource_limits):
+    limits = resource_limits or {"cpu": "2"}
+    return CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root=limits),
+    )
+
+
+def _patch_repo(monkeypatch, repo):
     monkeypatch.setattr(
         "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
         lambda: repo,
     )
 
-    request = CreateSandboxRequest(
-        snapshotId="snap-vm-001",
-        resourceLimits=ResourceLimits(root={"cpu": "500m"}),
+
+def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        resources={"cpu": 2000, "memory": 4096},
+        runtime_fingerprint={"runtimeClassName": "kata-firecracker"},
     )
+    _patch_repo(monkeypatch, repo)
+
+    request = _vm_restore_request(cpu="2000m", memory="4Gi")
 
     resolved = resolve_sandbox_image_from_request(
         request,
@@ -146,9 +166,145 @@ def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monk
     )
     assert resolved.snapshot_id == "snap-vm-001"
     assert resolved.extensions == {"snapshotType": "VMSnapshot"}
-    assert resolved.image is not None
-    assert resolved.image.uri == "osb-vm-snap/snap-vm-001"
+    # The VM restore path must never fill request.image: the restore contract
+    # is carried by the restoreFromSnapshot marker, not a fake OCI image.
+    assert resolved.image is None
     assert resolved.entrypoint == DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT
+    # Explicit caller values that equal the frozen values are preserved.
+    assert resolved.resource_limits.root["cpu"] == "2000m"
+    assert resolved.resource_limits.root["memory"] == "4Gi"
+
+
+def test_vm_snapshot_restore_rejects_snapshot_still_creating(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, state=SnapshotState.CREATING)
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+
+
+def test_vm_snapshot_restore_rejects_failed_snapshot(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, state=SnapshotState.FAILED)
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+
+
+def test_vm_snapshot_restore_rejects_deleting_snapshot(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, state=SnapshotState.DELETING)
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+
+
+def test_vm_snapshot_restore_rejects_missing_snapshot(monkeypatch, tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_FOUND"
+
+
+def test_vm_snapshot_restore_rejects_cpu_mismatch_with_stable_code(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="4000m", memory="4Gi"),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "cpu" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_rejects_memory_mismatch_with_stable_code(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="2000m", memory="8Gi"),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "memory" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_rejects_runtime_fingerprint_mismatch(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        runtime_fingerprint={
+            "runtimeClassName": "kata-firecracker",
+            "kataCommit": "approved-bom-1",
+        },
+    )
+    _patch_repo(monkeypatch, repo)
+
+    request = CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root={"cpu": "1"}),
+        extensions={"runtimeFingerprint": '{"runtimeClassName":"kata-firecracker","kataCommit":"approved-bom-2"}'},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            request,
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "fingerprint" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_inherits_frozen_resources_when_absent(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
+    _patch_repo(monkeypatch, repo)
+
+    # The caller supplies neither cpu nor memory: the frozen template values
+    # are inherited so the restored VM layout matches the checkpoint.
+    request = _vm_restore_request(gpu="1")
+
+    resolved = resolve_sandbox_image_from_request(
+        request,
+        runtime_type="kubernetes",
+        vm_snapshot_restore_enabled=True,
+    )
+    assert resolved.image is None
+    assert resolved.resource_limits.root["cpu"] == "2"
+    assert resolved.resource_limits.root["memory"] == "4Gi"
+    assert resolved.resource_limits.root["gpu"] == "1"
 
 
 def test_snapshot_restore_rejects_unready_snapshot(monkeypatch, tmp_path) -> None:
