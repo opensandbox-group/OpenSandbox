@@ -2856,7 +2856,7 @@ spec:
         provider.create_workload(
             sandbox_id="restore-id",
             namespace="test-ns",
-            image_spec=ImageSpec(uri="osb-vm-snap/snap-vm-001"),
+            image_spec=ImageSpec(uri="osb-vm-snap/osb-snap-0fded8723191685b4f9b452c578723b0"),
             entrypoint=["/bin/sh"],
             env={},
             resource_limits={"cpu": "2", "memory": "4Gi"},
@@ -2867,8 +2867,73 @@ spec:
         )
 
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
-        assert body["spec"]["restoreFromSnapshot"] == "snap-vm-001"
+        # The marker carries the public SandboxSnapshot CR name, not the raw
+        # server snapshot id: the controller resolves the marker directly as
+        # the SandboxSnapshot CR name.
+        assert body["spec"]["restoreFromSnapshot"] == "osb-snap-0fded8723191685b4f9b452c578723b0"
+        # The label keeps the raw server snapshot id so the BatchSandbox can
+        # still be joined back to the server-side snapshot record.
         assert body["metadata"]["labels"]["opensandbox.io/snapshot-id"] == "snap-vm-001"
+
+    def test_create_workload_vm_restore_marker_matches_snapshot_runtime_public_cr_name(self, mock_k8s_client):
+        """Cross-layer naming contract: the restore marker must be exactly the
+        SandboxSnapshot CR name the snapshot runtime creates for the same
+        snapshot id (build_public_snapshot_name), pinned by the shared vector."""
+        from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={"opensandbox.io/id": "restore-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        marker = body["spec"]["restoreFromSnapshot"]
+        assert marker == build_public_snapshot_name("snap-vm-001")
+        # Shared vector pinned with the Go controller contract test: the CR
+        # the controller resolves for snapshot id "snap-vm-001" carries this
+        # exact name. Both layers must move together if the hash changes.
+        assert marker == "osb-snap-0fded8723191685b4f9b452c578723b0"
+
+    def test_create_workload_vm_restore_derives_image_from_public_snapshot_cr_name(self, mock_k8s_client):
+        """The pod-template CRI reference must derive from the same public CR
+        name (osb-vm-snap/<publicName>, OSEP-0015 §5), not the raw id."""
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        marker = body["spec"]["restoreFromSnapshot"]
+        containers = body["spec"]["template"]["spec"]["containers"]
+        main = next(c for c in containers if c["name"] == "sandbox")
+        assert main["image"] == f"osb-vm-snap/{marker}"
+        assert main["image"] == "osb-vm-snap/osb-snap-0fded8723191685b4f9b452c578723b0"
 
     def test_create_workload_normal_image_does_not_write_restore_marker(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)

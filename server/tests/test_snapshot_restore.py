@@ -288,6 +288,32 @@ def test_vm_snapshot_restore_rejects_runtime_fingerprint_mismatch(monkeypatch, t
     assert "fingerprint" in (exc_info.value.detail["message"] or "").lower()
 
 
+def test_vm_snapshot_restore_accepts_exact_fingerprint_key_set(monkeypatch, tmp_path) -> None:
+    """A caller fingerprint with exactly the frozen keys and matching values passes."""
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        runtime_fingerprint={
+            "runtimeClassName": "kata-firecracker",
+            "kataCommit": "approved-bom-1",
+        },
+    )
+    _patch_repo(monkeypatch, repo)
+
+    request = CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root={"cpu": "1"}),
+        extensions={"runtimeFingerprint": '{"kataCommit":"approved-bom-1","runtimeClassName":"kata-firecracker"}'},
+    )
+
+    resolved = resolve_sandbox_image_from_request(
+        request,
+        runtime_type="kubernetes",
+        vm_snapshot_restore_enabled=True,
+    )
+    assert resolved.image is None
+    assert resolved.snapshot_id == "snap-vm-001"
+
+
 def test_vm_snapshot_restore_inherits_frozen_resources_when_absent(monkeypatch, tmp_path) -> None:
     repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
     _patch_repo(monkeypatch, repo)
@@ -305,6 +331,126 @@ def test_vm_snapshot_restore_inherits_frozen_resources_when_absent(monkeypatch, 
     assert resolved.resource_limits.root["cpu"] == "2"
     assert resolved.resource_limits.root["memory"] == "4Gi"
     assert resolved.resource_limits.root["gpu"] == "1"
+
+
+def test_vm_snapshot_restore_rejects_unparseable_cpu_with_stable_code(monkeypatch, tmp_path) -> None:
+    """An explicit but unparseable cpu must not fail-open into inheritance."""
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="two-cores", memory="4Gi"),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert "cpu" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_rejects_unparseable_memory_with_stable_code(monkeypatch, tmp_path) -> None:
+    """An explicit but unparseable memory must not fail-open into inheritance."""
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="2000m", memory="4 bananas"),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert "memory" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_rejects_fingerprint_subset_of_frozen_keys(monkeypatch, tmp_path) -> None:
+    """The caller fingerprint must cover every frozen key: a subset would let a
+    caller silently skip gating on the fields it omitted."""
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        runtime_fingerprint={
+            "runtimeClassName": "kata-firecracker",
+            "kataCommit": "approved-bom-1",
+        },
+    )
+    _patch_repo(monkeypatch, repo)
+
+    request = CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root={"cpu": "1"}),
+        # Matches on the provided key but omits kataCommit entirely.
+        extensions={"runtimeFingerprint": '{"runtimeClassName":"kata-firecracker"}'},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            request,
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "fingerprint" in (exc_info.value.detail["message"] or "").lower()
+
+
+def test_vm_snapshot_restore_rejects_fingerprint_extra_keys(monkeypatch, tmp_path) -> None:
+    """Extra caller keys are equally incompatible: the fingerprints differ."""
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        runtime_fingerprint={
+            "runtimeClassName": "kata-firecracker",
+            "kataCommit": "approved-bom-1",
+        },
+    )
+    _patch_repo(monkeypatch, repo)
+
+    request = CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root={"cpu": "1"}),
+        extensions={
+            "runtimeFingerprint": '{"runtimeClassName":"kata-firecracker","kataCommit":"approved-bom-1","kernelVersion":"6.1"}'
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            request,
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+
+
+def test_vm_snapshot_restore_rejects_invalid_fingerprint_json(monkeypatch, tmp_path) -> None:
+    """A malformed fingerprint extension must be a stable parameter error, not
+    a silent skip of the fingerprint gate."""
+    repo = _vm_snapshot_repo(
+        tmp_path,
+        runtime_fingerprint={
+            "runtimeClassName": "kata-firecracker",
+            "kataCommit": "approved-bom-1",
+        },
+    )
+    _patch_repo(monkeypatch, repo)
+
+    request = CreateSandboxRequest(
+        snapshotId="snap-vm-001",
+        resourceLimits=ResourceLimits(root={"cpu": "1"}),
+        extensions={"runtimeFingerprint": "{not-json"},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            request,
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert "runtimefingerprint" in (exc_info.value.detail["message"] or "").lower()
 
 
 def test_snapshot_restore_rejects_unready_snapshot(monkeypatch, tmp_path) -> None:

@@ -199,6 +199,35 @@ async def test_same_template_can_create_multiple_independent_instances(k8s_servi
     assert marker_calls == [VM_SNAPSHOT_ID, VM_SNAPSHOT_ID]
 
 
+# ---------- cross-layer naming contract ----------
+
+
+def test_vm_restore_marker_and_image_use_public_snapshot_cr_name(monkeypatch, tmp_path) -> None:
+    """The BatchSandbox restoreFromSnapshot marker and the derived pod-template
+    image must both use the public SandboxSnapshot CR name
+    (build_public_snapshot_name), because the controller resolves the marker
+    directly as the SandboxSnapshot CR name."""
+    from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+
+    repo = _seed_vm_snapshot(tmp_path)
+    _patch_repo(monkeypatch, repo)
+
+    resolved = resolve_sandbox_image_from_request(
+        _restore_request(),
+        runtime_type="kubernetes",
+        vm_snapshot_restore_enabled=True,
+    )
+
+    public_name = build_public_snapshot_name(VM_SNAPSHOT_ID)
+    # Pinned vector shared with the Go controller contract test
+    # (TestDispatchRestore_MarkerUsesPublicSnapshotCRName).
+    assert public_name == "osb-snap-6f07687c5bacf8791b1f75d050c3a2dc"
+    # The resolver still carries the raw server snapshot id: the provider
+    # layer performs the raw-id -> public-CR-name mapping.
+    assert resolved.snapshot_id == VM_SNAPSHOT_ID
+    assert resolved.image is None
+
+
 # ---------- Mock restore executor state skeleton ----------
 
 
@@ -248,6 +277,29 @@ def test_mock_restore_failure_is_retryable() -> None:
 
     status = recovering.reconcile(sandbox)
     assert status.state == "Running"
+
+
+def test_mock_restore_failed_sandbox_is_terminal_until_explicit_retry() -> None:
+    """A Failed target is terminal: watch-driven reconciles must not re-execute
+    the restore or churn state; only an explicit retry() re-arms it."""
+    executor = MockRestoreExecutor(outcome=MockRestoreOutcome.FAIL)
+    sandbox = _mock_restore_batch_sandbox()
+
+    first = executor.reconcile(sandbox)
+    assert first.state == "Failed"
+
+    # Watch-driven re-reconciles on the terminal state: same observed state,
+    # no new attempt, no state churn.
+    for _ in range(3):
+        status = executor.reconcile(sandbox)
+        assert status.state == "Failed"
+        assert status.error_code == "SNAPSHOT::RESTORE_FAILED"
+    assert sandbox.attempts == 1
+
+    # Explicit retry re-arms the restore.
+    sandbox.retry()
+    recovering = MockRestoreExecutor(outcome=MockRestoreOutcome.SUCCEED)
+    assert recovering.reconcile(sandbox).state == "Running"
 
 
 def test_mock_restore_timeout_advances_batch_sandbox_to_failed() -> None:

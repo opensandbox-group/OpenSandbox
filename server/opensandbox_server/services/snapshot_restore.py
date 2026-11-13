@@ -78,6 +78,16 @@ def _raise_runtime_incompatible(message: str) -> None:
     )
 
 
+def _raise_invalid_parameter(message: str) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={
+            "code": "SANDBOX::INVALID_PARAMETER",
+            "message": message,
+        },
+    )
+
+
 def _normalize_cpu_millicores(raw) -> int | None:
     """CPU quantity → millicores; None when unset or unparseable."""
     if raw is None:
@@ -133,13 +143,21 @@ def _ensure_vm_restore_resources(
     Explicit caller values must equal the checkpoint-frozen values exactly —
     a vmstate restore cannot resize the VM. Values the caller omitted are
     inherited from the frozen template so the restored VM matches the
-    checkpoint layout.
+    checkpoint layout. A key that is present but unparseable is a stable
+    parameter error: it must never fail-open into inheritance, which would
+    silently resize the restored VM.
     """
     frozen_cpu = _frozen_int(restore_config.resources, "cpu")
     frozen_memory = _frozen_int(restore_config.resources, "memory")
     limits = dict(request.resource_limits.root or {}) if request.resource_limits else {}
 
     caller_cpu = _normalize_cpu_millicores(limits.get("cpu"))
+    if "cpu" in limits and caller_cpu is None:
+        _raise_invalid_parameter(
+            f"resourceLimits.root.cpu '{limits['cpu']}' is not a valid CPU quantity; "
+            "VM snapshot restore requires either a valid CPU value matching the "
+            "snapshot or no CPU value at all."
+        )
     if caller_cpu is not None and frozen_cpu is not None and caller_cpu != frozen_cpu:
         _raise_runtime_incompatible(
             f"Snapshot cpu is frozen at {_format_cpu(frozen_cpu)} "
@@ -147,6 +165,12 @@ def _ensure_vm_restore_resources(
             "cannot resize the checkpointed VM."
         )
     caller_memory = _normalize_memory_mib(limits.get("memory"))
+    if "memory" in limits and caller_memory is None:
+        _raise_invalid_parameter(
+            f"resourceLimits.root.memory '{limits['memory']}' is not a valid memory quantity; "
+            "VM snapshot restore requires either a memory value matching the "
+            "snapshot or no memory value at all."
+        )
     if caller_memory is not None and frozen_memory is not None and caller_memory != frozen_memory:
         _raise_runtime_incompatible(
             f"Snapshot memory is frozen at {_format_memory(frozen_memory)} "
@@ -164,6 +188,8 @@ def _ensure_vm_restore_resources(
 
 
 def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
+    """Parse extensions['runtimeFingerprint'] (JSON object); malformed input is
+    a stable parameter error — it must never silently skip the fingerprint gate."""
     extensions = request.extensions or {}
     raw = extensions.get("runtimeFingerprint")
     if not raw:
@@ -171,8 +197,16 @@ def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        _raise_invalid_parameter(
+            "extensions.runtimeFingerprint must be a JSON object of the expected "
+            "runtime fingerprint; the provided value is not valid JSON."
+        )
+    if not isinstance(parsed, dict):
+        _raise_invalid_parameter(
+            "extensions.runtimeFingerprint must be a JSON object of the expected "
+            "runtime fingerprint; the provided value is not an object."
+        )
+    return parsed
 
 
 def _ensure_vm_restore_fingerprint(
@@ -182,14 +216,28 @@ def _ensure_vm_restore_fingerprint(
     """
     Runtime fingerprint equality is a hard scheduling gate (OSEP-0015 §10).
 
-    When the caller supplies an expected fingerprint it must match the frozen
-    fingerprint field-for-field; a mismatch must not degrade into a cold start
-    or a cross-version restore.
+    When the caller supplies an expected fingerprint it must equal the frozen
+    fingerprint with the *same key set*: a subset would let the caller skip
+    gating on the fields it omitted, and extra keys mean the fingerprints
+    simply differ. A mismatch must not degrade into a cold start or a
+    cross-version restore.
     """
     frozen = restore_config.runtime_fingerprint
     expected = _caller_runtime_fingerprint(request)
     if not frozen or not expected:
         return
+    missing = sorted(set(frozen) - set(expected))
+    if missing:
+        _raise_runtime_incompatible(
+            f"Runtime fingerprint mismatch: snapshot froze keys {sorted(frozen)} "
+            f"but the request expected {sorted(expected)} (missing {missing})."
+        )
+    extra = sorted(set(expected) - set(frozen))
+    if extra:
+        _raise_runtime_incompatible(
+            f"Runtime fingerprint mismatch: snapshot froze keys {sorted(frozen)} "
+            f"but the request expected {sorted(expected)} (unexpected {extra})."
+        )
     for key, value in expected.items():
         if str(frozen.get(key)) != str(value):
             _raise_runtime_incompatible(

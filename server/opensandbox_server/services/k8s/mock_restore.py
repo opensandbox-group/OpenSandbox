@@ -117,6 +117,11 @@ class MockRestoreExecutor:
             return MockRestoreStatus(state="Failed", error_code=RESTORE_FAILED_ERROR_CODE, message="target cleaned")
         if sandbox.phase == "Running":
             return MockRestoreStatus(state="Running")
+        # Failed is terminal: watch-driven reconciles observe the failure
+        # without re-executing the restore. Only an explicit retry() (which
+        # resets the phase to Pending) re-arms the executor.
+        if sandbox.phase == "Failed":
+            return MockRestoreStatus(state="Failed", error_code=RESTORE_FAILED_ERROR_CODE, message="restore failed (terminal; retry to re-arm)")
 
         if sandbox.attempts == 0:
             sandbox.attempts = 1
