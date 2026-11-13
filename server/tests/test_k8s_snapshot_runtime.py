@@ -294,6 +294,80 @@ def _vm_snapshot_cr(
     return cr
 
 
+def test_create_vm_snapshot_rejected_when_gate_disabled_by_default() -> None:
+    """The VM snapshot feature gate is disabled by default: an explicit
+    VMSnapshot create must be rejected synchronously with the stable
+    CAPABILITY_NOT_SUPPORTED code and must not submit any CR (no 15-minute
+    Creating wait; mirrors the Docker/Flux VM capability semantics)."""
+    k8s_client = FakeK8sClient()
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert status.reason == "CAPABILITY_NOT_SUPPORTED"
+    assert status.message
+    assert k8s_client.created == [], "disabled gate must not submit a SandboxSnapshot CR"
+
+
+def test_create_vm_snapshot_rejected_when_gate_explicitly_disabled() -> None:
+    k8s_client = FakeK8sClient()
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=False,
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert k8s_client.created == []
+
+
+def test_create_rootfs_snapshot_unchanged_when_gate_disabled() -> None:
+    """Rootfs keeps the synchronous wait path regardless of the VM gate."""
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _snapshot_cr(
+        phase="Succeed",
+        containers=[{"containerName": "sandbox", "imageUri": "registry/sandbox:snap"}],
+    )
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.READY
+    assert status.image == "registry/sandbox:snap"
+    assert len(k8s_client.created) == 1
+
+
 def test_create_vm_snapshot_submits_cr_and_returns_creating_without_waiting() -> None:
     k8s_client = FakeK8sClient()
     runtime = KubernetesSnapshotRuntime(
@@ -301,6 +375,7 @@ def test_create_vm_snapshot_submits_cr_and_returns_creating_without_waiting() ->
         namespace="default",
         wait_timeout_seconds=0,
         poll_interval_seconds=0,
+        enable_vm_snapshot=True,
     )
 
     status = runtime.create_snapshot(
@@ -332,6 +407,7 @@ def test_create_vm_snapshot_is_idempotent_when_existing_cr_matches() -> None:
         namespace="default",
         wait_timeout_seconds=0,
         poll_interval_seconds=0,
+        enable_vm_snapshot=True,
     )
 
     status = runtime.create_snapshot(
@@ -360,6 +436,7 @@ def test_create_vm_snapshot_rejects_existing_cr_for_different_source_sandbox() -
         namespace="default",
         wait_timeout_seconds=0,
         poll_interval_seconds=0,
+        enable_vm_snapshot=True,
     )
 
     status = runtime.create_snapshot(
@@ -384,6 +461,7 @@ def test_create_vm_snapshot_rejects_existing_cr_for_different_policy() -> None:
         namespace="default",
         wait_timeout_seconds=0,
         poll_interval_seconds=0,
+        enable_vm_snapshot=True,
     )
 
     status = runtime.create_snapshot(

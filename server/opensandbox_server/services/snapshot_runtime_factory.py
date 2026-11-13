@@ -53,6 +53,7 @@ def create_snapshot_runtime(
             k8s_client,
             namespace=namespace,
             wait_timeout_seconds=kubernetes_config.snapshot_create_timeout_seconds,
+            enable_vm_snapshot=kubernetes_config.enable_vm_snapshot,
         )
 
     if runtime_type == "flux":

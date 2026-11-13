@@ -59,6 +59,33 @@ def test_create_snapshot_runtime_uses_kubernetes_snapshot_create_timeout() -> No
     assert runtime._wait_timeout_seconds == 1234
 
 
+def test_create_snapshot_runtime_disables_vm_snapshot_gate_by_default() -> None:
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="opensandbox/execd:test"),
+        kubernetes=KubernetesRuntimeConfig(namespace="default"),
+    )
+
+    runtime = create_snapshot_runtime(config, k8s_client=object())
+
+    assert isinstance(runtime, KubernetesSnapshotRuntime)
+    assert runtime._enable_vm_snapshot is False
+
+
+def test_create_snapshot_runtime_wires_vm_snapshot_gate_from_config() -> None:
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="opensandbox/execd:test"),
+        kubernetes=KubernetesRuntimeConfig(
+            namespace="default",
+            enable_vm_snapshot=True,
+        ),
+    )
+
+    runtime = create_snapshot_runtime(config, k8s_client=object())
+
+    assert isinstance(runtime, KubernetesSnapshotRuntime)
+    assert runtime._enable_vm_snapshot is True
+
+
 def test_create_snapshot_runtime_requires_docker_client_for_docker() -> None:
     config = AppConfig(runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"))
 

@@ -51,6 +51,7 @@ PUBLIC_SNAPSHOT_SCOPE_VALUE = "public"
 PUBLIC_SNAPSHOT_TYPE_LABEL = "opensandbox.io/snapshot-type"
 PUBLIC_SNAPSHOT_TYPE_VM_VALUE = "vm"
 VM_SNAPSHOT_DEFAULT_ERROR_CODE = "CHECKPOINT_FAILED"
+VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE = "CAPABILITY_NOT_SUPPORTED"
 MAIN_CONTAINER_NAME = "sandbox"
 DEFAULT_WAIT_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
@@ -79,11 +80,13 @@ class KubernetesSnapshotRuntime:
         namespace: str,
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        enable_vm_snapshot: bool = False,
     ) -> None:
         self._k8s_client = k8s_client
         self._namespace = namespace
         self._wait_timeout_seconds = wait_timeout_seconds
         self._poll_interval_seconds = poll_interval_seconds
+        self._enable_vm_snapshot = enable_vm_snapshot
 
     def supports_create_snapshot(self) -> bool:
         return True
@@ -98,6 +101,22 @@ class KubernetesSnapshotRuntime:
         spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         effective_spec = spec or SnapshotCreateSpec()
+        if effective_spec.snapshot_type is SnapshotType.VM_SNAPSHOT and not self._enable_vm_snapshot:
+            # OSEP-0015 Phase 1 gate: without the downstream checkpoint agent an
+            # accepted VM snapshot can only end in the 15-minute committing
+            # timeout. Reject synchronously with the stable capability code
+            # (same semantics as the Docker/Flux runtimes) and submit no CR.
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+                message=(
+                    "VM snapshots are disabled on this server "
+                    "(kubernetes.enable_vm_snapshot=false); the OSEP-0015 "
+                    "checkpoint agent integration is not enabled."
+                ),
+                error_code=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+            )
+
         snapshot_name = build_public_snapshot_name(snapshot_id)
         body = self._build_snapshot_body(
             snapshot_id,
