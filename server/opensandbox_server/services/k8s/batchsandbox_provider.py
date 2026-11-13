@@ -29,7 +29,10 @@ from opensandbox_server.config import (
     INGRESS_MODE_GATEWAY,
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
-from opensandbox_server.services.constants import OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_SNAPSHOT_ID_LABEL,
+)
 from opensandbox_server.services.helpers import format_ingress_endpoint
 from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
@@ -122,10 +125,21 @@ class BatchSandboxProvider(WorkloadProvider):
         credential_proxy_enabled: bool = False,
         resource_requests: Optional[Dict[str, str]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        restore_from_snapshot = (restore_from_snapshot or "").strip() or None
         windows_profile = is_windows_profile(platform)
+
+        if restore_from_snapshot and extensions.get("poolRef"):
+            raise ValueError(
+                "restoreFromSnapshot is not supported together with extensions.poolRef."
+            )
+        if restore_from_snapshot and volumes:
+            raise ValueError("restoreFromSnapshot is not supported with volumes.")
+        if restore_from_snapshot and network_policy is not None:
+            raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -254,6 +268,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 "spec": pod_spec,
             },
         }
+        if restore_from_snapshot:
+            spec["restoreFromSnapshot"] = restore_from_snapshot
+            labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         runtime_manifest = {
             "apiVersion": f"{self.group}/{self.version}",

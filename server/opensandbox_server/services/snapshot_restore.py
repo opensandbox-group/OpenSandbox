@@ -22,12 +22,33 @@ from fastapi import HTTPException, status
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
+DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 
-def resolve_sandbox_image_from_request(request: CreateSandboxRequest) -> CreateSandboxRequest:
+def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> None:
+    """Reject VM restore until an explicit runtime integration gate is enabled."""
+    if runtime_type != "kubernetes" or not enabled:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail={
+                "code": "SNAPSHOT::CAPABILITY_NOT_SUPPORTED",
+                "message": (
+                    "VMSnapshot restore requires the Kubernetes BatchSandbox "
+                    "runtime integration and an explicit feature gate."
+                ),
+            },
+        )
+
+
+def resolve_sandbox_image_from_request(
+    request: CreateSandboxRequest,
+    *,
+    runtime_type: str = "",
+    vm_snapshot_restore_enabled: bool = False,
+) -> CreateSandboxRequest:
     """
     Normalize a sandbox create request to an effective image-backed request.
 
@@ -69,18 +90,32 @@ def resolve_sandbox_image_from_request(request: CreateSandboxRequest) -> CreateS
             },
         )
 
-    restore_image = (snapshot.restore_config.image or "").strip()
-    if not restore_image:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
-                "message": f"Snapshot {snapshot_id} does not have a restorable image.",
-            },
-        )
+    if snapshot.snapshot_type is SnapshotType.VM_SNAPSHOT:
+        ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
+        # The image is only a CRI placeholder until controller/runtime
+        # integration is implemented; it must never be treated as an OCI image.
+        request.image = ImageSpec(uri=f"{DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX}{snapshot_id}")
+        request.snapshot_id = snapshot_id
+        if request.extensions is None:
+            request.extensions = {}
+        request.extensions["snapshotType"] = SnapshotType.VM_SNAPSHOT.value
+    else:
+        restore_image = (snapshot.restore_config.image or "").strip()
+        if not restore_image:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
+                    "message": f"Snapshot {snapshot_id} does not have a restorable image.",
+                },
+            )
 
-    request.image = ImageSpec(uri=restore_image)
-    request.snapshot_id = snapshot_id
+        request.image = ImageSpec(uri=restore_image)
+        request.snapshot_id = snapshot_id
+        # The persisted snapshot type is authoritative. Do not let a caller
+        # supplied extension upgrade a Rootfs snapshot into the VM restore path.
+        if request.extensions is not None:
+            request.extensions.pop("snapshotType", None)
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
     # Inject team_id from the snapshot record into extensions so the flux
@@ -95,5 +130,8 @@ def resolve_sandbox_image_from_request(request: CreateSandboxRequest) -> CreateS
 
 __all__ = [
     "DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT",
+    "DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX",
+    "VM_SNAPSHOT_RESTORE_ENV",
+    "ensure_vm_snapshot_restore_supported",
     "resolve_sandbox_image_from_request",
 ]
