@@ -27,14 +27,11 @@ from fastapi import HTTPException, status
 from starlette.concurrency import run_in_threadpool
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
-from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
-from opensandbox_server.services.constants import SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState
-from opensandbox_server.services.snapshot_repository import SnapshotRepository
-from opensandbox_server.services.snapshot_runtime import SNAPSHOT_PUBLISHING_REASON
-from opensandbox_server.tenants.context import get_current_tenant
+from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
+DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 SnapshotRevalidator = Callable[[SnapshotRecord], SnapshotRecord]
 # Tracks restores between DB READY check and runtime intent creation so
@@ -42,77 +39,26 @@ SnapshotRevalidator = Callable[[SnapshotRecord], SnapshotRecord]
 _INFLIGHT_RESTORES_LOCK = Lock()
 _INFLIGHT_SNAPSHOT_RESTORES: dict[str, int] = {}
 
-
-@contextmanager
-def snapshot_restore_inflight(
-    snapshot_id: str | None,
-    *,
-    template_id: str | None = None,
-) -> Iterator[None]:
-    normalized = "" if (template_id or "").strip() else (snapshot_id or "").strip()
-    if not normalized:
-        yield
-        return
-    with _INFLIGHT_RESTORES_LOCK:
-        _INFLIGHT_SNAPSHOT_RESTORES[normalized] = (
-            _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 0) + 1
+def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> None:
+    """Reject VM restore until an explicit runtime integration gate is enabled."""
+    if runtime_type != "kubernetes" or not enabled:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail={
+                "code": "SNAPSHOT::CAPABILITY_NOT_SUPPORTED",
+                "message": (
+                    "VMSnapshot restore requires the Kubernetes BatchSandbox "
+                    "runtime integration and an explicit feature gate."
+                ),
+            },
         )
-    try:
-        yield
-    finally:
-        with _INFLIGHT_RESTORES_LOCK:
-            remaining = _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 1) - 1
-            if remaining <= 0:
-                _INFLIGHT_SNAPSHOT_RESTORES.pop(normalized, None)
-            else:
-                _INFLIGHT_SNAPSHOT_RESTORES[normalized] = remaining
 
 
-def has_inflight_snapshot_restore(snapshot_id: str) -> bool:
-    normalized = (snapshot_id or "").strip()
-    if not normalized:
-        return False
-    with _INFLIGHT_RESTORES_LOCK:
-        return _INFLIGHT_SNAPSHOT_RESTORES.get(normalized, 0) > 0
-_SNAPSHOT_REVALIDATORS: WeakKeyDictionary[SnapshotRepository, SnapshotRevalidator] = (
-    WeakKeyDictionary()
-)
-
-
-def register_snapshot_revalidator(
-    repository: SnapshotRepository,
-    revalidator: SnapshotRevalidator,
-) -> None:
-    try:
-        _SNAPSHOT_REVALIDATORS[repository] = revalidator
-    except TypeError:
-        return
-
-
-def unregister_snapshot_revalidator(
-    repository: SnapshotRepository,
-    revalidator: SnapshotRevalidator,
-) -> None:
-    try:
-        if _SNAPSHOT_REVALIDATORS.get(repository) == revalidator:
-            _SNAPSHOT_REVALIDATORS.pop(repository, None)
-    except TypeError:
-        return
-
-
-def get_snapshot_revalidator(
-    repository: SnapshotRepository,
-) -> SnapshotRevalidator | None:
-    try:
-        return _SNAPSHOT_REVALIDATORS.get(repository)
-    except TypeError:
-        return None
-
-
-async def resolve_sandbox_image_from_request(
+def resolve_sandbox_image_from_request(
     request: CreateSandboxRequest,
     *,
-    revalidate_snapshot: SnapshotRevalidator | None = None,
+    runtime_type: str = "",
+    vm_snapshot_restore_enabled: bool = False,
 ) -> CreateSandboxRequest:
     """
     Normalize a sandbox create request to an effective image-backed request.
@@ -178,42 +124,32 @@ async def resolve_sandbox_image_from_request(
             },
         )
 
-    restore_image = (snapshot.restore_config.image or "").strip()
-    if not restore_image:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
-                "message": f"Snapshot {snapshot_id} does not have a restorable image.",
-            },
-        )
+    if snapshot.snapshot_type is SnapshotType.VM_SNAPSHOT:
+        ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
+        # The image is only a CRI placeholder until controller/runtime
+        # integration is implemented; it must never be treated as an OCI image.
+        request.image = ImageSpec(uri=f"{DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX}{snapshot_id}")
+        request.snapshot_id = snapshot_id
+        if request.extensions is None:
+            request.extensions = {}
+        request.extensions["snapshotType"] = SnapshotType.VM_SNAPSHOT.value
+    else:
+        restore_image = (snapshot.restore_config.image or "").strip()
+        if not restore_image:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "SNAPSHOT::INVALID_RESTORE_CONFIG",
+                    "message": f"Snapshot {snapshot_id} does not have a restorable image.",
+                },
+            )
 
-    request.image = ImageSpec(uri=restore_image)
-    request.snapshot_id = snapshot_id
-    request._resolved_snapshot_backend = (snapshot.restore_config.backend or "").strip() or None
-    request._resolved_rootfs_only = (
-        request._resolved_snapshot_backend == "fsb" and snapshot.mode == "rootfsOnly"
-    )
-    if request.resource_limits is None and not request._resolved_rootfs_only:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "code": SandboxErrorCodes.INVALID_PARAMETER,
-                "message": "resourceLimits required for this snapshot",
-            },
-        )
-    if snapshot.restore_config.limits:
-        request._resolved_snapshot_limits = dict(snapshot.restore_config.limits)
-    if request._resolved_snapshot_backend == "fsb":
-        if snapshot.restore_config.runtime_envs is not None:
-            request._resolved_snapshot_runtime_envs = dict(snapshot.restore_config.runtime_envs)
-        request._resolved_snapshot_execd_auth_enabled = snapshot.restore_config.execd_auth_enabled
-    request._resolved_snapshot_manifest_ref = (
-        (snapshot.restore_config.manifest_ref or "").strip() or None
-    )
-    request._resolved_snapshot_artifact_digest = (
-        (snapshot.restore_config.artifact_digest or "").strip() or None
-    )
+        request.image = ImageSpec(uri=restore_image)
+        request.snapshot_id = snapshot_id
+        # The persisted snapshot type is authoritative. Do not let a caller
+        # supplied extension upgrade a Rootfs snapshot into the VM restore path.
+        if request.extensions is not None:
+            request.extensions.pop("snapshotType", None)
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
     # Inject team_id from the snapshot record into extensions so the flux
@@ -228,9 +164,9 @@ async def resolve_sandbox_image_from_request(
 
 __all__ = [
     "DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT",
-    "get_snapshot_revalidator",
-    "has_inflight_snapshot_restore",
-    "register_snapshot_revalidator",
+    "DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX",
+    "VM_SNAPSHOT_RESTORE_ENV",
+    "ensure_vm_snapshot_restore_supported",
     "resolve_sandbox_image_from_request",
     "snapshot_restore_inflight",
     "unregister_snapshot_revalidator",

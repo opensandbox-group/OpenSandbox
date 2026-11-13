@@ -35,26 +35,11 @@ from opensandbox_server.config import (
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
 from opensandbox_server.services.constants import (
-    BATCHSANDBOX_NAME_LABEL,
-    EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
-    SANDBOX_MANAGED_PVCS_ANNOTATION,
-    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
-    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
-    SandboxErrorCodes,
+    SANDBOX_SNAPSHOT_ID_LABEL,
 )
-from opensandbox_server.services.helpers import (
-    format_ingress_endpoint,
-    is_egress_forward_mode,
-)
-from opensandbox_server.api.schema import (
-    AllocationSummary,
-    CreateSandboxRequest,
-    Endpoint,
-    ImageSpec,
-    PlatformSpec,
-    Volume,
-)
+from opensandbox_server.services.helpers import format_ingress_endpoint
+from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
     build_image_pull_secret_name,
@@ -467,11 +452,22 @@ class BatchSandboxProvider(WorkloadProvider):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
-        egress_signing_private_pem: Optional[str] = None,
+        egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        restore_from_snapshot = (restore_from_snapshot or "").strip() or None
         windows_profile = is_windows_profile(platform)
+
+        if restore_from_snapshot and extensions.get("poolRef"):
+            raise ValueError(
+                "restoreFromSnapshot is not supported together with extensions.poolRef."
+            )
+        if restore_from_snapshot and volumes:
+            raise ValueError("restoreFromSnapshot is not supported with volumes.")
+        if restore_from_snapshot and network_policy is not None:
+            raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -646,6 +642,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 "spec": pod_spec,
             },
         }
+        if restore_from_snapshot:
+            spec["restoreFromSnapshot"] = restore_from_snapshot
+            labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         if POD_NAME_PREFIX_KEY in extensions:
             spec["podNamePrefix"] = extensions[POD_NAME_PREFIX_KEY]

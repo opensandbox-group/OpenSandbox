@@ -129,6 +129,7 @@ from opensandbox_server.services.validators import (
 )
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.provider_factory import create_workload_provider
+from opensandbox_server.services.snapshot_models import SnapshotType
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 from opensandbox_server.tenants.context import (
     get_current_tenant,
@@ -1301,7 +1302,11 @@ class KubernetesSandboxService(
             )
 
         if not has_pool_ref:
-            request = await resolve_sandbox_image_from_request(request)
+            request = resolve_sandbox_image_from_request(
+                request,
+                runtime_type=self.app_config.runtime.type,
+                vm_snapshot_restore_enabled=self.app_config.kubernetes.enable_vm_snapshot_restore,
+            )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
@@ -1413,7 +1418,11 @@ class KubernetesSandboxService(
                     egress_settings=context.egress_settings,
                     volumes=request.volumes,
                     platform=request.platform,
-                    egress_signing_private_pem=context.egress_signing_private_pem,
+                    restore_from_snapshot=(
+                        request.snapshot_id
+                        if request.extensions and request.extensions.get("snapshotType") == SnapshotType.VM_SNAPSHOT.value
+                        else None
+                    ),
                 )
                 context.egress_signing_private_pem = None
             except ValueError:

@@ -719,7 +719,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": "poolRef is not supported by the Docker provider. Use Kubernetes BatchSandbox provider instead.",
                 },
             )
-        request = await resolve_sandbox_image_from_request(request)
+        request = resolve_sandbox_image_from_request(
+            request,
+            runtime_type=self.app_config.runtime.type,
+            vm_snapshot_restore_enabled=False,
+        )
         ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)

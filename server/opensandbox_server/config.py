@@ -995,6 +995,13 @@ class KubernetesRuntimeConfig(BaseModel):
         gt=0,
         description="Fallback status-check interval in seconds when no workload change notification arrives during creation.",
     )
+    enable_vm_snapshot_restore: bool = Field(
+        default=False,
+        description=(
+            "Enable the experimental Kubernetes BatchSandbox VM snapshot restore marker. "
+            "This is disabled by default until the controller/runtime integration is deployed."
+        ),
+    )
     execd_init_resources: Optional["ExecdInitResources"] = Field(
         default=None,
         description=(

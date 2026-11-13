@@ -307,7 +307,11 @@ class FluxSandboxService(SandboxService, ExtensionService):
         has_pool_ref = bool(pool_ref)
 
         if not has_pool_ref:
-            request = resolve_sandbox_image_from_request(request)
+            request = resolve_sandbox_image_from_request(
+                request,
+                runtime_type=self.app_config.runtime.type,
+                vm_snapshot_restore_enabled=False,
+            )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
