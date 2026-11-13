@@ -392,7 +392,8 @@ async def renew_sandbox_expiration(
     response_model_exclude_none=True,
     status_code=status.HTTP_201_CREATED,
     responses={
-        201: {"description": "Snapshot created"},
+        201: {"description": "Snapshot created synchronously with a terminal state"},
+        202: {"description": "VMSnapshot creation accepted; poll GET /snapshots/{snapshotId} for the terminal state"},
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
@@ -410,10 +411,16 @@ def create_snapshot(
 ) -> Snapshot:
     """
     Create a persistent point-in-time snapshot from a sandbox.
+
+    Rootfs snapshots complete synchronously and return 201 with the final
+    state. VMSnapshot requests (OSEP-0015) are accepted asynchronously and
+    return 202 with state=Creating; poll GET /snapshots/{snapshotId}.
     """
     create_request = request or CreateSnapshotRequest()
     snapshot = snapshot_service.create_snapshot(sandbox_id, create_request)
     response.headers["Location"] = f"/v1/snapshots/{snapshot.id}"
+    if snapshot.snapshot_type == "VMSnapshot" and snapshot.status.state == "Creating":
+        response.status_code = status.HTTP_202_ACCEPTED
     return snapshot
 
 

@@ -25,7 +25,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotArtifact, SnapshotState, SnapshotType
+
+
+@dataclass(frozen=True)
+class SnapshotCreateSpec:
+    """
+    Type-aware creation parameters for a snapshot.
+
+    ``snapshot_type`` selects the persisted representation (Rootfs image vs VM
+    checkpoint artifact). ``runtime_class_name`` is only meaningful for the VM
+    track and is echoed into the SandboxSnapshot CR spec.
+    """
+
+    snapshot_type: SnapshotType = SnapshotType.ROOTFS
+    runtime_class_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -35,6 +49,11 @@ class SnapshotRuntimeStatus:
     team_id: Optional[str] = None
     reason: Optional[str] = None
     message: Optional[str] = None
+    error_code: Optional[str] = None
+    artifact: Optional[SnapshotArtifact] = None
+    runtime_fingerprint: Optional[dict[str, str]] = None
+    resources: Optional[dict[str, str]] = None
+    runtime_class_name: Optional[str] = None
 
 
 class SnapshotRuntime(Protocol):
@@ -52,9 +71,14 @@ class SnapshotRuntime(Protocol):
         self,
         snapshot_id: str,
         sandbox_id: str,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         """
-        Create a snapshot for a sandbox and return the final runtime status.
+        Create a snapshot for a sandbox and return the runtime status.
+
+        Rootfs runtimes return a terminal status synchronously. VM snapshot
+        runtimes may return a non-terminal (Creating) status after submitting
+        the work; the server reconciles terminal state separately.
         """
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
@@ -88,6 +112,7 @@ class NoopSnapshotRuntime:
         self,
         snapshot_id: str,
         sandbox_id: str,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         raise NotImplementedError(self.create_snapshot_unsupported_message())
 
@@ -107,6 +132,7 @@ class NoopSnapshotRuntime:
 
 __all__ = [
     "SnapshotRuntime",
+    "SnapshotCreateSpec",
     "SnapshotRuntimeStatus",
     "NoopSnapshotRuntime",
 ]
