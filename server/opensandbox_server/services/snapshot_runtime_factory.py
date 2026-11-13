@@ -57,8 +57,8 @@ def create_snapshot_runtime(
         kubernetes_runtime: SnapshotRuntime = KubernetesSnapshotRuntime(
             k8s_client,
             namespace=namespace,
-            postgresql_ha_enabled=active_config.store.type == "postgresql",
-            workload_provider_type=kubernetes_config.workload_provider,
+            wait_timeout_seconds=kubernetes_config.snapshot_create_timeout_seconds,
+            enable_vm_snapshot=kubernetes_config.enable_vm_snapshot,
         )
         # fsb sandboxes (fsb-*) coexist with pod sandboxes under the same
         # Kubernetes-mode server; their snapshots go through FastPath. Both
