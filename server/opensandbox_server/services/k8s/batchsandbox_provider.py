@@ -110,80 +110,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-POD_NAME_PREFIX_KEY = "kubernetes.podNamePrefix"
-
-# The controller overlays these labels when recreating a dedicated Pod. Keeping
-# the overrides in object metadata avoids incrementing spec.generation, which
-# is also used to acknowledge pause/resume requests.
-POD_LABEL_OVERRIDES_ANNOTATION = "sandbox.opensandbox.io/pod-label-overrides"
-# The overrides annotation is rewritten whole, so each write is fenced by the
-# resourceVersion it was merged from and retried on a conflict.
-POD_LABEL_OVERRIDES_WRITE_ATTEMPTS = 5
-
-
-_PUBLIC_STATE_BY_PHASE = {
-    "Pending": "Pending",
-    "Succeed": "Running",
-    "Running": "Running",
-    "Pausing": "Pausing",
-    "Paused": "Paused",
-    "Resuming": "Resuming",
-    "Failed": "Failed",
-    # A workload whose main container exited 0 is terminal; report it with the
-    # existing terminal vocabulary instead of a running state.
-    "Completed": "Terminated",
-}
-
-# The condition the controller turns on when a sandbox enters each phase. False
-# conditions are dropped, so its lastTransitionTime marks the phase change.
-_TRANSITION_CONDITIONS_BY_PHASE = {
-    "Succeed": ["Ready"],
-    "Running": ["Ready"],
-    "Pausing": ["Progressing"],
-    "Paused": ["Paused"],
-    "Resuming": ["Progressing"],
-    "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
-}
-
-
-def _template_readiness_probe(container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Resolve named probe ports before the runtime replaces the template container."""
-    probe = deepcopy(container.get("readinessProbe"))
-    if not isinstance(probe, dict):
-        return None
-
-    for handler in ("httpGet", "tcpSocket"):
-        action = probe.get(handler)
-        if not isinstance(action, dict) or not isinstance(action.get("port"), str):
-            continue
-        for port in container.get("ports") or []:
-            if not isinstance(port, dict) or port.get("name") != action["port"]:
-                continue
-            number = port.get("containerPort")
-            if isinstance(number, int):
-                action["port"] = number
-                return probe
-    return probe
-
-
-def _merge_security_context(
-    template_sc: Dict[str, Any], runtime_sc: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Merge the template's container securityContext into the runtime one.
-
-    Nested dicts (capabilities, seccompProfile, ...) merge recursively so a
-    template member on one key (e.g. capabilities.add) survives even when the
-    runtime populates another key of the same field (e.g. capabilities.drop from
-    network-policy wiring). On actual conflicting leaves, the runtime value wins.
-    """
-    merged = dict(template_sc)
-    for key, runtime_value in runtime_sc.items():
-        template_value = merged.get(key)
-        if isinstance(runtime_value, dict) and isinstance(template_value, dict):
-            merged[key] = _merge_security_context(template_value, runtime_value)
-        else:
-            merged[key] = runtime_value
-    return merged
+# OSEP-0015 §5: the restore pod's CRI image reference is the checkpoint-import
+# reference `osb-vm-snap/<snapshotName>`; the checkpoint agent registers it
+# into the node image store during warm/restore before the pod is admitted.
+VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 
 class BatchSandboxProvider(WorkloadProvider):
@@ -440,8 +370,8 @@ class BatchSandboxProvider(WorkloadProvider):
         sandbox_id: str,
         namespace: str,
         image_spec: Optional[ImageSpec],
-        entrypoint: Optional[List[str]],
-        env: Mapping[str, Optional[str]],
+        entrypoint: List[str],
+        env: Dict[str, str],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -468,6 +398,14 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError("restoreFromSnapshot is not supported with volumes.")
         if restore_from_snapshot and network_policy is not None:
             raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
+
+        if restore_from_snapshot and image_spec is None:
+            # VM restore carries no OCI image from the caller; the pod template
+            # still needs a CRI reference and OSEP-0015 §5 pins it to the
+            # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
+            # the checkpoint agent registers into the node image store before
+            # the pod is admitted.
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{restore_from_snapshot}")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
