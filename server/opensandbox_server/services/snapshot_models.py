@@ -36,6 +36,22 @@ class SnapshotState(str, Enum):
     FAILED = "Failed"
 
 
+class SnapshotType(str, Enum):
+    """The persisted snapshot representation and restore contract."""
+
+    ROOTFS = "Rootfs"
+    VM_SNAPSHOT = "VMSnapshot"
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotArtifact:
+    """A content-addressed artifact produced by a VM snapshot runtime."""
+
+    uri: str
+    digest: str | None = None
+    size_bytes: int | None = None
+
+
 @dataclass(slots=True)
 class SnapshotRestoreConfig:
     """
@@ -48,6 +64,10 @@ class SnapshotRestoreConfig:
 
     image: str | None = None
     team_id: str | None = None
+    artifact: SnapshotArtifact | None = None
+    runtime_fingerprint: dict[str, str] | None = None
+    resources: dict[str, str] | None = None
+    runtime_class_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -59,6 +79,7 @@ class SnapshotStatusRecord:
     state: SnapshotState
     reason: str | None = None
     message: str | None = None
+    error_code: str | None = None
     last_transition_at: datetime | None = None
 
 
@@ -72,6 +93,7 @@ class SnapshotRecord:
     source_sandbox_id: str
     name: str | None = None
     description: str | None = None
+    snapshot_type: SnapshotType = SnapshotType.ROOTFS
     restore_config: SnapshotRestoreConfig = field(default_factory=SnapshotRestoreConfig)
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
@@ -82,6 +104,8 @@ class SnapshotRecord:
 
 __all__ = [
     "SnapshotState",
+    "SnapshotType",
+    "SnapshotArtifact",
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",
     "SnapshotRecord",
