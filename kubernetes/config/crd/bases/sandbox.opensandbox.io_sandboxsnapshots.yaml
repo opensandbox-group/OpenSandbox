@@ -53,6 +53,19 @@ spec:
               Pure atomic capability: caller fills spec, Controller only reads spec.
               Registry/snapshotPushSecret/snapshotType come from Controller Manager startup params.
             properties:
+              policy:
+                description: SnapshotPolicy defines how a SandboxSnapshot is produced.
+                properties:
+                  type:
+                    description: Type is empty for legacy objects and is treated as Rootfs by the controller.
+                    enum:
+                    - Rootfs
+                    - VMSnapshot
+                    type: string
+                type: object
+              runtimeClassName:
+                description: RuntimeClassName is the runtime class used by the source sandbox.
+                type: string
               sandboxName:
                 description: |-
                   SandboxName is the name of the target BatchSandbox (same namespace as SandboxSnapshot).
@@ -130,6 +143,53 @@ spec:
                   observed by the Controller.
                 format: int64
                 type: integer
+              artifactSizeBytes:
+                description: ArtifactSizeBytes is the size of the uploaded VM checkpoint artifact.
+                format: int64
+                type: integer
+              artifactUri:
+                description: ArtifactURI is the URI of the uploaded VM checkpoint artifact.
+                type: string
+              archiveSha256:
+                description: ArchiveSha256 is the SHA-256 digest of the checkpoint archive.
+                type: string
+              errorCode:
+                description: ErrorCode is a stable failure classification.
+                type: string
+              resources:
+                description: Resources are the source CPU and memory values used for restore matching.
+                properties:
+                  cpu:
+                    format: int64
+                    type: integer
+                  memory:
+                    format: int64
+                    type: integer
+                type: object
+              runtimeFingerprint:
+                description: RuntimeFingerprint is the source runtime metadata used for restore matching.
+                properties:
+                  containerdVersion:
+                    type: string
+                  cpuFeatureSet:
+                    type: string
+                  firecrackerVersion:
+                    type: string
+                  guestKernelDigest:
+                    type: string
+                  guestRootfsDigest:
+                    type: string
+                  kataAgentDigest:
+                    type: string
+                  kataCommit:
+                    type: string
+                  kataPatchSetDigest:
+                    type: string
+                  runtimeClassName:
+                    type: string
+                  runtimeConfigDigest:
+                    type: string
+                type: object
               phase:
                 description: Phase indicates the current phase of the snapshot.
                 enum:
