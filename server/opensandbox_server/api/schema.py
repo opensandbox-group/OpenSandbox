@@ -1518,6 +1518,14 @@ class SnapshotStatus(BaseModel):
         default=None,
         description="Human-readable message describing the current state or failure reason",
     )
+    error_code: Optional[str] = Field(
+        None,
+        alias="errorCode",
+        description=(
+            "Stable error classification (OSEP-0015 §13) for Failed snapshots, "
+            "e.g. CHECKPOINT_TIMEOUT or CAPABILITY_NOT_SUPPORTED"
+        ),
+    )
     last_transition_at: Optional[datetime] = Field(
         default=None,
         description="Timestamp of the last state transition",
@@ -1538,29 +1546,41 @@ class CreateSnapshotRequest(BaseModel):
         min_length=1,
         description="Optional human-readable snapshot name",
     )
-    mode: Optional[Literal["full", "rootfsOnly"]] = Field(
-        default=None,
+    snapshot_type: Optional[Literal["Rootfs", "VMSnapshot"]] = Field(
+        None,
+        alias="snapshotType",
         description=(
-            "What the snapshot persists. 'full' (default) is the most "
-            "complete capture the runtime supports: on the fast-sandbox "
-            "backend that includes memory and process state (restoring "
-            "resumes in place; rejected with 409 when the sandbox has "
-            "attached volumes); Docker and Kubernetes snapshots capture the "
-            "filesystem only and do not restore running processes. "
-            "'rootfsOnly' captures only the writable filesystem (external "
-            "mounted volumes are excluded and follow their own lifecycle); "
-            "restoring boots a fresh sandbox from the disk, so the entrypoint "
-            "re-runs and resume takes seconds instead of milliseconds. 'rootfsOnly' "
-            "requires the fast-sandbox backend; other backends reject it "
-            "before any capture starts, and an unqualified fast-sandbox "
-            "node fails the snapshot instead of silently producing a "
-            "full artifact."
+            "Persisted snapshot representation. Rootfs keeps the synchronous "
+            "image-based path; VMSnapshot captures full VM state asynchronously "
+            "(OSEP-0015). Omitted defaults to the runtime's Rootfs behavior."
         ),
     )
 
-    model_config = ConfigDict(
-        extra="forbid",
+    class Config:
+        populate_by_name = True
+
+
+class SnapshotArtifactInfo(BaseModel):
+    """
+    Content-addressed VM checkpoint artifact produced by a VMSnapshot.
+    """
+    uri: str = Field(..., description="Object storage URI of the checkpoint artifact")
+    digest: Optional[str] = Field(
+        None,
+        description="SHA-256 digest of the checkpoint archive",
     )
+    size_bytes: Optional[int] = Field(
+        None,
+        alias="sizeBytes",
+        description="Size of the checkpoint artifact in bytes",
+    )
+
+    class Config:
+        populate_by_name = True
+
+
+# Backwards-compatible alias: the API model for artifact metadata.
+SnapshotArtifact = SnapshotArtifactInfo
 
 
 class Snapshot(BaseModel):
@@ -1576,9 +1596,28 @@ class Snapshot(BaseModel):
         default=None,
         description="Optional human-readable snapshot name",
     )
+    snapshot_type: Optional[str] = Field(
+        None,
+        alias="snapshotType",
+        description="Snapshot representation (Rootfs or VMSnapshot); omitted for legacy records",
+    )
     image: Optional[str] = Field(
         None,
         description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    artifact: Optional[SnapshotArtifactInfo] = Field(
+        None,
+        description="VM checkpoint artifact metadata; present only for VMSnapshot records",
+    )
+    runtime_fingerprint: Optional[Dict[str, str]] = Field(
+        None,
+        alias="runtimeFingerprint",
+        description="Runtime fingerprint captured with a VM snapshot, used for restore compatibility",
+    )
+    runtime_class_name: Optional[str] = Field(
+        None,
+        alias="runtimeClassName",
+        description="Runtime class used by the VM snapshot source sandbox",
     )
     team_id: Optional[str] = Field(
         None,

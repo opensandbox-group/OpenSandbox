@@ -26,23 +26,14 @@ from uuid import UUID
 
 from kubernetes.client import ApiException
 
-from opensandbox_server.services.k8s.error_helpers import _is_retryable_api_error
-from opensandbox_server.services.k8s.provider_factory import PROVIDER_TYPE_BATCHSANDBOX
-from opensandbox_server.services.k8s.runtime_class import (
-    RuntimeClassLookupError,
-    is_gvisor_handler,
-    source_pod_runtime,
-)
 from opensandbox_server.services.snapshot_models import (
-    SnapshotCreateSource,
-    SnapshotRestoreConfig,
+    SnapshotArtifact,
     SnapshotState,
+    SnapshotType,
 )
 from opensandbox_server.services.snapshot_runtime import (
-    SnapshotRuntimePreflightError,
+    SnapshotCreateSpec,
     SnapshotRuntimeStatus,
-    SnapshotRuntimeUnsupportedError,
-    reject_rootfs_only_mode,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,6 +49,9 @@ PUBLIC_SNAPSHOT_SCOPE_LABEL = "opensandbox.io/snapshot-scope"
 PUBLIC_SNAPSHOT_ID_LABEL = "opensandbox.io/snapshot-id"
 PUBLIC_SNAPSHOT_SOURCE_SANDBOX_ID_LABEL = "opensandbox.io/source-sandbox-id"
 PUBLIC_SNAPSHOT_SCOPE_VALUE = "public"
+PUBLIC_SNAPSHOT_TYPE_LABEL = "opensandbox.io/snapshot-type"
+PUBLIC_SNAPSHOT_TYPE_VM_VALUE = "vm"
+VM_SNAPSHOT_DEFAULT_ERROR_CODE = "CHECKPOINT_FAILED"
 MAIN_CONTAINER_NAME = "sandbox"
 
 
@@ -177,26 +171,16 @@ class KubernetesSnapshotRuntime:
         self,
         snapshot_id: str,
         sandbox_id: str,
-        *,
-        namespace: str | None = None,
-        mode: str | None = None,
-        create_source: SnapshotCreateSource | None = None,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
-        if not self.supports_create_snapshot():
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_runtime_unsupported",
-                message=self.create_snapshot_unsupported_message(),
-            )
-        del mode  # rootfsOnly is rejected in preflight; rootfs commits are full.
+        effective_spec = spec or SnapshotCreateSpec()
         snapshot_name = build_public_snapshot_name(snapshot_id)
-        ns = namespace if namespace is not None else self._namespace
-        with self._namespace_lock:
-            self._snapshot_namespaces[snapshot_id] = ns
-        # A fresh namespace may never have been watched; register before any
-        # status can change so the reactor observes this snapshot's events.
-        self._ensure_namespace_watch(ns)
-        body = self._build_snapshot_body(snapshot_id, sandbox_id, snapshot_name, namespace=ns)
+        body = self._build_snapshot_body(
+            snapshot_id,
+            sandbox_id,
+            snapshot_name,
+            spec=effective_spec,
+        )
         should_validate_existing_source = False
 
         if self._postgresql_ha_enabled:
@@ -274,109 +258,20 @@ class KubernetesSnapshotRuntime:
                         ),
                     )
             else:
-                if current is None and self._postgresql_ha_enabled:
-                    return SnapshotRuntimeStatus(
-                        state=SnapshotState.CREATING,
-                        reason="snapshot_runtime_conflict_not_observed",
-                        message=(
-                            f"Kubernetes SandboxSnapshot {snapshot_name} create conflicted "
-                            "but the existing object is not observable yet."
-                        ),
-                    )
-                conflict = self._validate_existing_source(
-                    current,
-                    sandbox_id,
-                    require_source=self._postgresql_ha_enabled,
-                )
+                conflict = self._validate_existing_source(current, sandbox_id, spec=effective_spec)
                 if conflict is not None:
                     return conflict
                 # The conflicting CR may already be terminal (a peer create
                 # that finished); one read lets the caller converge now.
                 return self.inspect_snapshot(snapshot_id, namespace=ns)
 
-        return self._submitted_status(snapshot_name, ns)
+        if effective_spec.snapshot_type is SnapshotType.VM_SNAPSHOT:
+            # VM snapshots submit the CR and return immediately: checkpoint
+            # upload of a GB-scale memory image must not block the request.
+            # Terminal state is reconciled from the CR later (OSEP-0015 §5).
+            return self.inspect_snapshot(snapshot_id)
 
-    @staticmethod
-    def _submitted_status(snapshot_name: str, namespace: str) -> SnapshotRuntimeStatus:
-        """Non-terminal status returned right after the create intent is durable."""
-        return SnapshotRuntimeStatus(
-            state=SnapshotState.CREATING,
-            reason="snapshot_runtime_submitted",
-            message=(
-                f"Kubernetes SandboxSnapshot {snapshot_name} accepted in "
-                f"namespace {namespace}; completion is observed via watch."
-            ),
-        )
-
-    # -- status watch ------------------------------------------------------
-
-    def start_status_watch(
-        self,
-        on_change: Callable[[str, str], None],
-        namespaces: Iterable[str] = (),
-    ) -> None:
-        """React to SandboxSnapshot CR changes with ``on_change(snapshot_id, namespace)``.
-
-        One LIST/WATCH informer per namespace that owns snapshot work (the
-        given namespaces plus the configured default); every watch event and
-        reconciling LIST item invokes the callback. Callbacks run on informer
-        threads and must be cheap and thread-safe.
-        """
-        if not self.supports_create_snapshot():
-            return
-        with self._watch_lock:
-            self._on_change = on_change
-        for namespace in sorted({*(ns for ns in namespaces if ns), self._namespace}):
-            self._ensure_namespace_watch(namespace)
-
-    def _ensure_namespace_watch(self, namespace: str) -> None:
-        with self._watch_lock:
-            if namespace in self._watched_namespaces or self._on_change is None:
-                return
-        watch_custom_objects = getattr(self._k8s_client, "watch_custom_objects", None)
-        if watch_custom_objects is None:
-            return
-        try:
-            informer = watch_custom_objects(
-                _GROUP, _VERSION, namespace, _PLURAL, self._on_crd_event
-            )
-        except Exception as exc:  # noqa: BLE001 - the watch must never break creating
-            logger.warning(
-                f"Snapshot status watch for {namespace}/{_PLURAL} failed to start: {exc}"
-            )
-            return
-        if informer is None:
-            logger.debug(
-                f"Snapshot watch failed to start; snapshot {namespace}/{_PLURAL} converges via reads only"
-            )
-            return
-        with self._watch_lock:
-            self._watched_namespaces.add(namespace)
-
-    def _on_crd_event(self, event_type: str, obj: dict) -> None:
-        metadata = obj.get("metadata") if isinstance(obj, dict) else None
-        if not isinstance(metadata, dict):
-            return
-        snapshot_id = (metadata.get("labels") or {}).get(PUBLIC_SNAPSHOT_ID_LABEL)
-        if not snapshot_id:
-            return
-        with self._watch_lock:
-            callback = self._on_change
-        if callback is None:
-            return
-        namespace = metadata.get("namespace") or self._namespace
-        try:
-            callback(snapshot_id, namespace)
-        except Exception as exc:  # noqa: BLE001 - never propagate into the watch
-            logger.warning(
-                f"Snapshot status callback failed for {namespace}/{snapshot_id}: {exc}"
-            )
-
-    def close(self) -> None:
-        """Stop informer threads owned by the runtime's dedicated client."""
-        stop_informers = getattr(self._k8s_client, "stop_informers", None)
-        if stop_informers is not None:
-            stop_informers()
+        return self._wait_for_terminal_snapshot(snapshot_id)
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
         with self._namespace_lock:
@@ -463,22 +358,39 @@ class KubernetesSnapshotRuntime:
                 self._snapshot_namespaces.pop(snapshot_id, None)
         return result
 
-    def _build_snapshot_body(self, snapshot_id: str, sandbox_id: str, snapshot_name: str, *, namespace: str = "default") -> dict:
+    def _build_snapshot_body(
+        self,
+        snapshot_id: str,
+        sandbox_id: str,
+        snapshot_name: str,
+        *,
+        spec: Optional[SnapshotCreateSpec] = None,
+    ) -> dict:
+        effective_spec = spec or SnapshotCreateSpec()
+        labels = {
+            PUBLIC_SNAPSHOT_ID_LABEL: snapshot_id,
+            PUBLIC_SNAPSHOT_SOURCE_SANDBOX_ID_LABEL: sandbox_id,
+            PUBLIC_SNAPSHOT_SCOPE_LABEL: PUBLIC_SNAPSHOT_SCOPE_VALUE,
+        }
+        cr_spec: dict = {
+            "sandboxName": sandbox_id,
+        }
+
+        if effective_spec.snapshot_type is SnapshotType.VM_SNAPSHOT:
+            labels[PUBLIC_SNAPSHOT_TYPE_LABEL] = PUBLIC_SNAPSHOT_TYPE_VM_VALUE
+            cr_spec["policy"] = {"type": SnapshotType.VM_SNAPSHOT.value}
+            if effective_spec.runtime_class_name:
+                cr_spec["runtimeClassName"] = effective_spec.runtime_class_name
+
         return {
             "apiVersion": f"{_GROUP}/{_VERSION}",
             "kind": "SandboxSnapshot",
             "metadata": {
                 "name": snapshot_name,
-                "namespace": namespace,
-                "labels": {
-                    PUBLIC_SNAPSHOT_ID_LABEL: snapshot_id,
-                    PUBLIC_SNAPSHOT_SOURCE_SANDBOX_ID_LABEL: sandbox_id,
-                    PUBLIC_SNAPSHOT_SCOPE_LABEL: PUBLIC_SNAPSHOT_SCOPE_VALUE,
-                },
+                "namespace": self._namespace,
+                "labels": labels,
             },
-            "spec": {
-                "sandboxName": sandbox_id,
-            },
+            "spec": cr_spec,
         }
 
     def _get_snapshot_cr(self, snapshot_name: str, *, namespace: str | None = None) -> Optional[dict]:
@@ -495,33 +407,48 @@ class KubernetesSnapshotRuntime:
         snapshot: Optional[dict],
         sandbox_id: str,
         *,
-        require_source: bool = False,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         if snapshot is None:
             return None
 
-        existing_sandbox = (
-            snapshot.get("spec", {}).get("sandboxName")
-            if isinstance(snapshot, dict)
-            else None
-        )
-        if existing_sandbox == sandbox_id or (
-            existing_sandbox is None and not require_source
-        ):
+        if not isinstance(snapshot, dict):
             return None
 
-        return SnapshotRuntimeStatus(
-            state=SnapshotState.FAILED,
-            reason="snapshot_runtime_conflict",
-            message=(
-                "Kubernetes SandboxSnapshot already exists for a different "
-                f"source sandbox: {existing_sandbox}"
-            ),
-        )
+        existing_sandbox = snapshot.get("spec", {}).get("sandboxName")
+        if existing_sandbox not in (None, sandbox_id):
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_conflict",
+                message=(
+                    "Kubernetes SandboxSnapshot already exists for a different "
+                    f"source sandbox: {existing_sandbox}"
+                ),
+            )
+
+        effective_spec = spec or SnapshotCreateSpec()
+        if effective_spec.snapshot_type is SnapshotType.VM_SNAPSHOT:
+            existing_policy_type = (snapshot.get("spec", {}).get("policy") or {}).get("type")
+            if existing_policy_type != SnapshotType.VM_SNAPSHOT.value:
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_conflict",
+                    message=(
+                        "Kubernetes SandboxSnapshot already exists with a different "
+                        f"snapshot policy: {existing_policy_type or SnapshotType.ROOTFS.value}"
+                    ),
+                )
+
+        return None
 
     def _snapshot_status_from_cr(self, snapshot: dict) -> SnapshotRuntimeStatus:
         status = snapshot.get("status", {})
         phase = status.get("phase")
+        policy_type = ((snapshot.get("spec") or {}).get("policy") or {}).get("type")
+
+        if policy_type == SnapshotType.VM_SNAPSHOT.value:
+            deleting = bool((snapshot.get("metadata") or {}).get("deletionTimestamp"))
+            return self._vm_snapshot_status_from_cr(status, phase, deleting=deleting)
 
         if phase == "Succeed":
             if status.get("format") == "qemu-v1":
@@ -557,6 +484,79 @@ class KubernetesSnapshotRuntime:
             reason="snapshot_runtime_in_progress",
             message=f"Kubernetes SandboxSnapshot phase is {phase or 'Pending'}.",
         )
+
+    def _vm_snapshot_status_from_cr(
+        self,
+        status: dict,
+        phase: str,
+        *,
+        deleting: bool = False,
+    ) -> SnapshotRuntimeStatus:
+        if deleting:
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.DELETING,
+                reason="snapshot_runtime_deleting",
+                message="Kubernetes SandboxSnapshot is being deleted.",
+            )
+
+        if phase == "Succeed":
+            artifact_uri = status.get("artifactUri")
+            if not artifact_uri:
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_missing_artifact",
+                    message="Kubernetes SandboxSnapshot succeeded without an artifact URI.",
+                )
+            artifact = SnapshotArtifact(
+                uri=artifact_uri,
+                digest=status.get("archiveSha256"),
+                size_bytes=status.get("artifactSizeBytes"),
+            )
+            fingerprint = status.get("runtimeFingerprint") or None
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.READY,
+                artifact=artifact,
+                runtime_fingerprint=fingerprint,
+                resources=status.get("resources") or None,
+                runtime_class_name=(
+                    fingerprint.get("runtimeClassName")
+                    if isinstance(fingerprint, dict)
+                    else None
+                ),
+                reason="snapshot_runtime_ready",
+                message="Kubernetes snapshot artifact created successfully.",
+            )
+
+        if phase == "Failed":
+            reason, message = self._failure_reason_and_message(status)
+            error_code = self._vm_error_code(status, reason)
+            if error_code != reason:
+                # The CR classified the failure with a stable code; surface it
+                # as the machine-readable reason too.
+                reason = error_code
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason=reason,
+                message=message,
+                error_code=error_code,
+            )
+
+        return SnapshotRuntimeStatus(
+            state=SnapshotState.CREATING,
+            reason="snapshot_runtime_in_progress",
+            message=f"Kubernetes SandboxSnapshot phase is {phase or 'Pending'}.",
+        )
+
+    @staticmethod
+    def _vm_error_code(status: dict, reason: str) -> str:
+        # OSEP-0015 §13 stable error codes are bare identifiers (e.g.
+        # CHECKPOINT_TIMEOUT). Prefer the CR errorCode, fall back to the
+        # condition reason, and map transport-level fallbacks to the stable
+        # generic code when the CR reports neither.
+        explicit = status.get("errorCode") or reason
+        if not explicit or explicit == "snapshot_runtime_failed":
+            return VM_SNAPSHOT_DEFAULT_ERROR_CODE
+        return explicit
 
     def _select_restore_image(self, containers: list[dict]) -> SnapshotRuntimeStatus:
         if not containers:

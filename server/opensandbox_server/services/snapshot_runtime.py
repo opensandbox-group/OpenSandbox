@@ -26,11 +26,21 @@ from dataclasses import dataclass
 import inspect
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import (
-    SnapshotCreateSource,
-    SnapshotRestoreConfig,
-    SnapshotState,
-)
+from opensandbox_server.services.snapshot_models import SnapshotArtifact, SnapshotState, SnapshotType
+
+
+@dataclass(frozen=True)
+class SnapshotCreateSpec:
+    """
+    Type-aware creation parameters for a snapshot.
+
+    ``snapshot_type`` selects the persisted representation (Rootfs image vs VM
+    checkpoint artifact). ``runtime_class_name`` is only meaningful for the VM
+    track and is echoed into the SandboxSnapshot CR spec.
+    """
+
+    snapshot_type: SnapshotType = SnapshotType.ROOTFS
+    runtime_class_name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -40,68 +50,11 @@ class SnapshotRuntimeStatus:
     team_id: Optional[str] = None
     reason: Optional[str] = None
     message: Optional[str] = None
-    # Backend marker persisted into restore_config on READY (e.g. "fsb") so
-    # create-time routing can send restores to the owning backend.
-    backend: Optional[str] = None
-    # Source sandbox's per-sandbox limits, persisted and replayed on restore.
-    resource_limits: Optional[dict] = None
-    # Artifact class the runtime confirmed for the produced snapshot
-    # ("full" | "rootfsOnly"); None when the runtime cannot report one and
-    # the persisted request mode stays authoritative.
-    mode: Optional[str] = None
-    runtime_envs: dict[str, str] | None = None
-    execd_auth_enabled: bool = False
-    create_source: SnapshotCreateSource | None = None
-    manifest_ref: Optional[str] = None
-    artifact_digest: Optional[str] = None
-    fsb_snapshot_id: Optional[str] = None
-    pool_ref: Optional[str] = None
-
-
-# Public snapshot mode values (wire names; see CreateSnapshotRequest).
-SNAPSHOT_MODE_FULL = "full"
-SNAPSHOT_MODE_ROOTFS_ONLY = "rootfsOnly"
-
-
-def normalize_snapshot_mode(mode: Optional[str]) -> Optional[str]:
-    """Collapse the public mode to its persisted form (None = full)."""
-    if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
-        return SNAPSHOT_MODE_ROOTFS_ONLY
-    return None
-
-
-def reject_rootfs_only_mode(backend_description: str, mode: Optional[str]) -> None:
-    """Fail closed when a runtime without rootfs-only support is asked for it.
-
-    Runtimes other than fast-sandbox cannot produce a rootfs-only artifact;
-    rejecting in preflight keeps the failure a client-side 409 before any
-    side effect instead of a failed row after one.
-    """
-    if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
-        raise SnapshotRuntimeUnsupportedError(
-            "Snapshot mode 'rootfsOnly' is only supported on the fast-sandbox "
-            f"backend; {backend_description}."
-        )
-
-
-# Reason on a FAILED SnapshotRuntimeStatus when the runtime refused the create
-# because the source sandbox is already held by another snapshot (re-entry
-# fence). Surfaced as 409 instead of 500 by the synchronous create path.
-SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
-
-# FastPath rejected the source reference before writing a snapshot intent.
-SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON = "snapshot_runtime_create_source_uid_mismatch"
-
-# Marks READY rows still publishing remotely so sync/recovery keeps converging them.
-SNAPSHOT_PUBLISHING_REASON = "snapshot_runtime_publishing"
-
-
-class SnapshotRuntimePreflightError(RuntimeError):
-    """Snapshot creation cannot safely start for the current source runtime."""
-
-
-class SnapshotRuntimeUnsupportedError(SnapshotRuntimePreflightError):
-    """The source runtime is known to be incompatible with snapshot creation."""
+    error_code: Optional[str] = None
+    artifact: Optional[SnapshotArtifact] = None
+    runtime_fingerprint: Optional[dict[str, str]] = None
+    resources: Optional[dict[str, str]] = None
+    runtime_class_name: Optional[str] = None
 
 
 class SnapshotRuntime(Protocol):
@@ -138,13 +91,15 @@ class SnapshotRuntime(Protocol):
         self,
         snapshot_id: str,
         sandbox_id: str,
-        *,
-        namespace: str | None = None,
-        mode: str | None = None,
-        create_source: SnapshotCreateSource | None = None,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
-        """Return a runtime observation; asynchronous backends may still be creating."""
-        ...
+        """
+        Create a snapshot for a sandbox and return the runtime status.
+
+        Rootfs runtimes return a terminal status synchronously. VM snapshot
+        runtimes may return a non-terminal (Creating) status after submitting
+        the work; the server reconciles terminal state separately.
+        """
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
         """
@@ -263,10 +218,7 @@ class NoopSnapshotRuntime:
         self,
         snapshot_id: str,
         sandbox_id: str,
-        *,
-        namespace: str | None = None,
-        mode: str | None = None,
-        create_source: SnapshotCreateSource | None = None,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         raise NotImplementedError(self.create_snapshot_unsupported_message())
 
@@ -304,7 +256,7 @@ __all__ = [
     "SNAPSHOT_CREATE_CONFLICT_REASON",
     "SNAPSHOT_PUBLISHING_REASON",
     "SnapshotRuntime",
-    "SnapshotRuntimePreflightError",
+    "SnapshotCreateSpec",
     "SnapshotRuntimeStatus",
     "SnapshotRuntimeUnsupportedError",
     "NoopSnapshotRuntime",
