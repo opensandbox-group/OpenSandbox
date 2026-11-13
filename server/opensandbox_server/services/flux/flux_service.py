@@ -53,7 +53,6 @@ from opensandbox_server.services.k8s.status_helpers import (
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     _build_sandbox_from_workload,
-    _extract_platform_from_workload,
 )
 from opensandbox_server.services.signing import (
     build_canonical_bytes,
@@ -61,7 +60,6 @@ from opensandbox_server.services.signing import (
     encode_expires_b36,
 )
 from opensandbox_server.services.k8s.workload_access import (
-    _get_workload_or_404,
     _delete_workload_or_404_async,
 )
 from opensandbox_server.services.sandbox_service import SandboxService
