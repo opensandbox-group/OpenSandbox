@@ -43,9 +43,12 @@ from opensandbox_server.services.sandbox_service import SandboxService
 if TYPE_CHECKING:
     from opensandbox_server.api.schema import (
         CreateSandboxRequest,
+        CreateSandboxResponse,
         ListSandboxesRequest,
+        ListSandboxesResponse,
         PatchSandboxMetadataRequest,
         RenewSandboxExpirationRequest,
+        RenewSandboxExpirationResponse,
     )
     from opensandbox_server.models import Endpoint, Sandbox
 
