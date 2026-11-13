@@ -38,21 +38,20 @@ class SnapshotState(str, Enum):
     FAILED = "Failed"
 
 
+class SnapshotType(str, Enum):
+    """The persisted snapshot representation and restore contract."""
+
+    ROOTFS = "Rootfs"
+    VM_SNAPSHOT = "VMSnapshot"
+
+
 @dataclass(frozen=True, slots=True)
-class SnapshotCreateSource:
-    """Source identity and image captured for replaying a snapshot submission."""
+class SnapshotArtifact:
+    """A content-addressed artifact produced by a VM snapshot runtime."""
 
-    uid: str
-    image: str
-
-
-_OPTIONAL_RESTORE_CONFIG_FIELDS = (
-    "create_source",
-    "manifest_ref",
-    "artifact_digest",
-    "fsb_snapshot_id",
-    "pool_ref",
-)
+    uri: str
+    digest: str | None = None
+    size_bytes: int | None = None
 
 
 @dataclass(slots=True)
@@ -68,6 +67,10 @@ class SnapshotRestoreConfig:
 
     image: str | None = None
     team_id: str | None = None
+    artifact: SnapshotArtifact | None = None
+    runtime_fingerprint: dict[str, str] | None = None
+    resources: dict[str, str] | None = None
+    runtime_class_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -79,6 +82,7 @@ class SnapshotStatusRecord:
     state: SnapshotState
     reason: str | None = None
     message: str | None = None
+    error_code: str | None = None
     last_transition_at: datetime | None = None
 
 
@@ -93,10 +97,7 @@ class SnapshotRecord:
     namespace: str | None = None
     name: str | None = None
     description: str | None = None
-    # Artifact class: None means the default "full" (legacy rows and
-    # explicit full requests persist identically); "rootfsOnly" is the only
-    # persisted non-default value.
-    mode: str | None = None
+    snapshot_type: SnapshotType = SnapshotType.ROOTFS
     restore_config: SnapshotRestoreConfig = field(default_factory=SnapshotRestoreConfig)
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
@@ -108,6 +109,8 @@ class SnapshotRecord:
 __all__ = [
     "SnapshotCreateSource",
     "SnapshotState",
+    "SnapshotType",
+    "SnapshotArtifact",
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",
     "SnapshotRecord",

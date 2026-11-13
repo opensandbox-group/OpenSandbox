@@ -18,10 +18,12 @@ from datetime import datetime, timezone
 import pytest
 
 from opensandbox_server.services.snapshot_models import (
+    SnapshotArtifact,
     SnapshotRecord,
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
+    SnapshotType,
 )
 
 
@@ -65,69 +67,34 @@ def test_snapshot_record_supports_ready_restore_config() -> None:
     assert record.status.last_transition_at == ready_at
 
 
-def test_snapshot_restore_config_serialization_ignores_unknown_fields() -> None:
-    config = SnapshotRestoreConfig(image="registry.example.com/snapshots/snap-003:latest")
-
-    assert config.to_dict() == {
-        "image": "registry.example.com/snapshots/snap-003:latest",
-        "backend": None,
-        "limits": None,
-        "runtime_envs": None,
-        "execd_auth_enabled": False,
-    }
-    assert (
-        SnapshotRestoreConfig.from_dict(
-            {
-                "image": "registry.example.com/snapshots/snap-003:latest",
-                "future_field": "ignored",
-            }
-        )
-        == config
+def test_snapshot_record_supports_vm_artifact_metadata() -> None:
+    record = SnapshotRecord(
+        id="snap-vm-001",
+        source_sandbox_id="sbx-vm-001",
+        snapshot_type=SnapshotType.VM_SNAPSHOT,
+        restore_config=SnapshotRestoreConfig(
+            runtime_class_name="kata-fc",
+            artifact=SnapshotArtifact(
+                uri="s3://snapshots/snap-vm-001",
+                digest="sha256:abc123",
+                size_bytes=4096,
+            ),
+            runtime_fingerprint={"kata": "4.1.0", "kernel": "6.1"},
+            resources={"cpu": "2", "memory": "4Gi"},
+        ),
+        status=SnapshotStatusRecord(
+            state=SnapshotState.READY,
+            error_code="CHECKPOINT_FAILED",
+        ),
     )
 
-
-@pytest.mark.parametrize("envs", [None, {}, {"UNICODE": "你好 café", "EMPTY": ""}])
-@pytest.mark.parametrize("auth_enabled", [False, True])
-def test_snapshot_restore_config_json_roundtrip(envs, auth_enabled) -> None:
-    config = SnapshotRestoreConfig(
-        image="snapshot-template", backend="fsb",
-        runtime_envs=envs, execd_auth_enabled=auth_enabled,
+    assert record.snapshot_type is SnapshotType.VM_SNAPSHOT
+    assert record.restore_config.artifact == SnapshotArtifact(
+        uri="s3://snapshots/snap-vm-001",
+        digest="sha256:abc123",
+        size_bytes=4096,
     )
-    encoded = json.dumps(config.to_dict(), ensure_ascii=False)
-    assert SnapshotRestoreConfig.from_dict(json.loads(encoded)) == config
-
-
-def test_snapshot_restore_config_roundtrips_recorded_limits() -> None:
-    config = SnapshotRestoreConfig(
-        image="registry.example.com/fsb/snap-001:index",
-        backend="fsb",
-        limits={"cpu": "2", "memory": "1Gi"},
-    )
-
-    assert SnapshotRestoreConfig.from_dict(config.to_dict()) == config
-
-
-def test_snapshot_restore_config_roundtrips_fsb_artifact_metadata() -> None:
-    config = SnapshotRestoreConfig(
-        image="osb-snap-11111111222243338444555555555555",
-        backend="fsb",
-        limits={"cpu": "500m", "memory": "2Gi"},
-        manifest_ref="s3://snapshots/manifests/snap-001.json",
-        artifact_digest="a" * 64,
-        fsb_snapshot_id="fsb-snap-uuid-001",
-        pool_ref="firecracker-pool",
-    )
-
-    serialized = config.to_dict()
-    assert serialized == {
-        "image": "osb-snap-11111111222243338444555555555555",
-        "backend": "fsb",
-        "limits": {"cpu": "500m", "memory": "2Gi"},
-        "runtime_envs": None,
-        "execd_auth_enabled": False,
-        "manifest_ref": "s3://snapshots/manifests/snap-001.json",
-        "artifact_digest": "a" * 64,
-        "fsb_snapshot_id": "fsb-snap-uuid-001",
-        "pool_ref": "firecracker-pool",
-    }
-    assert SnapshotRestoreConfig.from_dict(serialized) == config
+    assert record.restore_config.runtime_fingerprint == {"kata": "4.1.0", "kernel": "6.1"}
+    assert record.restore_config.resources == {"cpu": "2", "memory": "4Gi"}
+    assert record.restore_config.runtime_class_name == "kata-fc"
+    assert record.status.error_code == "CHECKPOINT_FAILED"
