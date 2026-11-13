@@ -210,7 +210,10 @@ func (s *fileStore) getTaskFilePath(taskDir string) string {
 	return filepath.Join(taskDir, "task.json")
 }
 
-// writeTaskFile writes task data to disk atomically
+// writeTaskFile writes task data to disk atomically: write to a temp file
+// through a single writable handle, fsync that handle, then rename over the
+// destination. Reopening read-only after WriteFile breaks fsync on Windows
+// (FlushFileBuffers needs write access), so the same handle is used throughout.
 func (s *fileStore) writeTaskFile(taskDir string, task *types.Task) error {
 	data, err := json.MarshalIndent(task, "", "  ")
 	if err != nil {
@@ -220,22 +223,26 @@ func (s *fileStore) writeTaskFile(taskDir string, task *types.Task) error {
 	taskFile := s.getTaskFilePath(taskDir)
 	tmpFile := taskFile + ".tmp"
 
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
-		return fmt.Errorf("failed to write temp file: %w", err)
+	f, err := os.OpenFile(tmpFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open temp file: %w", err)
 	}
 
-	// Publish atomically: rename(2) is atomic, so a reader never observes a
-	// partially written task file. That is the invariant callers rely on.
-	//
-	// Deliberately no fsync before the rename. fsync would only add durability
-	// across a machine crash (power loss / kernel panic), and this runs on the
-	// critical path of taskManager.Create, ahead of executor.Start -- on a
-	// congested device it was measured blocking sandbox process start by more
-	// than 6s, and it also ran every ReconcileInterval under the manager-wide
-	// lock. That durability was not actually being obtained either: the parent
-	// directory was never synced, so the rename itself was never durable. Losing
-	// this file is recoverable -- the controller re-issues setTask on its next
-	// reconcile. See #1613.
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmpFile)
+		return fmt.Errorf("failed to write temp file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmpFile)
+		return fmt.Errorf("failed to sync temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpFile)
+		return fmt.Errorf("failed to close temp file: %w", err)
+	}
+
 	if err := os.Rename(tmpFile, taskFile); err != nil {
 		os.Remove(tmpFile)
 		return fmt.Errorf("failed to rename temp file: %w", err)

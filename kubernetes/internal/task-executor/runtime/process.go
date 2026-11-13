@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -130,15 +129,12 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 		klog.InfoS("Starting sidecar task", "id", task.Name, "targetPID", targetPID)
 
 	} else {
-		cmd = exec.Command("/bin/sh", "-c", shimScript)
+		cmd = exec.Command(resolveHostShell(), "-c", shimScript)
 		cmd.Env = os.Environ()
 		klog.InfoS("Starting host task", "name", task.Name, "cmd", safeCmdStr, "exitPath", exitPath)
 	}
 
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-		Pgid:    0,
-	}
+	setSysProcAttr(cmd)
 
 	return e.executeCommand(task, cmd, pidPath)
 }
@@ -158,12 +154,12 @@ func (e *processExecutor) executeCommand(task *types.Task, cmd *exec.Cmd, pidPat
 	stdoutPath := filepath.Join(taskDir, stdoutFile)
 	stderrPath := filepath.Join(taskDir, stderrFile)
 
-	stdoutFile, err := os.OpenFile(stdoutPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	stdoutFile, err := openLogFile(stdoutPath)
 	if err != nil {
 		return fmt.Errorf("failed to open stdout: %w", err)
 	}
 
-	stderrFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	stderrFile, err := openLogFile(stderrPath)
 	if err != nil {
 		stdoutFile.Close()
 		return fmt.Errorf("failed to open stderr: %w", err)
@@ -420,15 +416,15 @@ func (e *processExecutor) stopMainProcess(ctx context.Context, task *types.Task)
 
 	killedShim := false
 	if targetPID > 0 {
-		if err := syscall.Kill(targetPID, syscall.SIGTERM); err == nil {
+		if err := sendSignal(targetPID, false); err == nil {
 			killedShim = true
-		} else if err != syscall.ESRCH {
-			klog.ErrorS(err, "Failed to send SIGTERM to target process", "targetPID", targetPID)
+		} else {
+			klog.ErrorS(err, "Failed to send termination signal to target process", "targetPID", targetPID)
 		}
 	}
 
 	if !killedShim {
-		_ = syscall.Kill(pgid, syscall.SIGTERM)
+		_ = sendSignal(pgid, false)
 	}
 
 	timeout := 10 * time.Second
@@ -440,11 +436,11 @@ func (e *processExecutor) stopMainProcess(ctx context.Context, task *types.Task)
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	klog.InfoS("Process did not exit after timeout, sending SIGKILL", "pgid", pgid)
+	klog.InfoS("Process did not exit after timeout, force killing", "pgid", pgid)
 	if targetPID > 0 {
-		_ = syscall.Kill(targetPID, syscall.SIGKILL)
+		_ = sendSignal(targetPID, true)
 	}
-	_ = syscall.Kill(pgid, syscall.SIGKILL)
+	_ = sendSignal(pgid, true)
 
 	return nil
 }
@@ -464,105 +460,6 @@ func getChildrenPIDs(pid int) ([]int, error) {
 		}
 	}
 	return pids, nil
-}
-
-func isProcessRunning(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return process.Signal(syscall.Signal(0)) == nil
-}
-
-// execLifecycleHook executes a lifecycle hook (preStart or postStop).
-// It returns a descriptive error that includes the stderr output on failure.
-func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Task, hook *api.LifecycleHandler) error {
-	if hook == nil || hook.Exec == nil {
-		return nil
-	}
-
-	cmdList := hook.Exec.Command
-	if len(cmdList) == 0 {
-		return fmt.Errorf("empty command in lifecycle hook")
-	}
-
-	safeCmdStr := shellEscape(cmdList)
-
-	// Apply per-hook timeout when specified.
-	hookCtx := ctx
-	if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 {
-		var cancel context.CancelFunc
-		hookCtx, cancel = context.WithTimeout(ctx, time.Duration(*hook.TimeoutSeconds)*time.Second)
-		defer cancel()
-	}
-
-	// Lifecycle hooks default to Local so executor-only mounts remain usable
-	// even when the main process runs in sidecar mode.
-	useNsenter := false
-	if hook.ExecMode == api.ExecModeRemote {
-		useNsenter = true
-	}
-
-	var cmd *exec.Cmd
-	if useNsenter {
-		targetPID, err := e.findPidByEnvVar("SANDBOX_MAIN_CONTAINER", e.config.MainContainerName)
-		if err != nil {
-			return fmt.Errorf("failed to resolve target PID for lifecycle hook: %w", err)
-		}
-
-		targetEnv, err := getProcEnviron(targetPID)
-		if err != nil {
-			return fmt.Errorf("failed to read target process environment: %w", err)
-		}
-
-		nsenterArgs := []string{
-			"-t", strconv.Itoa(targetPID),
-			"--mount", "--uts", "--ipc", "--net", "--pid",
-			"--",
-			"/bin/sh", "-c", safeCmdStr,
-		}
-		cmd = exec.CommandContext(hookCtx, "nsenter", nsenterArgs...)
-		cmd.Env = targetEnv
-		klog.InfoS("Executing lifecycle hook via nsenter", "task", task.Name, "targetPID", targetPID, "cmd", safeCmdStr)
-	} else {
-		cmd = exec.CommandContext(hookCtx, "/bin/sh", "-c", safeCmdStr)
-		cmd.Env = os.Environ()
-		klog.InfoS("Executing lifecycle hook locally", "task", task.Name, "cmd", safeCmdStr)
-	}
-
-	// Create a new process group so that on timeout cancellation we can kill
-	// the entire tree (shell + children like sleep). Without this,
-	// Run blocks waiting for orphaned child I/O pipes to close.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 3 * time.Second
-
-	output := utils.NewHeadTailBuffer(
-		lifecycleHookOutputHeadBytes,
-		lifecycleHookOutputTailBytes,
-		lifecycleHookOutputMarker,
-	)
-	cmd.Stdout = output
-	cmd.Stderr = output
-	err := cmd.Run()
-	capturedOutput := strings.TrimSpace(output.String())
-	if err != nil {
-		// When a per-hook timeout is configured and the hook context has been
-		// canceled (either DeadlineExceeded or Canceled propagated from the
-		// timeout), treat it as a timeout error.  We avoid comparing with
-		// context.DeadlineExceeded directly because the Go exec package may
-		// wrap or race with the context error after cmd.Cancel fires.
-		if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 && hookCtx.Err() != nil {
-			return fmt.Errorf("lifecycle hook timed out after %ds: %w; output: %s",
-				*hook.TimeoutSeconds, context.DeadlineExceeded, capturedOutput)
-		}
-		return fmt.Errorf("lifecycle hook failed: %w; output: %s", err, capturedOutput)
-	}
-
-	klog.InfoS("Lifecycle hook executed successfully", "task", task.Name, "output", capturedOutput)
-	return nil
 }
 
 // shellEscape quotes arguments for safe shell execution
