@@ -17,6 +17,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
 
@@ -86,6 +87,39 @@ _DEFAULT_FLUX_NAMESPACE = "flux-system"
 # absent and we cannot read the K8s-specific timeout/poll settings.
 _DEFAULT_CREATE_TIMEOUT_SECONDS = 60
 _DEFAULT_CREATE_POLL_INTERVAL_SECONDS = 1.0
+
+
+def _endpoint_has_port(endpoint: str) -> bool:
+    """Whether a host[:port][/path] endpoint already carries a port.
+
+    Handles bracketed IPv6 (``[fd00::1]:5758``) and path-based proxy
+    endpoints (``agent:44772/sandboxes/...``); a bare host returns False.
+    """
+    try:
+        return urlsplit(f"//{endpoint}").port is not None
+    except ValueError:
+        # Unparsable port (e.g. host:not-a-port): keep the conservative
+        # "already has a port" answer so the caller never double-appends.
+        return ":" in endpoint
+
+
+def _append_internal_service_port(
+    endpoint: Optional[Endpoint], port: int
+) -> Optional[Endpoint]:
+    """Append the service port for the server-proxy internal route.
+
+    The flux backend can report a bare agent-pod address; internal callers
+    need ``host:port``. Endpoints that already carry a port or a path-based
+    proxy endpoint are returned unchanged.
+    """
+    if endpoint is None or not endpoint.endpoint:
+        return endpoint
+    if _endpoint_has_port(endpoint.endpoint):
+        return endpoint
+    return Endpoint(
+        endpoint=f"{endpoint.endpoint}:{port}",
+        headers=endpoint.headers,
+    )
 
 
 class FluxSandboxService(SandboxService, ExtensionService):
@@ -725,6 +759,8 @@ class FluxSandboxService(SandboxService, ExtensionService):
                 endpoint = self._build_signed_endpoint(sandbox_id, port, expires)
             else:
                 endpoint = self.workload_provider.get_endpoint_info(workload, port, sandbox_id)
+                if resolve_internal:
+                    endpoint = _append_internal_service_port(endpoint, port)
 
             if not endpoint:
                 raise HTTPException(

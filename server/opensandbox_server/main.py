@@ -214,6 +214,27 @@ async def runtime_error_exception_handler(request: Request, exc: RuntimeError) -
     )
 
 
+@app.exception_handler(Exception)
+async def sandbox_unhandled_exception_handler(request: Request, exc: Exception):
+    """
+    Catch-all for unhandled exceptions: the API contract declares JSON
+    ErrorResponse bodies on 500, and SDK clients parse every non-2xx body as
+    JSON. FastAPI's default 500 ships a plain-text body, which turns a
+    backend outage into a JSONDecodeError on the client.
+
+    The client gets a generic message: the exception type/message can carry
+    file paths, dependency errors or backend addresses, so it is logged
+    server-side only.
+    """
+    logger.exception(
+        "Unhandled exception serving %s %s", request.method, request.url.path
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=_normalize_error_detail(DEFAULT_ERROR_MESSAGE),
+    )
+
+
 @app.get("/health")
 async def health_check():
     """
