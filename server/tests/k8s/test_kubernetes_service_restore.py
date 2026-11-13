@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
+from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,

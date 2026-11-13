@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
+from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
@@ -145,7 +145,9 @@ def test_vm_restore_resolver_yields_distinct_contexts_for_same_template(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_vm_restore_creates_new_batchsandbox_with_marker(k8s_service, mock_workload, monkeypatch, tmp_path):
+async def test_vm_restore_creates_new_batchsandbox_with_marker(
+    k8s_service, mock_workload, monkeypatch, tmp_path  # noqa: F811
+):
     """The create flow passes the marker to the provider and no OCI image is fabricated."""
     repo = _seed_vm_snapshot(tmp_path)
     _patch_repo(monkeypatch, repo)
@@ -171,7 +173,9 @@ async def test_vm_restore_creates_new_batchsandbox_with_marker(k8s_service, mock
 
 
 @pytest.mark.asyncio
-async def test_same_template_can_create_multiple_independent_instances(k8s_service, mock_workload, monkeypatch, tmp_path):
+async def test_same_template_can_create_multiple_independent_instances(
+    k8s_service, mock_workload, monkeypatch, tmp_path  # noqa: F811
+):
     repo = _seed_vm_snapshot(tmp_path)
     _patch_repo(monkeypatch, repo)
     k8s_service.app_config.kubernetes.enable_vm_snapshot_restore = True
