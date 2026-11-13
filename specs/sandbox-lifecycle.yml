@@ -1158,6 +1158,17 @@ paths:
         the created artifact. Snapshot creation may temporarily pause the sandbox
         while the runtime captures provider-supported state, then the source
         sandbox continues running.
+
+        The response depends on the snapshot representation:
+
+        - `Rootfs` (the default when `snapshotType` is omitted): creation is
+          synchronous and returns `201` with the final `status.state`
+          ("Ready" or "Failed").
+        - `VMSnapshot` (OSEP-0015): capturing the full VM state (memory and
+          devices) uploads a large checkpoint artifact, so the request is
+          accepted asynchronously and returns `202` with
+          `status.state: "Creating"`. Poll `GET /snapshots/{snapshotId}` until
+          the snapshot reaches `Ready` or `Failed`.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
       requestBody:
@@ -1168,27 +1179,43 @@ paths:
               $ref: '#/components/schemas/CreateSnapshotRequest'
             examples:
               default:
-                summary: Create an unnamed snapshot
+                summary: Create an unnamed snapshot (Rootfs default)
                 value: {}
               named:
                 summary: Create a named snapshot
                 value:
                   name: checkpoint-before-import
-              rootfsOnly:
-                summary: Create a rootfs-only snapshot
+              vm-snapshot:
+                summary: Create a VM snapshot
                 value:
-                  name: workspace-state
-                  mode: rootfsOnly
+                  name: vm-checkpoint-before-import
+                  snapshotType: VMSnapshot
       responses:
         '202':
           description: |
-            Snapshot creation accepted.
+            Snapshot created synchronously with a terminal state.
 
-            The returned snapshot includes `status.state: "Creating"` while capture
-            is in progress, or `"Ready"` immediately when the backend reaches a
-            consumable point synchronously (for example, local pinning during
-            background remote publication). Poll GET /snapshots/{snapshotId} while
-            `Creating` until it transitions to `Ready` or `Failed`.
+            Returned for `Rootfs` snapshots. The returned snapshot includes the
+            final `status.state` ("Ready" or "Failed") and, when ready, the
+            `image` reference for restoring sandboxes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+            Location:
+              $ref: '#/components/headers/Location'
+        '202':
+          description: |
+            VMSnapshot creation accepted; capture is in progress.
+
+            Returned for `VMSnapshot` snapshots whose `status.state` is
+            "Creating". The `artifact`, `runtimeFingerprint`, and `image`
+            fields are populated later, once the checkpoint completes. Poll
+            `GET /snapshots/{snapshotId}` to track the transition to
+            "Ready" or "Failed".
           content:
             application/json:
               schema:
@@ -1868,36 +1895,29 @@ components:
 
     CreateSnapshotRequest:
       type: object
-      description: Optional settings for creating a sandbox snapshot.
+      description: |
+        Optional settings for creating a sandbox snapshot.
+
+        When `snapshotType` is omitted, the server selects the runtime's
+        default representation: the Rootfs image-based path for standard
+        runtimes, and an explicit request is required to opt into VM snapshots
+        on runtimes that support them (OSEP-0015).
       properties:
         name:
           type: string
           description: Optional human-readable snapshot name.
           minLength: 1
-        mode:
+        snapshotType:
           type: string
+          enum: [Rootfs, VMSnapshot]
           description: |
-            What the snapshot persists.
+            Persisted snapshot representation.
 
-            - `full` (default): the most complete capture the runtime
-              supports. On the fast-sandbox backend that includes memory and
-              process state, and restoring resumes the sandbox in place
-              (rejected with 409 when the sandbox has attached `volumes`);
-              Docker and Kubernetes snapshots capture the filesystem only and
-              do not restore running processes.
-            - `rootfsOnly`: only the writable filesystem; restoring boots a
-              fresh sandbox from the disk. Running processes and in-memory
-              state are discarded, and the entrypoint re-runs on restore
-              (external mounted `volumes` are excluded from the rootfs capture
-              and follow their own lifecycle).
-              Supported only on the fast-sandbox backend, for sandboxes on
-              either artifact path (native S3 templates and OCI/OverlayBD
-              templates); Docker and Kubernetes reject the mode before any
-              capture starts. Capture additionally requires a node qualified
-              for rootfs-only snapshots — an unqualified node fails the
-              snapshot instead of silently producing a `full` artifact.
-          enum: [full, rootfsOnly]
-          default: full
+            - `Rootfs`: commit the sandbox filesystem into an OCI image
+              (synchronous; returns 201 with a terminal state).
+            - `VMSnapshot`: capture full VM state including memory and devices
+              as a checkpoint artifact (asynchronous; returns 202 with
+              `status.state: "Creating"`, OSEP-0015).
       additionalProperties: false
 
     Snapshot:
@@ -1916,15 +1936,53 @@ components:
           type: string
           description: Optional human-readable snapshot name
 
-        mode:
+        snapshotType:
+          type: string
+          enum: [Rootfs, VMSnapshot]
+          description: |
+            Persisted snapshot representation echoed from the creation
+            request. Omitted on legacy records created before this field
+            existed; treat an omitted value as `Rootfs`.
+
+        image:
+          type: string
+          description: Snapshot image reference for restoring a sandbox from this snapshot
+
+        artifact:
+          $ref: '#/components/schemas/SnapshotArtifact'
+          description: |
+            VM checkpoint artifact metadata. Present only for `VMSnapshot`
+            snapshots once the checkpoint artifact has been produced; absent
+            while `status.state` is "Creating" and for `Rootfs` snapshots
+            (which use `image` instead).
+
+        runtimeFingerprint:
+          type: object
+          description: |
+            Runtime fingerprint captured with a VM snapshot, used to reject
+            restores onto incompatible runtimes before they start. Present
+            only for `VMSnapshot` snapshots. Alpha compares the pinned
+            runtime class name; later phases compare all fields.
+          additionalProperties:
+            type: string
+          properties:
+            runtimeClassName:
+              type: string
+              description: Runtime class (e.g. `kata-firecracker`) used by the snapshot source
+          example:
+            runtimeClassName: kata-firecracker
+
+        runtimeClassName:
           type: string
           description: |
-            Artifact class of the snapshot: `full` is the runtime's most
-            complete capture (memory and process state on the fast-sandbox
-            backend; filesystem-only on Docker and Kubernetes),
-            `rootfsOnly` preserves only the writable filesystem. Snapshots
-            created before this field existed report `full`.
-          enum: [full, rootfsOnly]
+            Convenience echo of `runtimeFingerprint.runtimeClassName`: the
+            runtime class used by the snapshot's source sandbox. Restores may
+            pin this value explicitly on the new sandbox. Present only for
+            `VMSnapshot` snapshots.
+
+        teamId:
+          type: string
+          description: E2B team ID associated with this snapshot
 
         status:
           $ref: '#/components/schemas/SnapshotStatus'
@@ -1941,6 +1999,23 @@ components:
         - status
         - createdAt
       additionalProperties: false
+
+    SnapshotArtifact:
+      type: object
+      description: |
+        Content-addressed VM checkpoint artifact produced by a `VMSnapshot`.
+      properties:
+        uri:
+          type: string
+          description: Object storage URI of the checkpoint artifact
+        digest:
+          type: string
+          description: SHA-256 digest of the checkpoint archive
+        sizeBytes:
+          type: integer
+          format: int64
+          description: Size of the checkpoint artifact in bytes
+      required: [uri]
 
     SnapshotState:
       type: string
@@ -1973,6 +2048,19 @@ components:
         message:
           type: string
           description: Human-readable message describing the current state or failure reason
+
+        errorCode:
+          type: string
+          description: |
+            Stable error classification for Failed snapshots (OSEP-0015).
+            Callers branch on this code rather than parsing `message`;
+            new codes may be added in future versions, so unknown values
+            must be handled gracefully.
+          examples:
+            - CAPABILITY_NOT_SUPPORTED
+            - RUNTIME_INCOMPATIBLE
+            - CHECKPOINT_FAILED
+            - CHECKPOINT_TIMEOUT
 
         lastTransitionAt:
           type: string
