@@ -16,6 +16,9 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,9 +35,19 @@ import (
 
 // ---------- helpers ----------
 
-func restoreSnapshotName(snapshotID string) string {
-	// Tests use the raw server snapshot id as the SandboxSnapshot CR name.
-	return snapshotID
+// restoreSnapshotCRName mirrors the server-side build_public_snapshot_name
+// (server/opensandbox_server/services/k8s/snapshot_runtime.py): UUID-form ids
+// map to their 32-hex form, everything else falls back to sha256[:32]. The
+// server stamps this name on SandboxSnapshot CRs and on the
+// spec.restoreFromSnapshot marker, so the controller resolves the marker
+// directly as the SandboxSnapshot CR name.
+func restoreSnapshotCRName(snapshotID string) string {
+	normalized := strings.ToLower(strings.ReplaceAll(snapshotID, "-", ""))
+	if len(normalized) == 32 && isLowerHex(normalized) {
+		return "osb-snap-" + normalized
+	}
+	sum := sha256.Sum256([]byte(snapshotID))
+	return "osb-snap-" + hex.EncodeToString(sum[:])[:32]
 }
 
 func restoreTestSnapshot(name string, phase sandboxv1alpha1.SandboxSnapshotPhase, mutating func(*sandboxv1alpha1.SandboxSnapshot)) *sandboxv1alpha1.SandboxSnapshot {
@@ -58,11 +71,15 @@ func restoreTestSnapshot(name string, phase sandboxv1alpha1.SandboxSnapshotPhase
 	return snapshot
 }
 
-func restoreTestBatchSandbox(name string, snapshotName string) *sandboxv1alpha1.BatchSandbox {
+func restoreTestBatchSandbox(name string, snapshotID string) *sandboxv1alpha1.BatchSandbox {
+	marker := ""
+	if snapshotID != "" {
+		marker = restoreSnapshotCRName(snapshotID)
+	}
 	template := &corev1.PodTemplateSpec{
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
-				{Name: "sandbox", Image: "osb-vm-snap/snap-vm-001"},
+				{Name: "sandbox", Image: "osb-vm-snap/" + restoreSnapshotCRName("snap-vm-001")},
 			},
 		},
 	}
@@ -74,7 +91,7 @@ func restoreTestBatchSandbox(name string, snapshotName string) *sandboxv1alpha1.
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{
 			Replicas:            ptr.To(int32(1)),
-			RestoreFromSnapshot: snapshotName,
+			RestoreFromSnapshot: marker,
 			Template:            template,
 		},
 	}
@@ -96,11 +113,32 @@ func getBatchSandboxForRestore(t *testing.T, r *BatchSandboxReconciler, name str
 	return bs
 }
 
-// ---------- dispatch table tests ----------
+// clearRestorePhase models the explicit server retry bridge: the terminal
+// phase is cleared so the next reconcile re-arms the restore. Watch-driven
+// reconciles alone must never do this.
+func clearRestorePhase(t *testing.T, r *BatchSandboxReconciler, name string) {
+	t.Helper()
+	bs := getBatchSandboxForRestore(t, r, name)
+	bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+	require.NoError(t, r.Status().Update(context.Background(), bs))
+}
+
+// ---------- cross-layer naming contract ----------
+
+func TestDispatchRestore_MarkerUsesPublicSnapshotCRName(t *testing.T) {
+	// Pinned vector shared with the server contract test
+	// (test_create_workload_vm_restore_marker_matches_snapshot_runtime_public_cr_name
+	// in server/tests/k8s/test_batchsandbox_provider.py): the marker written by
+	// the server for snapshot id "snap-vm-001" must equal the SandboxSnapshot
+	// CR name the controller resolves here.
+	assert.Equal(t, "osb-snap-0fded8723191685b4f9b452c578723b0", restoreSnapshotCRName("snap-vm-001"))
+	// UUID-form ids map to their hex form, mirroring Python UUID(...).hex.
+	assert.Equal(t, "osb-snap-01986f0e7f7d7b2f8a3c4d5e6f708192", restoreSnapshotCRName("01986f0e-7f7d-7b2f-8a3c-4d5e6f708192"))
+}
 
 func TestDispatchRestore_MarkerRoutesToRestoreBranch(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
 
 	_, handled, err := r.dispatchRestore(context.Background(), bs)
@@ -121,7 +159,7 @@ func TestDispatchRestore_NoMarkerFallsThrough(t *testing.T) {
 
 func TestDispatchRestore_SnapshotStillPendingKeepsBatchSandboxPending(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseCommitting, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseCommitting, nil))
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
 
 	result, handled, err := r.dispatchRestore(context.Background(), bs)
@@ -135,7 +173,7 @@ func TestDispatchRestore_SnapshotStillPendingKeepsBatchSandboxPending(t *testing
 
 func TestDispatchRestore_FailedSnapshotFailsBatchSandbox(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	failed := restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseFailed, func(s *sandboxv1alpha1.SandboxSnapshot) {
+	failed := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseFailed, func(s *sandboxv1alpha1.SandboxSnapshot) {
 		s.Status.ErrorCode = "CHECKPOINT_FAILED"
 	})
 	r := newTestReconciler(bs, failed)
@@ -170,7 +208,7 @@ func TestDispatchRestore_DeletingSnapshotFailsBatchSandbox(t *testing.T) {
 	// The fake client refuses a deletionTimestamp without a finalizer; the
 	// VM-snapshot artifact-cleanup finalizer (OSEP-0015 §11) is exactly what a
 	// deleting snapshot carries, so model it.
-	deleting := restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, func(s *sandboxv1alpha1.SandboxSnapshot) {
+	deleting := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, func(s *sandboxv1alpha1.SandboxSnapshot) {
 		now := metav1.Now()
 		s.ObjectMeta.DeletionTimestamp = &now
 		s.ObjectMeta.Finalizers = []string{"sandbox.opensandbox.io/vm-snapshot-artifact-cleanup"}
@@ -193,7 +231,7 @@ func TestDispatchRestore_FingerprintMismatchFailsWithRuntimeIncompatible(t *test
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
 	// BatchSandbox template pins a different runtime class than the snapshot.
 	bs.Spec.Template.Spec.RuntimeClassName = ptr.To("kata-qemu")
-	snapshot := restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, func(s *sandboxv1alpha1.SandboxSnapshot) {
+	snapshot := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, func(s *sandboxv1alpha1.SandboxSnapshot) {
 		s.Status.RuntimeFingerprint = &sandboxv1alpha1.RuntimeFingerprint{
 			RuntimeClassName: "kata-firecracker",
 			KataCommit:       "approved-bom-1",
@@ -220,7 +258,7 @@ func TestDispatchRestore_FingerprintMismatchFailsWithRuntimeIncompatible(t *test
 
 func TestDispatchRestore_MockSuccessAdvancesToSucceed(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
 
 	dispatchRestoreForTest(t, r, bs)
@@ -231,7 +269,7 @@ func TestDispatchRestore_MockSuccessAdvancesToSucceed(t *testing.T) {
 
 func TestDispatchRestore_MockFailureAdvancesToFailed(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeFail)
 
 	dispatchRestoreForTest(t, r, bs)
@@ -244,7 +282,7 @@ func TestDispatchRestore_MockFailureAdvancesToFailed(t *testing.T) {
 func TestDispatchRestore_MockTimeoutAdvancesToFailed(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
 	bs.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Minute))
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	executor := NewMockRestoreExecutor(RestoreOutcomeTimeout)
 	executor.Timeout = 300 * time.Second
 	r.RestoreExecutor = executor
@@ -256,26 +294,67 @@ func TestDispatchRestore_MockTimeoutAdvancesToFailed(t *testing.T) {
 	requireCondTrue(t, updated, sandboxv1alpha1.BatchSandboxConditionPodFailed)
 }
 
-func TestDispatchRestore_FailedRestoreIsRetryable(t *testing.T) {
+// TestDispatchRestore_FailedRestoreIsTerminalUntilExplicitRetry pins the
+// terminal guard: a Failed restore must not re-execute the executor or
+// rewrite status on watch-driven reconciles; only an explicit retry (the
+// server retry bridge clearing the phase) re-arms it.
+func TestDispatchRestore_FailedRestoreIsTerminalUntilExplicitRetry(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
-	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeFail)
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	executor := NewMockRestoreExecutor(RestoreOutcomeFail)
+	r.RestoreExecutor = executor
 
 	dispatchRestoreForTest(t, r, bs)
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, getBatchSandboxForRestore(t, r, "restore-bs").Status.Phase)
 
-	// Simulate the server retry bridge: clear the terminal phase via status
-	// annotation reset then reconcile again with a recovering executor.
-	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
-	dispatchRestoreForTest(t, r, bs)
+	// Watch-driven re-reconciles: no executor re-run, no status churn.
+	failedRV := getBatchSandboxForRestore(t, r, "restore-bs").ResourceVersion
+	for i := 0; i < 3; i++ {
+		fresh := getBatchSandboxForRestore(t, r, "restore-bs")
+		result, handled, err := r.dispatchRestore(context.Background(), fresh)
+		require.NoError(t, err)
+		assert.True(t, handled)
+		assert.Equal(t, time.Duration(0), result.RequeueAfter, "terminal failure must not requeue")
+	}
+	assert.Equal(t, 1, executor.Attempts, "Failed restore must not re-execute the executor on watch events")
+	assert.Equal(t, failedRV, getBatchSandboxForRestore(t, r, "restore-bs").ResourceVersion,
+		"Failed restore must not rewrite status on watch events")
 
-	updated := getBatchSandboxForRestore(t, r, "restore-bs")
-	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updated.Status.Phase)
+	// Explicit retry: the server retry bridge clears the terminal phase, the
+	// next reconcile re-arms the restore under a recovering executor.
+	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
+	clearRestorePhase(t, r, "restore-bs")
+	fresh := getBatchSandboxForRestore(t, r, "restore-bs")
+	dispatchRestoreForTest(t, r, fresh)
+
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, getBatchSandboxForRestore(t, r, "restore-bs").Status.Phase)
+}
+
+func TestDispatchRestore_FailedSnapshotFailureIsAlsoIdempotent(t *testing.T) {
+	// Snapshot-state failures are terminal too: repeated reconciles must not
+	// rewrite status (they would re-add the PodFailed condition with a fresh
+	// transition time and hot-loop the watch).
+	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	failed := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseFailed, func(s *sandboxv1alpha1.SandboxSnapshot) {
+		s.Status.ErrorCode = "CHECKPOINT_FAILED"
+	})
+	r := newTestReconciler(bs, failed)
+	executor := NewMockRestoreExecutor(RestoreOutcomeSucceed)
+	r.RestoreExecutor = executor
+
+	dispatchRestoreForTest(t, r, bs)
+	failedRV := getBatchSandboxForRestore(t, r, "restore-bs").ResourceVersion
+
+	fresh := getBatchSandboxForRestore(t, r, "restore-bs")
+	dispatchRestoreForTest(t, r, fresh)
+
+	assert.Equal(t, failedRV, getBatchSandboxForRestore(t, r, "restore-bs").ResourceVersion)
+	assert.Equal(t, 0, executor.Attempts, "a failed snapshot must never reach the executor")
 }
 
 func TestDispatchRestore_MockExecutorRecordsAttempts(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	executor := NewMockRestoreExecutor(RestoreOutcomeSucceed)
 	r.RestoreExecutor = executor
 
@@ -290,7 +369,7 @@ func TestDispatchRestore_MockExecutorRecordsAttempts(t *testing.T) {
 
 func TestDispatchRestore_DoesNotCreatePods(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
-	r := newTestReconciler(bs, restoreTestSnapshot("snap-vm-001", sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
 
 	dispatchRestoreForTest(t, r, bs)

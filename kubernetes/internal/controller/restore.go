@@ -127,15 +127,20 @@ func (r *BatchSandboxReconciler) dispatchRestore(ctx context.Context, bs *sandbo
 
 // reconcileRestore validates the referenced SandboxSnapshot against the
 // restore contract, then drives the restore executor to advance the
-// BatchSandbox. Snapshot-state failures are terminal; executor failures are
-// recorded but remain retryable (a cleared phase re-arms the restore).
+// BatchSandbox.
+//
+// Both terminal phases short-circuit: a Succeed restore is complete, and a
+// Failed restore stays failed until an explicit retry clears the phase (the
+// server retry bridge). Without the Failed guard every watch event would
+// re-execute the executor and rewrite status, hot-looping the reconcile.
 func (r *BatchSandboxReconciler) reconcileRestore(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
-	log := logf.FromContext(ctx)
-
-	// A restore that already reached Succeed is complete.
-	if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed {
+	// Terminal phases are observed as-is; no executor run, no status write.
+	switch bs.Status.Phase {
+	case sandboxv1alpha1.BatchSandboxPhaseSucceed, sandboxv1alpha1.BatchSandboxPhaseFailed:
 		return nil
 	}
+
+	log := logf.FromContext(ctx)
 
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
 	snapshotName := bs.Spec.RestoreFromSnapshot

@@ -46,39 +46,10 @@ from opensandbox_server.services.k8s.image_pull_secret_helper import (
     merge_image_pull_secrets,
 )
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
-from opensandbox_server.services.k8s.client import (
-    K8sClient,
-    OPENSANDBOX_API_GROUP,
-    OPENSANDBOX_API_VERSION,
-    POOL_AUTO_ASSIGN_REF,
-    POOL_PLURAL,
-)
-from opensandbox_server.services.egress_signing import (
-    build_egress_signing_secret,
-    build_egress_signing_secret_name,
-    generate_sidecar_signing_material,
-)
-from opensandbox_server.services.k8s.egress_helper import (
-    apply_egress_to_spec,
-    build_egress_signing_rotation_patch,
-    current_egress_signing_secret_name,
-    reject_quarantine_pause_resume,
-    validate_egress_signing_pod_spec,
-    validate_forward_mode_pod_spec,
-    validate_scan_quarantine_pod_spec,
-    validate_scan_sidecar_spec,
-    workload_has_egress_signing,
-)
-from opensandbox_server.services.k8s.workload_mapper import (
-    allocated_pod_names,
-    extract_confirmed_pool_allocation_from_workload,
-)
-from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
-from opensandbox_server.services.k8s.runtime_class import (
-    RuntimeClassLookupError,
-    is_gvisor_handler,
-    source_pod_runtime,
-)
+from opensandbox_server.services.k8s.client import K8sClient
+from opensandbox_server.services.k8s.egress_helper import apply_egress_to_spec
+from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+from opensandbox_server.services.validators import ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.provider_common import (
     DEFAULT_ENTRYPOINT,
     _build_execd_init_container,
@@ -405,7 +376,7 @@ class BatchSandboxProvider(WorkloadProvider):
             # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
             # the checkpoint agent registers into the node image store before
             # the pod is admitted.
-            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{restore_from_snapshot}")
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{build_public_snapshot_name(restore_from_snapshot)}")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -581,7 +552,11 @@ class BatchSandboxProvider(WorkloadProvider):
             },
         }
         if restore_from_snapshot:
-            spec["restoreFromSnapshot"] = restore_from_snapshot
+            # The marker carries the public SandboxSnapshot CR name because
+            # the controller resolves spec.restoreFromSnapshot directly as the
+            # SandboxSnapshot CR name; the label keeps the raw server snapshot
+            # id so the BatchSandbox can be joined back to the server record.
+            spec["restoreFromSnapshot"] = build_public_snapshot_name(restore_from_snapshot)
             labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         if POD_NAME_PREFIX_KEY in extensions:

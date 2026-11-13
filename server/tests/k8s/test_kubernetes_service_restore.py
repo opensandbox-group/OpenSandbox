@@ -52,7 +52,10 @@ async def test_vm_snapshot_restore_passes_marker_to_batchsandbox_provider(
     await k8s_service.create_sandbox(request)
 
     kwargs = k8s_service.workload_provider.create_workload.call_args.kwargs
+    # The provider receives the raw server snapshot id and maps it to the
+    # public SandboxSnapshot CR name itself.
     assert kwargs["restore_from_snapshot"] == "snap-vm-001"
+    assert kwargs["image_spec"] is None
 
 
 def test_rootfs_snapshot_cannot_be_upgraded_to_vm_restore_by_extension(
