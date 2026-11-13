@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -45,6 +46,9 @@ func setupTestExecutor(t *testing.T) (Executor, string) {
 }
 
 func TestProcessExecutor_Lifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process lifecycle uses POSIX /bin/sh and signal semantics")
+	}
 	// Skip if not running on Linux/Unix-like systems where sh is available
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not found, skipping process executor test")
@@ -104,6 +108,9 @@ func TestProcessExecutor_Lifecycle(t *testing.T) {
 }
 
 func TestProcessExecutor_ShortLived(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process lifecycle test depends on POSIX shell exit semantics")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not found")
 	}
@@ -143,6 +150,9 @@ func TestProcessExecutor_ShortLived(t *testing.T) {
 }
 
 func TestProcessExecutor_Failure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process failure test depends on POSIX shell exit semantics")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not found")
 	}
@@ -247,6 +257,9 @@ func TestNewExecutor(t *testing.T) {
 }
 
 func TestProcessExecutor_EnvInheritance(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process environment test depends on POSIX shell command execution")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not found")
 	}
@@ -299,6 +312,9 @@ func TestProcessExecutor_EnvInheritance(t *testing.T) {
 }
 
 func TestProcessExecutor_TimeoutDetection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process timeout test uses POSIX sleep and signal semantics")
+	}
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not found")
 	}

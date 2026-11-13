@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -99,15 +98,12 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 		klog.InfoS("Starting sidecar task", "id", task.Name, "targetPID", targetPID)
 
 	} else {
-		cmd = exec.Command("/bin/sh", "-c", shimScript)
+		cmd = exec.Command(resolveHostShell(), "-c", shimScript)
 		cmd.Env = os.Environ()
 		klog.InfoS("Starting host task", "name", task.Name, "cmd", safeCmdStr, "exitPath", exitPath)
 	}
 
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-		Pgid:    0,
-	}
+	setSysProcAttr(cmd)
 
 	return e.executeCommand(task, cmd, pidPath)
 }
@@ -126,12 +122,12 @@ func (e *processExecutor) executeCommand(task *types.Task, cmd *exec.Cmd, pidPat
 	stdoutPath := filepath.Join(taskDir, StdoutFile)
 	stderrPath := filepath.Join(taskDir, StderrFile)
 
-	stdoutFile, err := os.OpenFile(stdoutPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	stdoutFile, err := openLogFile(stdoutPath)
 	if err != nil {
 		return fmt.Errorf("failed to open stdout: %w", err)
 	}
 
-	stderrFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	stderrFile, err := openLogFile(stderrPath)
 	if err != nil {
 		stdoutFile.Close()
 		return fmt.Errorf("failed to open stderr: %w", err)
@@ -319,15 +315,15 @@ func (e *processExecutor) Stop(ctx context.Context, task *types.Task) error {
 
 	killedShim := false
 	if targetPID > 0 {
-		if err := syscall.Kill(targetPID, syscall.SIGTERM); err == nil {
+		if err := sendSignal(targetPID, false); err == nil {
 			killedShim = true
-		} else if err != syscall.ESRCH {
-			klog.ErrorS(err, "Failed to send SIGTERM to target process", "targetPID", targetPID)
+		} else {
+			klog.ErrorS(err, "Failed to send termination signal to target process", "targetPID", targetPID)
 		}
 	}
 
 	if !killedShim {
-		_ = syscall.Kill(pgid, syscall.SIGTERM)
+		_ = sendSignal(pgid, false)
 	}
 
 	timeout := 10 * time.Second
@@ -339,11 +335,11 @@ func (e *processExecutor) Stop(ctx context.Context, task *types.Task) error {
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	klog.InfoS("Process did not exit after timeout, sending SIGKILL", "pgid", pgid)
+	klog.InfoS("Process did not exit after timeout, force killing", "pgid", pgid)
 	if targetPID > 0 {
-		_ = syscall.Kill(targetPID, syscall.SIGKILL)
+		_ = sendSignal(targetPID, true)
 	}
-	_ = syscall.Kill(pgid, syscall.SIGKILL)
+	_ = sendSignal(pgid, true)
 
 	return nil
 }
@@ -363,14 +359,6 @@ func getChildrenPIDs(pid int) ([]int, error) {
 		}
 	}
 	return pids, nil
-}
-
-func isProcessRunning(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return process.Signal(syscall.Signal(0)) == nil
 }
 
 // shellEscape quotes arguments for safe shell execution
