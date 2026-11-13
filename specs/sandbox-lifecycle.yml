@@ -520,7 +520,11 @@ paths:
           description: |
             Snapshot created synchronously with a terminal state.
 
-            Returned for `Rootfs` snapshots. The returned snapshot includes the
+            Returned for `Rootfs` snapshots, and for `VMSnapshot` requests
+            that the runtime rejects synchronously (for example a runtime
+            without VM checkpoint support answers with the terminal
+            `status.state: "Failed"` and a stable `errorCode` such as
+            `CAPABILITY_NOT_SUPPORTED`). The returned snapshot includes the
             final `status.state` ("Ready" or "Failed") and, when ready, the
             `image` reference for restoring sandboxes.
           content:
@@ -537,8 +541,10 @@ paths:
             VMSnapshot creation accepted; capture is in progress.
 
             Returned for `VMSnapshot` snapshots whose `status.state` is
-            "Creating". The `artifact`, `runtimeFingerprint`, and `image`
-            fields are populated later, once the checkpoint completes. Poll
+            "Creating". The `artifact`, `runtimeFingerprint`, and
+            `runtimeClassName` fields are populated later, once the checkpoint
+            completes; `image` stays unset on the VM track (VM snapshots are
+            restored from `artifact`, not from an OCI image reference). Poll
             `GET /snapshots/{snapshotId}` to track the transition to
             "Ready" or "Failed".
           content:

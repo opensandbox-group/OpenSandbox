@@ -105,18 +105,32 @@ class TestSnapshotSchemaContract:
         request = schemas(spec)["CreateSnapshotRequest"]
         for required_field in request.get("required", []):
             assert required_field in request["properties"]
-        # Every example on the create-snapshot operation must remain a legal
-        # Rootfs request (no snapshotType) or an explicit VMSnapshot request.
+        # Every example on the create-snapshot operation must validate against
+        # the declared constraints of CreateSnapshotRequest: no undeclared
+        # keys (additionalProperties: false), snapshotType within the enum,
+        # name a non-empty string. A `name`-only or empty body selects Rootfs.
+        properties = request["properties"]
+        allowed_keys = set(properties)
+        snapshot_type_schema = properties.get("snapshotType", {})
+        allowed_types = set(snapshot_type_schema.get("enum", []))
         examples = (
             spec["paths"]["/sandboxes/{sandboxId}/snapshots"]["post"]["requestBody"]
             ["content"]["application/json"]["examples"]
         )
         for name, example in examples.items():
             body = example["value"]
+            assert set(body) <= allowed_keys, (
+                f"example {name} carries keys the request schema does not declare: "
+                f"{sorted(set(body) - allowed_keys)}"
+            )
             snapshot_type = body.get("snapshotType")
-            assert snapshot_type in (None, "Rootfs", "VMSnapshot"), (
+            assert snapshot_type is None or snapshot_type in allowed_types, (
                 f"example {name} carries an unsupported snapshotType: {snapshot_type}"
             )
+            if "name" in body:
+                assert isinstance(body["name"], str) and body["name"], (
+                    f"example {name} violates the name minLength: {body['name']!r}"
+                )
 
 
 # ---------- VMSnapshot 202 + Creating semantics ----------
