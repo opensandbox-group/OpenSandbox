@@ -28,10 +28,15 @@ from typing import Optional
 import grpc
 
 from opensandbox_server.services.flux import fluxsandbox_pb2, fluxsandbox_pb2_grpc
-from opensandbox_server.services.snapshot_models import SnapshotState
-from opensandbox_server.services.snapshot_runtime import SnapshotRuntimeStatus
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.snapshot_runtime import (
+    SnapshotCreateSpec,
+    SnapshotRuntimeStatus,
+)
 
 logger = logging.getLogger(__name__)
+
+VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE = "CAPABILITY_NOT_SUPPORTED"
 
 # The flux-sandbox CreateSandboxSnapshot response uses lowercase state values
 # ("ready", "failed"); SnapshotState uses capitalized values ("Ready", "Failed").
@@ -77,7 +82,17 @@ class FluxSnapshotRuntime:
         self,
         snapshot_id: str,
         sandbox_id: str,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
+        if spec is not None and spec.snapshot_type is SnapshotType.VM_SNAPSHOT:
+            # The flux-sandbox provider only creates Rootfs image snapshots;
+            # VM checkpoints are a Kata/Firecracker-K8s capability.
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+                message="VM snapshots are not supported by the Flux runtime.",
+                error_code=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+            )
         try:
             resp = self._stub.CreateSandboxSnapshot(
                 fluxsandbox_pb2.CreateSandboxSnapshotRequest(sandbox_id=sandbox_id),  # type: ignore[attr-defined]

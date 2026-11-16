@@ -29,7 +29,10 @@ from opensandbox_server.config import (
     INGRESS_MODE_GATEWAY,
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
-from opensandbox_server.services.constants import OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_SNAPSHOT_ID_LABEL,
+)
 from opensandbox_server.services.helpers import format_ingress_endpoint
 from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
@@ -39,6 +42,7 @@ from opensandbox_server.services.k8s.image_pull_secret_helper import (
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.egress_helper import apply_egress_to_spec
+from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
 from opensandbox_server.services.validators import ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.provider_common import (
     DEFAULT_ENTRYPOINT,
@@ -59,6 +63,11 @@ from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
 
 logger = logging.getLogger(__name__)
+
+# OSEP-0015 §5: the restore pod's CRI image reference is the checkpoint-import
+# reference `osb-vm-snap/<snapshotName>`; the checkpoint agent registers it
+# into the node image store during warm/restore before the pod is admitted.
+VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 
 class BatchSandboxProvider(WorkloadProvider):
@@ -104,7 +113,7 @@ class BatchSandboxProvider(WorkloadProvider):
         self,
         sandbox_id: str,
         namespace: str,
-        image_spec: ImageSpec,
+        image_spec: Optional[ImageSpec],
         entrypoint: List[str],
         env: Dict[str, str],
         resource_limits: Dict[str, str],
@@ -122,10 +131,29 @@ class BatchSandboxProvider(WorkloadProvider):
         credential_proxy_enabled: bool = False,
         resource_requests: Optional[Dict[str, str]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        restore_from_snapshot = (restore_from_snapshot or "").strip() or None
         windows_profile = is_windows_profile(platform)
+
+        if restore_from_snapshot and extensions.get("poolRef"):
+            raise ValueError(
+                "restoreFromSnapshot is not supported together with extensions.poolRef."
+            )
+        if restore_from_snapshot and volumes:
+            raise ValueError("restoreFromSnapshot is not supported with volumes.")
+        if restore_from_snapshot and network_policy is not None:
+            raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
+
+        if restore_from_snapshot and image_spec is None:
+            # VM restore carries no OCI image from the caller; the pod template
+            # still needs a CRI reference and OSEP-0015 §5 pins it to the
+            # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
+            # the checkpoint agent registers into the node image store before
+            # the pod is admitted.
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{build_public_snapshot_name(restore_from_snapshot)}")
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -254,6 +282,13 @@ class BatchSandboxProvider(WorkloadProvider):
                 "spec": pod_spec,
             },
         }
+        if restore_from_snapshot:
+            # The marker carries the public SandboxSnapshot CR name because
+            # the controller resolves spec.restoreFromSnapshot directly as the
+            # SandboxSnapshot CR name; the label keeps the raw server snapshot
+            # id so the BatchSandbox can be joined back to the server record.
+            spec["restoreFromSnapshot"] = build_public_snapshot_name(restore_from_snapshot)
+            labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         runtime_manifest = {
             "apiVersion": f"{self.group}/{self.version}",

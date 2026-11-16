@@ -30,16 +30,32 @@ from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
-from opensandbox_server.services.snapshot_runtime import SnapshotRuntimeStatus
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.snapshot_runtime import (
+    SnapshotCreateSpec,
+    SnapshotRuntimeStatus,
+)
 
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_IMAGE_REPOSITORY = "opensandbox-snapshots"
+VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE = "CAPABILITY_NOT_SUPPORTED"
 
 
 def build_snapshot_image_ref(snapshot_id: str) -> str:
     return f"{SNAPSHOT_IMAGE_REPOSITORY}:{snapshot_id}"
+
+
+def _vm_snapshot_unsupported_status(spec: Optional[SnapshotCreateSpec]) -> Optional[SnapshotRuntimeStatus]:
+    """Docker runtimes only support Rootfs image snapshots (docker commit)."""
+    if spec is None or spec.snapshot_type is not SnapshotType.VM_SNAPSHOT:
+        return None
+    return SnapshotRuntimeStatus(
+        state=SnapshotState.FAILED,
+        reason=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+        message="VM snapshots are not supported by the Docker runtime.",
+        error_code=VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE,
+    )
 
 
 class DockerSnapshotRuntime:
@@ -56,7 +72,11 @@ class DockerSnapshotRuntime:
         self,
         snapshot_id: str,
         sandbox_id: str,
+        spec: Optional[SnapshotCreateSpec] = None,
     ) -> Optional[SnapshotRuntimeStatus]:
+        unsupported = _vm_snapshot_unsupported_status(spec)
+        if unsupported is not None:
+            return unsupported
         return self._create_snapshot(snapshot_id, sandbox_id)
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:

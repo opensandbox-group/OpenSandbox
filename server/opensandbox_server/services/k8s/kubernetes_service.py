@@ -89,6 +89,7 @@ from opensandbox_server.services.validators import (
 )
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.provider_factory import create_workload_provider
+from opensandbox_server.services.snapshot_models import SnapshotType
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 
 logger = logging.getLogger(__name__)
@@ -631,7 +632,11 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         has_pool_ref = bool((request.extensions or {}).get("poolRef", "").strip())
 
         if not has_pool_ref:
-            request = resolve_sandbox_image_from_request(request)
+            request = resolve_sandbox_image_from_request(
+                request,
+                runtime_type=self.app_config.runtime.type,
+                vm_snapshot_restore_enabled=self.app_config.kubernetes.enable_vm_snapshot_restore,
+            )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
@@ -740,6 +745,11 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                     egress_env=context.egress_env,
                     volumes=request.volumes,
                     platform=request.platform,
+                    restore_from_snapshot=(
+                        request.snapshot_id
+                        if request.extensions and request.extensions.get("snapshotType") == SnapshotType.VM_SNAPSHOT.value
+                        else None
+                    ),
                 )
                 workload_left_alive = True
             except ValueError:

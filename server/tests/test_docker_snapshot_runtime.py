@@ -22,7 +22,8 @@ from opensandbox_server.services.docker.snapshot_runtime import (
     DockerSnapshotRuntime,
     build_snapshot_image_ref,
 )
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.snapshot_runtime import SnapshotCreateSpec
 
 
 def test_create_snapshot_commits_container_and_marks_ready() -> None:
@@ -47,6 +48,47 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
     assert status.state == SnapshotState.READY
     assert status.image == build_snapshot_image_ref("snap-001")
     assert runtime.get_snapshot_status("snap-001") is None
+
+
+def test_create_snapshot_with_explicit_rootfs_spec_keeps_commit_path() -> None:
+    container = SimpleNamespace()
+    commits: list[tuple[str, str]] = []
+    container.commit = lambda **kwargs: commits.append(
+        (kwargs["repository"], kwargs["tag"])
+    )
+    docker_client = SimpleNamespace(
+        containers=SimpleNamespace(list=lambda **kwargs: [container])
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot(
+        "snap-001",
+        "sbx-001",
+        spec=SnapshotCreateSpec(snapshot_type=SnapshotType.ROOTFS),
+    )
+
+    assert status is not None
+    assert commits == [("opensandbox-snapshots", "snap-001")]
+    assert status.state == SnapshotState.READY
+    assert status.image == build_snapshot_image_ref("snap-001")
+
+
+def test_create_snapshot_with_vm_spec_returns_capability_not_supported() -> None:
+    docker_client = SimpleNamespace(
+        containers=SimpleNamespace(list=lambda **kwargs: pytest.fail("must not query containers for VM snapshots"))
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot(
+        "snap-vm",
+        "sbx-001",
+        spec=SnapshotCreateSpec(snapshot_type=SnapshotType.VM_SNAPSHOT),
+    )
+
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert status.reason == "CAPABILITY_NOT_SUPPORTED"
 
 
 def test_create_snapshot_marks_failed_when_sandbox_container_missing() -> None:

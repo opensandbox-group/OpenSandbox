@@ -619,6 +619,14 @@ class SnapshotStatus(BaseModel):
         None,
         description="Human-readable message describing the current state or failure reason",
     )
+    error_code: Optional[str] = Field(
+        None,
+        alias="errorCode",
+        description=(
+            "Stable error classification (OSEP-0015 §13) for Failed snapshots, "
+            "e.g. CHECKPOINT_TIMEOUT or CAPABILITY_NOT_SUPPORTED"
+        ),
+    )
     last_transition_at: Optional[datetime] = Field(
         None,
         alias="lastTransitionAt",
@@ -638,6 +646,41 @@ class CreateSnapshotRequest(BaseModel):
         min_length=1,
         description="Optional human-readable snapshot name",
     )
+    snapshot_type: Optional[Literal["Rootfs", "VMSnapshot"]] = Field(
+        None,
+        alias="snapshotType",
+        description=(
+            "Persisted snapshot representation. Rootfs keeps the synchronous "
+            "image-based path; VMSnapshot captures full VM state asynchronously "
+            "(OSEP-0015). Omitted defaults to the runtime's Rootfs behavior."
+        ),
+    )
+
+    class Config:
+        populate_by_name = True
+
+
+class SnapshotArtifactInfo(BaseModel):
+    """
+    Content-addressed VM checkpoint artifact produced by a VMSnapshot.
+    """
+    uri: str = Field(..., description="Object storage URI of the checkpoint artifact")
+    digest: Optional[str] = Field(
+        None,
+        description="SHA-256 digest of the checkpoint archive",
+    )
+    size_bytes: Optional[int] = Field(
+        None,
+        alias="sizeBytes",
+        description="Size of the checkpoint artifact in bytes",
+    )
+
+    class Config:
+        populate_by_name = True
+
+
+# Backwards-compatible alias: the API model for artifact metadata.
+SnapshotArtifact = SnapshotArtifactInfo
 
 
 class Snapshot(BaseModel):
@@ -654,9 +697,28 @@ class Snapshot(BaseModel):
         None,
         description="Optional human-readable snapshot name",
     )
+    snapshot_type: Optional[str] = Field(
+        None,
+        alias="snapshotType",
+        description="Snapshot representation (Rootfs or VMSnapshot); omitted for legacy records",
+    )
     image: Optional[str] = Field(
         None,
         description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    artifact: Optional[SnapshotArtifactInfo] = Field(
+        None,
+        description="VM checkpoint artifact metadata; present only for VMSnapshot records",
+    )
+    runtime_fingerprint: Optional[Dict[str, str]] = Field(
+        None,
+        alias="runtimeFingerprint",
+        description="Runtime fingerprint captured with a VM snapshot, used for restore compatibility",
+    )
+    runtime_class_name: Optional[str] = Field(
+        None,
+        alias="runtimeClassName",
+        description="Runtime class used by the VM snapshot source sandbox",
     )
     team_id: Optional[str] = Field(
         None,

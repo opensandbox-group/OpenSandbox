@@ -68,11 +68,11 @@ async def test_proxy_min_interval_skips_second_attempt(monkeypatch):
     consumer = _consumer(cfg)
     attempts = {"n": 0}
 
-    def attempt(_sid: str, *, source: str) -> bool:
+    async def attempt(_sid: str, *, source: str) -> bool:
         attempts["n"] += 1
         return True
 
-    consumer._controller.attempt_renew_sync = attempt  # type: ignore[method-assign]
+    consumer._controller.attempt_renew = attempt  # type: ignore[method-assign]
 
     seq = iter([100.0, 100.0, 100.5])
 
@@ -100,11 +100,11 @@ async def test_proxy_second_attempt_after_cooldown_window(monkeypatch):
     consumer = _consumer(cfg)
     attempts = {"n": 0}
 
-    def attempt(_sid: str, *, source: str) -> bool:
+    async def attempt(_sid: str, *, source: str) -> bool:
         attempts["n"] += 1
         return True
 
-    consumer._controller.attempt_renew_sync = attempt  # type: ignore[method-assign]
+    consumer._controller.attempt_renew = attempt  # type: ignore[method-assign]
 
     seq = iter([100.0, 100.0, 200.0, 200.0])
 

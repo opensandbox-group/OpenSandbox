@@ -241,6 +241,23 @@ class TestAgentSandboxProvider:
                 platform=PlatformSpec(os="windows", arch="amd64"),
             )
 
+    def test_create_workload_rejects_vm_restore_marker(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client, _app_config())
+
+        with pytest.raises(ValueError, match="restoreFromSnapshot"):
+            provider.create_workload(
+                sandbox_id="restore-id",
+                namespace="test-ns",
+                image_spec=ImageSpec(uri="osb-vm-snap/snap-vm-001"),
+                entrypoint=["/bin/sh"],
+                env={},
+                resource_limits={"cpu": "2", "memory": "4Gi"},
+                labels={"opensandbox.io/id": "restore-id"},
+                expires_at=None,
+                execd_image="execd:latest",
+                restore_from_snapshot="snap-vm-001",
+            )
+
     def test_create_workload_rejects_platform_conflict_with_template_selector(
         self, mock_k8s_client, tmp_path
     ):

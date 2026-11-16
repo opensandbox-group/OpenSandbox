@@ -621,6 +621,23 @@ class KubernetesRuntimeConfig(BaseModel):
             "Set this greater than the controller snapshot commit-job-timeout."
         ),
     )
+    enable_vm_snapshot_restore: bool = Field(
+        default=False,
+        description=(
+            "Enable the experimental Kubernetes BatchSandbox VM snapshot restore marker. "
+            "This is disabled by default until the controller/runtime integration is deployed."
+        ),
+    )
+    enable_vm_snapshot: bool = Field(
+        default=False,
+        description=(
+            "Enable accepting explicit VMSnapshot creation requests on the Kubernetes "
+            "runtime. Disabled by default: without the downstream checkpoint agent "
+            "(OSEP-0015 Phase 0 canary), an accepted VM snapshot can only end in the "
+            "15-minute committing timeout. Rejected requests return the stable "
+            "CAPABILITY_NOT_SUPPORTED error code."
+        ),
+    )
     execd_init_resources: Optional["ExecdInitResources"] = Field(
         default=None,
         description=(

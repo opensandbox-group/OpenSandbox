@@ -137,6 +137,12 @@ type BatchSandboxSpec struct {
 	// Controller never clears this field; Server may temporarily patch nil to force a new generation for retries.
 	// +optional
 	Pause *bool `json:"pause,omitempty"`
+
+	// RestoreFromSnapshot identifies a VM snapshot template to restore.
+	// The BatchSandbox controller owns the restore lifecycle; the server only writes this marker.
+	// It is mutually exclusive with poolRef and unsupported Alpha workload combinations.
+	// +optional
+	RestoreFromSnapshot string `json:"restoreFromSnapshot,omitempty"`
 }
 
 type TaskResourcePolicy string

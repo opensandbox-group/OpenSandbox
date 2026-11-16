@@ -21,12 +21,18 @@ from fastapi import HTTPException
 from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
+    SnapshotArtifact,
     SnapshotRecord,
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
+    SnapshotType,
 )
-from opensandbox_server.services.snapshot_runtime import NoopSnapshotRuntime, SnapshotRuntimeStatus
+from opensandbox_server.services.snapshot_runtime import (
+    NoopSnapshotRuntime,
+    SnapshotCreateSpec,
+    SnapshotRuntimeStatus,
+)
 from opensandbox_server.services.snapshot_service import PersistedSnapshotService
 
 
@@ -270,6 +276,296 @@ def test_snapshot_service_marks_snapshot_failed_when_worker_returns_none(tmp_pat
     assert stored is not None
     assert stored.status.state == SnapshotState.FAILED
     assert stored.status.reason == "snapshot_runtime_missing_result"
+
+
+class VMSnapshotRuntimeStub:
+    """Runtime that accepts VM snapshot submissions without waiting for a terminal phase."""
+
+    def __init__(self, accepted_status: SnapshotRuntimeStatus | None = None) -> None:
+        self.create_specs: list[SnapshotCreateSpec | None] = []
+        self.inspect_calls: list[str] = []
+        self.delete_calls: list[tuple[str, str | None]] = []
+        self.inspect_status_by_snapshot_id: dict[str, SnapshotRuntimeStatus] = {}
+        self._accepted_status = accepted_status or SnapshotRuntimeStatus(
+            state=SnapshotState.CREATING,
+            reason="snapshot_runtime_in_progress",
+            message="Kubernetes SandboxSnapshot phase is Committing.",
+        )
+
+    def supports_create_snapshot(self) -> bool:
+        return True
+
+    def create_snapshot_unsupported_message(self) -> str:
+        return ""
+
+    def create_snapshot(
+        self,
+        snapshot_id: str,
+        sandbox_id: str,
+        spec: SnapshotCreateSpec | None = None,
+    ) -> SnapshotRuntimeStatus:
+        self.create_specs.append(spec)
+        return self._accepted_status
+
+    def get_snapshot_status(self, snapshot_id: str):
+        return None
+
+    def delete_snapshot(self, snapshot_id: str, image: str | None = None, team_id: str | None = None) -> None:
+        self.delete_calls.append((snapshot_id, image))
+
+    def inspect_snapshot(self, snapshot_id: str, image: str | None = None) -> SnapshotRuntimeStatus:
+        self.inspect_calls.append(snapshot_id)
+        return self.inspect_status_by_snapshot_id.get(snapshot_id, self._accepted_status)
+
+
+def _vm_ready_runtime_status() -> SnapshotRuntimeStatus:
+    return SnapshotRuntimeStatus(
+        state=SnapshotState.READY,
+        reason="snapshot_runtime_ready",
+        message="Kubernetes snapshot artifact uploaded.",
+        artifact=SnapshotArtifact(
+            uri="s3://bucket/vm-snapshots/osb-snap-x/archive.tar",
+            digest="sha256:deadbeef",
+            size_bytes=4096,
+        ),
+        runtime_fingerprint={"runtimeClassName": "kata-firecracker", "kataCommit": "abc123"},
+        resources={"cpu": 2000, "memory": 4096},
+        runtime_class_name="kata-firecracker",
+    )
+
+
+def test_snapshot_service_vm_create_returns_creating_without_terminal_wait(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = VMSnapshotRuntimeStub()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+
+    created = service.create_snapshot(
+        "sbx-001",
+        CreateSnapshotRequest(name="vm-checkpoint", snapshotType="VMSnapshot"),
+    )
+
+    assert created.status.state == "Creating"
+    assert created.status.reason == "snapshot_accepted"
+    assert created.snapshot_type == "VMSnapshot"
+    assert created.image is None
+    stored = repo.get(created.id)
+    assert stored is not None
+    assert stored.snapshot_type is SnapshotType.VM_SNAPSHOT
+    assert stored.status.state is SnapshotState.CREATING
+    # The runtime received the typed create spec (source sandbox + policy).
+    assert runtime.create_specs == [
+        SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name=None,
+        )
+    ]
+
+
+def test_snapshot_service_vm_create_persists_runtime_failure(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = VMSnapshotRuntimeStub(
+        accepted_status=SnapshotRuntimeStatus(
+            state=SnapshotState.FAILED,
+            reason="snapshot_runtime_conflict",
+            message="Kubernetes SandboxSnapshot already exists for a different source sandbox.",
+            error_code="CAPABILITY_NOT_SUPPORTED",
+        )
+    )
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+
+    created = service.create_snapshot(
+        "sbx-001",
+        CreateSnapshotRequest(snapshotType="VMSnapshot"),
+    )
+
+    assert created.status.state == "Failed"
+    assert created.status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    stored = repo.get(created.id)
+    assert stored is not None
+    assert stored.status.state is SnapshotState.FAILED
+    assert stored.status.error_code == "CAPABILITY_NOT_SUPPORTED"
+
+
+def test_snapshot_service_vm_get_reconciles_terminal_cr_state_into_sqlite(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = VMSnapshotRuntimeStub()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+    created = service.create_snapshot(
+        "sbx-001",
+        CreateSnapshotRequest(snapshotType="VMSnapshot"),
+    )
+    runtime.inspect_status_by_snapshot_id[created.id] = _vm_ready_runtime_status()
+
+    fetched = service.get_snapshot(created.id)
+
+    assert fetched.status.state == "Ready"
+    assert fetched.artifact is not None
+    assert fetched.artifact.uri == "s3://bucket/vm-snapshots/osb-snap-x/archive.tar"
+    assert fetched.artifact.digest == "sha256:deadbeef"
+    assert fetched.artifact.size_bytes == 4096
+    assert fetched.runtime_fingerprint == {"runtimeClassName": "kata-firecracker", "kataCommit": "abc123"}
+    assert fetched.runtime_class_name == "kata-firecracker"
+
+    stored = repo.get(created.id)
+    assert stored is not None
+    assert stored.status.state is SnapshotState.READY
+    assert stored.restore_config.artifact is not None
+    assert stored.restore_config.artifact.uri == "s3://bucket/vm-snapshots/osb-snap-x/archive.tar"
+    assert stored.restore_config.runtime_fingerprint == {
+        "runtimeClassName": "kata-firecracker",
+        "kataCommit": "abc123",
+    }
+    assert stored.restore_config.runtime_class_name == "kata-firecracker"
+
+
+def test_snapshot_service_vm_get_reconciles_failed_cr_with_stable_error_code(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = VMSnapshotRuntimeStub()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+    created = service.create_snapshot(
+        "sbx-001",
+        CreateSnapshotRequest(snapshotType="VMSnapshot"),
+    )
+    runtime.inspect_status_by_snapshot_id[created.id] = SnapshotRuntimeStatus(
+        state=SnapshotState.FAILED,
+        reason="CHECKPOINT_TIMEOUT",
+        message="checkpoint timed out after 15m",
+        error_code="CHECKPOINT_TIMEOUT",
+    )
+
+    fetched = service.get_snapshot(created.id)
+
+    assert fetched.status.state == "Failed"
+    assert fetched.status.error_code == "CHECKPOINT_TIMEOUT"
+    stored = repo.get(created.id)
+    assert stored is not None
+    assert stored.status.state is SnapshotState.FAILED
+    assert stored.status.error_code == "CHECKPOINT_TIMEOUT"
+
+
+def test_snapshot_service_vm_get_keeps_creating_state_without_persisted_transition(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = VMSnapshotRuntimeStub()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+    created = service.create_snapshot(
+        "sbx-001",
+        CreateSnapshotRequest(snapshotType="VMSnapshot"),
+    )
+    # The runtime still reports CREATING; GET must not flip the record state.
+    runtime.inspect_calls.clear()
+
+    fetched = service.get_snapshot(created.id)
+
+    assert fetched.status.state == "Creating"
+    assert runtime.inspect_calls == [created.id]
+    stored = repo.get(created.id)
+    assert stored is not None
+    assert stored.status.state is SnapshotState.CREATING
+
+
+def test_snapshot_service_recover_unfinished_vm_snapshot_from_creating(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = _snapshot_record("snap-vm-creating", SnapshotState.CREATING)
+    record.snapshot_type = SnapshotType.VM_SNAPSHOT
+    repo.create(record)
+    runtime = VMSnapshotRuntimeStub()
+    runtime.inspect_status_by_snapshot_id[record.id] = _vm_ready_runtime_status()
+
+    # Constructing the service runs recover_unfinished_snapshots; the VM record
+    # in CREATING is reconciled from the CR terminal state into SQLite.
+    PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+
+    recovered = repo.get(record.id)
+    assert recovered is not None
+    assert recovered.status.state is SnapshotState.READY
+    assert recovered.snapshot_type is SnapshotType.VM_SNAPSHOT
+    assert recovered.restore_config.artifact is not None
+    assert recovered.restore_config.artifact.uri == "s3://bucket/vm-snapshots/osb-snap-x/archive.tar"
+
+
+def test_snapshot_service_vm_reconcile_does_not_touch_terminal_records(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    ready_record = _snapshot_record(
+        "snap-vm-ready",
+        SnapshotState.READY,
+        image="registry/sandbox:snap",
+    )
+    repo.create(ready_record)
+    runtime = VMSnapshotRuntimeStub()
+
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+        recover_unfinished_snapshots=False,
+    )
+    fetched = service.get_snapshot("snap-vm-ready")
+
+    # Terminal records are served from SQLite; the runtime is not consulted.
+    assert runtime.inspect_calls == []
+    assert fetched.id == "snap-vm-ready"
+
+
+def test_snapshot_service_rootfs_create_keeps_synchronous_terminal_state(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    ready_status = SnapshotRuntimeStatus(
+        state=SnapshotState.READY,
+        image="opensandbox-snapshots:snap-ready",
+        reason="snapshot_runtime_ready",
+        message="Docker snapshot image created successfully.",
+    )
+
+    def create_snapshot(snapshot_id: str, sandbox_id: str, spec=None):
+        runtime.calls.append((snapshot_id, sandbox_id))
+        assert spec is None
+        return ready_status
+
+    runtime.create_snapshot = create_snapshot
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=ImmediateExecutor(),
+    )
+
+    created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="checkpoint"))
+
+    # Rootfs path is unchanged: terminal state + image in the same request.
+    assert created.status.state == "Ready"
+    assert created.image == "opensandbox-snapshots:snap-ready"
+    assert created.snapshot_type == "Rootfs"
 
 
 def test_recover_unfinished_snapshot_reschedules_creating_runtime_status_without_progress(tmp_path) -> None:

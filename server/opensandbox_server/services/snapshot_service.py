@@ -37,12 +37,14 @@ from opensandbox_server.api.schema import (
     ListSnapshotsResponse,
     PaginationInfo,
     Snapshot,
+    SnapshotArtifactInfo,
     SnapshotStatus,
 )
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
 from opensandbox_server.services.constants import SnapshotErrorCodes
 from opensandbox_server.services.snapshot_runtime import (
     NoopSnapshotRuntime,
+    SnapshotCreateSpec,
     SnapshotRuntime,
     SnapshotRuntimeStatus,
 )
@@ -52,6 +54,7 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
+    SnapshotType,
 )
 from opensandbox_server.services.snapshot_repository import (
     SnapshotListQuery,
@@ -132,11 +135,19 @@ class PersistedSnapshotService(SnapshotService):
                 },
             )
 
+        snapshot_type = self._resolve_snapshot_type(request)
+        create_spec = (
+            SnapshotCreateSpec(snapshot_type=snapshot_type)
+            if snapshot_type is not None
+            else None
+        )
+
         now = datetime.now(timezone.utc)
         record = SnapshotRecord(
             id=str(uuid4()),
             source_sandbox_id=sandbox_id,
             name=request.name,
+            snapshot_type=snapshot_type or SnapshotType.ROOTFS,
             restore_config=self._default_restore_config(),
             status=SnapshotStatusRecord(
                 state=SnapshotState.CREATING,
@@ -151,10 +162,14 @@ class PersistedSnapshotService(SnapshotService):
 
         # Create the snapshot synchronously so the response carries the final
         # state and image (the runtime returns a terminal SnapshotRuntimeStatus).
+        # ``spec`` is only forwarded for typed (VM) requests so Rootfs runtimes
+        # keep their original two-argument contract.
+        create_kwargs = {"spec": create_spec} if create_spec is not None else {}
         try:
             runtime_status = self._snapshot_runtime.create_snapshot(
                 record.id,
                 record.source_sandbox_id,
+                **create_kwargs,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
@@ -217,6 +232,14 @@ class PersistedSnapshotService(SnapshotService):
                     "message": f"Snapshot {snapshot_id} not found",
                 },
             )
+
+        # VM snapshots are accepted asynchronously: the SandboxSnapshot CR is
+        # authoritative, so a CREATING record is reconciled against the CR on
+        # read (OSEP-0015 §5). Rootfs records are terminal by the time they are
+        # persisted and are served straight from SQLite.
+        if record.snapshot_type is SnapshotType.VM_SNAPSHOT and record.status.state is SnapshotState.CREATING:
+            record = self._reconcile_vm_snapshot(record) or record
+
         return self._to_snapshot_response(record)
 
     def delete_snapshot(self, snapshot_id: str) -> None:
@@ -268,6 +291,53 @@ class PersistedSnapshotService(SnapshotService):
         return SnapshotRestoreConfig(image=None)
 
     @staticmethod
+    def _resolve_snapshot_type(request: CreateSnapshotRequest) -> SnapshotType | None:
+        """Normalize the requested snapshot type; None keeps the legacy default."""
+        if request.snapshot_type is None:
+            return None
+        return SnapshotType(request.snapshot_type)
+
+    def _reconcile_vm_snapshot(self, record: SnapshotRecord) -> SnapshotRecord | None:
+        """
+        Refresh a CREATING VM snapshot record from the authoritative runtime CR.
+
+        Terminal CR states are persisted back to SQLite; a still-CREATING CR
+        leaves the record untouched (the response reflects the current view
+        without a state transition). Returns None when reconciliation could not
+        produce an updated record.
+        """
+        try:
+            runtime_status = self._snapshot_runtime.inspect_snapshot(
+                record.id,
+                image=record.restore_config.image,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to reconcile VM snapshot %s: %s",
+                record.id,
+                exc,
+                exc_info=True,
+            )
+            return None
+
+        if runtime_status.state is SnapshotState.CREATING:
+            return None
+
+        if runtime_status.state is SnapshotState.DELETING:
+            updated = record
+            updated.status = SnapshotStatusRecord(
+                state=SnapshotState.DELETING,
+                reason=runtime_status.reason or "snapshot_runtime_deleting",
+                message=runtime_status.message,
+                last_transition_at=datetime.now(timezone.utc),
+            )
+            self._snapshot_repository.update_if_state(updated, SnapshotState.CREATING)
+            return self._snapshot_repository.get(record.id) or updated
+
+        self._complete_snapshot(record, runtime_status)
+        return self._snapshot_repository.get(record.id)
+
+    @staticmethod
     def _default_pagination():
         from opensandbox_server.api.schema import PaginationRequest
 
@@ -280,6 +350,7 @@ class PersistedSnapshotService(SnapshotService):
             source_sandbox_id=record.source_sandbox_id,
             name=record.name,
             description=record.description,
+            snapshot_type=record.snapshot_type,
             restore_config=record.restore_config,
             status=SnapshotStatusRecord(
                 state=SnapshotState.DELETING,
@@ -415,12 +486,41 @@ class PersistedSnapshotService(SnapshotService):
                 image=record.restore_config.image,
             )
             if runtime_status.state == SnapshotState.CREATING:
+                if record.snapshot_type is SnapshotType.VM_SNAPSHOT:
+                    # The VM CR is the authoritative in-flight task; do not
+                    # resubmit creation (idempotent create would only re-check
+                    # the same CR). The next GET/periodic reconcile picks up
+                    # the terminal phase.
+                    return False
                 future = self._snapshot_executor.submit(
                     self._create_snapshot_worker,
                     record,
                 )
                 future.add_done_callback(self._log_worker_failure)
                 return False
+            if (
+                runtime_status.state == SnapshotState.DELETING
+                and record.snapshot_type is SnapshotType.VM_SNAPSHOT
+            ):
+                now = datetime.now(timezone.utc)
+                updated = SnapshotRecord(
+                    id=record.id,
+                    source_sandbox_id=record.source_sandbox_id,
+                    name=record.name,
+                    description=record.description,
+                    snapshot_type=record.snapshot_type,
+                    restore_config=record.restore_config,
+                    status=SnapshotStatusRecord(
+                        state=SnapshotState.DELETING,
+                        reason=runtime_status.reason or "snapshot_runtime_deleting",
+                        message=runtime_status.message,
+                        last_transition_at=now,
+                    ),
+                    created_at=record.created_at,
+                    updated_at=now,
+                )
+                self._snapshot_repository.update_if_state(updated, SnapshotState.CREATING)
+                return True
             self._complete_snapshot(record, runtime_status)
             return True
 
@@ -451,12 +551,13 @@ class PersistedSnapshotService(SnapshotService):
     ) -> SnapshotRecord | None:
         now = datetime.now(timezone.utc)
         if runtime_status.state == SnapshotState.READY:
-            if not runtime_status.image:
+            if not runtime_status.image and not runtime_status.artifact:
                 return SnapshotRecord(
                     id=record.id,
                     source_sandbox_id=record.source_sandbox_id,
                     name=record.name,
                     description=record.description,
+                    snapshot_type=record.snapshot_type,
                     restore_config=record.restore_config,
                     status=SnapshotStatusRecord(
                         state=SnapshotState.FAILED,
@@ -473,7 +574,15 @@ class PersistedSnapshotService(SnapshotService):
                 source_sandbox_id=record.source_sandbox_id,
                 name=record.name,
                 description=record.description,
-                restore_config=SnapshotRestoreConfig(image=runtime_status.image, team_id=runtime_status.team_id),
+                snapshot_type=record.snapshot_type,
+                restore_config=SnapshotRestoreConfig(
+                    image=runtime_status.image,
+                    team_id=runtime_status.team_id,
+                    artifact=runtime_status.artifact,
+                    runtime_fingerprint=runtime_status.runtime_fingerprint,
+                    resources=runtime_status.resources,
+                    runtime_class_name=runtime_status.runtime_class_name,
+                ),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.READY,
                     reason=runtime_status.reason,
@@ -490,11 +599,13 @@ class PersistedSnapshotService(SnapshotService):
                 source_sandbox_id=record.source_sandbox_id,
                 name=record.name,
                 description=record.description,
+                snapshot_type=record.snapshot_type,
                 restore_config=record.restore_config,
                 status=SnapshotStatusRecord(
                     state=SnapshotState.FAILED,
                     reason=runtime_status.reason,
                     message=runtime_status.message,
+                    error_code=runtime_status.error_code,
                     last_transition_at=now,
                 ),
                 created_at=record.created_at,
@@ -546,16 +657,30 @@ class PersistedSnapshotService(SnapshotService):
 
     @staticmethod
     def _to_snapshot_response(record: SnapshotRecord) -> Snapshot:
+        artifact = record.restore_config.artifact
         return Snapshot(
             id=record.id,
             sandboxId=record.source_sandbox_id,
             name=record.name,
+            snapshotType=record.snapshot_type.value,
             image=record.restore_config.image,
+            artifact=(
+                SnapshotArtifactInfo(
+                    uri=artifact.uri,
+                    digest=artifact.digest,
+                    sizeBytes=artifact.size_bytes,
+                )
+                if artifact
+                else None
+            ),
+            runtimeFingerprint=record.restore_config.runtime_fingerprint,
+            runtimeClassName=record.restore_config.runtime_class_name,
             teamId=record.restore_config.team_id,
             status=SnapshotStatus(
                 state=record.status.state.value,
                 reason=record.status.reason,
                 message=record.status.message,
+                errorCode=record.status.error_code,
                 lastTransitionAt=record.status.last_transition_at,
             ),
             createdAt=record.created_at,
