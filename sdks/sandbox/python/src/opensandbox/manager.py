@@ -37,6 +37,7 @@ from opensandbox.models.sandboxes import (
     SandboxRenewResponse,
     SnapshotFilter,
     SnapshotInfo,
+    SnapshotType,
 )
 from opensandbox.models.templates import (
     CreateTemplateRequest,
@@ -295,7 +296,8 @@ class SandboxManager:
         self,
         sandbox_id: str,
         name: str | None = None,
-        mode: Literal["full", "rootfsOnly"] | None = None,
+        *,
+        snapshot_type: SnapshotType | None = None,
     ) -> SnapshotInfo:
         """Create a snapshot from a sandbox.
 
@@ -303,7 +305,7 @@ class SandboxManager:
         :meth:`Sandbox.create_snapshot`.
         """
         return await self._sandbox_service.create_snapshot(
-            sandbox_id, CreateSnapshotRequest(name=name, mode=mode)
+            sandbox_id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:

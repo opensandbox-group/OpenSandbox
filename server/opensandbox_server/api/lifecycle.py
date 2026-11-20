@@ -25,6 +25,8 @@ from opensandbox_server.extensions import (
 )
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import (
+    WarmSnapshotRequest,
+    SnapshotWarmResponse,
     CreateSnapshotRequest,
     CreateSandboxRequest,
     CreateSandboxResponse,
@@ -479,6 +481,21 @@ def get_snapshot(
     return snapshot_service.get_snapshot(snapshot_id)
 
 
+
+
+@router.post('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+             status_code=status.HTTP_202_ACCEPTED, response_model=SnapshotWarmResponse,
+             response_model_exclude_none=True)
+def warm_snapshot(snapshot_id: str, request: Optional[WarmSnapshotRequest] = None) -> SnapshotWarmResponse:
+    """Accept node-local artifact preparation without starting a sandbox."""
+    return snapshot_service.warm_snapshot(snapshot_id, request or WarmSnapshotRequest.model_validate({}))
+
+
+@router.get('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+            response_model=SnapshotWarmResponse, response_model_exclude_none=True)
+def get_snapshot_warm(snapshot_id: str) -> SnapshotWarmResponse:
+    """Return the last agent-observed distribution for this snapshot."""
+    return snapshot_service.get_snapshot_warm(snapshot_id)
 @router.delete(
     "/snapshots/{snapshot_id}",
     tags=["Snapshots"],

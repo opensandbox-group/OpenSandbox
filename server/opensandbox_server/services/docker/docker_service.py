@@ -127,6 +127,7 @@ from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.extensions.execd import ensure_preinstalled_execd_supported
 from opensandbox_server.services.validators import (
     calculate_expiration_or_raise,
     ensure_entrypoint,
@@ -703,14 +704,19 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return sandbox_id, created_at, expires_at
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
-        if request.lifecycle is not None and request.lifecycle.idle_policy is not None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_PARAMETER,
-                    "message": "lifecycle.idlePolicy is not supported by the Docker provider.",
-                },
-            )
+        """
+        Create a new sandbox from a container image using Docker.
+
+        Args:
+            request: Sandbox creation request
+
+        Returns:
+            CreateSandboxResponse: Created sandbox information
+
+        Raises:
+            HTTPException: If sandbox creation fails
+        """
+        ensure_preinstalled_execd_supported(request, self.app_config)
         if (request.extensions or {}).get("poolRef", "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

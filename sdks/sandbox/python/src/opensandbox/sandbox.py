@@ -55,6 +55,7 @@ from opensandbox.models.sandboxes import (
     SandboxOrigin,
     SandboxRenewResponse,
     SnapshotInfo,
+    SnapshotType,
     Volume,
 )
 from opensandbox.services import (
@@ -360,19 +361,11 @@ class Sandbox:
         return await self._sandbox_service.patch_sandbox_metadata(self.id, patch)
 
     async def create_snapshot(
-        self,
-        name: str | None = None,
-        mode: Literal["full", "rootfsOnly"] | None = None,
+        self, name: str | None = None, *, snapshot_type: SnapshotType | None = None
     ) -> SnapshotInfo:
-        """Create a persistent snapshot from this sandbox.
-
-        ``mode`` selects what the snapshot persists: ``"full"`` (default)
-        also captures memory and process state; ``"rootfsOnly"`` keeps only
-        the writable filesystem — restoring boots a fresh sandbox, re-runs
-        the entrypoint, and requires the fast-sandbox backend.
-        """
+        """Create a persistent snapshot from this sandbox."""
         return await self._sandbox_service.create_snapshot(
-            self.id, CreateSnapshotRequest(name=name, mode=mode)
+            self.id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     async def get_egress_policy(self) -> NetworkPolicy:

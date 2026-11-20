@@ -33,6 +33,10 @@ from opensandbox_server.services.constants import (
     SANDBOX_ID_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
+    SNAPSHOT_RESTORE_RUNTIME_GENERATION_ANNOTATION,
+    SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION,
+    SNAPSHOT_RESTORE_RUNTIME_UID_ANNOTATION,
+    SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION,
 )
 from opensandbox_server.services.egress_signing import (
     build_egress_signing_secret_name,
@@ -96,6 +100,13 @@ def _build_create_workload_context(
         labels.update(request.metadata)
 
     annotations: Dict[str, str] = {}
+    if request.extensions and request.extensions.get("snapshotType") == "VMSnapshot":
+        runtime_uid = request.extensions.get(SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION)
+        runtime_generation = request.extensions.get(SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION)
+        if runtime_uid and runtime_generation:
+            annotations[SNAPSHOT_RESTORE_RUNTIME_UID_ANNOTATION] = str(runtime_uid)
+            annotations[SNAPSHOT_RESTORE_RUNTIME_GENERATION_ANNOTATION] = str(runtime_generation)
+    secure_access_token = None
     if request.secure_access:
         if not secure_access_key_id:
             raise ValueError(

@@ -80,12 +80,7 @@ func (r *SandboxSnapshotReconciler) handleCommittingVMSnapshot(ctx context.Conte
 	log := logf.FromContext(ctx)
 	log.Info("VM snapshot committing timed out", "snapshot", snapshot.Name, "timeout", DefaultVMCommittingTimeout)
 
-	if err := r.updateSnapshotStatus(ctx, snapshot,
-		sandboxv1alpha1.SandboxSnapshotPhaseFailed, VMErrorCodeCheckpointTimeout,
-		"VM snapshot checkpoint timed out"); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.setVMErrorCode(ctx, snapshot, VMErrorCodeCheckpointTimeout); err != nil {
+	if err := r.failTimedOutVMSnapshot(ctx, snapshot); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -103,19 +98,23 @@ func vmCommittingTimedOut(snapshot *sandboxv1alpha1.SandboxSnapshot) bool {
 	return time.Now().After(deadline)
 }
 
-// setVMErrorCode stamps the stable §13 error code on the CR status so the
-// server surfaces it as SnapshotStatus.errorCode (the condition reason alone
-// is only a fallback for CRs predating the field).
-func (r *SandboxSnapshotReconciler) setVMErrorCode(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, code string) error {
+// Set the timeout phase, condition and stable error code in one status write.
+// A concurrent agent result wins if it has already settled the snapshot.
+func (r *SandboxSnapshotReconciler) failTimedOutVMSnapshot(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
 			return err
 		}
-		if latest.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseFailed {
-			return nil // agent or a newer reconcile already settled the CR
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
+			return err
 		}
-		latest.Status.ErrorCode = code
+		if latest.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseCommitting || !isVMSnapshotPolicy(latest) || !vmCommittingTimedOut(latest) {
+			return nil
+		}
+		latest.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseFailed
+		latest.Status.ErrorCode = VMErrorCodeCheckpointTimeout
+		applySnapshotPhaseConditions(&latest.Status, VMErrorCodeCheckpointTimeout, "VM snapshot checkpoint timed out")
 		return r.Status().Update(ctx, latest)
 	})
 }
@@ -199,20 +198,12 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		}
 	}
 
-	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
-	if err != nil {
-		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
-			return ctrl.Result{}, fmt.Errorf("persist snapshot image validation failure: %w", statusErr)
-		}
-		return ctrl.Result{}, nil
-	}
-
-	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, snapshotFormat, containers); err != nil {
+	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), containers); err != nil {
 		return ctrl.Result{}, err
 	}
 	snapshot.Status.SourcePodName = sourcePodName
 	snapshot.Status.SourceNodeName = sourceNodeName
-	snapshot.Status.Format = snapshotFormat
+	snapshot.Status.SourcePodUID = string(pod.UID)
 	snapshot.Status.Containers = containers
 
 	job, err := r.buildCommitJob(snapshot, string(pod.UID), vmStateImageURI, workloadContract)
@@ -360,6 +351,9 @@ func findJobCondition(conditions []batchv1.JobCondition, conditionType batchv1.J
 // handleDeletion cleans up the commit job and removes the finalizer.
 func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	if isVMSnapshotPolicy(snapshot) {
+		return r.handleVMSnapshotDeletion(ctx, snapshot)
+	}
 
 	jobName := r.getJobName(snapshot)
 	job := &batchv1.Job{}
@@ -997,6 +991,9 @@ func (r *SandboxSnapshotReconciler) updateSnapshotStatusFromSucceededCommitJob(c
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
 			return err
 		}
 		if isTerminalSnapshotPhase(latest.Status.Phase) && latest.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed {

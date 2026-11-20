@@ -5,6 +5,8 @@ resources:
 - bases/sandbox.opensandbox.io_batchsandboxes.yaml
 - bases/sandbox.opensandbox.io_pools.yaml
 - bases/sandbox.opensandbox.io_sandboxsnapshots.yaml
+- bases/sandbox.opensandbox.io_snapshotrecords.yaml
+- bases/sandbox.opensandbox.io_warmmappings.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

@@ -50,6 +50,7 @@ import (
 	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshotuse"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
@@ -97,6 +98,7 @@ type BatchSandboxReconciler struct {
 	DefaultRestoreExecutor RestoreExecutor
 }
 
+// +kubebuilder:rbac:groups=node.k8s.io,resources=runtimeclasses,verbs=get
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch
@@ -124,17 +126,25 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
-	// The informer may report a delete and a same-name recreation as one
-	// update, so a replacement can show up without a NotFound in between.
-	if owner, seen := r.stateOwners.Load(req.String()); seen && owner != batchSbx.UID {
-		r.forgetBatchSandbox(req.NamespacedName)
+	if !batchSbx.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(batchSbx, snapshotuse.RestoreConsumerFinalizer) {
+		return r.reconcileRestoreConsumerDeletion(ctx, batchSbx)
 	}
-	r.stateOwners.Store(req.String(), batchSbx.UID)
-	r.StatusRVExpectation.DeleteOthers(req.NamespacedName, batchSbx.UID)
-	if batchSbx.DeletionTimestamp != nil {
-		return r.reconcileDeletion(ctx, batchSbx)
-	}
-	if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
+	// Restore expiration uses an authoritative read and conditional deletion so
+	// cached TTLs cannot discard a renewal or race into restore execution.
+	if batchSbx.Spec.RestoreFromSnapshot != "" {
+		if batchSbx.Spec.ExpireTime != nil && !batchSbx.Spec.ExpireTime.After(time.Now()) {
+			if result, handled, err := r.expireRestoreConsumer(ctx, batchSbx); handled || err != nil {
+				return result, err
+			}
+		}
+		if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
+			ttl := time.Until(expireAt.Time)
+			if ttl <= 0 {
+				return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
+			}
+			DurationStore.Push(req.String(), ttl)
+		}
+	} else if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
 		now := time.Now()
 		if expireAt.Time.Before(now) {
 			log.Info("batch sandbox expired, delete", "expireAt", expireAt)
@@ -149,7 +159,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		} else {
-			durationStore.Push(types.NamespacedName{Namespace: batchSbx.Namespace, Name: batchSbx.Name}.String(), expireAt.Time.Sub(now))
+			DurationStore.Push(req.String(), expireAt.Time.Sub(now))
 		}
 	}
 
@@ -188,15 +198,40 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	if taskStrategy.NeedTaskScheduling() && !controllerutil.ContainsFinalizer(batchSbx, finalizerTaskCleanup) {
-		err := utils.UpdateFinalizer(r.Client, batchSbx, utils.AddFinalizerOpType, finalizerTaskCleanup)
-		return ctrl.Result{}, err
+	// handle finalizers
+	if batchSbx.DeletionTimestamp == nil {
+		if taskStrategy.NeedTaskScheduling() {
+			if !controllerutil.ContainsFinalizer(batchSbx, FinalizerTaskCleanup) {
+				err := utils.UpdateFinalizer(r.Client, batchSbx, utils.AddFinalizerOpType, FinalizerTaskCleanup)
+				if err != nil {
+					log.Error(err, "failed to add finalizer", "finalizer", FinalizerTaskCleanup)
+				} else {
+					log.Info("added finalizer", "finalizer", FinalizerTaskCleanup)
+				}
+				return ctrl.Result{}, err
+			}
+		}
+	} else {
+		// Restore-only BatchSandboxes have no TaskTemplate and therefore do not
+		// carry the task-cleanup finalizer. Once deletion starts, return before
+		// restore dispatch so an in-flight or unsupported restore is never
+		// re-executed during object teardown. Runtime-backed restore cleanup will
+		// add its own explicit finalizer when that adapter is implemented.
+		if !taskStrategy.NeedTaskScheduling() {
+			return ctrl.Result{}, nil
+		}
 	}
 
 	// Restore dispatch: BatchSandboxes carrying spec.restoreFromSnapshot are
 	// owned by the restore branch until they reach a terminal phase; normal
 	// pod scaling must not race the restore (OSEP-0015 §11).
 	if result, handled, err := r.dispatchRestore(ctx, batchSbx); handled {
+		if err == nil {
+			ttl := DurationStore.Pop(req.String())
+			if ttl > 0 && (result.RequeueAfter == 0 || ttl < result.RequeueAfter) {
+				result.RequeueAfter = ttl
+			}
+		}
 		return result, err
 	}
 

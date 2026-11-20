@@ -1,0 +1,605 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/noderuntime"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshotuse"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
+)
+
+const (
+	defaultRestoreTimeout = 15 * time.Minute
+	defaultExecdPort      = 44772
+	annotationRestorePod  = "sandbox.opensandbox.io/restore-pod"
+	restoreSchedulingGate = "sandbox.opensandbox.io/restore-consumer"
+)
+
+// RestoreHealthProbe is the post-Ready gate for a restored VM. A Kubernetes
+// Pod Ready condition only proves that kubelet considers the container ready;
+// the restore contract also requires the in-sandbox execd endpoint to answer.
+type RestoreHealthProbe func(context.Context, *corev1.Pod) error
+
+// KubernetesRestoreExecutor creates the standard restore Pod and advances it
+// only after kubelet Ready plus the execd health gate. It never talks directly
+// to containerd or Kata; CRI performs phase-one/phase-two restore from the Pod
+// annotations and RuntimeClass selected by BuildRestorePodTemplate.
+type RuntimeInfoVerifier func(context.Context, string, *sandboxv1alpha1.RuntimeFingerprint, time.Time) error
+
+type KubernetesRestoreExecutor struct {
+	RuntimeInfoVerifier     RuntimeInfoVerifier
+	RuntimeInfoNamespace    string
+	Client                  client.Client
+	APIReader               client.Reader
+	Scheme                  *runtime.Scheme
+	HealthProbe             RestoreHealthProbe
+	Timeout                 time.Duration
+	Now                     func() time.Time
+	ContinuationTestEnabled bool
+}
+
+func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (sandboxv1alpha1.BatchSandboxPhase, string, error) {
+	if e == nil || e.Client == nil {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonCapabilityNotSupported, nil
+	}
+	if bs == nil || strings.TrimSpace(bs.Spec.RestoreFromSnapshot) == "" {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonSnapshotNotFound, nil
+	}
+	now := time.Now()
+	if e.Now != nil {
+		now = e.Now()
+	}
+	timeout := e.Timeout
+	if timeout <= 0 {
+		timeout = defaultRestoreTimeout
+	}
+	if err := e.ensureRestoreMetadata(ctx, bs, now, timeout); err != nil {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	// A Pending object carrying the old timeout condition is the explicit
+	// server retry bridge. The reconciler rotates its attempt/deadline before
+	// invoking the executor; do not let the stale deadline win this transition.
+	if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePending && restoreTimeoutCondition(bs) {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if restoreTimedOut(bs) || ((!restoreTimeoutCondition(bs) || bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePending) && restoreDeadlineExceeded(bs, now, timeout)) {
+		if err := e.cleanupTimedOutRestore(ctx, bs); err != nil {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+		}
+		if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed {
+			return sandboxv1alpha1.BatchSandboxPhaseSucceed, "", nil
+		}
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreTimeout, nil
+	}
+	// Deletion retains the consumer through this persisted attempt deadline.
+	// All subsequent reads, health calls, and Pod creation share its bound.
+	deadline, err := time.Parse(time.RFC3339Nano, bs.Annotations[AnnotationRestoreDeadline])
+	if err != nil {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	operationCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	ctx = operationCtx
+	if err := ctx.Err(); err != nil {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	if err := e.readClient().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Spec.RestoreFromSnapshot}, snapshot); err != nil {
+		if apierrors.IsNotFound(err) {
+			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonSnapshotNotFound, nil
+		}
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	// The reconciler's earlier read is not a fence for this second read.
+	// Recheck the accepted identity and phase before creating or adopting a Pod.
+	if phase, reason := restoreSnapshotGate(bs, snapshot); phase != "" {
+		return phase, reason, nil
+	}
+	continuation := e.continuationTestEnabled(bs)
+	template, err := buildRestorePodTemplate(bs, snapshot, continuation)
+	if err != nil {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRuntimeIncompatible, nil
+	}
+	if err := e.verifyNodeRuntime(ctx, snapshot); err != nil {
+		return runtimeGateResult(err)
+	}
+	podName := restorePodName(bs.Name)
+	pod := &corev1.Pod{}
+	getErr := e.readClient().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: podName}, pod)
+	if apierrors.IsNotFound(getErr) {
+		current := &sandboxv1alpha1.BatchSandbox{}
+		if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+		}
+		if !sameRestoreRequest(current, bs) || !slices.Contains(current.Finalizers, snapshotuse.RestoreConsumerFinalizer) || current.Annotations[AnnotationRestoreDeadline] != bs.Annotations[AnnotationRestoreDeadline] || current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed || current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", fmt.Errorf("restore consumer changed before Pod creation")
+		}
+		if err := ctx.Err(); err != nil {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+		}
+		pod = &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: bs.Namespace,
+				Labels: map[string]string{
+					LabelBatchSandboxNameKey:     bs.Name,
+					LabelBatchSandboxPodIndexKey: "0",
+				},
+				Annotations: map[string]string{
+					AnnotationRestoreSnapshotUID:        string(snapshot.UID),
+					AnnotationRestoreSnapshotGeneration: strconv.FormatInt(snapshot.Generation, 10),
+					AnnotationRestoreAttempt:            strconv.Itoa(restoreAttempt(bs)),
+					annotationRestorePod:                "true",
+					AnnotationRestoreContinuationTest:   strconv.FormatBool(continuation),
+				},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))},
+			},
+			Spec: template.Spec,
+		}
+		for key, value := range template.Labels {
+			pod.Labels[key] = value
+		}
+		for key, value := range template.Annotations {
+			pod.Annotations[key] = value
+		}
+		// Template metadata is caller-controlled. Stamp identity last so it
+		// cannot redirect the controller's ownership or snapshot binding.
+		pod.Labels[LabelBatchSandboxNameKey] = bs.Name
+		pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
+		pod.Annotations[AnnotationRestoreSnapshotUID] = string(snapshot.UID)
+		pod.Annotations[AnnotationRestoreSnapshotGeneration] = strconv.FormatInt(snapshot.Generation, 10)
+		pod.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(bs))
+		pod.Annotations[annotationRestorePod] = "true"
+		pod.Annotations[AnnotationRestoreContinuationTest] = strconv.FormatBool(continuation)
+		// A delayed API Create may commit after the consumer has been deleted.
+		// Never make that first write runnable. nodeName bypasses the scheduler;
+		// the validated source-node selector supplies placement instead.
+		pod.Spec.NodeName = ""
+		if !hasRestoreSchedulingGate(pod) {
+			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: restoreSchedulingGate})
+		}
+		if err := e.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+		}
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if getErr != nil {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", getErr
+	}
+	if !restorePodMatchesRequest(pod, bs, snapshot, template, continuation) {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreFailed, nil
+	}
+	if hasRestoreSchedulingGate(pod) {
+		if err := e.activateRestorePod(ctx, bs, snapshot, pod, continuation); err != nil {
+			return runtimeGateResult(err)
+		}
+	}
+	if len(pod.Spec.SchedulingGates) > 0 {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreFailed, nil
+	}
+	if !utils.IsPodReady(pod) {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	probe := e.HealthProbe
+	if probe == nil {
+		probe = ProbeExecdHTTP
+	}
+	if err := probe(ctx, pod); err != nil {
+		if restoreDeadlineExceeded(bs, now, timeout) {
+			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreTimeout, nil
+		}
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	// Health checks can span deletion or replacement. The responding process
+	// must still belong to the same accepted Pod and snapshot when we finish.
+	currentSnapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(snapshot), currentSnapshot); err != nil {
+		if apierrors.IsNotFound(err) {
+			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonSnapshotNotFound, nil
+		}
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	if phase, reason := restoreSnapshotGate(bs, currentSnapshot); phase != "" {
+		return phase, reason, nil
+	}
+	currentTemplate, err := buildRestorePodTemplate(bs, currentSnapshot, continuation)
+	if err != nil {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRuntimeIncompatible, nil
+	}
+	currentPod := &corev1.Pod{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(pod), currentPod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreFailed, nil
+		}
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	if currentPod.UID != pod.UID || !restorePodMatchesRequest(currentPod, bs, currentSnapshot, currentTemplate, continuation) || currentPod.Status.Phase == corev1.PodFailed || currentPod.Status.Phase == corev1.PodSucceeded {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreFailed, nil
+	}
+	if !utils.IsPodReady(currentPod) {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if net.ParseIP(currentPod.Status.PodIP) == nil || currentPod.Status.PodIP != pod.Status.PodIP {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if err := e.verifyNodeRuntime(ctx, currentSnapshot); err != nil {
+		return runtimeGateResult(err)
+	}
+	if err := e.publishRestoreEndpoint(ctx, bs, currentPod.Status.PodIP); err != nil {
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+	}
+	return sandboxv1alpha1.BatchSandboxPhaseSucceed, "", nil
+}
+
+func (e *KubernetesRestoreExecutor) continuationTestEnabled(bs *sandboxv1alpha1.BatchSandbox) bool {
+	return e != nil && e.ContinuationTestEnabled && bs != nil && strings.EqualFold(strings.TrimSpace(bs.Annotations[AnnotationRestoreContinuationTest]), "true")
+}
+
+func buildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, continuation bool) (*corev1.PodTemplateSpec, error) {
+	if continuation {
+		return BuildRestoreContinuationPodTemplate(bs, snapshot)
+	}
+	return BuildRestorePodTemplate(bs, snapshot)
+}
+
+func (e *KubernetesRestoreExecutor) ensureRestoreMetadata(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, now time.Time, timeout time.Duration) error {
+	if bs == nil {
+		return nil
+	}
+	current := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+		return err
+	}
+	if !sameRestoreRequest(current, bs) {
+		return fmt.Errorf("restore request changed before metadata initialization")
+	}
+	base := current.DeepCopy()
+	_, attemptOK := parseRestoreAttempt(current.Annotations[AnnotationRestoreAttempt])
+	deadline, deadlineErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(current.Annotations[AnnotationRestoreDeadline]))
+	changed := false
+	bound, err := snapshotuse.SealRestoreConsumerBinding(current)
+	if err != nil {
+		return err
+	}
+	changed = bound
+	if !attemptOK || deadlineErr != nil || deadline.IsZero() {
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		deadline = now.Add(timeout)
+		if !current.CreationTimestamp.IsZero() {
+			deadline = current.CreationTimestamp.Time.Add(timeout)
+		}
+		current.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(current))
+		current.Annotations[AnnotationRestoreDeadline] = deadline.UTC().Format(time.RFC3339Nano)
+		changed = true
+	}
+	if !slices.Contains(current.Finalizers, snapshotuse.RestoreConsumerFinalizer) {
+		current.Finalizers = append(current.Finalizers, snapshotuse.RestoreConsumerFinalizer)
+		changed = true
+	}
+	if changed {
+		if err := e.Client.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+	}
+	bs.Annotations = current.Annotations
+	bs.Finalizers = current.Finalizers
+	return nil
+}
+
+func restoreDeadlineExceeded(bs *sandboxv1alpha1.BatchSandbox, now time.Time, timeout time.Duration) bool {
+	if bs == nil {
+		return false
+	}
+	if deadline, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bs.Annotations[AnnotationRestoreDeadline])); err == nil && !deadline.IsZero() {
+		return !now.Before(deadline)
+	}
+	return !bs.CreationTimestamp.IsZero() && now.Sub(bs.CreationTimestamp.Time) >= timeout
+}
+
+// Claim the terminal result with a status resourceVersion CAS before deleting
+// anything. Success publication uses the same terminal-state fence, so only
+// one outcome can win even when separate managers reconcile the same request.
+func (e *KubernetesRestoreExecutor) cleanupTimedOutRestore(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
+	current := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !sameRestoreRequest(current, bs) {
+		return nil
+	}
+	claimedAttempt := restoreAttempt(current)
+	if current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed || (current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed && !restoreTimedOut(current)) {
+		bs.Status = *current.Status.DeepCopy()
+		return nil
+	}
+	if !restoreTimedOut(current) {
+		current.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
+		applyBatchSandboxPhaseConditions(&current.Status)
+		setConditionInStatus(&current.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, ReasonRestoreTimeout, "restore execution failed")
+		if err := e.Client.Status().Update(ctx, current); err != nil {
+			return err
+		}
+	}
+	bs.Status = *current.Status.DeepCopy()
+	// Re-read the authoritative object after the status CAS. An explicit retry
+	// may have rotated the attempt while the status update was in flight; in
+	// that case this stale timeout worker must not delete the new Pod or return
+	// a failure that can overwrite the retry result.
+	latest := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(current), latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !sameRestoreRequest(latest, bs) || restoreAttempt(latest) != claimedAttempt || latest.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed || !restoreTimedOut(latest) {
+		bs.Status = *latest.Status.DeepCopy()
+		bs.Annotations = latest.Annotations
+		return nil
+	}
+	current = latest
+	bs.Status = *current.Status.DeepCopy()
+	// An executor may have published an address just before the timeout won
+	// the terminal status CAS. Remove it before stopping the failed instance.
+	if _, exists := current.Annotations[AnnotationSandboxEndpoints]; exists {
+		patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		delete(current.Annotations, AnnotationSandboxEndpoints)
+		if err := e.Client.Patch(ctx, current, patch); err != nil {
+			return err
+		}
+	}
+	pod := &corev1.Pod{}
+	key := types.NamespacedName{Namespace: bs.Namespace, Name: restorePodName(bs.Name)}
+	if err := e.readClient().Get(ctx, key, pod); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	owner := metav1.GetControllerOf(pod)
+	if bs.UID == "" || pod.UID == "" || owner == nil || owner.UID != bs.UID || owner.Name != bs.Name || owner.Kind != "BatchSandbox" || owner.APIVersion != sandboxv1alpha1.GroupVersion.String() || pod.Annotations[annotationRestorePod] != "true" {
+		return nil
+	}
+	for _, annotation := range []string{AnnotationRestoreSnapshotUID, AnnotationRestoreSnapshotGeneration} {
+		if bs.Annotations[annotation] == "" || pod.Annotations[annotation] != bs.Annotations[annotation] {
+			return nil
+		}
+	}
+	if podAttempt, ok := parseRestoreAttempt(pod.Annotations[AnnotationRestoreAttempt]); ok && podAttempt != claimedAttempt {
+		return nil
+	}
+	if !pod.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	return client.IgnoreNotFound(e.Client.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}))
+}
+
+func restoreTimedOut(bs *sandboxv1alpha1.BatchSandbox) bool {
+	if bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed {
+		return false
+	}
+	for _, condition := range bs.Status.Conditions {
+		if condition.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && condition.Status == sandboxv1alpha1.ConditionTrue && condition.Reason == ReasonRestoreTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// The normal reconciliation path is bypassed by restore. Publish the existing
+// endpoint annotation contract before success, fenced to the accepted request.
+func (e *KubernetesRestoreExecutor) publishRestoreEndpoint(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, podIP string) error {
+	current := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+		return err
+	}
+	if !sameRestoreRequest(current, bs) {
+		return fmt.Errorf("restore request changed before endpoint publication")
+	}
+	switch current.Status.Phase {
+	case sandboxv1alpha1.BatchSandboxPhaseSucceed, sandboxv1alpha1.BatchSandboxPhaseFailed:
+		return fmt.Errorf("restore already reached a terminal phase before endpoint publication")
+	}
+	raw, err := json.Marshal([]string{podIP})
+	if err != nil {
+		return err
+	}
+	if current.Annotations[AnnotationSandboxEndpoints] == string(raw) {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[AnnotationSandboxEndpoints] = string(raw)
+	return e.Client.Patch(ctx, current, patch)
+}
+
+func (e *KubernetesRestoreExecutor) readClient() client.Reader {
+	if e.APIReader != nil {
+		return e.APIReader
+	}
+	return e.Client
+}
+
+func hasRestoreSchedulingGate(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool { return gate.Name == restoreSchedulingGate })
+}
+
+// Activation and deletion serialize on the existing Pod resourceVersion.
+// Deletion cannot release the consumer while this Pod exists; if deletion wins
+// first, an activation PATCH cannot recreate or ungate the deleted object.
+func (e *KubernetesRestoreExecutor) activateRestorePod(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, pod *corev1.Pod, continuation bool) error {
+	if pod.Spec.NodeName != "" {
+		return fmt.Errorf("gated restore Pod has a preassigned node")
+	}
+	currentSnapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(snapshot), currentSnapshot); err != nil {
+		return err
+	}
+	if phase, reason := restoreSnapshotGate(bs, currentSnapshot); phase != "" {
+		return fmt.Errorf("snapshot is not eligible for restore activation: %s", reason)
+	}
+	template, err := buildRestorePodTemplate(bs, currentSnapshot, continuation)
+	if err != nil {
+		return err
+	}
+	if !restorePodMatchesRequest(pod, bs, currentSnapshot, template, continuation) {
+		return fmt.Errorf("restore Pod identity changed before activation")
+	}
+	current := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+		return err
+	}
+	if !sameRestoreRequest(current, bs) || !slices.Contains(current.Finalizers, snapshotuse.RestoreConsumerFinalizer) || current.Annotations[AnnotationRestoreDeadline] != bs.Annotations[AnnotationRestoreDeadline] || current.Annotations[snapshotuse.RestoreConsumerBindingAnnotation] != bs.Annotations[snapshotuse.RestoreConsumerBindingAnnotation] || current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed || current.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed {
+		return fmt.Errorf("restore consumer changed before Pod activation")
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, current.Annotations[AnnotationRestoreDeadline])
+	if err != nil || !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.verifyNodeRuntime(ctx, currentSnapshot); err != nil {
+		return err
+	}
+	base := pod.DeepCopy()
+	pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool { return gate.Name == restoreSchedulingGate })
+	return e.Client.Patch(ctx, pod, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// An empty phase means this snapshot is eligible for Pod restore validation.
+func restoreSnapshotGate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot) (sandboxv1alpha1.BatchSandboxPhase, string) {
+	if !snapshot.DeletionTimestamp.IsZero() {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonSnapshotNotFound
+	}
+	if restoreSnapshotIdentityMismatch(bs, snapshot) != "" {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonSnapshotIdentityMismatch
+	}
+	if snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseFailed {
+		reason := snapshot.Status.ErrorCode
+		if reason == "" {
+			reason = ReasonSnapshotNotReady
+		}
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, reason
+	}
+	if snapshot.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed {
+		return sandboxv1alpha1.BatchSandboxPhasePending, ReasonSnapshotNotReady
+	}
+	if restoreFingerprintMismatch(bs, snapshot) != "" {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRuntimeIncompatible
+	}
+	return "", ""
+}
+
+// A deterministic name alone is not evidence of a restore. Never adopt an
+// unrelated or stale Pod, even if it is Ready and serves a healthy execd.
+func restorePodMatchesRequest(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, template *corev1.PodTemplateSpec, continuation bool) bool {
+	owner := metav1.GetControllerOf(pod)
+	if bs.UID == "" || snapshot.UID == "" || owner == nil || owner.UID != bs.UID || owner.Name != bs.Name || owner.Kind != "BatchSandbox" || owner.APIVersion != sandboxv1alpha1.GroupVersion.String() || !pod.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if pod.Annotations[AnnotationRestoreSnapshotUID] != string(snapshot.UID) || pod.Annotations[AnnotationRestoreSnapshotGeneration] != strconv.FormatInt(snapshot.Generation, 10) || pod.Annotations[annotationRestorePod] != "true" || strings.EqualFold(pod.Annotations[AnnotationRestoreContinuationTest], "true") != continuation {
+		return false
+	}
+	if continuation {
+		if _, present := pod.Annotations[AnnotationKataRestoreManifest]; present {
+			return false
+		}
+	} else if pod.Annotations[AnnotationKataRestoreManifest] != snapshot.Status.RestoreManifestDigest {
+		return false
+	}
+	if expectedAttempt, ok := parseRestoreAttempt(bs.Annotations[AnnotationRestoreAttempt]); ok {
+		podAttempt, podOK := parseRestoreAttempt(pod.Annotations[AnnotationRestoreAttempt])
+		if !podOK || podAttempt != expectedAttempt {
+			return false
+		}
+	}
+	if len(pod.Spec.Containers) != 1 || pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != *template.Spec.RuntimeClassName {
+		return false
+	}
+	if continuation {
+		if pod.Spec.Containers[0].Image != template.Spec.Containers[0].Image {
+			return false
+		}
+	} else if pod.Spec.Containers[0].Image != snapshot.Status.RestoreImageRef || pod.Spec.Containers[0].ImagePullPolicy != corev1.PullNever {
+		return false
+	}
+	if node := snapshot.Status.SourceNodeName; node != "" && (pod.Spec.NodeSelector["kubernetes.io/hostname"] != node || (pod.Spec.NodeName != "" && pod.Spec.NodeName != node)) {
+		return false
+	}
+	return true
+}
+
+func restorePodName(batchSandboxName string) string {
+	name := strings.TrimSuffix(strings.TrimSpace(batchSandboxName), "-")
+	if name == "" {
+		return "restore-0"
+	}
+	return name + "-0"
+}
+
+// ProbeExecdHTTP is the default in-cluster health gate. OpenSandbox execd
+// exposes /ping on port 44772; a non-2xx response keeps the restore Pending.
+func ProbeExecdHTTP(ctx context.Context, pod *corev1.Pod) error {
+	if pod == nil || strings.TrimSpace(pod.Status.PodIP) == "" {
+		return fmt.Errorf("restored Pod has no PodIP")
+	}
+	address := net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(defaultExecdPort))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/ping", nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("execd /ping returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// Compatibility is measured again at each side-effect boundary. API read
+// failures remain retryable; only authoritative incompatibility is terminal.
+func runtimeGateResult(err error) (sandboxv1alpha1.BatchSandboxPhase, string, error) {
+	if errors.Is(err, noderuntime.ErrIncompatible) {
+		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRuntimeIncompatible, nil
+	}
+	return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+}
+func (e *KubernetesRestoreExecutor) verifyNodeRuntime(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) error {
+	now := time.Now()
+	if e.Now != nil {
+		now = e.Now()
+	}
+	verify := e.RuntimeInfoVerifier
+	if verify == nil {
+		namespace := e.RuntimeInfoNamespace
+		if namespace == "" {
+			namespace = noderuntime.DefaultNamespace
+		}
+		verify = (noderuntime.Reader{APIReader: e.readClient(), Namespace: namespace}).Verify
+	}
+	return verify(ctx, snapshot.Status.SourceNodeName, snapshot.Status.RuntimeFingerprint, now)
+}

@@ -1,0 +1,42 @@
+{
+  "info": {
+    "name": "OSEP-0015 read-only contract and authentication probes",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Read-only probes for an existing deployment. No checkpoint, restore, snapshot deletion or sandbox creation. This collection is not VM data-plane acceptance."
+  },
+  "variable": [{"key": "baseUrl", "value": "http://127.0.0.1:8080"}],
+  "item": [
+    {
+      "name": "Health",
+      "request": {"method": "GET", "url": "{{baseUrl}}/health", "auth": {"type": "noauth"}},
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Health is HTTP 200', () => pm.response.to.have.status(200));",
+        "pm.test('Server reports healthy', () => pm.expect(pm.response.json().status).to.eql('healthy'));"
+      ]}}]
+    },
+    {
+      "name": "Published snapshot contract",
+      "request": {"method": "GET", "url": "{{baseUrl}}/openapi.json", "auth": {"type": "noauth"}},
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('OpenAPI is HTTP 200', () => pm.response.to.have.status(200));",
+        "pm.test('Snapshot routes and asynchronous acceptance are documented', () => { const paths = pm.response.json().paths; pm.expect(paths['/v1/snapshots'].get).to.be.an('object'); pm.expect(paths['/v1/snapshots/{snapshot_id}'].get).to.be.an('object'); pm.expect(paths['/v1/sandboxes/{sandbox_id}/snapshots'].post.responses).to.have.property('202'); });"
+      ]}}]
+    },
+    {
+      "name": "Snapshot query requires API key",
+      "request": {"method": "GET", "url": "{{baseUrl}}/v1/snapshots", "auth": {"type": "noauth"}},
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Missing key is HTTP 401', () => pm.response.to.have.status(401));",
+        "pm.test('Missing key has stable error code', () => pm.expect(pm.response.json().code).to.eql('MISSING_API_KEY'));"
+      ]}}]
+    },
+    {
+      "name": "Snapshot query rejects invalid API key",
+      "request": {"method": "GET", "url": "{{baseUrl}}/v1/snapshots", "auth": {"type": "noauth"}, "header": [{"key": "OPEN-SANDBOX-API-KEY", "value": "osep0015-deliberately-invalid-probe-key"}]},
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('Invalid key is HTTP 401', () => pm.response.to.have.status(401));",
+        "pm.test('Invalid key has stable error code', () => pm.expect(pm.response.json().code).to.eql('INVALID_API_KEY'));"
+      ]}}]
+    }
+  ]
+}

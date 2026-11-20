@@ -302,14 +302,8 @@ Persistence backend for server-managed resources (snapshot metadata today; futur
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | `"sqlite"` | `sqlite` or `postgresql`. |
-| `path` | string | `"~/.opensandbox/opensandbox.db"` | SQLite file path; parents created automatically. |
-| `postgresql.dsn` | string | unset | Required when `type = "postgresql"`; prefer the `OPENSANDBOX_STORE_POSTGRESQL_DSN` env var in production. |
-| `postgresql.min_pool_size` / `max_pool_size` | integer | `1` / `10` | Connection pool bounds per server process. |
-| `postgresql.connect_timeout_seconds` | integer | `5` | Max time to establish initial connections. |
-| `postgresql.pool_timeout_seconds` | number | `5` | Max wait for a pooled connection. |
-| `postgresql.snapshot_recovery_interval_seconds` | number | `15` | Unfinished-snapshot recovery scan interval (takeover latency, not correctness). |
-| `lifecycle_history.enabled` | boolean | `false` | When `true` with `type = "postgresql"`, upsert sandbox create/delete into shared table `sandbox_lifecycle_history` (async, best-effort), including the sandbox `metadata` label map. A metadata patch updates that label map on the open row. A renew (lifecycle route or renew-intent) updates `expires_at` on the open row, and a Docker sandbox removed at its TTL gets the same terminal fields as a delete. Kubernetes controller TTL teardown is not recorded yet. Console BFF uses the same table and refreshes labels from live sandboxes. Does not change Lifecycle API behavior. |
+| `type` | string | `"sqlite"` | Snapshot metadata backend: `sqlite` or optional `kubernetes`. Kubernetes requires `runtime.type="kubernetes"`, explicit valid `kubernetes.namespace`, SnapshotRecord CRD and all five CRUD permissions. Startup fails if schema or permissions cannot be verified; no SQLite fallback. |
+| `path` | string | `"~/.opensandbox/opensandbox.db"` | Filesystem path to the SQLite database file used for server-managed metadata. Parent directories are created automatically when needed. |
 
 Notes:
 

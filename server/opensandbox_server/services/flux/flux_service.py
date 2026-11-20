@@ -73,6 +73,7 @@ from opensandbox_server.services.validators import (
     ensure_timeout_within_limit,
 )
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.extensions.execd import ensure_preinstalled_execd_supported
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +299,7 @@ class FluxSandboxService(SandboxService, ExtensionService):
         # Segment timing: track per-phase cost to isolate the HTTP/gRPC/assemble
         # breakdown. Logged at INFO for every create so perf-test runs can
         # aggregate percentiles from server logs.
+        ensure_preinstalled_execd_supported(request, self.app_config)
         t_start = time.perf_counter()
 
         # --- Validation (shared with K8s runtime) ---

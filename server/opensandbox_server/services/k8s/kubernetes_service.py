@@ -53,7 +53,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_PVCS_ANNOTATION,
     SANDBOX_MANAGED_VOLUMES_LABEL,
-    SANDBOX_TENANT_LABEL,
+    SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.egress_signing import parse_recorded_jwk
@@ -130,14 +130,15 @@ from opensandbox_server.services.validators import (
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.provider_factory import create_workload_provider
 from opensandbox_server.services.snapshot_models import SnapshotType
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
-from opensandbox_server.tenants.context import (
-    get_current_tenant,
-    get_observed_namespace,
-    get_resolved_sandbox_ns,
-    remember_resolved_sandbox_ns,
+from opensandbox_server.services.snapshot_restore import (
+    acquire_snapshot_restore_reference,
+    is_vm_snapshot_restore_request,
+    release_snapshot_restore_reference,
+    resolve_sandbox_image_from_request,
 )
-from opensandbox_server.tenants.provider import TenantProvider
+from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
+from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.extensions.execd import ensure_preinstalled_execd_supported
 
 logger = logging.getLogger(__name__)
 
@@ -1288,6 +1289,10 @@ class KubernetesSandboxService(
         Create a new sandbox workload via the workload provider and wait for
         it to report Running (or pool-Allocated) before returning.
         """
+        ensure_preinstalled_execd_supported(
+            request, self.app_config,
+            provider_supports_preinstalled=isinstance(self.workload_provider, BatchSandboxProvider),
+        )
         has_pool_ref = bool((request.extensions or {}).get("poolRef", "").strip())
         if has_pool_ref and is_egress_forward_mode(self.app_config.egress):
             raise HTTPException(
@@ -1302,10 +1307,12 @@ class KubernetesSandboxService(
             )
 
         if not has_pool_ref:
-            request = resolve_sandbox_image_from_request(
+            request = await asyncio.to_thread(
+                resolve_sandbox_image_from_request,
                 request,
                 runtime_type=self.app_config.runtime.type,
                 vm_snapshot_restore_enabled=self.app_config.kubernetes.enable_vm_snapshot_restore,
+                snapshot_runtime=KubernetesSnapshotRuntime(self.k8s_client, namespace=self.namespace),
             )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
@@ -1329,48 +1336,14 @@ class KubernetesSandboxService(
         # Accepted deletion allows cleanup; PVC protection retains in-use claims
         # until pod teardown.
         workload_left_alive = False
-        rollback_attempted = False
-        created_managed_pvcs: list[ManagedPvc] = []
-        # None until provisioning returns: a partial failure leaves the inventory unknown.
-        known_managed_pvcs: Optional[list[ManagedPvc]] = None
-
-        def rollback_workload() -> None:
-            nonlocal workload_left_alive, rollback_attempted
-            if rollback_attempted:
-                return
-            rollback_attempted = True
-            try:
-                self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
-            except Exception as exc:
-                workload_absent = _is_not_found_error(exc)
-                if not workload_absent:
-                    logger.error(f"Failed to roll back sandbox {sandbox_id}", exc_info=exc)
-                    return
-                logger.info(
-                    f"Cleanup found no workload for sandbox {sandbox_id} "
-                    "(already gone); treating as deleted"
-                )
-            workload_left_alive = False
-
+        created_managed_pvcs: list[str] = []
+        restore_reference_acquired = False
+        restore_reference_should_release = True
         try:
-            ensure_volumes_valid(
-                request.volumes,
-                self.app_config.storage.allowed_host_paths,
-            )
-            # Delegate provider/pool preflight checks (e.g. poolRef existence and
-            # pool-mode field compatibility) before any PVC or CR side effects.
-            validated_pool = await asyncio.to_thread(
-                self.workload_provider.validate_create_request,
-                request,
-                self._resolve_namespace(),
-            )
-            pool_manifest = validated_pool if isinstance(validated_pool, dict) else None
-            self._ensure_network_policy_support(request)
-
-            tenant = get_current_tenant()
-            resolved_ns = self._resolve_namespace()
-            context = await asyncio.to_thread(
-                _build_create_workload_context,
+            if is_vm_snapshot_restore_request(request):
+                acquire_snapshot_restore_reference(request.snapshot_id, sandbox_id)
+                restore_reference_acquired = True
+            context = _build_create_workload_context(
                 app_config=self.app_config,
                 request=request,
                 sandbox_id=sandbox_id,
@@ -1493,12 +1466,7 @@ class KubernetesSandboxService(
                 # the eventual cleanup.
                 managed_pvcs_may_exist = False
                 workload_left_alive = False
-                from opensandbox_server.services.lifecycle_history import (
-                    lifecycle_history_enabled,
-                )
-
-                if lifecycle_history_enabled():
-                    self._publish_pool_history_shape(pool_manifest)
+                restore_reference_should_release = False
                 return response
 
             except BaseException as e:
@@ -1562,8 +1530,14 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await _finish_kubernetes_write(
-                        self._cleanup_managed_pvcs, sandbox_id, known_managed_pvcs
+                    await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
+            if restore_reference_acquired and restore_reference_should_release and not workload_left_alive:
+                snapshot_id = (request.snapshot_id or "").strip()
+                if snapshot_id and not release_snapshot_restore_reference(snapshot_id, sandbox_id):
+                    logger.error(
+                        "sandbox=%s | failed to release VM snapshot restore reference; "
+                        "snapshot deletion will remain fenced",
+                        sandbox_id,
                     )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
@@ -1622,13 +1596,30 @@ class KubernetesSandboxService(
             ) from e
     
     def delete_sandbox(self, sandbox_id: str) -> None:
-        ns = self._resolve_namespace()
-        if get_current_tenant() is not None:
-            # Ownership 404 must not enter the handler below: that path treats
-            # 404 as "workload gone" and sweeps still-live managed PVCs.
-            _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
+        """
+        Delete a sandbox.
+
+        Args:
+            sandbox_id: Unique sandbox identifier
+
+        Raises:
+            HTTPException: If deletion fails
+        """
+        restore_snapshot_id = None
         try:
-            workload = _delete_workload_or_404(
+            workload = _get_workload_or_404(
+                self.workload_provider,
+                self.namespace,
+                sandbox_id,
+            )
+            if isinstance(workload, dict):
+                restore_snapshot_id = (workload.get("metadata", {}).get("labels", {}) or {}).get(
+                    SANDBOX_SNAPSHOT_ID_LABEL
+                )
+            else:
+                labels = getattr(getattr(workload, "metadata", None), "labels", None) or {}
+                restore_snapshot_id = labels.get(SANDBOX_SNAPSHOT_ID_LABEL)
+            _delete_workload_or_404(
                 self.workload_provider,
                 ns,
                 sandbox_id,
@@ -1648,9 +1639,16 @@ class KubernetesSandboxService(
             logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("delete sandbox", e) from e
 
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_managed_pvcs(sandbox_id, managed_pvcs_from_workload(workload))
+        self._cleanup_managed_pvcs(sandbox_id)
+        if restore_snapshot_id:
+            if not release_snapshot_restore_reference(restore_snapshot_id, sandbox_id):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "code": SandboxErrorCodes.K8S_API_ERROR,
+                        "message": "Sandbox deleted, but its VM snapshot restore reference could not be released; retry cleanup.",
+                    },
+                )
 
     def _cleanup_managed_pvcs(
         self,

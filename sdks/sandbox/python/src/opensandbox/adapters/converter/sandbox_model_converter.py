@@ -66,6 +66,7 @@ from opensandbox.models.sandboxes import (
     SandboxLifecycle,
     SandboxRenewResponse,
     SandboxStatus,
+    SnapshotArtifact,
     SnapshotInfo,
     SnapshotStatus,
     Volume,
@@ -448,8 +449,8 @@ class SandboxModelConverter:
     def to_api_create_snapshot_request(
         request: CreateSnapshotRequest | None,
     ) -> ApiCreateSnapshotRequest:
-        from opensandbox.api.lifecycle.models.create_snapshot_request_mode import (
-            CreateSnapshotRequestMode,
+        from opensandbox.api.lifecycle.models.create_snapshot_request_snapshot_type import (
+            CreateSnapshotRequestSnapshotType,
         )
         from opensandbox.api.lifecycle.types import UNSET
 
@@ -459,9 +460,9 @@ class SandboxModelConverter:
             return ApiCreateSnapshotRequest(name=UNSET, mode=UNSET)
         return ApiCreateSnapshotRequest(
             name=request.name if request.name is not None else UNSET,
-            mode=(
-                CreateSnapshotRequestMode(request.mode)
-                if request.mode is not None
+            snapshot_type=(
+                CreateSnapshotRequestSnapshotType(request.snapshot_type)
+                if request.snapshot_type is not None
                 else UNSET
             ),
         )
@@ -703,11 +704,48 @@ class SandboxModelConverter:
 
         return SnapshotInfo(
             id=api_snapshot.id,
+            snapshot_type=(
+                "Rootfs"
+                if isinstance(api_snapshot.snapshot_type, Unset)
+                else api_snapshot.snapshot_type.value
+            ),
+            artifact=(
+                None
+                if isinstance(api_snapshot.artifact, Unset)
+                else SnapshotArtifact(
+                    uri=api_snapshot.artifact.uri,
+                    digest=(
+                        None
+                        if isinstance(api_snapshot.artifact.digest, Unset)
+                        else api_snapshot.artifact.digest
+                    ),
+                    size_bytes=(
+                        None
+                        if isinstance(api_snapshot.artifact.size_bytes, Unset)
+                        else api_snapshot.artifact.size_bytes
+                    ),
+                )
+            ),
+            runtime_fingerprint=(
+                None
+                if isinstance(api_snapshot.runtime_fingerprint, Unset)
+                else api_snapshot.runtime_fingerprint.to_dict()
+            ),
+            runtime_class_name=(
+                None
+                if isinstance(api_snapshot.runtime_class_name, Unset)
+                else api_snapshot.runtime_class_name
+            ),
             sandbox_id=api_snapshot.sandbox_id,
             name=name,
             mode=mode,
             status=SnapshotStatus(
                 state=api_snapshot.status.state,
+                error_code=(
+                    None
+                    if isinstance(api_snapshot.status.error_code, Unset)
+                    else api_snapshot.status.error_code
+                ),
                 reason=reason,
                 message=message,
                 last_transition_at=last_transition_at,

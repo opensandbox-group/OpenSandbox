@@ -52,6 +52,15 @@ RUN if [ -n "${CC}" ]; then export CC; fi; \
     go build ${GOFLAGS} -trimpath -buildvcs=false \
     -ldflags "${LDFLAGS} -buildid= -B none -X main.commitID=${COMMIT_ID} -X main.buildDate=${BUILD_DATE}" \
     -o server ${PACKAGE}
+# Ship the node-local checkpoint worker alongside the selected primary binary.
+# The controller image remains backward-compatible; the DaemonSet invokes this
+# second binary only when checkpointAgent.enabled is explicitly enabled.
+RUN if [ -n "${CC}" ]; then export CC; fi; \
+    if [ -n "${CXX}" ]; then export CXX; fi; \
+    export CGO_ENABLED="${CGO_ENABLED}" GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH}"; \
+    go build ${GOFLAGS} -trimpath -buildvcs=false \
+    -ldflags "${LDFLAGS} -buildid= -B none -X main.commitID=${COMMIT_ID} -X main.buildDate=${BUILD_DATE}" \
+    -o checkpoint-agent ./cmd/checkpoint-agent
 
 # task-executor shells out to nsenter and /bin/sh; both ship in debian-slim.
 FROM debian:bookworm-slim
@@ -75,5 +84,6 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 ARG USERID=65532
 WORKDIR /workspace
 COPY --from=builder /workspace/server .
+COPY --from=builder /workspace/checkpoint-agent .
 USER $USERID
 ENTRYPOINT ["/workspace/server"]

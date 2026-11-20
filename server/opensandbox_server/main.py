@@ -163,6 +163,7 @@ from opensandbox_server.services.constants import (  # noqa: E402
     SandboxErrorCodes,
 )
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
+from opensandbox_server.repositories.snapshots.factory import close_snapshot_repositories  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
     SecureRuntimeResolver,
     validate_secure_runtime_on_startup,
@@ -274,9 +275,22 @@ async def lifespan(app: FastAPI):
         else:
             app.state.idle_pause_sweeper = None
 
+    app.state.proxy_renew_coordinator = ProxyRenewCoordinator(
+        app_config,
+        app.state.renew_intent_consumer,
+    )
+
+    if app_config.runtime.type == "kubernetes":
+        snapshot_service.start_reconcile()
+    try:
         yield
     finally:
-        await _shutdown_lifespan_resources(app)
+        consumer = getattr(app.state, "renew_intent_consumer", None)
+        if consumer is not None:
+            await consumer.stop()
+        snapshot_service.close()
+        close_snapshot_repositories()
+        await app.state.http_client.aclose()
 
 
 app = _DateHeaderFastAPI(

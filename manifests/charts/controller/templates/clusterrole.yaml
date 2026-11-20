@@ -53,6 +53,9 @@ metadata:
     {{- include "opensandbox.labels" . | nindent 4 }}
     app.kubernetes.io/component: rbac
 rules:
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: ["get"]
 - apiGroups:
   - ""
   resources:
@@ -117,6 +120,25 @@ rules:
 - apiGroups:
   - sandbox.opensandbox.io
   resources:
+  - warmmappings
+  verbs:
+  - get
+  - list
+  - watch
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - sandbox.opensandbox.io
+  resources:
   - batchsandboxes
   - pools
   - sandboxsnapshots
@@ -134,6 +156,7 @@ rules:
   - batchsandboxes/finalizers
   - pools/finalizers
   - sandboxsnapshots/finalizers
+  - warmmappings/finalizers
   verbs:
   - update
 - apiGroups:
@@ -142,6 +165,7 @@ rules:
   - batchsandboxes/status
   - pools/status
   - sandboxsnapshots/status
+  - warmmappings/status
   verbs:
   - get
   - patch

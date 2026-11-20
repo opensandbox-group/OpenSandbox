@@ -46,8 +46,8 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
 
     if response.status_code == 401:
         try:
-            response_401 = ErrorResponse.from_dict(response.json())
-        except (ValueError, TypeError, KeyError):
+            return ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError, AttributeError):
             return None
 
         return response_401

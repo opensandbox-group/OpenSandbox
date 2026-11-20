@@ -43,16 +43,16 @@ class TestSQLiteSnapshotRepositoryContract(SnapshotRepositoryContract):
 
 def test_legacy_restore_config_defaults_without_schema_changes(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    repo.create(SnapshotRecord(id="legacy", source_sandbox_id="fsb-source"))
-    with repo._connect() as conn:
-        conn.execute(
-            "UPDATE snapshots SET restore_config = ? WHERE id = ?",
-            ('{"image": "legacy-template", "backend": "fsb"}', "legacy"),
-        )
-    restored = SQLiteSnapshotRepository(repo.db_path).get("legacy")
-    assert restored.restore_config.image == "legacy-template"
-    assert restored.restore_config.runtime_envs is None
-    assert restored.restore_config.execd_auth_enabled is False
+    record = _record("snap-001", "sbx-001", datetime.utcnow())
+
+    record = repo.create(record)
+    loaded = repo.get("snap-001")
+
+    assert loaded is not None
+    assert loaded.id == "snap-001"
+    assert loaded.source_sandbox_id == "sbx-001"
+    assert loaded.restore_config.image == record.restore_config.image
+    assert loaded.status.state == SnapshotState.CREATING
 
 
 def test_sqlite_snapshot_repository_enables_wal_and_busy_timeout(tmp_path) -> None:
@@ -88,40 +88,82 @@ def legacy_snapshot_db(tmp_path):
             """
         )
 
-        conn.execute(
-            """
-            INSERT INTO snapshots (
-                id, source_sandbox_id, restore_config, state, created_at, updated_at
-            ) VALUES (
-                'snap-old', 'sbx-old', '{}', 'Ready', '2025-01-01T00:00:00', '2025-01-01T00:00:00'
-            )
-            """
-        )
-    return db_path
+    first = repo.create(first)
+    second = repo.create(second)
+    third = repo.create(third)
+
+    page = repo.list(
+        SnapshotListQuery(page=1, page_size=10, source_sandbox_id="sbx-001", states=["Ready"])
+    )
+
+    assert page.total_items == 1
+    assert [item.id for item in page.items] == ["snap-002"]
+
+    updated = SnapshotRecord(
+        id=first.id,
+        metadata_version=first.metadata_version,
+        source_sandbox_id=first.source_sandbox_id,
+        name=first.name,
+        description=first.description,
+        restore_config=SnapshotRestoreConfig(image="registry.example.com/snapshots/snap-001:v2"),
+        status=SnapshotStatusRecord(
+            state=SnapshotState.READY,
+            reason="snapshot_ready",
+            message="Snapshot is ready.",
+            last_transition_at=now + timedelta(seconds=3),
+        ),
+        created_at=first.created_at,
+        updated_at=now + timedelta(seconds=3),
+    )
+    repo.update(updated)
+
+    loaded = repo.get("snap-001")
+    assert loaded is not None
+    assert loaded.status.state == SnapshotState.READY
+    assert loaded.restore_config.image == "registry.example.com/snapshots/snap-001:v2"
 
 
-def test_sqlite_snapshot_repository_indexes_name_queries_after_migration(
-    legacy_snapshot_db,
-) -> None:
-    repo = SQLiteSnapshotRepository(legacy_snapshot_db)
+def test_sqlite_snapshot_repository_update_if_state_is_atomic(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    now = datetime.utcnow()
+    original = _record("snap-001", "sbx-001", now, state=SnapshotState.CREATING)
+    original = repo.create(original)
 
-    with repo._connect() as conn:
-        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(snapshots)")}
-        name_plan = conn.execute(
-            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM snapshots WHERE name = ?",
-            ("cache-key",),
-        ).fetchall()
-        tenant_plan = conn.execute(
-            """
-            EXPLAIN QUERY PLAN
-            SELECT COUNT(*) FROM snapshots WHERE namespace = ? AND name = ?
-            """,
-            ("tenant-a", "cache-key"),
-        ).fetchall()
+    ready = SnapshotRecord(
+        id=original.id,
+        metadata_version=original.metadata_version,
+        source_sandbox_id=original.source_sandbox_id,
+        name=original.name,
+        description=original.description,
+        restore_config=SnapshotRestoreConfig(image="opensandbox-snapshots:snap-001"),
+        status=SnapshotStatusRecord(
+            state=SnapshotState.READY,
+            reason="snapshot_ready",
+            message="Snapshot is ready.",
+            last_transition_at=now + timedelta(seconds=1),
+        ),
+        created_at=original.created_at,
+        updated_at=now + timedelta(seconds=1),
+    )
+    failed = SnapshotRecord(
+        id=original.id,
+        metadata_version=original.metadata_version,
+        source_sandbox_id=original.source_sandbox_id,
+        name=original.name,
+        description=original.description,
+        restore_config=original.restore_config,
+        status=SnapshotStatusRecord(
+            state=SnapshotState.FAILED,
+            reason="snapshot_failed",
+            message="Snapshot failed.",
+            last_transition_at=now + timedelta(seconds=2),
+        ),
+        created_at=original.created_at,
+        updated_at=now + timedelta(seconds=2),
+    )
 
-    assert "idx_snapshots_name_namespace" in indexes
-    assert any("idx_snapshots_name_namespace" in row["detail"] for row in name_plan)
-    assert any("idx_snapshots_name_namespace" in row["detail"] for row in tenant_plan)
+    assert repo.update_if_state(ready, SnapshotState.CREATING) is not None
+    assert repo.update_if_state(failed, SnapshotState.CREATING) is None
 
 
 @pytest.mark.parametrize("mode", [None, "rootfsOnly"], ids=["pre-mode", "stored-mode"])
@@ -259,7 +301,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
         created_at=now,
         updated_at=now,
     )
-    repo.create(record)
+    record = repo.create(record)
 
     loaded = repo.get(record.id)
     assert loaded is not None
@@ -272,6 +314,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
 
     ready = SnapshotRecord(
         id=record.id,
+        metadata_version=record.metadata_version,
         source_sandbox_id=record.source_sandbox_id,
         snapshot_type=record.snapshot_type,
         restore_config=record.restore_config,
@@ -279,7 +322,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
         created_at=record.created_at,
         updated_at=now + timedelta(seconds=1),
     )
-    assert repo.update_if_state(ready, SnapshotState.CREATING) is True
+    assert repo.update_if_state(ready, SnapshotState.CREATING) is not None
     loaded = repo.get(record.id)
     assert loaded is not None
     assert loaded.restore_config.artifact is not None

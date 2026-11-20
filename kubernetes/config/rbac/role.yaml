@@ -8,6 +8,8 @@ rules:
   - ""
   resources:
   - configmaps
+  - nodes
+  - secrets
   verbs:
   - get
   - list
@@ -66,6 +68,12 @@ rules:
   - patch
   - update
 - apiGroups:
+  - node.k8s.io
+  resources:
+  - runtimeclasses
+  verbs:
+  - get
+- apiGroups:
   - sandbox.opensandbox.io
   resources:
   - batchsandboxes
@@ -85,6 +93,7 @@ rules:
   - batchsandboxes/finalizers
   - pools/finalizers
   - sandboxsnapshots/finalizers
+  - warmmappings/finalizers
   verbs:
   - update
 - apiGroups:
@@ -93,7 +102,19 @@ rules:
   - batchsandboxes/status
   - pools/status
   - sandboxsnapshots/status
+  - warmmappings/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - sandbox.opensandbox.io
+  resources:
+  - warmmappings
+  verbs:
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch

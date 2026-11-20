@@ -54,17 +54,20 @@ spec:
               Registry/snapshotPushSecret/snapshotType come from Controller Manager startup params.
             properties:
               policy:
-                description: SnapshotPolicy defines how a SandboxSnapshot is produced.
+                description: Policy selects the snapshot representation. An omitted
+                  policy is legacy Rootfs.
                 properties:
                   type:
-                    description: Type is empty for legacy objects and is treated as Rootfs by the controller.
+                    description: Type is empty for legacy objects and is treated as
+                      Rootfs by the controller.
                     enum:
                     - Rootfs
                     - VMSnapshot
                     type: string
                 type: object
               runtimeClassName:
-                description: RuntimeClassName is the runtime class used by the source sandbox.
+                description: RuntimeClassName is the runtime class used by the source
+                  sandbox.
                 type: string
               sandboxName:
                 description: |-
@@ -79,6 +82,25 @@ spec:
               SandboxSnapshotStatus defines the observed state of SandboxSnapshot.
               Status is written by Controller, read-only for callers.
             properties:
+              archiveSha256:
+                description: ArchiveSha256 is the SHA-256 digest of the checkpoint
+                  archive.
+                type: string
+              artifactMediaType:
+                description: |-
+                  ArtifactMediaType identifies the bytes addressed by ArtifactURI. An OCI
+                  index media type means the node produced a containerd-importable layout;
+                  an empty value preserves legacy archive records.
+                type: string
+              artifactSizeBytes:
+                description: ArtifactSizeBytes is the size of the uploaded VM checkpoint
+                  artifact.
+                format: int64
+                type: integer
+              artifactUri:
+                description: ArtifactURI is the URI of the uploaded VM checkpoint
+                  artifact.
+                type: string
               conditions:
                 description: Conditions records the readiness or failure of the snapshot.
                 items:
@@ -138,34 +160,25 @@ spec:
                   - imageUri
                   type: object
                 type: array
-              format:
-                description: |-
-                  Format identifies the snapshot representation. Empty means rootfs-v1 for
-                  backward compatibility with snapshots created before this field existed.
-                enum:
-                - rootfs-v1
-                - qemu-v1
+              errorCode:
+                description: ErrorCode is a stable failure classification.
                 type: string
               observedGeneration:
                 description: ObservedGeneration is the most recent spec generation
                   observed by the Controller.
                 format: int64
                 type: integer
-              artifactSizeBytes:
-                description: ArtifactSizeBytes is the size of the uploaded VM checkpoint artifact.
-                format: int64
-                type: integer
-              artifactUri:
-                description: ArtifactURI is the URI of the uploaded VM checkpoint artifact.
-                type: string
-              archiveSha256:
-                description: ArchiveSha256 is the SHA-256 digest of the checkpoint archive.
-                type: string
-              errorCode:
-                description: ErrorCode is a stable failure classification.
+              phase:
+                description: Phase indicates the current phase of the snapshot.
+                enum:
+                - Pending
+                - Committing
+                - Succeed
+                - Failed
                 type: string
               resources:
-                description: Resources are the source CPU and memory values used for restore matching.
+                description: Resources are the source CPU and memory values used for
+                  restore matching.
                 properties:
                   cpu:
                     format: int64
@@ -174,9 +187,25 @@ spec:
                     format: int64
                     type: integer
                 type: object
+              restoreImageRef:
+                description: |-
+                  RestoreImageRef is the imported checkpoint OCI image reference used by
+                  the phase-two workload restore.
+                type: string
+              restoreManifestDigest:
+                description: |-
+                  RestoreManifestDigest is the digest-addressed Kata trusted restore
+                  manifest published by the node-side checkpoint agent.
+                type: string
               runtimeFingerprint:
-                description: RuntimeFingerprint is the source runtime metadata used for restore matching.
+                description: RuntimeFingerprint is the source runtime metadata used
+                  for restore matching.
                 properties:
+                  containerdNamespace:
+                    description: |-
+                      ContainerdNamespace prevents a checkpoint from being restored through a
+                      different containerd namespace with an otherwise identical handler.
+                    type: string
                   containerdVersion:
                     type: string
                   cpuFeatureSet:
@@ -197,15 +226,28 @@ spec:
                     type: string
                   runtimeConfigDigest:
                     type: string
+                  runtimeConfigPath:
+                    description: RuntimeConfigPath is the handler's loaded Kata configuration
+                      path.
+                    type: string
+                  runtimeHandler:
+                    description: |-
+                      RuntimeHandler is the containerd runtime handler actually selected for
+                      the source Pod. RuntimeClass name alone is insufficient because multiple
+                      RuntimeClasses may point at different handlers.
+                    type: string
+                  runtimePath:
+                    type: string
+                  runtimeSandboxer:
+                    type: string
+                  runtimeSnapshotter:
+                    description: |-
+                      RuntimeSnapshotter and RuntimeSandboxer are the CRI runtime map entries
+                      bound to the handler at checkpoint time.
+                    type: string
+                  runtimeType:
+                    type: string
                 type: object
-              phase:
-                description: Phase indicates the current phase of the snapshot.
-                enum:
-                - Pending
-                - Committing
-                - Succeed
-                - Failed
-                type: string
               sourceNodeName:
                 description: SourceNodeName is the node where the source Pod runs
                   (for Job scheduling).
@@ -214,93 +256,10 @@ spec:
                 description: SourcePodName is the name of the source Pod (resolved
                   by Controller).
                 type: string
-              sourceRecoveryPodUID:
-                description: SourceRecoveryPodUID is the original Pod identity used
-                  for source recovery after a failed commit.
+              sourcePodUID:
+                description: SourcePodUID is the immutable UID of the source Pod resolved
+                  by Controller.
                 type: string
-              virtualMachine:
-                description: VirtualMachine contains the QEMU VM state artifact for
-                  qemu-v1 snapshots.
-                properties:
-                  compatibility:
-                    description: Compatibility contains the restore compatibility
-                      summary.
-                    properties:
-                      architecture:
-                        description: Architecture is the guest host architecture,
-                          for example amd64.
-                        type: string
-                      cpuModel:
-                        description: CPUModel is the configured virtual CPU model.
-                        type: string
-                      machineType:
-                        description: MachineType is the versioned QEMU machine type.
-                        type: string
-                      memoryBytes:
-                        description: MemoryBytes is the configured guest RAM in bytes.
-                        format: int64
-                        minimum: 1
-                        type: integer
-                      qemuConfigDigest:
-                        description: QEMUConfigDigest identifies the normalized QEMU
-                          launch configuration.
-                        type: string
-                      qemuVersion:
-                        description: QEMUVersion is the source QEMU version string.
-                        type: string
-                      requiredNodeClass:
-                        description: RequiredNodeClass optionally constrains restore
-                          to a compatible node class.
-                        type: string
-                      vcpus:
-                        description: VCPUs is the number of virtual CPUs.
-                        format: int32
-                        minimum: 1
-                        type: integer
-                    required:
-                    - architecture
-                    - cpuModel
-                    - machineType
-                    - memoryBytes
-                    - qemuConfigDigest
-                    - qemuVersion
-                    - vcpus
-                    type: object
-                  compression:
-                    description: Compression identifies the payload compression algorithm.
-                    enum:
-                    - zstd
-                    type: string
-                  imageDigest:
-                    description: ImageDigest is the digest of the pushed standard
-                      container image.
-                    type: string
-                  imageUri:
-                    description: ImageURI is the repository and tag used when the
-                      VM state image was pushed.
-                    type: string
-                  manifestDigest:
-                    description: ManifestDigest identifies the compatibility manifest
-                      stored in the image.
-                    type: string
-                  payloadDigest:
-                    description: PayloadDigest is the digest of the compressed VM
-                      state payload.
-                    type: string
-                  sizeBytes:
-                    description: SizeBytes is the compressed VM state payload size.
-                    format: int64
-                    minimum: 0
-                    type: integer
-                required:
-                - compatibility
-                - compression
-                - imageDigest
-                - imageUri
-                - manifestDigest
-                - payloadDigest
-                - sizeBytes
-                type: object
             type: object
         type: object
     served: true

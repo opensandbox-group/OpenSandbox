@@ -1,0 +1,16 @@
+# Copyright 2026 Alibaba Group Holding Ltd.
+# Overlay for the opensandbox-server chart (use opensandbox-server: as a parent
+# key with the umbrella chart). Requires an existing SQLite-compatible PVC.
+# This does not migrate an existing database. Recreate causes API downtime.
+# See docs/guides/vm-snapshot.md#persisting-metadata-with-one-server-pod.
+server:
+  replicaCount: 1
+  strategy:
+    type: Recreate
+  volumes:
+    - name: metadata
+      persistentVolumeClaim:
+        claimName: opensandbox-metadata
+  volumeMounts:
+    - name: metadata
+      mountPath: /root/.opensandbox

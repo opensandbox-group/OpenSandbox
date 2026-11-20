@@ -15,26 +15,14 @@
 """
 Snapshot persistence backends.
 
-Resolve backend exports lazily. The backends import service models, and
-service initialization loads the snapshot factory through snapshot_restore.
-Keep importing the package itself independent of service initialization.
-"""
-
-from __future__ import annotations
-
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
-    from opensandbox_server.repositories.snapshots.postgresql import (
-        PostgreSQLSnapshotRepository,
-    )
-    from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository, close_snapshot_repositories
+from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 
 __all__ = [
     "SQLiteSnapshotRepository",
     "PostgreSQLSnapshotRepository",
     "create_snapshot_repository",
+    "close_snapshot_repositories",
 ]
 
 

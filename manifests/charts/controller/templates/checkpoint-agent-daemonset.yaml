@@ -1,0 +1,203 @@
+{{- if .Values.checkpointAgent.enabled }}
+{{- if not .Values.checkpointAgent.runtimeClassAllowList }}
+{{- fail "checkpointAgent.runtimeClassAllowList must explicitly name verified RuntimeClasses when checkpointAgent is enabled" }}
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  namespace: {{ include "opensandbox.namespace" . }}
+  labels:
+    {{- include "opensandbox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: checkpoint-agent
+spec:
+  selector:
+    matchLabels:
+      {{- include "opensandbox.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: checkpoint-agent
+  template:
+    metadata:
+      labels:
+        {{- include "opensandbox.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: checkpoint-agent
+    spec:
+      serviceAccountName: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+      hostNetwork: true
+      containers:
+      - name: checkpoint-agent
+        image: {{ .Values.checkpointAgent.image.repository }}{{ if .Values.checkpointAgent.image.tag }}:{{ .Values.checkpointAgent.image.tag }}{{ else }}:{{ .Chart.AppVersion }}{{ end }}
+        imagePullPolicy: {{ .Values.checkpointAgent.image.pullPolicy }}
+        command: ["/workspace/checkpoint-agent"]
+        args:
+        - --watch
+        - --containerd-socket={{ .Values.checkpointAgent.containerdSocketPath }}
+        - --state-dir={{ .Values.checkpointAgent.containerdStatePath }}
+        - --scratch-dir={{ .Values.checkpointAgent.scratchDir }}
+        - --runtime-class-allow-list={{ join "," .Values.checkpointAgent.runtimeClassAllowList }}
+        {{- with .Values.checkpointAgent.ociLayoutRoot }}
+        - --oci-layout-root={{ . }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.restoreArtifactRoot }}
+        - --restore-artifact-root={{ . }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.watchNamespace }}
+        - --watch-namespace={{ . }}
+        {{- end }}
+        env:
+        - name: NODE_NAME
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+        - name: POD_UID
+          valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+        - name: KATA_STATE_DIR
+          value: {{ .Values.checkpointAgent.kataStatePath | quote }}
+        {{- with .Values.checkpointAgent.kataRootPath }}
+        - name: KATA_EVIDENCE_ROOT
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.kataRuntimeConfigPath }}
+        - name: KATA_RUNTIME_CONFIG_PATH
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.kataRuntimeBin }}
+        - name: KATA_RUNTIME_BIN
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.firecrackerBin }}
+        - name: FIRECRACKER_BIN
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.jailerBin }}
+        - name: JAILER_BIN
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.runtimeHandler }}
+        - name: RUNTIME_HANDLER
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.runtimeType }}
+        - name: RUNTIME_TYPE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.kataShimPath }}
+        - name: KATA_SHIM_PATH
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.runtimeSnapshotter }}
+        - name: RUNTIME_SNAPSHOTTER
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.runtimeSandboxer }}
+        - name: RUNTIME_SANDBOXER
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.containerdNamespace }}
+        - name: CONTAINERD_NAMESPACE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.guestKernelPath }}
+        - name: GUEST_KERNEL_PATH
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.guestRootfsPath }}
+        - name: GUEST_ROOTFS_PATH
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.kataAgentPath }}
+        - name: KATA_AGENT_PATH
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.restoreLogicalTemplate }}
+        - name: RESTORE_LOGICAL_TEMPLATE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.restoreProfileID }}
+        - name: RESTORE_PROFILE_ID
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.restoreCPUProfile }}
+        - name: RESTORE_CPU_PROFILE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.restoreArchitecture }}
+        - name: RESTORE_ARCHITECTURE
+          value: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.checkpointAgent.dmLeaseRoot }}
+        - name: DM_LEASE_ROOT
+          value: {{ . | quote }}
+        {{- end }}
+        - name: RESTORE_MANIFEST_INPUT_MODE
+          value: {{ .Values.checkpointAgent.restoreManifestInputMode | quote }}
+        {{- range $name, $value := .Values.checkpointAgent.fingerprintEnv }}
+        - name: {{ $name }}
+          value: {{ $value | quote }}
+        {{- end }}
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          runAsGroup: 0
+        volumeMounts:
+        - name: containerd-socket
+          mountPath: {{ .Values.checkpointAgent.containerdSocketPath | quote }}
+        - name: containerd-state
+          mountPath: {{ .Values.checkpointAgent.containerdStatePath | quote }}
+        - name: checkpoint-scratch
+          mountPath: {{ .Values.checkpointAgent.scratchDir | quote }}
+        {{- with .Values.checkpointAgent.restoreArtifactRoot }}
+        - name: restore-artifacts
+          mountPath: {{ . | quote }}
+        {{- end }}
+        - name: kata-state
+          mountPath: {{ .Values.checkpointAgent.kataStatePath | quote }}
+          readOnly: true
+        {{- with .Values.checkpointAgent.kataRootPath }}
+        - name: kata-runtime
+          mountPath: {{ . | quote }}
+          readOnly: true
+        {{- end }}
+        resources:
+          {{- toYaml .Values.checkpointAgent.resources | nindent 10 }}
+      volumes:
+      - name: containerd-socket
+        hostPath:
+          path: {{ .Values.checkpointAgent.containerdSocketPath }}
+          type: Socket
+      - name: containerd-state
+        hostPath:
+          path: {{ .Values.checkpointAgent.containerdStatePath }}
+          type: Directory
+      - name: checkpoint-scratch
+        hostPath:
+          path: {{ .Values.checkpointAgent.scratchDir }}
+          type: DirectoryOrCreate
+      {{- with .Values.checkpointAgent.restoreArtifactRoot }}
+      - name: restore-artifacts
+        hostPath:
+          path: {{ . }}
+          type: Directory
+      {{- end }}
+      - name: kata-state
+        hostPath:
+          path: {{ .Values.checkpointAgent.kataStatePath | quote }}
+          type: Directory
+      {{- with .Values.checkpointAgent.kataRootPath }}
+      - name: kata-runtime
+        hostPath:
+          path: {{ . }}
+          {{- with $.Values.checkpointAgent.kataRootHostPathType }}
+          type: {{ . }}
+          {{- end }}
+      {{- end }}
+      {{- with .Values.checkpointAgent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.checkpointAgent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

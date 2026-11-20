@@ -148,14 +148,21 @@ class TestVMSnapshotAsyncAcceptance:
         assert "Creating" in state_description
 
 
-# ---------- Phase 1 boundary guards ----------
+# ---------- Public warm and storage boundary guards ----------
 
 
-class TestPhase1Boundary:
-    def test_warm_endpoints_are_not_yet_public(self, spec: dict) -> None:
-        """Warm endpoints (OSEP-0015 user story 3) land in a later phase."""
-        for path in spec["paths"]:
-            assert "/warm" not in path, f"warm endpoint leaked into Phase 1 spec: {path}"
+class TestPublicWarmBoundary:
+    def test_warm_endpoints_align_with_server_models(self, spec: dict) -> None:
+        from opensandbox_server.api.schema import (
+            WarmSnapshotRequest, SnapshotWarmMapping, SnapshotWarmResponse,
+        )
+        operations = spec['paths']['/snapshots/{snapshotId}/warm']
+        assert '202' in operations['post']['responses']
+        assert '200' in operations['get']['responses']
+        for model in (WarmSnapshotRequest, SnapshotWarmMapping, SnapshotWarmResponse):
+            assert set(model.model_json_schema()['properties']) == set(
+                schemas(spec)[model.__name__]['properties']
+            )
 
     def test_snapshot_schema_has_no_s3_configuration(self, spec: dict) -> None:
         snapshot_props = schemas(spec)["Snapshot"]["properties"]

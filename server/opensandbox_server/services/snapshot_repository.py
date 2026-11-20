@@ -20,7 +20,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotRecord,
+    SnapshotRestoreReference,
+    SnapshotState,
+    SnapshotVersion,
+)
 
 
 @dataclass(slots=True)
@@ -77,9 +82,10 @@ class SnapshotRepository(Protocol):
         """
         ...
 
-    def update(self, record: SnapshotRecord) -> SnapshotRecord:
+    def update(self, record: SnapshotRecord) -> SnapshotRecord | None:
         """
-        Replace the persisted contents of an existing snapshot record.
+        Replace only the record's observed metadata version; return the new version.
+        None means the record disappeared or its UID/revision changed.
         """
         ...
 
@@ -87,25 +93,29 @@ class SnapshotRepository(Protocol):
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
-        *,
-        expected_reason: str | None = None,
-    ) -> bool:
+    ) -> SnapshotRecord | None:
         """
-        Replace a snapshot record only if its current state (and optional reason)
-        matches the expected values.
+        Compare metadata UID/revision and state; return the new record or None.
         """
         ...
 
-    def delete(self, snapshot_id: str) -> None:
+    def delete(self, snapshot_id: str, *, expected_version: SnapshotVersion | None) -> bool:
         """
-        Delete a snapshot record by id.
+        Delete only the observed identity/revision. Missing is True; conflict False.
+        An explicit None is rejected, never interpreted as an unconditional delete.
         """
         ...
 
-    def close(self) -> None:
-        """
-        Release resources owned by the repository.
-        """
+    def acquire_restore_reference(
+        self, snapshot_id: str, reference: SnapshotRestoreReference
+    ) -> SnapshotRecord | None:
+        """Atomically retain a live restore reference, or return None on a CAS race."""
+        ...
+
+    def release_restore_reference(
+        self, snapshot_id: str, sandbox_id: str
+    ) -> SnapshotRecord | None:
+        """Atomically release a live restore reference."""
         ...
 
 

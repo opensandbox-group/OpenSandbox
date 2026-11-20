@@ -970,16 +970,15 @@ class SandboxStatus(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-class SandboxAllocation(BaseModel):
-    """Current runtime-confirmed Pool allocation for a sandbox."""
+SnapshotType = Literal["Rootfs", "VMSnapshot"]
 
-    mode: Literal["pool"] = Field(description="Confirmed allocation mode.")
-    pool_ref: str = Field(
-        description="Concrete Pool reference currently allocated to the sandbox."
-    )
-    state: Literal["allocated"] = Field(
-        description="Current confirmed allocation state."
-    )
+
+class SnapshotArtifact(BaseModel):
+    """Object storage metadata for a VM checkpoint archive."""
+
+    uri: str = Field(description="Checkpoint archive URI")
+    digest: str | None = Field(default=None, description="Archive SHA-256 digest")
+    size_bytes: int | None = Field(default=None, description="Archive size in bytes")
 
 
 class SnapshotStatus(BaseModel):
@@ -988,6 +987,9 @@ class SnapshotStatus(BaseModel):
     """
 
     state: str = Field(description="Current snapshot lifecycle state")
+    error_code: str | None = Field(
+        default=None, description="Stable failure code; unknown values are preserved"
+    )
     reason: str | None = Field(
         default=None, description="Short reason code for current state"
     )
@@ -1009,6 +1011,17 @@ class SnapshotInfo(BaseModel):
     """
 
     id: str = Field(description="Unique identifier of the snapshot")
+    snapshot_type: SnapshotType = Field(
+        default="Rootfs",
+        description="Snapshot representation; omitted legacy values mean Rootfs",
+    )
+    artifact: SnapshotArtifact | None = Field(
+        default=None, description="VM checkpoint archive"
+    )
+    runtime_fingerprint: dict[str, str] | None = Field(
+        default=None, description="Measured source runtime fingerprint"
+    )
+    runtime_class_name: str | None = Field(default=None, description="Source runtime class")
     sandbox_id: str = Field(
         description="Source sandbox identifier used to create this snapshot",
         alias="sandbox_id",
@@ -1089,22 +1102,9 @@ class CreateSnapshotRequest(BaseModel):
     """
 
     name: str | None = Field(default=None, description="Optional snapshot name")
-    mode: Literal["full", "rootfsOnly"] | None = Field(
+    snapshot_type: SnapshotType | None = Field(
         default=None,
-        description=(
-            "What the snapshot persists. 'full' (default) is the most "
-            "complete capture the runtime supports: on the fast-sandbox "
-            "backend that includes memory and process state (restoring "
-            "resumes in place); Docker and Kubernetes snapshots capture the "
-            "filesystem only and do not restore running processes. "
-            "'rootfsOnly' captures only the writable filesystem; restoring "
-            "boots a fresh sandbox from the disk, so the entrypoint re-runs "
-            "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
-            "requires the fast-sandbox backend; other backends reject it "
-            "before any capture starts, and an unqualified fast-sandbox "
-            "node fails the snapshot instead of silently producing a "
-            "full artifact."
-        ),
+        description="Explicit snapshot representation; omitted preserves the server default",
     )
 
 

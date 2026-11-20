@@ -31,6 +31,7 @@ control-plane validation and the Mock executor state skeleton are.
 """
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,7 +39,6 @@ from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
-    SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
     SnapshotType,
@@ -48,6 +48,7 @@ from opensandbox_server.services.k8s.mock_restore import (
     MockRestoreExecutor,
     MockRestoreOutcome,
 )
+from tests.snapshot_fixtures import status_from_record, vm_restore_config, vm_snapshot_cr
 
 # Reuse the shared k8s fixtures from the k8s fixture module; this file lives
 # at tests/ level so the k8s conftest that normally publishes them (and the
@@ -70,14 +71,7 @@ def _seed_vm_snapshot(tmp_path):
             id=VM_SNAPSHOT_ID,
             source_sandbox_id="sbx-source-001",
             snapshot_type=SnapshotType.VM_SNAPSHOT,
-            restore_config=SnapshotRestoreConfig(
-                runtime_fingerprint={
-                    "runtimeClassName": "kata-firecracker",
-                    "kataCommit": "approved-bom-1",
-                },
-                resources={"cpu": 2000, "memory": 4096},
-                runtime_class_name="kata-firecracker",
-            ),
+            restore_config=vm_restore_config(),
             status=SnapshotStatusRecord(
                 state=SnapshotState.READY,
                 reason="snapshot_runtime_ready",
@@ -92,6 +86,10 @@ def _patch_repo(monkeypatch, repo):
     monkeypatch.setattr(
         "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
         lambda: repo,
+    )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.create_snapshot_runtime",
+        lambda: SimpleNamespace(inspect_snapshot=lambda snapshot_id: status_from_record(repo.get(snapshot_id))),
     )
 
 
@@ -152,6 +150,7 @@ async def test_vm_restore_creates_new_batchsandbox_with_marker(
     repo = _seed_vm_snapshot(tmp_path)
     _patch_repo(monkeypatch, repo)
     k8s_service.app_config.kubernetes.enable_vm_snapshot_restore = True
+    k8s_service.k8s_client.get_custom_object.return_value = vm_snapshot_cr(repo.get(VM_SNAPSHOT_ID))
     k8s_service.workload_provider.create_workload.return_value = {
         "name": "restore-sbx-1",
         "uid": "uid-1",
@@ -179,6 +178,7 @@ async def test_same_template_can_create_multiple_independent_instances(
     repo = _seed_vm_snapshot(tmp_path)
     _patch_repo(monkeypatch, repo)
     k8s_service.app_config.kubernetes.enable_vm_snapshot_restore = True
+    k8s_service.k8s_client.get_custom_object.return_value = vm_snapshot_cr(repo.get(VM_SNAPSHOT_ID))
     k8s_service.workload_provider.get_workload.return_value = mock_workload
     k8s_service.workload_provider.get_status.return_value = {
         "state": "Running",

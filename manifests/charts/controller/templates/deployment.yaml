@@ -176,13 +176,21 @@ spec:
         {{- end }}
         resources:
           {{- toYaml .Values.controller.resources | nindent 10 }}
+        {{- $hasPodNamespace := false }}
+        {{- range .Values.extraEnv }}
+        {{- if eq .name "POD_NAMESPACE" }}
+        {{- $hasPodNamespace = true }}
+        {{- end }}
+        {{- end }}
         env:
+        {{- if not $hasPodNamespace }}
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        {{- if .Values.extraEnv }}
-        {{- toYaml .Values.extraEnv | nindent 8 }}
+        {{- end }}
+        {{- with .Values.extraEnv }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- if or .Values.controller.snapshot.imageCommitterPodTemplate .Values.extraVolumeMounts }}
         volumeMounts:
