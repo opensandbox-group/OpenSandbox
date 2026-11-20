@@ -900,9 +900,9 @@ class DockerConfig(BaseModel):
 class StoreConfig(BaseModel):
     """Persistence backend for server-managed server resources."""
 
-    type: Literal["sqlite"] = Field(
+    type: Literal["sqlite", "kubernetes"] = Field(
         default="sqlite",
-        description="Server persistence backend type. SQLite is the default local persistent backend.",
+        description="Snapshot metadata backend. SQLite is local; Kubernetes uses namespaced SnapshotRecords.",
     )
     path: str = Field(
         default=str(Path.home() / ".opensandbox" / "opensandbox.db"),
@@ -941,6 +941,13 @@ class AppConfig(BaseModel):
     )
     @model_validator(mode="after")
     def validate_runtime_blocks(self) -> "AppConfig":
+        if self.store.type == "kubernetes":
+            if self.runtime.type != "kubernetes":
+                raise ValueError("store.type='kubernetes' requires runtime.type='kubernetes'.")
+            namespace = self.kubernetes.namespace if self.kubernetes else None
+            if (not namespace or len(namespace) > 63
+                    or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", namespace)):
+                raise ValueError("Kubernetes snapshot metadata requires an explicit valid namespace.")
         if self.runtime.type == "docker":
             if self.kubernetes is not None:
                 raise ValueError("Kubernetes block must be omitted when runtime.type = 'docker'.")

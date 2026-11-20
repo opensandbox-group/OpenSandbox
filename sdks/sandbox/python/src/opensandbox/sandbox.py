@@ -46,6 +46,7 @@ from opensandbox.models.sandboxes import (
     SandboxMetrics,
     SandboxRenewResponse,
     SnapshotInfo,
+    SnapshotType,
     Volume,
 )
 from opensandbox.services import (
@@ -322,10 +323,12 @@ class Sandbox:
         """
         return await self._sandbox_service.patch_sandbox_metadata(self.id, patch)
 
-    async def create_snapshot(self, name: str | None = None) -> SnapshotInfo:
+    async def create_snapshot(
+        self, name: str | None = None, *, snapshot_type: SnapshotType | None = None
+    ) -> SnapshotInfo:
         """Create a persistent snapshot from this sandbox."""
         return await self._sandbox_service.create_snapshot(
-            self.id, CreateSnapshotRequest(name=name)
+            self.id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     async def get_egress_policy(self) -> NetworkPolicy:

@@ -35,6 +35,7 @@ from opensandbox.models.sandboxes import (
     SandboxRenewResponse,
     SnapshotFilter,
     SnapshotInfo,
+    SnapshotType,
 )
 from opensandbox.services.diagnostics import Diagnostics
 from opensandbox.services.sandbox import Sandboxes
@@ -260,11 +261,15 @@ class SandboxManager:
         await self._sandbox_service.resume_sandbox(sandbox_id)
 
     async def create_snapshot(
-        self, sandbox_id: str, name: str | None = None
+        self,
+        sandbox_id: str,
+        name: str | None = None,
+        *,
+        snapshot_type: SnapshotType | None = None,
     ) -> SnapshotInfo:
         """Create a snapshot from a sandbox."""
         return await self._sandbox_service.create_snapshot(
-            sandbox_id, CreateSnapshotRequest(name=name)
+            sandbox_id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:

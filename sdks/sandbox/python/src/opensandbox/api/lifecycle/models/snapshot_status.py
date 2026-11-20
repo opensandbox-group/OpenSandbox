@@ -46,12 +46,17 @@ class SnapshotStatus:
         reason (str | Unset): Short machine-readable reason code for the current state.
             Examples: "snapshot_accepted", "snapshot_ready", "snapshot_capture_failed"
         message (str | Unset): Human-readable message describing the current state or failure reason
+        error_code (str | Unset): Stable error classification for Failed snapshots (OSEP-0015).
+            Callers branch on this code rather than parsing `message`;
+            new codes may be added in future versions, so unknown values
+            must be handled gracefully.
         last_transition_at (datetime.datetime | Unset): Timestamp of the last state transition
     """
 
     state: str
     reason: str | Unset = UNSET
     message: str | Unset = UNSET
+    error_code: str | Unset = UNSET
     last_transition_at: datetime.datetime | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,6 +65,8 @@ class SnapshotStatus:
         reason = self.reason
 
         message = self.message
+
+        error_code = self.error_code
 
         last_transition_at: str | Unset = UNSET
         if not isinstance(self.last_transition_at, Unset):
@@ -76,6 +83,8 @@ class SnapshotStatus:
             field_dict["reason"] = reason
         if message is not UNSET:
             field_dict["message"] = message
+        if error_code is not UNSET:
+            field_dict["errorCode"] = error_code
         if last_transition_at is not UNSET:
             field_dict["lastTransitionAt"] = last_transition_at
 
@@ -90,6 +99,8 @@ class SnapshotStatus:
 
         message = d.pop("message", UNSET)
 
+        error_code = d.pop("errorCode", UNSET)
+
         _last_transition_at = d.pop("lastTransitionAt", UNSET)
         last_transition_at: datetime.datetime | Unset
         if isinstance(_last_transition_at, Unset):
@@ -101,6 +112,7 @@ class SnapshotStatus:
             state=state,
             reason=reason,
             message=message,
+            error_code=error_code,
             last_transition_at=last_transition_at,
         )
 

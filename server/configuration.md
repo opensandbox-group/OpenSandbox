@@ -241,7 +241,7 @@ the same backend.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | `"sqlite"` | Server persistence backend type. Currently only **`sqlite`** is supported. |
+| `type` | string | `"sqlite"` | Snapshot metadata backend: `sqlite` or optional `kubernetes`. Kubernetes requires `runtime.type="kubernetes"`, explicit valid `kubernetes.namespace`, SnapshotRecord CRD and all five CRUD permissions. Startup fails if schema or permissions cannot be verified; no SQLite fallback. |
 | `path` | string | `"~/.opensandbox/opensandbox.db"` | Filesystem path to the SQLite database file used for server-managed metadata. Parent directories are created automatically when needed. |
 
 **Notes**

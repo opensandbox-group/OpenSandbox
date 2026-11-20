@@ -160,13 +160,16 @@ class K8sClient:
         namespace: str,
         plural: str,
         name: str,
+        *,
+        fresh: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
-        Tries the informer cache first when available and synced.
+        Tries the informer cache first when available and synced, unless fresh
+        is requested for an admission or deletion-completion check.
         Returns None on 404.
         """
-        informer = self._get_informer(group, version, plural, namespace)
+        informer = None if fresh else self._get_informer(group, version, plural, namespace)
         if informer and informer.has_synced:
             cached = informer.get(name)
             if cached is not None:
@@ -181,6 +184,7 @@ class K8sClient:
                 namespace=namespace,
                 plural=plural,
                 name=name,
+                **({"_request_timeout": (5, 30)} if fresh else {}),
             )
             if informer:
                 informer.update_cache(obj)
@@ -241,10 +245,13 @@ class K8sClient:
         plural: str,
         name: str,
         grace_period_seconds: int = 0,
+        *,
+        preconditions: Optional[Dict[str, str]] = None,
     ) -> None:
         """Delete a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
+        delete_kwargs = {"body": {"preconditions": preconditions}} if preconditions else {}
         self.get_custom_objects_api().delete_namespaced_custom_object(
             group=group,
             version=version,
@@ -252,6 +259,8 @@ class K8sClient:
             plural=plural,
             name=name,
             grace_period_seconds=grace_period_seconds,
+            _request_timeout=(5, 30),
+            **delete_kwargs,
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:

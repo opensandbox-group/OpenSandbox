@@ -28,7 +28,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
@@ -53,8 +55,10 @@ func restoreSnapshotCRName(snapshotID string) string {
 func restoreTestSnapshot(name string, phase sandboxv1alpha1.SandboxSnapshotPhase, mutating func(*sandboxv1alpha1.SandboxSnapshot)) *sandboxv1alpha1.SandboxSnapshot {
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: "default",
+			Name:       name,
+			Namespace:  "default",
+			UID:        types.UID("snapshot-test-uid"),
+			Generation: 1,
 		},
 		Spec: sandboxv1alpha1.SandboxSnapshotSpec{
 			SandboxName:      "source-sbx",
@@ -88,6 +92,10 @@ func restoreTestBatchSandbox(name string, snapshotID string) *sandboxv1alpha1.Ba
 			Name:      name,
 			Namespace: "default",
 			UID:       "restore-test-uid",
+			Annotations: map[string]string{
+				AnnotationRestoreSnapshotUID:        "snapshot-test-uid",
+				AnnotationRestoreSnapshotGeneration: "1",
+			},
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{
 			Replicas:            ptr.To(int32(1)),
@@ -123,6 +131,110 @@ func clearRestorePhase(t *testing.T, r *BatchSandboxReconciler, name string) {
 	require.NoError(t, r.Status().Update(context.Background(), bs))
 }
 
+func TestRestoreStatusRejectsChangedRequest(t *testing.T) {
+	for name, change := range map[string]func(*sandboxv1alpha1.BatchSandbox){
+		"replacement UID":             func(bs *sandboxv1alpha1.BatchSandbox) { bs.UID = "replacement-uid" },
+		"new generation":              func(bs *sandboxv1alpha1.BatchSandbox) { bs.Generation++ },
+		"different snapshot":          func(bs *sandboxv1alpha1.BatchSandbox) { bs.Spec.RestoreFromSnapshot = "other-snapshot" },
+		"different pinned UID":        func(bs *sandboxv1alpha1.BatchSandbox) { bs.Annotations[AnnotationRestoreSnapshotUID] = "other-uid" },
+		"different pinned generation": func(bs *sandboxv1alpha1.BatchSandbox) { bs.Annotations[AnnotationRestoreSnapshotGeneration] = "2" },
+		"deletion started": func(bs *sandboxv1alpha1.BatchSandbox) {
+			now := metav1.Now()
+			bs.DeletionTimestamp = &now
+			bs.Finalizers = []string{"test/hold"}
+		},
+	} {
+		for _, phase := range []sandboxv1alpha1.BatchSandboxPhase{sandboxv1alpha1.BatchSandboxPhaseSucceed, sandboxv1alpha1.BatchSandboxPhaseFailed} {
+			t.Run(name+"/"+string(phase), func(t *testing.T) {
+				observed := restoreTestBatchSandbox("restore", "snapshot")
+				current := observed.DeepCopy()
+				change(current)
+				r := newTestReconciler(current)
+				before := getBatchSandboxForRestore(t, r, current.Name)
+				err := r.updateRestoreStatus(context.Background(), observed, phase, "old-reason")
+				require.Error(t, err, "stale restore result must stop before status mutation")
+				after := getBatchSandboxForRestore(t, r, current.Name)
+				require.Equal(t, before.Status, after.Status)
+				require.Equal(t, before.ResourceVersion, after.ResourceVersion)
+			})
+		}
+	}
+}
+
+func TestRestoreStatusPreservesConcurrentTerminalResult(t *testing.T) {
+	for _, terminal := range []sandboxv1alpha1.BatchSandboxPhase{sandboxv1alpha1.BatchSandboxPhaseFailed, sandboxv1alpha1.BatchSandboxPhaseSucceed} {
+		for _, late := range []sandboxv1alpha1.BatchSandboxPhase{sandboxv1alpha1.BatchSandboxPhasePending, sandboxv1alpha1.BatchSandboxPhaseFailed, sandboxv1alpha1.BatchSandboxPhaseSucceed} {
+			t.Run(string(terminal)+"/late-"+string(late), func(t *testing.T) {
+				observed := restoreTestBatchSandbox("restore", "snapshot")
+				observed.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+				current := observed.DeepCopy()
+				current.Status.Phase = terminal
+				applyBatchSandboxPhaseConditions(&current.Status)
+				if terminal == sandboxv1alpha1.BatchSandboxPhaseFailed {
+					setConditionInStatus(&current.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, "first-failure", "keep this failure")
+				}
+				r := newTestReconciler(current)
+				before := getBatchSandboxForRestore(t, r, current.Name)
+				require.NoError(t, r.updateRestoreStatus(context.Background(), observed, late, "late-failure"))
+				after := getBatchSandboxForRestore(t, r, current.Name)
+				require.Equal(t, before.Status, after.Status, "late results must preserve the terminal phase and original reason")
+				require.Equal(t, before.ResourceVersion, after.ResourceVersion)
+				require.Equal(t, after.Status, observed.Status, "the caller must observe the winning terminal result")
+			})
+		}
+	}
+}
+
+func TestRestoreStatusPreservesTerminalResultAfterConflict(t *testing.T) {
+	ctx := context.Background()
+	observed := restoreTestBatchSandbox("restore", "snapshot")
+	observed.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+	r := newTestReconciler(observed)
+	changed := false
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if !changed {
+				changed = true
+				current := &sandboxv1alpha1.BatchSandbox{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(observed), current))
+				current.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
+				setConditionInStatus(&current.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, "first-failure", "keep this failure")
+				require.NoError(t, c.Status().Update(ctx, current))
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	require.NoError(t, r.updateRestoreStatus(ctx, observed, sandboxv1alpha1.BatchSandboxPhaseSucceed, ""))
+	current := getBatchSandboxForRestore(t, r, observed.Name)
+	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, current.Status.Phase)
+	require.Equal(t, "first-failure", current.Status.Conditions[0].Reason)
+	require.Equal(t, current.Status, observed.Status)
+}
+
+func TestRestoreStatusRechecksRequestAfterConflict(t *testing.T) {
+	ctx := context.Background()
+	observed := restoreTestBatchSandbox("restore", "snapshot")
+	r := newTestReconciler(observed)
+	changed := false
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if !changed {
+				changed = true
+				current := &sandboxv1alpha1.BatchSandbox{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(observed), current))
+				current.Annotations[AnnotationRestoreSnapshotUID] = "replacement-snapshot"
+				require.NoError(t, c.Update(ctx, current))
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	err := r.updateRestoreStatus(ctx, observed, sandboxv1alpha1.BatchSandboxPhaseFailed, "stale-failure")
+	require.ErrorContains(t, err, "restore request changed")
+	current := getBatchSandboxForRestore(t, r, observed.Name)
+	require.Equal(t, "replacement-snapshot", current.Annotations[AnnotationRestoreSnapshotUID])
+	require.Equal(t, observed.Status, current.Status, "conflict retries must not write the stale result")
+}
+
 // ---------- cross-layer naming contract ----------
 
 func TestDispatchRestore_MarkerUsesPublicSnapshotCRName(t *testing.T) {
@@ -153,6 +265,26 @@ func TestDispatchRestore_NoMarkerFallsThrough(t *testing.T) {
 	_, handled, err := r.dispatchRestore(context.Background(), bs)
 	require.NoError(t, err)
 	assert.False(t, handled, "sandboxes without the marker must go through normal reconciliation")
+}
+
+func TestReconcile_RestoreOnlyDeletionDoesNotReexecuteRestore(t *testing.T) {
+	bs := restoreTestBatchSandbox("restore-deleting", "snap-vm-001")
+	bs.Finalizers = []string{"restore-test/finalizer"}
+	snapshot := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil)
+	r := newTestReconciler(bs, snapshot)
+	executor := NewMockRestoreExecutor(RestoreOutcomeSucceed)
+	r.RestoreExecutor = executor
+
+	require.NoError(t, r.Client.Delete(context.Background(), bs))
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: bs.Namespace,
+		Name:      bs.Name,
+	}})
+	require.NoError(t, err)
+	assert.Zero(t, executor.Attempts, "deleting restore-only workloads must not re-execute restore")
+
+	deleting := getBatchSandboxForRestore(t, r, bs.Name)
+	assert.NotNil(t, deleting.DeletionTimestamp)
 }
 
 // ---------- snapshot state gating ----------
@@ -225,6 +357,64 @@ func TestDispatchRestore_DeletingSnapshotFailsBatchSandbox(t *testing.T) {
 	requireCondTrue(t, updated, sandboxv1alpha1.BatchSandboxConditionPodFailed)
 }
 
+func TestDispatchRestore_RejectsReplacementSnapshotIdentity(t *testing.T) {
+	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	bs.Annotations[AnnotationRestoreSnapshotUID] = "replacement-uid"
+	snapshot := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil)
+	r := newTestReconciler(bs, snapshot)
+	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
+
+	dispatchRestoreForTest(t, r, bs)
+	updated := getBatchSandboxForRestore(t, r, "restore-bs")
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+	for _, cond := range updated.Status.Conditions {
+		if cond.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && cond.Status == sandboxv1alpha1.ConditionTrue {
+			assert.Equal(t, ReasonSnapshotIdentityMismatch, cond.Reason)
+			return
+		}
+	}
+	t.Fatal("identity mismatch condition not found")
+}
+
+func TestDispatchRestore_RequiresPinnedSnapshotIdentity(t *testing.T) {
+	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	delete(bs.Annotations, AnnotationRestoreSnapshotUID)
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
+
+	dispatchRestoreForTest(t, r, bs)
+	updated := getBatchSandboxForRestore(t, r, "restore-bs")
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+	for _, cond := range updated.Status.Conditions {
+		if cond.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && cond.Status == sandboxv1alpha1.ConditionTrue {
+			assert.Equal(t, ReasonSnapshotIdentityMismatch, cond.Reason)
+			return
+		}
+	}
+	t.Fatal("missing identity condition not found")
+}
+
+func TestDispatchRestore_RejectsSnapshotWithoutServerIdentity(t *testing.T) {
+	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	snapshot := restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, func(s *sandboxv1alpha1.SandboxSnapshot) {
+		s.UID = ""
+		s.Generation = 0
+	})
+	r := newTestReconciler(bs, snapshot)
+	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
+
+	dispatchRestoreForTest(t, r, bs)
+	updated := getBatchSandboxForRestore(t, r, "restore-bs")
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+	for _, cond := range updated.Status.Conditions {
+		if cond.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && cond.Status == sandboxv1alpha1.ConditionTrue {
+			assert.Equal(t, ReasonSnapshotIdentityMismatch, cond.Reason)
+			return
+		}
+	}
+	t.Fatal("invalid snapshot identity condition not found")
+}
+
 // ---------- runtime fingerprint gate ----------
 
 func TestDispatchRestore_FingerprintMismatchFailsWithRuntimeIncompatible(t *testing.T) {
@@ -292,6 +482,26 @@ func TestDispatchRestore_MockTimeoutAdvancesToFailed(t *testing.T) {
 	updated := getBatchSandboxForRestore(t, r, "restore-bs")
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
 	requireCondTrue(t, updated, sandboxv1alpha1.BatchSandboxConditionPodFailed)
+}
+
+func TestDispatchRestore_DefaultExecutorFailsClosedWhenRuntimeAdapterMissing(t *testing.T) {
+	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseSucceed, nil))
+
+	// No RestoreExecutor is injected. A production controller must not leave a
+	// restore Pending behind the Phase 1 mock timeout when the runtime adapter
+	// is absent; it must publish a stable capability failure instead.
+	dispatchRestoreForTest(t, r, bs)
+
+	updated := getBatchSandboxForRestore(t, r, "restore-bs")
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+	for _, cond := range updated.Status.Conditions {
+		if cond.Type == sandboxv1alpha1.BatchSandboxConditionPodFailed && cond.Status == sandboxv1alpha1.ConditionTrue {
+			assert.Equal(t, ReasonCapabilityNotSupported, cond.Reason)
+			return
+		}
+	}
+	t.Fatal("default restore executor must fail closed with capability-not-supported")
 }
 
 // TestDispatchRestore_FailedRestoreIsTerminalUntilExplicitRetry pins the

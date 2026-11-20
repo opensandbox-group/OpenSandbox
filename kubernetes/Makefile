@@ -103,6 +103,24 @@ help: ## Display this help.
 
 ##@ Development
 
+.PHONY: test-vm-capability
+test-vm-capability: ## Validate the local VM evidence gate; does not run a live runtime canary.
+	go test ./test/vm_snapshot/... -count=1
+
+.PHONY: test-vm-acceptance
+test-vm-acceptance: ## Validate the full OSEP evidence gate; missing live stories remain blocked.
+	go test ./test/vm_snapshot/... -count=1
+
+VM_ACCEPTANCE_EVIDENCE ?=
+.PHONY: test-vm-acceptance-report
+test-vm-acceptance-report: ## Report actual acceptance from VM_ACCEPTANCE_EVIDENCE; incomplete evidence fails closed.
+	go run ./test/vm_snapshot/cmd/acceptance-report --evidence "$(VM_ACCEPTANCE_EVIDENCE)"
+
+.PHONY: test-vm-protocol-preflight
+VM_PREFLIGHT_PYTHON ?= python3
+test-vm-protocol-preflight: ## Run offline checkpoint binding validator unit tests (Python with protobuf required).
+	cd test/vm_snapshot && $(VM_PREFLIGHT_PYTHON) -m unittest test_protocol_preflight -v
+
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
@@ -110,6 +128,10 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
+
+.PHONY: sync-snapshotrecord-crd
+sync-snapshotrecord-crd: manifests ## Sync the generated SnapshotRecord schema into the Helm wrapper.
+	python3 hack/sync-snapshotrecord-crd.py
 
 .PHONY: fmt
 fmt: ## Run go fmt against code.
@@ -527,6 +549,11 @@ catalog-push: ## Push a catalog image.
 # Helm chart configuration
 HELM_CHART_PATH ?= charts/opensandbox-controller
 HELM_CHART_VERSION ?= $(VERSION)
+
+CHART_TEST_PYTHON ?= python3
+.PHONY: test-server-chart
+test-server-chart: ## Render server chart regressions; requires Helm and Python with PyYAML.
+	$(CHART_TEST_PYTHON) -m unittest discover -s test/helm -p 'test_*.py' -v
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart

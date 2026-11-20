@@ -43,6 +43,29 @@ class SnapshotType(str, Enum):
     VM_SNAPSHOT = "VMSnapshot"
 
 
+class SnapshotSubmissionPhase(str, Enum):
+    SUBMITTING = "Submitting"
+    BOUND = "Bound"
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotRestoreReference:
+    """A live sandbox restore holding the snapshot artifact in use."""
+
+    sandbox_id: str
+    acquired_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotSubmission:
+    """Durable intent saved before any runtime operation is submitted."""
+
+    token: str
+    runtime_name: str
+    deadline: datetime
+    phase: SnapshotSubmissionPhase = SnapshotSubmissionPhase.SUBMITTING
+
+
 @dataclass(frozen=True, slots=True)
 class SnapshotArtifact:
     """A content-addressed artifact produced by a VM snapshot runtime."""
@@ -66,8 +89,10 @@ class SnapshotRestoreConfig:
     team_id: str | None = None
     artifact: SnapshotArtifact | None = None
     runtime_fingerprint: dict[str, str] | None = None
-    resources: dict[str, str] | None = None
+    resources: dict[str, int] | None = None
     runtime_class_name: str | None = None
+    runtime_uid: str | None = None
+    runtime_generation: int | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +106,14 @@ class SnapshotStatusRecord:
     message: str | None = None
     error_code: str | None = None
     last_transition_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotVersion:
+    """Observed metadata identity, separate from runtime CR identity."""
+
+    uid: str
+    revision: str
 
 
 @dataclass(slots=True)
@@ -100,6 +133,9 @@ class SnapshotRecord:
     )
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
+    metadata_version: SnapshotVersion | None = None
+    submission: SnapshotSubmission | None = None
+    active_restore_references: tuple[SnapshotRestoreReference, ...] = ()
 
 
 __all__ = [
@@ -109,4 +145,8 @@ __all__ = [
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",
     "SnapshotRecord",
+    "SnapshotVersion",
+    "SnapshotSubmission",
+    "SnapshotSubmissionPhase",
+    "SnapshotRestoreReference",
 ]

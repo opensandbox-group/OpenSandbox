@@ -226,6 +226,7 @@ def generate_sandbox_lifecycle_api() -> None:
     spec_path = Path("../../../specs/sandbox-lifecycle.yml").resolve()
     output_path = Path("src/opensandbox/api/lifecycle")
     config_path = Path("scripts/openapi_lifecycle_config.yaml")
+    template_path = Path(__file__).resolve().parent / "lifecycle_templates"
     temp_output = Path("temp_lifecycle_client")
 
     if not spec_path.exists():
@@ -250,6 +251,8 @@ def generate_sandbox_lifecycle_api() -> None:
         str(temp_output),
         "--config",
         str(config_path),
+        "--custom-template-path",
+        str(template_path),
         "--overwrite",
     ]
 

@@ -328,6 +328,7 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod",
 			Namespace: "default",
+			UID:       types.UID("pool-pod-uid"),
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "node-a",
@@ -374,6 +375,7 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
 	assert.Equal(t, "pool-pod", updated.Status.SourcePodName)
 	assert.Equal(t, "node-a", updated.Status.SourceNodeName)
+	assert.Equal(t, "pool-pod-uid", updated.Status.SourcePodUID)
 	require.Len(t, updated.Status.Containers, 1)
 	assert.Equal(t, "sandbox-container", updated.Status.Containers[0].ContainerName)
 	assert.Equal(t, "registry.default.svc.cluster.local:5000/test-bs-sandbox-container:snap-gen2", updated.Status.Containers[0].ImageURI)

@@ -12,6 +12,12 @@ namespaceOverride: ""
 # -- Image pull secrets for the server deployment. Each entry: {name: <secret-name>}.
 imagePullSecrets: []
 
+# -- Optional namespaced SnapshotRecord permissions. Install the CRD separately.
+# This does not change configToml or migrate existing SQLite records.
+snapshotMetadata:
+  enabled: false
+  namespace: ""
+
 # Server configuration
 server:
   # -- Additional environment variables for the server container.
@@ -29,6 +35,10 @@ server:
 
   # -- Number of server replicas
   replicaCount: 2
+
+  # -- Deployment strategy override. For a single SQLite writer use {type: Recreate}.
+  # Empty preserves Kubernetes' default RollingUpdate strategy.
+  strategy: {}
 
   # -- Resource requests and limits
   resources:

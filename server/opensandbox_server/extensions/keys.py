@@ -23,6 +23,9 @@ ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY = "opensandbox.io/access-renew-extend-s
 # execd can use bwrap namespace isolation (OSEP-0013).
 BOOTSTRAP_EXECD_ISOLATION_KEY = "bootstrap.execd.isolation"
 
+# Experimental dedicated VM source: use bootstrap/execd already in the image.
+BOOTSTRAP_EXECD_MODE_KEY = "bootstrap.execd.mode"
+
 # Default mount path for the isolation upper directory.
 # Must match the execd DefaultConfig().UpperRoot value.
 ISOLATION_UPPER_MOUNT_PATH = "/var/lib/execd/isolation"

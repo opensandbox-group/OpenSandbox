@@ -43,7 +43,22 @@ type SnapshotPolicy struct {
 // RuntimeFingerprint identifies the runtime image and configuration used to create
 // a VM snapshot. The fields are populated by the node-side executor.
 type RuntimeFingerprint struct {
-	RuntimeClassName    string `json:"runtimeClassName,omitempty"`
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+	// RuntimeHandler is the containerd runtime handler actually selected for
+	// the source Pod. RuntimeClass name alone is insufficient because multiple
+	// RuntimeClasses may point at different handlers.
+	RuntimeHandler string `json:"runtimeHandler,omitempty"`
+	RuntimeType    string `json:"runtimeType,omitempty"`
+	RuntimePath    string `json:"runtimePath,omitempty"`
+	// RuntimeConfigPath is the handler's loaded Kata configuration path.
+	RuntimeConfigPath string `json:"runtimeConfigPath,omitempty"`
+	// RuntimeSnapshotter and RuntimeSandboxer are the CRI runtime map entries
+	// bound to the handler at checkpoint time.
+	RuntimeSnapshotter string `json:"runtimeSnapshotter,omitempty"`
+	RuntimeSandboxer   string `json:"runtimeSandboxer,omitempty"`
+	// ContainerdNamespace prevents a checkpoint from being restored through a
+	// different containerd namespace with an otherwise identical handler.
+	ContainerdNamespace string `json:"containerdNamespace,omitempty"`
 	KataCommit          string `json:"kataCommit,omitempty"`
 	KataPatchSetDigest  string `json:"kataPatchSetDigest,omitempty"`
 	FirecrackerVersion  string `json:"firecrackerVersion,omitempty"`
@@ -149,6 +164,10 @@ type SandboxSnapshotStatus struct {
 	// +optional
 	SourcePodName string `json:"sourcePodName,omitempty"`
 
+	// SourcePodUID is the immutable UID of the source Pod resolved by Controller.
+	// +optional
+	SourcePodUID string `json:"sourcePodUID,omitempty"`
+
 	// SourceNodeName is the node where the source Pod runs (for Job scheduling).
 	// +optional
 	SourceNodeName string `json:"sourceNodeName,omitempty"`
@@ -168,6 +187,22 @@ type SandboxSnapshotStatus struct {
 	// ArchiveSha256 is the SHA-256 digest of the checkpoint archive.
 	// +optional
 	ArchiveSha256 string `json:"archiveSha256,omitempty"`
+
+	// ArtifactMediaType identifies the bytes addressed by ArtifactURI. An OCI
+	// index media type means the node produced a containerd-importable layout;
+	// an empty value preserves legacy archive records.
+	// +optional
+	ArtifactMediaType string `json:"artifactMediaType,omitempty"`
+
+	// RestoreManifestDigest is the digest-addressed Kata trusted restore
+	// manifest published by the node-side checkpoint agent.
+	// +optional
+	RestoreManifestDigest string `json:"restoreManifestDigest,omitempty"`
+
+	// RestoreImageRef is the imported checkpoint OCI image reference used by
+	// the phase-two workload restore.
+	// +optional
+	RestoreImageRef string `json:"restoreImageRef,omitempty"`
 
 	// RuntimeFingerprint is the source runtime metadata used for restore matching.
 	// +optional

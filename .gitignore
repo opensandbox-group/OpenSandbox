@@ -276,3 +276,19 @@ bin/
 obj/
 
 .qoder/
+
+# Local OSEP-0015 snapshot validation scratch (timing data, fixtures, node evidence)
+.tmp-osep0015/
+server/.tmp-osep0015/
+kubernetes/kubernetes/.tmp-*/
+kubernetes/.tmp-go-cache/
+server/local-test.db
+server/osep-focused-config.toml
+server/osep-focused.db
+server/pytest-of-PC/
+pytest-of-PC/
+.tmp-go-timeout/
+
+# Local test databases and configs
+*.local.db
+server/.tmp-osep0015/*.toml

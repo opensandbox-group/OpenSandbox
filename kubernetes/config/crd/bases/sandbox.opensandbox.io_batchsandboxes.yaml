@@ -108,18 +108,18 @@ spec:
                   PoolRef references the Pool resource name for pooled sandbox creation.
                   Mutually exclusive with Template - use PoolRef for pool-based allocation or Template for direct sandbox creation.
                 type: string
-              restoreFromSnapshot:
-                description: |-
-                  RestoreFromSnapshot identifies a VM snapshot template to restore.
-                  The BatchSandbox controller owns the restore lifecycle; the server only writes this marker.
-                  It is mutually exclusive with poolRef and unsupported Alpha workload combinations.
-                type: string
               replicas:
                 default: 1
                 description: Replicas is the number of desired replicas.
                 format: int32
                 minimum: 0
                 type: integer
+              restoreFromSnapshot:
+                description: |-
+                  RestoreFromSnapshot identifies a VM snapshot template to restore.
+                  The BatchSandbox controller owns the restore lifecycle; the server only writes this marker.
+                  It is mutually exclusive with poolRef and unsupported Alpha workload combinations.
+                type: string
               shardPatches:
                 description: ShardPatches indicates patching to the Template for BatchSandbox.
                 x-kubernetes-preserve-unknown-fields: true

@@ -146,6 +146,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var allowWeakTLSKeyLengths bool
+	var enableRestoreContinuationTest bool
 	var tlsOpts []func(*tls.Config)
 
 	// Log file options
@@ -186,6 +187,8 @@ func main() {
 		false,
 		"If set, allows TLS certificates below NIST 2030 minimum key/hash lengths (not recommended).",
 	)
+	flag.BoolVar(&enableRestoreContinuationTest, "enable-restore-continuation-test", false,
+		"Enable the explicitly annotated restore continuation test path; production restore remains fail-closed by default.")
 
 	// Log file flags
 	flag.BoolVar(&enableFileLog, "enable-file-log", false, "Enable log output to file")
@@ -432,9 +435,11 @@ func main() {
 
 	if err := (&controller.BatchSandboxReconciler{
 		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
 		Recorder:            mgr.GetEventRecorderFor("batchsandbox-controller"),
 		ResumePullSecret:    resumePullSecret,
+		RestoreExecutor:     &controller.KubernetesRestoreExecutor{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), ContinuationTestEnabled: enableRestoreContinuationTest, RuntimeInfoNamespace: os.Getenv("POD_NAMESPACE")},
 		ProfileStore:        profileStore,
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
 	}).SetupWithManager(mgr, batchSandboxConcurrency); err != nil {
@@ -453,6 +458,7 @@ func main() {
 	}
 	if err := (&controller.SandboxSnapshotReconciler{
 		Client:                   mgr.GetClient(),
+		APIReader:                mgr.GetAPIReader(),
 		Scheme:                   mgr.GetScheme(),
 		Recorder:                 mgr.GetEventRecorderFor("sandboxsnapshot-controller"),
 		ImageCommitterImage:      imageCommitterImage,
@@ -463,6 +469,10 @@ func main() {
 		SnapshotPushSecret:       snapshotPushSecret,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
+		os.Exit(1)
+	}
+	if err := (&controller.WarmMappingReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WarmMapping")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

@@ -288,6 +288,97 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /snapshots/{snapshotId}/warm:
+    parameters:
+      - $ref: '#/components/parameters/SnapshotId'
+    post:
+      tags: [Snapshots]
+      summary: Prepare VM snapshot artifacts on selected nodes
+      description: |
+        Requires a Ready, non-deleting VMSnapshot bound to its original runtime
+        CR UID and generation. Select targetNodes or equality-based nodeSelector;
+        omitting both returns 400. Validate all nodes before writes.
+        Nodes must be Ready and labeled opensandbox.io/runtime=kata-firecracker.
+        Node-local storage supports only the recorded source node.
+        Repeated requests preserve an existing matching mapping. A Failed attempt
+        is deleted with ownership preconditions and returns 409 until cleanup
+        finishes; retry afterward to create a fresh attempt. Warming never starts
+        a Pod, container, task or VM.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WarmSnapshotRequest'
+      responses:
+        '202':
+          description: Artifact preparation accepted or already requested
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotWarmResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          description: Invalid target selection or unknown request fields
+          content:
+            application/json:
+              schema:
+                type: object
+        '501':
+          description: VM snapshot runtime capability is disabled or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Runtime backend or Kubernetes permissions unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [Snapshots]
+      summary: Query VM snapshot prewarming distribution
+      description: |
+        Return the latest agent-observed mapping states for the bound snapshot.
+        Ready is projected only for a current source binding and operation
+        generation. A response is not a synchronous node content probe.
+      responses:
+        '200':
+          description: Last observed prewarming distribution
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotWarmResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '501':
+          description: VM snapshot runtime capability is disabled or unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Runtime backend or Kubernetes permissions unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /snapshots/{snapshotId}:
     parameters:
       - $ref: '#/components/parameters/SnapshotId'
@@ -917,6 +1008,61 @@ components:
         - createdAt
         - entrypoint
 
+    WarmSnapshotRequest:
+      type: object
+      additionalProperties: false
+      description: Select explicit nodes or equality labels; omitting both returns 400.
+      minProperties: 1
+      not:
+        required: [targetNodes, nodeSelector]
+      properties:
+        targetNodes:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+            pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+        nodeSelector:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          description: Kubernetes equality labels; label keys and values must be valid.
+          additionalProperties:
+            type: string
+            maxLength: 63
+    SnapshotWarmMapping:
+      type: object
+      required: [nodeName, state, sizeBytes, cleanupPending]
+      properties:
+        nodeName:
+          type: string
+        state:
+          type: string
+          enum: [Pending, Ready, Failed]
+        sizeBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total verified content bytes protected by the warm lease.
+        cleanupPending:
+          type: boolean
+        errorCode:
+          type: string
+        errorMessage:
+          type: string
+    SnapshotWarmResponse:
+      type: object
+      required: [mappings]
+      properties:
+        mappings:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotWarmMapping'
+
     CreateSnapshotRequest:
       type: object
       description: |
@@ -1461,6 +1607,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
+            - `bootstrap.execd.mode` (optional, experimental): `init` (default) or `preinstalled`. The latter creates a dedicated Linux Firecracker VM source using the Kubernetes BatchSandbox provider. The image must already contain executable execd, bootstrap.sh, and opensandbox-supervisor under `/opt/opensandbox`. The source keeps its bootstrap/entrypoint but omits the installer and runtime volume; service-account token automount is disabled. Pool, snapshot restore, volumes, sidecar network policy, credential proxy, bootstrap isolation, Windows, and device resources are rejected with HTTP 400. This option does not enable VM checkpoint or restore. Other values are invalid.
             - `access.renew.extend.seconds` (optional): Decimal integer string from **300** to **86400** (5 minutes to 24 hours inclusive). Opts the sandbox into OSEP-0009 renew-on-access and sets per-renewal extension seconds. Omit to disable. Invalid values are rejected at creation with HTTP 400 (validated on the lifecycle create endpoint via `validate_extensions` in server `src/extensions/validation.py`).
     ResourceLimits:
       type: object

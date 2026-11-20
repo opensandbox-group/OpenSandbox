@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig
+from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig, SecureRuntimeConfig
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
 from opensandbox_server.services.snapshot_runtime_factory import create_snapshot_runtime
@@ -84,6 +84,22 @@ def test_create_snapshot_runtime_wires_vm_snapshot_gate_from_config() -> None:
 
     assert isinstance(runtime, KubernetesSnapshotRuntime)
     assert runtime._enable_vm_snapshot is True
+
+
+@pytest.mark.parametrize("runtime_type,expected_vm,expected_rootfs", [
+    ("firecracker", "exact-configured-class", None),
+    ("kata", "exact-configured-class", None),
+    ("gvisor", None, "exact-configured-class"),
+])
+def test_snapshot_source_classification_uses_secure_runtime_configuration(runtime_type, expected_vm, expected_rootfs):
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="opensandbox/execd:test"),
+        kubernetes=KubernetesRuntimeConfig(namespace="default"),
+        secure_runtime=SecureRuntimeConfig(type=runtime_type, k8s_runtime_class="exact-configured-class"),
+    )
+    runtime = create_snapshot_runtime(config, k8s_client=object())
+    assert runtime._vm_runtime_class_name == expected_vm
+    assert runtime._rootfs_runtime_class_name == expected_rootfs
 
 
 def test_create_snapshot_runtime_requires_docker_client_for_docker() -> None:

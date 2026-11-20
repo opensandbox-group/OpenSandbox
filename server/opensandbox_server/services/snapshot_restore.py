@@ -30,19 +30,29 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from dataclasses import replace
+from datetime import datetime, timezone
+from typing import NoReturn, cast
 
 from fastapi import HTTPException, status
 
-from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
+from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
 from opensandbox_server.services.constants import SnapshotErrorCodes
 from opensandbox_server.services.helpers import parse_memory_limit, parse_nano_cpus
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
+    SnapshotRestoreReference,
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotType,
 )
+from opensandbox_server.services.constants import (
+    SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION,
+    SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION,
+)
+from opensandbox_server.services.snapshot_runtime_factory import create_snapshot_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +61,69 @@ DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 # Frozen resource units (OSEP-0015 §8): CPU in millicores, memory in MiB.
 _MIB = 1024 * 1024
+
+
+def is_vm_snapshot_restore_request(request: CreateSandboxRequest) -> bool:
+    return bool(
+        (request.snapshot_id or "").strip()
+        and request.extensions
+        and request.extensions.get("snapshotType") == SnapshotType.VM_SNAPSHOT.value
+    )
+
+
+def acquire_snapshot_restore_reference(
+    snapshot_id: str,
+    sandbox_id: str,
+    *,
+    snapshot_repository=None,
+) -> SnapshotRecord:
+    """Acquire a durable reference before creating a VM restore workload."""
+    repository = snapshot_repository or create_snapshot_repository()
+    reference = SnapshotRestoreReference(
+        sandbox_id=sandbox_id,
+        acquired_at=datetime.now(timezone.utc),
+    )
+    for _ in range(8):
+        current = repository.get(snapshot_id)
+        if current is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": SnapshotErrorCodes.SNAPSHOT_NOT_FOUND, "message": f"Snapshot {snapshot_id} not found"},
+            )
+        if current.status.state is not SnapshotState.READY:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "SNAPSHOT::NOT_READY", "message": f"Snapshot {snapshot_id} is not ready for restore."},
+            )
+        if any(item.sandbox_id == sandbox_id for item in current.active_restore_references):
+            return current
+        acquired = repository.acquire_restore_reference(snapshot_id, reference)
+        if acquired is not None:
+            return acquired
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": "SNAPSHOT::RESTORE_REFERENCE_CONFLICT", "message": "Snapshot metadata changed while acquiring the restore reference; retry."},
+    )
+
+
+def release_snapshot_restore_reference(
+    snapshot_id: str,
+    sandbox_id: str,
+    *,
+    snapshot_repository=None,
+) -> bool:
+    """Release a durable restore reference after the workload is gone."""
+    repository = snapshot_repository or create_snapshot_repository()
+    for _ in range(8):
+        current = repository.get(snapshot_id)
+        if current is None:
+            return True
+        if not any(item.sandbox_id == sandbox_id for item in current.active_restore_references):
+            return True
+        released = repository.release_restore_reference(snapshot_id, sandbox_id)
+        if released is not None:
+            return True
+    return False
 
 
 def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> None:
@@ -68,9 +141,9 @@ def ensure_vm_snapshot_restore_supported(runtime_type: str, enabled: bool) -> No
         )
 
 
-def _raise_runtime_incompatible(message: str) -> None:
+def _raise_runtime_incompatible(message: str) -> NoReturn:
     raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
+        status_code=status.HTTP_400_BAD_REQUEST,
         detail={
             "code": SnapshotErrorCodes.RUNTIME_INCOMPATIBLE,
             "message": message,
@@ -78,7 +151,7 @@ def _raise_runtime_incompatible(message: str) -> None:
     )
 
 
-def _raise_invalid_parameter(message: str) -> None:
+def _raise_invalid_parameter(message: str) -> NoReturn:
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail={
@@ -93,10 +166,9 @@ def _normalize_cpu_millicores(raw) -> int | None:
     if raw is None:
         return None
     nano = parse_nano_cpus(str(raw))
-    if nano is None:
+    if nano is None or nano <= 0 or nano % 1_000_000:
         return None
-    # Round half-up to whole millicores; frozen values are whole millicores.
-    return (nano + 500_000) // 1_000_000
+    return nano // 1_000_000
 
 
 def _normalize_memory_mib(raw) -> int | None:
@@ -104,21 +176,48 @@ def _normalize_memory_mib(raw) -> int | None:
     if raw is None:
         return None
     total_bytes = parse_memory_limit(str(raw))
-    if total_bytes is None:
+    if total_bytes is None or total_bytes <= 0 or total_bytes % _MIB:
         return None
-    return (total_bytes + _MIB // 2) // _MIB
+    return total_bytes // _MIB
 
 
 def _frozen_int(resource_values: dict | None, key: str) -> int | None:
-    if not resource_values:
+    if not isinstance(resource_values, dict) or not resource_values:
         return None
     raw = resource_values.get(key)
-    if raw is None:
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
         return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
+    if not re.fullmatch(r"[1-9][0-9]*", str(raw)):
         return None
+    return int(raw)
+
+
+def _ensure_vm_restore_metadata(config: SnapshotRestoreConfig) -> None:
+    """Reject incomplete checkpoint metadata before inheritance or admission."""
+    if _frozen_int(config.resources, "cpu") is None or _frozen_int(config.resources, "memory") is None:
+        _raise_runtime_incompatible("VM snapshot metadata must freeze positive integer cpu (millicores) and memory (MiB).")
+    fingerprint = config.runtime_fingerprint
+    required = (
+        "runtimeClassName", "kataCommit", "kataPatchSetDigest", "firecrackerVersion",
+        "guestKernelDigest", "guestRootfsDigest", "kataAgentDigest", "containerdVersion",
+        "runtimeConfigDigest", "cpuFeatureSet",
+    )
+    if not isinstance(fingerprint, dict) or any(
+        not isinstance(fingerprint.get(key), str) or not fingerprint[key].strip()
+        for key in required
+    ):
+        _raise_runtime_incompatible("VM snapshot metadata must contain the complete measured runtime fingerprint.")
+    if not config.runtime_class_name or config.runtime_class_name != fingerprint["runtimeClassName"]:
+        _raise_runtime_incompatible("VM snapshot metadata must contain a matching frozen runtime class.")
+    artifact = config.artifact
+    if (
+        artifact is None
+        or not artifact.uri.strip()
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.digest or "")
+        or type(artifact.size_bytes) is not int
+        or artifact.size_bytes <= 0
+    ):
+        _raise_runtime_incompatible("VM snapshot metadata must contain an archive URI, SHA-256 digest and positive size.")
 
 
 def _format_cpu(millicores: int) -> str:
@@ -184,7 +283,8 @@ def _ensure_vm_restore_resources(
     if frozen_memory is not None and caller_memory is None:
         limits["memory"] = _format_memory(frozen_memory)
     if limits:
-        request.resource_limits.root = limits
+        # Snapshot requests require resourceLimits in schema validation.
+        cast(ResourceLimits, request.resource_limits).root = limits
 
 
 def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
@@ -263,6 +363,14 @@ def _resolve_vm_snapshot_restore(
     """
     ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
 
+    if request.entrypoint or request.env:
+        _raise_invalid_parameter("VM snapshot restore preserves the captured process and cannot override entrypoint or env.")
+    _ensure_vm_restore_metadata(snapshot.restore_config)
+    # The metadata check above requires a nonempty runtime class.
+    runtime_class = cast(str, snapshot.restore_config.runtime_class_name)
+    if request.extensions is not None and "runtimeClassName" in request.extensions:
+        if request.extensions["runtimeClassName"] != runtime_class:
+            _raise_runtime_incompatible("Requested runtime class does not match the frozen VM snapshot runtime class.")
     _ensure_vm_restore_resources(request, snapshot.restore_config)
     _ensure_vm_restore_fingerprint(request, snapshot.restore_config)
 
@@ -271,6 +379,9 @@ def _resolve_vm_snapshot_restore(
     if request.extensions is None:
         request.extensions = {}
     request.extensions["snapshotType"] = SnapshotType.VM_SNAPSHOT.value
+    request.extensions["runtimeClassName"] = runtime_class
+    request.extensions[SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION] = cast(str, snapshot.restore_config.runtime_uid)
+    request.extensions[SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION] = str(snapshot.restore_config.runtime_generation)
     if not request.entrypoint:
         request.entrypoint = list(DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT)
     return request
@@ -291,7 +402,7 @@ def _resolve_rootfs_restore(
             },
         )
 
-    request.image = ImageSpec(uri=restore_image)
+    request.image = ImageSpec(uri=restore_image, auth=None)
     request.snapshot_id = snapshot.id
     # The persisted snapshot type is authoritative. Do not let a caller
     # supplied extension upgrade a Rootfs snapshot into the VM restore path.
@@ -305,6 +416,7 @@ def resolve_sandbox_image_from_request(
     *,
     runtime_type: str = "",
     vm_snapshot_restore_enabled: bool = False,
+    snapshot_runtime=None,
 ) -> CreateSandboxRequest:
     """
     Normalize a sandbox create request from a snapshot.
@@ -349,6 +461,43 @@ def resolve_sandbox_image_from_request(
         )
 
     if snapshot.snapshot_type is SnapshotType.VM_SNAPSHOT:
+        ensure_vm_snapshot_restore_supported(runtime_type, vm_snapshot_restore_enabled)
+        try:
+            runtime = snapshot_runtime or create_snapshot_runtime()
+            current = runtime.inspect_snapshot(snapshot.id)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "SNAPSHOT::RUNTIME_UNAVAILABLE", "message": "Unable to verify the VM snapshot CR; retry the request."},
+            ) from exc
+        if current.reason == "snapshot_runtime_inspect_failed":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "SNAPSHOT::RUNTIME_UNAVAILABLE", "message": "Unable to verify the VM snapshot CR; retry the request."},
+            )
+        if current.error_code == "RUNTIME_INCOMPATIBLE":
+            _raise_runtime_incompatible(current.message or "VM snapshot runtime metadata is incompatible.")
+        if current.state is not SnapshotState.READY:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "SNAPSHOT::NOT_READY", "message": f"Snapshot {snapshot_id} is not ready in the authoritative runtime."},
+            )
+        if current.source_sandbox_id != snapshot.source_sandbox_id:
+            _raise_runtime_incompatible("VM snapshot CR source does not match the persisted snapshot metadata.")
+        config = snapshot.restore_config
+        if (
+            not config.runtime_uid
+            or type(config.runtime_generation) is not int
+            or config.runtime_generation <= 0
+            or current.runtime_uid != config.runtime_uid
+            or current.runtime_generation != config.runtime_generation
+        ):
+            _raise_runtime_incompatible("VM snapshot CR identity or generation does not match the accepted snapshot.")
+        snapshot = replace(snapshot, restore_config=SnapshotRestoreConfig(
+            artifact=current.artifact, runtime_fingerprint=current.runtime_fingerprint,
+            resources=current.resources, runtime_class_name=current.runtime_class_name,
+            runtime_uid=current.runtime_uid, runtime_generation=current.runtime_generation,
+        ))
         request = _resolve_vm_snapshot_restore(
             request,
             snapshot,
@@ -375,4 +524,7 @@ __all__ = [
     "DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX",
     "ensure_vm_snapshot_restore_supported",
     "resolve_sandbox_image_from_request",
+    "is_vm_snapshot_restore_request",
+    "acquire_snapshot_restore_reference",
+    "release_snapshot_restore_reference",
 ]

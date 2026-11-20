@@ -156,6 +156,15 @@ spec:
                 description: ArtifactSizeBytes is the size of the uploaded VM checkpoint artifact.
                 format: int64
                 type: integer
+              artifactMediaType:
+                description: ArtifactMediaType identifies the bytes addressed by ArtifactURI.
+                type: string
+              restoreImageRef:
+                description: RestoreImageRef is the imported checkpoint OCI image reference used for phase-two restore.
+                type: string
+              restoreManifestDigest:
+                description: RestoreManifestDigest is the digest-addressed trusted restore manifest published by the node agent.
+                type: string
               artifactUri:
                 description: ArtifactURI is the URI of the uploaded VM checkpoint artifact.
                 type: string
@@ -176,8 +185,14 @@ spec:
                     type: integer
                 type: object
               runtimeFingerprint:
-                description: RuntimeFingerprint is the source runtime metadata used for restore matching.
+                description: RuntimeFingerprint is the source runtime metadata used
+                  for restore matching.
                 properties:
+                  containerdNamespace:
+                    description: |-
+                      ContainerdNamespace prevents a checkpoint from being restored through a
+                      different containerd namespace with an otherwise identical handler.
+                    type: string
                   containerdVersion:
                     type: string
                   cpuFeatureSet:
@@ -198,6 +213,27 @@ spec:
                     type: string
                   runtimeConfigDigest:
                     type: string
+                  runtimeConfigPath:
+                    description: RuntimeConfigPath is the handler's loaded Kata configuration
+                      path.
+                    type: string
+                  runtimeHandler:
+                    description: |-
+                      RuntimeHandler is the containerd runtime handler actually selected for
+                      the source Pod. RuntimeClass name alone is insufficient because multiple
+                      RuntimeClasses may point at different handlers.
+                    type: string
+                  runtimePath:
+                    type: string
+                  runtimeSandboxer:
+                    type: string
+                  runtimeSnapshotter:
+                    description: |-
+                      RuntimeSnapshotter and RuntimeSandboxer are the CRI runtime map entries
+                      bound to the handler at checkpoint time.
+                    type: string
+                  runtimeType:
+                    type: string
                 type: object
               phase:
                 description: Phase indicates the current phase of the snapshot.
@@ -214,6 +250,9 @@ spec:
               sourcePodName:
                 description: SourcePodName is the name of the source Pod (resolved
                   by Controller).
+                type: string
+              sourcePodUID:
+                description: SourcePodUID is the immutable UID of the source Pod resolved by Controller.
                 type: string
             type: object
         type: object

@@ -13,6 +13,8 @@
 # limitations under the License.
 
 from datetime import datetime, timezone
+import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -21,16 +23,44 @@ from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
+    SnapshotArtifact,
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
     SnapshotType,
 )
+from tests.snapshot_fixtures import VM_FINGERPRINT as _VM_FINGERPRINT, status_from_record
+
 from opensandbox_server.services.snapshot_restore import (
     DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT,
+    acquire_snapshot_restore_reference,
     ensure_vm_snapshot_restore_supported,
+    release_snapshot_restore_reference,
     resolve_sandbox_image_from_request,
 )
+
+
+def test_vm_restore_reference_fences_snapshot_delete_until_sandbox_cleanup(monkeypatch, tmp_path):
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    saved = repo.create(SnapshotRecord(
+        id="snap-reference",
+        source_sandbox_id="source",
+        snapshot_type=SnapshotType.VM_SNAPSHOT,
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+    ))
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
+        lambda: repo,
+    )
+
+    acquired = acquire_snapshot_restore_reference(saved.id, "sandbox-1")
+    assert [item.sandbox_id for item in acquired.active_restore_references] == ["sandbox-1"]
+    assert repo.delete(saved.id, expected_version=acquired.metadata_version) is False
+
+    assert release_snapshot_restore_reference(saved.id, "sandbox-1")
+    released = repo.get(saved.id)
+    assert released.active_restore_references == ()
+    assert repo.delete(saved.id, expected_version=released.metadata_version)
 
 
 def test_snapshot_restore_resolves_effective_image(monkeypatch, tmp_path) -> None:
@@ -112,7 +142,10 @@ def test_vm_snapshot_restore_rejects_non_kubernetes_runtime() -> None:
     assert exc_info.value.detail["code"] == "SNAPSHOT::CAPABILITY_NOT_SUPPORTED"
 
 
-def _vm_snapshot_repo(tmp_path, *, state=SnapshotState.READY, resources=None, runtime_fingerprint=None, runtime_class_name="kata-firecracker"):
+_DEFAULT_RESOURCES = object()
+
+
+def _vm_snapshot_repo(tmp_path, *, state=SnapshotState.READY, resources=_DEFAULT_RESOURCES, runtime_fingerprint=None, runtime_class_name="kata-firecracker"):
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     repo.create(
         SnapshotRecord(
@@ -120,10 +153,11 @@ def _vm_snapshot_repo(tmp_path, *, state=SnapshotState.READY, resources=None, ru
             source_sandbox_id="sbx-001",
             snapshot_type=SnapshotType.VM_SNAPSHOT,
             restore_config=SnapshotRestoreConfig(
-                artifact=None,
-                runtime_fingerprint=runtime_fingerprint,
-                resources=resources,
+                artifact=SnapshotArtifact(uri="s3://test/snapshot.tar", digest="sha256:" + "f" * 64, size_bytes=1024),
+                runtime_fingerprint={**_VM_FINGERPRINT, **(runtime_fingerprint or {})},
+                resources={"cpu": 1000, "memory": 1024} if resources is _DEFAULT_RESOURCES else resources,
                 runtime_class_name=runtime_class_name,
+                runtime_uid="synthetic-cr-uid", runtime_generation=1,
             ),
             status=SnapshotStatusRecord(
                 state=state,
@@ -147,6 +181,130 @@ def _patch_repo(monkeypatch, repo):
         "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
         lambda: repo,
     )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.create_snapshot_runtime",
+        lambda: SimpleNamespace(inspect_snapshot=lambda snapshot_id: status_from_record(repo.get(snapshot_id))),
+    )
+
+
+def test_vm_restore_inherits_runtime_class(monkeypatch, tmp_path):
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    resolved = resolve_sandbox_image_from_request(
+        _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+    )
+    assert resolved.extensions["runtimeClassName"] == "kata-firecracker"
+
+
+def test_vm_restore_pins_accepted_runtime_identity(monkeypatch, tmp_path):
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    resolved = resolve_sandbox_image_from_request(
+        _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+    )
+    assert resolved.extensions["opensandbox.internal.snapshot-runtime-uid"] == "synthetic-cr-uid"
+    assert resolved.extensions["opensandbox.internal.snapshot-runtime-generation"] == "1"
+
+
+def test_vm_restore_rejects_explicit_runtime_class_mismatch(monkeypatch, tmp_path):
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    request = _vm_restore_request(cpu="1")
+    request.extensions = {"runtimeClassName": "runc"}
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            request, runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+
+
+@pytest.mark.parametrize("phase", [None, "Deleting", "Pending", "Failed"])
+def test_cached_ready_but_unavailable_cr_cannot_restore(monkeypatch, tmp_path, phase) -> None:
+    from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime, build_public_snapshot_name
+    from tests.test_k8s_snapshot_runtime import FakeK8sClient
+
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    client = FakeK8sClient()
+    if phase is not None:
+        client.objects[build_public_snapshot_name("snap-vm-001")] = {
+            "metadata": {"deletionTimestamp": "2026-11-16T09:00:00Z"} if phase == "Deleting" else {},
+            "spec": {"policy": {"type": "VMSnapshot"}},
+            "status": {"phase": "Succeed" if phase == "Deleting" else phase},
+        }
+    runtime = KubernetesSnapshotRuntime(client, namespace="test-ns")
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.create_snapshot_runtime", lambda: runtime, raising=False,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+
+
+def test_vm_restore_cr_read_failure_is_retryable_and_preserves_cache(monkeypatch, tmp_path) -> None:
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+
+    def inspect(*args, **kwargs):
+        raise RuntimeError("temporary API failure")
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.create_snapshot_runtime",
+        lambda: SimpleNamespace(inspect_snapshot=inspect), raising=False,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 503
+    assert repo.get("snap-vm-001").status.state is SnapshotState.READY
+
+
+@pytest.mark.parametrize("override", [
+    {"entrypoint": ["python", "other.py"]}, {"env": {"TOKEN": "new-value"}},
+])
+def test_vm_restore_rejects_process_overrides(monkeypatch, tmp_path, override) -> None:
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    request = CreateSandboxRequest(snapshotId="snap-vm-001", resourceLimits=ResourceLimits(root={"cpu": "1"}), **override)
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(request, runtime_type="kubernetes", vm_snapshot_restore_enabled=True)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SANDBOX::INVALID_PARAMETER"
+
+
+@pytest.mark.parametrize("resource,value", [("cpu", "1000.001m"), ("memory", "1073741825")])
+def test_vm_restore_cannot_round_unequal_resources_into_frozen_values(monkeypatch, tmp_path, resource, value) -> None:
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(**{resource: value}), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.status_code == 400
+
+
+def test_vm_restore_rejects_authoritative_cr_for_another_source(monkeypatch, tmp_path) -> None:
+    from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
+    from tests.snapshot_fixtures import vm_snapshot_cr
+
+    repo = _vm_snapshot_repo(tmp_path)
+    _patch_repo(monkeypatch, repo)
+    cr = vm_snapshot_cr(repo.get("snap-vm-001"))
+    cr["spec"]["sandboxName"] = "other-source"
+    runtime = KubernetesSnapshotRuntime(SimpleNamespace(get_custom_object=lambda **kwargs: cr), namespace="test")
+    monkeypatch.setattr("opensandbox_server.services.snapshot_restore.create_snapshot_runtime", lambda: runtime)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
 
 
 def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monkeypatch, tmp_path) -> None:
@@ -165,7 +323,12 @@ def test_vm_snapshot_restore_uses_restore_marker_without_oci_snapshot_image(monk
         vm_snapshot_restore_enabled=True,
     )
     assert resolved.snapshot_id == "snap-vm-001"
-    assert resolved.extensions == {"snapshotType": "VMSnapshot"}
+    assert resolved.extensions == {
+        "snapshotType": "VMSnapshot",
+        "runtimeClassName": "kata-firecracker",
+        "opensandbox.internal.snapshot-runtime-uid": "synthetic-cr-uid",
+        "opensandbox.internal.snapshot-runtime-generation": "1",
+    }
     # The VM restore path must never fill request.image: the restore contract
     # is carried by the restoreFromSnapshot marker, not a fake OCI image.
     assert resolved.image is None
@@ -231,6 +394,60 @@ def test_vm_snapshot_restore_rejects_missing_snapshot(monkeypatch, tmp_path) -> 
     assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_FOUND"
 
 
+def test_vm_snapshot_restore_rejects_missing_frozen_metadata(monkeypatch, tmp_path) -> None:
+    """A Ready VM template without frozen runtime/resource metadata is not safe to restore."""
+    repo = _vm_snapshot_repo(tmp_path, resources=None, runtime_class_name=None)
+    _patch_repo(monkeypatch, repo)
+
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(),
+            runtime_type="kubernetes",
+            vm_snapshot_restore_enabled=True,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "metadata" in exc_info.value.detail["message"].lower()
+
+
+@pytest.mark.parametrize("resources", [
+    None, {}, {"cpu": 1000}, {"memory": 1024},
+    {"cpu": 0, "memory": 1024}, {"cpu": -1, "memory": 1024},
+    {"cpu": True, "memory": 1024}, {"cpu": 1000.5, "memory": 1024},
+    {"cpu": "invalid", "memory": 1024}, {"cpu": 1000, "memory": "1024.5"},
+])
+def test_vm_snapshot_restore_rejects_invalid_frozen_resources(monkeypatch, tmp_path, resources) -> None:
+    repo = _vm_snapshot_repo(tmp_path, resources=resources)
+    _patch_repo(monkeypatch, repo)
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    assert "metadata" in exc_info.value.detail["message"].lower()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("artifact", None), ("runtime_fingerprint", None),
+    ("runtime_fingerprint", {"runtimeClassName": "kata-firecracker"}),
+    ("runtime_class_name", ""),
+    ("artifact", SnapshotArtifact(uri="s3://test/a", digest="bad-digest", size_bytes=1024)),
+    ("artifact", SnapshotArtifact(uri="s3://test/a", digest="sha256:" + "f" * 64, size_bytes=0)),
+])
+def test_vm_snapshot_restore_rejects_incomplete_artifact_or_fingerprint(monkeypatch, tmp_path, field, value) -> None:
+    repo = _vm_snapshot_repo(tmp_path)
+    record = repo.get("snap-vm-001")
+    setattr(record.restore_config, field, value)
+    repo.update(record)
+    _patch_repo(monkeypatch, repo)
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_sandbox_image_from_request(
+            _vm_restore_request(cpu="1"), runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+        )
+    assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+
+
 def test_vm_snapshot_restore_rejects_cpu_mismatch_with_stable_code(monkeypatch, tmp_path) -> None:
     repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 2000, "memory": 4096})
     _patch_repo(monkeypatch, repo)
@@ -241,7 +458,7 @@ def test_vm_snapshot_restore_rejects_cpu_mismatch_with_stable_code(monkeypatch, 
             runtime_type="kubernetes",
             vm_snapshot_restore_enabled=True,
         )
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
     assert "cpu" in (exc_info.value.detail["message"] or "").lower()
 
@@ -256,7 +473,7 @@ def test_vm_snapshot_restore_rejects_memory_mismatch_with_stable_code(monkeypatc
             runtime_type="kubernetes",
             vm_snapshot_restore_enabled=True,
         )
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
     assert "memory" in (exc_info.value.detail["message"] or "").lower()
 
@@ -283,7 +500,7 @@ def test_vm_snapshot_restore_rejects_runtime_fingerprint_mismatch(monkeypatch, t
             runtime_type="kubernetes",
             vm_snapshot_restore_enabled=True,
         )
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
     assert "fingerprint" in (exc_info.value.detail["message"] or "").lower()
 
@@ -302,7 +519,7 @@ def test_vm_snapshot_restore_accepts_exact_fingerprint_key_set(monkeypatch, tmp_
     request = CreateSandboxRequest(
         snapshotId="snap-vm-001",
         resourceLimits=ResourceLimits(root={"cpu": "1"}),
-        extensions={"runtimeFingerprint": '{"kataCommit":"approved-bom-1","runtimeClassName":"kata-firecracker"}'},
+        extensions={"runtimeFingerprint": json.dumps(_VM_FINGERPRINT)},
     )
 
     resolved = resolve_sandbox_image_from_request(
@@ -390,7 +607,7 @@ def test_vm_snapshot_restore_rejects_fingerprint_subset_of_frozen_keys(monkeypat
             runtime_type="kubernetes",
             vm_snapshot_restore_enabled=True,
         )
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
     assert "fingerprint" in (exc_info.value.detail["message"] or "").lower()
 
@@ -420,7 +637,7 @@ def test_vm_snapshot_restore_rejects_fingerprint_extra_keys(monkeypatch, tmp_pat
             runtime_type="kubernetes",
             vm_snapshot_restore_enabled=True,
         )
-    assert exc_info.value.status_code == 409
+    assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == "SNAPSHOT::RUNTIME_INCOMPATIBLE"
 
 

@@ -45,20 +45,21 @@ func TestSandboxSnapshot_VMSnapshotMetadataRoundTripsAndDeepCopies(t *testing.T)
 			RuntimeClassName: "kata-firecracker",
 		},
 		Status: SandboxSnapshotStatus{
-			ArtifactURI:      "s3://snapshots/sandbox-vm-001",
+			ArtifactURI:       "s3://snapshots/sandbox-vm-001",
 			ArtifactSizeBytes: 4096,
-			ArchiveSha256:    "sha256:abc123",
+			ArchiveSha256:     "sha256:abc123",
+			ArtifactMediaType: "application/vnd.oci.image.index.v1+json",
 			RuntimeFingerprint: &RuntimeFingerprint{
-				RuntimeClassName:     "kata-firecracker",
-				KataCommit:            "kata-commit",
-				KataPatchSetDigest:    "sha256:patches",
-				FirecrackerVersion:    "v1.8.0",
-				GuestKernelDigest:     "sha256:kernel",
-				GuestRootfsDigest:     "sha256:rootfs",
-				KataAgentDigest:       "sha256:agent",
-				ContainerdVersion:     "2.2.0",
-				RuntimeConfigDigest:    "sha256:config",
-				CPUFeatureSet:         "x86_64-avx2-pool",
+				RuntimeClassName:    "kata-firecracker",
+				KataCommit:          "kata-commit",
+				KataPatchSetDigest:  "sha256:patches",
+				FirecrackerVersion:  "v1.8.0",
+				GuestKernelDigest:   "sha256:kernel",
+				GuestRootfsDigest:   "sha256:rootfs",
+				KataAgentDigest:     "sha256:agent",
+				ContainerdVersion:   "2.2.0",
+				RuntimeConfigDigest: "sha256:config",
+				CPUFeatureSet:       "x86_64-avx2-pool",
 			},
 			Resources: &ResourceSpec{CPU: 2000, Memory: 4096},
 			ErrorCode: "CHECKPOINT_TIMEOUT",
@@ -75,6 +76,7 @@ func TestSandboxSnapshot_VMSnapshotMetadataRoundTripsAndDeepCopies(t *testing.T)
 	require.Equal(t, snapshot.Status.ArtifactURI, decoded.Status.ArtifactURI)
 	require.Equal(t, snapshot.Status.ArtifactSizeBytes, decoded.Status.ArtifactSizeBytes)
 	require.Equal(t, snapshot.Status.ArchiveSha256, decoded.Status.ArchiveSha256)
+	require.Equal(t, snapshot.Status.ArtifactMediaType, decoded.Status.ArtifactMediaType)
 	require.Equal(t, snapshot.Status.RuntimeFingerprint, decoded.Status.RuntimeFingerprint)
 	require.Equal(t, snapshot.Status.Resources, decoded.Status.Resources)
 	require.Equal(t, snapshot.Status.ErrorCode, decoded.Status.ErrorCode)
@@ -101,6 +103,7 @@ func TestSandboxSnapshotCRDSchema_ContainsVMSnapshotContract(t *testing.T) {
 		"artifactUri:",
 		"artifactSizeBytes:",
 		"archiveSha256:",
+		"artifactMediaType:",
 		"runtimeFingerprint:",
 		"resources:",
 		"errorCode:",

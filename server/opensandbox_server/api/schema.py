@@ -1041,3 +1041,54 @@ class ListPoolsResponse(BaseModel):
     Collection of pools.
     """
     items: List[PoolResponse] = Field(..., description="List of pools.")
+
+
+class WarmSnapshotRequest(BaseModel):
+    """Explicit nodes or equality labels; runtime admission requires one selection."""
+
+    target_nodes: Optional[List[str]] = Field(None, alias='targetNodes', min_length=1, max_length=100)
+    node_selector: Optional[Dict[str, str]] = Field(None, alias='nodeSelector')
+    model_config = {'extra': 'forbid', 'populate_by_name': True}
+
+    @model_validator(mode='after')
+    def validate_selection(self):
+        import re
+
+        if self.target_nodes is not None and self.node_selector is not None:
+            raise ValueError('Provide targetNodes or nodeSelector, not both.')
+        if self.target_nodes is not None:
+            if len(set(self.target_nodes)) != len(self.target_nodes) or any(
+                len(name) > 253 or not re.fullmatch(r'[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?', name)
+                for name in self.target_nodes
+            ):
+                raise ValueError('targetNodes must contain unique Kubernetes node names.')
+        if self.node_selector is not None:
+            if not self.node_selector or len(self.node_selector) > 64:
+                raise ValueError('nodeSelector must contain 1 to 64 equality labels.')
+            name_pattern = r'[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?'
+            for key, value in self.node_selector.items():
+                parts = key.split('/')
+                if len(parts) > 2 or len(parts[-1]) > 63 or not re.fullmatch(name_pattern, parts[-1]):
+                    raise ValueError('Invalid nodeSelector label key.')
+                if len(parts) == 2 and (len(parts[0]) > 253 or any(
+                    len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[-a-z0-9]*[a-z0-9])?', label)
+                    for label in parts[0].split('.')
+                )):
+                    raise ValueError('Invalid nodeSelector label prefix.')
+                if len(value) > 63 or value and not re.fullmatch(name_pattern, value):
+                    raise ValueError('Invalid nodeSelector label value.')
+        return self
+
+
+class SnapshotWarmMapping(BaseModel):
+    node_name: str = Field(..., alias='nodeName')
+    state: Literal['Pending', 'Ready', 'Failed']
+    size_bytes: int = Field(0, alias='sizeBytes', ge=0)
+    cleanup_pending: bool = Field(False, alias='cleanupPending')
+    error_code: Optional[str] = Field(None, alias='errorCode')
+    error_message: Optional[str] = Field(None, alias='errorMessage')
+    model_config = {'populate_by_name': True}
+
+
+class SnapshotWarmResponse(BaseModel):
+    mappings: List[SnapshotWarmMapping]

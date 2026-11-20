@@ -61,7 +61,7 @@ def test_sqlite_snapshot_repository_persists_and_fetches_records(tmp_path) -> No
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     record = _record("snap-001", "sbx-001", datetime.utcnow())
 
-    repo.create(record)
+    record = repo.create(record)
     loaded = repo.get("snap-001")
 
     assert loaded is not None
@@ -89,9 +89,9 @@ def test_sqlite_snapshot_repository_lists_and_updates_records(tmp_path) -> None:
     second = _record("snap-002", "sbx-001", now + timedelta(seconds=1), state=SnapshotState.READY)
     third = _record("snap-003", "sbx-002", now + timedelta(seconds=2), state=SnapshotState.FAILED)
 
-    repo.create(first)
-    repo.create(second)
-    repo.create(third)
+    first = repo.create(first)
+    second = repo.create(second)
+    third = repo.create(third)
 
     page = repo.list(
         SnapshotListQuery(page=1, page_size=10, source_sandbox_id="sbx-001", states=["Ready"])
@@ -102,6 +102,7 @@ def test_sqlite_snapshot_repository_lists_and_updates_records(tmp_path) -> None:
 
     updated = SnapshotRecord(
         id=first.id,
+        metadata_version=first.metadata_version,
         source_sandbox_id=first.source_sandbox_id,
         name=first.name,
         description=first.description,
@@ -127,10 +128,11 @@ def test_sqlite_snapshot_repository_update_if_state_is_atomic(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     now = datetime.utcnow()
     original = _record("snap-001", "sbx-001", now, state=SnapshotState.CREATING)
-    repo.create(original)
+    original = repo.create(original)
 
     ready = SnapshotRecord(
         id=original.id,
+        metadata_version=original.metadata_version,
         source_sandbox_id=original.source_sandbox_id,
         name=original.name,
         description=original.description,
@@ -146,6 +148,7 @@ def test_sqlite_snapshot_repository_update_if_state_is_atomic(tmp_path) -> None:
     )
     failed = SnapshotRecord(
         id=original.id,
+        metadata_version=original.metadata_version,
         source_sandbox_id=original.source_sandbox_id,
         name=original.name,
         description=original.description,
@@ -160,8 +163,8 @@ def test_sqlite_snapshot_repository_update_if_state_is_atomic(tmp_path) -> None:
         updated_at=now + timedelta(seconds=2),
     )
 
-    assert repo.update_if_state(ready, SnapshotState.CREATING) is True
-    assert repo.update_if_state(failed, SnapshotState.CREATING) is False
+    assert repo.update_if_state(ready, SnapshotState.CREATING) is not None
+    assert repo.update_if_state(failed, SnapshotState.CREATING) is None
 
     loaded = repo.get(original.id)
     assert loaded is not None
@@ -193,7 +196,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
         created_at=now,
         updated_at=now,
     )
-    repo.create(record)
+    record = repo.create(record)
 
     loaded = repo.get(record.id)
     assert loaded is not None
@@ -206,6 +209,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
 
     ready = SnapshotRecord(
         id=record.id,
+        metadata_version=record.metadata_version,
         source_sandbox_id=record.source_sandbox_id,
         snapshot_type=record.snapshot_type,
         restore_config=record.restore_config,
@@ -213,7 +217,7 @@ def test_sqlite_snapshot_repository_round_trips_vm_metadata_and_updates_atomical
         created_at=record.created_at,
         updated_at=now + timedelta(seconds=1),
     )
-    assert repo.update_if_state(ready, SnapshotState.CREATING) is True
+    assert repo.update_if_state(ready, SnapshotState.CREATING) is not None
     loaded = repo.get(record.id)
     assert loaded is not None
     assert loaded.restore_config.artifact is not None

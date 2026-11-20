@@ -1,0 +1,31 @@
+{{- if .Values.snapshotMetadata.enabled }}
+{{- $namespace := required "snapshotMetadata.namespace is required when metadata RBAC is enabled" .Values.snapshotMetadata.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "opensandbox-server.fullname" . }}-snapshot-metadata
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "opensandbox-server.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["snapshotrecords"]
+    verbs: ["get", "list", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "opensandbox-server.fullname" . }}-snapshot-metadata
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "opensandbox-server.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "opensandbox-server.fullname" . }}-snapshot-metadata
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opensandbox-server.serviceAccountName" . }}
+    namespace: {{ include "opensandbox-server.namespace" . }}
+{{- end }}

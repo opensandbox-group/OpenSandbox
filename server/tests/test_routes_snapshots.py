@@ -13,6 +13,9 @@
 # limitations under the License.
 
 from datetime import datetime, timezone
+from unittest.mock import Mock
+
+import pytest
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -26,8 +29,11 @@ from opensandbox_server.api.schema import (
     SnapshotStatus,
 )
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
+from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
 from opensandbox_server.services.snapshot_runtime import NoopSnapshotRuntime
 from opensandbox_server.services.snapshot_service import PersistedSnapshotService
+from opensandbox_server.services import snapshot_service as snapshot_service_module
 
 
 def _sample_snapshot(now: datetime, snapshot_id: str = "snap-001") -> Snapshot:
@@ -246,6 +252,71 @@ def test_snapshot_routes_can_use_persisted_service(
     listing = client.get("/v1/snapshots", headers=auth_headers)
     assert listing.status_code == 200
     assert listing.json()["pagination"]["totalItems"] == 1
+
+
+@pytest.mark.parametrize("snapshot_type", [None, "Rootfs", "VMSnapshot"])
+def test_snapshot_factory_accepts_async_lifecycle_service(
+    client, auth_headers, monkeypatch, tmp_path, snapshot_type,
+) -> None:
+    class StubSandboxService:
+        @staticmethod
+        def get_sandbox(sandbox_id: str):
+            return {"id": sandbox_id, "status": {"state": "Running"}}
+
+    from tests.test_vm_snapshot_source import source_client
+
+    source = source_client()
+    source.source["metadata"]["name"] = "sbx-001"
+    source.pods[0]["metadata"]["ownerReferences"][0]["name"] = "sbx-001"
+    k8s_client = Mock()
+    k8s_client.list_pods.return_value = source.pods
+    ready_snapshot = {
+        "status": {
+            "phase": "Succeed",
+            "containers": [{"containerName": "sandbox", "imageUri": "registry/sandbox:snap"}],
+        },
+    }
+    def create_runtime_snapshot(**kwargs):
+        from copy import deepcopy
+
+        created = deepcopy(kwargs["body"])
+        created["metadata"].update(uid="rootfs-runtime-uid", generation=1, resourceVersion="1")
+        created["status"] = ready_snapshot["status"]
+        ready_snapshot.update(created)
+        return created
+
+    k8s_client.create_custom_object.side_effect = create_runtime_snapshot
+    k8s_client.get_custom_object.side_effect = lambda **kwargs: (
+        source.source if kwargs["plural"] == "batchsandboxes" else ready_snapshot
+    )
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client, namespace="default", enable_vm_snapshot=False,
+    )
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    monkeypatch.setattr(snapshot_service_module, "create_snapshot_repository", lambda: repo)
+    monkeypatch.setattr(snapshot_service_module, "create_snapshot_runtime", lambda **kwargs: runtime)
+    adapter = AsyncSandboxServiceAdapter(StubSandboxService())
+    service = snapshot_service_module.create_snapshot_service(adapter)
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+    try:
+        response = client.post(
+            "/v1/sandboxes/sbx-001/snapshots",
+            headers=auth_headers,
+            json={"snapshotType": snapshot_type} if snapshot_type else {},
+        )
+
+        assert response.status_code == 201
+        payload = response.json()
+        if snapshot_type == "VMSnapshot":
+            assert payload["status"]["state"] == "Failed"
+            assert payload["status"]["errorCode"] == "CAPABILITY_NOT_SUPPORTED"
+            k8s_client.create_custom_object.assert_not_called()
+        else:
+            assert payload["status"]["state"] == "Ready"
+            assert payload["image"] == "registry/sandbox:snap"
+            k8s_client.create_custom_object.assert_called_once()
+    finally:
+        service.close()
 
 
 def test_create_snapshot_returns_501_when_runtime_is_not_supported(

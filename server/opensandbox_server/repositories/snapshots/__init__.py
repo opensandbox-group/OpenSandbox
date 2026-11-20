@@ -14,10 +14,11 @@
 
 """Snapshot persistence backends."""
 
-from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
+from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository, close_snapshot_repositories
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 
 __all__ = [
     "SQLiteSnapshotRepository",
     "create_snapshot_repository",
+    "close_snapshot_repositories",
 ]

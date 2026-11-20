@@ -7,6 +7,32 @@ description: Python SDK for creating, managing, and interacting with secure Open
 
 A Python SDK for low-level interaction with OpenSandbox. It provides capabilities to create, manage, and interact with secure sandbox environments, including executing shell commands, managing files, and monitoring resources.
 
+## Snapshot types and VM metadata
+
+`Sandbox.create_snapshot()` and `SandboxManager.create_snapshot()` accept the
+optional keyword `snapshot_type="VMSnapshot"` or `snapshot_type="Rootfs"`.
+Omitting it preserves the server's existing default. The synchronous clients
+accept the same keyword.
+
+```python
+snapshot = await sandbox.create_snapshot("before-upgrade", snapshot_type="VMSnapshot")
+snapshot = await manager.get_snapshot(snapshot.id)
+if snapshot.status.state == "Ready":
+    print(snapshot.artifact.uri, snapshot.artifact.digest, snapshot.artifact.size_bytes)
+elif snapshot.status.state == "Failed":
+    print(snapshot.status.error_code, snapshot.status.message)
+```
+
+VM creation returns the accepted `Creating` snapshot after HTTP 202; callers
+poll `get_snapshot` for a terminal state. Snapshot responses expose
+`snapshot_type`, `artifact`, `runtime_fingerprint`, `runtime_class_name`, and
+`status.error_code`. Legacy responses that omit `snapshotType` are represented
+as `Rootfs`, with no artifact. Unknown error codes remain available as strings.
+
+These SDK fields do not enable server VM feature gates or prove real checkpoint
+support. See [VM snapshot implementation status](/guides/vm-snapshot) before
+using this experimental path.
+
 ## Installation
 
 ### pip
