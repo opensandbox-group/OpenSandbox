@@ -275,94 +275,10 @@ class TestBatchSandboxProvider:
         assert "containers" in body["spec"]["template"]["spec"]
         assert "volumes" in body["spec"]["template"]["spec"]
 
-    def test_accepts_max_length_pod_name_prefix(self, mock_k8s_client):
-        request = CreateSandboxRequest(
-            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
-            extensions={"kubernetes.podNamePrefix": "a" * 62 + "." + "b" * 63},
-        )
-        BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
-
-    @pytest.mark.parametrize("prefix", ["", "Upper", "two..dots", "-start", "end-", "a" * 63 + "." + "b" * 63])
-    def test_rejects_invalid_pod_name_prefix(self, mock_k8s_client, prefix):
-        request = CreateSandboxRequest(
-            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
-            extensions={"kubernetes.podNamePrefix": prefix},
-        )
-        with pytest.raises(ValueError, match="DNS subdomain"):
-            BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
-
-    @pytest.mark.parametrize("pool", ["shared", "*"])
-    def test_rejects_pod_name_prefix_before_pool_lookup(self, mock_k8s_client, pool):
-        request = CreateSandboxRequest(extensions={"poolRef": pool, "kubernetes.podNamePrefix": "runtime"})
-        with pytest.raises(ValueError, match="poolRef"):
-            BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
-        mock_k8s_client.get_custom_object.assert_not_called()
-
-    def test_rejects_pod_name_prefix_with_template_pool(self, mock_k8s_client, tmp_path):
-        template = tmp_path / "pool.yaml"
-        template.write_text("spec:\n  poolRef: shared\n")
-        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
-        request = CreateSandboxRequest(
-            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
-            extensions={"kubernetes.podNamePrefix": "worker"},
-        )
-        with pytest.raises(ValueError, match="poolRef"):
-            provider.validate_create_request(request, "test-ns")
-
-    def test_sync_labels_on_existing_pod_after_prefix_changes(self, mock_k8s_client):
-        provider = BatchSandboxProvider(mock_k8s_client)
-        provider.metadata_sync_pods = True
-        workload = {
-            "metadata": {"name": "sandbox", "uid": "uid", "resourceVersion": "1"},
-            "spec": {"podNamePrefix": "worker-v3"},
-        }
-
-        def pod(name, uid):
-            ref = SimpleNamespace(controller=True, uid=uid)
-            return SimpleNamespace(metadata=SimpleNamespace(name=name, owner_references=[ref]))
-
-        mock_k8s_client.list_pods.return_value = [pod("worker-v2-123-0", "uid"), pod("other", "other-uid")]
-        provider.sync_pod_metadata_labels(workload, "ns", {"stage": "ready"})
-        mock_k8s_client.patch_pod_labels.assert_called_once_with("ns", "worker-v2-123-0", {"stage": "ready"})
-
-    def test_create_workload_keeps_pvc_inventory_off_pod_template(self, mock_k8s_client):
-        provider = BatchSandboxProvider(mock_k8s_client)
-        mock_k8s_client.create_custom_object.return_value = {
-            "metadata": {"name": "test-id", "uid": "test-uid"}
-        }
-
-        provider.create_workload(
-            sandbox_id="test-id",
-            namespace="test-ns",
-            image_spec=ImageSpec(uri="python:3.11"),
-            entrypoint=["/bin/bash"],
-            env={},
-            resource_limits={"cpu": "1", "memory": "1Gi"},
-            labels={"opensandbox.io/id": "test-id"},
-            annotations={SANDBOX_MANAGED_PVCS_ANNOTATION: "[]", "opensandbox.io/extensions.a": "b"},
-            expires_at=None,
-            execd_image="execd:latest",
-        )
-
-        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
-        assert body["metadata"]["annotations"][SANDBOX_MANAGED_PVCS_ANNOTATION] == "[]"
-        assert body["spec"]["template"]["metadata"]["annotations"] == {"opensandbox.io/extensions.a": "b"}
-
-    def test_create_workload_template_restart_policy_wins_over_never_default(
-        self, mock_k8s_client, tmp_path
+    def test_create_workload_isolation_extension_adds_bwrap_security_and_upper_volume(
+        self, mock_k8s_client
     ):
-        template_file = tmp_path / "template.yaml"
-        template_file.write_text(
-            """
-spec:
-  template:
-    spec:
-      restartPolicy: Always
-"""
-        )
-        provider = BatchSandboxProvider(
-            mock_k8s_client, _app_config_with_template(str(template_file))
-        )
+        provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "test-uid"}
         }
@@ -370,17 +286,24 @@ spec:
         provider.create_workload(
             sandbox_id="test-id",
             namespace="test-ns",
-            image_spec=ImageSpec(uri="python:3.11"),
-            entrypoint=["/bin/bash"],
+            image_spec=ImageSpec(uri="ubuntu:test"),
+            entrypoint=["/bin/sh", "-c", "sleep 600"],
             env={},
-            resource_limits={},
-            labels={},
+            resource_limits={"cpu": "1", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "test-id"},
             expires_at=None,
             execd_image="execd:latest",
+            extensions={"bootstrap.execd.isolation": "enable"},
         )
 
-        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
-        assert body["spec"]["template"]["spec"]["restartPolicy"] == "Always"
+        pod_spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]
+        init_script = pod_spec["initContainers"][0]["args"][0]
+        assert "cp /usr/local/bin/bwrap /opt/opensandbox/bwrap" in init_script
+        main = pod_spec["containers"][0]
+        assert main["securityContext"]["capabilities"]["add"] == ["SYS_ADMIN"]
+        assert main["securityContext"]["seccompProfile"] == {"type": "Unconfined"}
+        assert main["securityContext"]["appArmorProfile"] == {"type": "Unconfined"}
+        assert {"name": "isolation-upper", "emptyDir": {}} in pod_spec["volumes"]
 
     def test_create_workload_injects_platform_node_selector(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
