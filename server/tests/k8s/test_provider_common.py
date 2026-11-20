@@ -16,7 +16,11 @@ import pytest
 from fastapi import HTTPException
 
 from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.api.schema import ImageSpec
 from opensandbox_server.services.k8s.provider_common import (
+    _build_execd_init_container,
+    _build_main_container,
+    _container_to_dict,
     _translate_resource_limits_for_k8s,
     _workload_platform_constraint_scope,
 )
@@ -134,3 +138,59 @@ def test_platform_constraint_scope_pod_template_key_alias():
         workload, "podTemplate", _analyzer
     )
     assert has_platform is True
+
+
+# ---------------------------------------------------------------------------
+# OSEP-0013 bwrap injection and opt-in security context
+# ---------------------------------------------------------------------------
+
+def test_execd_init_container_copies_bwrap_to_shared_volume():
+    container = _build_execd_init_container("execd:test", None)
+    script = container.args[0]
+    assert "cp /usr/local/bin/bwrap /opt/opensandbox/bwrap" in script
+    assert "chmod +x /opt/opensandbox/bwrap" in script
+
+
+def test_isolation_opt_in_serializes_security_context_and_upper_mount():
+    container = _build_main_container(
+        image_spec=ImageSpec(uri="ubuntu:test"),
+        entrypoint=["sleep", "600"],
+        env={},
+        resource_limits={"cpu": "1", "memory": "512Mi"},
+        isolation_enabled=True,
+    )
+    manifest = _container_to_dict(container)
+    security_context = manifest["securityContext"]
+    assert security_context["capabilities"]["add"] == ["SYS_ADMIN"]
+    assert security_context["seccompProfile"] == {"type": "Unconfined"}
+    assert security_context["appArmorProfile"] == {"type": "Unconfined"}
+    assert manifest["volumeMounts"][-1] == {
+        "name": "isolation-upper",
+        "mountPath": "/var/lib/execd/isolation",
+    }
+
+
+def test_isolation_opt_in_preserves_network_policy_capabilities():
+    container = _build_main_container(
+        image_spec=ImageSpec(uri="ubuntu:test"),
+        entrypoint=["sleep", "600"],
+        env={},
+        resource_limits={"cpu": "1", "memory": "512Mi"},
+        has_network_policy=True,
+        isolation_enabled=True,
+    )
+    security_context = _container_to_dict(container)["securityContext"]
+    assert "NET_ADMIN" in security_context["capabilities"]["drop"]
+    assert "SYS_ADMIN" in security_context["capabilities"]["add"]
+
+
+def test_isolation_disabled_does_not_add_privileges_or_upper_mount():
+    container = _build_main_container(
+        image_spec=ImageSpec(uri="ubuntu:test"),
+        entrypoint=["sleep", "600"],
+        env={},
+        resource_limits={"cpu": "1", "memory": "512Mi"},
+    )
+    manifest = _container_to_dict(container)
+    assert "securityContext" not in manifest
+    assert all(mount["name"] != "isolation-upper" for mount in manifest["volumeMounts"])

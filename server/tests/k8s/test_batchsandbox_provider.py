@@ -175,6 +175,36 @@ class TestBatchSandboxProvider:
         assert "containers" in body["spec"]["template"]["spec"]
         assert "volumes" in body["spec"]["template"]["spec"]
 
+    def test_create_workload_isolation_extension_adds_bwrap_security_and_upper_volume(
+        self, mock_k8s_client
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="ubuntu:test"),
+            entrypoint=["/bin/sh", "-c", "sleep 600"],
+            env={},
+            resource_limits={"cpu": "1", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "test-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+            extensions={"bootstrap.execd.isolation": "enable"},
+        )
+
+        pod_spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]
+        init_script = pod_spec["initContainers"][0]["args"][0]
+        assert "cp /usr/local/bin/bwrap /opt/opensandbox/bwrap" in init_script
+        main = pod_spec["containers"][0]
+        assert main["securityContext"]["capabilities"]["add"] == ["SYS_ADMIN"]
+        assert main["securityContext"]["seccompProfile"] == {"type": "Unconfined"}
+        assert main["securityContext"]["appArmorProfile"] == {"type": "Unconfined"}
+        assert {"name": "isolation-upper", "emptyDir": {}} in pod_spec["volumes"]
+
     def test_create_workload_injects_platform_node_selector(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
