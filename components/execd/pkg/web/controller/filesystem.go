@@ -62,6 +62,12 @@ func (c *FilesystemController) handleFileError(err error) {
 }
 
 func (c *FilesystemController) GetFilesInfo() {
+	// literal=true keeps the path exactly as written (no "$VAR" or "~"
+	// expansion); follow=true resolves symlinks to their target the same way
+	// /files/download opens them.
+	literal := c.ctx.Query("literal") == "true"
+	follow := c.ctx.Query("follow") == "true"
+
 	paths := c.ctx.QueryArray("path")
 	if len(paths) == 0 {
 		c.RespondSuccess(make(map[string]model.FileInfo))
@@ -74,7 +80,7 @@ func (c *FilesystemController) GetFilesInfo() {
 			c.handleFileError(err)
 			return
 		}
-		fileInfo, err := GetFileInfo(filePath)
+		fileInfo, err := GetFileInfo(filePath, literal, follow)
 		if err != nil {
 			c.handleFileError(err)
 			return
