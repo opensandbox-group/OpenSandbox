@@ -277,13 +277,4 @@ obj/
 
 .qoder/
 
-# Local scratch: validation runs, test databases, session tooling
-.tmp-*/
-pytest-of-PC/
-server/local-test.db
-server/osep-focused-config.toml
-server/osep-focused.db
-*.local.db
-
-# CodeGraph local index (large binary database)
 .codegraph/
