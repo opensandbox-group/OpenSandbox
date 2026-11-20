@@ -288,7 +288,7 @@ OpenSandbox checkpoint-agent 现在按两类 ID 工作：Pod sandbox ID 只用�
 
 在 221 上使用临时的无共享文件 Firecracker 配置和独立 `ctr` 任务完成真实探针：先手工暂停 workload，再通过 runtime/v2 TTRPC checkpoint，耗时约 51.06 秒；源进程的内存 nonce 保持不变，计数器从 3 增长到 6，磁盘日志与计数器一致。删除源任务后，使用 containerd 既有 `Create` + `RestoreFromPath` 恢复独立任务，Create 约 4.60 秒；恢复任务 nonce 相同，计数器继续增长，日志一致。该恢复对象是独立 containerd task，不是 Kubernetes Pod，不能替代标准 Pod restore/execd 验收。
 
-同一快照目录进一步完成确定性 tar.gz 归档和校验解包：归档约 24.75 秒，产物 `134246012` bytes，digest 为 `sha256:28ba2319cc3f4e99f54c25e28a932ac35a4a7d1d3cf659197b8f48e2e5ccb238`；校验解包约 39.11 秒。完整证据见 `D:\BoCloud\Sand_box\opensandbox\.claude\worktrees\osep-0015-vm-snapshot\.tmp-osep0015\verification-20261117\final-regression-20261117-lifecycle.json`。
+同一快照目录进一步完成确定性 tar.gz 归档和校验解包：归档约 24.75 秒，产物 `134246012` bytes，digest 为 `sha256:28ba2319cc3f4e99f54c25e28a932ac35a4a7d1d3cf659197b8f48e2e5ccb238`；校验解包约 39.11 秒。完整证据见 `<repo>/.tmp-osep0015/verification-20261117/final-regression-20261117-lifecycle.json`。
 
 本地回归：Kubernetes agent/API/验收测试通过；`go vet ./internal/checkpoint-agent`、Kubernetes 全仓编译检查、Server `1574 passed, 1 skipped, 28 warnings`、Ruff、Python SDK 测试、docs build、`git diff --check` 均通过。docs build 保留既有 chunk-size warning。新增的 Make 目标 `test-vm-acceptance-report` 对缺失或 BLOCKED live 证据 fail-closed。
 

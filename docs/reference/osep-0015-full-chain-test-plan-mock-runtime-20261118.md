@@ -332,9 +332,8 @@ Mock CRI 只模拟 kubelet/CRI 对标准 Pod 的执行结果：
     kubernetes/test/vm_snapshot/mock_full_chain_test.go
     .tmp-osep0015/mock-full-chain/<run-id>/*
 
-执行报告写入 Obsidian：
+执行报告写入内部知识库（示例路径，按团队约定替换）：
 
-    C:\Users\PC\Documents\Obsidian Vault\BoCloud\OpenSandBox\05-OSEP-0015\
-    11-Mock底座完整链路验收-YYYY-MM-DD.md
+    <内部知识库>/05-OSEP-0015/11-Mock底座完整链路验收-YYYY-MM-DD.md
 
 报告必须列出通过项、失败项、阻塞项、未执行项，以及 Mock 与真实数据面之间的证据边界。

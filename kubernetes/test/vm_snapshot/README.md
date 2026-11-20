@@ -19,7 +19,7 @@ binding offline, using Python with the `protobuf` package (the Server virtual
 environment includes it):
 
 ```powershell
-.\server\.venv\Scripts\python.exe kubernetes\test\vm_snapshot\protocol_preflight.py D:\BoCloud\Sand_box\containerd\api\services\tasks\v1\tasks.pb.go
+.\server\.venv\Scripts\python.exe kubernetes\test\vm_snapshot\protocol_preflight.py <containerd-checkout>\api\services\tasks\v1\tasks.pb.go
 ```
 
 The known broken binding returns `INCOMPATIBLE` and exit code 1. `COHERENT`
