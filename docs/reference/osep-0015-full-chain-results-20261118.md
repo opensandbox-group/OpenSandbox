@@ -8,7 +8,7 @@ description: 在不依赖 T2、containerd、Kata 和 Firecracker 真实快照数
 - 测试日期：2026-11-18
 - 测试范围：OpenSandbox 上层完整链路
 - 底层策略：使用隔离运行时适配、隔离制品发布器和 fake Kubernetes client 绕过当前真实 T2/CRI 阻塞
-- 代码工作区：`D:/BoCloud/Sand_box/opensandbox/.claude/worktrees/osep-0015-vm-snapshot`
+- 代码工作区：`<repo>`（本仓库检出目录）
 - 本轮没有修改 `containerd/`、`kata-containers/`、Firecracker 或 GPU webhook/controller，没有重启共享 containerd，也没有操作业务 Pod。
 
 ## 结论
@@ -65,15 +65,15 @@ description: 在不依赖 T2、containerd、Kata 和 Firecracker 真实快照数
 
 ## 证据目录
 
-- Go 证据：`D:/BoCloud/Sand_box/opensandbox/.claude/worktrees/osep-0015-vm-snapshot/kubernetes/.tmp-osep0015/rerun-20261118/`
-- Server 证据：`D:/BoCloud/Sand_box/opensandbox/.claude/worktrees/osep-0015-vm-snapshot/server/.tmp-osep0015/rerun-20261118/`
+- Go 证据：`<repo>/kubernetes/.tmp-osep0015/rerun-20261118/`
+- Server 证据：`<repo>/server/.tmp-osep0015/rerun-20261118/`
 - 完整链路测试源码：`kubernetes/internal/controller` 测试目录
 - 测试方案：本轮测试方案文档
 
 ## 复现命令
 
 ```powershell
-cd D:/BoCloud/Sand_box/opensandbox/.claude/worktrees/osep-0015-vm-snapshot/kubernetes
+cd <repo>/kubernetes
 go test ./internal/controller -run 'Snapshot|Restore' -count=1 -v
 go test ./internal/checkpoint-agent ./cmd/checkpoint-agent -count=1
 go test ./internal/controller -run 'Snapshot|Restore' -count=1
