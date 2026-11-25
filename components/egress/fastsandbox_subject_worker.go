@@ -105,6 +105,7 @@ type fastSandboxSubjectIntent struct {
 type fastSandboxSubjectSnapshot struct {
 	hasHTTPBinding             bool
 	payload                    []byte
+	vaultTag                   string // local Store commit; exchange endpoints are absent from the wire digest
 	digest                     [sha256.Size]byte
 	seq                        uint64
 	vaultRevision, policyEpoch int64
@@ -112,6 +113,7 @@ type fastSandboxSubjectSnapshot struct {
 
 type fastSandboxSubjectACK struct {
 	identity            revision.Identity
+	vaultTag            string
 	fence               subject.Fencing
 	controlEpoch        string
 	digest              [sha256.Size]byte
@@ -157,12 +159,16 @@ func (s *fastSandboxPolicyServer) subjectSnapshotAcknowledgedLocked(subj subject
 	if d == nil {
 		return true
 	}
-	if !s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || d.current == nil || d.snapshots[subj] == nil {
+	snapshot := d.snapshots[subj]
+	if !s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || d.current == nil || snapshot == nil {
 		return false
 	}
 	ack, ok := d.acked[subj]
 	registration := d.registrations[subj]
-	return ok && registration != 0 && ack.registration == registration && ack.authorityGeneration == d.authorityGenerations[subj] && ack.fence.Matches(fence) && ack.controlEpoch == d.current.handoff.ControlGeneration && ack.digest == d.snapshots[subj].digest
+	return ok && registration != 0 && ack.registration == registration &&
+		ack.authorityGeneration == d.authorityGenerations[subj] && ack.fence.Matches(fence) &&
+		ack.controlEpoch == d.current.handoff.ControlGeneration &&
+		ack.digest == snapshot.digest && ack.vaultTag == snapshot.vaultTag
 }
 
 func (s *fastSandboxPolicyServer) startSubjectDrain() {
@@ -393,9 +399,10 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 		return fastSandboxSubjectIntent{}
 	}
 	var snapshot credentialvault.ActiveSnapshot
+	var vaultTag string
 	var err error
 	if entry, ok := s.vaults[subj]; ok && entry.store != nil {
-		snapshot, err = entry.store.ActiveSnapshot()
+		snapshot, vaultTag, _, err = entry.store.ActiveSnapshotIfChanged(context.Background(), "")
 	}
 	if err != nil && !errors.Is(err, credentialvault.ErrNotFound) {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
@@ -415,7 +422,14 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 		return fastSandboxSubjectIntent{}
 	}
 	d.nextSnapshotSeq++
-	frozen := &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), seq: d.nextSnapshotSeq, vaultRevision: snapshot.Revision, policyEpoch: policyEpoch}
+	frozen := &fastSandboxSubjectSnapshot{
+		payload:       payload,
+		vaultTag:      vaultTag,
+		digest:        sha256.Sum256(payload),
+		seq:           d.nextSnapshotSeq,
+		vaultRevision: snapshot.Revision,
+		policyEpoch:   policyEpoch,
+	}
 	for _, binding := range snapshot.Bindings {
 		if slices.Contains(binding.Match.Schemes, "http") {
 			frozen.hasHTTPBinding = true
@@ -1018,7 +1032,16 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				// coordinator-local one returned by Apply after a rebind.
 				wire := candidate
 				wire.DecisionEpoch += installer.transport.base
-				ack := fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, snapshotSeq: intent.snapshot.seq, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				ack := fastSandboxSubjectACK{
+					identity:            wire,
+					vaultTag:            intent.snapshot.vaultTag,
+					fence:               intent.fence,
+					controlEpoch:        epoch.handoff.ControlGeneration,
+					digest:              intent.snapshot.digest,
+					snapshotSeq:         intent.snapshot.seq,
+					registration:        intent.registration,
+					authorityGeneration: intent.authorityGeneration,
+				}
 				if intent.snapshot.vaultRevision == 0 {
 					ack.emptySnapshot = intent.snapshot
 				}
