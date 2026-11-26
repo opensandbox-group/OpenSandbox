@@ -116,8 +116,19 @@ func BuildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandbox
 	template.Spec.NodeSelector["kubernetes.io/hostname"] = sourceNode
 	template.Spec.Containers[0].Image = snapshot.Status.RestoreImageRef
 	template.Spec.Containers[0].ImagePullPolicy = corev1.PullNever
+	// The restored container runs the checkpointed process: the checkpoint image
+	// carries no OCI image config, so containerd cannot derive a command from it.
+	// Replay the recorded command line so the rebuilt container spec matches the
+	// checkpointed workload; without it containerd fails with "no command
+	// specified" before the restored guest workload can start.
 	template.Spec.Containers[0].Command = nil
 	template.Spec.Containers[0].Args = nil
+	if args := snapshot.Status.WorkloadProcessArgs; len(args) > 0 {
+		template.Spec.Containers[0].Command = []string{args[0]}
+		if len(args) > 1 {
+			template.Spec.Containers[0].Args = append([]string(nil), args[1:]...)
+		}
+	}
 	return template, nil
 }
 

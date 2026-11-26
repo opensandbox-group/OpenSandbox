@@ -138,14 +138,18 @@ func LoadRestoreSourceFromConfigDump(path string) (RestoreSource, error) {
 }
 
 func BuildRestoreManifest(ctx context.Context, in RestoreManifestInput) (RestoreManifest, []byte, string, error) {
+	return buildRestoreManifest(ctx, in, nil)
+}
+
+func buildRestoreManifest(ctx context.Context, in RestoreManifestInput, beginStage func(string) func(error)) (RestoreManifest, []byte, string, error) {
 	if err := contextError(ctx); err != nil {
 		return RestoreManifest{}, nil, "", err
 	}
-	memory, err := restoreObject(ctx, "memory", in.MemoryPath)
+	memory, err := manifestRestoreObject(ctx, "memory", in.MemoryPath, beginStage)
 	if err != nil {
 		return RestoreManifest{}, nil, "", err
 	}
-	state, err := restoreObject(ctx, "state", in.StatePath)
+	state, err := manifestRestoreObject(ctx, "state", in.StatePath, beginStage)
 	if err != nil {
 		return RestoreManifest{}, nil, "", err
 	}
@@ -184,6 +188,16 @@ func stageRestoreArtifacts(ctx context.Context, root, sourceDir string, in Resto
 	manifest, raw, digest, err := BuildRestoreManifest(ctx, in)
 	if err != nil {
 		return "", nil, err
+	}
+	return stagePreparedRestoreArtifacts(ctx, root, sourceDir, in, manifest, raw, digest, publication)
+}
+
+// The caller has already built the manifest and, for a journaled publication,
+// persisted its digest. Still revalidate the complete source inventory and
+// verify each copied object before exposing the digest-addressed files.
+func stagePreparedRestoreArtifacts(ctx context.Context, root, sourceDir string, in RestoreManifestInput, manifest RestoreManifest, raw []byte, digest string, publication *PublicationRecord) (string, []byte, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", nil, errors.New("restore artifact root is required")
 	}
 	if publication != nil {
 		if publication.ManifestDigest != digest || len(publication.Files) == 0 {
@@ -383,6 +397,16 @@ func verifyRestoreObjects(ctx context.Context, directory string, objects []Resto
 		}
 	}
 	return nil
+}
+
+func manifestRestoreObject(ctx context.Context, name, path string, beginStage func(string) func(error)) (RestoreObject, error) {
+	if beginStage == nil {
+		return restoreObject(ctx, name, path)
+	}
+	finish := beginStage("manifest_" + name + "_hash")
+	object, err := restoreObject(ctx, name, path)
+	finish(err)
+	return object, err
 }
 
 func restoreObject(ctx context.Context, name, path string) (RestoreObject, error) {

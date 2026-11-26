@@ -79,7 +79,7 @@ func warmPublicationFixtureWithSource(t *testing.T, runtimeConfig PublicationRun
 	}
 	snapshot, pod := claimFixture()
 	snapshot.Spec.RuntimeClassName = "kata-fc-restore-canary"
-	snapshot.Annotations = map[string]string{ClaimAgentAnnotation: "publisher", ClaimNodeAnnotation: "node-221", ClaimOperationAnnotation: "checkpoint-a", ClaimSourcePodAnnotation: snapshot.Status.SourcePodName, ClaimSourceUIDAnnotation: snapshot.Status.SourcePodUID, ClaimSourceTaskAnnotation: "workload-1"}
+	snapshot.Annotations = map[string]string{ClaimAgentAnnotation: "publisher", ClaimNodeAnnotation: "node-221", ClaimOperationAnnotation: fmt.Sprintf("%s-%d", snapshot.UID, snapshot.Generation), ClaimSourcePodAnnotation: snapshot.Status.SourcePodName, ClaimSourceUIDAnnotation: snapshot.Status.SourcePodUID, ClaimSourceTaskAnnotation: "workload-1"}
 	root := t.TempDir()
 	store := NewOCIFileArtifactStore(filepath.Join(root, "store"))
 	service := &adoptionLeases{namespace: runtimeNamespace, items: map[string]*leaseEvidenceService{}}
@@ -107,7 +107,7 @@ func warmPublicationFixtureWithSource(t *testing.T, runtimeConfig PublicationRun
 	}
 	archive, err := store.Publish(ctx, string(snapshot.UID), source)
 	require.NoError(t, err)
-	oci, err := store.PublishOCI(ctx, string(snapshot.UID), source, "io.containerd.kata.v2")
+	oci, err := store.PublishOCI(ctx, string(snapshot.UID), warmImageRef(record.Owner.Identity), source, "io.containerd.kata.v2")
 	require.NoError(t, err)
 	input := validRestoreManifestInput(source)
 	// The logical restore template is a runtime-owned template identifier;

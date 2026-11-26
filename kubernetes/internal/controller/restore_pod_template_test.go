@@ -32,6 +32,46 @@ func TestBuildRestorePodTemplateUsesTrustedManifestAndImage(t *testing.T) {
 	}
 }
 
+func TestBuildRestorePodTemplateReplaysCheckpointedProcessArgs(t *testing.T) {
+	runtimeClass := "kata-fc-restore-canary"
+	bs := &sandboxv1alpha1.BatchSandbox{Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{RuntimeClassName: &runtimeClass, Containers: []corev1.Container{{Name: "sandbox", Image: "old", Command: []string{"stale"}, Args: []string{"stale-arg"}}}}}}}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{Status: sandboxv1alpha1.SandboxSnapshotStatus{
+		RestoreManifestDigest: "sha256:" + repeatedRestoreHex,
+		RestoreImageRef:       "osb-vm-snap/snap-1",
+		SourceNodeName:        "node-221",
+		WorkloadProcessArgs:   []string{"/opt/opensandbox/bootstrap.sh", "/opt/opensandbox/continuity-canary"},
+	}}
+	got, err := BuildRestorePodTemplate(bs, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	container := got.Spec.Containers[0]
+	if len(container.Command) != 1 || container.Command[0] != "/opt/opensandbox/bootstrap.sh" {
+		t.Fatalf("restore command = %#v, want the checkpointed entrypoint", container.Command)
+	}
+	if len(container.Args) != 1 || container.Args[0] != "/opt/opensandbox/continuity-canary" {
+		t.Fatalf("restore args = %#v, want the checkpointed arguments", container.Args)
+	}
+	// The template must not alias the snapshot status slice.
+	container.Args[0] = "mutated"
+	if snapshot.Status.WorkloadProcessArgs[1] != "/opt/opensandbox/continuity-canary" {
+		t.Fatal("restore template aliases checkpointed process args")
+	}
+}
+
+func TestBuildRestorePodTemplateOmitsCommandWithoutCheckpointedArgs(t *testing.T) {
+	runtimeClass := "kata-fc-restore-canary"
+	bs := &sandboxv1alpha1.BatchSandbox{Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{RuntimeClassName: &runtimeClass, Containers: []corev1.Container{{Name: "sandbox", Image: "old", Command: []string{"stale"}}}}}}}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{Status: sandboxv1alpha1.SandboxSnapshotStatus{RestoreManifestDigest: "sha256:" + repeatedRestoreHex, RestoreImageRef: "osb-vm-snap/snap-1", SourceNodeName: "node-221"}}
+	got, err := BuildRestorePodTemplate(bs, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Spec.Containers[0].Command) != 0 || len(got.Spec.Containers[0].Args) != 0 {
+		t.Fatalf("restore template invented a command: %#v", got.Spec.Containers[0])
+	}
+}
+
 func TestBuildRestorePodTemplateRejectsIncompleteSnapshot(t *testing.T) {
 	bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "restore"}, Spec: sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox"}}}}}}
 	if _, err := BuildRestorePodTemplate(bs, &sandboxv1alpha1.SandboxSnapshot{}); err == nil {

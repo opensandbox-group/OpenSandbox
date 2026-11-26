@@ -223,6 +223,7 @@ func TestAgentSealsPublicationBindingsBeforeRuntimeImportAndResolver(t *testing.
 			journal := PublicationJournal{RootDir: filepath.Join(root, "scratch", ".publications")}
 			identity := OperationIdentity{CRUID: "snapshot-uid", Generation: 1, Operation: OperationCheckpoint, OperationID: "snapshot-uid-1"}
 			imported := false
+			const wantImage = "docker.io/osb-vm-snap/snapshot-uid:latest"
 			a := &Agent{Client: c, NodeName: "node-221", AgentPodUID: "agent-221", ScratchDir: filepath.Join(root, "scratch"),
 				ArtifactStore: NewOCIFileArtifactStore(filepath.Join(root, "store")), RestoreArtifactRoot: filepath.Join(root, "resolver"),
 				RuntimeFingerprint: validTestFingerprint, TrustedRestoreManifestInput: true,
@@ -241,8 +242,11 @@ func TestAgentSealsPublicationBindingsBeforeRuntimeImportAndResolver(t *testing.
 					}
 					return validRestoreManifestInput(checkpoint), nil
 				},
-				OCIImporter: &ContainerdOCIImporter{Namespace: "k8s.io", Runner: func(context.Context, string, ...string) ([]byte, error) {
+				OCIImporter: &ContainerdOCIImporter{Namespace: "k8s.io", Runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 					imported = true
+					if len(args) < 2 || args[len(args)-2] != wantImage {
+						t.Errorf("import arguments %q do not publish %q", args, wantImage)
+					}
 					record, err := journal.Load(context.Background(), identity)
 					if err != nil || len(record.Files) != len(files) || record.Archive == nil || record.OCI == nil {
 						t.Errorf("runtime import started without sealed bindings: %v", err)
@@ -253,13 +257,17 @@ func TestAgentSealsPublicationBindingsBeforeRuntimeImportAndResolver(t *testing.
 					return nil, nil
 				}},
 			}
-			if err := a.ProcessSnapshot(context.Background(), snapshot); err != nil {
+			ctx, output := warmTimingContext()
+			if err := a.ProcessSnapshot(ctx, snapshot); err != nil {
 				t.Fatal(err)
 			}
 			if !imported {
 				t.Fatal("runtime import not exercised")
 			}
 			got := loadClaimSnapshot(t, c)
+			if mode == "success" {
+				assertCheckpointPublishTiming(t, output, got, mode)
+			}
 			if mode != "success" {
 				if got.Status.Phase != "Failed" {
 					t.Fatalf("unsafe/failed publication became %s", got.Status.Phase)
@@ -272,6 +280,9 @@ func TestAgentSealsPublicationBindingsBeforeRuntimeImportAndResolver(t *testing.
 			record, err := journal.Load(context.Background(), identity)
 			if err != nil || record.ManifestDigest == "" || record.ManifestDigest != got.Status.RestoreManifestDigest {
 				t.Fatalf("manifest not journaled: %v", err)
+			}
+			if got.Status.RestoreImageRef != wantImage || record.Owner.ImageRef != wantImage {
+				t.Fatalf("image identity: status=%q journal=%q expected=%q", got.Status.RestoreImageRef, record.Owner.ImageRef, wantImage)
 			}
 			if err := VerifyOCIInventory(context.Background(), *record.OCI, record.Files); err != nil {
 				t.Fatal(err)
@@ -511,6 +522,37 @@ func TestAgentPublicationSurvivesTransportProcessExit(t *testing.T) {
 	for _, path := range []string{foreign, historical} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal("unrelated evidence changed", err)
+		}
+	}
+}
+
+func TestPublicationOwnerAcceptsOnlyExactLegacyImageReference(t *testing.T) {
+	a := &Agent{NodeName: "node-221", ScratchDir: t.TempDir(), OCIImporter: &ContainerdOCIImporter{Namespace: "k8s.io"}}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
+	snapshot.UID = "snapshot-uid"
+	snapshot.Annotations = map[string]string{ClaimNodeAnnotation: a.NodeName}
+	_, intent, err := a.publicationIntent(snapshot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ref   string
+		allow bool
+	}{
+		{"docker.io/osb-vm-snap/snapshot-uid:latest", true},
+		{"osb-vm-snap/snapshot-uid", true},
+		{"osb-vm-snap/snapshot-uid:latest", false},
+		{"osb-vm-snap/another-snapshot", false},
+		{"other.example/osb-vm-snap/snapshot-uid:latest", false},
+	} {
+		owner := intent.Owner
+		owner.ImageRef = tc.ref
+		if got := a.matchesPublicationOwner(owner, intent.Owner); got != tc.allow {
+			t.Errorf("image %q matches=%t, want %t", tc.ref, got, tc.allow)
+		}
+		owner.ImportRuntime.Namespace = "other"
+		if a.matchesPublicationOwner(owner, intent.Owner) {
+			t.Errorf("accepted wrong runtime namespace for %q", tc.ref)
 		}
 	}
 }

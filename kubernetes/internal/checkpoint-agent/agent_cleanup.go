@@ -51,7 +51,11 @@ func (a *Agent) cleanupSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	if store == nil {
 		store = NewFileArtifactStore(a.scratchDir())
 	}
-	journal, intent, err := a.publicationIntent(current, store)
+	capture, err := snapshotForPublicationCleanup(current)
+	if err != nil {
+		return err
+	}
+	journal, intent, err := a.publicationIntent(capture, store)
 	if err != nil {
 		return err
 	}
@@ -59,7 +63,7 @@ func (a *Agent) cleanupSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	if err != nil {
 		return fmt.Errorf("cleanup publication ownership unavailable: %w", err)
 	}
-	if record.Owner != intent.Owner {
+	if !a.matchesPublicationOwner(record.Owner, intent.Owner) {
 		return errors.New("cleanup publication roots or runtime context changed")
 	}
 	artifact := record.Archive

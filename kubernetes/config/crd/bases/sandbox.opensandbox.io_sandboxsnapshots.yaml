@@ -260,6 +260,17 @@ spec:
                 description: SourcePodUID is the immutable UID of the source Pod resolved
                   by Controller.
                 type: string
+              workloadProcessArgs:
+                description: |-
+                  WorkloadProcessArgs is the checkpointed workload process command line. A
+                  restore Pod runs an already checkpointed process, so it cannot resolve a
+                  command from the checkpoint image config; containerd builds the container
+                  spec from the Pod command instead. Carrying the recorded arguments here
+                  keeps the restored container spec identical to the checkpointed process
+                  without inventing one.
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true

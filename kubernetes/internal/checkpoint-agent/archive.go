@@ -133,7 +133,12 @@ func archiveDirectory(ctx context.Context, sourceDir, destination string) (Artif
 	}()
 
 	hashWriter := tmp
-	gz := gzip.NewWriter(hashWriter)
+	// Checkpoint disks are large sparse logical files. Optimize the encoder
+	// for throughput without changing their tar members or digest semantics.
+	gz, err := gzip.NewWriterLevel(hashWriter, gzip.BestSpeed)
+	if err != nil {
+		return ArtifactRef{}, err
+	}
 	// gzip timestamps otherwise make identical checkpoint directories differ.
 	gz.Header.ModTime = time.Unix(0, 0)
 	err = writeCheckpointTar(ctx, sourceDir, gz)
