@@ -40,8 +40,10 @@ from opensandbox_server.repositories.snapshots.postgresql import (
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
     SnapshotRestoreConfig,
+    SnapshotRestoreReference,
     SnapshotState,
     SnapshotStatusRecord,
+    SnapshotType,
 )
 from opensandbox_server.services.snapshot_repository import SnapshotListQuery
 from opensandbox_server.services.snapshot_runtime import SnapshotRuntimeStatus
@@ -140,7 +142,7 @@ def test_postgresql_records_are_shared_across_repository_instances(
         page = second.list(SnapshotListQuery(source_sandbox_id="sbx-001"))
         assert [item.id for item in page.items] == [record.id]
 
-        second.delete(record.id)
+        second.delete(record.id, expected_version=loaded.metadata_version)
         assert first.get(record.id) is None
     finally:
         first.close()
@@ -354,9 +356,12 @@ def test_postgresql_row_timestamps_are_normalized_to_utc() -> None:
             "state": SnapshotState.CREATING.value,
             "reason": None,
             "message": None,
+            "error_code": None,
             "last_transition_at": local_time,
             "created_at": local_time,
             "updated_at": local_time,
+            "metadata_uid": "uid-1",
+            "metadata_revision": 1,
         }
     )
 
@@ -365,3 +370,128 @@ def test_postgresql_row_timestamps_are_normalized_to_utc() -> None:
     assert record.created_at == expected
     assert record.updated_at == expected
     assert record.created_at.tzinfo is timezone.utc
+
+
+def test_postgresql_delete_requires_the_current_metadata_version(
+    postgresql_dsn: str,
+    clean_snapshots: None,
+) -> None:
+    repository = _repository(postgresql_dsn)
+    try:
+        now = datetime.now(timezone.utc)
+        stored = repository.create(_record("snap-cas-delete", "sbx-001", now))
+        assert stored.metadata_version is not None
+
+        current = repository.get(stored.id)
+        assert current is not None
+        stale = repository.update_if_state(
+            _record(stored.id, "sbx-001", now, SnapshotState.READY), SnapshotState.CREATING
+        )
+        assert stale is True
+
+        refreshed = repository.get(stored.id)
+        assert refreshed is not None
+        assert refreshed.metadata_version != current.metadata_version
+        # The version handed out before the transition no longer applies.
+        assert repository.delete(
+            stored.id, expected_version=current.metadata_version
+        ) is False
+        assert repository.get(stored.id) is not None
+
+        assert repository.delete(
+            stored.id, expected_version=refreshed.metadata_version
+        ) is True
+        assert repository.get(stored.id) is None
+    finally:
+        repository.close()
+
+
+def test_postgresql_delete_rejects_a_missing_version(
+    postgresql_dsn: str,
+    clean_snapshots: None,
+) -> None:
+    repository = _repository(postgresql_dsn)
+    try:
+        now = datetime.now(timezone.utc)
+        stored = repository.create(_record("snap-no-version", "sbx-001", now))
+        with pytest.raises(ValueError):
+            repository.delete(stored.id, expected_version=None)
+        assert repository.get(stored.id) is not None
+    finally:
+        repository.close()
+
+
+def test_postgresql_restore_references_round_trip(
+    postgresql_dsn: str,
+    clean_snapshots: None,
+) -> None:
+    repository = _repository(postgresql_dsn)
+    try:
+        now = datetime.now(timezone.utc)
+        ready = repository.create(_record("snap-reference", "sbx-001", now, SnapshotState.READY))
+        reference = SnapshotRestoreReference(sandbox_id="sbx-restore", acquired_at=now)
+
+        acquired = repository.acquire_restore_reference(ready.id, reference)
+        assert acquired is not None
+        assert [item.sandbox_id for item in acquired.active_restore_references] == ["sbx-restore"]
+        # The reference is durable, and a second acquire is idempotent.
+        reloaded = repository.get(ready.id)
+        assert reloaded is not None
+        assert [item.sandbox_id for item in reloaded.active_restore_references] == ["sbx-restore"]
+        again = repository.acquire_restore_reference(ready.id, reference)
+        assert again is not None
+        assert again.metadata_version == reloaded.metadata_version
+
+        # A snapshot with a live restore reference cannot be deleted.
+        assert repository.delete(
+            ready.id, expected_version=again.metadata_version
+        ) is False
+
+        released = repository.release_restore_reference(ready.id, "sbx-restore")
+        assert released is not None
+        assert released.active_restore_references == ()
+        assert repository.delete(
+            ready.id, expected_version=released.metadata_version
+        ) is True
+    finally:
+        repository.close()
+
+
+def test_postgresql_acquire_restore_reference_requires_ready_state(
+    postgresql_dsn: str,
+    clean_snapshots: None,
+) -> None:
+    repository = _repository(postgresql_dsn)
+    try:
+        now = datetime.now(timezone.utc)
+        creating = repository.create(_record("snap-not-ready", "sbx-001", now))
+        reference = SnapshotRestoreReference(sandbox_id="sbx-restore", acquired_at=now)
+        assert repository.acquire_restore_reference(creating.id, reference) is None
+        assert repository.acquire_restore_reference("snap-missing", reference) is None
+    finally:
+        repository.close()
+
+
+def test_postgresql_vm_snapshot_fields_round_trip(
+    postgresql_dsn: str,
+    clean_snapshots: None,
+) -> None:
+    repository = _repository(postgresql_dsn)
+    try:
+        now = datetime.now(timezone.utc)
+        record = _record("snap-vm", "sbx-001", now)
+        record.snapshot_type = SnapshotType.VM_SNAPSHOT
+        record.restore_config = SnapshotRestoreConfig(
+            image=None,
+            team_id="team-test",
+            runtime_uid="uid-1234",
+            runtime_generation=7,
+        )
+        stored = repository.create(record)
+        reloaded = repository.get(stored.id)
+        assert reloaded is not None
+        assert reloaded.snapshot_type is SnapshotType.VM_SNAPSHOT
+        assert reloaded.restore_config.runtime_uid == "uid-1234"
+        assert reloaded.restore_config.runtime_generation == 7
+    finally:
+        repository.close()

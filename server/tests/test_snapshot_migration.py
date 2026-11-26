@@ -89,7 +89,9 @@ def test_sqlite_snapshots_can_be_migrated_and_replayed(
     source.close()
     target = PostgreSQLSnapshotRepository(postgresql_dsn, min_pool_size=0)
     try:
-        target.delete("snap-migrate")
+        existing = target.get("snap-migrate")
+        if existing is not None:
+            target.delete("snap-migrate", expected_version=existing.metadata_version)
     finally:
         target.close()
 

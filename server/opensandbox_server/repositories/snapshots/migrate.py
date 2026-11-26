@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from opensandbox_server.repositories.snapshots.postgresql import migrate_database
 
@@ -51,7 +52,9 @@ _INSERT_SNAPSHOT = """
         message,
         last_transition_at,
         created_at,
-        updated_at
+        updated_at,
+        metadata_uid,
+        metadata_revision
     ) VALUES (
         %(id)s,
         %(source_sandbox_id)s,
@@ -63,7 +66,9 @@ _INSERT_SNAPSHOT = """
         %(message)s,
         %(last_transition_at)s,
         %(created_at)s,
-        %(updated_at)s
+        %(updated_at)s,
+        %(metadata_uid)s,
+        1
     )
     ON CONFLICT (id) DO NOTHING
     RETURNING id
@@ -160,6 +165,8 @@ def _write_postgresql_snapshots(dsn: str, records: list[dict[str, Any]]) -> int:
                 "last_transition_at": _normalize_datetime(record["last_transition_at"]),
                 "created_at": _require_datetime(record["created_at"]),
                 "updated_at": _require_datetime(record["updated_at"]),
+                # Each imported row starts its own compare-and-swap lineage.
+                "metadata_uid": str(uuid4()),
             }
             if conn.execute(_INSERT_SNAPSHOT, params).fetchone() is not None:
                 migrated += 1
