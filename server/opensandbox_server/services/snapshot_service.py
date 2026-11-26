@@ -27,6 +27,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 import logging
 from math import ceil
+from threading import Event, Thread
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -39,7 +40,8 @@ from opensandbox_server.api.schema import (
     Snapshot,
     SnapshotStatus,
 )
-from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
+from opensandbox_server.config import get_config
+from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
 from opensandbox_server.services.constants import SnapshotErrorCodes
 from opensandbox_server.services.snapshot_runtime import (
     NoopSnapshotRuntime,
@@ -176,6 +178,9 @@ class PersistedSnapshotService(SnapshotService):
                 message="Snapshot runtime did not return a final status.",
             )
 
+        if runtime_status.state == SnapshotState.FAILED and runtime_status.reason == "snapshot_runtime_failed":
+            runtime_status = self._inspect_runtime_failure(record, runtime_status)
+
         self._complete_snapshot(record, runtime_status)
 
         # Re-read the record to return the persisted final state with image.
@@ -183,6 +188,19 @@ class PersistedSnapshotService(SnapshotService):
         if final_record is None:
             final_record = record
         return self._to_snapshot_response(final_record)
+
+    def _inspect_runtime_failure(
+        self,
+        record: SnapshotRecord,
+        failure: SnapshotRuntimeStatus,
+    ) -> SnapshotRuntimeStatus:
+        return failure
+
+    def _should_reconcile_late_ready(self, record: SnapshotRecord) -> bool:
+        return record.status.reason == "snapshot_recovery_timeout"
+
+    def _should_delete_without_image(self) -> bool:
+        return False
 
     def list_snapshots(self, request: ListSnapshotsRequest) -> ListSnapshotsResponse:
         pagination = request.pagination or self._default_pagination()
@@ -349,64 +367,165 @@ class PersistedSnapshotService(SnapshotService):
     def _complete_snapshot(self, record: SnapshotRecord, runtime_status) -> None:
         current_record = self._snapshot_repository.get(record.id)
         if current_record is None:
-            self._cleanup_runtime_artifact(record.id, runtime_status.image)
+            self._cleanup_runtime_artifact(
+                record.id,
+                runtime_status.image,
+                team_id=runtime_status.team_id,
+            )
             return
 
-        if current_record.status.state == SnapshotState.DELETING:
-            self._cleanup_runtime_artifact(current_record.id, runtime_status.image)
-            self._snapshot_repository.delete(current_record.id)
-            return
+        if current_record.status.state == SnapshotState.CREATING:
+            updated = self._build_runtime_status_record(current_record, runtime_status)
+            if updated is None:
+                return
 
-        if current_record.status.state != SnapshotState.CREATING:
-            return
+            updated_applied = self._snapshot_repository.update_if_state(
+                updated,
+                SnapshotState.CREATING,
+            )
+            if updated_applied:
+                return
 
-        updated = self._build_runtime_status_record(current_record, runtime_status)
-        if updated is None:
-            return
-
-        updated_applied = self._snapshot_repository.update_if_state(
-            updated,
-            SnapshotState.CREATING,
-        )
-        if not updated_applied:
+            # Recovery or deletion may have won between the first read and the
+            # CAS. Re-read before deciding what to do with a late artifact;
+            # skipping this second read leaks the image carried by this result.
             logger.info(
-                "Snapshot %s was already transitioned before worker completion; skipping update",
+                "Snapshot %s was already transitioned before worker completion; reconciling late result",
                 current_record.id,
             )
+            current_record = self._snapshot_repository.get(record.id)
+            if current_record is None:
+                self._cleanup_runtime_artifact(
+                    record.id,
+                    runtime_status.image,
+                    team_id=runtime_status.team_id,
+                )
+                return
+
+        is_late_ready_after_failure = (
+            current_record.status.state == SnapshotState.FAILED
+            and runtime_status.state == SnapshotState.READY
+            and self._should_reconcile_late_ready(current_record)
+        )
+        if is_late_ready_after_failure:
+            # The runtime produced a real artifact after the local recovery
+            # row timed out. Adopt the result instead of deleting it: deleting
+            # turns a successful backend snapshot into an orphan and loses the
+            # only handle the caller could reuse.
+            updated = self._build_runtime_status_record(current_record, runtime_status)
+            if updated is not None and self._snapshot_repository.update_if_state(
+                updated,
+                SnapshotState.FAILED,
+            ):
+                logger.info(
+                    "Snapshot %s adopted a late Ready result after recovery timeout",
+                    current_record.id,
+                )
+                return
+            # A concurrent writer changed the row. Re-read: another worker may
+            # have adopted the artifact already (READY), or deletion may own it.
+            current_record = self._snapshot_repository.get(record.id)
+            if current_record is None:
+                self._cleanup_runtime_artifact(
+                    record.id,
+                    runtime_status.image,
+                    team_id=runtime_status.team_id,
+                )
+                return
+            if current_record.status.state != SnapshotState.DELETING:
+                return
+
+        if current_record.status.state != SnapshotState.DELETING:
+            return
+
+        current_record = self._preserve_runtime_artifact(current_record, runtime_status)
+        if current_record is None:
+            return
+
+        cleaned = self._cleanup_runtime_artifact(
+            current_record.id,
+            runtime_status.image or current_record.restore_config.image,
+            team_id=current_record.restore_config.team_id or runtime_status.team_id,
+        )
+        if cleaned and current_record.status.state == SnapshotState.DELETING:
+            self._snapshot_repository.delete(current_record.id)
+
+    def _preserve_runtime_artifact(
+        self,
+        record: SnapshotRecord,
+        runtime_status,
+    ) -> SnapshotRecord | None:
+        current = record
+        for _ in range(3):
+            image = runtime_status.image or current.restore_config.image
+            team_id = current.restore_config.team_id or runtime_status.team_id
+            if not image:
+                return current
+            if current.restore_config.image == image and current.restore_config.team_id == team_id:
+                return current
+
+            updated = SnapshotRecord(
+                id=current.id,
+                source_sandbox_id=current.source_sandbox_id,
+                name=current.name,
+                description=current.description,
+                restore_config=SnapshotRestoreConfig(image=image, team_id=team_id),
+                status=current.status,
+                created_at=current.created_at,
+                updated_at=datetime.now(timezone.utc),
+            )
+            if self._snapshot_repository.update_if_state(updated, current.status.state):
+                return updated
+
+            latest = self._snapshot_repository.get(record.id)
+            if latest is None:
+                # Another replica removed the metadata, but this response still
+                # carries the artifact handle and must not skip cleanup.
+                return updated
+            if latest.status.state == SnapshotState.READY:
+                # Another worker adopted the artifact for normal use.
+                return None
+            if latest.status.state not in {SnapshotState.DELETING, SnapshotState.FAILED}:
+                return None
+            current = latest
+
+        return current
 
     def recover_unfinished_snapshots(self) -> None:
+        # Collect the whole non-terminal set before changing any row. Offset
+        # pagination while adopting/deleting shifts later rows into an earlier
+        # page and skips them; transitions after collection cannot skip a row.
+        records = []
+        page = 1
         while True:
             result = self._snapshot_repository.list(
                 SnapshotListQuery(
-                    page=1,
+                    page=page,
                     page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
                     states=[SnapshotState.CREATING.value, SnapshotState.DELETING.value],
                 )
             )
-            if not result.items:
-                return
+            records.extend(result.items)
+            if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
+                break
+            page += 1
 
-            progressed = False
-            for record in result.items:
-                try:
-                    progressed = self._recover_unfinished_snapshot(record) or progressed
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to recover unfinished snapshot %s: %s",
-                        record.id,
-                        exc,
-                        exc_info=True,
-                    )
-                    failed_status = SnapshotRuntimeStatus(
-                        state=SnapshotState.FAILED,
-                        reason="snapshot_recovery_failed",
-                        message=f"Failed to recover unfinished snapshot: {exc}",
-                    )
-                    self._complete_snapshot(record, failed_status)
-                    progressed = True
-
-            if not progressed:
-                return
+        for record in records:
+            try:
+                self._recover_unfinished_snapshot(record)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to recover unfinished snapshot %s: %s",
+                    record.id,
+                    exc,
+                    exc_info=True,
+                )
+                failed_status = SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_recovery_failed",
+                    message=f"Failed to recover unfinished snapshot: {exc}",
+                )
+                self._complete_snapshot(record, failed_status)
 
     def _recover_unfinished_snapshot(self, record: SnapshotRecord) -> bool:
         if record.status.state == SnapshotState.CREATING:
@@ -426,10 +545,10 @@ class PersistedSnapshotService(SnapshotService):
 
         if record.status.state == SnapshotState.DELETING:
             try:
-                self._snapshot_runtime.delete_snapshot(
-                    record.id,
-                    image=record.restore_config.image,
-                )
+                kwargs = {"image": record.restore_config.image}
+                if record.restore_config.team_id:
+                    kwargs["team_id"] = record.restore_config.team_id
+                self._snapshot_runtime.delete_snapshot(record.id, **kwargs)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Failed to recover deleting snapshot %s: %s",
@@ -490,7 +609,10 @@ class PersistedSnapshotService(SnapshotService):
                 source_sandbox_id=record.source_sandbox_id,
                 name=record.name,
                 description=record.description,
-                restore_config=record.restore_config,
+                restore_config=SnapshotRestoreConfig(
+                    image=runtime_status.image or record.restore_config.image,
+                    team_id=runtime_status.team_id or record.restore_config.team_id,
+                ),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.FAILED,
                     reason=runtime_status.reason,
@@ -503,12 +625,21 @@ class PersistedSnapshotService(SnapshotService):
 
         return None
 
-    def _cleanup_runtime_artifact(self, snapshot_id: str, image: str | None) -> None:
-        if not image:
-            return
+    def _cleanup_runtime_artifact(
+        self,
+        snapshot_id: str,
+        image: str | None,
+        *,
+        team_id: str | None = None,
+    ) -> bool:
+        if not image and not self._should_delete_without_image():
+            return True
 
         try:
-            self._snapshot_runtime.delete_snapshot(snapshot_id, image=image)
+            kwargs = {"image": image}
+            if team_id:
+                kwargs["team_id"] = team_id
+            self._snapshot_runtime.delete_snapshot(snapshot_id, **kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Failed to cleanup snapshot artifact for %s: %s",
@@ -516,6 +647,8 @@ class PersistedSnapshotService(SnapshotService):
                 exc,
                 exc_info=True,
             )
+            return False
+        return True
 
     @staticmethod
     def _ensure_source_sandbox_running(sandbox) -> None:
@@ -562,16 +695,198 @@ class PersistedSnapshotService(SnapshotService):
         )
 
 
+class PostgreSQLFluxSnapshotService(PersistedSnapshotService):
+    """Recover Flux snapshots through their caller-owned snapshot UUID.
+
+    Fresh records are left alone while the owning request is in flight. Once a
+    record is stale, SandboxSched is queried before failing it: a completed
+    result is adopted without replaying creation, acknowledged operations and
+    transient lookup errors remain pending, and missing or unsupported results
+    keep the original fail-closed timeout behavior.
+    """
+
+    def __init__(
+        self,
+        snapshot_repository: SnapshotRepository,
+        sandbox_service,
+        snapshot_runtime: SnapshotRuntime,
+        *,
+        recovery_interval_seconds: float,
+        recovery_stale_after_seconds: float,
+        snapshot_executor=None,
+    ) -> None:
+        if recovery_interval_seconds <= 0:
+            raise ValueError("recovery_interval_seconds must be greater than zero")
+        if recovery_stale_after_seconds <= 0:
+            raise ValueError("recovery_stale_after_seconds must be greater than zero")
+        self._recovery_interval_seconds = recovery_interval_seconds
+        self._recovery_stale_after_seconds = recovery_stale_after_seconds
+        self._recovery_stop = Event()
+        super().__init__(
+            snapshot_repository,
+            sandbox_service,
+            snapshot_runtime=snapshot_runtime,
+            snapshot_executor=snapshot_executor,
+            recover_unfinished_snapshots=False,
+        )
+        self._recovery_thread = Thread(
+            target=self._run_recovery_loop,
+            name="postgresql-flux-snapshot-recovery",
+            daemon=True,
+        )
+        self._recovery_thread.start()
+
+    def close(self) -> None:
+        self._recovery_stop.set()
+        self._recovery_thread.join()
+        super().close()
+
+    def _run_recovery_loop(self) -> None:
+        while not self._recovery_stop.is_set():
+            try:
+                self.recover_unfinished_snapshots()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "PostgreSQL Flux snapshot recovery scan failed: %s",
+                    exc,
+                    exc_info=True,
+                )
+            self._recovery_stop.wait(self._recovery_interval_seconds)
+
+    def _should_reconcile_late_ready(self, record: SnapshotRecord) -> bool:
+        return True
+
+    def _should_delete_without_image(self) -> bool:
+        return True
+
+    def _inspect_runtime_failure(
+        self,
+        record: SnapshotRecord,
+        failure: SnapshotRuntimeStatus,
+    ) -> SnapshotRuntimeStatus:
+        try:
+            inspected = self._snapshot_runtime.inspect_snapshot(record.id)
+        except Exception:  # noqa: BLE001
+            logger.warning("Unable to inspect failed Flux create %s", record.id, exc_info=True)
+            return failure
+        if inspected.state in {SnapshotState.READY, SnapshotState.FAILED}:
+            return inspected
+        if inspected.reason in {
+            "snapshot_accepted",
+            "snapshot_recovery_lookup_unavailable",
+            "snapshot_recovery_not_found",
+        }:
+            return inspected
+        return failure
+
+    def recover_unfinished_snapshots(self) -> None:
+        super().recover_unfinished_snapshots()
+        self._recover_timed_out_snapshots()
+
+    def _recover_timed_out_snapshots(self) -> None:
+        """Adopt a backend Ready that arrived after a local recovery timeout.
+
+        A timeout is a local verdict, not proof that SandboxSched failed. Scan
+        only rows carrying that reason and promote a confirmed backend Ready;
+        every other FAILED reason stays terminal.
+        """
+        records = []
+        page = 1
+        while True:
+            result = self._snapshot_repository.list(
+                SnapshotListQuery(
+                    page=page,
+                    page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
+                    states=[SnapshotState.FAILED.value],
+                    reasons=["snapshot_recovery_timeout"],
+                )
+            )
+            records.extend(result.items)
+            if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
+                break
+            page += 1
+
+        for record in records:
+            try:
+                runtime_status = self._snapshot_runtime.inspect_snapshot(record.id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Unable to inspect timed-out Flux snapshot %s",
+                    record.id,
+                    exc_info=True,
+                )
+                continue
+            if runtime_status.state == SnapshotState.READY and runtime_status.image:
+                self._complete_snapshot(record, runtime_status)
+
+    def _recover_unfinished_snapshot(self, record: SnapshotRecord) -> bool:
+        if record.status.state != SnapshotState.CREATING:
+            return super()._recover_unfinished_snapshot(record)
+
+        runtime_status = self._snapshot_runtime.inspect_snapshot(
+            record.id,
+            image=record.restore_config.image,
+        )
+        if runtime_status.state != SnapshotState.CREATING:
+            self._complete_snapshot(record, runtime_status)
+            return True
+
+        updated_at = record.updated_at
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - updated_at).total_seconds()
+        if age_seconds < self._recovery_stale_after_seconds:
+            return False
+        if runtime_status.reason in {"snapshot_accepted", "snapshot_recovery_lookup_unavailable"}:
+            # An acknowledged operation publishes its terminal result through
+            # SandboxSched. A transient lookup failure is retried as well;
+            # neither is evidence that the backend result is permanently lost.
+            return False
+
+        self._complete_snapshot(
+            record,
+            SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_recovery_timeout",
+                message=(
+                    "Snapshot creation did not publish a completed backend result within "
+                    "the Flux recovery window. It was not retried automatically; "
+                    "retry the snapshot request."
+                ),
+            ),
+        )
+        return True
+
+
 def create_snapshot_service(sandbox_service) -> SnapshotService:
     """
     Build the default persisted snapshot service.
     """
+    active_config = get_config()
     snapshot_runtime: SnapshotRuntime = create_snapshot_runtime(
+        active_config,
         docker_client=getattr(sandbox_service, "docker_client", None),
     )
+    repository = get_snapshot_repository()
+
+    if active_config.store.type == "postgresql" and active_config.runtime.type == "flux":
+        flux_timeout_seconds = (
+            active_config.flux_sandbox.timeout_seconds
+            if active_config.flux_sandbox is not None
+            else 15.0
+        )
+        return PostgreSQLFluxSnapshotService(
+            snapshot_repository=repository,
+            sandbox_service=sandbox_service,
+            snapshot_runtime=snapshot_runtime,
+            recovery_interval_seconds=(
+                active_config.store.postgresql.snapshot_recovery_interval_seconds
+            ),
+            recovery_stale_after_seconds=max(60.0, flux_timeout_seconds * 2),
+        )
 
     return PersistedSnapshotService(
-        snapshot_repository=create_snapshot_repository(),
+        snapshot_repository=repository,
         sandbox_service=sandbox_service,
         snapshot_runtime=snapshot_runtime,
     )
@@ -580,6 +895,7 @@ def create_snapshot_service(sandbox_service) -> SnapshotService:
 __all__ = [
     "SnapshotService",
     "PersistedSnapshotService",
+    "PostgreSQLFluxSnapshotService",
     "create_snapshot_service",
     "SNAPSHOT_WORKER_MAX_WORKERS",
 ]

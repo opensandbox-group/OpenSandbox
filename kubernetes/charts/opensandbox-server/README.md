@@ -44,7 +44,7 @@ Optional: override gateway image, replicas, or resources (see `server.gateway.*`
 |-----------|-------------|---------|
 | `server.image.repository` | Server image repository | `sandbox-registry.../opensandbox/server` |
 | `server.image.tag` | Server image tag | Chart `appVersion` |
-| `server.replicaCount` | Server replicas | `2` |
+| `server.replicaCount` | Server replicas. Flux deployments with more than one replica require shared PostgreSQL. | `2` |
 | `server.resources` | CPU/memory requests and limits | See values.yaml |
 | `namespaceOverride` | Deployment namespace | `opensandbox-system` |
 | `configToml` | config.toml content ([ingress] block generated from server.gateway) | See values.yaml |
@@ -66,6 +66,31 @@ Versioning note:
 **Gateway**: When `server.gateway.enabled=true`, the chart writes `[ingress] mode = "gateway"` in config.toml and deploys **components/ingress** Deployment/Service/RBAC; gateway `--mode` matches config. External access must be configured separately.
 
 Set `[kubernetes].namespace` in config for the sandbox workload namespace. Override `api_key` via Secret or values in production.
+
+### Flux + SandboxSched multi-instance
+
+Use `server/opensandbox_server/examples/example.config.flux.ha.toml` as the starting point for `configToml`. Set `store.type = "postgresql"` and use the same PostgreSQL database and SandboxSched endpoint for every replica. Omit the example's `[ingress]` block because this chart renders it automatically. Inject the DSN through a Secret rather than writing it into `configToml`:
+
+```yaml
+server:
+  replicaCount: 2
+  autoMigrate: false
+  postgresDSNSecret:
+    name: opensandbox-postgresql
+    key: dsn
+  migrate:
+    enabled: true
+    postgresDSNSecret:
+      name: opensandbox-postgresql-migration
+      key: dsn
+```
+
+- `server.autoMigrate=false` makes the server verify the schema at startup instead of running DDL.
+- `server.migrate.enabled=true` adds an init container that runs `opensandbox-server --config /etc/opensandbox/config.toml migrate-db`. It needs a DDL-capable DSN; `server.migrate.postgresDSNSecret` is used when set, otherwise it falls back to `server.postgresDSNSecret`.
+- The database itself must be created by the customer DBA. The application never runs `CREATE DATABASE`.
+- The migration records `opensandbox_schema_migrations` with a checksum; repeated runs are no-ops and an edited migration fails fast.
+
+The local SQLite backend is supported only for a single OpenSandbox replica. Before switching an existing deployment, migrate the old catalog with `opensandbox-server migrate-snapshots` as described in `server/configuration.md`.
 
 ## Upgrade and uninstall
 

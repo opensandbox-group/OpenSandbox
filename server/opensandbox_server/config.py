@@ -29,7 +29,15 @@ import re
 from pathlib import Path
 from typing import Any, ClassVar, Dict, Literal, Optional
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
@@ -42,6 +50,8 @@ CONFIG_ENV_VAR = "SANDBOX_CONFIG_PATH"
 DEFAULT_CONFIG_PATH = Path.home() / ".sandbox.toml"
 
 API_KEY_ENV_VAR = "OPENSANDBOX_SERVER_API_KEY"
+POSTGRESQL_DSN_ENV_VAR = "OPENSANDBOX_STORE_POSTGRESQL_DSN"
+POSTGRESQL_AUTO_MIGRATE_ENV_VAR = "OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE"
 
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?:\.(?!-)[A-Za-z0-9-]{1,63})*$")
 _WILDCARD_DOMAIN_RE = re.compile(r"^\*\.(?!-)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$")
@@ -880,22 +890,99 @@ class DockerConfig(BaseModel):
     )
 
 
+class PostgreSQLStoreConfig(BaseModel):
+    dsn: Optional[SecretStr] = Field(
+        default=None,
+        description=(
+            "PostgreSQL connection string. In production, inject it with "
+            f"{POSTGRESQL_DSN_ENV_VAR} instead of storing credentials in TOML."
+        ),
+    )
+    auto_migrate: bool = Field(
+        default=True,
+        description=(
+            "Run the idempotent snapshot schema migration when the repository opens. "
+            "Disable in production and run `opensandbox-server migrate-db` from a "
+            "migration init container or Job with a DDL-capable DSN."
+        ),
+    )
+    min_pool_size: int = Field(
+        default=1,
+        ge=0,
+        description="Minimum number of PostgreSQL connections retained per server process.",
+    )
+    max_pool_size: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum number of PostgreSQL connections per server process.",
+    )
+    connect_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum time in seconds to establish initial PostgreSQL connections.",
+    )
+    pool_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Maximum time in seconds to wait for a pooled PostgreSQL connection.",
+    )
+    snapshot_recovery_interval_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        description=(
+            "Interval between unfinished snapshot recovery scans when PostgreSQL is paired "
+            "with the Flux runtime. This controls recovery latency, not correctness."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_pool_size(self) -> "PostgreSQLStoreConfig":
+        if self.min_pool_size > self.max_pool_size:
+            raise ValueError(
+                "store.postgresql.min_pool_size must be less than or equal to "
+                "store.postgresql.max_pool_size."
+            )
+        return self
+
+
 class StoreConfig(BaseModel):
     """Persistence backend for server-managed server resources."""
 
-    type: Literal["sqlite"] = Field(
+    type: Literal["sqlite", "postgresql"] = Field(
         default="sqlite",
-        description="Server persistence backend type. SQLite is the default local persistent backend.",
+        description=(
+            "Server persistence backend type. SQLite is the default local persistent backend; "
+            "PostgreSQL provides shared persistence for multiple server instances."
+        ),
     )
     path: str = Field(
         default=str(Path.home() / ".opensandbox" / "opensandbox.db"),
         description="Filesystem path to the SQLite database used for server metadata persistence.",
         min_length=1,
     )
+    postgresql: PostgreSQLStoreConfig = Field(
+        default_factory=PostgreSQLStoreConfig,
+        description="PostgreSQL settings used when store.type is 'postgresql'.",
+    )
+
+    @model_validator(mode="after")
+    def require_postgresql_dsn(self) -> "StoreConfig":
+        if self.type != "postgresql":
+            return self
+        dsn = self.postgresql.dsn
+        if dsn is None or not dsn.get_secret_value().strip():
+            raise ValueError(
+                "store.postgresql.dsn or "
+                f"{POSTGRESQL_DSN_ENV_VAR} must be set when store.type is 'postgresql'."
+            )
+        return self
 
 
 class AppConfig(BaseModel):
     """Root application configuration model."""
+
+    # Config values may contain secrets; never echo raw inputs in validation errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     server: ServerConfig = Field(default_factory=ServerConfig)
     log: LogConfig = Field(
@@ -991,6 +1078,34 @@ def _load_toml_data(path: Path) -> dict[str, Any]:
         raise
 
 
+def _apply_raw_env_overrides(raw_data: dict[str, Any]) -> None:
+    """Apply environment overrides that must participate in model validation."""
+    postgresql_dsn = os.environ.get(POSTGRESQL_DSN_ENV_VAR)
+    auto_migrate = os.environ.get(POSTGRESQL_AUTO_MIGRATE_ENV_VAR)
+    if postgresql_dsn is None and auto_migrate is None:
+        return
+
+    store_data = raw_data.setdefault("store", {})
+    if not isinstance(store_data, dict):
+        raise ValueError("[store] must be a TOML table.")
+    postgresql_data = store_data.setdefault("postgresql", {})
+    if not isinstance(postgresql_data, dict):
+        raise ValueError("[store.postgresql] must be a TOML table.")
+    if postgresql_dsn is not None:
+        postgresql_data["dsn"] = SecretStr(postgresql_dsn)
+    if auto_migrate is not None:
+        normalized = auto_migrate.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            postgresql_data["auto_migrate"] = True
+        elif normalized in {"0", "false", "no", "off"}:
+            postgresql_data["auto_migrate"] = False
+        else:
+            raise ValueError(
+                f"{POSTGRESQL_AUTO_MIGRATE_ENV_VAR} must be a boolean "
+                "(true/false, 1/0, yes/no, on/off)."
+            )
+
+
 def _apply_env_overrides(config: AppConfig) -> None:
     """Apply environment variable overrides to parsed configuration."""
     if API_KEY_ENV_VAR in os.environ:
@@ -1016,6 +1131,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     resolved_path = _resolve_config_path(path)
     raw_data = _load_toml_data(resolved_path)
+    _apply_raw_env_overrides(raw_data)
 
     try:
         _config = AppConfig(**raw_data)
@@ -1066,6 +1182,7 @@ __all__ = [
     "DockerConfig",
     "StorageConfig",
     "StoreConfig",
+    "PostgreSQLStoreConfig",
     "KubernetesRuntimeConfig",
     "AgentSandboxRuntimeConfig",
     "FluxSandboxRuntimeConfig",
@@ -1075,6 +1192,8 @@ __all__ = [
     "SecureRuntimeConfig",
     "DEFAULT_CONFIG_PATH",
     "CONFIG_ENV_VAR",
+    "POSTGRESQL_DSN_ENV_VAR",
+    "POSTGRESQL_AUTO_MIGRATE_ENV_VAR",
     "get_config",
     "get_config_path",
     "load_config",

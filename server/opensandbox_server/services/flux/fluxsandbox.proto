@@ -613,6 +613,11 @@ message CreateSandboxSnapshotRequest {
 
   // Kubernetes namespace or equivalent backend isolation scope.
   string namespace = 2;
+
+  // Optional caller-owned snapshot identifier. OpenSandbox supplies its
+  // snapshot UUID here so retries and recovery resolve the same registry row.
+  // Empty preserves the legacy image-keyed behavior.
+  string snapshot_id = 3;
 }
 
 // CreateSandboxSnapshotResponse returns the snapshot result.
@@ -645,6 +650,10 @@ message DeleteSandboxSnapshotRequest {
   // E2B team ID, corresponding to CreateSandboxSnapshotResponse.team_id.
   // Required by the Template Manager DELETE endpoint as a query parameter.
   string team_id = 2;
+
+  // Optional caller-owned snapshot ID. Used for metadata-only deletion of a
+  // failed record whose image is empty, and to verify external-ID records.
+  string snapshot_id = 3;
 }
 
 // DeleteSandboxSnapshotResponse is empty on success.

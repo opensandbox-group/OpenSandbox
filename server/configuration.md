@@ -14,6 +14,8 @@ Example files in this repository:
 | [`example.config.zh.toml`](opensandbox_server/examples/example.config.zh.toml) | Docker runtime (中文) |
 | [`example.config.k8s.toml`](opensandbox_server/examples/example.config.k8s.toml) | Kubernetes runtime (English) |
 | [`example.config.k8s.zh.toml`](opensandbox_server/examples/example.config.k8s.zh.toml) | Kubernetes runtime (中文) |
+| [`example.config.flux.toml`](opensandbox_server/examples/example.config.flux.toml) | Flux + SandboxSched, single-instance SQLite default |
+| [`example.config.flux.ha.toml`](opensandbox_server/examples/example.config.flux.ha.toml) | Flux + SandboxSched, multi-instance shared PostgreSQL |
 
 ---
 
@@ -23,17 +25,18 @@ Example files in this repository:
 2. [`[server]`](#server--lifecycle-api)
 3. [`[log]`](#log)
 4. [`[runtime]`](#runtime--required)
-5. [`[docker]`](#docker--only-when-runtime--docker)
-6. [`[kubernetes]`](#kubernetes--only-when-runtime--kubernetes)
-7. [`[agent_sandbox]`](#agent_sandbox--only-with-kubernetes--agent-sandbox)
-8. [`[ingress]`](#ingress)
-9. [`[egress]`](#egress)
-10. [`[storage]`](#storage)
-11. [`[store]`](#store)
-12. [`[secure_runtime]`](#secure_runtime)
-13. [`[renew_intent]`](#renew_intent--experimental)
-14. [Environment variables (outside TOML)](#environment-variables-outside-toml)
-15. [Cross-field validation rules](#cross-field-validation-rules)
+5. [`[flux_sandbox]`](#flux_sandbox--only-when-runtime--flux)
+6. [`[docker]`](#docker--only-when-runtime--docker)
+7. [`[kubernetes]`](#kubernetes--only-when-runtime--kubernetes)
+8. [`[agent_sandbox]`](#agent_sandbox--only-with-kubernetes--agent-sandbox)
+9. [`[ingress]`](#ingress)
+10. [`[egress]`](#egress)
+11. [`[storage]`](#storage)
+12. [`[store]`](#store)
+13. [`[secure_runtime]`](#secure_runtime)
+14. [`[renew_intent]`](#renew_intent--experimental)
+15. [Environment variables (outside TOML)](#environment-variables-outside-toml)
+16. [Cross-field validation rules](#cross-field-validation-rules)
 
 ---
 
@@ -44,6 +47,7 @@ Example files in this repository:
 | `[server]` | No | Always (defaults apply if omitted) |
 | `[log]` | No | Always (defaults apply if omitted) |
 | `[runtime]` | **Yes** | Always |
+| `[flux_sandbox]` | Yes for Flux | `runtime.type = "flux"` |
 | `[docker]` | No | `runtime.type = "docker"` |
 | `[kubernetes]` | No | `runtime.type = "kubernetes"` (defaults are applied if missing) |
 | `[agent_sandbox]` | No | Only when `kubernetes.workload_provider = "agent-sandbox"` |
@@ -91,8 +95,23 @@ Example files in this repository:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | — | **`docker`** or **`kubernetes`**. Selects which runtime implementation loads. |
+| `type` | string | — | **`docker`**, **`kubernetes`**, or **`flux`**. Selects which runtime implementation loads. |
 | `execd_image` | string | — | OCI image containing the **execd** binary used to bootstrap command/file access inside the sandbox. |
+
+---
+
+## `[flux_sandbox]` — only when `runtime.type = "flux"`
+
+Connects the server to the Flux `SandboxProviderService` exposed by SandboxSched or its controller adapter.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `endpoint` | string | — | SandboxSched gRPC endpoint, for example `flux-sandbox-controller.flux-system.svc:9091`. Every OpenSandbox replica should use an endpoint that can route requests to healthy SandboxSched replicas. |
+| `timeout_seconds` | float | `15.0` | Timeout for each gRPC call. The Flux recovery stale window is `max(60, 2 * timeout_seconds)` seconds. |
+| `auth_token` | string \| omitted | `null` | Optional bearer token for SandboxSched authentication. |
+| `use_tls` | boolean | `false` | Whether to use a TLS-secured gRPC channel. |
+
+The optional `[kubernetes]` block supplies the Flux namespace and enables direct CR patching for sandbox expiration updates. The default Flux namespace is `flux-system`.
 
 ---
 
@@ -234,24 +253,45 @@ Sandbox **volume** models (`host`, `pvc`, `ossfs`) in API requests are documente
 
 ## `[store]`
 
-Configures the persistence backend for **server-managed resources**. This is a
-server-wide store, not a snapshot-specific backend. Snapshot metadata is the
-first resource persisted here; future persistent server resources should reuse
-the same backend.
+Configures the persistence backend for **server-managed resources**. Snapshot metadata is the first resource persisted here.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | `"sqlite"` | Server persistence backend type. Currently only **`sqlite`** is supported. |
-| `path` | string | `"~/.opensandbox/opensandbox.db"` | Filesystem path to the SQLite database file used for server-managed metadata. Parent directories are created automatically when needed. |
+| `type` | string | `"sqlite"` | **`sqlite`** for local persistence or **`postgresql`** for shared persistence across multiple server instances. |
+| `path` | string | `"~/.opensandbox/opensandbox.db"` | SQLite database path. Ignored when `type = "postgresql"`. |
+| `postgresql` | table | defaults below | PostgreSQL connection pool and recovery settings. |
 
-**Notes**
+### `[store.postgresql]`
 
-- The default SQLite backend gives local and single-node deployments persistent
-  metadata without requiring an external database service.
-- `memory` is intentionally **not** the default because server-managed snapshot
-  resources must survive process restarts.
-- Higher-level components should depend on repository abstractions rather than
-  importing `sqlite3` directly.
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `dsn` | string \| omitted | `null` | PostgreSQL connection string. Required when `store.type = "postgresql"`; prefer `OPENSANDBOX_STORE_POSTGRESQL_DSN` over plaintext TOML. |
+| `auto_migrate` | boolean | `true` | Run the snapshot schema migration when the repository opens. Set `false` in production and run `opensandbox-server migrate-db` from a migration init container or Job with a DDL-capable DSN. |
+| `min_pool_size` | integer | `1` | Minimum connections retained per server process. Must not exceed `max_pool_size`. |
+| `max_pool_size` | integer | `10` | Maximum connections per server process. Size this together with the PostgreSQL connection limit and replica count. |
+| `connect_timeout_seconds` | integer | `5` | Maximum time to establish initial PostgreSQL connections. |
+| `pool_timeout_seconds` | float | `5.0` | Maximum time to wait for a pooled connection. |
+| `snapshot_recovery_interval_seconds` | float | `15.0` | Interval between unfinished snapshot scans when PostgreSQL is used with Flux. |
+
+**Multi-instance requirements**
+
+- Every OpenSandbox replica must use the same PostgreSQL database and the same Flux/SandboxSched endpoint. The `snapshots` table is shared, and state transitions use conditional updates to prevent two replicas from winning the same transition.
+- OpenSandbox's `snapshots` table and SandboxSched's `t_sandbox_snapshot` table are separate catalogs. OpenSandbox generates its own snapshot UUID, sends it as the additive Flux `CreateSandboxSnapshotRequest.snapshot_id`, and stores the SandboxSched/E2B image identifier in `restore_config.image`. For new records SandboxSched uses the OpenSandbox UUID as `t_sandbox_snapshot.snapshot_id` and keeps the E2B value in `image`; legacy image-keyed rows remain supported. Do not point either service at the other service's table.
+- With Flux, fresh `Creating` records are not replayed by another replica. Recovery queries SandboxSched `SnapshotService.GetSnapshot` by the OpenSandbox UUID. A published `Ready` result is adopted without another create, an acknowledged `Creating/snapshot_accepted` result remains pending, and a published `Failed` result is copied. Records older than `max(60, 2 * flux_sandbox.timeout_seconds)` seconds whose result is still missing or cannot be queried transition to `Failed` with reason `snapshot_recovery_timeout`. `Deleting` records are retried idempotently.
+- SandboxSched atomically claims the caller UUID before starting the runtime operation. Every claim has an immutable attempt token, and artifact writes, heartbeats, and terminal CAS transitions check both UUID and attempt so a stalled creator cannot overwrite a later claim after deletion and reuse. A concurrent or subsequent create carrying the same UUID returns the existing `Creating`, `Ready`, or `Failed` result instead of invoking Template Manager again; reusing that UUID for another source sandbox or namespace is rejected. SandboxSched persists the E2B image before invoking the checkpoint agent, heartbeats live claims, and rolls back the artifact if the terminal result cannot be recorded. Startup schema migration adds the attempt column to existing registries.
+- This is still not exactly-once creation across every process-crash window. A crash before Template Manager allocates and returns an image can leave an uncertain backend operation that requires reconciliation. Once the image is allocated, SandboxSched persists it before checkpoint execution and retains it on failure for later cleanup. Separate OpenSandbox API create requests also generate separate UUIDs by design. Deploy the matching OpenSandbox and SandboxSched changes together: an older SandboxSched without the additive request field or `SnapshotService` retains the previous fail-closed timeout behavior.
+- SQLite remains the default for backward-compatible local and single-instance deployments. Do not place a SQLite file on a shared network filesystem to emulate a multi-instance database.
+
+**Migrating existing SQLite records**
+
+Stop writes to the old SQLite catalog, then run a dry run and the actual migration before starting all replicas with PostgreSQL:
+
+```bash
+opensandbox-server migrate-snapshots --from ~/.opensandbox/opensandbox.db --to postgresql://user:password@postgres.example:5432/opensandbox --dry-run
+opensandbox-server migrate-snapshots --from ~/.opensandbox/opensandbox.db --to postgresql://user:password@postgres.example:5432/opensandbox
+```
+
+The source is opened read-only. Existing target IDs are skipped, so the migration can be replayed safely; records created after the final copy are not captured.
 
 ---
 
@@ -302,6 +342,8 @@ These are read by the server or runtime code in addition to the TOML file:
 |----------|------------|-------------|
 | `SANDBOX_CONFIG_PATH` | `config.py`, CLI | Path to the TOML file. Overrides the default `~/.sandbox.toml` when set. |
 | `OPENSANDBOX_SERVER_API_KEY` | `config.py` | Overrides the API key from the TOML file. |
+| `OPENSANDBOX_STORE_POSTGRESQL_DSN` | `config.py` | PostgreSQL DSN injected before model validation. Required for PostgreSQL when `store.postgresql.dsn` is absent. |
+| `OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE` | `config.py` | Overrides `store.postgresql.auto_migrate`. Accepts `true/false`, `1/0`, `yes/no`, `on/off`. Set `false` in production when a migration init container owns DDL. |
 | `DOCKER_HOST` | Docker service | Standard Docker daemon address (e.g. `unix:///var/run/docker.sock`). |
 | `PENDING_FAILURE_TTL` | Docker service | Seconds to retain **failed Pending** sandboxes before cleanup; default **`3600`**. |
 
@@ -320,10 +362,14 @@ Rules enforced when the full `AppConfig` is parsed (see `AppConfig.validate_runt
    - `[kubernetes]` is created with defaults if missing.  
    - `[agent_sandbox]` is **only** allowed when **`kubernetes.workload_provider`** (case-insensitive) is **`agent-sandbox`**.
 
-3. **`ingress.mode = "gateway"`**  
+3. **`runtime.type = "flux"`**
+   - `[flux_sandbox]` is required; `[agent_sandbox]` is not allowed.
+   - `store.type = "postgresql"` enables shared metadata and the Flux periodic recovery service.
+
+4. **`ingress.mode = "gateway"`**
    - `[ingress.gateway]` is **required**; address and `route.mode` must satisfy the validators (wildcard domain for `wildcard` route mode, no URL scheme in `address`, etc.).
 
-4. **`secure_runtime`**  
+5. **`secure_runtime`**
    - See [Secure runtime](#secure_runtime) above.
 
 ---

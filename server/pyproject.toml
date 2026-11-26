@@ -49,6 +49,7 @@ dependencies = [
     "httpx[socks]",
     "kubernetes",
     "pydantic",
+    "psycopg[binary,pool]>=3.2,<4",
     "redis>=5",
     "pydantic-settings",
     "pyyaml",

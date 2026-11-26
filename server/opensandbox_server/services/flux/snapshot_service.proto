@@ -1,0 +1,68 @@
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * openFuyao is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
+syntax = "proto3";
+
+package fluxsandboxcontroller.snapshot.v1;
+
+option go_package = "flux-sandbox/api/proto/v1;sandboxv1";
+
+// SnapshotService is the read face of the persisted snapshot registry.
+service SnapshotService {
+  rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  rpc GetSnapshot(GetSnapshotRequest) returns (GetSnapshotResponse);
+}
+
+message ListSnapshotsRequest {
+  string sandbox_id = 1;
+  string sandbox_group = 2;
+  string namespace = 3;
+  string name = 4;
+  repeated string states = 5;
+  int32 limit = 6;
+  int32 offset = 7;
+}
+
+message SnapshotInfo {
+  string snapshot_id = 1;
+  string image = 2;
+  string backend = 3;
+  string team_id = 4;
+  string sandbox_id = 5;
+  string namespace = 6;
+  string sandbox_group = 7;
+  string name = 8;
+  string description = 9;
+  string state = 10;
+  string reason = 11;
+  string message = 12;
+  int64 last_transition_at = 13;
+  int64 created_at = 14;
+  int64 updated_at = 15;
+}
+
+message ListSnapshotsResponse {
+  repeated SnapshotInfo snapshots = 1;
+  int32 total_items = 2;
+}
+
+message GetSnapshotRequest {
+  // The caller-owned snapshot id or, when the caller only has the URI, the
+  // image. Exactly one must be set.
+  string snapshot_id = 1;
+  string image = 2;
+}
+
+message GetSnapshotResponse {
+  bool found = 1;
+  SnapshotInfo snapshot = 2;
+}
