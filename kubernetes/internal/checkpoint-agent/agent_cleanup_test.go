@@ -12,6 +12,7 @@ import (
 	images "github.com/containerd/containerd/api/services/images/v1"
 	leases "github.com/containerd/containerd/api/services/leases/v1"
 	containertypes "github.com/containerd/containerd/api/types"
+	tasktypes "github.com/containerd/containerd/api/types/task"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,6 +70,76 @@ func TestAgentDeletionCleansOwnedPublicationBeforeAcknowledging(t *testing.T) {
 	require.FileExists(t, other)
 	require.FileExists(t, filepath.Join(filepath.Dir(record.Owner.ScratchRoot), "source", "payload"))
 	require.NoError(t, a.ProcessSnapshot(context.Background(), current), "cleanup retry must remain idempotent")
+}
+
+func TestAgentDeletionAfterCheckpointWithFailedSourceResume(t *testing.T) {
+	checkpointErr := errors.New("checkpoint transport closed before a reply")
+	resumeErr := errors.New("ttrpc: closed")
+	for _, tc := range []struct {
+		name          string
+		checkpointErr error
+		wantCleanup   bool
+	}{
+		{name: "checkpoint completed", wantCleanup: true},
+		{name: "checkpoint outcome unknown", checkpointErr: checkpointErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			snapshot, pod := claimFixture()
+			snapshot.Finalizers = []string{nodeSnapshotCleanupFinalizer}
+			clock := time.Now().UTC()
+			shim := &lifecycleShimTask{fakeShimTask: fakeShimTask{err: tc.checkpointErr}, status: tasktypes.Status_RUNNING, resumeErr: resumeErr}
+			a := &Agent{
+				Client: agentTestClient(t, snapshot, pod), NodeName: "node-221", ScratchDir: t.TempDir(),
+				Now: func() time.Time { return clock }, Timeout: time.Minute,
+				ResolveTaskID:      func(context.Context, *corev1.Pod) (string, error) { return "sandbox-task", nil },
+				RuntimeFingerprint: validTestFingerprint,
+				DialShim:           func(context.Context, string) (ShimAPI, error) { return NewShimClientForRPC(shim), nil },
+			}
+			require.NoError(t, a.ProcessSnapshot(ctx, snapshot))
+			current := &sandboxv1alpha1.SandboxSnapshot{}
+			key := client.ObjectKeyFromObject(snapshot)
+			require.NoError(t, a.Client.Get(ctx, key, current))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, current.Status.Phase)
+			require.Equal(t, ErrorCheckpointFailed, current.Status.ErrorCode)
+			require.Empty(t, current.Status.ArtifactURI)
+			require.NotNil(t, shim.request)
+			owned := filepath.Join(shim.request.Path, "memory")
+			foreign := filepath.Join(a.ScratchDir, "different-snapshot", "checkpoint", "memory")
+			writeFile(t, owned, "partial data from the runtime")
+			writeFile(t, foreign, "preserve historical data")
+			journal, intent, err := a.publicationIntent(current, NewFileArtifactStore(a.ScratchDir))
+			require.NoError(t, err)
+			record, err := journal.Load(ctx, intent.Owner.Identity)
+			require.NoError(t, err)
+			require.Nil(t, record.Archive)
+			require.Nil(t, record.OCI)
+			require.Equal(t, tc.wantCleanup, record.PublisherFinished)
+
+			require.NoError(t, a.Client.Delete(ctx, current))
+			require.NoError(t, a.Client.Get(ctx, key, current))
+			require.ErrorIs(t, a.ProcessSnapshot(ctx, current), errSnapshotCleanupPending)
+			require.FileExists(t, owned, "cleanup crossed the active claim deadline")
+			clock = clock.Add(2 * time.Minute)
+			if tc.wantCleanup {
+				require.NoError(t, a.ProcessSnapshot(ctx, current))
+				require.NoFileExists(t, owned)
+			} else {
+				require.ErrorIs(t, a.ProcessSnapshot(ctx, current), errSnapshotCleanupPending)
+				require.FileExists(t, owned, "unknown checkpoint outcome must not authorize deletion")
+			}
+			require.FileExists(t, foreign)
+			require.NoError(t, a.Client.Get(ctx, key, current))
+			require.Equal(t, tc.wantCleanup, snapshotuse.CleanupAcknowledged(current, clock))
+			require.Contains(t, current.Finalizers, nodeSnapshotCleanupFinalizer)
+			record, err = journal.Load(ctx, intent.Owner.Identity)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCleanup, record.CleanupComplete)
+			if tc.wantCleanup {
+				require.NoError(t, a.ProcessSnapshot(ctx, current), "cleanup retry must remain idempotent")
+			}
+		})
+	}
 }
 
 func TestAgentDeletionRetainsArtifactsWithoutAuthorityOrConsumers(t *testing.T) {
@@ -137,7 +208,7 @@ func completeCleanupFixture(t *testing.T) (*Agent, *sandboxv1alpha1.SandboxSnaps
 	source, _ := flatKataCheckpointFixture(t)
 	archive, err := store.Publish(context.Background(), string(snapshot.UID), source)
 	require.NoError(t, err)
-	oci, err := store.PublishOCI(context.Background(), string(snapshot.UID), source, "io.containerd.kata.v2")
+	oci, err := store.PublishOCI(context.Background(), string(snapshot.UID), record.Owner.ImageRef, source, "io.containerd.kata.v2")
 	require.NoError(t, err)
 	record.Files, err = BuildCheckpointInventory(context.Background(), source)
 	require.NoError(t, err)
@@ -269,6 +340,54 @@ func TestAgentDeletionRejectsCleanerRuntimeDrift(t *testing.T) {
 			path, err := FileArtifactPath(*record.Archive)
 			require.NoError(t, err)
 			require.FileExists(t, path)
+		})
+	}
+}
+
+// Use the two metadata generations observed on the real API server, since
+// the controller-runtime fake client does not model markAsDeleting.
+func TestAgentCleanupBindsDeleteGenerationToCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		generation  int64
+		operation   string
+		finished    bool
+		wantCleanup bool
+	}{
+		{"delete increments generation", 2, "snapshot-uid-1", true, true},
+		{"spec changed before delete", 3, "snapshot-uid-1", true, false},
+		{"unfinished writer", 2, "snapshot-uid-1", false, false},
+		{"foreign operation", 2, "other-uid-1", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, j, r, path := cleanupAgentFixture(t)
+			ctx := context.Background()
+			if !tc.finished {
+				p, err := j.recordPath(r.Owner.Identity)
+				require.NoError(t, err)
+				require.NoError(t, os.Remove(p))
+				r.PublisherFinished = false
+				require.NoError(t, j.Save(ctx, r))
+			}
+			s.Generation = tc.generation
+			s.Annotations[ClaimOperationAnnotation] = tc.operation
+			a.Client = agentTestClient(t, s)
+			err := a.ProcessSnapshot(ctx, s)
+			current := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, a.Client.Get(ctx, client.ObjectKeyFromObject(s), current))
+			if !tc.wantCleanup {
+				require.Error(t, err)
+				if !tc.finished {
+					require.ErrorIs(t, err, errSnapshotCleanupPending)
+				}
+				require.FileExists(t, path)
+				require.Empty(t, current.Annotations[snapshotuse.CleanupAckAnnotation])
+				return
+			}
+			require.NoError(t, err)
+			require.NoFileExists(t, path)
+			require.True(t, snapshotuse.CleanupAcknowledged(current, time.Now()))
+			require.JSONEq(t, `{"snapshotUID":"snapshot-uid","generation":2,"nodeName":"node-221","operationID":"snapshot-uid-1"}`, current.Annotations[snapshotuse.CleanupAckAnnotation])
 		})
 	}
 }

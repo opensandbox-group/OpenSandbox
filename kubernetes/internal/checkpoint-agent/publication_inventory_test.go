@@ -2,9 +2,11 @@ package checkpointagent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -125,5 +127,107 @@ func TestArchiveInventoryRejectsDifferentDiskDespiteValidArchiveDigest(t *testin
 	}
 	if err := VerifyArchiveInventory(ctx, changed, inventory); err == nil {
 		t.Fatal("archive differs from sealed checkpoint file set")
+	}
+}
+
+func TestJournaledRestoreStagingUsesPreparedManifest(t *testing.T) {
+	for _, change := range []string{"none", "disk", "metadata", "journal"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			src, _ := flatKataCheckpointFixture(t)
+			in := validRestoreManifestInput(src)
+			manifest, raw, digest, err := BuildRestoreManifest(ctx, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, record := publicationFixture(t)
+			root := record.Owner.ResolverRoot
+			record.Owner.Staging.Resolver = filepath.Join(root, ".staging", "snapshot-a")
+			record.ManifestDigest = digest
+			record.Files, err = BuildCheckpointInventory(ctx, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want uint64
+			for _, file := range record.Files {
+				want += file.Size
+			}
+			switch change {
+			case "disk":
+				writeFile(t, filepath.Join(src, "rootfs-diff.drive_1"), "another drive")
+			case "metadata":
+				writeFile(t, filepath.Join(src, "spec.dump"), "another spec")
+			case "journal":
+				record.ManifestDigest = "sha256:" + strings.Repeat("a", 64)
+			}
+			var reads atomic.Uint64
+			ctx = context.WithValue(ctx, warmPublicationCounterKey{}, &reads)
+			// A sealed manifest already measured memory/state. Only the complete
+			// source inventory reread should run before the verified staged copy.
+			got, _, err := stagePreparedRestoreArtifacts(ctx, root, src, in, manifest, raw, digest, &record)
+			marker := filepath.Join(root, "restore-manifests", strings.TrimPrefix(digest, "sha256:"))
+			if change != "none" {
+				if err == nil {
+					t.Fatal("different publication accepted")
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("manifest became visible: %v", err)
+				}
+				return
+			}
+			if err != nil || got != digest {
+				t.Fatalf("stage got digest %q, err %v", got, err)
+			}
+			if reads.Load() != want {
+				t.Fatalf("verification bytes = %d, want one complete pass of %d", reads.Load(), want)
+			}
+			if got, err := os.ReadFile(marker); err != nil || string(got) != string(raw) {
+				t.Fatalf("manifest bytes differ: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckpointPublicationArtifactVerification(t *testing.T) {
+	ctx := context.Background()
+	source, _ := flatKataCheckpointFixture(t)
+	files, err := BuildCheckpointInventory(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := ArchiveDirectory(source, filepath.Join(t.TempDir(), "checkpoint.tar.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oci, err := BuildCheckpointOCIIndex(ctx, source, filepath.Join(t.TempDir(), "layout"), "io.containerd.kata.v2", "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, artifact := range []ArtifactRef{archived, oci} {
+		for _, inventory := range [][]RestoreObject{files, nil} {
+			if err := verifyCheckpointPublicationArtifact(ctx, artifact, inventory, artifact.MediaType == MediaTypeOCIIndex); err != nil {
+				t.Fatal(err)
+			}
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			if err := verifyCheckpointPublicationArtifact(cancelled, artifact, inventory, artifact.MediaType == MediaTypeOCIIndex); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled verification returned %v", err)
+			}
+			changed := artifact
+			changed.Digest = "sha256:" + strings.Repeat("a", 64)
+			if err := verifyCheckpointPublicationArtifact(ctx, changed, inventory, artifact.MediaType == MediaTypeOCIIndex); err == nil {
+				t.Fatal("wrong outer digest accepted")
+			}
+			changed = artifact
+			changed.SizeBytes++
+			if err := verifyCheckpointPublicationArtifact(ctx, changed, inventory, artifact.MediaType == MediaTypeOCIIndex); err == nil {
+				t.Fatal("wrong outer size accepted")
+			}
+		}
+		mismatch := append([]RestoreObject(nil), files...)
+		mismatch[0].Digest = "sha256:" + strings.Repeat("a", 64)
+		if err := verifyCheckpointPublicationArtifact(ctx, artifact, mismatch, artifact.MediaType == MediaTypeOCIIndex); err == nil {
+			t.Fatal("wrong file inventory accepted")
+		}
 	}
 }

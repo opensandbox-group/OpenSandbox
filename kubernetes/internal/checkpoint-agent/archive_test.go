@@ -3,14 +3,17 @@ package checkpointagent
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestArchiveDirectoryProducesVerifiableDeterministicArtifact(t *testing.T) {
@@ -125,4 +128,76 @@ func TestArchiveDigestMatchesBytesOnDisk(t *testing.T) {
 	if _, err := io.ReadAll(tr); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Compare encoder CPU cost on a logical disk with mostly empty blocks without
+// changing tar or integrity semantics. This is a benchmark, not a deadline test.
+func BenchmarkCheckpointArchiveGzipLevel(b *testing.B) {
+	source := b.TempDir()
+	f, err := os.Create(filepath.Join(source, "rootfs-diff.drive_0"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	const size = 128 << 20
+	if err := f.Truncate(size); err != nil {
+		b.Fatal(err)
+	}
+	chunk := make([]byte, 1<<20)
+	if _, err := rand.New(rand.NewSource(42)).Read(chunk); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := f.WriteAt(chunk, size/2); err != nil {
+		b.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		level int
+	}{{"default", gzip.DefaultCompression}, {"best-speed", gzip.BestSpeed}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(size)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				gz, err := gzip.NewWriterLevel(io.Discard, tc.level)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := writeCheckpointTar(context.Background(), source, gz); err != nil {
+					b.Fatal(err)
+				}
+				if err := gz.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Opt-in node check: read an existing capture without contacting its runtime
+// or changing the source. The round trip exercises the normal archive APIs.
+func TestCheckpointArchiveCapturedInventory(t *testing.T) {
+	source := os.Getenv("OPENSANDBOX_TEST_CAPTURE_DIR")
+	if source == "" {
+		t.Skip("requires OPENSANDBOX_TEST_CAPTURE_DIR")
+	}
+	ctx := context.Background()
+	start := time.Now()
+	files, err := BuildCheckpointInventory(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("source inventory: files=%d elapsed=%s", len(files), time.Since(start))
+	start = time.Now()
+	artifact, err := ArchiveDirectory(source, filepath.Join(t.TempDir(), "checkpoint.tar.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("archive bytes=%d digest=%s elapsed=%s", artifact.SizeBytes, artifact.Digest, time.Since(start))
+	start = time.Now()
+	if err := VerifyArchiveInventory(ctx, artifact, files); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("archive inventory verified: files=%d elapsed=%s", len(files), time.Since(start))
 }

@@ -72,6 +72,11 @@ type checkpointRPC interface {
 type ShimClient struct {
 	task  checkpointRPC
 	close func() error
+	// redial reconnects to the same runtime/v2 shim when the checkpoint RPC
+	// closes the original TTRPC connection before the source task is resumed.
+	// It is only populated for live socket clients; injected test clients keep
+	// the field nil unless a test explicitly exercises reconnect behavior.
+	redial func(context.Context) (checkpointRPC, func() error, error)
 }
 
 // NewShimClientForRPC injects a narrow fake/runtime implementation for unit
@@ -89,15 +94,27 @@ func DialTTRPCShim(ctx context.Context, socketPath string) (*ShimClient, error) 
 	if strings.HasPrefix(socketPath, "unix://") {
 		socketPath = strings.TrimPrefix(socketPath, "unix://")
 	}
+	return dialTTRPCShim(ctx, socketPath)
+}
+
+func dialTTRPCShim(ctx context.Context, socketPath string) (*ShimClient, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("dial shim socket %s: %w", socketPath, err)
 	}
 	rpc := ttrpc.NewClient(conn)
-	return &ShimClient{
+	client := &ShimClient{
 		task:  taskv2.NewTaskClient(rpc),
 		close: rpc.Close,
-	}, nil
+	}
+	client.redial = func(redialCtx context.Context) (checkpointRPC, func() error, error) {
+		replacement, err := dialTTRPCShim(redialCtx, socketPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return replacement.task, replacement.close, nil
+	}
+	return client, nil
 }
 
 // Close releases the TTRPC connection. Test clients without an owned
@@ -132,6 +149,7 @@ func (c *ShimClient) Checkpoint(ctx context.Context, request ShimCheckpointReque
 		}
 		wire.Options = options
 	}
+	checkpointCompleted := false
 	state, err := c.task.State(ctx, &taskv2.StateRequest{ID: request.ID})
 	if err != nil {
 		return fmt.Errorf("inspect checkpoint workload %s: %w", request.ID, err)
@@ -146,8 +164,13 @@ func (c *ShimClient) Checkpoint(ctx context.Context, request ShimCheckpointReque
 			// recovery must retain namespace values without that cancellation.
 			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if _, err := c.task.Resume(resumeCtx, &taskv2.ResumeRequest{ID: request.ID}); err != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("resume checkpoint workload %s: %w", request.ID, err))
+			if err := c.resumeWithReconnect(resumeCtx, request.ID); err != nil {
+				resumeErr := fmt.Errorf("resume checkpoint workload %s: %w", request.ID, err)
+				if checkpointCompleted {
+					retErr = &checkpointCompletedResumeError{cause: resumeErr}
+				} else {
+					retErr = errors.Join(retErr, resumeErr)
+				}
 			}
 		}()
 	case tasktypes.Status_PAUSED:
@@ -158,5 +181,95 @@ func (c *ShimClient) Checkpoint(ctx context.Context, request ShimCheckpointReque
 	if _, err := c.task.Checkpoint(ctx, wire); err != nil {
 		return err
 	}
+	checkpointCompleted = true
 	return nil
+}
+
+// This receipt is only created after a successful checkpoint RPC reply. A
+// transport failure or a runtime log is not proof that the writer stopped.
+type checkpointCompletedResumeError struct{ cause error }
+
+func (e *checkpointCompletedResumeError) Error() string { return e.cause.Error() }
+func (e *checkpointCompletedResumeError) Unwrap() error { return e.cause }
+
+// resumeWithReconnect restores the source task even when a successful
+// checkpoint closes the original runtime/v2 TTRPC connection. Kata's
+// checkpoint path may tear down that connection while the shim remains
+// reachable at the same socket; treating the first closed-connection error as
+// terminal leaves the source Pod dead after an otherwise valid checkpoint.
+func isReconnectableResumeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"ttrpc: closed",
+		"use of closed network connection",
+		"connection reset by peer",
+		"broken pipe",
+		"eof",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *ShimClient) resumeWithReconnect(ctx context.Context, id string) error {
+	if c == nil || c.task == nil {
+		return errors.New("shim client is not initialized")
+	}
+	_, err := c.task.Resume(ctx, &taskv2.ResumeRequest{ID: id})
+	if err == nil || c.redial == nil || !isReconnectableResumeError(err) {
+		return err
+	}
+	if c.close != nil {
+		_ = c.close()
+	}
+	replacement, closeReplacement, redialErr := c.redialForResume(ctx)
+	if redialErr != nil {
+		return errors.Join(err, redialErr)
+	}
+	if closeReplacement != nil {
+		defer closeReplacement()
+	}
+	if _, retryErr := replacement.Resume(ctx, &taskv2.ResumeRequest{ID: id}); retryErr != nil {
+		return errors.Join(err, fmt.Errorf("retry resume after shim reconnect: %w", retryErr))
+	}
+	return nil
+}
+
+const resumeRedialAttempts = 3
+
+var resumeRedialBackoff = [...]time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+}
+
+func (c *ShimClient) redialForResume(ctx context.Context) (checkpointRPC, func() error, error) {
+	var lastErr error
+	for attempt := 0; attempt < resumeRedialAttempts; attempt++ {
+		replacement, closeReplacement, err := c.redial(ctx)
+		if err == nil && replacement != nil {
+			return replacement, closeReplacement, nil
+		}
+		if err == nil {
+			err = errors.New("reconnect shim for resume returned an empty client")
+		}
+		lastErr = err
+		if attempt == resumeRedialAttempts-1 {
+			break
+		}
+		timer := time.NewTimer(resumeRedialBackoff[attempt])
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return nil, nil, fmt.Errorf("reconnect shim for resume after %d attempts: %w", attempt+1, ctx.Err())
+		case <-timer.C:
+		}
+	}
+	return nil, nil, fmt.Errorf("reconnect shim for resume after %d attempts: %w", resumeRedialAttempts, lastErr)
 }

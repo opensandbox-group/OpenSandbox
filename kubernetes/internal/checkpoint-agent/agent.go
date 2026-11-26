@@ -224,6 +224,12 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	if err != nil {
 		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 	}
+	switch store.(type) {
+	case *FileArtifactStore, *OCIFileArtifactStore:
+		if err := requireUnusedPublicationPaths(publication); err != nil {
+			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
+		}
+	}
 	if err := journal.Save(operationCtx, publication); err != nil {
 		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 	}
@@ -241,17 +247,46 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	}
 	defer shim.Close()
 	if err := shim.Checkpoint(operationCtx, ShimCheckpointRequest{ID: workloadID, Path: checkpointDir}); err != nil {
-		return a.fail(ctx, snapshot, classifyCheckpointError(err), err)
+		code := classifyCheckpointError(err)
+		var completed *checkpointCompletedResumeError
+		if errors.As(err, &completed) {
+			// Capture returned successfully, but source continuation did not.
+			// No artifact or lease publication will run. Seal only the end of
+			// this writer so the normal, deadline-fenced deletion can reap it.
+			publication.PublisherFinished = true
+			if sealErr := journal.Save(operationCtx, publication); sealErr != nil {
+				err = errors.Join(err, fmt.Errorf("record end of checkpoint writer: %w", sealErr))
+			}
+		}
+		return a.fail(ctx, snapshot, code, err)
 	}
 	if a.RestoreLeaseEvidence != nil {
 		if err := a.RestoreLeaseEvidence.Prepare(operationCtx, checkpointDir, string(snapshot.UID)); err != nil {
 			return a.fail(ctx, snapshot, ErrorCapabilityUnsupported, err)
 		}
 	}
+	// Call only after the checkpoint RPC and lease preparation have completed,
+	// and before invoking import or after import explicitly returns success.
+	// The built-in file stores and resolver write synchronously; an uncertain
+	// runtime RPC outcome must not authorize cleanup.
+	failLocalPublication := func(code string, cause error) error {
+		switch store.(type) {
+		case *FileArtifactStore, *OCIFileArtifactStore:
+			// Persist that the local writer returned even if the operation timed
+			// out. This is cleanup evidence, not successful artifact publication.
+			receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			publication.PublisherFinished = true
+			if err := journal.Save(receiptCtx, publication); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("record end of local publication writer: %w", err))
+			}
+		}
+		return a.fail(ctx, snapshot, code, cause)
+	}
 	if a.TrustedRestoreManifestInput && a.RestorePublisher == nil && a.RestoreArtifactRoot != "" {
 		publication.Files, err = BuildCheckpointInventory(operationCtx, checkpointDir)
 		if err != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
+			return failLocalPublication(ErrorArtifactUploadFailed, err)
 		}
 		if err := journal.Save(operationCtx, publication); err != nil {
 			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
@@ -259,15 +294,10 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	}
 	artifact, err := store.Publish(operationCtx, string(snapshot.UID), checkpointDir)
 	if err != nil {
-		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
+		return failLocalPublication(ErrorArtifactUploadFailed, err)
 	}
-	if err := VerifyArtifact(artifact); err != nil {
-		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
-	}
-	if len(publication.Files) != 0 {
-		if err := VerifyArchiveInventory(operationCtx, artifact, publication.Files); err != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
-		}
+	if err := verifyCheckpointPublicationArtifact(operationCtx, artifact, publication.Files, false); err != nil {
+		return failLocalPublication(ErrorArtifactUploadFailed, err)
 	}
 	if publication.Owner.ArtifactRoot != "" {
 		archive := artifact
@@ -276,6 +306,7 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 		}
 	}
+	beginStage := checkpointPublishTimer(operationCtx, snapshot)
 	var restoreManifestDigest, restoreImageRef string
 	if publisher, ok := store.(OCIArtifactPublisher); ok {
 		runtimeName := ""
@@ -285,17 +316,12 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 				runtimeName = fingerprint.RuntimeHandler
 			}
 		}
-		ociArtifact, publishErr := publisher.PublishOCI(operationCtx, string(snapshot.UID), checkpointDir, runtimeName)
+		ociArtifact, publishErr := publisher.PublishOCI(operationCtx, string(snapshot.UID), publication.Owner.ImageRef, checkpointDir, runtimeName)
 		if publishErr != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, publishErr)
+			return failLocalPublication(ErrorArtifactUploadFailed, publishErr)
 		}
-		if err := VerifyArtifact(ociArtifact); err != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
-		}
-		if len(publication.Files) != 0 {
-			if err := VerifyOCIInventory(operationCtx, ociArtifact, publication.Files); err != nil {
-				return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
-			}
+		if err := verifyCheckpointPublicationArtifact(operationCtx, ociArtifact, publication.Files, true); err != nil {
+			return failLocalPublication(ErrorArtifactUploadFailed, err)
 		}
 		publication.OCI = &ociArtifact
 		if err := journal.Save(operationCtx, publication); err != nil {
@@ -307,59 +333,60 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 			if pathErr != nil {
 				return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, pathErr)
 			}
-			prefix := strings.TrimSuffix(strings.TrimSpace(a.OCIImageRefPrefix), "/")
-			if prefix == "" {
-				prefix = "osb-vm-snap"
-			}
-			imageRef := prefix + "/" + string(snapshot.UID)
+			imageRef := publication.Owner.ImageRef
 			importer := *a.OCIImporter
 			importer.Address = publication.Owner.ImportRuntime.Address
 			importer.Namespace = publication.Owner.ImportRuntime.Namespace
 			importer.StagingDir = publication.Owner.Staging.Import
-			if importErr := importer.Import(operationCtx, filepath.Dir(layoutPath), imageRef); importErr != nil {
+			finish := beginStage("oci_import")
+			importErr := importer.Import(operationCtx, filepath.Dir(layoutPath), imageRef)
+			finish(importErr)
+			if importErr != nil {
 				return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, importErr)
 			}
-			if restoreImageRef == "" {
-				restoreImageRef = imageRef
-			}
+			restoreImageRef = imageRef
 		}
 	}
 	if a.RestoreArtifactRoot != "" {
 		if a.RestoreManifestInput == nil {
 			return a.fail(ctx, snapshot, ErrorCapabilityUnsupported, fmt.Errorf("restore artifact root configured without a manifest input provider"))
 		}
+		finish := beginStage("manifest_input")
 		input, inputErr := a.RestoreManifestInput(operationCtx, checkpointDir, snapshot, pod, fingerprint)
+		finish(inputErr)
 		if inputErr != nil {
 			code := ErrorRuntimeIncompatible
 			var capability *RestoreCapabilityError
 			if errors.As(inputErr, &capability) {
 				code = ErrorCapabilityUnsupported
 			}
-			return a.fail(ctx, snapshot, code, inputErr)
+			return failLocalPublication(code, inputErr)
 		}
-		_, _, manifestDigest, inputErr := BuildRestoreManifest(operationCtx, input)
+		finish = beginStage("manifest_build")
+		manifest, rawManifest, manifestDigest, inputErr := buildRestoreManifest(operationCtx, input, beginStage)
+		finish(inputErr)
 		if inputErr != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, inputErr)
+			return failLocalPublication(ErrorArtifactUploadFailed, inputErr)
 		}
 		publication.ManifestDigest = manifestDigest
-		if err := journal.Save(operationCtx, publication); err != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
+		finish = beginStage("manifest_seal")
+		sealErr := journal.Save(operationCtx, publication)
+		finish(sealErr)
+		if sealErr != nil {
+			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, sealErr)
 		}
-		restoreManifestDigest, _, inputErr = stageRestoreArtifacts(operationCtx, a.RestoreArtifactRoot, checkpointDir, input, &publication)
+		finish = beginStage("resolver_staging")
+		restoreManifestDigest, _, inputErr = stagePreparedRestoreArtifacts(operationCtx, a.RestoreArtifactRoot, checkpointDir, input, manifest, rawManifest, manifestDigest, &publication)
+		finish(inputErr)
 		if inputErr != nil {
-			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, inputErr)
+			return failLocalPublication(ErrorArtifactUploadFailed, inputErr)
 		}
-		prefix := strings.TrimSuffix(strings.TrimSpace(a.RestoreImageRefPrefix), "/")
-		if prefix == "" {
-			prefix = "osb-vm-snap"
-		}
-		restoreImageRef = prefix + "/" + string(snapshot.UID)
 	}
 	publication.PublisherFinished = true
 	if err := journal.Save(operationCtx, publication); err != nil {
 		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 	}
-	return a.succeed(ctx, snapshot, pod, artifact, fingerprint, restoreManifestDigest, restoreImageRef)
+	return a.succeed(ctx, snapshot, pod, artifact, fingerprint, restoreManifestDigest, restoreImageRef, checkpointProcessArgs(checkpointDir))
 }
 
 func classifyCheckpointError(err error) string {
@@ -539,7 +566,7 @@ func (a *Agent) taskID(ctx context.Context, pod *corev1.Pod) (string, error) {
 	return resolver.SandboxTaskID(ctx, pod.Namespace, pod.Name, string(pod.UID))
 }
 
-func (a *Agent) succeed(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, pod *corev1.Pod, artifact ArtifactRef, fingerprint *sandboxv1alpha1.RuntimeFingerprint, restoreManifestDigest, restoreImageRef string) error {
+func (a *Agent) succeed(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, pod *corev1.Pod, artifact ArtifactRef, fingerprint *sandboxv1alpha1.RuntimeFingerprint, restoreManifestDigest, restoreImageRef string, workloadProcessArgs []string) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := a.Client.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
@@ -558,6 +585,7 @@ func (a *Agent) succeed(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSn
 		latest.Status.ArtifactMediaType = artifact.MediaType
 		latest.Status.RestoreManifestDigest = restoreManifestDigest
 		latest.Status.RestoreImageRef = restoreImageRef
+		latest.Status.WorkloadProcessArgs = workloadProcessArgs
 		latest.Status.RuntimeFingerprint = fingerprint
 		latest.Status.Resources = podResources(pod)
 		setAgentConditions(&latest.Status, true, "SnapshotReady", "VM checkpoint artifact is ready")

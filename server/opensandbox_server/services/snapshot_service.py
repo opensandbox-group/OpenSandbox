@@ -53,6 +53,7 @@ from opensandbox_server.services.snapshot_runtime import (
     NoopSnapshotRuntime,
     SnapshotCreateSpec,
     SnapshotRuntime,
+    SnapshotRuntimeIdentityConflict,
     SnapshotRuntimeStatus,
     SnapshotSubmissionIdentity,
     SnapshotRuntimeUnavailable,
@@ -325,7 +326,7 @@ class PersistedSnapshotService(SnapshotService):
 
         # VM snapshots are accepted asynchronously: the SandboxSnapshot CR is
         # authoritative, so a CREATING record is reconciled against the CR on
-        # read (OSEP-0015 §5). Rootfs records are terminal by the time they are
+        # read (OSEP-0015 搂5). Rootfs records are terminal by the time they are
         # persisted and are served straight from SQLite.
         if (record.submission is not None or record.snapshot_type is SnapshotType.VM_SNAPSHOT) and record.status.state in (SnapshotState.CREATING, SnapshotState.READY):
             record = self._reconcile_vm_snapshot(record) or record
@@ -382,6 +383,14 @@ class PersistedSnapshotService(SnapshotService):
                 snapshot_id,
                 **kwargs,
             )
+        except SnapshotRuntimeIdentityConflict as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "SNAPSHOT::DELETE_CONFLICT",
+                    "message": str(exc),
+                },
+            ) from exc
         except SnapshotRuntimeUnavailable as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -864,7 +873,7 @@ class PersistedSnapshotService(SnapshotService):
                     kwargs["team_id"] = record.restore_config.team_id
                 if record.snapshot_type is SnapshotType.VM_SNAPSHOT or record.submission is not None:
                     kwargs["expected_uid"] = record.restore_config.runtime_uid or ""
-                deleted = self._delete_runtime_snapshot(record.id, **kwargs)
+                deleted = self._delete_runtime_snapshot(record.id, pending=True, **kwargs)
                 if deleted is False:
                     return False
             except Exception as exc:  # noqa: BLE001
@@ -1004,7 +1013,9 @@ class PersistedSnapshotService(SnapshotService):
 
         return None
 
-    def _delete_runtime_snapshot(self, snapshot_id: str, **kwargs) -> bool | None:
+    def _delete_runtime_snapshot(
+        self, snapshot_id: str, *, pending: bool = False, **kwargs
+    ) -> bool | None:
         """
         Call the active runtime's delete_snapshot with only the keywords it accepts.
 
@@ -1012,8 +1023,13 @@ class PersistedSnapshotService(SnapshotService):
         runtime takes expected_uid, the Flux runtime takes team_id, and the
         Docker runtime takes neither. Filtering here keeps one call site valid
         for all three backends.
+
+        ``pending`` prefers the non-blocking variant so background
+        reconciliation never waits for finalizers to drain.
         """
         delete = self._snapshot_runtime.delete_snapshot
+        if pending:
+            delete = getattr(self._snapshot_runtime, "delete_snapshot_pending", delete)
         try:
             parameters = inspect.signature(delete).parameters
         except (TypeError, ValueError):

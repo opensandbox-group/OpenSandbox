@@ -617,6 +617,39 @@ def test_delete_waits_until_runtime_confirms_cr_absent(tmp_path) -> None:
     assert repo.get(record.id) is None
 
 
+def test_reconcile_deleting_does_not_wait_for_finalizers(tmp_path) -> None:
+    from tests.snapshot_fixtures import vm_snapshot_cr
+    from tests.test_k8s_snapshot_runtime import FakeK8sClient
+    from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime, build_public_snapshot_name
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = _snapshot_record("vm-background-delete", SnapshotState.DELETING)
+    record.snapshot_type = SnapshotType.VM_SNAPSHOT
+    record.restore_config = vm_restore_config()
+    record = repo.create(record)
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(record.id)
+    client.objects[name] = vm_snapshot_cr(record)
+    client.objects[name]["metadata"]["deletionTimestamp"] = "2026-11-25T00:00:00Z"
+    runtime = KubernetesSnapshotRuntime(client, namespace="default")
+    service = PersistedSnapshotService(
+        repo, StubSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False,
+    )
+    try:
+        from unittest.mock import patch
+
+        with patch("opensandbox_server.services.k8s.snapshot_runtime.time.sleep") as sleep:
+            sleep.side_effect = lambda _: client.objects.pop(name)
+            service.reconcile_vm_snapshots_once()
+        assert repo.get(record.id).status.state is SnapshotState.DELETING
+
+        del client.objects[name]
+        service.reconcile_vm_snapshots_once()
+        assert repo.get(record.id) is None
+    finally:
+        service.close()
+
+
 def test_shutdown_stops_periodic_vm_reconcile(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     record = _snapshot_record("vm-background", SnapshotState.CREATING)

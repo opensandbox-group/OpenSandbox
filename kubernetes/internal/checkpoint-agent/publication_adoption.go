@@ -23,7 +23,7 @@ import (
 // that its side effects stopped, so failed and incomplete publishers stay fenced.
 func (a *Agent) recoverSuccessfulPublication(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, journal PublicationJournal, record *PublicationRecord) error {
 	s := snapshot.Status
-	if s.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed || s.ObservedGeneration != snapshot.Generation || record.Archive == nil || record.OCI == nil || len(record.Files) == 0 || record.ManifestDigest == "" || record.Owner.ImageRef == "" || record.Owner.ResolverRoot == "" || record.Owner.LeaseRuntime.Snapshotter == "" {
+	if s.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed || s.ObservedGeneration != record.Owner.Identity.Generation || record.Archive == nil || record.OCI == nil || len(record.Files) == 0 || record.ManifestDigest == "" || record.Owner.ImageRef == "" || record.Owner.ResolverRoot == "" || record.Owner.LeaseRuntime.Snapshotter == "" {
 		return fmt.Errorf("%w: successful sealed publication evidence is incomplete", errSnapshotCleanupPending)
 	}
 	if s.ArtifactURI != record.OCI.URI || s.ArchiveSha256 != record.OCI.Digest || s.ArtifactSizeBytes != record.OCI.SizeBytes || s.ArtifactMediaType != record.OCI.MediaType || s.RestoreManifestDigest != record.ManifestDigest || s.RestoreImageRef != record.Owner.ImageRef || s.SourceNodeName != record.Owner.NodeName || s.SourcePodName == "" || s.SourcePodName != snapshot.Annotations[ClaimSourcePodAnnotation] || s.SourcePodUID == "" || s.SourcePodUID != snapshot.Annotations[ClaimSourceUIDAnnotation] {

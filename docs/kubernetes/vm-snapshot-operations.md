@@ -1,4 +1,4 @@
-﻿---
+---
 title: VM snapshot runtime activation prerequisites
 description: Observed runtime prerequisites and controlled acceptance sequence for the OSEP-0015 no-share path.
 ---
@@ -298,6 +298,23 @@ binary, staged content and standard Pod lifecycle work together. Do not write
 directly to containerd's metadata database or replace a kubelet-owned Task.
 The OpenSandbox staging/restore adapter must be bound to a passing canary.
 
+### Source continuation after checkpoint
+
+The checkpoint-agent pauses a running source task before the runtime checkpoint and
+resumes only the task that it paused. If `Resume` fails because the TTRPC connection
+has closed (for example, `ttrpc: closed`), the agent makes up to three dial attempts
+to the same shim socket and retries `Resume` once if a dial succeeds, within the
+30-second recovery deadline. Semantic resume errors are not retried. If recovery
+fails, the agent does not publish a successful checkpoint.
+
+A Firecracker VM save or resume acknowledgment does not prove source continuation.
+In the node-221 diagnostic on 2026-11-23, the shim logged a successful capture, but
+its guest-agent health check timed out during the VM pause window. The shim then
+exited, all three redials failed because its socket was gone, and the original Pod
+lost readiness. Verify that the same Pod and workload still respond, and that the
+canary's in-memory nonce is unchanged while its journal counter advances. Do not
+use raw files from a failed attempt as a Ready template.
+
 ## Acceptance after an isolated handler is available
 
 1. Record loaded handler/ConfigPath, exact runtime and guest BOM, artifact
@@ -450,6 +467,18 @@ therefore retain independent evidence; they do not overwrite the first
 snapshot's lease. The node provider reads only the current snapshot's evidence.
 A lease entry without a resource reference is insufficient. Source retention
 does not establish exclusive target-device ownership or a completed handoff.
+
+## Node-local checkpoint image names
+
+New checkpoint publications import an explicitly tagged, Docker-normalized name
+(for example, `docker.io/osb-vm-snap/<snapshot-uid>:latest`). The exact same name
+is sealed in the publication journal, exposed in `restoreImageRef`, and used by
+the restore Pod. The registry portion is part of the local CRI lookup key, not
+a registry dependency: restore keeps `imagePullPolicy: Never`.
+
+Existing publications retain their recorded references. Cleanup and warm source
+verification still verify the exact historical name, artifact identity and
+runtime ownership; do not retag or rewrite old snapshots to fix image lookup.
 
 ## 2026-11-18 live schema and controller follow-up
 
@@ -607,6 +636,14 @@ evidence. Install the WarmMapping CRD and updated status/finalizer RBAC before
 deploying the controller and agent. Namespaced agents keep namespaced mutations
 and receive only read access to cluster-scoped RuntimeClasses.
 
+Public DELETE for a VM snapshot polls the live Kubernetes API for finalizer
+completion for up to 30 seconds, separately from Kubernetes request timeouts.
+It returns `204` only after runtime cleanup is confirmed and the snapshot record
+is removed. If cleanup is still pending it returns `409`; background
+reconciliation continues without waiting in that polling loop. If the record
+has already been removed by the time a later request starts, it returns `404`.
+`204` does not imply that containerd collected content held by other references.
+
 Warm commands on Linux inherit the mapping UID lock, including the no-unpack
 importer and sparse tar subprocesses. A child surviving agent termination keeps
 the lock until it exits. This is process exclusion, not proof that an uncertain
@@ -658,11 +695,47 @@ in progress and prevents acknowledgment; retries repeat deletion and sync.
 
 A publication must carry the new `publisherFinished` journal receipt before
 automatic cleanup is allowed. The agent writes it after publication operations
-have returned successfully. Historical records, interrupted publishers, and
-failed operations without this receipt remain cleanup-pending until verified
-adoption is implemented. New read-only BatchSandbox RBAC is required for the
+have returned successfully. It also writes the receipt if the checkpoint RPC
+acknowledges completion but source `Resume` fails before any artifact or lease
+is published. That snapshot remains Failed; the receipt only permits normal
+UID-scoped deletion after the claim deadline and consumer checks. If the
+checkpoint and any retention lease preparation have completed, a synchronous
+failure in the built-in local archive or OCI publishing and verification steps
+can also record the end of the writer, even at the operation deadline. After
+OCI import explicitly returns success, the same receipt can record a returned
+manifest input, build, or resolver staging failure. The manifest digest must
+still be journaled before staging can write the final resolver paths. This
+receipt neither marks the snapshot Ready nor grants cleanup before the existing
+ownership, deadline and consumer checks. For a new local publication, any
+preexisting output in the cleanup scope is a conflict and stops the operation
+before checkpoint; a matching UID path is not sufficient evidence of ownership.
+A failed or ambiguous CRI import or an unknown checkpoint RPC outcome does not
+authorize cleanup. Unsealed publications remain
+cleanup-pending unless their success can be verified through the sealed
+publication adoption path. New read-only BatchSandbox RBAC is required for the
 agent's consumer check. This code is not yet deployed or accepted against the
 complete node lifecycle.
+
+When Kubernetes starts a finalizer-protected DELETE, its metadata generation
+advances once without changing the snapshot spec. The agent uses the capture
+generation encoded by the UID-scoped claim to read the original journal; the
+acknowledgment and compare-and-swap still use the current deletion generation.
+A gap greater than one, mismatched claim, or unfinished publication does not
+permit cleanup. Cleanup-oriented WarmMapping recovery uses the same capture
+identity, but new warm requests still reject a deleting snapshot.
+
+Checkpoint publication stage logs correlate the claimed snapshot UID,
+operation, node, and claim deadline with OCI import, manifest input (including
+BOM measurement), manifest build, its nested memory and state hashes, manifest
+journal seal, and resolver staging. A stage start without a finish means its
+return was not observed; it does not prove the stage consumed the entire
+remaining window. Nested hash durations are part of the build duration.
+These logs do not change the deadline or establish API readiness or cleanup.
+
+The gzip archive writer favors encoding speed for large sparse checkpoint disks.
+It still archives and verifies their complete logical contents; no media type,
+OCI layout, archive reader, or existing artifact is changed. Capture, archive,
+OCI and runtime import still count against the operation deadline.
 
 The controller finalizer still needs deployed node cleanup acceptance, with
 active restore protection and durable ownership records for partial publishes.
@@ -678,6 +751,12 @@ publication cannot replace a previously recorded digest or file inventory.
 Corrupt records and root/owner mismatches stop publication. This journal is a
 prerequisite for cleanup recovery; its presence alone does not acknowledge
 cleanup, authorize historical asset adoption, or complete prewarming.
+
+With a sealed inventory, checkpoint publication checks the archive and OCI
+outer digest and length during the same pass that verifies the contained
+files. Resolver staging reuses the measured manifest whose digest was recorded
+in the journal. It still revalidates the full source inventory and verifies
+copied objects before publishing the digest-addressed directory.
 
 Import, archive, OCI, and resolver temporary files are staged under recorded
 snapshot UID and operation directories. A process exit can leave partial files,

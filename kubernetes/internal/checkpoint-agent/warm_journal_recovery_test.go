@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +30,7 @@ func removeWarmJournal(t *testing.T, w *WarmAgent, r WarmRecord) string {
 }
 
 func TestWarmJournalRecoveryAdoptsOnlyPositiveCompletedOperation(t *testing.T) {
-	for _, mode := range []string{"ready", "ready-expired", "pending", "failed", "deleting", "source-deleting", "spec-changed", "pending-expired"} {
+	for _, mode := range []string{"ready", "ready-expired", "pending", "failed", "deleting", "source-deleting", "source-delete-generation", "spec-changed", "pending-expired"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			w, request, store := warmExecutorFixture(t)
@@ -47,12 +48,21 @@ func TestWarmJournalRecoveryAdoptsOnlyPositiveCompletedOperation(t *testing.T) {
 				current.Status.Phase = sandboxv1alpha1.WarmMappingPhaseFailed
 				current.Status.CleanupPending = true
 				require.NoError(t, w.Checkpoint.Client.Status().Update(ctx, current))
-			case "source-deleting":
+			case "source-deleting", "source-delete-generation":
 				source := &sandboxv1alpha1.SandboxSnapshot{}
 				require.NoError(t, w.Checkpoint.Client.Get(ctx, client.ObjectKey{Namespace: request.Namespace, Name: request.Spec.SnapshotName}, source))
 				source.Finalizers = append(source.Finalizers, nodeSnapshotCleanupFinalizer)
 				require.NoError(t, w.Checkpoint.Client.Update(ctx, source))
 				require.NoError(t, w.Checkpoint.Client.Delete(ctx, source))
+				if mode == "source-delete-generation" {
+					// Model the apiserver's terminating metadata, without a fake spec change.
+					require.NoError(t, w.Checkpoint.Client.Get(ctx, client.ObjectKeyFromObject(source), source))
+					source.Generation++
+					require.Equal(t, fmt.Sprintf("%s-%d", source.UID, source.Generation-1), source.Annotations[ClaimOperationAnnotation])
+					require.NoError(t, w.Checkpoint.Client.Update(ctx, source))
+					_, err := w.readSource(ctx, r.Owner)
+					require.Error(t, err, "normal warm admission must reject a deleting source")
+				}
 				fallthrough
 			case "deleting":
 				require.NoError(t, w.Checkpoint.Client.Delete(ctx, current))
@@ -98,7 +108,7 @@ func TestWarmJournalRecoveryAdoptsOnlyPositiveCompletedOperation(t *testing.T) {
 			mapping := &sandboxv1alpha1.WarmMapping{}
 			loadErr = w.Checkpoint.APIReader.Get(ctx, client.ObjectKeyFromObject(request), mapping)
 			switch mode {
-			case "deleting", "source-deleting":
+			case "deleting", "source-deleting", "source-delete-generation":
 				require.True(t, apierrors.IsNotFound(loadErr))
 				require.True(t, got.CleanupComplete)
 				require.Empty(t, store.images)

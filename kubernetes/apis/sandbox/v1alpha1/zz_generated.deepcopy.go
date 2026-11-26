@@ -509,6 +509,11 @@ func (in *SandboxSnapshotStatus) DeepCopyInto(out *SandboxSnapshotStatus) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.WorkloadProcessArgs != nil {
+		in, out := &in.WorkloadProcessArgs, &out.WorkloadProcessArgs
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.RuntimeFingerprint != nil {
 		in, out := &in.RuntimeFingerprint, &out.RuntimeFingerprint
 		*out = new(RuntimeFingerprint)

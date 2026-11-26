@@ -89,6 +89,72 @@ func TestShimCheckpointPreservesGuestPauseContract(t *testing.T) {
 	}
 }
 
+func TestShimCheckpointReconnectsWhenResumeConnectionCloses(t *testing.T) {
+	initial := &lifecycleShimTask{
+		status:    tasktypes.Status_RUNNING,
+		resumeErr: errors.New("ttrpc: closed"),
+	}
+	replacement := &lifecycleShimTask{status: tasktypes.Status_PAUSED}
+	client := NewShimClientForRPC(initial)
+	client.redial = func(context.Context) (checkpointRPC, func() error, error) {
+		return replacement, func() error { return nil }, nil
+	}
+
+	if err := client.Checkpoint(context.Background(), ShimCheckpointRequest{ID: "workload", Path: "/checkpoint"}); err != nil {
+		t.Fatalf("Checkpoint returned error after successful reconnect: %v", err)
+	}
+	if !reflect.DeepEqual(initial.calls, []string{"state:workload", "pause:workload", "checkpoint:workload", "resume:workload"}) {
+		t.Fatalf("initial calls=%v", initial.calls)
+	}
+	if !reflect.DeepEqual(replacement.calls, []string{"resume:workload"}) {
+		t.Fatalf("replacement calls=%v, want resume retry", replacement.calls)
+	}
+}
+func TestShimCheckpointRetriesTransientShimRedial(t *testing.T) {
+	initial := &lifecycleShimTask{
+		status:    tasktypes.Status_RUNNING,
+		resumeErr: errors.New("ttrpc: closed"),
+	}
+	replacement := &lifecycleShimTask{status: tasktypes.Status_PAUSED}
+	client := NewShimClientForRPC(initial)
+	redials := 0
+	client.redial = func(context.Context) (checkpointRPC, func() error, error) {
+		redials++
+		if redials == 1 {
+			return nil, nil, errors.New("dial unix: connection refused")
+		}
+		return replacement, func() error { return nil }, nil
+	}
+
+	if err := client.Checkpoint(context.Background(), ShimCheckpointRequest{ID: "workload", Path: "/checkpoint"}); err != nil {
+		t.Fatalf("Checkpoint returned error after transient redial failure: %v", err)
+	}
+	if redials != 2 {
+		t.Fatalf("redial attempts=%d, want 2", redials)
+	}
+	if !reflect.DeepEqual(replacement.calls, []string{"resume:workload"}) {
+		t.Fatalf("replacement calls=%v, want resume retry", replacement.calls)
+	}
+}
+func TestShimCheckpointDoesNotReconnectOnSemanticResumeFailure(t *testing.T) {
+	resumeErr := errors.New("task is not paused")
+	initial := &lifecycleShimTask{status: tasktypes.Status_RUNNING, resumeErr: resumeErr}
+	client := NewShimClientForRPC(initial)
+	redialled := false
+	client.redial = func(context.Context) (checkpointRPC, func() error, error) {
+		redialled = true
+		return &lifecycleShimTask{status: tasktypes.Status_PAUSED}, nil, nil
+	}
+
+	err := client.Checkpoint(context.Background(), ShimCheckpointRequest{ID: "workload", Path: "/checkpoint"})
+	if !errors.Is(err, resumeErr) {
+		t.Fatalf("Checkpoint error=%v, want semantic resume error", err)
+	}
+	if redialled {
+		t.Fatal("semantic resume failure unexpectedly triggered shim reconnect")
+	}
+}
+
 func TestShimCheckpointResumesWithFreshDeadlineAfterCancellationAndJoinsErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

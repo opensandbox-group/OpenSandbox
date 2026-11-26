@@ -70,7 +70,14 @@ func (w *WarmAgent) verifyPublicationPolicy(ctx context.Context, owner WarmOwner
 		defer cancel()
 	}
 	a := w.Checkpoint
-	journal, expected, err := a.publicationIntent(source, a.ArtifactStore)
+	capture := source
+	if !source.DeletionTimestamp.IsZero() {
+		capture, err = snapshotForPublicationCleanup(source)
+		if err != nil {
+			return warmPublication{}, err
+		}
+	}
+	journal, expected, err := a.publicationIntent(capture, a.ArtifactStore)
 	if err != nil {
 		return warmPublication{}, err
 	}
@@ -79,7 +86,7 @@ func (w *WarmAgent) verifyPublicationPolicy(ctx context.Context, owner WarmOwner
 		return warmPublication{}, err
 	}
 	s, fp := source.Status, source.Status.RuntimeFingerprint
-	if record.Owner != expected.Owner || !record.PublisherFinished || record.CleanupStarted || record.CleanupComplete || record.Archive == nil || record.OCI == nil || len(record.Files) == 0 ||
+	if !a.matchesPublicationOwner(record.Owner, expected.Owner) || !record.PublisherFinished || record.CleanupStarted || record.CleanupComplete || record.Archive == nil || record.OCI == nil || len(record.Files) == 0 ||
 		s.ArtifactURI != record.OCI.URI || s.ArchiveSha256 != record.OCI.Digest || s.ArtifactSizeBytes != record.OCI.SizeBytes || s.ArtifactMediaType != record.OCI.MediaType || s.RestoreManifestDigest != record.ManifestDigest || s.RestoreImageRef != record.Owner.ImageRef ||
 		record.Owner.ImportRuntime.Address != owner.Runtime.Address || record.Owner.ImportRuntime.Namespace != owner.Runtime.Namespace || record.Owner.LeaseRuntime.Address != owner.Runtime.Address || record.Owner.LeaseRuntime.Namespace != owner.Runtime.Namespace || record.Owner.LeaseRuntime.Snapshotter != owner.Runtime.Snapshotter ||
 		fp.ContainerdNamespace != owner.Runtime.Namespace || fp.RuntimeSnapshotter != owner.Runtime.Snapshotter {
@@ -244,8 +251,19 @@ func (w *WarmAgent) readSourcePolicy(ctx context.Context, owner WarmOwner, enfor
 		return nil, err
 	}
 	b, s := owner.Binding, snapshot.Status
-	if snapshot.UID == "" || string(snapshot.UID) != b.SnapshotUID || snapshot.Generation != b.SnapshotGeneration || !snapshot.DeletionTimestamp.IsZero() && (!allowDeleting || !slices.Contains(snapshot.Finalizers, nodeSnapshotCleanupFinalizer)) ||
-		snapshot.Spec.Policy.Type != sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot || !a.acceptsSnapshot(snapshot) || s.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed || s.ObservedGeneration != snapshot.Generation ||
+	generation := snapshot.Generation
+	if !snapshot.DeletionTimestamp.IsZero() {
+		if !allowDeleting || !slices.Contains(snapshot.Finalizers, nodeSnapshotCleanupFinalizer) {
+			return nil, errors.New("warm source is deleting")
+		}
+		capture, err := snapshotForPublicationCleanup(snapshot)
+		if err != nil {
+			return nil, err
+		}
+		generation = capture.Generation
+	}
+	if snapshot.UID == "" || string(snapshot.UID) != b.SnapshotUID || generation != b.SnapshotGeneration ||
+		snapshot.Spec.Policy.Type != sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot || !a.acceptsSnapshot(snapshot) || s.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed || s.ObservedGeneration != generation ||
 		s.SourceNodeName != b.SourceNodeName || snapshot.Spec.RuntimeClassName != b.RuntimeClassName || s.RestoreManifestDigest != b.ManifestDigest || s.ArchiveSha256 != b.ArtifactDigest || s.ArtifactSizeBytes != b.ArtifactSizeBytes || s.ArtifactMediaType != MediaTypeOCIIndex {
 		return nil, errors.New("warm source is unavailable or differs from its immutable binding")
 	}

@@ -115,19 +115,31 @@ func sealedSuccessFixture(t *testing.T) (*Agent, *sandboxv1alpha1.SandboxSnapsho
 // Without verified recovery, a successful legacy publication can never finish
 // deletion even when all of its exact owned assets are still verifiable.
 func TestAgentDeletionRecoversSuccessfulSealedPublication(t *testing.T) {
-	a, snapshot, journal, record, _, _ := sealedSuccessFixture(t)
-	require.NoError(t, a.ProcessSnapshot(context.Background(), snapshot))
-	completed, err := journal.Load(context.Background(), record.Owner.Identity)
-	require.NoError(t, err)
-	require.True(t, completed.PublisherFinished)
-	require.True(t, completed.CleanupComplete)
-	path, err := FileArtifactPath(*record.Archive)
-	require.NoError(t, err)
-	_, err = os.Stat(path)
-	require.True(t, os.IsNotExist(err))
-	current := &sandboxv1alpha1.SandboxSnapshot{}
-	require.NoError(t, a.Client.Get(context.Background(), client.ObjectKeyFromObject(snapshot), current))
-	require.True(t, snapshotuse.CleanupAcknowledged(current, a.clock()))
+	for _, deletingGenerationBumped := range []bool{false, true} {
+		name := "equal-generation"
+		if deletingGenerationBumped {
+			name = "bumped-delete-generation"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, snapshot, journal, record, _, _ := sealedSuccessFixture(t)
+			if deletingGenerationBumped {
+				snapshot.Generation++
+				require.NoError(t, a.Client.Update(context.Background(), snapshot))
+			}
+			require.NoError(t, a.ProcessSnapshot(context.Background(), snapshot))
+			completed, err := journal.Load(context.Background(), record.Owner.Identity)
+			require.NoError(t, err)
+			require.True(t, completed.PublisherFinished)
+			require.True(t, completed.CleanupComplete)
+			path, err := FileArtifactPath(*record.Archive)
+			require.NoError(t, err)
+			_, err = os.Stat(path)
+			require.True(t, os.IsNotExist(err))
+			current := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, a.Client.Get(context.Background(), client.ObjectKeyFromObject(snapshot), current))
+			require.True(t, snapshotuse.CleanupAcknowledged(current, a.clock()))
+		})
+	}
 }
 
 // RuntimeClass equality cannot authorize a distinct logical restore template.

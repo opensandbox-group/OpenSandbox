@@ -221,7 +221,7 @@ func TestOSEP0015MockFullChainCheckpointToRestore(t *testing.T) {
 	require.Greater(t, readySnapshot.Status.ArtifactSizeBytes, int64(0))
 	require.NotEmpty(t, expectedManifestDigest)
 	require.Equal(t, expectedManifestDigest, readySnapshot.Status.RestoreManifestDigest)
-	require.Equal(t, "osb-vm-snap/"+string(snapshotUID), readySnapshot.Status.RestoreImageRef)
+	require.Equal(t, "docker.io/osb-vm-snap/"+string(snapshotUID)+":latest", readySnapshot.Status.RestoreImageRef)
 	require.NotNil(t, readySnapshot.Status.RuntimeFingerprint)
 	require.Equal(t, nodeName, readySnapshot.Status.SourceNodeName)
 	require.Equal(t, string(sourceUID), readySnapshot.Status.SourcePodUID)

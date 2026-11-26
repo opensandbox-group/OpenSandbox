@@ -207,6 +207,51 @@ def test_delete_snapshot_returns_409_when_snapshot_delete_conflicts(
     }
 
 
+def test_delete_vm_returns_204_when_background_finishes_during_confirmation(
+    client, auth_headers, monkeypatch, tmp_path,
+) -> None:
+    from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState, SnapshotStatusRecord, SnapshotType
+    from tests.snapshot_fixtures import vm_restore_config, vm_snapshot_cr
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = repo.create(SnapshotRecord(
+        id="11111111-2222-4333-8444-555555555555",
+        source_sandbox_id="source",
+        snapshot_type=SnapshotType.VM_SNAPSHOT,
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+        restore_config=vm_restore_config(),
+    ))
+    snapshot = vm_snapshot_cr(record)
+    k8s = Mock()
+    k8s.get_custom_object.side_effect = lambda **kwargs: snapshot or None
+
+    def request_delete(**kwargs):
+        snapshot["metadata"]["deletionTimestamp"] = "2026-11-25T00:00:00Z"
+
+    k8s.delete_custom_object.side_effect = request_delete
+    runtime = KubernetesSnapshotRuntime(k8s, namespace="default")
+    service = PersistedSnapshotService(repo, Mock(), runtime, recover_unfinished_snapshots=False)
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+    sleeps = []
+
+    def complete_finalizer(seconds):
+        sleeps.append(seconds)
+        assert repo.get(record.id).status.state is SnapshotState.DELETING
+        snapshot.clear()
+        service.reconcile_vm_snapshots_once()
+        assert repo.get(record.id) is None
+
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", complete_finalizer)
+    path = f"/v1/snapshots/{record.id}"
+    try:
+        response = client.delete(path, headers=auth_headers)
+        assert (response.status_code, response.content) == (204, b"")
+        assert len(sleeps) == 1
+        assert client.delete(path, headers=auth_headers).status_code == 404
+    finally:
+        service.close()
+
+
 def test_snapshot_routes_can_use_persisted_service(
     client: TestClient,
     auth_headers: dict,

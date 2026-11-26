@@ -20,6 +20,18 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
+// The complete inventory checks already verify the outer digest and length.
+// Only legacy publications without an inventory need a separate digest pass.
+func verifyCheckpointPublicationArtifact(ctx context.Context, artifact ArtifactRef, files []RestoreObject, oci bool) error {
+	if len(files) == 0 {
+		return verifyArtifact(ctx, artifact)
+	}
+	if oci {
+		return VerifyOCIInventory(ctx, artifact, files)
+	}
+	return VerifyArchiveInventory(ctx, artifact, files)
+}
+
 // VerifyOCIInventory binds the entire imported checkpoint and its OCI config to
 // the same measured file set used by resolver staging. It streams large disks
 // and never logs file contents or guest tokens.

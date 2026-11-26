@@ -218,6 +218,38 @@ func TestBuildCheckpointOCIIndexProducesImportableContainerdLayout(t *testing.T)
 	}
 }
 
+// A restore Pod references the checkpoint image by its canonical reference.
+// containerd's CRI checkpoint importer resolves the layout's
+// org.opencontainers.image.ref.name annotation before falling back to the
+// checkpointed container status, so publishing the bare snapshot UID leaves the
+// importer with a reference that was never imported.
+func TestPublishOCIBindsCanonicalRestoreReferenceToIndex(t *testing.T) {
+	ctx := context.Background()
+	source, _ := flatKataCheckpointFixture(t)
+	root := t.TempDir()
+	store := NewOCIFileArtifactStore(root)
+	imageRef := "docker.io/osb-vm-snap/7d6180a6-022a-42d2-8d14-988c6ef240df:latest"
+	artifact, err := store.PublishOCI(ctx, "7d6180a6-022a-42d2-8d14-988c6ef240df", imageRef, source, "io.containerd.kata.v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := FileArtifactPath(artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index v1.Index
+	if err := json.Unmarshal(raw, &index); err != nil {
+		t.Fatal(err)
+	}
+	if got := index.Annotations[AnnotationCheckpointReference]; got != imageRef {
+		t.Fatalf("checkpoint reference annotation = %q, want canonical restore reference %q", got, imageRef)
+	}
+}
+
 func TestBuildCheckpointOCIIndexRejectsIncompleteSourceAndLeavesNoLayout(t *testing.T) {
 	source := t.TempDir()
 	layout := filepath.Join(t.TempDir(), "snapshot-oci")

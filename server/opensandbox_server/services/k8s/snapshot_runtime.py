@@ -40,6 +40,7 @@ from opensandbox_server.services.snapshot_models import (
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotCreateSpec,
     SnapshotRuntimeStatus,
+    SnapshotRuntimeIdentityConflict,
     SnapshotRuntimeUnavailable,
 )
 
@@ -65,6 +66,7 @@ VM_SNAPSHOT_UNSUPPORTED_ERROR_CODE = "CAPABILITY_NOT_SUPPORTED"
 MAIN_CONTAINER_NAME = "sandbox"
 DEFAULT_WAIT_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+DEFAULT_DELETE_WAIT_TIMEOUT_SECONDS = 30.0
 
 
 def _stable_hex(value: str) -> str:
@@ -90,6 +92,7 @@ class KubernetesSnapshotRuntime:
         namespace: str,
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        delete_wait_timeout_seconds: float = DEFAULT_DELETE_WAIT_TIMEOUT_SECONDS,
         enable_vm_snapshot: bool = False,
         vm_runtime_class_name: str | None = None,
         rootfs_runtime_class_name: str | None = None,
@@ -98,6 +101,7 @@ class KubernetesSnapshotRuntime:
         self._namespace = namespace
         self._wait_timeout_seconds = wait_timeout_seconds
         self._poll_interval_seconds = poll_interval_seconds
+        self._delete_wait_timeout_seconds = delete_wait_timeout_seconds
         self._enable_vm_snapshot = enable_vm_snapshot
         self._vm_runtime_class_name = vm_runtime_class_name
         self._rootfs_runtime_class_name = rootfs_runtime_class_name
@@ -264,9 +268,18 @@ class KubernetesSnapshotRuntime:
     def delete_snapshot(
         self, snapshot_id: str, image: Optional[str] = None, *, expected_uid: str | None = None,
     ) -> bool:
+        return self._delete_snapshot(snapshot_id, expected_uid=expected_uid, wait=True)
+
+    def delete_snapshot_pending(
+        self, snapshot_id: str, image: Optional[str] = None, *, expected_uid: str | None = None,
+    ) -> bool:
+        """Request deletion without making background reconciliation wait."""
+        return self._delete_snapshot(snapshot_id, expected_uid=expected_uid, wait=False)
+
+    def _delete_snapshot(self, snapshot_id: str, *, expected_uid: str | None, wait: bool) -> bool:
         snapshot_name = build_public_snapshot_name(snapshot_id)
         try:
-            return self._delete_snapshot_cr(snapshot_name, expected_uid=expected_uid)
+            return self._delete_snapshot_cr(snapshot_name, expected_uid=expected_uid, wait=wait)
         except ApiException as exc:
             if exc.status == 404:
                 return True
@@ -282,29 +295,51 @@ class KubernetesSnapshotRuntime:
                 f"Kubernetes SandboxSnapshot {snapshot_name} deletion request unavailable"
             ) from exc
 
-    def _delete_snapshot_cr(self, snapshot_name: str, *, expected_uid: str | None) -> bool:
+    def _delete_snapshot_cr(self, snapshot_name: str, *, expected_uid: str | None, wait: bool) -> bool:
         current = self._get_snapshot_cr(snapshot_name)
         if current is None:
             return True
         preconditions = None
         is_vm = ((current.get("spec") or {}).get("policy") or {}).get("type") == SnapshotType.VM_SNAPSHOT.value
+        metadata = current.get("metadata") or {}
         if is_vm or expected_uid is not None:
-            metadata = current.get("metadata") or {}
             if not expected_uid or metadata.get("uid") != expected_uid:
-                raise RuntimeError("VM snapshot CR identity changed or was never bound; refusing deletion.")
+                raise SnapshotRuntimeIdentityConflict(
+                    "VM snapshot CR identity changed or was never bound; refusing deletion."
+                )
             if not metadata.get("resourceVersion"):
-                raise RuntimeError("VM snapshot CR identity lacks resourceVersion; refusing deletion.")
+                raise SnapshotRuntimeIdentityConflict(
+                    "VM snapshot CR identity lacks resourceVersion; refusing deletion."
+                )
             preconditions = {"uid": expected_uid, "resourceVersion": metadata["resourceVersion"]}
-        self._k8s_client.delete_custom_object(
-            group=_GROUP,
-            version=_VERSION,
-            namespace=self._namespace,
-            plural=_PLURAL,
-            name=snapshot_name,
-            **({"preconditions": preconditions} if preconditions else {}),
-        )
-        # DELETE acknowledges intent; finalizers may still be cleaning artifacts.
-        return self._get_snapshot_cr(snapshot_name) is None
+        if not (is_vm and metadata.get("deletionTimestamp")):
+            try:
+                self._k8s_client.delete_custom_object(
+                    group=_GROUP,
+                    version=_VERSION,
+                    namespace=self._namespace,
+                    plural=_PLURAL,
+                    name=snapshot_name,
+                    **({"preconditions": preconditions} if preconditions else {}),
+                )
+            except ApiException as exc:
+                if not (wait and is_vm and exc.status == 409):
+                    raise
+        # After a conflict, poll only if the same VM snapshot is already terminating.
+        deadline = time.monotonic() + (self._delete_wait_timeout_seconds if wait and is_vm else 0)
+        while True:
+            current = self._get_snapshot_cr(snapshot_name)
+            if current is None:
+                return True
+            if not (wait and is_vm):
+                return False
+            metadata = current.get("metadata") or {}
+            if metadata.get("uid") != expected_uid or not metadata.get("deletionTimestamp"):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self._poll_interval_seconds, remaining))
 
     def inspect_snapshot(self, snapshot_id: str, image: Optional[str] = None) -> SnapshotRuntimeStatus:
         snapshot_name = build_public_snapshot_name(snapshot_id)

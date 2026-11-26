@@ -32,6 +32,10 @@ class SnapshotRuntimeUnavailable(RuntimeError):
     """The runtime backend could not complete an operation reliably."""
 
 
+class SnapshotRuntimeIdentityConflict(RuntimeError):
+    """The runtime object no longer matches the persisted snapshot identity."""
+
+
 @dataclass(frozen=True)
 class SnapshotSubmissionIdentity:
     metadata_uid: str
@@ -164,5 +168,6 @@ __all__ = [
     "SnapshotCreateSpec",
     "SnapshotRuntimeStatus",
     "NoopSnapshotRuntime",
+    "SnapshotRuntimeIdentityConflict",
     "SnapshotRuntimeUnavailable",
 ]

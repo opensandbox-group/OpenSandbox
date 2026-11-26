@@ -204,6 +204,15 @@ type SandboxSnapshotStatus struct {
 	// +optional
 	RestoreImageRef string `json:"restoreImageRef,omitempty"`
 
+	// WorkloadProcessArgs is the checkpointed workload process command line. A
+	// restore Pod runs an already checkpointed process, so it cannot resolve a
+	// command from the checkpoint image config; containerd builds the container
+	// spec from the Pod command instead. Carrying the recorded arguments here
+	// keeps the restored container spec identical to the checkpointed process
+	// without inventing one.
+	// +optional
+	WorkloadProcessArgs []string `json:"workloadProcessArgs,omitempty"`
+
 	// RuntimeFingerprint is the source runtime metadata used for restore matching.
 	// +optional
 	RuntimeFingerprint *RuntimeFingerprint `json:"runtimeFingerprint,omitempty"`

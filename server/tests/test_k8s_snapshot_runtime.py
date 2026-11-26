@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from kubernetes.client import ApiException
@@ -358,10 +359,85 @@ def test_delete_snapshot_waits_for_finalizer_removal() -> None:
         client.objects[name]["metadata"]["deletionTimestamp"] = "2026-11-16T09:00:00Z"
 
     client.delete_custom_object = request_deletion
-    runtime = KubernetesSnapshotRuntime(client, namespace="default")
+    runtime = KubernetesSnapshotRuntime(
+        client,
+        namespace="default",
+        delete_wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
     assert runtime.delete_snapshot(SNAPSHOT_ID, expected_uid="test-snapshot-uid") is False
     del client.objects[name]
     assert runtime.delete_snapshot(SNAPSHOT_ID) is True
+
+
+def test_delete_snapshot_waits_until_finalizer_cleanup_finishes() -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _vm_snapshot_cr(phase="Succeed")
+    client.objects[name]["metadata"]["resourceVersion"] = "1"
+    confirmation_reads = 0
+    original_get = client.get_custom_object
+
+    def get_until_finalizer_finishes(**kwargs):
+        nonlocal confirmation_reads
+        obj = original_get(**kwargs)
+        if kwargs["plural"] == "sandboxsnapshots" and obj is not None:
+            confirmation_reads += 1
+            # The first confirmation still observes the CR terminating; the
+            # next read represents the finalizer having completed cleanup.
+            if confirmation_reads >= 3:
+                client.objects.pop(name, None)
+                return None
+        return obj
+
+    def request_deletion(**kwargs):
+        if name not in client.objects:
+            raise ApiException(status=404, reason="Not Found")
+        client.objects[name]["metadata"]["deletionTimestamp"] = "2026-11-16T09:00:00Z"
+
+    client.get_custom_object = get_until_finalizer_finishes
+    client.delete_custom_object = request_deletion
+    runtime = KubernetesSnapshotRuntime(
+        client,
+        namespace="default",
+        wait_timeout_seconds=0.1,
+        poll_interval_seconds=0,
+    )
+
+    assert runtime.delete_snapshot(SNAPSHOT_ID, expected_uid="test-snapshot-uid") is True
+    assert confirmation_reads >= 3
+
+
+def test_delete_rootfs_does_not_poll_for_finalizers(monkeypatch) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _snapshot_cr(phase="Succeed")
+    client.delete_custom_object = lambda **kwargs: None
+    sleep = Mock()
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", sleep)
+    clock = Mock(side_effect=[0.0, 0.0, 30.0])
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.monotonic", clock)
+
+    assert KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(SNAPSHOT_ID) is False
+    sleep.assert_not_called()
+
+
+def test_delete_vm_checks_for_completion_when_concurrent_delete_conflicts(monkeypatch) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _vm_snapshot_cr(phase="Succeed")
+    client.objects[name]["metadata"]["resourceVersion"] = "1"
+
+    def concurrent_delete(**kwargs):
+        client.objects[name]["metadata"].update(resourceVersion="2", deletionTimestamp="2026-11-25T00:00:00Z")
+        raise ApiException(status=409)
+
+    client.delete_custom_object = concurrent_delete
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", lambda _: client.objects.pop(name))
+
+    assert KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(
+        SNAPSHOT_ID, expected_uid="test-snapshot-uid",
+    ) is True
 
 
 @pytest.mark.parametrize("status_code", [409])

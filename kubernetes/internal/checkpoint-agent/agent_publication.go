@@ -2,11 +2,47 @@ package checkpointagent
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/distribution/reference"
 )
+
+func (a *Agent) legacyPublicationImageRef(uid string, restore bool) (string, error) {
+	name := func(prefix string) string {
+		prefix = strings.TrimSuffix(strings.TrimSpace(prefix), "/")
+		if prefix == "" {
+			prefix = "osb-vm-snap"
+		}
+		return prefix + "/" + uid
+	}
+	ref := name(a.OCIImageRefPrefix)
+	if restore && name(a.RestoreImageRefPrefix) != ref {
+		return "", errors.New("import and restore image references must match")
+	}
+	return ref, nil
+}
+
+// Old journals remain immutable. For an existing publication, admit only the
+// exact pre-normalization name derived from the current configuration and UID.
+// Every other ownership field must still match; readers use the recorded name.
+func (a *Agent) matchesPublicationOwner(recorded, expected PublicationOwner) bool {
+	if recorded == expected {
+		return true
+	}
+	if expected.ImageRef == "" {
+		return false
+	}
+	ref, err := a.legacyPublicationImageRef(expected.Identity.CRUID, expected.ResolverRoot != "")
+	if err != nil {
+		return false
+	}
+	expected.ImageRef = ref
+	return recorded == expected
+}
 
 func (a *Agent) publicationIntent(snapshot *sandboxv1alpha1.SandboxSnapshot, store ArtifactStore) (PublicationJournal, PublicationRecord, error) {
 	owner := PublicationOwner{
@@ -58,23 +94,15 @@ func (a *Agent) publicationIntent(snapshot *sandboxv1alpha1.SandboxSnapshot, sto
 		*root.target = absolute
 	}
 	if a.OCIImporter != nil {
-		prefix := strings.TrimSuffix(strings.TrimSpace(a.OCIImageRefPrefix), "/")
-		if prefix == "" {
-			prefix = "osb-vm-snap"
+		legacyRef, err := a.legacyPublicationImageRef(owner.Identity.CRUID, owner.ResolverRoot != "")
+		if err != nil {
+			return PublicationJournal{}, PublicationRecord{}, err
 		}
-		owner.ImageRef = prefix + "/" + string(snapshot.UID)
-		if !imageReferencePattern.MatchString(owner.ImageRef) {
+		ref, err := reference.ParseDockerRef(legacyRef)
+		if err != nil || !imageReferencePattern.MatchString(ref.String()) {
 			return PublicationJournal{}, PublicationRecord{}, errors.New("publication image reference is invalid")
 		}
-		if owner.ResolverRoot != "" {
-			restorePrefix := strings.TrimSuffix(strings.TrimSpace(a.RestoreImageRefPrefix), "/")
-			if restorePrefix == "" {
-				restorePrefix = "osb-vm-snap"
-			}
-			if restorePrefix+"/"+string(snapshot.UID) != owner.ImageRef {
-				return PublicationJournal{}, PublicationRecord{}, errors.New("import and restore image references must match")
-			}
-		}
+		owner.ImageRef = ref.String()
 		address := strings.TrimPrefix(strings.TrimSpace(a.OCIImporter.Address), "unix://")
 		if address == "" {
 			address = DefaultContainerdSocket
@@ -111,6 +139,25 @@ func (a *Agent) publicationIntent(snapshot *sandboxv1alpha1.SandboxSnapshot, sto
 	return PublicationJournal{RootDir: filepath.Join(owner.ScratchRoot, ".publications")}, PublicationRecord{Version: 1, Owner: owner}, nil
 }
 
+// A new claim may finish the local writer and authorize cleanup of these paths.
+// UID naming alone cannot prove that any preexisting output belongs to it.
+func requireUnusedPublicationPaths(record PublicationRecord) error {
+	for root, entries := range publicationOwnedPaths(record) {
+		for _, entry := range entries {
+			path := filepath.Join(root, entry.path)
+			if err := validateRealDirectoryAncestors(filepath.Dir(path)); err != nil {
+				return err
+			}
+			if _, err := os.Lstat(path); err == nil {
+				return fmt.Errorf("publication output already exists: %s", path)
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("inspect publication output: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 func publicationStore(store ArtifactStore, owner PublicationOwner) ArtifactStore {
 	switch local := store.(type) {
 	case *FileArtifactStore:
@@ -124,4 +171,24 @@ func publicationStore(store ArtifactStore, owner PublicationOwner) ArtifactStore
 	default:
 		return store
 	}
+}
+
+// A Kubernetes DELETE that leaves a finalizer bumps metadata.generation once
+// without changing spec. Look up the journal of exactly that preceding capture,
+// but leave the live object (and consequently the deletion CAS and ack) intact.
+// No broader generation gap can authorize cleanup of a previous publication.
+func snapshotForPublicationCleanup(current *sandboxv1alpha1.SandboxSnapshot) (*sandboxv1alpha1.SandboxSnapshot, error) {
+	if current.DeletionTimestamp.IsZero() || current.UID == "" || current.Generation < 1 {
+		return nil, errors.New("checkpoint publication cleanup requires a terminating snapshot identity")
+	}
+	op := current.Annotations[ClaimOperationAnnotation]
+	if op == fmt.Sprintf("%s-%d", current.UID, current.Generation) {
+		return current, nil
+	}
+	if current.Generation > 1 && op == fmt.Sprintf("%s-%d", current.UID, current.Generation-1) {
+		capture := current.DeepCopy()
+		capture.Generation--
+		return capture, nil
+	}
+	return nil, errors.New("checkpoint operation is not bound to the deleting snapshot generation")
 }

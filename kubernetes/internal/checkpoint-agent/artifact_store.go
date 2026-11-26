@@ -30,8 +30,13 @@ type ArtifactStore interface {
 // OCIArtifactPublisher is an optional capability implemented by stores that
 // can materialize the same checkpoint directory as a containerd-importable OCI
 // layout. The base ArtifactStore contract remains archive-compatible.
+//
+// reference is the image reference the checkpoint layout is published under: the
+// CRI checkpoint importer resolves it from the layout index annotation before it
+// falls back to the checkpointed container status, so it must be the same
+// canonical reference the restore Pod requests.
 type OCIArtifactPublisher interface {
-	PublishOCI(context.Context, string, string, string) (ArtifactRef, error)
+	PublishOCI(ctx context.Context, key, reference, sourceDir, runtimeName string) (ArtifactRef, error)
 }
 
 // FileArtifactStore stores archives below RootDir and exposes file:// URIs.
@@ -58,15 +63,20 @@ func NewOCIFileArtifactStore(rootDir string) *OCIFileArtifactStore {
 	return &OCIFileArtifactStore{FileArtifactStore: NewFileArtifactStore(rootDir)}
 }
 
-// PublishOCI writes an OCI checkpoint layout below RootDir/oci.
-func (s *OCIFileArtifactStore) PublishOCI(ctx context.Context, key, sourceDir, runtimeName string) (ArtifactRef, error) {
+// PublishOCI writes an OCI checkpoint layout below RootDir/oci. The layout index
+// records reference, not key: containerd resolves that annotation to find the
+// imported checkpoint image for a restore.
+func (s *OCIFileArtifactStore) PublishOCI(ctx context.Context, key, reference, sourceDir, runtimeName string) (ArtifactRef, error) {
 	if s == nil || strings.TrimSpace(s.RootDir) == "" {
 		return ArtifactRef{}, errors.New("artifact store root directory is required")
 	}
 	if !artifactKeyPattern.MatchString(key) {
 		return ArtifactRef{}, fmt.Errorf("unsafe artifact key %q", key)
 	}
-	return buildCheckpointOCIIndex(ctx, sourceDir, filepath.Join(s.RootDir, "oci", key), runtimeName, key, s.stagingDir)
+	if !imageReferencePattern.MatchString(reference) {
+		return ArtifactRef{}, fmt.Errorf("invalid checkpoint image reference %q", reference)
+	}
+	return buildCheckpointOCIIndex(ctx, sourceDir, filepath.Join(s.RootDir, "oci", key), runtimeName, reference, s.stagingDir)
 }
 
 var artifactKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

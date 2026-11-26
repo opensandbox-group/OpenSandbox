@@ -5,7 +5,9 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
+from opensandbox_server.api import lifecycle
 from opensandbox_server.api.schema import CreateSandboxRequest, CreateSnapshotRequest, ResourceLimits
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.k8s.client import K8sClient
@@ -209,26 +211,35 @@ def test_delete_refuses_replacement_cr_without_sending_delete():
     assert not client.deleted
 
 
-def test_legacy_vm_delete_refuses_replacement_rootfs_cr(tmp_path):
+@pytest.mark.parametrize(
+    ("record_uid", "replacement_uid", "resource_version"),
+    [(None, "replacement-uid", "17"), ("original-uid", "replacement-uid", "17"), ("original-uid", "original-uid", None)],
+)
+def test_delete_route_returns_conflict_for_unverified_cr_identity(
+    client, tmp_path, monkeypatch, auth_headers, record_uid, replacement_uid, resource_version,
+):
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     record = bound_record()
-    record.restore_config.runtime_uid = None
-    record.restore_config.runtime_generation = None
+    record.restore_config.runtime_uid = record_uid
     repo.create(record)
-    client = FakeK8sClient()
+    k8s = FakeK8sClient()
     cr = vm_snapshot_cr(bound_record())
-    cr["spec"]["policy"]["type"] = "Rootfs"
-    cr["metadata"].update(uid="replacement-uid", resourceVersion="17")
-    client.objects[build_public_snapshot_name(record.id)] = cr
-    runtime = KubernetesSnapshotRuntime(client, namespace="test")
+    if replacement_uid != record_uid:
+        cr["spec"]["policy"]["type"] = "Rootfs"
+    cr["metadata"].update(uid=replacement_uid, resourceVersion=resource_version)
+    k8s.objects[build_public_snapshot_name(record.id)] = cr
+    runtime = KubernetesSnapshotRuntime(k8s, namespace="test")
     service = PersistedSnapshotService(
         repo, StubSandboxService(), runtime, recover_unfinished_snapshots=False,
     )
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
     try:
-        with pytest.raises(RuntimeError, match="identity"):
-            service.delete_snapshot(record.id)
-        assert not client.deleted
-        assert repo.get(record.id) is not None
+        http = TestClient(client.app, raise_server_exceptions=False)
+        response = http.delete(f"/v1/snapshots/{record.id}", headers=auth_headers)
+        assert response.status_code == 409
+        assert response.json()["code"] == "SNAPSHOT::DELETE_CONFLICT"
+        assert not k8s.deleted
+        assert repo.get(record.id).restore_config.runtime_uid == record_uid
     finally:
         service.close()
 

@@ -32,29 +32,8 @@ func planPublicationPaths(ctx context.Context, r PublicationRecord) (publication
 	if r.ManifestDigest != "" && r.Owner.ResolverRoot == "" {
 		return nil, errors.New("manifest publication has no resolver root")
 	}
-	paths := publicationCleanupPaths{}
-	add := func(root, path string, directory bool) {
-		if root != "" {
-			paths[root] = append(paths[root], ownedCleanupPath{path: path, directory: directory})
-		}
-	}
+	paths := publicationOwnedPaths(r)
 	uid := r.Owner.Identity.CRUID
-	if r.Owner.ArtifactRoot != "" {
-		add(r.Owner.ArtifactRoot, uid+".tar.gz", false)
-		add(r.Owner.ArtifactRoot, uid+".tar.gz.staging", false)
-		add(r.Owner.ArtifactRoot, filepath.Join("oci", uid), true)
-		add(r.Owner.ArtifactRoot, filepath.Join(".staging", uid, r.Owner.Identity.OperationID), true)
-	}
-	add(r.Owner.ScratchRoot, uid, true)
-	add(r.Owner.LeaseRoot, uid, true)
-	if r.Owner.ResolverRoot != "" {
-		add(r.Owner.ResolverRoot, filepath.Join(".staging", uid, r.Owner.Identity.OperationID), true)
-		if r.ManifestDigest != "" {
-			hex := strings.TrimPrefix(r.ManifestDigest, "sha256:")
-			add(r.Owner.ResolverRoot, filepath.Join("restore-manifests", hex), false)
-			add(r.Owner.ResolverRoot, filepath.Join("artifacts", hex), true)
-		}
-	}
 	// Validate all roots and complete trees before runtime or filesystem mutation.
 	for root, entries := range paths {
 		if err := validateRealDirectoryAncestors(root); err != nil {
@@ -81,6 +60,33 @@ func planPublicationPaths(ctx context.Context, r PublicationRecord) (publication
 		}
 	}
 	return paths, nil
+}
+
+func publicationOwnedPaths(r PublicationRecord) publicationCleanupPaths {
+	paths := publicationCleanupPaths{}
+	add := func(root, path string, directory bool) {
+		if root != "" {
+			paths[root] = append(paths[root], ownedCleanupPath{path: path, directory: directory})
+		}
+	}
+	uid := r.Owner.Identity.CRUID
+	if r.Owner.ArtifactRoot != "" {
+		add(r.Owner.ArtifactRoot, uid+".tar.gz", false)
+		add(r.Owner.ArtifactRoot, uid+".tar.gz.staging", false)
+		add(r.Owner.ArtifactRoot, filepath.Join("oci", uid), true)
+		add(r.Owner.ArtifactRoot, filepath.Join(".staging", uid, r.Owner.Identity.OperationID), true)
+	}
+	add(r.Owner.ScratchRoot, uid, true)
+	add(r.Owner.LeaseRoot, uid, true)
+	if r.Owner.ResolverRoot != "" {
+		add(r.Owner.ResolverRoot, filepath.Join(".staging", uid, r.Owner.Identity.OperationID), true)
+		if r.ManifestDigest != "" {
+			hex := strings.TrimPrefix(r.ManifestDigest, "sha256:")
+			add(r.Owner.ResolverRoot, filepath.Join("restore-manifests", hex), false)
+			add(r.Owner.ResolverRoot, filepath.Join("artifacts", hex), true)
+		}
+	}
+	return paths
 }
 
 func verifyResolverCleanup(ctx context.Context, r PublicationRecord) error {
