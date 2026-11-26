@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from opensandbox_server.services.flux import fluxsandbox_pb2 as fluxsandbox__pb2
+from . import fluxsandbox_pb2 as fluxsandbox__pb2
 
 GRPC_GENERATED_VERSION = '1.82.1'
 GRPC_VERSION = grpc.__version__

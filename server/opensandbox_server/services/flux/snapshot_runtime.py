@@ -27,7 +27,12 @@ from typing import Optional
 
 import grpc
 
-from opensandbox_server.services.flux import fluxsandbox_pb2, fluxsandbox_pb2_grpc
+from opensandbox_server.services.flux import (
+    fluxsandbox_pb2,
+    fluxsandbox_pb2_grpc,
+    snapshot_service_pb2,
+    snapshot_service_pb2_grpc,
+)
 from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotCreateSpec,
@@ -45,6 +50,13 @@ _STATE_MAP = {
     "ready": SnapshotState.READY,
     "failed": SnapshotState.FAILED,
     "creating": SnapshotState.CREATING,
+}
+
+_TRANSIENT_LOOKUP_CODES = {
+    grpc.StatusCode.ABORTED,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+    grpc.StatusCode.UNAVAILABLE,
 }
 
 
@@ -69,6 +81,7 @@ class FluxSnapshotRuntime:
         else:
             self._channel = grpc.insecure_channel(endpoint)
         self._stub = fluxsandbox_pb2_grpc.SandboxProviderServiceStub(self._channel)
+        self._snapshot_stub = snapshot_service_pb2_grpc.SnapshotServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._metadata = (("authorization", f"Bearer {auth_token}"),) if auth_token else ()
 
@@ -95,7 +108,10 @@ class FluxSnapshotRuntime:
             )
         try:
             resp = self._stub.CreateSandboxSnapshot(
-                fluxsandbox_pb2.CreateSandboxSnapshotRequest(sandbox_id=sandbox_id),  # type: ignore[attr-defined]
+                fluxsandbox_pb2.CreateSandboxSnapshotRequest(  # type: ignore[attr-defined]
+                    sandbox_id=sandbox_id,
+                    snapshot_id=snapshot_id,
+                ),
                 timeout=self._timeout,
                 metadata=self._metadata,
             )
@@ -110,43 +126,92 @@ class FluxSnapshotRuntime:
         )
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
-        return None
+        return self.inspect_snapshot(snapshot_id)
 
     def delete_snapshot(self, snapshot_id: str, image: Optional[str] = None, team_id: Optional[str] = None) -> None:
-        if not image:
-            # A snapshot record without an image (e.g. a FAILED create — the
-            # image is only persisted when the runtime reports Ready) has no
-            # addressable artifact on the Template Manager side. Deleting is
-            # a no-op so callers can drop the metadata record instead of
-            # sticking it in Deleting on the controller's "image is required"
-            # InvalidArgument. Note this may leave an unaddressable template
-            # behind if the failed create did register one.
-            logger.info(
-                "Deleting snapshot %s without an image; skipping flux-side cleanup",
-                snapshot_id,
-            )
-            return
         try:
             self._stub.DeleteSandboxSnapshot(
-                fluxsandbox_pb2.DeleteSandboxSnapshotRequest(image=image, team_id=team_id or ""),  # type: ignore[attr-defined]
+                fluxsandbox_pb2.DeleteSandboxSnapshotRequest(  # type: ignore[attr-defined]
+                    image=image or "",
+                    team_id=team_id or "",
+                    snapshot_id=snapshot_id,
+                ),
                 timeout=self._timeout,
                 metadata=self._metadata,
             )
         except grpc.RpcError as e:
+            if (
+                not image
+                and e.code() == grpc.StatusCode.INVALID_ARGUMENT
+                and "image is required" in (e.details() or "")
+            ):
+                # Older SandboxSched versions have no metadata-only delete and
+                # also never persist failed rows. Preserve their no-op behavior.
+                logger.info("Deleting snapshot %s without an image on a legacy Flux backend", snapshot_id)
+                return
             raise RuntimeError(f"DeleteSandboxSnapshot gRPC failed: {e.details()}") from e
 
     def inspect_snapshot(self, snapshot_id: str, image: Optional[str] = None) -> SnapshotRuntimeStatus:
-        if image:
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.READY,
-                image=image,
-                reason="snapshot_recovery_ready",
-                message="Snapshot image exists.",
+        """Inspect the scheduler-owned result before trusting a local image.
+
+        The local image is only a fallback for a backend that predates
+        SnapshotService or no longer knows this UUID. A CREATING or FAILED
+        backend verdict must win, otherwise migrated rows with an image would
+        be reported READY forever without any scheduler confirmation.
+        """
+        try:
+            resp = self._snapshot_stub.GetSnapshot(
+                snapshot_service_pb2.GetSnapshotRequest(snapshot_id=snapshot_id),  # type: ignore[attr-defined]
+                timeout=self._timeout,
+                metadata=self._metadata,
             )
+        except grpc.RpcError as e:
+            # Older SandboxSched versions do not expose SnapshotService, and a
+            # transient lookup error cannot prove that no backend result exists.
+            # A local image is durable evidence that the artifact was created;
+            # otherwise keep the row pending and let the HA service apply its
+            # normal stale timeout instead of replaying creation.
+            logger.warning("Unable to inspect Flux snapshot %s: %s", snapshot_id, e.details())
+            if image:
+                return self._ready_from_local_image(image, e.details())
+            reason = (
+                "snapshot_recovery_lookup_unavailable"
+                if e.code() in _TRANSIENT_LOOKUP_CODES
+                else "snapshot_recovery_lookup_failed"
+            )
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.CREATING,
+                reason=reason,
+                message=e.details() or "Snapshot lookup failed.",
+            )
+
+        if not resp.found or resp.snapshot is None:
+            if image:
+                # Legacy/migrated row: the scheduler has no row to confirm, but
+                # the local image handle proves the artifact exists.
+                return self._ready_from_local_image(image, "SandboxSched has no snapshot row.")
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.CREATING,
+                reason="snapshot_recovery_not_found",
+                message="SandboxSched has not published a snapshot result yet.",
+            )
+
+        snapshot = resp.snapshot
         return SnapshotRuntimeStatus(
-            state=SnapshotState.CREATING,
-            reason="snapshot_recovery_in_progress",
-            message="Snapshot may still be in progress; retrying.",
+            state=_map_state(snapshot.state),
+            image=snapshot.image or None,
+            team_id=snapshot.team_id or None,
+            reason=snapshot.reason or None,
+            message=snapshot.message or None,
+        )
+
+    @staticmethod
+    def _ready_from_local_image(image: str, detail: str) -> SnapshotRuntimeStatus:
+        return SnapshotRuntimeStatus(
+            state=SnapshotState.READY,
+            image=image,
+            reason="snapshot_recovery_ready",
+            message=f"Snapshot image exists locally; {detail}",
         )
 
 

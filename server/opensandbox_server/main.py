@@ -46,6 +46,7 @@ from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.integrations.renew_intent.proxy_renew import ProxyRenewCoordinator  # noqa: E402
 from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
 from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
+from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repositories  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
@@ -119,6 +120,7 @@ async def lifespan(app: FastAPI):
         if consumer is not None:
             await consumer.stop()
         snapshot_service.close()
+        close_snapshot_repository()
         close_snapshot_repositories()
         await app.state.http_client.aclose()
 

@@ -83,6 +83,22 @@ metadata:
   labels:
     {{- include "opensandbox-server.labels" . | nindent 4 }}
 spec:
+  {{- $hasDsnEnv := false }}
+  {{- $hasAutoMigrateEnv := false }}
+  {{- range .Values.server.env }}
+  {{- if eq (default "" .name) "OPENSANDBOX_STORE_POSTGRESQL_DSN" }}
+  {{- $hasDsnEnv = true }}
+  {{- end }}
+  {{- if eq (default "" .name) "OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE" }}
+  {{- $hasAutoMigrateEnv = true }}
+  {{- end }}
+  {{- end }}
+  {{- if and .Values.server.postgresDSNSecret.name $hasDsnEnv }}
+  {{- fail "server.postgresDSNSecret and server.env OPENSANDBOX_STORE_POSTGRESQL_DSN are mutually exclusive" }}
+  {{- end }}
+  {{- if $hasAutoMigrateEnv }}
+  {{- fail "set server.autoMigrate instead of server.env OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE" }}
+  {{- end }}
   replicas: {{ .Values.server.replicaCount }}
   {{- with .Values.server.strategy }}
   strategy:
@@ -102,6 +118,43 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "opensandbox-server.serviceAccountName" . }}
+      {{- if .Values.server.migrate.enabled }}
+      initContainers:
+        - name: migrate-db
+          image: {{ include "opensandbox-server.serverImage" . }}
+          imagePullPolicy: {{ include "opensandbox-server.imagePullPolicy" . }}
+          command: ["opensandbox-server"]
+          args:
+            - "--config"
+            - "/etc/opensandbox/config.toml"
+            - "migrate-db"
+          env:
+            - name: SANDBOX_CONFIG_PATH
+              value: "/etc/opensandbox/config.toml"
+            {{- if .Values.server.migrate.postgresDSNSecret.name }}
+            - name: OPENSANDBOX_STORE_POSTGRESQL_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.migrate.postgresDSNSecret.name }}
+                  key: {{ .Values.server.migrate.postgresDSNSecret.key | default "dsn" }}
+            {{- else if .Values.server.migrate.postgresDSN }}
+            - name: OPENSANDBOX_STORE_POSTGRESQL_DSN
+              value: {{ .Values.server.migrate.postgresDSN | quote }}
+            {{- else if .Values.server.postgresDSNSecret.name }}
+            - name: OPENSANDBOX_STORE_POSTGRESQL_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.postgresDSNSecret.name }}
+                  key: {{ .Values.server.postgresDSNSecret.key | default "dsn" }}
+            {{- else }}
+            {{- fail "server.migrate.enabled=true requires server.migrate.postgresDSNSecret, server.migrate.postgresDSN, or server.postgresDSNSecret" }}
+            {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/opensandbox/config.toml
+              subPath: config.toml
+              readOnly: true
+      {{- end }}
       containers:
         - name: main
           image: {{ include "opensandbox-server.serverImage" . }}
@@ -116,6 +169,15 @@ spec:
           env:
             - name: SANDBOX_CONFIG_PATH
               value: "/etc/opensandbox/config.toml"
+            - name: OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE
+              value: {{ .Values.server.autoMigrate | quote }}
+            {{- if .Values.server.postgresDSNSecret.name }}
+            - name: OPENSANDBOX_STORE_POSTGRESQL_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.server.postgresDSNSecret.name }}
+                  key: {{ .Values.server.postgresDSNSecret.key | default "dsn" }}
+            {{- end }}
             {{- with .Values.server.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

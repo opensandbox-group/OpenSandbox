@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# openFuyao is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+# Flux + SandboxSched multi-instance example.
+# Every OpenSandbox server instance must use the same PostgreSQL database and
+# the same SandboxSched endpoint. Set OPENSANDBOX_STORE_POSTGRESQL_DSN before
+# starting the server; do not store database credentials in this file.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_sandbox_timeout_seconds = 86400
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "flux"
+execd_image = "opensandbox/execd:v1.0.20"
+
+[storage]
+allowed_host_paths = []
+volume_default_size = "1Gi"
+
+# Optional: used by update_expiration for direct CR patching.
+[kubernetes]
+kubeconfig_path = "~/.kube/config"
+namespace = "flux-system"
+
+[flux_sandbox]
+endpoint = "flux-sandbox-controller.flux-system.svc:9091"
+timeout_seconds = 15
+# Optional bearer token for SandboxSched authentication.
+# auth_token = "your-token"
+use_tls = false
+
+[store]
+type = "postgresql"
+
+[store.postgresql]
+# Required through OPENSANDBOX_STORE_POSTGRESQL_DSN, for example:
+# postgresql://opensandbox:password@postgresql.example.svc:5432/opensandbox?sslmode=require
+min_pool_size = 1
+max_pool_size = 10
+connect_timeout_seconds = 5
+pool_timeout_seconds = 5
+snapshot_recovery_interval_seconds = 15
+
+[ingress]
+mode = "direct"
+
+[egress]
+image = "opensandbox/egress:v1.1.3"
+mode = "dns"

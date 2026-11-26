@@ -127,6 +127,12 @@ class SQLiteSnapshotRepository:
             )
             params.extend(query.states)
 
+        if query.reasons:
+            clauses.append(
+                f"reason IN ({', '.join('?' for _ in query.reasons)})"
+            )
+            params.extend(query.reasons)
+
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         page = max(query.page, 1)
         page_size = max(query.page_size, 1)
@@ -227,6 +233,9 @@ class SQLiteSnapshotRepository:
             return cursor.rowcount == 1 or conn.execute(
                 "SELECT 1 FROM snapshots WHERE id = ?", (snapshot_id,),
             ).fetchone() is None
+
+    def close(self) -> None:
+        """SQLite connections are scoped to individual operations."""
 
     def _initialize_schema(self) -> None:
         with self._connect() as conn:

@@ -18,10 +18,12 @@ Factory for selecting the configured snapshot repository backend.
 
 from __future__ import annotations
 
+from functools import cache
 from threading import RLock
 from typing import TYPE_CHECKING, Optional
 
 from opensandbox_server.config import AppConfig, get_config
+
 if TYPE_CHECKING:
     from opensandbox_server.services.snapshot_repository import SnapshotRepository
 
@@ -65,17 +67,45 @@ def create_snapshot_repository(
                 _kubernetes_repositories[key] = repository
             return repository
 
+    if store_config.type == "postgresql":
+        from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
+
+        postgresql_config = store_config.postgresql
+        dsn = postgresql_config.dsn
+        if dsn is None:
+            raise ValueError("PostgreSQL snapshot store requires a DSN.")
+        return PostgreSQLSnapshotRepository(
+            dsn.get_secret_value(),
+            min_pool_size=postgresql_config.min_pool_size,
+            max_pool_size=postgresql_config.max_pool_size,
+            connect_timeout_seconds=postgresql_config.connect_timeout_seconds,
+            pool_timeout_seconds=postgresql_config.pool_timeout_seconds,
+            auto_migrate=postgresql_config.auto_migrate,
+        )
+
     raise ValueError(
         f"Unsupported snapshot store type: {store_config.type}"
     )
 
 
-__all__ = [
-    "create_snapshot_repository",
-]
+@cache
+def get_snapshot_repository() -> SnapshotRepository:
+    """Return the repository shared by the current server process."""
+    return create_snapshot_repository()
+
+
+def close_snapshot_repository() -> None:
+    """Close and discard the repository shared by the current server process."""
+    if get_snapshot_repository.cache_info().currsize == 0:
+        return
+    repository = get_snapshot_repository()
+    get_snapshot_repository.cache_clear()
+    repository.close()
 
 
 def close_snapshot_repositories() -> None:
+    """Close the process-wide repository and every cached Kubernetes repository."""
+    close_snapshot_repository()
     with _kubernetes_repositories_lock:
         repositories = list(_kubernetes_repositories.values())
         _kubernetes_repositories.clear()
@@ -83,3 +113,11 @@ def close_snapshot_repositories() -> None:
         close = getattr(repository, "close", None)
         if callable(close):
             close()
+
+
+__all__ = [
+    "close_snapshot_repository",
+    "close_snapshot_repositories",
+    "create_snapshot_repository",
+    "get_snapshot_repository",
+]

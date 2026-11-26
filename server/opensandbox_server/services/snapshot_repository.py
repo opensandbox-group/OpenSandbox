@@ -37,6 +37,7 @@ class SnapshotListQuery:
     page_size: int = 20
     source_sandbox_id: str | None = None
     states: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -107,6 +108,11 @@ class SnapshotRepository(Protocol):
     ) -> SnapshotRecord | None:
         """Atomically release a live restore reference."""
         ...
+
+    def close(self) -> None:
+        """
+        Release resources owned by the repository.
+        """
 
 
 __all__ = [

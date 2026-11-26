@@ -27,13 +27,36 @@ server:
   #     secretKeyRef:
   #       name: opensandbox-api-key
   #       key: api-key
+  # Required for Flux multi-instance deployments when configToml sets store.type=postgresql.
+  # - name: OPENSANDBOX_STORE_POSTGRESQL_DSN
+  #   valueFrom:
+  #     secretKeyRef:
+  #       name: opensandbox-postgresql
+  #       key: dsn
+  # -- Run the snapshot schema migration when the server starts. Disable in
+  # production and use server.migrate.enabled=true with a DDL-capable DSN.
+  autoMigrate: true
+  # -- Preferred production alternative to putting the DSN in server.env.
+  postgresDSNSecret:
+    name: ""
+    key: "dsn"
+  # -- Optional init container that runs `opensandbox-server migrate-db`.
+  # It needs a DDL-capable DSN; when empty it falls back to
+  # server.postgresDSNSecret or server.migrate.postgresDSN.
+  migrate:
+    enabled: false
+    postgresDSN: ""
+    postgresDSNSecret:
+      name: ""
+      key: "dsn"
 
   # -- Server image configuration
   image:
     repository: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server
     tag: "v0.2.0"
 
-  # -- Number of server replicas
+  # -- Number of server replicas. Flux replicas greater than one require a shared
+  # PostgreSQL store; the local SQLite backend is supported only for a single replica.
   replicaCount: 2
 
   # -- Deployment strategy override. For a single SQLite writer use {type: Recreate}.
@@ -84,6 +107,9 @@ server:
       keys: []
 
 # -- Server config (TOML). Mounted at /etc/opensandbox/config.toml.
+# For Flux + SandboxSched multi-instance, use example.config.flux.ha.toml as the
+# starting point and inject OPENSANDBOX_STORE_POSTGRESQL_DSN through server.env.
+# Omit the example's [ingress] block because this chart renders it automatically.
 configToml: |
   [server]
   host = "0.0.0.0"
