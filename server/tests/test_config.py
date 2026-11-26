@@ -13,9 +13,10 @@
 # limitations under the License.
 
 import textwrap
+from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from opensandbox_server import config as config_module
 from opensandbox_server.config import (
@@ -28,6 +29,9 @@ from opensandbox_server.config import (
     GatewayConfig,
     GatewayRouteModeConfig,
     IngressConfig,
+    POSTGRESQL_AUTO_MIGRATE_ENV_VAR,
+    POSTGRESQL_DSN_ENV_VAR,
+    PostgreSQLStoreConfig,
     RuntimeConfig,
     SecureAccessConfig,
     SecureAccessKey,
@@ -229,6 +233,136 @@ def test_store_defaults_to_sqlite():
     cfg = StoreConfig()
     assert cfg.type == "sqlite"
     assert cfg.path.endswith("opensandbox.db")
+
+
+def test_postgresql_store_requires_dsn():
+    with pytest.raises(ValidationError, match="POSTGRESQL_DSN"):
+        StoreConfig(type="postgresql")
+
+    cfg = StoreConfig(
+        type="postgresql",
+        postgresql=PostgreSQLStoreConfig(dsn=SecretStr("postgresql://db/opensandbox")),
+    )
+    assert cfg.postgresql.dsn is not None
+    assert cfg.postgresql.dsn.get_secret_value() == "postgresql://db/opensandbox"
+
+
+def test_postgresql_pool_sizes_are_validated():
+    with pytest.raises(ValidationError, match="min_pool_size"):
+        PostgreSQLStoreConfig(min_pool_size=11, max_pool_size=10)
+
+
+def test_load_config_postgresql_dsn_from_env(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    monkeypatch.setenv(POSTGRESQL_DSN_ENV_VAR, "postgresql://environment/opensandbox")
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            """
+            [store]
+            type = "postgresql"
+
+            [runtime]
+            type = "docker"
+            execd_image = "opensandbox/execd:test"
+            """
+        )
+    )
+
+    loaded = config_module.load_config(config_path)
+
+    assert loaded.store.type == "postgresql"
+    assert loaded.store.postgresql.dsn is not None
+    assert loaded.store.postgresql.dsn.get_secret_value() == "postgresql://environment/opensandbox"
+
+
+def test_load_config_postgresql_auto_migrate_from_env(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    monkeypatch.setenv(POSTGRESQL_DSN_ENV_VAR, "postgresql://environment/opensandbox")
+    monkeypatch.setenv(POSTGRESQL_AUTO_MIGRATE_ENV_VAR, "false")
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            """
+            [store]
+            type = "postgresql"
+
+            [runtime]
+            type = "docker"
+            execd_image = "opensandbox/execd:test"
+            """
+        )
+    )
+
+    loaded = config_module.load_config(config_path)
+
+    assert loaded.store.postgresql.auto_migrate is False
+
+
+def test_load_config_rejects_invalid_auto_migrate_env(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    monkeypatch.setenv(POSTGRESQL_DSN_ENV_VAR, "postgresql://environment/opensandbox")
+    monkeypatch.setenv(POSTGRESQL_AUTO_MIGRATE_ENV_VAR, "not-a-boolean")
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            """
+            [store]
+            type = "postgresql"
+
+            [runtime]
+            type = "docker"
+            execd_image = "opensandbox/execd:test"
+            """
+        )
+    )
+
+    with pytest.raises(ValueError, match="must be a boolean"):
+        config_module.load_config(config_path)
+
+
+def test_flux_ha_example_is_valid(monkeypatch):
+    _reset_config(monkeypatch)
+    monkeypatch.setenv(POSTGRESQL_DSN_ENV_VAR, "postgresql://db/opensandbox")
+    example = (
+        Path(__file__).parent.parent
+        / "opensandbox_server"
+        / "examples"
+        / "example.config.flux.ha.toml"
+    )
+
+    loaded = config_module.load_config(example)
+
+    assert loaded.runtime.type == "flux"
+    assert loaded.flux_sandbox is not None
+    assert loaded.flux_sandbox.endpoint.endswith(":9091")
+    assert loaded.store.type == "postgresql"
+    assert loaded.store.postgresql.snapshot_recovery_interval_seconds == 15
+
+
+def test_config_validation_does_not_echo_postgresql_dsn(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    secret_dsn = "postgresql://user:very-secret@db/opensandbox"
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            f"""
+            [store]
+            type = "postgresql"
+            postgresql.dsn = "{secret_dsn}"
+
+            [runtime]
+            type = "unsupported"
+            execd_image = "opensandbox/execd:test"
+            """
+        )
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        config_module.load_config(config_path)
+
+    assert secret_dsn not in str(exc_info.value)
+    assert "very-secret" not in str(exc_info.value)
 
 
 def test_renew_intent_defaults():

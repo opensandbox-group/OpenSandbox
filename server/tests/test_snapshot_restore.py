@@ -45,7 +45,7 @@ def test_snapshot_restore_resolves_effective_image(monkeypatch, tmp_path) -> Non
         )
     )
     monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
         lambda: repo,
     )
 
@@ -75,7 +75,7 @@ def test_snapshot_restore_preserves_explicit_entrypoint(monkeypatch, tmp_path) -
         )
     )
     monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
         lambda: repo,
     )
 
@@ -106,7 +106,7 @@ def test_snapshot_restore_rejects_unready_snapshot(monkeypatch, tmp_path) -> Non
         )
     )
     monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_restore.create_snapshot_repository",
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
         lambda: repo,
     )
 
