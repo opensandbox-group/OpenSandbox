@@ -26,12 +26,16 @@ from opensandbox_server.services.snapshot_runtime import SnapshotCreateSpec
 class _FakeRpcError(grpc.RpcError):
     """A grpc.RpcError test double with a working details() method."""
 
-    def __init__(self, details: str) -> None:
+    def __init__(self, details: str, code: grpc.StatusCode = grpc.StatusCode.UNKNOWN) -> None:
         super().__init__(details)
         self._details = details
+        self._code = code
 
     def details(self) -> str:  # type: ignore[override]
         return self._details
+
+    def code(self) -> grpc.StatusCode:  # type: ignore[override]
+        return self._code
 
 
 def _make_runtime():
@@ -62,6 +66,9 @@ def test_create_snapshot_success():
     assert result.state == SnapshotState.READY
     assert result.image == "snap-1"
     assert result.reason == "snapshot_runtime_ready"
+    request = rt._stub.CreateSandboxSnapshot.call_args.args[0]
+    assert request.sandbox_id == "sb-1"
+    assert request.snapshot_id == "snap-1"
 
 
 def test_create_snapshot_with_explicit_rootfs_spec_keeps_grpc_path():
@@ -150,34 +157,122 @@ def test_delete_snapshot_grpc_error():
         rt.delete_snapshot("snap-1", image="snap-1")
 
 
-def test_delete_snapshot_without_image_is_noop():
+def test_delete_snapshot_without_image_uses_external_id():
     rt = _make_runtime()
     rt._stub = MagicMock()
     rt._stub.DeleteSandboxSnapshot = MagicMock(return_value=MagicMock())
 
-    # A record without an image (e.g. a FAILED create, whose image is only
-    # persisted on success) has nothing addressable on the Template Manager
-    # side. Deleting must be a no-op instead of an "image is required"
-    # InvalidArgument round-trip that sticks the record in Deleting forever.
     rt.delete_snapshot("snap-1", image=None)
     rt.delete_snapshot("snap-1", image="")
 
-    rt._stub.DeleteSandboxSnapshot.assert_not_called()
+    assert rt._stub.DeleteSandboxSnapshot.call_count == 2
+    for call in rt._stub.DeleteSandboxSnapshot.call_args_list:
+        request = call.args[0]
+        assert request.snapshot_id == "snap-1"
+        assert request.image == ""
 
 
-def test_inspect_snapshot_with_image():
+def test_delete_snapshot_without_image_tolerates_legacy_backend():
     rt = _make_runtime()
+    rt._stub = MagicMock()
+    rt._stub.DeleteSandboxSnapshot = MagicMock(
+        side_effect=_FakeRpcError("image is required", grpc.StatusCode.INVALID_ARGUMENT)
+    )
+
+    rt.delete_snapshot("snap-1", image=None)
+
+
+def test_inspect_snapshot_with_image_queries_backend_first():
+    rt = _make_runtime()
+    rt._snapshot_stub = MagicMock()
+    rt._snapshot_stub.GetSnapshot.return_value = MagicMock(found=False)
+
     result = rt.inspect_snapshot("snap-1", image="snap-1")
+
     assert result.state == SnapshotState.READY
     assert result.image == "snap-1"
+    rt._snapshot_stub.GetSnapshot.assert_called_once()
 
 
-def test_inspect_snapshot_without_image():
+def test_inspect_snapshot_backend_creating_wins_over_local_image():
     rt = _make_runtime()
-    result = rt.inspect_snapshot("snap-1", image=None)
+    rt._snapshot_stub = MagicMock()
+    snapshot = MagicMock()
+    snapshot.state = "Creating"
+    snapshot.image = ""
+    snapshot.team_id = ""
+    snapshot.reason = "snapshot_accepted"
+    snapshot.message = "pending"
+    rt._snapshot_stub.GetSnapshot.return_value = MagicMock(found=True, snapshot=snapshot)
+
+    result = rt.inspect_snapshot("snap-1", image="local-image")
+
     assert result.state == SnapshotState.CREATING
+    assert result.reason == "snapshot_accepted"
 
 
-def test_get_snapshot_status_returns_none():
+def test_inspect_snapshot_without_image_queries_external_id():
     rt = _make_runtime()
-    assert rt.get_snapshot_status("snap-1") is None
+    rt._snapshot_stub = MagicMock()
+    rt._snapshot_stub.GetSnapshot.return_value = MagicMock(found=False)
+
+    result = rt.inspect_snapshot("snap-1", image=None)
+
+    assert result.state == SnapshotState.CREATING
+    request = rt._snapshot_stub.GetSnapshot.call_args.args[0]
+    assert request.snapshot_id == "snap-1"
+
+
+def test_inspect_snapshot_adopts_backend_ready_result():
+    rt = _make_runtime()
+    rt._snapshot_stub = MagicMock()
+    snapshot = MagicMock()
+    snapshot.state = "Ready"
+    snapshot.image = "backend-image"
+    snapshot.team_id = "team-test"
+    snapshot.reason = "snapshot_runtime_ready"
+    snapshot.message = "ready"
+    rt._snapshot_stub.GetSnapshot.return_value = MagicMock(found=True, snapshot=snapshot)
+
+    result = rt.inspect_snapshot("snap-1")
+
+    assert result.state == SnapshotState.READY
+    assert result.image == "backend-image"
+    assert result.team_id == "team-test"
+
+
+def test_inspect_snapshot_keeps_lookup_failure_pending():
+    rt = _make_runtime()
+    rt._snapshot_stub = MagicMock()
+    rt._snapshot_stub.GetSnapshot.side_effect = _FakeRpcError(
+        "temporarily unavailable", grpc.StatusCode.UNAVAILABLE
+    )
+
+    result = rt.inspect_snapshot("snap-1")
+
+    assert result.state == SnapshotState.CREATING
+    assert result.reason == "snapshot_recovery_lookup_unavailable"
+
+
+def test_inspect_snapshot_classifies_unimplemented_lookup():
+    rt = _make_runtime()
+    rt._snapshot_stub = MagicMock()
+    rt._snapshot_stub.GetSnapshot.side_effect = _FakeRpcError(
+        "unimplemented", grpc.StatusCode.UNIMPLEMENTED
+    )
+
+    result = rt.inspect_snapshot("snap-1")
+
+    assert result.state == SnapshotState.CREATING
+    assert result.reason == "snapshot_recovery_lookup_failed"
+
+
+def test_get_snapshot_status_uses_registry_lookup():
+    rt = _make_runtime()
+    rt._snapshot_stub = MagicMock()
+    rt._snapshot_stub.GetSnapshot.return_value = MagicMock(found=False)
+
+    result = rt.get_snapshot_status("snap-1")
+
+    assert result is not None
+    assert result.state == SnapshotState.CREATING

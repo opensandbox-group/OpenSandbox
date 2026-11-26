@@ -141,27 +141,8 @@ from opensandbox_server.integrations.otel import (  # noqa: E402
 )
 from opensandbox_server.integrations.renew_intent.proxy_renew import ProxyRenewCoordinator  # noqa: E402
 from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
-from opensandbox_server.middleware.concurrency_limit import (  # noqa: E402
-    ConcurrencyLimitMiddleware,
-)
-from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # noqa: E402
-from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
-from opensandbox_server.middleware.http_tracing import HttpTracingMiddleware  # noqa: E402
-from opensandbox_server.middleware.request_id import (  # noqa: E402
-    RequestIdMiddleware,
-    X_REQUEST_ID_HEADER,
-)
-from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa: E402
-    close_lifecycle_history_repository,
-)
+from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
-from opensandbox_server.services.lifecycle_history import (  # noqa: E402
-    drain_lifecycle_history_renewals,
-)
-from opensandbox_server.services.constants import (  # noqa: E402
-    OPEN_SANDBOX_ORIGIN_HEADER,
-    SandboxErrorCodes,
-)
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repositories  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
@@ -280,17 +261,14 @@ async def lifespan(app: FastAPI):
         app.state.renew_intent_consumer,
     )
 
-    if app_config.runtime.type == "kubernetes":
-        snapshot_service.start_reconcile()
-    try:
-        yield
-    finally:
-        consumer = getattr(app.state, "renew_intent_consumer", None)
-        if consumer is not None:
-            await consumer.stop()
-        snapshot_service.close()
-        close_snapshot_repositories()
-        await app.state.http_client.aclose()
+    yield
+
+    consumer = getattr(app.state, "renew_intent_consumer", None)
+    if consumer is not None:
+        await consumer.stop()
+    snapshot_service.close()
+    close_snapshot_repository()
+    await app.state.http_client.aclose()
 
 
 app = _DateHeaderFastAPI(

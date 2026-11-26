@@ -156,14 +156,11 @@ class SQLiteSnapshotRepository:
             clauses.append(f"state IN ({', '.join('?' for _ in query.states)})")
             params.extend(query.states)
 
-        if query.reason is not None:
-            clauses.append("reason = ?")
-            params.append(query.reason)
-
-        if query.after_created_at is not None and query.after_id is not None:
-            after_created_at = self._datetime_to_str(query.after_created_at)
-            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
-            params.extend([after_created_at, after_created_at, query.after_id])
+        if query.reasons:
+            clauses.append(
+                f"reason IN ({', '.join('?' for _ in query.reasons)})"
+            )
+            params.extend(query.reasons)
 
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         page = max(query.page, 1)
@@ -267,6 +264,9 @@ class SQLiteSnapshotRepository:
             return cursor.rowcount == 1 or conn.execute(
                 "SELECT 1 FROM snapshots WHERE id = ?", (snapshot_id,),
             ).fetchone() is None
+
+    def close(self) -> None:
+        """SQLite connections are scoped to individual operations."""
 
     def close(self) -> None:
         """SQLite connections are scoped to individual operations."""

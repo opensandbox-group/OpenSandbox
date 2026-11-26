@@ -35,27 +35,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import NoReturn, cast
 
-from fastapi import HTTPException, status
-from starlette.concurrency import run_in_threadpool
-
-from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
-from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
-from opensandbox_server.services.constants import SnapshotErrorCodes
-from opensandbox_server.services.helpers import parse_memory_limit, parse_nano_cpus
-from opensandbox_server.services.snapshot_models import (
-    SnapshotRecord,
-    SnapshotRestoreReference,
-    SnapshotRestoreConfig,
-    SnapshotState,
-    SnapshotType,
-)
-from opensandbox_server.services.constants import (
-    SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION,
-    SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION,
-)
-from opensandbox_server.services.snapshot_runtime_factory import create_snapshot_runtime
-
-logger = logging.getLogger(__name__)
+from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
+from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
+from opensandbox_server.services.snapshot_models import SnapshotState
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
@@ -453,8 +435,9 @@ def resolve_sandbox_image_from_request(
             },
         )
 
-    tenant = get_current_tenant()
-    if tenant is not None and (snapshot.namespace is None or snapshot.namespace != tenant.namespace):
+    snapshot_repository = get_snapshot_repository()
+    snapshot = snapshot_repository.get(snapshot_id)
+    if snapshot is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={

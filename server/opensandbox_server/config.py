@@ -33,7 +33,6 @@ from pathlib import Path
 from typing import Any, ClassVar, Dict, Final, Literal, Optional
 from urllib.parse import urlparse, urlsplit
 
-from kubernetes.utils.quantity import parse_quantity
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -43,8 +42,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-
-from opensandbox_server.constants import DEFAULT_SWEEP_CONCURRENCY
 
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
@@ -58,12 +55,7 @@ DEFAULT_CONFIG_PATH = Path.home() / ".sandbox.toml"
 
 API_KEY_ENV_VAR = "OPENSANDBOX_SERVER_API_KEY"
 POSTGRESQL_DSN_ENV_VAR = "OPENSANDBOX_STORE_POSTGRESQL_DSN"
-
-# OSEP-0011 secure-access keys may be injected via environment instead of the
-# [ingress.secure_access] TOML block, so key material can come from a Secret
-# rather than a plaintext config file.
-SECURE_ACCESS_KEYS_ENV_VAR = "OPENSANDBOX_SECURE_ACCESS_KEYS"
-SECURE_ACCESS_ACTIVE_KEY_ENV_VAR = "OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY"
+POSTGRESQL_AUTO_MIGRATE_ENV_VAR = "OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE"
 
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?:\.(?!-)[A-Za-z0-9-]{1,63})*$")
 _WILDCARD_DOMAIN_RE = re.compile(r"^\*\.(?!-)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$")
@@ -1914,12 +1906,70 @@ class LifecycleHistoryConfig(BaseModel):
     )
 
 
+class PostgreSQLStoreConfig(BaseModel):
+    dsn: Optional[SecretStr] = Field(
+        default=None,
+        description=(
+            "PostgreSQL connection string. In production, inject it with "
+            f"{POSTGRESQL_DSN_ENV_VAR} instead of storing credentials in TOML."
+        ),
+    )
+    auto_migrate: bool = Field(
+        default=True,
+        description=(
+            "Run the idempotent snapshot schema migration when the repository opens. "
+            "Disable in production and run `opensandbox-server migrate-db` from a "
+            "migration init container or Job with a DDL-capable DSN."
+        ),
+    )
+    min_pool_size: int = Field(
+        default=1,
+        ge=0,
+        description="Minimum number of PostgreSQL connections retained per server process.",
+    )
+    max_pool_size: int = Field(
+        default=10,
+        ge=1,
+        description="Maximum number of PostgreSQL connections per server process.",
+    )
+    connect_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        description="Maximum time in seconds to establish initial PostgreSQL connections.",
+    )
+    pool_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Maximum time in seconds to wait for a pooled PostgreSQL connection.",
+    )
+    snapshot_recovery_interval_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        description=(
+            "Interval between unfinished snapshot recovery scans when PostgreSQL is paired "
+            "with the Flux runtime. This controls recovery latency, not correctness."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_pool_size(self) -> "PostgreSQLStoreConfig":
+        if self.min_pool_size > self.max_pool_size:
+            raise ValueError(
+                "store.postgresql.min_pool_size must be less than or equal to "
+                "store.postgresql.max_pool_size."
+            )
+        return self
+
+
 class StoreConfig(BaseModel):
     """Persistence backend for server-managed server resources."""
 
-    type: Literal["sqlite", "kubernetes"] = Field(
+    type: Literal["sqlite", "postgresql"] = Field(
         default="sqlite",
-        description="Snapshot metadata backend. SQLite is local; Kubernetes uses namespaced SnapshotRecords.",
+        description=(
+            "Server persistence backend type. SQLite is the default local persistent backend; "
+            "PostgreSQL provides shared persistence for multiple server instances."
+        ),
     )
     path: str = Field(
         default=str(Path.home() / ".opensandbox" / "opensandbox.db"),
@@ -1929,10 +1979,6 @@ class StoreConfig(BaseModel):
     postgresql: PostgreSQLStoreConfig = Field(
         default_factory=PostgreSQLStoreConfig,
         description="PostgreSQL settings used when store.type is 'postgresql'.",
-    )
-    lifecycle_history: LifecycleHistoryConfig = Field(
-        default_factory=LifecycleHistoryConfig,
-        description="Optional sandbox lifecycle history rows (PostgreSQL only).",
     )
 
     @model_validator(mode="after")
@@ -1947,88 +1993,13 @@ class StoreConfig(BaseModel):
             )
         return self
 
-    @model_validator(mode="after")
-    def require_postgresql_for_lifecycle_history(self) -> "StoreConfig":
-        if self.lifecycle_history.enabled and self.type != "postgresql":
-            raise ValueError(
-                "store.lifecycle_history.enabled requires store.type = 'postgresql'"
-            )
-        return self
-
-
-class TenantsConfig(BaseModel):
-    provider: Literal["file", "http", "configmap"] = Field(
-        default="file",
-        description=(
-            "Tenant provider type: 'file' (tenants.toml), 'http' (remote endpoint), "
-            "or 'configmap' (labeled ConfigMaps holding key digests in tenant namespaces)."
-        ),
-    )
-    endpoint: Optional[str] = Field(
-        default=None,
-        description="HTTP tenant provider endpoint URL. Required when provider='http'.",
-    )
-    max_stale_seconds: float = Field(
-        default=300.0,
-        ge=0,
-        description=(
-            "Maximum seconds to serve stale tenant data when the HTTP endpoint or "
-            "the Kubernetes API (configmap provider) is unreachable."
-        ),
-    )
-    timeout_seconds: float = Field(
-        default=5.0,
-        gt=0,
-        description="HTTP request timeout in seconds.",
-    )
-    auth_header: Optional[str] = Field(
-        default=None,
-        description="Optional header name for provider-level authentication to HTTP endpoint.",
-    )
-    auth_token: Optional[str] = Field(
-        default=None,
-        repr=False,
-        description="Optional token value for provider-level authentication to HTTP endpoint.",
-    )
-
-    @model_validator(mode="after")
-    def require_endpoint_for_http(self) -> "TenantsConfig":
-        if self.provider == "http":
-            raw_endpoint = (self.endpoint or "").strip()
-            if not raw_endpoint:
-                raise ValueError("[tenants] endpoint must be set when provider='http'.")
-            parsed = urlsplit(raw_endpoint)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError(
-                    "[tenants] endpoint must be a valid http:// or https:// URL when provider='http'."
-                )
-            self.endpoint = raw_endpoint
-        has_header = bool(self.auth_header and self.auth_header.strip())
-        has_token = bool(self.auth_token and self.auth_token.strip())
-        if (self.auth_header is not None or self.auth_token is not None) and (has_header != has_token):
-            raise ValueError(
-                "[tenants] auth_header and auth_token must both be non-empty when either is set."
-            )
-        if has_header and self.auth_header is not None:
-            self.auth_header = self.auth_header.strip()
-        return self
-
-    @model_validator(mode="after")
-    def require_min_max_stale_for_configmap(self) -> "TenantsConfig":
-        # The configmap provider measures freshness from the last API server contact,
-        # and a quiet watch only confirms it every max_stale_seconds / 2 (at least 1s),
-        # so shorter windows would reject lookups on a healthy cluster.
-        # HTTP treats 0 as "never serve stale".
-        if self.provider == "configmap" and self.max_stale_seconds < 2:
-            raise ValueError(
-                "[tenants] max_stale_seconds must be at least 2 when provider='configmap'."
-            )
-        return self
-
 
 class AppConfig(BaseModel):
     # Config values may be secrets (store dsn, egress upstream proxy
     # authorization); never echo raw inputs inside validation errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    # Config values may contain secrets; never echo raw inputs in validation errors.
     model_config = ConfigDict(hide_input_in_errors=True)
 
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -2207,7 +2178,8 @@ def _load_toml_data(path: Path) -> dict[str, Any]:
 def _apply_raw_env_overrides(raw_data: dict[str, Any]) -> None:
     """Apply environment overrides that must participate in model validation."""
     postgresql_dsn = os.environ.get(POSTGRESQL_DSN_ENV_VAR)
-    if postgresql_dsn is None:
+    auto_migrate = os.environ.get(POSTGRESQL_AUTO_MIGRATE_ENV_VAR)
+    if postgresql_dsn is None and auto_migrate is None:
         return
 
     store_data = raw_data.setdefault("store", {})
@@ -2216,8 +2188,19 @@ def _apply_raw_env_overrides(raw_data: dict[str, Any]) -> None:
     postgresql_data = store_data.setdefault("postgresql", {})
     if not isinstance(postgresql_data, dict):
         raise ValueError("[store.postgresql] must be a TOML table.")
-    # Wrap before validation so errors from sibling fields cannot expose credentials.
-    postgresql_data["dsn"] = SecretStr(postgresql_dsn)
+    if postgresql_dsn is not None:
+        postgresql_data["dsn"] = SecretStr(postgresql_dsn)
+    if auto_migrate is not None:
+        normalized = auto_migrate.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            postgresql_data["auto_migrate"] = True
+        elif normalized in {"0", "false", "no", "off"}:
+            postgresql_data["auto_migrate"] = False
+        else:
+            raise ValueError(
+                f"{POSTGRESQL_AUTO_MIGRATE_ENV_VAR} must be a boolean "
+                "(true/false, 1/0, yes/no, on/off)."
+            )
 
 
 def _apply_env_overrides(config: AppConfig) -> None:
@@ -2408,6 +2391,7 @@ __all__ = [
     "DockerConfig",
     "StorageConfig",
     "StoreConfig",
+    "PostgreSQLStoreConfig",
     "KubernetesRuntimeConfig",
     "AgentSandboxRuntimeConfig",
     "FluxSandboxRuntimeConfig",
@@ -2445,10 +2429,10 @@ __all__ = [
     "SecureAccessConfig",
     "SecureAccessKey",
     "SecureRuntimeConfig",
-    "ServerConfig",
-    "StorageConfig",
-    "StoreConfig",
-    "TenantsConfig",
+    "DEFAULT_CONFIG_PATH",
+    "CONFIG_ENV_VAR",
+    "POSTGRESQL_DSN_ENV_VAR",
+    "POSTGRESQL_AUTO_MIGRATE_ENV_VAR",
     "get_config",
     "load_config",
 ]

@@ -39,14 +39,7 @@ class SnapshotListQuery:
     source_sandbox_id: str | None = None
     name: str | None = None
     states: list[str] = field(default_factory=list)
-    reason: str | None = None
-    namespace: str | None = None
-    # Keyset cursor: when set, only rows that sort strictly after
-    # (after_created_at, after_id) in the listing order
-    # (created_at DESC, id DESC) are returned. Unlike page offsets, this stays
-    # stable when earlier rows stop matching the filter during a scan.
-    after_created_at: datetime | None = None
-    after_id: str | None = None
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -117,6 +110,11 @@ class SnapshotRepository(Protocol):
     ) -> SnapshotRecord | None:
         """Atomically release a live restore reference."""
         ...
+
+    def close(self) -> None:
+        """
+        Release resources owned by the repository.
+        """
 
 
 __all__ = [
