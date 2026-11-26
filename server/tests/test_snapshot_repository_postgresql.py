@@ -223,7 +223,7 @@ def test_postgresql_compare_and_swap_has_one_winner(
         first.create(original)
         barrier = Barrier(2)
 
-        def update(repo, record) -> bool:
+        def update(repo, record):
             barrier.wait(timeout=5)
             return repo.update_if_state(record, SnapshotState.CREATING)
 
@@ -232,10 +232,13 @@ def test_postgresql_compare_and_swap_has_one_winner(
             failed_future = executor.submit(update, second, failed)
             results = [ready_future.result(), failed_future.result()]
 
-        assert sorted(results) == [False, True]
+        winners = [result for result in results if result is not None]
+        assert len(winners) == 1
         stored = first.get(original.id)
         assert stored is not None
-        expected_state = SnapshotState.READY if results[0] else SnapshotState.FAILED
+        expected_state = (
+            SnapshotState.READY if results[0] is not None else SnapshotState.FAILED
+        )
         assert stored.status.state == expected_state
     finally:
         first.close()
@@ -387,7 +390,7 @@ def test_postgresql_delete_requires_the_current_metadata_version(
         stale = repository.update_if_state(
             _record(stored.id, "sbx-001", now, SnapshotState.READY), SnapshotState.CREATING
         )
-        assert stale is True
+        assert stale is not None
 
         refreshed = repository.get(stored.id)
         assert refreshed is not None

@@ -306,7 +306,7 @@ class PostgreSQLSnapshotRepository:
         self,
         record: SnapshotRecord,
         expected_state: SnapshotState,
-    ) -> bool:
+    ) -> SnapshotRecord | None:
         version = record.metadata_version
         params = self._to_db_params(record)
         params["expected_state"] = expected_state.value
@@ -325,11 +325,18 @@ class PostgreSQLSnapshotRepository:
                 UPDATE snapshots
                 SET {_UPDATE_COLUMNS}
                 WHERE {clause}
-                RETURNING id
+                RETURNING metadata_uid, metadata_revision
                 """,
                 params,
             ).fetchone()
-        return row is not None
+        if row is None:
+            return None
+        return replace(
+            record,
+            metadata_version=SnapshotVersion(
+                row["metadata_uid"], str(row["metadata_revision"])
+            ),
+        )
 
     def delete(self, snapshot_id: str, *, expected_version: SnapshotVersion | None) -> bool:
         version = self._require_version(expected_version)
