@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
 
 from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
@@ -658,3 +661,19 @@ def test_get_endpoint_public_lookup_still_answers_for_a_paused_sandbox(mock_dock
 
     assert endpoint.endpoint == "192.168.1.100:50002/proxy/44772"
     assert egress_endpoint.endpoint == "192.168.1.100:50002/proxy/18080"
+
+
+def test_spec_declares_409_on_every_egress_api_operation():
+    """/networkpolicy and /credential-vault proxy to port 18080, which a paused Docker sandbox answers with 409."""
+    spec_path = Path(__file__).resolve().parents[2] / "specs" / "sandbox-lifecycle.yml"
+    paths = yaml.safe_load(spec_path.read_text())["paths"]
+    operations = {
+        f"{method.upper()} {path}": operation
+        for path, item in paths.items()
+        if path.startswith(("/sandboxes/{sandboxId}/networkpolicy", "/sandboxes/{sandboxId}/credential-vault"))
+        for method, operation in item.items()
+        if method in {"get", "put", "post", "patch", "delete"}
+    }
+
+    assert len(operations) == 12
+    assert [name for name, operation in operations.items() if "409" not in operation["responses"]] == []
