@@ -27,6 +27,8 @@ from fastapi.responses import Response
 from opensandbox_server.extensions import validate_extensions
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import (
+    WarmSnapshotRequest,
+    SnapshotWarmResponse,
     CreateSnapshotRequest,
     CreateSandboxRequest,
     CreateSandboxResponse,
@@ -392,7 +394,8 @@ async def renew_sandbox_expiration(
     response_model_exclude_none=True,
     status_code=status.HTTP_201_CREATED,
     responses={
-        201: {"description": "Snapshot created"},
+        201: {"description": "Snapshot created synchronously with a terminal state"},
+        202: {"description": "VMSnapshot creation accepted; poll GET /snapshots/{snapshotId} for the terminal state"},
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
@@ -410,10 +413,16 @@ def create_snapshot(
 ) -> Snapshot:
     """
     Create a persistent point-in-time snapshot from a sandbox.
+
+    Rootfs snapshots complete synchronously and return 201 with the final
+    state. VMSnapshot requests (OSEP-0015) are accepted asynchronously and
+    return 202 with state=Creating; poll GET /snapshots/{snapshotId}.
     """
     create_request = request or CreateSnapshotRequest()
     snapshot = snapshot_service.create_snapshot(sandbox_id, create_request)
     response.headers["Location"] = f"/v1/snapshots/{snapshot.id}"
+    if snapshot.snapshot_type == "VMSnapshot" and snapshot.status.state == "Creating":
+        response.status_code = status.HTTP_202_ACCEPTED
     return snapshot
 
 
@@ -470,6 +479,21 @@ def get_snapshot(
     return snapshot_service.get_snapshot(snapshot_id)
 
 
+
+
+@router.post('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+             status_code=status.HTTP_202_ACCEPTED, response_model=SnapshotWarmResponse,
+             response_model_exclude_none=True)
+def warm_snapshot(snapshot_id: str, request: Optional[WarmSnapshotRequest] = None) -> SnapshotWarmResponse:
+    """Accept node-local artifact preparation without starting a sandbox."""
+    return snapshot_service.warm_snapshot(snapshot_id, request or WarmSnapshotRequest.model_validate({}))
+
+
+@router.get('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+            response_model=SnapshotWarmResponse, response_model_exclude_none=True)
+def get_snapshot_warm(snapshot_id: str) -> SnapshotWarmResponse:
+    """Return the last agent-observed distribution for this snapshot."""
+    return snapshot_service.get_snapshot_warm(snapshot_id)
 @router.delete(
     "/snapshots/{snapshot_id}",
     tags=["Snapshots"],

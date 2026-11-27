@@ -114,6 +114,12 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              restoreFromSnapshot:
+                description: |-
+                  RestoreFromSnapshot identifies a VM snapshot template to restore.
+                  The BatchSandbox controller owns the restore lifecycle; the server only writes this marker.
+                  It is mutually exclusive with poolRef and unsupported Alpha workload combinations.
+                type: string
               shardPatches:
                 description: ShardPatches indicates patching to the Template for BatchSandbox.
                 x-kubernetes-preserve-unknown-fields: true

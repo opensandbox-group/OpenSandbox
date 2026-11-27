@@ -48,6 +48,7 @@ from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
 from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
+from opensandbox_server.repositories.snapshots.factory import close_snapshot_repositories  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
     validate_secure_runtime_on_startup,
 )
@@ -110,14 +111,18 @@ async def lifespan(app: FastAPI):
         app.state.renew_intent_consumer,
     )
 
-    yield
-
-    consumer = getattr(app.state, "renew_intent_consumer", None)
-    if consumer is not None:
-        await consumer.stop()
-    snapshot_service.close()
-    close_snapshot_repository()
-    await app.state.http_client.aclose()
+    if app_config.runtime.type == "kubernetes":
+        snapshot_service.start_reconcile()
+    try:
+        yield
+    finally:
+        consumer = getattr(app.state, "renew_intent_consumer", None)
+        if consumer is not None:
+            await consumer.stop()
+        snapshot_service.close()
+        close_snapshot_repository()
+        close_snapshot_repositories()
+        await app.state.http_client.aclose()
 
 
 # Initialize FastAPI application

@@ -37,6 +37,80 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
+// handlePendingVMSnapshot claims an accepted VMSnapshot CR into Committing
+// using control-plane state only (OSEP-0015 §2/§7). It must NOT resolve the
+// source pod, must NOT require an OCI registry, and must NOT dispatch the
+// Rootfs commit Job: the checkpoint execution is checkpoint-agent territory
+// in a later phase, and this handler may not emulate it.
+func (r *SandboxSnapshotReconciler) handlePendingVMSnapshot(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	if snapshot.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseCommitting {
+		if err := r.updateSnapshotStatus(ctx, snapshot,
+			sandboxv1alpha1.SandboxSnapshotPhaseCommitting, "Committing",
+			"VM snapshot accepted; waiting for the checkpoint agent"); err != nil {
+			return ctrl.Result{}, err
+		}
+		log.Info("Claimed VM snapshot into Committing", "snapshot", snapshot.Name)
+	}
+
+	// Requeue at the committing-timeout window so the backstop below can
+	// settle a CR whose agent never reports.
+	return ctrl.Result{RequeueAfter: DefaultVMCommittingTimeout}, nil
+}
+
+// handleCommittingVMSnapshot enforces the §14 committing-timeout backstop: a
+// Committing VM CR that has been silent for the whole window is settled into
+// Failed with the stable CHECKPOINT_TIMEOUT error code. Within the window the
+// CR is left in Committing (public "Creating") for the agent to report
+// through status writes; the controller performs no capture work itself.
+func (r *SandboxSnapshotReconciler) handleCommittingVMSnapshot(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
+	if !vmCommittingTimedOut(snapshot) {
+		return ctrl.Result{RequeueAfter: DefaultVMCommittingTimeout}, nil
+	}
+
+	log := logf.FromContext(ctx)
+	log.Info("VM snapshot committing timed out", "snapshot", snapshot.Name, "timeout", DefaultVMCommittingTimeout)
+
+	if err := r.failTimedOutVMSnapshot(ctx, snapshot); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// vmCommittingTimedOut reports whether a Committing VM snapshot has exceeded
+// the §14 committing window. The window is anchored on the CR creation time:
+// Phase 1 has no per-phase transition timestamp, and creation bounds the
+// whole Pending+Committing span conservatively.
+func vmCommittingTimedOut(snapshot *sandboxv1alpha1.SandboxSnapshot) bool {
+	if snapshot.CreationTimestamp.IsZero() {
+		return false
+	}
+	deadline := snapshot.CreationTimestamp.Add(DefaultVMCommittingTimeout)
+	return time.Now().After(deadline)
+}
+
+// Set the timeout phase, condition and stable error code in one status write.
+// A concurrent agent result wins if it has already settled the snapshot.
+func (r *SandboxSnapshotReconciler) failTimedOutVMSnapshot(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		latest := &sandboxv1alpha1.SandboxSnapshot{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
+			return err
+		}
+		if latest.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseCommitting || !isVMSnapshotPolicy(latest) || !vmCommittingTimedOut(latest) {
+			return nil
+		}
+		latest.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseFailed
+		latest.Status.ErrorCode = VMErrorCodeCheckpointTimeout
+		applySnapshotPhaseConditions(&latest.Status, VMErrorCodeCheckpointTimeout, "VM snapshot checkpoint timed out")
+		return r.Status().Update(ctx, latest)
+	})
+}
+
 // handlePending resolves the source Pod and creates the commit Job.
 func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -88,11 +162,12 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, containers); err != nil {
+	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), containers); err != nil {
 		return ctrl.Result{}, err
 	}
 	snapshot.Status.SourcePodName = sourcePodName
 	snapshot.Status.SourceNodeName = sourceNodeName
+	snapshot.Status.SourcePodUID = string(pod.UID)
 	snapshot.Status.Containers = containers
 
 	job, err := r.buildCommitJob(snapshot)
@@ -177,6 +252,9 @@ func findJobCondition(conditions []batchv1.JobCondition, conditionType batchv1.J
 // handleDeletion cleans up the commit job and removes the finalizer.
 func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	if isVMSnapshotPolicy(snapshot) {
+		return r.handleVMSnapshotDeletion(ctx, snapshot)
+	}
 
 	jobName := r.getJobName(snapshot)
 	job := &batchv1.Job{}
@@ -514,6 +592,9 @@ func (r *SandboxSnapshotReconciler) updateSnapshotStatusFromSucceededCommitJob(c
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
 			return err
 		}
 		if isTerminalSnapshotPhase(latest.Status.Phase) && latest.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed {

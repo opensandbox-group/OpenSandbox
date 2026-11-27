@@ -22,6 +22,10 @@ SANDBOX_MANUAL_CLEANUP_LABEL = "opensandbox.io/manual-cleanup"
 SANDBOX_PLATFORM_OS_LABEL = "opensandbox.io/platform-os"
 SANDBOX_PLATFORM_ARCH_LABEL = "opensandbox.io/platform-arch"
 SANDBOX_SNAPSHOT_ID_LABEL = "opensandbox.io/snapshot-id"
+SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION = "opensandbox.internal.snapshot-runtime-uid"
+SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION = "opensandbox.internal.snapshot-runtime-generation"
+SNAPSHOT_RESTORE_RUNTIME_UID_ANNOTATION = "sandbox.opensandbox.io/restore-snapshot-uid"
+SNAPSHOT_RESTORE_RUNTIME_GENERATION_ANNOTATION = "sandbox.opensandbox.io/restore-snapshot-generation"
 # Host-mapped ports recorded on containers (bridge mode).
 SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
     "opensandbox.io/embedding-proxy-port"  # maps container 44772 -> host port
@@ -136,6 +140,13 @@ class SnapshotErrorCodes:
     """Canonical error codes for snapshot service operations."""
 
     INVALID_SOURCE_STATE = "SNAPSHOT::INVALID_SOURCE_STATE"
+    CAPABILITY_NOT_SUPPORTED = "SNAPSHOT::CAPABILITY_NOT_SUPPORTED"
+    SNAPSHOT_NOT_FOUND = "SNAPSHOT::NOT_FOUND"
+    RUNTIME_INCOMPATIBLE = "SNAPSHOT::RUNTIME_INCOMPATIBLE"
+    CHECKPOINT_FAILED = "SNAPSHOT::CHECKPOINT_FAILED"
+    CHECKPOINT_TIMEOUT = "SNAPSHOT::CHECKPOINT_TIMEOUT"
+    RESTORE_FAILED = "SNAPSHOT::RESTORE_FAILED"
+    WARM_FAILED = "SNAPSHOT::WARM_FAILED"
 
 
 __all__ = [
@@ -146,6 +157,10 @@ __all__ = [
     "SANDBOX_PLATFORM_OS_LABEL",
     "SANDBOX_PLATFORM_ARCH_LABEL",
     "SANDBOX_SNAPSHOT_ID_LABEL",
+    "SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION",
+    "SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION",
+    "SNAPSHOT_RESTORE_RUNTIME_UID_ANNOTATION",
+    "SNAPSHOT_RESTORE_RUNTIME_GENERATION_ANNOTATION",
     "SANDBOX_EMBEDDING_PROXY_PORT_LABEL",
     "SANDBOX_HTTP_PORT_LABEL",
     "SANDBOX_OSSFS_MOUNTS_LABEL",

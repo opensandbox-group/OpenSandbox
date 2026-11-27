@@ -276,3 +276,5 @@ bin/
 obj/
 
 .qoder/
+
+.codegraph/

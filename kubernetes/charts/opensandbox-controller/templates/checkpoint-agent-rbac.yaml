@@ -1,0 +1,108 @@
+{{- if and .Values.rbac.create .Values.checkpointAgent.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ if .Values.checkpointAgent.watchNamespace }}Role{{ else }}ClusterRole{{ end }}
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  {{- with .Values.checkpointAgent.watchNamespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "opensandbox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: checkpoint-agent
+rules:
+- apiGroups: ["sandbox.opensandbox.io"]
+  resources: ["sandboxsnapshots", "sandboxsnapshots/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["sandbox.opensandbox.io"]
+  resources: ["batchsandboxes"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["sandbox.opensandbox.io"]
+  resources: ["warmmappings", "warmmappings/status", "warmmappings/finalizers"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  namespace: {{ include "opensandbox.namespace" . }}
+  labels:
+    {{- include "opensandbox.labels" . | nindent 4 }}
+    app.kubernetes.io/component: checkpoint-agent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: {{ if .Values.checkpointAgent.watchNamespace }}RoleBinding{{ else }}ClusterRoleBinding{{ end }}
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  {{- with .Values.checkpointAgent.watchNamespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "opensandbox.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: {{ if .Values.checkpointAgent.watchNamespace }}Role{{ else }}ClusterRole{{ end }}
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+subjects:
+- kind: ServiceAccount
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  namespace: {{ include "opensandbox.namespace" . }}
+---
+# RuntimeClass identity is read at the node compatibility boundary, including
+# when snapshot and WarmMapping writes are restricted to one namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-runtimeclasses
+rules:
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-runtimeclasses
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-runtimeclasses
+subjects:
+- kind: ServiceAccount
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  namespace: {{ include "opensandbox.namespace" . }}
+---
+# Heartbeats and their owner Pods are read/written in the deployment namespace,
+# independent of the source snapshot watch namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-heartbeat
+  namespace: {{ include "opensandbox.namespace" . }}
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "create", "update", "delete"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-heartbeat
+  namespace: {{ include "opensandbox.namespace" . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent-heartbeat
+subjects:
+- kind: ServiceAccount
+  name: {{ include "opensandbox.fullname" . }}-checkpoint-agent
+  namespace: {{ include "opensandbox.namespace" . }}
+{{- end }}

@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -82,10 +83,22 @@ func isTerminalSnapshotPhase(phase sandboxv1alpha1.SandboxSnapshotPhase) bool {
 	return phase == sandboxv1alpha1.SandboxSnapshotPhaseSucceed || phase == sandboxv1alpha1.SandboxSnapshotPhaseFailed
 }
 
+// Check inside every status-update retry: a conflict must not let old work
+// adopt a replacement object, a changed spec, or an object being deleted.
+func validateSnapshotIdentity(observed, latest *sandboxv1alpha1.SandboxSnapshot) error {
+	if latest.UID != observed.UID || latest.Generation != observed.Generation || !latest.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("snapshot %s/%s changed identity, generation, or is being deleted", observed.Namespace, observed.Name)
+	}
+	return nil
+}
+
 func (r *SandboxSnapshotReconciler) ackGeneration(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
 			return err
 		}
 		latest.Status.ObservedGeneration = latest.Generation
@@ -101,6 +114,7 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 	ctx context.Context,
 	snapshot *sandboxv1alpha1.SandboxSnapshot,
 	sourcePodName, sourceNodeName string,
+	sourcePodUID string,
 	containers []sandboxv1alpha1.ContainerSnapshot,
 ) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
@@ -108,8 +122,12 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
 			return err
 		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
+			return err
+		}
 		latest.Status.SourcePodName = sourcePodName
 		latest.Status.SourceNodeName = sourceNodeName
+		latest.Status.SourcePodUID = sourcePodUID
 		latest.Status.Containers = containers
 		return r.Status().Update(ctx, latest)
 	})
@@ -125,6 +143,9 @@ func (r *SandboxSnapshotReconciler) updateSnapshotStatus(
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if err := validateSnapshotIdentity(snapshot, latest); err != nil {
 			return err
 		}
 		if isTerminalSnapshotPhase(latest.Status.Phase) && latest.Status.Phase != phase {

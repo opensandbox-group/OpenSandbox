@@ -573,12 +573,26 @@ class SandboxStatus(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+SnapshotType = Literal["Rootfs", "VMSnapshot"]
+
+
+class SnapshotArtifact(BaseModel):
+    """Object storage metadata for a VM checkpoint archive."""
+
+    uri: str = Field(description="Checkpoint archive URI")
+    digest: str | None = Field(default=None, description="Archive SHA-256 digest")
+    size_bytes: int | None = Field(default=None, description="Archive size in bytes")
+
+
 class SnapshotStatus(BaseModel):
     """
     Status information for a snapshot.
     """
 
     state: str = Field(description="Current snapshot lifecycle state")
+    error_code: str | None = Field(
+        default=None, description="Stable failure code; unknown values are preserved"
+    )
     reason: str | None = Field(
         default=None, description="Short reason code for current state"
     )
@@ -600,6 +614,17 @@ class SnapshotInfo(BaseModel):
     """
 
     id: str = Field(description="Unique identifier of the snapshot")
+    snapshot_type: SnapshotType = Field(
+        default="Rootfs",
+        description="Snapshot representation; omitted legacy values mean Rootfs",
+    )
+    artifact: SnapshotArtifact | None = Field(
+        default=None, description="VM checkpoint archive"
+    )
+    runtime_fingerprint: dict[str, str] | None = Field(
+        default=None, description="Measured source runtime fingerprint"
+    )
+    runtime_class_name: str | None = Field(default=None, description="Source runtime class")
     sandbox_id: str = Field(
         description="Source sandbox identifier used to create this snapshot",
         alias="sandbox_id",
@@ -668,6 +693,10 @@ class CreateSnapshotRequest(BaseModel):
     """
 
     name: str | None = Field(default=None, description="Optional snapshot name")
+    snapshot_type: SnapshotType | None = Field(
+        default=None,
+        description="Explicit snapshot representation; omitted preserves the server default",
+    )
 
 
 class SandboxRenewResponse(BaseModel):

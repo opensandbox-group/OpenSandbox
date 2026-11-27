@@ -47,7 +47,7 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
     if response.status_code >= 400:
         try:
             return ErrorResponse.from_dict(response.json())
-        except Exception:
+        except (ValueError, TypeError, KeyError, AttributeError):
             return None
 
     if client.raise_on_unexpected_status:

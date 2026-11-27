@@ -19,10 +19,23 @@ Factory for selecting the configured snapshot repository backend.
 from __future__ import annotations
 
 from functools import cache
-from typing import Optional
+from threading import RLock
+from typing import TYPE_CHECKING, Optional
 
 from opensandbox_server.config import AppConfig, get_config
-from opensandbox_server.services.snapshot_repository import SnapshotRepository
+
+if TYPE_CHECKING:
+    from opensandbox_server.services.snapshot_repository import SnapshotRepository
+
+_kubernetes_repositories = {}
+_kubernetes_repositories_lock = RLock()
+
+
+def create_checked_kubernetes_api(config: AppConfig):
+    # Services import this factory while initializing restore helpers.
+    from opensandbox_server.repositories.snapshots.preflight import create_checked_kubernetes_api as create_api
+
+    return create_api(config)
 
 
 def create_snapshot_repository(
@@ -39,6 +52,21 @@ def create_snapshot_repository(
         from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 
         return SQLiteSnapshotRepository(store_config.path)
+
+    if store_config.type == "kubernetes":
+        from opensandbox_server.repositories.snapshots.kubernetes import KubernetesSnapshotRepository
+
+        k8s_config = active_config.kubernetes
+        if k8s_config is None:
+            raise ValueError("Kubernetes snapshot metadata requires Kubernetes runtime configuration")
+        key = (k8s_config.kubeconfig_path, k8s_config.namespace)
+        with _kubernetes_repositories_lock:
+            repository = _kubernetes_repositories.get(key)
+            if repository is None:
+                repository = KubernetesSnapshotRepository(create_checked_kubernetes_api(active_config))
+                _kubernetes_repositories[key] = repository
+            return repository
+
     if store_config.type == "postgresql":
         from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
 
@@ -75,8 +103,21 @@ def close_snapshot_repository() -> None:
     repository.close()
 
 
+def close_snapshot_repositories() -> None:
+    """Close the process-wide repository and every cached Kubernetes repository."""
+    close_snapshot_repository()
+    with _kubernetes_repositories_lock:
+        repositories = list(_kubernetes_repositories.values())
+        _kubernetes_repositories.clear()
+    for repository in repositories:
+        close = getattr(repository, "close", None)
+        if callable(close):
+            close()
+
+
 __all__ = [
     "close_snapshot_repository",
+    "close_snapshot_repositories",
     "create_snapshot_repository",
     "get_snapshot_repository",
 ]

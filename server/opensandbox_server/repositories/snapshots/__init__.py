@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from opensandbox_server.repositories.snapshots.factory import (
         close_snapshot_repository,
+        close_snapshot_repositories,
         create_snapshot_repository,
         get_snapshot_repository,
     )
@@ -31,6 +32,7 @@ __all__ = [
     "PostgreSQLSnapshotRepository",
     "SQLiteSnapshotRepository",
     "close_snapshot_repository",
+    "close_snapshot_repositories",
     "create_snapshot_repository",
     "get_snapshot_repository",
 ]
@@ -47,6 +49,7 @@ def __getattr__(name: str) -> Any:
         return PostgreSQLSnapshotRepository
     if name in {
         "close_snapshot_repository",
+        "close_snapshot_repositories",
         "create_snapshot_repository",
         "get_snapshot_repository",
     }:

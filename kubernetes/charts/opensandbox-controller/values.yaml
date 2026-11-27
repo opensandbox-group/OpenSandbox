@@ -122,6 +122,62 @@ controller:
   # -- Priority class name for controller pods
   priorityClassName: ""
 
+# Node-local VM checkpoint worker. Disabled by default because it requires
+# access to the host containerd runtime socket and scratch directory.
+checkpointAgent:
+  enabled: false
+  image:
+    repository: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/controller
+    pullPolicy: IfNotPresent
+    tag: ""
+  nodeSelector: {}
+  tolerations: []
+  runtimeClassAllowList: []
+  watchNamespace: ""
+  scratchDir: /var/lib/opensandbox/checkpoint-agent
+  # Optional explicit OCI layout root. When set, the agent publishes a
+  # containerd-importable checkpoint index in addition to the legacy archive.
+  ociLayoutRoot: ""
+  # Optional containerd CRI resolver root. When set, the agent can publish
+  # trusted restore-manifests/<digest> and artifacts/<digest>/... entries.
+  # Leave empty unless the node's resolver root is explicitly approved.
+  restoreArtifactRoot: ""
+  # Must match containerd's configured address string: it is part of the shim hash.
+  containerdSocketPath: /run/containerd/containerd.sock
+  containerdStatePath: /run/containerd
+  # Read-only host runtime inputs used to build the node-owned fingerprint.
+  kataRootPath: ""
+  kataRootHostPathType: Directory
+  kataRuntimeConfigPath: ""
+  kataRuntimeBin: ""
+  jailerBin: ""
+  # Read-only state records of the source VM, required for strict runtime evidence.
+  kataStatePath: "/run/vc/sbs"
+  firecrackerBin: ""
+  # Runtime binding must describe the handler loaded by containerd. Empty
+  # values intentionally keep VM checkpoint fail-closed.
+  runtimeHandler: ""
+  runtimeType: "io.containerd.kata.v2"
+  kataShimPath: ""
+  runtimeSnapshotter: ""
+  runtimeSandboxer: ""
+  containerdNamespace: "k8s.io"
+  guestKernelPath: ""
+  guestRootfsPath: ""
+  kataAgentPath: ""
+  restoreLogicalTemplate: ""
+  restoreProfileID: ""
+  restoreCPUProfile: ""
+  restoreArchitecture: ""
+  dmLeaseRoot: ""
+  # "node" is the trusted default. Set to "file" only for an explicitly
+  # scoped diagnostic run; file evidence cannot publish a trusted manifest.
+  restoreManifestInputMode: node
+  # Optional node-provided values. Leave empty to let the agent discover
+  # values from mounted host paths when the deployment permits that.
+  fingerprintEnv: {}
+  resources: {}
+
 # -- Image pull secrets for private registries
 imagePullSecrets: []
 # - name: myregistrykey

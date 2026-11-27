@@ -19,7 +19,8 @@ from unittest.mock import MagicMock, patch
 import grpc
 import pytest
 
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.snapshot_runtime import SnapshotCreateSpec
 
 
 class _FakeRpcError(grpc.RpcError):
@@ -68,6 +69,46 @@ def test_create_snapshot_success():
     request = rt._stub.CreateSandboxSnapshot.call_args.args[0]
     assert request.sandbox_id == "sb-1"
     assert request.snapshot_id == "snap-1"
+
+
+def test_create_snapshot_with_explicit_rootfs_spec_keeps_grpc_path():
+    rt = _make_runtime()
+    mock_resp = MagicMock()
+    mock_resp.image = "snap-1"
+    mock_resp.state = "ready"
+    mock_resp.reason = "snapshot_runtime_ready"
+    mock_resp.message = "ok"
+    rt._stub = MagicMock()
+    rt._stub.CreateSandboxSnapshot = MagicMock(return_value=mock_resp)
+
+    result = rt.create_snapshot(
+        "snap-1",
+        "sb-1",
+        spec=SnapshotCreateSpec(snapshot_type=SnapshotType.ROOTFS),
+    )
+
+    assert result is not None
+    assert result.state == SnapshotState.READY
+    assert result.image == "snap-1"
+    rt._stub.CreateSandboxSnapshot.assert_called_once()
+
+
+def test_create_snapshot_with_vm_spec_returns_capability_not_supported():
+    rt = _make_runtime()
+    rt._stub = MagicMock()
+    rt._stub.CreateSandboxSnapshot = MagicMock(side_effect=AssertionError("must not call gRPC for VM snapshots"))
+
+    result = rt.create_snapshot(
+        "snap-vm",
+        "sb-1",
+        spec=SnapshotCreateSpec(snapshot_type=SnapshotType.VM_SNAPSHOT),
+    )
+
+    assert result is not None
+    assert result.state == SnapshotState.FAILED
+    assert result.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert result.reason == "CAPABILITY_NOT_SUPPORTED"
+    rt._stub.CreateSandboxSnapshot.assert_not_called()
 
 
 def test_create_snapshot_maps_failed_state():

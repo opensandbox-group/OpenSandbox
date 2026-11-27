@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 from kubernetes.client import ApiException
 
 from opensandbox_server.services.k8s.snapshot_runtime import (
@@ -23,7 +26,9 @@ from opensandbox_server.services.k8s.snapshot_runtime import (
     build_public_snapshot_name,
     build_public_snapshot_tag,
 )
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotState, SnapshotType
+from opensandbox_server.services.snapshot_runtime import SnapshotCreateSpec
+from opensandbox_server.services.snapshot_runtime import SnapshotRuntimeUnavailable
 
 
 SNAPSHOT_ID = "11111111-2222-4333-8444-555555555555"
@@ -32,10 +37,28 @@ SANDBOX_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
 class FakeK8sClient:
-    def __init__(self) -> None:
+    def __init__(self, runtime_class=None) -> None:
         self.objects: dict[str, dict] = {}
         self.created: list[dict] = []
         self.deleted: list[str] = []
+        self.source = {
+            "metadata": {"name": SANDBOX_ID, "namespace": "default", "uid": "source-uid"},
+            "spec": {"replicas": 1},
+        }
+        self.pods = [{
+            "metadata": {
+                "name": "source-pod", "namespace": "default", "uid": "pod-uid",
+                "ownerReferences": [{
+                    "apiVersion": "sandbox.opensandbox.io/v1alpha1", "kind": "BatchSandbox",
+                    "name": SANDBOX_ID, "uid": "source-uid", "controller": True,
+                }],
+            },
+            "spec": {
+                "runtimeClassName": runtime_class, "nodeName": "test-node",
+                "containers": [{"name": "sandbox", "image": "test/with-execd:1"}],
+            },
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+        }]
 
     def create_custom_object(self, *, group: str, version: str, namespace: str, plural: str, body: dict):
         self.created.append(deepcopy(body))
@@ -46,9 +69,16 @@ class FakeK8sClient:
         self.objects[name] = stored
         return stored
 
-    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str):
+    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str, fresh: bool = False):
+        if plural == "batchsandboxes":
+            if self.source and self.source["metadata"]["name"] == name:
+                return deepcopy(self.source)
+            return None
         obj = self.objects.get(name)
         return deepcopy(obj) if obj is not None else None
+
+    def list_pods(self, *, namespace, label_selector=""):
+        return deepcopy(self.pods)
 
     def delete_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str, **kwargs):
         self.deleted.append(name)
@@ -62,8 +92,8 @@ class TransientGetK8sClient(FakeK8sClient):
         super().__init__()
         self.failures = failures
 
-    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str):
-        if self.failures > 0:
+    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str, fresh: bool = False):
+        if plural == "sandboxsnapshots" and self.failures > 0:
             self.failures -= 1
             raise ApiException(status=500, reason="temporary apiserver error")
         return super().get_custom_object(
@@ -76,7 +106,7 @@ class TransientGetK8sClient(FakeK8sClient):
 
 
 class TransientThenReadyK8sClient(TransientGetK8sClient):
-    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str):
+    def get_custom_object(self, *, group: str, version: str, namespace: str, plural: str, name: str, fresh: bool = False):
         obj = super().get_custom_object(
             group=group,
             version=version,
@@ -84,7 +114,7 @@ class TransientThenReadyK8sClient(TransientGetK8sClient):
             plural=plural,
             name=name,
         )
-        if obj is not None:
+        if plural == "sandboxsnapshots" and obj is not None:
             obj["status"] = {
                 "phase": "Succeed",
                 "containers": [
@@ -226,8 +256,10 @@ def test_create_snapshot_retries_transient_inspect_error_until_controller_ready(
 
 def test_delete_snapshot_deletes_cr_and_ignores_missing_cr() -> None:
     k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _snapshot_cr(phase="Succeed")
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
+    runtime.delete_snapshot(SNAPSHOT_ID)
     runtime.delete_snapshot(SNAPSHOT_ID)
 
     assert k8s_client.deleted == [build_public_snapshot_name(SNAPSHOT_ID)]
@@ -273,3 +305,514 @@ def test_create_snapshot_marks_ambiguous_multi_container_restore_failed() -> Non
 
     assert status.state == SnapshotState.FAILED
     assert status.reason == "snapshot_restore_image_ambiguous"
+
+
+def _vm_snapshot_cr(
+    *,
+    phase: str,
+    sandbox_id: str = SANDBOX_ID,
+    deletion_timestamp: str | None = None,
+    status_fields: dict | None = None,
+) -> dict:
+    cr = _snapshot_cr(phase=phase, sandbox_id=sandbox_id)
+    cr["spec"]["policy"] = {"type": "VMSnapshot"}
+    cr["spec"]["runtimeClassName"] = "kata-firecracker"
+    metadata = cr["metadata"]
+    metadata.update({"uid": "test-snapshot-uid", "generation": 1})
+    cr["status"]["observedGeneration"] = 1
+    if deletion_timestamp is not None:
+        metadata["deletionTimestamp"] = deletion_timestamp
+    if status_fields:
+        cr["status"].update(status_fields)
+    return cr
+
+
+def test_inspect_vm_snapshot_bypasses_stale_informer_ready_cache() -> None:
+    from opensandbox_server.services.k8s.client import K8sClient
+
+    client = K8sClient.__new__(K8sClient)
+    stale = _vm_snapshot_cr(phase="Succeed", status_fields={"artifactUri": "s3://test/archive.tar"})
+    client._get_informer = lambda *args: SimpleNamespace(has_synced=True, get=lambda name: stale)
+    client._read_limiter = None
+
+    def missing(**kwargs):
+        raise ApiException(status=404, reason="Not Found")
+
+    client.get_custom_objects_api = lambda: SimpleNamespace(get_namespaced_custom_object=missing)
+    runtime = KubernetesSnapshotRuntime(client, namespace="default")
+
+    current = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert current.state is SnapshotState.FAILED
+    assert current.reason == "snapshot_recovery_missing_snapshot"
+
+
+def test_delete_snapshot_waits_for_finalizer_removal() -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _vm_snapshot_cr(phase="Succeed")
+    client.objects[name]["metadata"]["resourceVersion"] = "1"
+
+    def request_deletion(**kwargs):
+        if name not in client.objects:
+            raise ApiException(status=404, reason="Not Found")
+        client.objects[name]["metadata"]["deletionTimestamp"] = "2026-11-16T09:00:00Z"
+
+    client.delete_custom_object = request_deletion
+    runtime = KubernetesSnapshotRuntime(
+        client,
+        namespace="default",
+        delete_wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+    assert runtime.delete_snapshot(SNAPSHOT_ID, expected_uid="test-snapshot-uid") is False
+    del client.objects[name]
+    assert runtime.delete_snapshot(SNAPSHOT_ID) is True
+
+
+def test_delete_snapshot_waits_until_finalizer_cleanup_finishes() -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _vm_snapshot_cr(phase="Succeed")
+    client.objects[name]["metadata"]["resourceVersion"] = "1"
+    confirmation_reads = 0
+    original_get = client.get_custom_object
+
+    def get_until_finalizer_finishes(**kwargs):
+        nonlocal confirmation_reads
+        obj = original_get(**kwargs)
+        if kwargs["plural"] == "sandboxsnapshots" and obj is not None:
+            confirmation_reads += 1
+            # The first confirmation still observes the CR terminating; the
+            # next read represents the finalizer having completed cleanup.
+            if confirmation_reads >= 3:
+                client.objects.pop(name, None)
+                return None
+        return obj
+
+    def request_deletion(**kwargs):
+        if name not in client.objects:
+            raise ApiException(status=404, reason="Not Found")
+        client.objects[name]["metadata"]["deletionTimestamp"] = "2026-11-16T09:00:00Z"
+
+    client.get_custom_object = get_until_finalizer_finishes
+    client.delete_custom_object = request_deletion
+    runtime = KubernetesSnapshotRuntime(
+        client,
+        namespace="default",
+        wait_timeout_seconds=0.1,
+        poll_interval_seconds=0,
+    )
+
+    assert runtime.delete_snapshot(SNAPSHOT_ID, expected_uid="test-snapshot-uid") is True
+    assert confirmation_reads >= 3
+
+
+def test_delete_rootfs_does_not_poll_for_finalizers(monkeypatch) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _snapshot_cr(phase="Succeed")
+    client.delete_custom_object = lambda **kwargs: None
+    sleep = Mock()
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", sleep)
+    clock = Mock(side_effect=[0.0, 0.0, 30.0])
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.monotonic", clock)
+
+    assert KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(SNAPSHOT_ID) is False
+    sleep.assert_not_called()
+
+
+def test_delete_vm_checks_for_completion_when_concurrent_delete_conflicts(monkeypatch) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _vm_snapshot_cr(phase="Succeed")
+    client.objects[name]["metadata"]["resourceVersion"] = "1"
+
+    def concurrent_delete(**kwargs):
+        client.objects[name]["metadata"].update(resourceVersion="2", deletionTimestamp="2026-11-25T00:00:00Z")
+        raise ApiException(status=409)
+
+    client.delete_custom_object = concurrent_delete
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", lambda _: client.objects.pop(name))
+
+    assert KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(
+        SNAPSHOT_ID, expected_uid="test-snapshot-uid",
+    ) is True
+
+
+@pytest.mark.parametrize("status_code", [409])
+def test_delete_snapshot_maps_api_conflict_to_pending(status_code: int) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _snapshot_cr(phase="Succeed")
+
+    def conflict(**kwargs):
+        raise ApiException(status=status_code, reason="Conflict")
+
+    client.delete_custom_object = conflict
+    assert KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(SNAPSHOT_ID) is False
+
+
+def test_delete_snapshot_maps_api_outage_to_unavailable() -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _snapshot_cr(phase="Succeed")
+
+    def outage(**kwargs):
+        raise ApiException(status=503, reason="Unavailable")
+
+    client.delete_custom_object = outage
+    with pytest.raises(SnapshotRuntimeUnavailable):
+        KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(SNAPSHOT_ID)
+
+
+@pytest.mark.parametrize("operation", ["initial_read", "delete", "confirmation_read"])
+@pytest.mark.parametrize("failure", [ApiException(status=503), TimeoutError("request timed out")])
+def test_delete_snapshot_maps_each_request_outage_to_unavailable(operation, failure) -> None:
+    client = FakeK8sClient()
+    name = build_public_snapshot_name(SNAPSHOT_ID)
+    client.objects[name] = _snapshot_cr(phase="Succeed")
+    original_get = client.get_custom_object
+    reads = 0
+
+    def get(**kwargs):
+        nonlocal reads
+        reads += 1
+        if operation == "initial_read" or operation == "confirmation_read" and reads == 2:
+            raise failure
+        return original_get(**kwargs)
+
+    def delete(**kwargs):
+        if operation == "delete":
+            raise failure
+
+    client.get_custom_object = get
+    client.delete_custom_object = delete
+    with pytest.raises(SnapshotRuntimeUnavailable):
+        KubernetesSnapshotRuntime(client, namespace="default").delete_snapshot(SNAPSHOT_ID)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("uid", ""), ("generation", 2), ("generation", None),
+])
+def test_vm_ready_requires_valid_cr_identity_and_current_generation(field, value) -> None:
+    client = FakeK8sClient()
+    cr = _vm_snapshot_cr(phase="Succeed", status_fields={"artifactUri": "s3://test/archive.tar"})
+    cr["metadata"][field] = value
+    client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = cr
+
+    current = KubernetesSnapshotRuntime(client, namespace="default").inspect_snapshot(SNAPSHOT_ID)
+
+    assert current.state is SnapshotState.FAILED
+    assert current.reason == "RUNTIME_INCOMPATIBLE"
+
+
+def test_create_vm_snapshot_rejected_when_gate_disabled_by_default() -> None:
+    """The VM snapshot feature gate is disabled by default: an explicit
+    VMSnapshot create must be rejected synchronously with the stable
+    CAPABILITY_NOT_SUPPORTED code and must not submit any CR (no 15-minute
+    Creating wait; mirrors the Docker/Flux VM capability semantics)."""
+    k8s_client = FakeK8sClient()
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert status.reason == "CAPABILITY_NOT_SUPPORTED"
+    assert status.message
+    assert k8s_client.created == [], "disabled gate must not submit a SandboxSnapshot CR"
+
+
+def test_create_vm_snapshot_rejected_when_gate_explicitly_disabled() -> None:
+    k8s_client = FakeK8sClient()
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=False,
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CAPABILITY_NOT_SUPPORTED"
+    assert k8s_client.created == []
+
+
+def test_create_rootfs_snapshot_unchanged_when_gate_disabled() -> None:
+    """Rootfs keeps the synchronous wait path regardless of the VM gate."""
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _snapshot_cr(
+        phase="Succeed",
+        containers=[{"containerName": "sandbox", "imageUri": "registry/sandbox:snap"}],
+    )
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+    )
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.READY
+    assert status.image == "registry/sandbox:snap"
+    assert len(k8s_client.created) == 1
+
+
+def test_create_vm_snapshot_submits_cr_and_returns_creating_without_waiting() -> None:
+    k8s_client = FakeK8sClient(runtime_class="kata-firecracker")
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=True,
+        vm_runtime_class_name="kata-firecracker",
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    # Exactly one CR submission; with wait_timeout_seconds=0 any polling to a
+    # terminal phase would fail, so a CREATING result proves the VM path
+    # returns immediately after submission.
+    assert len(k8s_client.created) == 1
+    submitted = k8s_client.created[0]
+    assert submitted["spec"]["policy"] == {"type": "VMSnapshot"}
+    assert submitted["spec"]["runtimeClassName"] == "kata-firecracker"
+    assert submitted["metadata"]["labels"]["opensandbox.io/snapshot-type"] == "vm"
+    assert status.state == SnapshotState.CREATING
+    assert status.reason == "snapshot_runtime_in_progress"
+
+
+def test_create_vm_snapshot_is_idempotent_when_existing_cr_matches() -> None:
+    k8s_client = FakeK8sClient(runtime_class="kata-firecracker")
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _vm_snapshot_cr(phase="Pending")
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=True,
+        vm_runtime_class_name="kata-firecracker",
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    # The create call hit the 409 path; the runtime returns the current
+    # CREATING view without waiting for a terminal phase.
+    assert status.state == SnapshotState.CREATING
+    assert status.reason == "snapshot_runtime_in_progress"
+
+
+def test_create_vm_snapshot_rejects_existing_cr_for_different_source_sandbox() -> None:
+    k8s_client = FakeK8sClient(runtime_class="kata-firecracker")
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _vm_snapshot_cr(
+        phase="Pending",
+        sandbox_id="different-sandbox",
+    )
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=True,
+        vm_runtime_class_name="kata-firecracker",
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_conflict"
+
+
+def test_create_vm_snapshot_rejects_existing_cr_for_different_policy() -> None:
+    k8s_client = FakeK8sClient(runtime_class="kata-firecracker")
+    # Legacy Rootfs CR without a policy block, retried as VMSnapshot.
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _snapshot_cr(phase="Pending")
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client,
+        namespace="default",
+        wait_timeout_seconds=0,
+        poll_interval_seconds=0,
+        enable_vm_snapshot=True,
+        vm_runtime_class_name="kata-firecracker",
+    )
+
+    status = runtime.create_snapshot(
+        SNAPSHOT_ID,
+        SANDBOX_ID,
+        spec=SnapshotCreateSpec(
+            snapshot_type=SnapshotType.VM_SNAPSHOT,
+            runtime_class_name="kata-firecracker",
+        ),
+    )
+
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_conflict"
+
+
+def test_inspect_vm_snapshot_maps_succeed_status_metadata() -> None:
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _vm_snapshot_cr(
+        phase="Succeed",
+        status_fields={
+            "artifactUri": "s3://bucket/vm-snapshots/osb-snap-x/archive.tar",
+            "artifactSizeBytes": 4096,
+            "archiveSha256": "sha256:deadbeef",
+            "runtimeFingerprint": {
+                "runtimeClassName": "kata-firecracker",
+                "kataCommit": "abc123",
+            },
+            "resources": {"cpu": 2000, "memory": 4096},
+        },
+    )
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert status.state == SnapshotState.READY
+    assert status.artifact is not None
+    assert status.artifact.uri == "s3://bucket/vm-snapshots/osb-snap-x/archive.tar"
+    assert status.artifact.digest == "sha256:deadbeef"
+    assert status.artifact.size_bytes == 4096
+    assert status.runtime_fingerprint == {
+        "runtimeClassName": "kata-firecracker",
+        "kataCommit": "abc123",
+    }
+    assert status.resources == {"cpu": 2000, "memory": 4096}
+    assert status.runtime_class_name == "kata-firecracker"
+    assert status.image is None
+
+
+def test_inspect_vm_snapshot_maps_deletion_timestamp_to_deleting() -> None:
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _vm_snapshot_cr(
+        phase="Succeed",
+        deletion_timestamp="2026-11-13T00:00:00Z",
+        status_fields={
+            "artifactUri": "s3://bucket/vm-snapshots/osb-snap-x/archive.tar",
+        },
+    )
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert status.state == SnapshotState.DELETING
+
+
+def test_inspect_vm_snapshot_maps_failed_error_code() -> None:
+    k8s_client = FakeK8sClient()
+    failed = _vm_snapshot_cr(
+        phase="Failed",
+        status_fields={"errorCode": "CHECKPOINT_TIMEOUT"},
+    )
+    failed["status"]["conditions"] = [
+        {
+            "type": "Failed",
+            "status": "True",
+            "reason": "CHECKPOINT_TIMEOUT",
+            "message": "checkpoint timed out after 15m",
+        }
+    ]
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = failed
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CHECKPOINT_TIMEOUT"
+    assert status.reason == "CHECKPOINT_TIMEOUT"
+    assert status.message == "checkpoint timed out after 15m"
+
+
+def test_inspect_vm_snapshot_maps_missing_error_code_to_stable_default() -> None:
+    k8s_client = FakeK8sClient()
+    failed = _vm_snapshot_cr(phase="Failed")
+    failed["status"]["conditions"] = [
+        {
+            "type": "Failed",
+            "status": "True",
+            "reason": "",
+            "message": "",
+        }
+    ]
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = failed
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert status.state == SnapshotState.FAILED
+    assert status.error_code == "CHECKPOINT_FAILED"
+    assert status.reason == "CHECKPOINT_FAILED"
+
+
+def test_inspect_vm_snapshot_without_artifact_uri_is_failed() -> None:
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _vm_snapshot_cr(phase="Succeed")
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_missing_artifact"
+
+
+def test_inspect_snapshot_keeps_rootfs_semantics_without_policy() -> None:
+    k8s_client = FakeK8sClient()
+    k8s_client.objects[build_public_snapshot_name(SNAPSHOT_ID)] = _snapshot_cr(
+        phase="Succeed",
+        containers=[
+            {"containerName": "sandbox", "imageUri": "registry/sandbox:snap"},
+        ],
+    )
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    status = runtime.inspect_snapshot(SNAPSHOT_ID)
+
+    # A Rootfs (legacy, policy-less) CR keeps the image-based mapping.
+    assert status.state == SnapshotState.READY
+    assert status.image == "registry/sandbox:snap"
+    assert status.artifact is None

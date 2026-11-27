@@ -29,6 +29,12 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["create", "delete", "get", "list", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["sandbox.opensandbox.io"]
+    resources: ["warmmappings"]
+    verbs: ["get", "list", "create", "delete"]
   - apiGroups: ["node.k8s.io"]
     resources: ["runtimeclasses"]
     verbs: ["get", "list"]
@@ -94,6 +100,10 @@ spec:
   {{- fail "set server.autoMigrate instead of server.env OPENSANDBOX_STORE_POSTGRESQL_AUTO_MIGRATE" }}
   {{- end }}
   replicas: {{ .Values.server.replicaCount }}
+  {{- with .Values.server.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "opensandbox-server.selectorLabels" . | nindent 6 }}

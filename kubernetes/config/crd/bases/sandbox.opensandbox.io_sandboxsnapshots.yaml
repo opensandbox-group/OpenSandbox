@@ -53,6 +53,22 @@ spec:
               Pure atomic capability: caller fills spec, Controller only reads spec.
               Registry/snapshotPushSecret/snapshotType come from Controller Manager startup params.
             properties:
+              policy:
+                description: Policy selects the snapshot representation. An omitted
+                  policy is legacy Rootfs.
+                properties:
+                  type:
+                    description: Type is empty for legacy objects and is treated as
+                      Rootfs by the controller.
+                    enum:
+                    - Rootfs
+                    - VMSnapshot
+                    type: string
+                type: object
+              runtimeClassName:
+                description: RuntimeClassName is the runtime class used by the source
+                  sandbox.
+                type: string
               sandboxName:
                 description: |-
                   SandboxName is the name of the target BatchSandbox (same namespace as SandboxSnapshot).
@@ -66,6 +82,25 @@ spec:
               SandboxSnapshotStatus defines the observed state of SandboxSnapshot.
               Status is written by Controller, read-only for callers.
             properties:
+              archiveSha256:
+                description: ArchiveSha256 is the SHA-256 digest of the checkpoint
+                  archive.
+                type: string
+              artifactMediaType:
+                description: |-
+                  ArtifactMediaType identifies the bytes addressed by ArtifactURI. An OCI
+                  index media type means the node produced a containerd-importable layout;
+                  an empty value preserves legacy archive records.
+                type: string
+              artifactSizeBytes:
+                description: ArtifactSizeBytes is the size of the uploaded VM checkpoint
+                  artifact.
+                format: int64
+                type: integer
+              artifactUri:
+                description: ArtifactURI is the URI of the uploaded VM checkpoint
+                  artifact.
+                type: string
               conditions:
                 description: Conditions records the readiness or failure of the snapshot.
                 items:
@@ -125,6 +160,9 @@ spec:
                   - imageUri
                   type: object
                 type: array
+              errorCode:
+                description: ErrorCode is a stable failure classification.
+                type: string
               observedGeneration:
                 description: ObservedGeneration is the most recent spec generation
                   observed by the Controller.
@@ -138,6 +176,78 @@ spec:
                 - Succeed
                 - Failed
                 type: string
+              resources:
+                description: Resources are the source CPU and memory values used for
+                  restore matching.
+                properties:
+                  cpu:
+                    format: int64
+                    type: integer
+                  memory:
+                    format: int64
+                    type: integer
+                type: object
+              restoreImageRef:
+                description: |-
+                  RestoreImageRef is the imported checkpoint OCI image reference used by
+                  the phase-two workload restore.
+                type: string
+              restoreManifestDigest:
+                description: |-
+                  RestoreManifestDigest is the digest-addressed Kata trusted restore
+                  manifest published by the node-side checkpoint agent.
+                type: string
+              runtimeFingerprint:
+                description: RuntimeFingerprint is the source runtime metadata used
+                  for restore matching.
+                properties:
+                  containerdNamespace:
+                    description: |-
+                      ContainerdNamespace prevents a checkpoint from being restored through a
+                      different containerd namespace with an otherwise identical handler.
+                    type: string
+                  containerdVersion:
+                    type: string
+                  cpuFeatureSet:
+                    type: string
+                  firecrackerVersion:
+                    type: string
+                  guestKernelDigest:
+                    type: string
+                  guestRootfsDigest:
+                    type: string
+                  kataAgentDigest:
+                    type: string
+                  kataCommit:
+                    type: string
+                  kataPatchSetDigest:
+                    type: string
+                  runtimeClassName:
+                    type: string
+                  runtimeConfigDigest:
+                    type: string
+                  runtimeConfigPath:
+                    description: RuntimeConfigPath is the handler's loaded Kata configuration
+                      path.
+                    type: string
+                  runtimeHandler:
+                    description: |-
+                      RuntimeHandler is the containerd runtime handler actually selected for
+                      the source Pod. RuntimeClass name alone is insufficient because multiple
+                      RuntimeClasses may point at different handlers.
+                    type: string
+                  runtimePath:
+                    type: string
+                  runtimeSandboxer:
+                    type: string
+                  runtimeSnapshotter:
+                    description: |-
+                      RuntimeSnapshotter and RuntimeSandboxer are the CRI runtime map entries
+                      bound to the handler at checkpoint time.
+                    type: string
+                  runtimeType:
+                    type: string
+                type: object
               sourceNodeName:
                 description: SourceNodeName is the node where the source Pod runs
                   (for Job scheduling).
@@ -146,6 +256,21 @@ spec:
                 description: SourcePodName is the name of the source Pod (resolved
                   by Controller).
                 type: string
+              sourcePodUID:
+                description: SourcePodUID is the immutable UID of the source Pod resolved
+                  by Controller.
+                type: string
+              workloadProcessArgs:
+                description: |-
+                  WorkloadProcessArgs is the checkpointed workload process command line. A
+                  restore Pod runs an already checkpointed process, so it cannot resolve a
+                  command from the checkpoint image config; containerd builds the container
+                  spec from the Pod command instead. Carrying the recorded arguments here
+                  keeps the restored container spec identical to the checkpointed process
+                  without inventing one.
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true

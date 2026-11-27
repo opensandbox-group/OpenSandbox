@@ -49,10 +49,18 @@ def create_snapshot_runtime(
             k8s_client = K8sClient(kubernetes_config)
 
         namespace = kubernetes_config.namespace or "default"
+        from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
+
+        resolver = SecureRuntimeResolver(active_config)
+        runtime_class_name = resolver.get_k8s_runtime_class()
+        secure_type = active_config.secure_runtime.type if active_config.secure_runtime else ""
         return KubernetesSnapshotRuntime(
             k8s_client,
             namespace=namespace,
             wait_timeout_seconds=kubernetes_config.snapshot_create_timeout_seconds,
+            enable_vm_snapshot=kubernetes_config.enable_vm_snapshot,
+            vm_runtime_class_name=runtime_class_name if secure_type in ("kata", "firecracker") else None,
+            rootfs_runtime_class_name=runtime_class_name if secure_type == "gvisor" else None,
         )
 
     if runtime_type == "flux":

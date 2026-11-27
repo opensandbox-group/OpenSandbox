@@ -17,6 +17,7 @@ package manager
 import (
 	"context"
 	"os/exec"
+	goruntime "runtime"
 	"testing"
 	"time"
 
@@ -92,6 +93,17 @@ func setupTestManager(t *testing.T) (TaskManager, *config.Config) {
 	return mgr, cfg
 }
 
+// requireHostShell skips tests that launch tasks through the host-mode
+// process executor: every task runs inside a POSIX shim script, so a machine
+// without sh (a clean Windows runner without Git Bash/MSYS/WSL) cannot start
+// tasks at all. Tests that never launch processes must NOT use this guard.
+func requireHostShell(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh not found in PATH; host-mode process executor unavailable: %v", err)
+	}
+}
+
 func cleanupTask(t *testing.T, mgr TaskManager, name string) {
 	ctx := context.Background()
 	mgr.Delete(ctx, name)
@@ -165,6 +177,7 @@ func TestNewTaskManager(t *testing.T) {
 }
 
 func TestTaskManager_Create(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	ctx := context.Background()
 
@@ -228,6 +241,7 @@ func TestTaskManager_Create(t *testing.T) {
 }
 
 func TestTaskManager_CreateDuplicate(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
 	defer mgr.Stop()
@@ -256,6 +270,10 @@ func TestTaskManager_CreateDuplicate(t *testing.T) {
 }
 
 func TestTaskManager_CreateMaxConcurrentTasks(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("task manager process limit test uses POSIX sleep")
+	}
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
 	defer mgr.Stop()
@@ -292,6 +310,7 @@ func TestTaskManager_CreateMaxConcurrentTasks(t *testing.T) {
 }
 
 func TestTaskManager_Get(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
 	defer mgr.Stop()
@@ -344,6 +363,7 @@ func TestTaskManager_GetEmptyName(t *testing.T) {
 }
 
 func TestTaskManager_List(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	ctx := context.Background()
 
@@ -384,6 +404,7 @@ func TestTaskManager_List(t *testing.T) {
 }
 
 func TestTaskManager_Delete(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	// Start the manager to enable the reconcile loop
 	mgr.Start(context.Background())
@@ -531,6 +552,7 @@ func TestTaskManager_SyncKeepsRecoveredSucceededTask(t *testing.T) {
 }
 
 func TestTaskManager_Sync(t *testing.T) {
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	// Start the manager to enable the reconcile loop
 	mgr.Start(context.Background())
@@ -617,6 +639,10 @@ func TestTaskManager_SyncNil(t *testing.T) {
 }
 
 func TestTaskManager_AsyncStopOnDelete(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("task manager stop test uses POSIX sleep and signal semantics")
+	}
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
 	defer mgr.Stop()
@@ -680,9 +706,10 @@ func TestTaskManager_AsyncStopOnDelete(t *testing.T) {
 }
 
 func TestTaskManager_TimeoutHandling(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("sh not found, skipping timeout test")
+	if goruntime.GOOS == "windows" {
+		t.Skip("task manager timeout test uses POSIX sleep and signal semantics")
 	}
+	requireHostShell(t)
 
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
@@ -743,6 +770,10 @@ func TestTaskManager_TimeoutHandling(t *testing.T) {
 }
 
 func TestTaskManager_CountActiveTasks(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("task manager active-count test uses POSIX sleep")
+	}
+	requireHostShell(t)
 	mgr, _ := setupTestManager(t)
 	mgr.Start(context.Background())
 	defer mgr.Stop()

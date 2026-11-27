@@ -631,6 +631,23 @@ class KubernetesRuntimeConfig(BaseModel):
             "Set this greater than the controller snapshot commit-job-timeout."
         ),
     )
+    enable_vm_snapshot_restore: bool = Field(
+        default=False,
+        description=(
+            "Enable the experimental Kubernetes BatchSandbox VM snapshot restore marker. "
+            "This is disabled by default until the controller/runtime integration is deployed."
+        ),
+    )
+    enable_vm_snapshot: bool = Field(
+        default=False,
+        description=(
+            "Enable accepting explicit VMSnapshot creation requests on the Kubernetes "
+            "runtime. Disabled by default: without the downstream checkpoint agent "
+            "(OSEP-0015 Phase 0 canary), an accepted VM snapshot can only end in the "
+            "15-minute committing timeout. Rejected requests return the stable "
+            "CAPABILITY_NOT_SUPPORTED error code."
+        ),
+    )
     execd_init_resources: Optional["ExecdInitResources"] = Field(
         default=None,
         description=(
@@ -948,11 +965,12 @@ class PostgreSQLStoreConfig(BaseModel):
 class StoreConfig(BaseModel):
     """Persistence backend for server-managed server resources."""
 
-    type: Literal["sqlite", "postgresql"] = Field(
+    type: Literal["sqlite", "kubernetes", "postgresql"] = Field(
         default="sqlite",
         description=(
             "Server persistence backend type. SQLite is the default local persistent backend; "
-            "PostgreSQL provides shared persistence for multiple server instances."
+            "Kubernetes uses namespaced SnapshotRecords; PostgreSQL provides shared persistence "
+            "for multiple server instances."
         ),
     )
     path: str = Field(
@@ -1011,6 +1029,13 @@ class AppConfig(BaseModel):
     )
     @model_validator(mode="after")
     def validate_runtime_blocks(self) -> "AppConfig":
+        if self.store.type == "kubernetes":
+            if self.runtime.type != "kubernetes":
+                raise ValueError("store.type='kubernetes' requires runtime.type='kubernetes'.")
+            namespace = self.kubernetes.namespace if self.kubernetes else None
+            if (not namespace or len(namespace) > 63
+                    or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", namespace)):
+                raise ValueError("Kubernetes snapshot metadata requires an explicit valid namespace.")
         if self.runtime.type == "docker":
             if self.kubernetes is not None:
                 raise ValueError("Kubernetes block must be omitted when runtime.type = 'docker'.")

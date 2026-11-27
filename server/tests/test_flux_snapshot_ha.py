@@ -9,6 +9,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -307,6 +308,7 @@ def test_late_ready_adopts_artifact_when_recovery_wins_cas_race(tmp_path, monkey
         updated_at=datetime.now(timezone.utc),
     )
     repo.create(record)
+    record = repo.get(record.id)
     original_update_if_state = repo.update_if_state
     raced = False
 
@@ -315,12 +317,15 @@ def test_late_ready_adopts_artifact_when_recovery_wins_cas_race(tmp_path, monkey
         if raced:
             return original_update_if_state(updated, expected_state)
         raced = True
-        timed_out = _record(
-            record.id,
-            SnapshotState.FAILED,
+        timed_out = replace(
+            repo.get(record.id),
+            status=SnapshotStatusRecord(
+                state=SnapshotState.FAILED,
+                reason="snapshot_recovery_timeout",
+                last_transition_at=datetime.now(timezone.utc),
+            ),
             updated_at=datetime.now(timezone.utc),
         )
-        timed_out.status.reason = "snapshot_recovery_timeout"
         assert original_update_if_state(timed_out, expected_state)
         return False
 
@@ -385,6 +390,7 @@ def test_late_ready_preserves_retryable_delete_when_cleanup_fails(tmp_path, monk
         updated_at=datetime.now(timezone.utc),
     )
     repo.create(record)
+    record = repo.get(record.id)
 
     def fail_delete(snapshot_id, image=None, team_id=None) -> None:
         runtime.delete_calls.append((snapshot_id, image, team_id))
@@ -464,9 +470,10 @@ def test_late_ready_still_cleans_when_preservation_row_is_deleted(tmp_path, monk
         updated_at=datetime.now(timezone.utc),
     )
     repo.create(record)
+    record = repo.get(record.id)
 
     def delete_before_preservation(updated, expected_state) -> bool:
-        repo.delete(record.id)
+        repo.delete(record.id, expected_version=record.metadata_version)
         return False
 
     monkeypatch.setattr(repo, "update_if_state", delete_before_preservation)
@@ -613,7 +620,7 @@ def test_factory_selects_flux_postgresql_service(monkeypatch, tmp_path) -> None:
         lambda: config,
     )
     monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_service.get_snapshot_repository",
+        "opensandbox_server.services.snapshot_service.create_snapshot_repository",
         lambda: repo,
     )
     monkeypatch.setattr(
@@ -654,7 +661,7 @@ def test_factory_keeps_default_persisted_service(monkeypatch, tmp_path) -> None:
         lambda: config,
     )
     monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_service.get_snapshot_repository",
+        "opensandbox_server.services.snapshot_service.create_snapshot_repository",
         lambda: repo,
     )
     monkeypatch.setattr(

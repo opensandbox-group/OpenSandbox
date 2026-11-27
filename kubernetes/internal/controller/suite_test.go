@@ -95,6 +95,7 @@ var _ = BeforeSuite(func() {
 	By("setup reconciler")
 	Expect((&BatchSandboxReconciler{
 		Client:              k8sManager.GetClient(),
+		APIReader:           k8sManager.GetAPIReader(),
 		Scheme:              k8sManager.GetScheme(),
 		Recorder:            k8sManager.GetEventRecorderFor("test-batch-sandbox-controller"),
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
@@ -106,6 +107,9 @@ var _ = BeforeSuite(func() {
 		Allocator:  NewDefaultAllocator(k8sManager.GetClient()),
 		RestConfig: cfg,
 	}).SetupWithManager(k8sManager, 128)).Should(Succeed())
+	Expect((&WarmMappingReconciler{
+		Client: k8sManager.GetClient(), APIReader: k8sManager.GetAPIReader(),
+	}).SetupWithManager(k8sManager)).Should(Succeed())
 	// TODO more reconciler goes HERE
 
 	By("try to start manager")

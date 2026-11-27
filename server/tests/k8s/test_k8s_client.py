@@ -377,7 +377,7 @@ class TestK8sClient:
         c.delete_custom_object("g", "v1", "ns", "foos", "foo-1", grace_period_seconds=0)
         c._custom_objects_api.delete_namespaced_custom_object.assert_called_once_with(
             group="g", version="v1", namespace="ns", plural="foos",
-            name="foo-1", grace_period_seconds=0
+            name="foo-1", grace_period_seconds=0, _request_timeout=(5, 30)
         )
 
     def test_patch_custom_object_delegates_to_api(self, k8s_runtime_config):

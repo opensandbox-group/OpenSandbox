@@ -1,0 +1,24 @@
+# Optional overlay; adjust metadata namespace and Server subject before applying.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: opensandbox-snapshot-metadata
+  namespace: opensandbox
+rules:
+- apiGroups: [sandbox.opensandbox.io]
+  resources: [snapshotrecords]
+  verbs: [get, list, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: opensandbox-snapshot-metadata
+  namespace: opensandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: opensandbox-snapshot-metadata
+subjects:
+- kind: ServiceAccount
+  name: opensandbox-server
+  namespace: opensandbox-system

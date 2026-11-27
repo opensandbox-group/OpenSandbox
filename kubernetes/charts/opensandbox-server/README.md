@@ -45,6 +45,7 @@ Optional: override gateway image, replicas, or resources (see `server.gateway.*`
 | `server.image.repository` | Server image repository | `sandbox-registry.../opensandbox/server` |
 | `server.image.tag` | Server image tag | Chart `appVersion` |
 | `server.replicaCount` | Server replicas. Flux deployments with more than one replica require shared PostgreSQL. | `2` |
+| `server.strategy` | Deployment strategy override; single SQLite writer: `{type: Recreate}` | `{}` (Kubernetes default) |
 | `server.resources` | CPU/memory requests and limits | See values.yaml |
 | `namespaceOverride` | Deployment namespace | `opensandbox-system` |
 | `configToml` | config.toml content ([ingress] block generated from server.gateway) | See values.yaml |
@@ -100,6 +101,8 @@ helm uninstall opensandbox-server -n opensandbox-system
 ```
 
 ## References
+
+- [Single-writer metadata persistence](../../../docs/guides/vm-snapshot.md#persisting-metadata-with-one-server-pod)
 
 - [OpenSandbox](https://github.com/alibaba/OpenSandbox)
 - [Helm deployment docs](../../docs/HELM-DEPLOYMENT.md)

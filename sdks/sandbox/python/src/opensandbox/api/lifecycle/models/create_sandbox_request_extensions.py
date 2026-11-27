@@ -37,6 +37,13 @@ class CreateSandboxRequestExtensions:
     - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
     **Well-known keys**:
+    - `bootstrap.execd.mode` (optional, experimental): `init` (default) or `preinstalled`. The latter creates a
+    dedicated Linux Firecracker VM source using the Kubernetes BatchSandbox provider. The image must already contain
+    executable execd, bootstrap.sh, and opensandbox-supervisor under `/opt/opensandbox`. The source keeps its
+    bootstrap/entrypoint but omits the installer and runtime volume; service-account token automount is disabled. Pool,
+    snapshot restore, volumes, sidecar network policy, credential proxy, bootstrap isolation, Windows, and device
+    resources are rejected with HTTP 400. This option does not enable VM checkpoint or restore. Other values are
+    invalid.
     - `access.renew.extend.seconds` (optional): Decimal integer string from **300** to **86400** (5 minutes to 24 hours
     inclusive). Opts the sandbox into OSEP-0009 renew-on-access and sets per-renewal extension seconds. Omit to disable.
     Invalid values are rejected at creation with HTTP 400 (validated on the lifecycle create endpoint via

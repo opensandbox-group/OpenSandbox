@@ -27,7 +27,6 @@ imposes under high concurrency.
 import logging
 import uuid
 from contextvars import ContextVar
-from typing import Awaitable, Callable
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 

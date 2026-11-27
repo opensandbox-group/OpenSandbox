@@ -54,7 +54,6 @@ from opensandbox_server.services.k8s.status_helpers import (
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     _build_sandbox_from_workload,
-    _extract_platform_from_workload,
 )
 from opensandbox_server.services.signing import (
     build_canonical_bytes,
@@ -62,7 +61,6 @@ from opensandbox_server.services.signing import (
     encode_expires_b36,
 )
 from opensandbox_server.services.k8s.workload_access import (
-    _get_workload_or_404,
     _delete_workload_or_404_async,
 )
 from opensandbox_server.services.sandbox_service import SandboxService
@@ -76,6 +74,7 @@ from opensandbox_server.services.validators import (
     ensure_timeout_within_limit,
 )
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.extensions.execd import ensure_preinstalled_execd_supported
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +333,7 @@ class FluxSandboxService(SandboxService, ExtensionService):
         # Segment timing: track per-phase cost to isolate the HTTP/gRPC/assemble
         # breakdown. Logged at INFO for every create so perf-test runs can
         # aggregate percentiles from server logs.
+        ensure_preinstalled_execd_supported(request, self.app_config)
         t_start = time.perf_counter()
 
         # --- Validation (shared with K8s runtime) ---
@@ -341,7 +341,11 @@ class FluxSandboxService(SandboxService, ExtensionService):
         has_pool_ref = bool(pool_ref)
 
         if not has_pool_ref:
-            request = resolve_sandbox_image_from_request(request)
+            request = resolve_sandbox_image_from_request(
+                request,
+                runtime_type=self.app_config.runtime.type,
+                vm_snapshot_restore_enabled=False,
+            )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)

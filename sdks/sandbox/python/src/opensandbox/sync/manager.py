@@ -32,6 +32,7 @@ from opensandbox.models.sandboxes import (
     SandboxRenewResponse,
     SnapshotFilter,
     SnapshotInfo,
+    SnapshotType,
 )
 from opensandbox.sync.adapters.factory import AdapterFactorySync
 from opensandbox.sync.services.diagnostics import DiagnosticsSync
@@ -236,10 +237,16 @@ class SandboxManagerSync:
         logger.info("Resuming sandbox: %s", sandbox_id)
         self._sandbox_service.resume_sandbox(sandbox_id)
 
-    def create_snapshot(self, sandbox_id: str, name: str | None = None) -> SnapshotInfo:
+    def create_snapshot(
+        self,
+        sandbox_id: str,
+        name: str | None = None,
+        *,
+        snapshot_type: SnapshotType | None = None,
+    ) -> SnapshotInfo:
         """Create a snapshot from a sandbox (blocking)."""
         return self._sandbox_service.create_snapshot(
-            sandbox_id, CreateSnapshotRequest(name=name)
+            sandbox_id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:

@@ -257,8 +257,8 @@ Configures the persistence backend for **server-managed resources**. Snapshot me
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | `"sqlite"` | **`sqlite`** for local persistence or **`postgresql`** for shared persistence across multiple server instances. |
-| `path` | string | `"~/.opensandbox/opensandbox.db"` | SQLite database path. Ignored when `type = "postgresql"`. |
+| `type` | string | `"sqlite"` | Snapshot metadata backend: `sqlite`, optional `kubernetes`, or `postgresql`. Kubernetes requires `runtime.type="kubernetes"`, explicit valid `kubernetes.namespace`, SnapshotRecord CRD and all five CRUD permissions. PostgreSQL provides shared persistence for multiple server instances. Startup fails if schema or permissions cannot be verified; no SQLite fallback. |
+| `path` | string | `"~/.opensandbox/opensandbox.db"` | Filesystem path to the SQLite database file used for server-managed metadata. Parent directories are created automatically when needed. Ignored when `type = "postgresql"`. |
 | `postgresql` | table | defaults below | PostgreSQL connection pool and recovery settings. |
 
 ### `[store.postgresql]`

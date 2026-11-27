@@ -111,9 +111,21 @@ spec:
         {{- end }}
         resources:
           {{- toYaml .Values.controller.resources | nindent 10 }}
-        {{- if .Values.extraEnv }}
+        {{- $hasPodNamespace := false }}
+        {{- range .Values.extraEnv }}
+        {{- if eq .name "POD_NAMESPACE" }}
+        {{- $hasPodNamespace = true }}
+        {{- end }}
+        {{- end }}
         env:
-        {{- toYaml .Values.extraEnv | nindent 8 }}
+        {{- if not $hasPodNamespace }}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        {{- end }}
+        {{- with .Values.extraEnv }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
         volumeMounts:
         {{- with .Values.extraVolumeMounts }}

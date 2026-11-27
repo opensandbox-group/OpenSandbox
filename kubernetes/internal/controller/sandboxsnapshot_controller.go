@@ -53,7 +53,23 @@ const (
 
 	// LabelSandboxSnapshotName is the label key for sandbox snapshot name
 	LabelSandboxSnapshotName = "sandbox.opensandbox.io/sandbox-snapshot-name"
+
+	// VMErrorCodeCheckpointTimeout is the OSEP-0015 §13 stable error code the
+	// controller stamps when a Committing VM snapshot exceeds the committing
+	// timeout window without the agent reporting a terminal state.
+	VMErrorCodeCheckpointTimeout = "CHECKPOINT_TIMEOUT"
+
+	// DefaultVMCommittingTimeout bounds the Committing phase of a VM snapshot
+	// (OSEP-0015 §14 committing_timeout). The backstop settles silent CRs so
+	// they cannot wedge in the public "Creating" state forever.
+	DefaultVMCommittingTimeout = 15 * time.Minute
 )
+
+// isVMSnapshotPolicy reports whether the CR requests the VMSnapshot
+// representation (OSEP-0015 §2). An omitted policy is the legacy Rootfs path.
+func isVMSnapshotPolicy(snapshot *sandboxv1alpha1.SandboxSnapshot) bool {
+	return snapshot.Spec.Policy.Type == sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot
+}
 
 // SandboxSnapshotReconciler reconciles a SandboxSnapshot object.
 // Pure atomic capability: reads BatchSandbox via spec.sandboxName, finds Pod,
@@ -61,8 +77,9 @@ const (
 // No business logic (no scaling, no pool, no resume).
 type SandboxSnapshotReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 
 	// ImageCommitterImage is the image for image-committer (uses nerdctl to commit/push container images)
 	ImageCommitterImage string
@@ -87,6 +104,7 @@ type SandboxSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=batchsandboxes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=warmmappings,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -130,6 +148,23 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// Re-fetch after ACK
 		if err := r.Get(ctx, req.NamespacedName, snapshot); err != nil {
 			return ctrl.Result{}, err
+		}
+	}
+
+	// Dispatch by phase. VM snapshots (OSEP-0015 §2/§7) never enter the
+	// Rootfs commit-job pipeline: the controller claims them into Committing
+	// and only enforces the §14 committing-timeout backstop; the checkpoint
+	// itself is checkpoint-agent territory (later phase).
+	if isVMSnapshotPolicy(snapshot) {
+		switch snapshot.Status.Phase {
+		case "", sandboxv1alpha1.SandboxSnapshotPhasePending:
+			return r.handlePendingVMSnapshot(ctx, snapshot)
+		case sandboxv1alpha1.SandboxSnapshotPhaseCommitting:
+			return r.handleCommittingVMSnapshot(ctx, snapshot)
+		case sandboxv1alpha1.SandboxSnapshotPhaseSucceed, sandboxv1alpha1.SandboxSnapshotPhaseFailed:
+			return ctrl.Result{}, nil
+		default:
+			return r.handlePendingVMSnapshot(ctx, snapshot)
 		}
 	}
 

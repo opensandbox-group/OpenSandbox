@@ -23,6 +23,7 @@ from .create_sandbox_request_metadata import CreateSandboxRequestMetadata
 from .create_sandbox_response import CreateSandboxResponse
 from .create_sandbox_response_metadata import CreateSandboxResponseMetadata
 from .create_snapshot_request import CreateSnapshotRequest
+from .create_snapshot_request_snapshot_type import CreateSnapshotRequestSnapshotType
 from .credential_proxy_config import CredentialProxyConfig
 from .endpoint import Endpoint
 from .endpoint_headers import EndpointHeaders
@@ -43,6 +44,7 @@ from .patch_sandbox_metadata_request import PatchSandboxMetadataRequest
 from .platform_spec import PlatformSpec
 from .platform_spec_arch import PlatformSpecArch
 from .platform_spec_os import PlatformSpecOs
+from .post_snapshots_snapshot_id_warm_response_422 import PostSnapshotsSnapshotIdWarmResponse422
 from .pvc import PVC
 from .renew_sandbox_expiration_request import RenewSandboxExpirationRequest
 from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
@@ -51,8 +53,16 @@ from .sandbox import Sandbox
 from .sandbox_metadata import SandboxMetadata
 from .sandbox_status import SandboxStatus
 from .snapshot import Snapshot
+from .snapshot_artifact import SnapshotArtifact
+from .snapshot_runtime_fingerprint import SnapshotRuntimeFingerprint
+from .snapshot_snapshot_type import SnapshotSnapshotType
 from .snapshot_status import SnapshotStatus
+from .snapshot_warm_mapping import SnapshotWarmMapping
+from .snapshot_warm_mapping_state import SnapshotWarmMappingState
+from .snapshot_warm_response import SnapshotWarmResponse
 from .volume import Volume
+from .warm_snapshot_request import WarmSnapshotRequest
+from .warm_snapshot_request_node_selector import WarmSnapshotRequestNodeSelector
 
 __all__ = (
     "CreateSandboxRequest",
@@ -62,6 +72,7 @@ __all__ = (
     "CreateSandboxResponse",
     "CreateSandboxResponseMetadata",
     "CreateSnapshotRequest",
+    "CreateSnapshotRequestSnapshotType",
     "CredentialProxyConfig",
     "Endpoint",
     "EndpointHeaders",
@@ -82,6 +93,7 @@ __all__ = (
     "PlatformSpec",
     "PlatformSpecArch",
     "PlatformSpecOs",
+    "PostSnapshotsSnapshotIdWarmResponse422",
     "PVC",
     "RenewSandboxExpirationRequest",
     "RenewSandboxExpirationResponse",
@@ -90,6 +102,14 @@ __all__ = (
     "SandboxMetadata",
     "SandboxStatus",
     "Snapshot",
+    "SnapshotArtifact",
+    "SnapshotRuntimeFingerprint",
+    "SnapshotSnapshotType",
     "SnapshotStatus",
+    "SnapshotWarmMapping",
+    "SnapshotWarmMappingState",
+    "SnapshotWarmResponse",
     "Volume",
+    "WarmSnapshotRequest",
+    "WarmSnapshotRequestNodeSelector",
 )

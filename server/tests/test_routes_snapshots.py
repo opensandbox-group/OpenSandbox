@@ -13,6 +13,9 @@
 # limitations under the License.
 
 from datetime import datetime, timezone
+from unittest.mock import Mock
+
+import pytest
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -22,11 +25,15 @@ from opensandbox_server.api.schema import (
     ListSnapshotsResponse,
     PaginationInfo,
     Snapshot,
+    SnapshotArtifact,
     SnapshotStatus,
 )
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
+from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
 from opensandbox_server.services.snapshot_runtime import NoopSnapshotRuntime
 from opensandbox_server.services.snapshot_service import PersistedSnapshotService
+from opensandbox_server.services import snapshot_service as snapshot_service_module
 
 
 def _sample_snapshot(now: datetime, snapshot_id: str = "snap-001") -> Snapshot:
@@ -200,6 +207,51 @@ def test_delete_snapshot_returns_409_when_snapshot_delete_conflicts(
     }
 
 
+def test_delete_vm_returns_204_when_background_finishes_during_confirmation(
+    client, auth_headers, monkeypatch, tmp_path,
+) -> None:
+    from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState, SnapshotStatusRecord, SnapshotType
+    from tests.snapshot_fixtures import vm_restore_config, vm_snapshot_cr
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = repo.create(SnapshotRecord(
+        id="11111111-2222-4333-8444-555555555555",
+        source_sandbox_id="source",
+        snapshot_type=SnapshotType.VM_SNAPSHOT,
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+        restore_config=vm_restore_config(),
+    ))
+    snapshot = vm_snapshot_cr(record)
+    k8s = Mock()
+    k8s.get_custom_object.side_effect = lambda **kwargs: snapshot or None
+
+    def request_delete(**kwargs):
+        snapshot["metadata"]["deletionTimestamp"] = "2026-11-25T00:00:00Z"
+
+    k8s.delete_custom_object.side_effect = request_delete
+    runtime = KubernetesSnapshotRuntime(k8s, namespace="default")
+    service = PersistedSnapshotService(repo, Mock(), runtime, recover_unfinished_snapshots=False)
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+    sleeps = []
+
+    def complete_finalizer(seconds):
+        sleeps.append(seconds)
+        assert repo.get(record.id).status.state is SnapshotState.DELETING
+        snapshot.clear()
+        service.reconcile_vm_snapshots_once()
+        assert repo.get(record.id) is None
+
+    monkeypatch.setattr("opensandbox_server.services.k8s.snapshot_runtime.time.sleep", complete_finalizer)
+    path = f"/v1/snapshots/{record.id}"
+    try:
+        response = client.delete(path, headers=auth_headers)
+        assert (response.status_code, response.content) == (204, b"")
+        assert len(sleeps) == 1
+        assert client.delete(path, headers=auth_headers).status_code == 404
+    finally:
+        service.close()
+
+
 def test_snapshot_routes_can_use_persisted_service(
     client: TestClient,
     auth_headers: dict,
@@ -247,6 +299,71 @@ def test_snapshot_routes_can_use_persisted_service(
     assert listing.json()["pagination"]["totalItems"] == 1
 
 
+@pytest.mark.parametrize("snapshot_type", [None, "Rootfs", "VMSnapshot"])
+def test_snapshot_factory_accepts_async_lifecycle_service(
+    client, auth_headers, monkeypatch, tmp_path, snapshot_type,
+) -> None:
+    class StubSandboxService:
+        @staticmethod
+        def get_sandbox(sandbox_id: str):
+            return {"id": sandbox_id, "status": {"state": "Running"}}
+
+    from tests.test_vm_snapshot_source import source_client
+
+    source = source_client()
+    source.source["metadata"]["name"] = "sbx-001"
+    source.pods[0]["metadata"]["ownerReferences"][0]["name"] = "sbx-001"
+    k8s_client = Mock()
+    k8s_client.list_pods.return_value = source.pods
+    ready_snapshot = {
+        "status": {
+            "phase": "Succeed",
+            "containers": [{"containerName": "sandbox", "imageUri": "registry/sandbox:snap"}],
+        },
+    }
+    def create_runtime_snapshot(**kwargs):
+        from copy import deepcopy
+
+        created = deepcopy(kwargs["body"])
+        created["metadata"].update(uid="rootfs-runtime-uid", generation=1, resourceVersion="1")
+        created["status"] = ready_snapshot["status"]
+        ready_snapshot.update(created)
+        return created
+
+    k8s_client.create_custom_object.side_effect = create_runtime_snapshot
+    k8s_client.get_custom_object.side_effect = lambda **kwargs: (
+        source.source if kwargs["plural"] == "batchsandboxes" else ready_snapshot
+    )
+    runtime = KubernetesSnapshotRuntime(
+        k8s_client, namespace="default", enable_vm_snapshot=False,
+    )
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    monkeypatch.setattr(snapshot_service_module, "create_snapshot_repository", lambda: repo)
+    monkeypatch.setattr(snapshot_service_module, "create_snapshot_runtime", lambda **kwargs: runtime)
+    adapter = AsyncSandboxServiceAdapter(StubSandboxService())
+    service = snapshot_service_module.create_snapshot_service(adapter)
+    monkeypatch.setattr(lifecycle, "snapshot_service", service)
+    try:
+        response = client.post(
+            "/v1/sandboxes/sbx-001/snapshots",
+            headers=auth_headers,
+            json={"snapshotType": snapshot_type} if snapshot_type else {},
+        )
+
+        assert response.status_code == 201
+        payload = response.json()
+        if snapshot_type == "VMSnapshot":
+            assert payload["status"]["state"] == "Failed"
+            assert payload["status"]["errorCode"] == "CAPABILITY_NOT_SUPPORTED"
+            k8s_client.create_custom_object.assert_not_called()
+        else:
+            assert payload["status"]["state"] == "Ready"
+            assert payload["image"] == "registry/sandbox:snap"
+            k8s_client.create_custom_object.assert_called_once()
+    finally:
+        service.close()
+
+
 def test_create_snapshot_returns_501_when_runtime_is_not_supported(
     client: TestClient,
     auth_headers: dict,
@@ -269,3 +386,143 @@ def test_create_snapshot_returns_501_when_runtime_is_not_supported(
 
     assert response.status_code == 501
     assert response.json()["code"] == "SNAPSHOT::NOT_IMPLEMENTED"
+
+
+def _sample_vm_snapshot(now: datetime, snapshot_id: str = "snap-vm-001") -> Snapshot:
+    return Snapshot(
+        id=snapshot_id,
+        sandboxId="sbx-001",
+        name="vm-checkpoint",
+        snapshotType="VMSnapshot",
+        artifact=SnapshotArtifact(
+            uri="s3://bucket/vm-snapshots/osb-snap-x/archive.tar",
+            digest="sha256:deadbeef",
+            size_bytes=4096,
+        ),
+        runtimeFingerprint={"runtimeClassName": "kata-firecracker"},
+        status=SnapshotStatus(state="Creating", reason="snapshot_accepted"),
+        createdAt=now,
+    )
+
+
+def test_create_vm_snapshot_returns_202_and_location_header(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    captured: list[object] = []
+
+    class StubService:
+        @staticmethod
+        def create_snapshot(sandbox_id: str, request) -> Snapshot:
+            captured.append((sandbox_id, request))
+            return _sample_vm_snapshot(now)
+
+    monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/snapshots",
+        headers=auth_headers,
+        json={"name": "vm-checkpoint", "snapshotType": "VMSnapshot"},
+    )
+
+    assert response.status_code == 202
+    assert response.headers["location"] == "/v1/snapshots/snap-vm-001"
+    payload = response.json()
+    assert payload["status"]["state"] == "Creating"
+    assert payload["snapshotType"] == "VMSnapshot"
+    assert captured[0][0] == "sbx-001"
+    assert captured[0][1].snapshot_type == "VMSnapshot"
+
+
+def test_create_rootfs_snapshot_still_returns_201_when_terminal(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+
+    class StubService:
+        @staticmethod
+        def create_snapshot(sandbox_id: str, request) -> Snapshot:
+            return _sample_snapshot(now)
+
+    monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/snapshots",
+        headers=auth_headers,
+        json={"name": "checkpoint-before-import"},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["status"]["state"] == "Ready"
+
+
+def test_create_vm_snapshot_accepts_omitted_body_defaulting_to_rootfs(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    captured: list[object] = []
+
+    class StubService:
+        @staticmethod
+        def create_snapshot(sandbox_id: str, request) -> Snapshot:
+            captured.append(request)
+            return _sample_snapshot(now)
+
+    monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
+
+    response = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers)
+
+    assert response.status_code == 201
+    assert captured[0].snapshot_type is None
+
+
+def test_get_vm_snapshot_returns_artifact_metadata(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+
+    class StubService:
+        @staticmethod
+        def get_snapshot(snapshot_id: str) -> Snapshot:
+            assert snapshot_id == "snap-vm-001"
+            return _sample_vm_snapshot(now)
+
+    monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
+
+    response = client.get("/v1/snapshots/snap-vm-001", headers=auth_headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["artifact"]["uri"] == "s3://bucket/vm-snapshots/osb-snap-x/archive.tar"
+    assert payload["artifact"]["digest"] == "sha256:deadbeef"
+    assert payload["artifact"]["sizeBytes"] == 4096
+    assert payload["runtimeFingerprint"] == {"runtimeClassName": "kata-firecracker"}
+
+
+def test_create_snapshot_rejects_unknown_snapshot_type(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def create_snapshot(sandbox_id: str, request) -> Snapshot:
+            raise AssertionError("service must not be called for an invalid request")
+
+    monkeypatch.setattr(lifecycle, "snapshot_service", StubService())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/snapshots",
+        headers=auth_headers,
+        json={"snapshotType": "Memory"},
+    )
+
+    assert response.status_code == 422

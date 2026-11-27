@@ -22,6 +22,61 @@ import (
 // SandboxSnapshotPhase defines the phase of a snapshot.
 type SandboxSnapshotPhase string
 
+// +kubebuilder:validation:Enum=Rootfs;VMSnapshot
+// SnapshotPolicyType selects the snapshot representation.
+type SnapshotPolicyType string
+
+const (
+	// SnapshotPolicyTypeRootfs preserves the existing OCI/rootfs snapshot path.
+	SnapshotPolicyTypeRootfs SnapshotPolicyType = "Rootfs"
+	// SnapshotPolicyTypeVMSnapshot identifies a Kata VM snapshot.
+	SnapshotPolicyTypeVMSnapshot SnapshotPolicyType = "VMSnapshot"
+)
+
+// SnapshotPolicy defines how a SandboxSnapshot is produced.
+type SnapshotPolicy struct {
+	// Type is empty for legacy objects and is treated as Rootfs by the controller.
+	// +optional
+	Type SnapshotPolicyType `json:"type,omitempty"`
+}
+
+// RuntimeFingerprint identifies the runtime image and configuration used to create
+// a VM snapshot. The fields are populated by the node-side executor.
+type RuntimeFingerprint struct {
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+	// RuntimeHandler is the containerd runtime handler actually selected for
+	// the source Pod. RuntimeClass name alone is insufficient because multiple
+	// RuntimeClasses may point at different handlers.
+	RuntimeHandler string `json:"runtimeHandler,omitempty"`
+	RuntimeType    string `json:"runtimeType,omitempty"`
+	RuntimePath    string `json:"runtimePath,omitempty"`
+	// RuntimeConfigPath is the handler's loaded Kata configuration path.
+	RuntimeConfigPath string `json:"runtimeConfigPath,omitempty"`
+	// RuntimeSnapshotter and RuntimeSandboxer are the CRI runtime map entries
+	// bound to the handler at checkpoint time.
+	RuntimeSnapshotter string `json:"runtimeSnapshotter,omitempty"`
+	RuntimeSandboxer   string `json:"runtimeSandboxer,omitempty"`
+	// ContainerdNamespace prevents a checkpoint from being restored through a
+	// different containerd namespace with an otherwise identical handler.
+	ContainerdNamespace string `json:"containerdNamespace,omitempty"`
+	KataCommit          string `json:"kataCommit,omitempty"`
+	KataPatchSetDigest  string `json:"kataPatchSetDigest,omitempty"`
+	FirecrackerVersion  string `json:"firecrackerVersion,omitempty"`
+	GuestKernelDigest   string `json:"guestKernelDigest,omitempty"`
+	GuestRootfsDigest   string `json:"guestRootfsDigest,omitempty"`
+	KataAgentDigest     string `json:"kataAgentDigest,omitempty"`
+	ContainerdVersion   string `json:"containerdVersion,omitempty"`
+	RuntimeConfigDigest string `json:"runtimeConfigDigest,omitempty"`
+	CPUFeatureSet       string `json:"cpuFeatureSet,omitempty"`
+}
+
+// ResourceSpec stores the source sandbox resources used for VM restore checks.
+// CPU is measured in millicores and Memory in MiB.
+type ResourceSpec struct {
+	CPU    int64 `json:"cpu,omitempty"`
+	Memory int64 `json:"memory,omitempty"`
+}
+
 const (
 	SandboxSnapshotPhasePending    SandboxSnapshotPhase = "Pending"
 	SandboxSnapshotPhaseCommitting SandboxSnapshotPhase = "Committing"
@@ -79,6 +134,14 @@ type SandboxSnapshotSpec struct {
 	// Controller uses this to find BatchSandbox -> find Pod -> dispatch commit Job.
 	// +kubebuilder:validation:Required
 	SandboxName string `json:"sandboxName"`
+
+	// Policy selects the snapshot representation. An omitted policy is legacy Rootfs.
+	// +optional
+	Policy SnapshotPolicy `json:"policy,omitempty"`
+
+	// RuntimeClassName is the runtime class used by the source sandbox.
+	// +optional
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
 }
 
 // SandboxSnapshotStatus defines the observed state of SandboxSnapshot.
@@ -101,6 +164,10 @@ type SandboxSnapshotStatus struct {
 	// +optional
 	SourcePodName string `json:"sourcePodName,omitempty"`
 
+	// SourcePodUID is the immutable UID of the source Pod resolved by Controller.
+	// +optional
+	SourcePodUID string `json:"sourcePodUID,omitempty"`
+
 	// SourceNodeName is the node where the source Pod runs (for Job scheduling).
 	// +optional
 	SourceNodeName string `json:"sourceNodeName,omitempty"`
@@ -108,6 +175,55 @@ type SandboxSnapshotStatus struct {
 	// ObservedGeneration is the most recent spec generation observed by the Controller.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// ArtifactURI is the URI of the uploaded VM checkpoint artifact.
+	// +optional
+	ArtifactURI string `json:"artifactUri,omitempty"`
+
+	// ArtifactSizeBytes is the size of the uploaded VM checkpoint artifact.
+	// +optional
+	ArtifactSizeBytes int64 `json:"artifactSizeBytes,omitempty"`
+
+	// ArchiveSha256 is the SHA-256 digest of the checkpoint archive.
+	// +optional
+	ArchiveSha256 string `json:"archiveSha256,omitempty"`
+
+	// ArtifactMediaType identifies the bytes addressed by ArtifactURI. An OCI
+	// index media type means the node produced a containerd-importable layout;
+	// an empty value preserves legacy archive records.
+	// +optional
+	ArtifactMediaType string `json:"artifactMediaType,omitempty"`
+
+	// RestoreManifestDigest is the digest-addressed Kata trusted restore
+	// manifest published by the node-side checkpoint agent.
+	// +optional
+	RestoreManifestDigest string `json:"restoreManifestDigest,omitempty"`
+
+	// RestoreImageRef is the imported checkpoint OCI image reference used by
+	// the phase-two workload restore.
+	// +optional
+	RestoreImageRef string `json:"restoreImageRef,omitempty"`
+
+	// WorkloadProcessArgs is the checkpointed workload process command line. A
+	// restore Pod runs an already checkpointed process, so it cannot resolve a
+	// command from the checkpoint image config; containerd builds the container
+	// spec from the Pod command instead. Carrying the recorded arguments here
+	// keeps the restored container spec identical to the checkpointed process
+	// without inventing one.
+	// +optional
+	WorkloadProcessArgs []string `json:"workloadProcessArgs,omitempty"`
+
+	// RuntimeFingerprint is the source runtime metadata used for restore matching.
+	// +optional
+	RuntimeFingerprint *RuntimeFingerprint `json:"runtimeFingerprint,omitempty"`
+
+	// Resources are the source CPU and memory values used for restore matching.
+	// +optional
+	Resources *ResourceSpec `json:"resources,omitempty"`
+
+	// ErrorCode is a stable failure classification.
+	// +optional
+	ErrorCode string `json:"errorCode,omitempty"`
 }
 
 // +genclient

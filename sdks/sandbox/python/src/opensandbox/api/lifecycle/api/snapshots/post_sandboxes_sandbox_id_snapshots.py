@@ -117,7 +117,7 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     body: CreateSnapshotRequest | Unset = UNSET,
 ) -> Response[ErrorResponse | Snapshot]:
-    """Create a snapshot from a sandbox
+    r"""Create a snapshot from a sandbox
 
      Create a persistent point-in-time snapshot from the sandbox's current state.
     The source sandbox must be `Running`. The returned snapshot id identifies
@@ -125,9 +125,25 @@ def sync_detailed(
     while the runtime captures provider-supported state, then the source
     sandbox continues running.
 
+    The response depends on the snapshot representation:
+
+    - `Rootfs` (the default when `snapshotType` is omitted): creation is
+      synchronous and returns `201` with the final `status.state`
+      (\"Ready\" or \"Failed\").
+    - `VMSnapshot` (OSEP-0015): capturing the full VM state (memory and
+      devices) uploads a large checkpoint artifact, so the request is
+      accepted asynchronously and returns `202` with
+      `status.state: \"Creating\"`. Poll `GET /snapshots/{snapshotId}` until
+      the snapshot reaches `Ready` or `Failed`.
+
     Args:
         sandbox_id (str):
         body (CreateSnapshotRequest | Unset): Optional settings for creating a sandbox snapshot.
+
+            When `snapshotType` is omitted, the server selects the runtime's
+            default representation: the Rootfs image-based path for standard
+            runtimes, and an explicit request is required to opt into VM snapshots
+            on runtimes that support them (OSEP-0015).
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -155,7 +171,7 @@ def sync(
     client: AuthenticatedClient | Client,
     body: CreateSnapshotRequest | Unset = UNSET,
 ) -> ErrorResponse | Snapshot | None:
-    """Create a snapshot from a sandbox
+    r"""Create a snapshot from a sandbox
 
      Create a persistent point-in-time snapshot from the sandbox's current state.
     The source sandbox must be `Running`. The returned snapshot id identifies
@@ -163,9 +179,25 @@ def sync(
     while the runtime captures provider-supported state, then the source
     sandbox continues running.
 
+    The response depends on the snapshot representation:
+
+    - `Rootfs` (the default when `snapshotType` is omitted): creation is
+      synchronous and returns `201` with the final `status.state`
+      (\"Ready\" or \"Failed\").
+    - `VMSnapshot` (OSEP-0015): capturing the full VM state (memory and
+      devices) uploads a large checkpoint artifact, so the request is
+      accepted asynchronously and returns `202` with
+      `status.state: \"Creating\"`. Poll `GET /snapshots/{snapshotId}` until
+      the snapshot reaches `Ready` or `Failed`.
+
     Args:
         sandbox_id (str):
         body (CreateSnapshotRequest | Unset): Optional settings for creating a sandbox snapshot.
+
+            When `snapshotType` is omitted, the server selects the runtime's
+            default representation: the Rootfs image-based path for standard
+            runtimes, and an explicit request is required to opt into VM snapshots
+            on runtimes that support them (OSEP-0015).
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -188,7 +220,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     body: CreateSnapshotRequest | Unset = UNSET,
 ) -> Response[ErrorResponse | Snapshot]:
-    """Create a snapshot from a sandbox
+    r"""Create a snapshot from a sandbox
 
      Create a persistent point-in-time snapshot from the sandbox's current state.
     The source sandbox must be `Running`. The returned snapshot id identifies
@@ -196,9 +228,25 @@ async def asyncio_detailed(
     while the runtime captures provider-supported state, then the source
     sandbox continues running.
 
+    The response depends on the snapshot representation:
+
+    - `Rootfs` (the default when `snapshotType` is omitted): creation is
+      synchronous and returns `201` with the final `status.state`
+      (\"Ready\" or \"Failed\").
+    - `VMSnapshot` (OSEP-0015): capturing the full VM state (memory and
+      devices) uploads a large checkpoint artifact, so the request is
+      accepted asynchronously and returns `202` with
+      `status.state: \"Creating\"`. Poll `GET /snapshots/{snapshotId}` until
+      the snapshot reaches `Ready` or `Failed`.
+
     Args:
         sandbox_id (str):
         body (CreateSnapshotRequest | Unset): Optional settings for creating a sandbox snapshot.
+
+            When `snapshotType` is omitted, the server selects the runtime's
+            default representation: the Rootfs image-based path for standard
+            runtimes, and an explicit request is required to opt into VM snapshots
+            on runtimes that support them (OSEP-0015).
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -224,7 +272,7 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     body: CreateSnapshotRequest | Unset = UNSET,
 ) -> ErrorResponse | Snapshot | None:
-    """Create a snapshot from a sandbox
+    r"""Create a snapshot from a sandbox
 
      Create a persistent point-in-time snapshot from the sandbox's current state.
     The source sandbox must be `Running`. The returned snapshot id identifies
@@ -232,9 +280,25 @@ async def asyncio(
     while the runtime captures provider-supported state, then the source
     sandbox continues running.
 
+    The response depends on the snapshot representation:
+
+    - `Rootfs` (the default when `snapshotType` is omitted): creation is
+      synchronous and returns `201` with the final `status.state`
+      (\"Ready\" or \"Failed\").
+    - `VMSnapshot` (OSEP-0015): capturing the full VM state (memory and
+      devices) uploads a large checkpoint artifact, so the request is
+      accepted asynchronously and returns `202` with
+      `status.state: \"Creating\"`. Poll `GET /snapshots/{snapshotId}` until
+      the snapshot reaches `Ready` or `Failed`.
+
     Args:
         sandbox_id (str):
         body (CreateSnapshotRequest | Unset): Optional settings for creating a sandbox snapshot.
+
+            When `snapshotType` is omitted, the server selects the runtime's
+            default representation: the Rootfs image-based path for standard
+            runtimes, and an explicit request is required to opt into VM snapshots
+            on runtimes that support them (OSEP-0015).
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

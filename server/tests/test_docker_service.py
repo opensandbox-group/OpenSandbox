@@ -3369,17 +3369,15 @@ class TestDockerVolumeValidation:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Create a symlink within the allowed path that points to /
-            link_path = os.path.join(tmpdir, "escape")
-            os.symlink("/", link_path)
-
             cfg = _app_config()
             cfg.storage = StorageConfig(allowed_host_paths=[tmpdir])
             service = DockerSandboxService(config=cfg)
 
-            # Request /tmpdir/escape/etc — lexical check passes (starts with
-            # tmpdir) but realpath resolves escape -> /, producing /etc which
-            # is outside the allowed prefix.
+            # Request /tmpdir/escape/etc — lexical validation passes, but the
+            # mocked canonical path escapes the allowlist as if ``escape``
+            # were a symlink to /.  Mocking realpath keeps this test portable
+            # on Windows, where creating symlinks requires extra privileges.
+            escaped_path = os.path.join(tmpdir, "escape", "etc")
             request = CreateSandboxRequest(
                 image=ImageSpec(uri="python:3.11"),
                 timeout=120,
@@ -3390,16 +3388,21 @@ class TestDockerVolumeValidation:
                 volumes=[
                     Volume(
                         name="escape-vol",
-                        host=Host(path=os.path.join(link_path, "etc")),
+                        host=Host(path=escaped_path),
                         mount_path="/mnt/etc",
                         read_only=True,
                     )
                 ],
             )
 
-            with (
-                patch.object(service, "_ensure_image_available"),
-                patch.object(service, "_prepare_sandbox_runtime"),
+            def resolve_path(path, **kwargs):
+                if path == escaped_path:
+                    return "/etc"
+                return path
+
+            with patch(
+                "opensandbox_server.services.docker.volumes.os.path.realpath",
+                side_effect=resolve_path,
             ):
                 with pytest.raises(HTTPException) as exc_info:
                     await service.create_sandbox(request)

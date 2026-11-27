@@ -49,6 +49,7 @@ from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAcc
 from opensandbox_server.services.constants import (
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
+    SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
@@ -89,7 +90,16 @@ from opensandbox_server.services.validators import (
 )
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.provider_factory import create_workload_provider
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.snapshot_models import SnapshotType
+from opensandbox_server.services.snapshot_restore import (
+    acquire_snapshot_restore_reference,
+    is_vm_snapshot_restore_request,
+    release_snapshot_restore_reference,
+    resolve_sandbox_image_from_request,
+)
+from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
+from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.extensions.execd import ensure_preinstalled_execd_supported
 
 logger = logging.getLogger(__name__)
 
@@ -628,10 +638,20 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         Raises:
             HTTPException: If creation fails, timeout, or invalid parameters
         """
+        ensure_preinstalled_execd_supported(
+            request, self.app_config,
+            provider_supports_preinstalled=isinstance(self.workload_provider, BatchSandboxProvider),
+        )
         has_pool_ref = bool((request.extensions or {}).get("poolRef", "").strip())
 
         if not has_pool_ref:
-            request = resolve_sandbox_image_from_request(request)
+            request = await asyncio.to_thread(
+                resolve_sandbox_image_from_request,
+                request,
+                runtime_type=self.app_config.runtime.type,
+                vm_snapshot_restore_enabled=self.app_config.kubernetes.enable_vm_snapshot_restore,
+                snapshot_runtime=KubernetesSnapshotRuntime(self.k8s_client, namespace=self.namespace),
+            )
             ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
@@ -662,7 +682,12 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         # deleted (or already gone).
         workload_left_alive = False
         created_managed_pvcs: list[str] = []
+        restore_reference_acquired = False
+        restore_reference_should_release = True
         try:
+            if is_vm_snapshot_restore_request(request):
+                acquire_snapshot_restore_reference(request.snapshot_id, sandbox_id)
+                restore_reference_acquired = True
             context = _build_create_workload_context(
                 app_config=self.app_config,
                 request=request,
@@ -740,6 +765,11 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                     egress_env=context.egress_env,
                     volumes=request.volumes,
                     platform=request.platform,
+                    restore_from_snapshot=(
+                        request.snapshot_id
+                        if request.extensions and request.extensions.get("snapshotType") == SnapshotType.VM_SNAPSHOT.value
+                        else None
+                    ),
                 )
                 workload_left_alive = True
             except ValueError:
@@ -829,6 +859,7 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                 # the eventual cleanup.
                 managed_pvcs_may_exist = False
                 workload_left_alive = False
+                restore_reference_should_release = False
                 return response
 
             except HTTPException as e:
@@ -899,6 +930,14 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
                     await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
+            if restore_reference_acquired and restore_reference_should_release and not workload_left_alive:
+                snapshot_id = (request.snapshot_id or "").strip()
+                if snapshot_id and not release_snapshot_restore_reference(snapshot_id, sandbox_id):
+                    logger.error(
+                        "sandbox=%s | failed to release VM snapshot restore reference; "
+                        "snapshot deletion will remain fenced",
+                        sandbox_id,
+                    )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         """
@@ -970,7 +1009,20 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
         Raises:
             HTTPException: If deletion fails
         """
+        restore_snapshot_id = None
         try:
+            workload = _get_workload_or_404(
+                self.workload_provider,
+                self.namespace,
+                sandbox_id,
+            )
+            if isinstance(workload, dict):
+                restore_snapshot_id = (workload.get("metadata", {}).get("labels", {}) or {}).get(
+                    SANDBOX_SNAPSHOT_ID_LABEL
+                )
+            else:
+                labels = getattr(getattr(workload, "metadata", None), "labels", None) or {}
+                restore_snapshot_id = labels.get(SANDBOX_SNAPSHOT_ID_LABEL)
             _delete_workload_or_404(
                 self.workload_provider,
                 self.namespace,
@@ -989,6 +1041,15 @@ class KubernetesSandboxService(K8sDiagnosticsMixin, SandboxService, ExtensionSer
             raise _build_k8s_api_error("delete sandbox", e) from e
 
         self._cleanup_managed_pvcs(sandbox_id)
+        if restore_snapshot_id:
+            if not release_snapshot_restore_reference(restore_snapshot_id, sandbox_id):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "code": SandboxErrorCodes.K8S_API_ERROR,
+                        "message": "Sandbox deleted, but its VM snapshot restore reference could not be released; retry cleanup.",
+                    },
+                )
 
     def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
         """

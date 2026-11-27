@@ -18,11 +18,24 @@ from typing import Dict, Optional
 
 from fastapi import HTTPException, status
 
-from opensandbox_server.extensions.keys import ACCESS_RENEW_EXTEND_SECONDS_KEY
+from opensandbox_server.extensions.keys import ACCESS_RENEW_EXTEND_SECONDS_KEY, BOOTSTRAP_EXECD_MODE_KEY
 from opensandbox_server.services.constants import SandboxErrorCodes
 
 ACCESS_RENEW_EXTEND_SECONDS_MIN = 300  # 5 minutes
 ACCESS_RENEW_EXTEND_SECONDS_MAX = 86400  # 24 hours
+
+
+def get_execd_bootstrap_mode(extensions: Optional[Dict[str, str]]) -> str:
+    mode = (extensions or {}).get(BOOTSTRAP_EXECD_MODE_KEY, "init")
+    if mode not in ("init", "preinstalled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": f"extensions.{BOOTSTRAP_EXECD_MODE_KEY} must be init or preinstalled.",
+            },
+        )
+    return mode
 
 
 def _validate_access_renew_extend_seconds(extensions: Dict[str, str]) -> None:
@@ -104,3 +117,4 @@ def validate_extensions(extensions: Optional[Dict[str, str]]) -> None:
         return
 
     _validate_access_renew_extend_seconds(extensions)
+    get_execd_bootstrap_mode(extensions)

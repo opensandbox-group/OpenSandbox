@@ -45,6 +45,7 @@ import (
 	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshotuse"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
@@ -66,6 +67,7 @@ type taskScheduleResult struct {
 // BatchSandboxReconciler reconciles a BatchSandbox object
 type BatchSandboxReconciler struct {
 	client.Client
+	APIReader           client.Reader
 	Scheme              *runtime.Scheme
 	Recorder            record.EventRecorder
 	ProfileStore        *poolassign.ProfileStore
@@ -73,8 +75,15 @@ type BatchSandboxReconciler struct {
 	StatusRVExpectation expectations.ResourceVersionExpectation
 	// ResumePullSecret is the K8s Secret name for pulling snapshot images during resume.
 	ResumePullSecret string
+	// RestoreExecutor drives VM snapshot restores for BatchSandboxes carrying
+	// spec.restoreFromSnapshot. When nil the default (Phase 1 Mock) executor
+	// is used; production wires the runtime-backed executor here.
+	RestoreExecutor RestoreExecutor
+	// DefaultRestoreExecutor overrides the fallback executor; test seam.
+	DefaultRestoreExecutor RestoreExecutor
 }
 
+// +kubebuilder:rbac:groups=node.k8s.io,resources=runtimeclasses,verbs=get
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch
@@ -109,8 +118,25 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
-	// handle expire
-	if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
+	if !batchSbx.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(batchSbx, snapshotuse.RestoreConsumerFinalizer) {
+		return r.reconcileRestoreConsumerDeletion(ctx, batchSbx)
+	}
+	// Restore expiration uses an authoritative read and conditional deletion so
+	// cached TTLs cannot discard a renewal or race into restore execution.
+	if batchSbx.Spec.RestoreFromSnapshot != "" {
+		if batchSbx.Spec.ExpireTime != nil && !batchSbx.Spec.ExpireTime.After(time.Now()) {
+			if result, handled, err := r.expireRestoreConsumer(ctx, batchSbx); handled || err != nil {
+				return result, err
+			}
+		}
+		if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
+			ttl := time.Until(expireAt.Time)
+			if ttl <= 0 {
+				return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
+			}
+			DurationStore.Push(req.String(), ttl)
+		}
+	} else if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
 		now := time.Now()
 		if expireAt.Time.Before(now) {
 			if batchSbx.DeletionTimestamp == nil {
@@ -123,7 +149,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				}
 			}
 		} else {
-			DurationStore.Push(types.NamespacedName{Namespace: batchSbx.Namespace, Name: batchSbx.Name}.String(), expireAt.Time.Sub(now))
+			DurationStore.Push(req.String(), expireAt.Time.Sub(now))
 		}
 	}
 
@@ -157,9 +183,27 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 		}
 	} else {
+		// Restore-only BatchSandboxes have no TaskTemplate and therefore do not
+		// carry the task-cleanup finalizer. Once deletion starts, return before
+		// restore dispatch so an in-flight or unsupported restore is never
+		// re-executed during object teardown. Runtime-backed restore cleanup will
+		// add its own explicit finalizer when that adapter is implemented.
 		if !taskStrategy.NeedTaskScheduling() {
 			return ctrl.Result{}, nil
 		}
+	}
+
+	// Restore dispatch: BatchSandboxes carrying spec.restoreFromSnapshot are
+	// owned by the restore branch until they reach a terminal phase; normal
+	// pod scaling must not race the restore (OSEP-0015 §11).
+	if result, handled, err := r.dispatchRestore(ctx, batchSbx); handled {
+		if err == nil {
+			ttl := DurationStore.Pop(req.String())
+			if ttl > 0 && (result.RequeueAfter == 0 || ttl < result.RequeueAfter) {
+				result.RequeueAfter = ttl
+			}
+		}
+		return result, err
 	}
 
 	// Pause/Resume dispatch: handles pause/resume intent before normal scaling.

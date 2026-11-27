@@ -29,7 +29,11 @@ from opensandbox_server.config import (
     INGRESS_MODE_GATEWAY,
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
-from opensandbox_server.services.constants import OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT
+from opensandbox_server.extensions.validation import get_execd_bootstrap_mode
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_SNAPSHOT_ID_LABEL,
+)
 from opensandbox_server.services.helpers import format_ingress_endpoint
 from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
@@ -39,6 +43,7 @@ from opensandbox_server.services.k8s.image_pull_secret_helper import (
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.egress_helper import apply_egress_to_spec
+from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
 from opensandbox_server.services.validators import ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.provider_common import (
     DEFAULT_ENTRYPOINT,
@@ -59,6 +64,11 @@ from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
 
 logger = logging.getLogger(__name__)
+
+# OSEP-0015 §5: the restore pod's CRI image reference is the checkpoint-import
+# reference `osb-vm-snap/<snapshotName>`; the checkpoint agent registers it
+# into the node image store during warm/restore before the pod is admitted.
+VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 
 class BatchSandboxProvider(WorkloadProvider):
@@ -104,7 +114,7 @@ class BatchSandboxProvider(WorkloadProvider):
         self,
         sandbox_id: str,
         namespace: str,
-        image_spec: ImageSpec,
+        image_spec: Optional[ImageSpec],
         entrypoint: List[str],
         env: Dict[str, str],
         resource_limits: Dict[str, str],
@@ -122,10 +132,41 @@ class BatchSandboxProvider(WorkloadProvider):
         credential_proxy_enabled: bool = False,
         resource_requests: Optional[Dict[str, str]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        restore_from_snapshot = (restore_from_snapshot or "").strip() or None
         windows_profile = is_windows_profile(platform)
+        preinstalled_execd = get_execd_bootstrap_mode(extensions) == "preinstalled"
+        if preinstalled_execd and (
+            not self.resolver or not self.resolver.secure_runtime
+            or self.resolver.secure_runtime.type != "firecracker" or not self.runtime_class
+            or image_spec is None or restore_from_snapshot or extensions.get("poolRef")
+            or volumes or network_policy is not None or credential_proxy_enabled or windows_profile
+            or extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
+            or any(name not in ("cpu", "memory", "ephemeral-storage") for name in resource_limits)
+        ):
+            raise ValueError("preinstalled execd requires a standalone Linux Firecracker image source without pool, restore, volumes, sidecars, isolation or devices.")
+
+        if restore_from_snapshot and extensions.get("poolRef"):
+            raise ValueError(
+                "restoreFromSnapshot is not supported together with extensions.poolRef."
+            )
+        if restore_from_snapshot and volumes:
+            raise ValueError("restoreFromSnapshot is not supported with volumes.")
+        if restore_from_snapshot and network_policy is not None:
+            raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
+        if restore_from_snapshot and extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
+            raise ValueError("restoreFromSnapshot is not supported with bootstrap execd isolation.")
+
+        if restore_from_snapshot and image_spec is None:
+            # VM restore carries no OCI image from the caller; the pod template
+            # still needs a CRI reference and OSEP-0015 §5 pins it to the
+            # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
+            # the checkpoint agent registers into the node image store before
+            # the pod is admitted.
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{build_public_snapshot_name(restore_from_snapshot)}", auth=None)
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -151,6 +192,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 env=env,
                 annotations=annotations,
             )
+
+        if image_spec is None:
+            raise ValueError("An image is required for template mode without restoreFromSnapshot.")
 
         extra_volumes, extra_mounts = self._extract_template_pod_extras()
 
@@ -182,8 +226,26 @@ class BatchSandboxProvider(WorkloadProvider):
             image_pull_policy=self.image_pull_policy,
             resource_requests=resource_requests or None,
         )
+        if restore_from_snapshot:
+            # The checkpoint already carries execd and the running workload.
+            # Do not recreate their bootstrap or shadow captured paths/env.
+            main_container.command = None
+            main_container.env = None
+            main_container.volume_mounts = None
+            main_container.image_pull_policy = "Never"
+        elif preinstalled_execd:
+            main_container.volume_mounts = None
         
         containers = [_container_to_dict(main_container)]
+        if preinstalled_execd:
+            ping_probe: Dict[str, Any] = {"path": "/ping", "port": 44772}
+            if main_env.get("EXECD_ACCESS_TOKEN"):
+                ping_probe["httpHeaders"] = [{
+                    "name": "X-EXECD-ACCESS-TOKEN", "value": main_env["EXECD_ACCESS_TOKEN"],
+                }]
+            containers[0]["readinessProbe"] = {
+                "httpGet": ping_probe, "periodSeconds": 2, "timeoutSeconds": 1, "failureThreshold": 30,
+            }
         pod_volumes = [
             {
                 "name": "opensandbox-bin",
@@ -195,11 +257,15 @@ class BatchSandboxProvider(WorkloadProvider):
                 "name": "isolation-upper",
                 "emptyDir": {}
             })
-        pod_spec = {
+        pod_spec: Dict[str, Any] = {
             "initContainers": [_container_to_dict(init_container)],
             "containers": containers,
             "volumes": pod_volumes,
         }
+        if restore_from_snapshot:
+            pod_spec = {"containers": containers}
+        elif preinstalled_execd:
+            pod_spec = {"containers": containers, "automountServiceAccountToken": False}
         if windows_profile:
             apply_windows_profile_overrides(
                 pod_spec=pod_spec,
@@ -226,6 +292,8 @@ class BatchSandboxProvider(WorkloadProvider):
         containers = pod_spec.get("containers", [])
         if self.runtime_class:
             pod_spec["runtimeClassName"] = self.runtime_class
+        if restore_from_snapshot and extensions.get("runtimeClassName"):
+            pod_spec["runtimeClassName"] = extensions["runtimeClassName"]
 
         if image_spec.auth:
             secret_name = build_image_pull_secret_name(sandbox_id)
@@ -254,6 +322,13 @@ class BatchSandboxProvider(WorkloadProvider):
                 "spec": pod_spec,
             },
         }
+        if restore_from_snapshot:
+            # The marker carries the public SandboxSnapshot CR name because
+            # the controller resolves spec.restoreFromSnapshot directly as the
+            # SandboxSnapshot CR name; the label keeps the raw server snapshot
+            # id so the BatchSandbox can be joined back to the server record.
+            spec["restoreFromSnapshot"] = build_public_snapshot_name(restore_from_snapshot)
+            labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         runtime_manifest = {
             "apiVersion": f"{self.group}/{self.version}",
@@ -275,6 +350,17 @@ class BatchSandboxProvider(WorkloadProvider):
             batchsandbox["spec"]["expireTime"] = expires_at.isoformat()
         self._merge_pod_spec_extras(batchsandbox, extra_volumes, extra_mounts)
         merged_pod_spec = batchsandbox.get("spec", {}).get("template", {}).get("spec", {})
+        if restore_from_snapshot:
+            self._validate_vm_restore_template(batchsandbox, merged_pod_spec)
+            frozen_class = extensions.get("runtimeClassName")
+            if frozen_class and merged_pod_spec.get("runtimeClassName") != frozen_class:
+                raise ValueError("restoreFromSnapshot runtime class differs from the frozen template.")
+        elif preinstalled_execd:
+            self._validate_vm_restore_template(batchsandbox, merged_pod_spec, context="preinstalled VM source")
+            if merged_pod_spec.get("runtimeClassName") != self.runtime_class:
+                raise ValueError("preinstalled VM source runtime class differs from server configuration.")
+            if batchsandbox["spec"].get("restoreFromSnapshot"):
+                raise ValueError("preinstalled VM source cannot contain restoreFromSnapshot.")
         ensure_egress_runtime_compatible(
             network_policy,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
@@ -393,6 +479,35 @@ class BatchSandboxProvider(WorkloadProvider):
             "apiVersion": f"{self.group}/{self.version}",
             "kind": "BatchSandbox",
         }
+
+    @staticmethod
+    def _validate_vm_restore_template(
+        batchsandbox: Dict[str, Any], pod_spec: Dict[str, Any], *, context: str = "restoreFromSnapshot",
+    ) -> None:
+        """Check the final template, including extras supplied by config."""
+        containers = pod_spec.get("containers") or []
+        if (
+            batchsandbox["spec"].get("poolRef")
+            or batchsandbox["spec"].get("replicas") != 1
+            or len(containers) != 1
+            or containers[0].get("name") != "sandbox"
+            or any(pod_spec.get(key) for key in (
+                "initContainers", "ephemeralContainers", "volumes", "hostNetwork", "hostPID", "hostIPC",
+                "shareProcessNamespace",
+            ))
+            or containers[0].get("volumeMounts")
+            or containers[0].get("volumeDevices")
+            or (containers[0].get("securityContext") or {}).get("privileged")
+            or any(
+                resource not in ("cpu", "memory", "ephemeral-storage")
+                for quantities in (containers[0].get("resources") or {}).values()
+                for resource in quantities
+            )
+        ):
+            raise ValueError(
+                f"{context} requires one standalone workload container without "
+                "init/ephemeral containers, volumes, mounts or shared host namespaces."
+            )
 
     def _extract_template_pod_extras(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
         """Extract extra template volumes and mounts for runtime merge."""
@@ -533,7 +648,7 @@ class BatchSandboxProvider(WorkloadProvider):
             label_selector=label_selector,
         )
 
-    def patch_workload(self, sandbox_id: str, namespace: str, spec_patch: Dict[str, Any]) -> Dict[str, Any]:
+    def patch_workload(self, sandbox_id: str, namespace: str, spec_patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Patch BatchSandbox spec (e.g., spec.pause for pause/resume)."""
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:

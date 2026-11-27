@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import pytest
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -121,6 +122,22 @@ class TestBatchSandboxProvider:
 
     # ===== Workload Creation Tests =====
 
+    def test_template_source_without_image_is_rejected_before_runtime_write(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        with pytest.raises(ValueError, match="image"):
+            provider.create_workload(
+                sandbox_id="missing-image",
+                namespace="test-ns",
+                image_spec=None,
+                entrypoint=["/bin/sh"],
+                env={},
+                resource_limits={"cpu": "1", "memory": "1Gi"},
+                labels={},
+                expires_at=None,
+                execd_image="execd:test",
+            )
+        mock_k8s_client.create_custom_object.assert_not_called()
+
     def test_create_workload_builds_correct_manifest(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
@@ -157,6 +174,36 @@ class TestBatchSandboxProvider:
         assert "initContainers" in body["spec"]["template"]["spec"]
         assert "containers" in body["spec"]["template"]["spec"]
         assert "volumes" in body["spec"]["template"]["spec"]
+
+    def test_create_workload_isolation_extension_adds_bwrap_security_and_upper_volume(
+        self, mock_k8s_client
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="ubuntu:test"),
+            entrypoint=["/bin/sh", "-c", "sleep 600"],
+            env={},
+            resource_limits={"cpu": "1", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "test-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+            extensions={"bootstrap.execd.isolation": "enable"},
+        )
+
+        pod_spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]
+        init_script = pod_spec["initContainers"][0]["args"][0]
+        assert "cp /usr/local/bin/bwrap /opt/opensandbox/bwrap" in init_script
+        main = pod_spec["containers"][0]
+        assert main["securityContext"]["capabilities"]["add"] == ["SYS_ADMIN"]
+        assert main["securityContext"]["seccompProfile"] == {"type": "Unconfined"}
+        assert main["securityContext"]["appArmorProfile"] == {"type": "Unconfined"}
+        assert {"name": "isolation-upper", "emptyDir": {}} in pod_spec["volumes"]
 
     def test_create_workload_injects_platform_node_selector(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
@@ -2846,6 +2893,251 @@ spec:
         mount_names = {m["name"] for m in mounts}
         assert "pvc-volume" in mount_names
         assert "host-volume" in mount_names
+
+    def test_create_workload_restore_writes_structured_marker_and_snapshot_label(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="osb-vm-snap/osb-snap-0fded8723191685b4f9b452c578723b0"),
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={"opensandbox.io/id": "restore-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        # The marker carries the public SandboxSnapshot CR name, not the raw
+        # server snapshot id: the controller resolves the marker directly as
+        # the SandboxSnapshot CR name.
+        assert body["spec"]["restoreFromSnapshot"] == "osb-snap-0fded8723191685b4f9b452c578723b0"
+        # The label keeps the raw server snapshot id so the BatchSandbox can
+        # still be joined back to the server-side snapshot record.
+        assert body["metadata"]["labels"]["opensandbox.io/snapshot-id"] == "snap-vm-001"
+
+    def test_create_workload_vm_restore_marker_matches_snapshot_runtime_public_cr_name(self, mock_k8s_client):
+        """Cross-layer naming contract: the restore marker must be exactly the
+        SandboxSnapshot CR name the snapshot runtime creates for the same
+        snapshot id (build_public_snapshot_name), pinned by the shared vector."""
+        from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={"opensandbox.io/id": "restore-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        marker = body["spec"]["restoreFromSnapshot"]
+        assert marker == build_public_snapshot_name("snap-vm-001")
+        # Shared vector pinned with the Go controller contract test: the CR
+        # the controller resolves for snapshot id "snap-vm-001" carries this
+        # exact name. Both layers must move together if the hash changes.
+        assert marker == "osb-snap-0fded8723191685b4f9b452c578723b0"
+
+    def test_create_workload_vm_restore_derives_image_from_public_snapshot_cr_name(self, mock_k8s_client):
+        """The pod-template CRI reference must derive from the same public CR
+        name (osb-vm-snap/<publicName>, OSEP-0015 §5), not the raw id."""
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        marker = body["spec"]["restoreFromSnapshot"]
+        containers = body["spec"]["template"]["spec"]["containers"]
+        main = next(c for c in containers if c["name"] == "sandbox")
+        assert main["image"] == f"osb-vm-snap/{marker}"
+        assert main["image"] == "osb-vm-snap/osb-snap-0fded8723191685b4f9b452c578723b0"
+
+    def test_create_workload_vm_restore_is_single_container_without_execd_init_or_runtime_volume(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        pod_spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]
+        assert len(pod_spec["containers"]) == 1
+        assert "initContainers" not in pod_spec
+        assert "volumes" not in pod_spec
+        main = pod_spec["containers"][0]
+        assert main["imagePullPolicy"] == "Never"
+        assert not any(key in main for key in ("command", "args", "env", "volumeMounts"))
+
+    def test_vm_restore_uses_frozen_runtime_class(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        provider.runtime_class = "server-default"
+        provider.create_workload(
+            sandbox_id="restore-id", namespace="test-ns", image_spec=None,
+            entrypoint=["/bin/sh"], env={}, resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={}, expires_at=None, execd_image="execd:latest", restore_from_snapshot="snap-vm-001",
+            extensions={"runtimeClassName": "kata-frozen"},
+        )
+        pod_spec = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]
+        assert pod_spec["runtimeClassName"] == "kata-frozen"
+
+    @pytest.mark.parametrize("extras", [
+        {"initContainers": [{"name": "template-init", "image": "busybox"}]},
+        {"ephemeralContainers": [{"name": "debug", "image": "busybox"}]},
+        {"volumes": [{"name": "data", "emptyDir": {}}]},
+        {"hostNetwork": True},
+        {"hostPID": True},
+        {"hostIPC": True},
+        {"containers": [{"name": "sandbox", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]},
+    ])
+    def test_create_workload_vm_restore_rejects_incompatible_merged_template(self, mock_k8s_client, tmp_path, extras):
+        template_file = tmp_path / "restore-template.yaml"
+        template_file.write_text(json.dumps({"spec": {"template": {"spec": extras}}}), encoding="utf-8")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template_file)))
+
+        with pytest.raises(ValueError, match="restoreFromSnapshot"):
+            provider.create_workload(
+                sandbox_id="restore-id", namespace="test-ns", image_spec=None,
+                entrypoint=["/bin/sh"], env={}, resource_limits={"cpu": "2", "memory": "4Gi"},
+                labels={}, expires_at=None, execd_image="execd:latest", restore_from_snapshot="snap-vm-001",
+            )
+        mock_k8s_client.create_custom_object.assert_not_called()
+
+    @pytest.mark.parametrize("limits,extensions", [
+        ({"cpu": "2", "memory": "4Gi", "gpu": "1"}, {}),
+        ({"cpu": "2", "memory": "4Gi"}, {"bootstrap.execd.isolation": "enable"}),
+    ])
+    def test_create_workload_vm_restore_rejects_devices_and_isolation(self, mock_k8s_client, limits, extensions):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        with pytest.raises(ValueError, match="restoreFromSnapshot"):
+            provider.create_workload(
+                sandbox_id="restore-id", namespace="test-ns", image_spec=None,
+                entrypoint=["/bin/sh"], env={}, resource_limits=limits,
+                labels={}, expires_at=None, execd_image="execd:latest", restore_from_snapshot="snap-vm-001",
+                extensions=extensions,
+            )
+        mock_k8s_client.create_custom_object.assert_not_called()
+
+    def test_create_workload_normal_image_does_not_write_restore_marker(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "image-id", "uid": "image-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="image-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11"),
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={},
+            labels={"opensandbox.io/id": "image-id"},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        assert "restoreFromSnapshot" not in body["spec"]
+        assert "opensandbox.io/snapshot-id" not in body["metadata"]["labels"]
+
+    def test_create_workload_restore_rejects_pool_mode(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+
+        with pytest.raises(ValueError, match="restoreFromSnapshot.*poolRef"):
+            provider.create_workload(
+                sandbox_id="restore-id",
+                namespace="test-ns",
+                image_spec=ImageSpec(uri="osb-vm-snap/snap-vm-001"),
+                entrypoint=["/bin/sh"],
+                env={},
+                resource_limits={},
+                labels={},
+                expires_at=None,
+                execd_image="execd:latest",
+                extensions={"poolRef": "warm-pool"},
+                restore_from_snapshot="snap-vm-001",
+            )
+
+    def test_create_workload_restore_rejects_volumes_and_sidecar(self, mock_k8s_client):
+        from opensandbox_server.api.schema import Volume, PVC
+
+        provider = BatchSandboxProvider(mock_k8s_client)
+        volume = Volume(
+            name="data-volume",
+            pvc=PVC(claim_name="data-pvc"),
+            mount_path="/mnt/data",
+        )
+
+        with pytest.raises(ValueError, match="restoreFromSnapshot.*volumes"):
+            provider.create_workload(
+                sandbox_id="restore-id",
+                namespace="test-ns",
+                image_spec=ImageSpec(uri="osb-vm-snap/snap-vm-001"),
+                entrypoint=["/bin/sh"],
+                env={},
+                resource_limits={},
+                labels={},
+                expires_at=None,
+                execd_image="execd:latest",
+                volumes=[volume],
+                restore_from_snapshot="snap-vm-001",
+            )
+
+        with pytest.raises(ValueError, match="restoreFromSnapshot.*sidecar"):
+            provider.create_workload(
+                sandbox_id="restore-id",
+                namespace="test-ns",
+                image_spec=ImageSpec(uri="osb-vm-snap/snap-vm-001"),
+                entrypoint=["/bin/sh"],
+                env={},
+                resource_limits={},
+                labels={},
+                expires_at=None,
+                execd_image="execd:latest",
+                network_policy=NetworkPolicy(egress=[]),
+                egress_image="egress:latest",
+                restore_from_snapshot="snap-vm-001",
+            )
 
     def test_create_workload_pool_mode_rejects_volumes(self, mock_k8s_client):
         """
