@@ -40,18 +40,28 @@ type VirtualFile struct {
 }
 
 // ArchiveRepoContext packs the required subset of a repository into a gzip-compressed
-// tar archive for upload into the in-cluster BuildKit pod. Before archiving, it honors
-// each selected component's Dockerfile-specific `.dockerignore` (or context/repo
-// `.dockerignore`) so ignored local files (such as `.env` files, credentials, or test
-// fixtures) never leave the workstation.
+// tar archive in memory. Callers streaming directly into pods/exec should prefer
+// WriteRepoContextTarGz to avoid buffering the full archive in RAM.
 func ArchiveRepoContext(repoDir string, kind RepoKind, components []ComponentSpec, extraFiles []VirtualFile) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := WriteRepoContextTarGz(&buf, repoDir, kind, components, extraFiles); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// WriteRepoContextTarGz streams the required subset of a repository as a gzip-compressed
+// tar archive into w. Before archiving, it honors each selected component's
+// Dockerfile-specific `.dockerignore` (or context/repo `.dockerignore`) so ignored
+// local files (such as `.env` files, credentials, or test fixtures) never leave the workstation.
+func WriteRepoContextTarGz(w io.Writer, repoDir string, kind RepoKind, components []ComponentSpec, extraFiles []VirtualFile) error {
 	absRoot, err := filepath.Abs(repoDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolve repo dir %q: %w", repoDir, err)
+		return fmt.Errorf("resolve repo dir %q: %w", repoDir, err)
 	}
 	st, err := os.Stat(absRoot)
 	if err != nil || !st.IsDir() {
-		return nil, fmt.Errorf("repo dir %q does not exist or is not a directory", repoDir)
+		return fmt.Errorf("repo dir %q does not exist or is not a directory", repoDir)
 	}
 
 	var repoComps []ComponentSpec
@@ -62,13 +72,12 @@ func ArchiveRepoContext(repoDir string, kind RepoKind, components []ComponentSpe
 	}
 	matchers, err := buildComponentIgnoreMatchers(absRoot, repoComps)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	roots := repoIncludeRoots(kind, repoComps)
 
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
+	gz := gzip.NewWriter(w)
 	tw := tar.NewWriter(gz)
 
 	written := make(map[string]bool)
@@ -196,19 +205,20 @@ func ArchiveRepoContext(repoDir string, kind RepoKind, components []ComponentSpe
 		if err := writePath(r); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
-			return nil, fmt.Errorf("archive %s/%s: %w", kind, r, err)
+			return fmt.Errorf("archive %s/%s: %w", kind, r, err)
 		}
 	}
 
-	sort.Slice(extraFiles, func(i, j int) bool {
-		return extraFiles[i].ArchivePath < extraFiles[j].ArchivePath
+	sortedExtra := append([]VirtualFile(nil), extraFiles...)
+	sort.Slice(sortedExtra, func(i, j int) bool {
+		return sortedExtra[i].ArchivePath < sortedExtra[j].ArchivePath
 	})
-	for _, ef := range extraFiles {
+	for _, ef := range sortedExtra {
 		name := filepath.ToSlash(strings.TrimLeft(ef.ArchivePath, "/"))
 		if err := ensureParentDirs(name); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
-			return nil, fmt.Errorf("write virtual dir for %s: %w", name, err)
+			return fmt.Errorf("write virtual dir for %s: %w", name, err)
 		}
 		mode := ef.Mode
 		if mode == 0 {
@@ -223,23 +233,23 @@ func ArchiveRepoContext(repoDir string, kind RepoKind, components []ComponentSpe
 		if err := tw.WriteHeader(hdr); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
-			return nil, fmt.Errorf("write virtual file %s header: %w", name, err)
+			return fmt.Errorf("write virtual file %s header: %w", name, err)
 		}
 		if _, err := tw.Write(ef.Data); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
-			return nil, fmt.Errorf("write virtual file %s data: %w", name, err)
+			return fmt.Errorf("write virtual file %s data: %w", name, err)
 		}
 	}
 
 	if err := tw.Close(); err != nil {
 		_ = gz.Close()
-		return nil, fmt.Errorf("close tar writer: %w", err)
+		return fmt.Errorf("close tar writer: %w", err)
 	}
 	if err := gz.Close(); err != nil {
-		return nil, fmt.Errorf("close gzip writer: %w", err)
+		return fmt.Errorf("close gzip writer: %w", err)
 	}
-	return buf.Bytes(), nil
+	return nil
 }
 
 type dockerIgnoreRule struct {

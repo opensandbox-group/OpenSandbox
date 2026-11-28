@@ -43,7 +43,7 @@ type App struct {
 	Suites              *suite.Registry
 	Provisioners        *provisioner.Registry
 	Logger              *slog.Logger
-	NewRemoteRunner     func(kubeconfig string) (runner.RemoteRunner, *runner.KubeClients, error)
+	NewRemoteRunner     func(kubeconfig, kubeContext string) (runner.RemoteRunner, *runner.KubeClients, error)
 	NewCollectorClients func() (*collector.Clients, error)
 }
 
@@ -53,8 +53,8 @@ func NewDefaultApp() *App {
 		Suites:       suite.DefaultRegistry(),
 		Provisioners: provisioner.DefaultRegistry(),
 		Logger:       log,
-		NewRemoteRunner: func(kubeconfig string) (runner.RemoteRunner, *runner.KubeClients, error) {
-			kc, err := runner.LoadKubeClients(kubeconfig)
+		NewRemoteRunner: func(kubeconfig, kubeContext string) (runner.RemoteRunner, *runner.KubeClients, error) {
+			kc, err := runner.LoadKubeClientsWithContext(kubeconfig, kubeContext)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -95,7 +95,7 @@ func (a *App) RootCmd() *cobra.Command {
 }
 
 func (a *App) newPreflightCmd() *cobra.Command {
-	var kubeconfig, profilePath string
+	var kubeconfig, kubeContext, profilePath string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "preflight",
@@ -109,15 +109,16 @@ func (a *App) newPreflightCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			kc, err := runner.LoadKubeClients(kubeconfig)
+			kc, err := runner.LoadKubeClientsWithContext(kubeconfig, kubeContext)
 			if err != nil {
 				return err
 			}
 			env, err := prov.Preflight(cmd.Context(), prof, provisioner.Options{
-				Kubeconfig: kubeconfig,
-				Client:     kc.Clientset,
-				RestConfig: kc.RestConfig,
-				Logger:     a.Logger,
+				Kubeconfig:  kubeconfig,
+				KubeContext: kubeContext,
+				Client:      kc.Clientset,
+				RestConfig:  kc.RestConfig,
+				Logger:      a.Logger,
 			})
 			if err != nil {
 				return err
@@ -126,6 +127,7 @@ func (a *App) newPreflightCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
 	cmd.Flags().StringVar(&profilePath, "profile", "", "Path to BenchmarkProfile YAML (defaults to embedded reference profile)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print EnvironmentFingerprint as JSON")
 	return cmd
@@ -137,7 +139,7 @@ func (a *App) newEnvCmd() *cobra.Command {
 		Short: "Provision or tear down the benchmark stack",
 	}
 
-	var upKubeconfig, upProfile string
+	var upKubeconfig, upContext, upProfile string
 	var prepareNodes bool
 	upCmd := &cobra.Command{
 		Use:   "up",
@@ -151,12 +153,13 @@ func (a *App) newEnvCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			kc, err := runner.LoadKubeClients(upKubeconfig)
+			kc, err := runner.LoadKubeClientsWithContext(upKubeconfig, upContext)
 			if err != nil {
 				return err
 			}
 			return prov.Up(cmd.Context(), prof, provisioner.Options{
 				Kubeconfig:   upKubeconfig,
+				KubeContext:  upContext,
 				PrepareNodes: prepareNodes,
 				Client:       kc.Clientset,
 				RestConfig:   kc.RestConfig,
@@ -165,10 +168,11 @@ func (a *App) newEnvCmd() *cobra.Command {
 		},
 	}
 	upCmd.Flags().StringVar(&upKubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	upCmd.Flags().StringVar(&upContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
 	upCmd.Flags().StringVar(&upProfile, "profile", "", "Path to BenchmarkProfile YAML")
 	upCmd.Flags().BoolVar(&prepareNodes, "prepare-nodes", false, "Opt-in host node preparation (XFS reflink StateRoot / modprobe ublk_drv)")
 
-	var downKubeconfig, downProfile string
+	var downKubeconfig, downContext, downProfile string
 	downCmd := &cobra.Command{
 		Use:   "down",
 		Short: "Tear down benchmark-provisioned resources and run post-teardown leak check",
@@ -181,15 +185,16 @@ func (a *App) newEnvCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			kc, err := runner.LoadKubeClients(downKubeconfig)
+			kc, err := runner.LoadKubeClientsWithContext(downKubeconfig, downContext)
 			if err != nil {
 				return err
 			}
 			audit, err := prov.Down(cmd.Context(), prof, provisioner.Options{
-				Kubeconfig: downKubeconfig,
-				Client:     kc.Clientset,
-				RestConfig: kc.RestConfig,
-				Logger:     a.Logger,
+				Kubeconfig:  downKubeconfig,
+				KubeContext: downContext,
+				Client:      kc.Clientset,
+				RestConfig:  kc.RestConfig,
+				Logger:      a.Logger,
 			})
 			if audit != nil {
 				renderLeakAuditSummary(cmd.OutOrStdout(), audit)
@@ -204,6 +209,7 @@ func (a *App) newEnvCmd() *cobra.Command {
 		},
 	}
 	downCmd.Flags().StringVar(&downKubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	downCmd.Flags().StringVar(&downContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
 	downCmd.Flags().StringVar(&downProfile, "profile", "", "Path to BenchmarkProfile YAML")
 
 	envCmd.AddCommand(upCmd, downCmd)
@@ -211,7 +217,7 @@ func (a *App) newEnvCmd() *cobra.Command {
 }
 
 func (a *App) newRunCmd() *cobra.Command {
-	var kubeconfig, profilePath, suitesFlag, outputDir string
+	var kubeconfig, kubeContext, profilePath, suitesFlag, outputDir string
 	var workerBinary, moduleDir, serverDomain, apiKey, runID string
 	var provision, teardown, keepRunner, allowDegradedTelemetry bool
 	var cycles int
@@ -241,7 +247,7 @@ func (a *App) newRunCmd() *cobra.Command {
 				suiteNames = append(suiteNames, s.Name())
 			}
 
-			rem, kc, err := a.NewRemoteRunner(kubeconfig)
+			rem, kc, err := a.NewRemoteRunner(kubeconfig, kubeContext)
 			if err != nil {
 				return err
 			}
@@ -252,8 +258,9 @@ func (a *App) newRunCmd() *cobra.Command {
 					return err
 				}
 				provOpts := provisioner.Options{
-					Kubeconfig: kubeconfig,
-					Logger:     a.Logger,
+					Kubeconfig:  kubeconfig,
+					KubeContext: kubeContext,
+					Logger:      a.Logger,
 				}
 				if kc != nil {
 					provOpts.Client = kc.Clientset
@@ -406,6 +413,7 @@ func (a *App) newRunCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
 	cmd.Flags().StringVar(&profilePath, "profile", "", "Path to BenchmarkProfile YAML")
 	cmd.Flags().StringVar(&suitesFlag, "suite", "all", "Comma-separated suite names or 'all'")
 	cmd.Flags().StringVar(&outputDir, "output", "", "Output directory for run bundle (report.json, summary.md, traces/)")

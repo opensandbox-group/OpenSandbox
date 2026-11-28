@@ -36,26 +36,41 @@ type KubeClients struct {
 	Clientset  kubernetes.Interface
 }
 
-// LoadKubeClients builds a Kubernetes client from kubeconfig (or in-cluster config when empty).
-func LoadKubeClients(kubeconfig string) (*KubeClients, error) {
-	var (
-		cfg *rest.Config
-		err error
-	)
-	if kubeconfig != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
-	} else if envKC := os.Getenv("KUBECONFIG"); envKC != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", envKC)
-	} else {
-		cfg, err = rest.InClusterConfig()
-		if err != nil {
-			home, _ := os.UserHomeDir()
-			defaultKC := filepath.Join(home, ".kube", "config")
-			cfg, err = clientcmd.BuildConfigFromFlags("", defaultKC)
+// LoadRestConfig builds a Kubernetes rest.Config from kubeconfig (with optional
+// context override) or falls back to in-cluster config when no kubeconfig,
+// context, or KUBECONFIG env var is set.
+func LoadRestConfig(kubeconfig, kubeContext string) (*rest.Config, error) {
+	if kubeconfig == "" && kubeContext == "" && os.Getenv("KUBECONFIG") == "" {
+		if cfg, err := rest.InClusterConfig(); err == nil {
+			return cfg, nil
 		}
 	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if kubeconfig != "" {
+		loadingRules.ExplicitPath = kubeconfig
+	}
+	overrides := &clientcmd.ConfigOverrides{}
+	if kubeContext != "" {
+		overrides.CurrentContext = kubeContext
+	}
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	return cfg, nil
+}
+
+// LoadKubeClients builds a Kubernetes client from kubeconfig (or in-cluster config when empty).
+func LoadKubeClients(kubeconfig string) (*KubeClients, error) {
+	return LoadKubeClientsWithContext(kubeconfig, "")
+}
+
+// LoadKubeClientsWithContext builds a Kubernetes client from kubeconfig with an
+// optional kubeconfig context override.
+func LoadKubeClientsWithContext(kubeconfig, kubeContext string) (*KubeClients, error) {
+	cfg, err := LoadRestConfig(kubeconfig, kubeContext)
+	if err != nil {
+		return nil, err
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

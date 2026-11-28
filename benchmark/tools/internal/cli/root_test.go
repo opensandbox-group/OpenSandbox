@@ -256,3 +256,36 @@ func TestCLIBuildList(t *testing.T) {
 	require.Contains(t, got, "opensandbox-registry-vpc.ap-southeast-1.cr.aliyuncs.com/opensandbox/server:rc5-test")
 	require.Contains(t, got, "opensandbox-registry-vpc.ap-southeast-1.cr.aliyuncs.com/opensandbox/fsb-firecracker-runtime:rc5-test")
 }
+
+func TestCLIContextAndBuildFlagsRegistered(t *testing.T) {
+	root := NewRootCmd()
+	for _, path := range [][]string{
+		{"build"},
+		{"preflight"},
+		{"env", "up"},
+		{"env", "down"},
+		{"run"},
+	} {
+		cmd, _, err := root.Find(path)
+		require.NoError(t, err, "find %v", path)
+		require.NotNil(t, cmd.Flags().Lookup("kubeconfig"), "%v missing --kubeconfig", path)
+		require.NotNil(t, cmd.Flags().Lookup("context"), "%v missing --context", path)
+	}
+
+	buildCmd, _, err := root.Find([]string{"build"})
+	require.NoError(t, err)
+	require.NotNil(t, buildCmd.Flags().Lookup("toleration"))
+	require.NotNil(t, buildCmd.Flags().Lookup("image-pull-secret"))
+	require.NotNil(t, buildCmd.Flags().Lookup("base-values"))
+
+	cmd := NewRootCmd()
+	cmd.SetArgs([]string{
+		"build",
+		"--components", "server",
+		"--opensandbox-dir", t.TempDir(),
+		"--toleration", "bad=val:InvalidEffect",
+	})
+	err = cmd.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid --toleration")
+}

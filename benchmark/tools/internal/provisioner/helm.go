@@ -394,6 +394,9 @@ func (p *OverlayBDProvisioner) installHelmStack(ctx context.Context, rc *resolve
 	if opts.Kubeconfig != "" {
 		args = append(args, "--kubeconfig", opts.Kubeconfig)
 	}
+	if opts.KubeContext != "" {
+		args = append(args, "--kube-context", opts.KubeContext)
+	}
 
 	rc.logger.Info("installing OpenSandbox + fast-sandbox Helm stack", "release", p.helmReleaseName(), "chart", chartPath, "namespace", systemNS)
 	if _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {
@@ -410,6 +413,9 @@ func (p *OverlayBDProvisioner) uninstallHelmStack(ctx context.Context, rc *resol
 	}
 	if opts.Kubeconfig != "" {
 		args = append(args, "--kubeconfig", opts.Kubeconfig)
+	}
+	if opts.KubeContext != "" {
+		args = append(args, "--kube-context", opts.KubeContext)
 	}
 	rc.logger.Info("uninstalling Helm release", "release", p.helmReleaseName(), "namespace", systemNS)
 	if _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {

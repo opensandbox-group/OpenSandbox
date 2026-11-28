@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -204,7 +203,7 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	restCfg := opts.RestConfig
 	needRestCfg := restCfg == nil && (kube == nil || dyn == nil || execer == nil)
 	if needRestCfg {
-		cfg, err := loadRestConfig(opts.Kubeconfig)
+		cfg, err := loadRestConfig(opts.Kubeconfig, opts.KubeContext)
 		if err == nil {
 			restCfg = cfg
 		} else if kube == nil {
@@ -249,19 +248,21 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	}, nil
 }
 
-func loadRestConfig(kubeconfig string) (*rest.Config, error) {
+func loadRestConfig(kubeconfig, kubeContext string) (*rest.Config, error) {
+	if kubeconfig == "" && kubeContext == "" && os.Getenv("KUBECONFIG") == "" {
+		if cfg, err := rest.InClusterConfig(); err == nil {
+			return cfg, nil
+		}
+	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfig != "" {
-		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+		loadingRules.ExplicitPath = kubeconfig
 	}
-	if envKC := os.Getenv("KUBECONFIG"); envKC != "" {
-		return clientcmd.BuildConfigFromFlags("", envKC)
+	overrides := &clientcmd.ConfigOverrides{}
+	if kubeContext != "" {
+		overrides.CurrentContext = kubeContext
 	}
-	cfg, err := rest.InClusterConfig()
-	if err == nil {
-		return cfg, nil
-	}
-	home, _ := os.UserHomeDir()
-	return clientcmd.BuildConfigFromFlags("", filepath.Join(home, ".kube", "config"))
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
 }
 
 func (p *OverlayBDProvisioner) pollInterval() time.Duration {

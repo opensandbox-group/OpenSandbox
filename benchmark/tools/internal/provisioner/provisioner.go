@@ -35,6 +35,7 @@ const RunnerServiceAccountName = "opensandbox-bench-runner"
 
 type Options struct {
 	Kubeconfig   string
+	KubeContext  string
 	PrepareNodes bool
 	Client       kubernetes.Interface
 	RestConfig   *rest.Config
