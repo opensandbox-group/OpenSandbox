@@ -520,7 +520,7 @@ func shouldSkipContextPath(slashRel string, isDir bool) bool {
 	parts := strings.Split(slashRel, "/")
 	for _, p := range parts {
 		switch p {
-		case ".git", ".fast-sandbox", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".idea", ".vscode":
+		case ".git", ".fast-sandbox", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".idea", ".vscode", "vendor":
 			return true
 		}
 	}

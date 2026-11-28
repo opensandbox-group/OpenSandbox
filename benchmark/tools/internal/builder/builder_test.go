@@ -994,3 +994,242 @@ func TestBuildKitRunner_Stage2DoesNotCancelSiblingsAndReturnsPartialManifest(t *
 	require.Equal(t, "server", manifest.Images[0].Component)
 	require.Equal(t, "ingress", manifest.Images[1].Component)
 }
+
+func TestBuildKitRunner_CacheMemoryAndMutualExclusion(t *testing.T) {
+	cs := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opensandbox-bench-run"}})
+	bk := &BuildKitRunner{Clientset: cs, Execer: &fakeBuildExecer{}}
+
+	// Mutual exclusion fails before touching the cluster.
+	_, err := bk.Run(context.Background(), Options{
+		Namespace:      "opensandbox-bench-run",
+		Components:     []string{"server"},
+		OpenSandboxDir: t.TempDir(),
+		CacheMemory:    true,
+		CacheHostPath:  "/dev/shm/buildkit",
+		NoPush:         true,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--cache-memory")
+	require.Contains(t, err.Error(), "--cache-host-path")
+	require.Contains(t, err.Error(), "mutually exclusive")
+
+	// CacheMemory backs /var/lib/buildkit with EmptyDir{Medium: Memory}.
+	require.NoError(t, bk.createBuildKitPod(context.Background(), Options{
+		Namespace:     "opensandbox-bench-run",
+		BuildKitImage: DefaultBuildKitImage,
+		CacheMemory:   true,
+	}, "bk-mem-test", ""))
+
+	pod, err := cs.CoreV1().Pods("opensandbox-bench-run").Get(context.Background(), "bk-mem-test", metav1.GetOptions{})
+	require.NoError(t, err)
+	var stateVol *corev1.Volume
+	for i := range pod.Spec.Volumes {
+		if pod.Spec.Volumes[i].Name == "buildkit-state" {
+			stateVol = &pod.Spec.Volumes[i]
+			break
+		}
+	}
+	require.NotNil(t, stateVol)
+	require.NotNil(t, stateVol.EmptyDir)
+	require.Equal(t, corev1.StorageMediumMemory, stateVol.EmptyDir.Medium)
+	require.Nil(t, stateVol.HostPath)
+}
+
+func TestBuildKitRunner_EvictionDiagnosticOnBuildFailure(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opensandbox-bench-run"}},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "bk-evicted", Namespace: "opensandbox-bench-run"},
+			Status: corev1.PodStatus{
+				Phase:   corev1.PodFailed,
+				Reason:  "Evicted",
+				Message: "The node was low on resource: ephemeral-storage. Container buildkitd was using 18Gi.",
+			},
+		},
+	)
+	execer := &verifyingStreamExecer{
+		failComps: map[string]error{
+			"server": fmt.Errorf("error executing command in container: EOF"),
+		},
+	}
+	bk := &BuildKitRunner{Clientset: cs, Execer: execer}
+
+	comp, err := ResolveComponents([]string{"server"}, "")
+	require.NoError(t, err)
+
+	_, err = bk.buildComponent(context.Background(), Options{
+		Namespace:  "opensandbox-bench-run",
+		Registry:   "127.0.0.1:5000",
+		RepoPrefix: DefaultRepoPrefix,
+		Tag:        "evict-test",
+		Platform:   DefaultPlatform,
+		PlainHTTP:  true,
+	}, "bk-evicted", comp[0], "", "abc123", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Evicted")
+	require.Contains(t, err.Error(), "ephemeral-storage")
+	require.Contains(t, err.Error(), "--cache-memory")
+	require.Contains(t, err.Error(), "--cache-host-path /dev/shm/")
+}
+
+func TestArchiveRepoContext_ExcludesVendorDirectory(t *testing.T) {
+	osbDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(osbDir, "components/execd/vendor/example.com/pkg"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(osbDir, "components/internal"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "components/execd/Dockerfile"), []byte("FROM golang:1.24\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "components/execd/go.mod"), []byte("module example.com/execd\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "components/execd/main.go"), []byte("package main\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "components/execd/vendor/modules.txt"), []byte("# stale vendor\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "components/execd/vendor/example.com/pkg/pkg.go"), []byte("package pkg\n"), 0o644))
+
+	comps, err := ResolveComponents([]string{"execd"}, "")
+	require.NoError(t, err)
+	tarGz, err := ArchiveRepoContext(osbDir, RepoOpenSandbox, comps, nil)
+	require.NoError(t, err)
+
+	gzr, err := gzip.NewReader(bytes.NewReader(tarGz))
+	require.NoError(t, err)
+	defer gzr.Close()
+	tr := tar.NewReader(gzr)
+
+	entries := make(map[string]bool)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		if hdr.Typeflag == tar.TypeReg {
+			entries[hdr.Name] = true
+		}
+	}
+
+	require.True(t, entries["components/execd/Dockerfile"])
+	require.True(t, entries["components/execd/go.mod"])
+	require.True(t, entries["components/execd/main.go"])
+	require.False(t, entries["components/execd/vendor/modules.txt"], "stale vendor/ must be excluded from uploaded context")
+	require.False(t, entries["components/execd/vendor/example.com/pkg/pkg.go"], "stale vendor/ must be excluded from uploaded context")
+}
+
+func TestBuildKitRunner_DeletesPodAndSecretOnContextCancellation(t *testing.T) {
+	osbDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(osbDir, "server"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(osbDir, "server/Dockerfile"), []byte("FROM python:3.10-slim\n"), 0o644))
+
+	dockerCfg, err := json.Marshal(map[string]any{
+		"auths": map[string]any{
+			"acr.example.com": map[string]any{"auth": "dGVzdDp0ZXN0"},
+		},
+	})
+	require.NoError(t, err)
+
+	cs := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opensandbox-system"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opensandbox-bench-run"}},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: DefaultRegistrySecretName, Namespace: "opensandbox-system"},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: dockerCfg},
+		},
+	)
+
+	var (
+		delMu          sync.Mutex
+		podDelOpts     *metav1.DeleteOptions
+		secretDelOpts  *metav1.DeleteOptions
+	)
+	cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if da, ok := action.(k8stesting.DeleteAction); ok {
+			opts := da.GetDeleteOptions()
+			delMu.Lock()
+			podDelOpts = &opts
+			delMu.Unlock()
+		}
+		return false, nil, nil
+	})
+	cs.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if da, ok := action.(k8stesting.DeleteAction); ok {
+			opts := da.GetDeleteOptions()
+			delMu.Lock()
+			secretDelOpts = &opts
+			delMu.Unlock()
+		}
+		return false, nil, nil
+	})
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-ticker.C:
+				pods, err := cs.CoreV1().Pods("opensandbox-bench-run").List(context.Background(), metav1.ListOptions{})
+				if err != nil {
+					continue
+				}
+				for i := range pods.Items {
+					p := &pods.Items[i]
+					if p.Status.Phase != corev1.PodRunning {
+						p.Status.Phase = corev1.PodRunning
+						_, _ = cs.CoreV1().Pods("opensandbox-bench-run").UpdateStatus(context.Background(), p, metav1.UpdateOptions{})
+					}
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	execer := &verifyingStreamExecer{compDelay: 5 * time.Second}
+	go func() {
+		// Wait until buildctl starts, then cancel ctx to simulate SIGINT/SIGTERM.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			execer.mu.Lock()
+			started := len(execer.startedComps) > 0
+			execer.mu.Unlock()
+			if started {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	bk := &BuildKitRunner{
+		Clientset:    cs,
+		Execer:       execer,
+		PollInterval: 10 * time.Millisecond,
+		ReadyTimeout: 3 * time.Second,
+	}
+	_, err = bk.Run(ctx, Options{
+		Namespace:      "opensandbox-bench-run",
+		Tag:            "cancel-v1",
+		Components:     []string{"server"},
+		OpenSandboxDir: osbDir,
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Both BuildKit pod and mirrored registry secret must be deleted despite ctx cancellation.
+	pods, err := cs.CoreV1().Pods("opensandbox-bench-run").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, pods.Items)
+	secrets, err := cs.CoreV1().Secrets("opensandbox-bench-run").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Empty(t, secrets.Items)
+
+	delMu.Lock()
+	defer delMu.Unlock()
+	require.NotNil(t, podDelOpts)
+	require.NotNil(t, podDelOpts.PropagationPolicy)
+	require.Equal(t, metav1.DeletePropagationBackground, *podDelOpts.PropagationPolicy)
+	require.NotNil(t, secretDelOpts)
+	require.NotNil(t, secretDelOpts.PropagationPolicy)
+	require.Equal(t, metav1.DeletePropagationBackground, *secretDelOpts.PropagationPolicy)
+}

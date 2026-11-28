@@ -277,6 +277,7 @@ func TestCLIContextAndBuildFlagsRegistered(t *testing.T) {
 	require.NotNil(t, buildCmd.Flags().Lookup("toleration"))
 	require.NotNil(t, buildCmd.Flags().Lookup("image-pull-secret"))
 	require.NotNil(t, buildCmd.Flags().Lookup("base-values"))
+	require.NotNil(t, buildCmd.Flags().Lookup("cache-memory"))
 
 	cmd := NewRootCmd()
 	cmd.SetArgs([]string{
@@ -288,4 +289,16 @@ func TestCLIContextAndBuildFlagsRegistered(t *testing.T) {
 	err = cmd.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid --toleration")
+
+	cmd2 := NewRootCmd()
+	cmd2.SetArgs([]string{
+		"build",
+		"--components", "server",
+		"--opensandbox-dir", t.TempDir(),
+		"--cache-memory",
+		"--cache-host-path", "/dev/shm/buildkit",
+	})
+	err = cmd2.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "mutually exclusive")
 }

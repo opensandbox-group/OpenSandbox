@@ -15,11 +15,14 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -48,6 +51,7 @@ func (a *App) newBuildCmd() *cobra.Command {
 		registrySecretNS string
 		buildkitImage    string
 		cacheHostPath    string
+		cacheMemory      bool
 		ociToolsImage    string
 		goProxy          string
 		pipIndexURL      string
@@ -135,6 +139,10 @@ Prerequisites:
 				fsbDir = detectFastSandboxRepoDir(osbDir)
 			}
 
+			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
+				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
+			}
+
 			tolerations := make([]corev1.Toleration, 0, len(tolerationSpecs))
 			for _, spec := range tolerationSpecs {
 				tol, err := builder.ParseToleration(spec)
@@ -163,6 +171,7 @@ Prerequisites:
 				RegistrySecretNamespace: registrySecretNS,
 				BuildKitImage:           buildkitImage,
 				CacheHostPath:           cacheHostPath,
+				CacheMemory:             cacheMemory,
 				OCIToolsImageOverride:   ociToolsImage,
 				GoProxy:                 goProxy,
 				PipIndexURL:             pipIndexURL,
@@ -176,7 +185,14 @@ Prerequisites:
 				opts.ProgressWriter = cmd.ErrOrStderr()
 			}
 
-			manifest, runErr := bk.Run(cmd.Context(), opts)
+			parentCtx := cmd.Context()
+			if parentCtx == nil {
+				parentCtx = context.Background()
+			}
+			runCtx, stopSignals := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
+			defer stopSignals()
+
+			manifest, runErr := bk.Run(runCtx, opts)
 			if manifest != nil && len(manifest.Images) > 0 && writeManifest != "" {
 				if err := writeBuildManifestFile(writeManifest, manifest); err != nil {
 					if runErr == nil {
@@ -251,6 +267,7 @@ Prerequisites:
 	cmd.Flags().StringVar(&registrySecretNS, "registry-secret-namespace", "", "Namespace of --registry-secret (auto-searches build namespace, opensandbox-system, opensandbox-dataplane, default)")
 	cmd.Flags().StringVar(&buildkitImage, "buildkit-image", builder.DefaultBuildKitImage, "BuildKit container image run inside the cluster")
 	cmd.Flags().StringVar(&cacheHostPath, "cache-host-path", "", "Optional node hostPath mounted at /var/lib/buildkit for cross-run BuildKit layer cache")
+	cmd.Flags().BoolVar(&cacheMemory, "cache-memory", false, "Back /var/lib/buildkit with an in-memory EmptyDir (tmpfs) to avoid node DiskPressure evictions (mutually exclusive with --cache-host-path)")
 	cmd.Flags().StringVar(&ociToolsImage, "oci-tools-image", "", "Optional pre-built oci-tools image ref (skips building oci-tools)")
 	cmd.Flags().StringVar(&goProxy, "go-proxy", "", "Optional GOPROXY build arg forwarded to Go builds")
 	cmd.Flags().StringVar(&pipIndexURL, "pip-index-url", "", "Optional PIP_INDEX_URL build arg forwarded to egress build")

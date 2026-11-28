@@ -61,6 +61,7 @@ type Options struct {
 	RegistrySecretNamespace string
 	BuildKitImage           string
 	CacheHostPath           string
+	CacheMemory             bool
 	OCIToolsImageOverride   string
 	GoProxy                 string
 	PipIndexURL             string
@@ -232,6 +233,9 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 	if opts.Platform != DefaultPlatform {
 		return nil, fmt.Errorf("opensandbox-bench build only supports --platform %s (BuildKit pod schedules on kubernetes.io/arch=amd64 nodes; got %q)", DefaultPlatform, opts.Platform)
 	}
+	if opts.CacheMemory && strings.TrimSpace(opts.CacheHostPath) != "" {
+		return nil, fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
+	}
 
 	needsOSB, needsFSB := false, false
 	for _, c := range plan {
@@ -328,12 +332,22 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		defer func() {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if delErr := b.Clientset.CoreV1().Pods(opts.Namespace).Delete(cleanCtx, podName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-				b.logger().Warn("failed to delete temporary buildkit pod", "pod", podName, "error", delErr)
+			propagation := metav1.DeletePropagationBackground
+			delOpts := metav1.DeleteOptions{PropagationPolicy: &propagation}
+			if delErr := b.Clientset.CoreV1().Pods(opts.Namespace).Delete(cleanCtx, podName, delOpts); delErr != nil {
+				if !apierrors.IsNotFound(delErr) {
+					b.logger().Warn("failed to delete temporary buildkit pod", "namespace", opts.Namespace, "pod", podName, "error", delErr)
+				}
+			} else {
+				b.logger().Info("deleted temporary buildkit pod", "namespace", opts.Namespace, "pod", podName)
 			}
 			if cleanupSecretName != "" {
-				if delErr := b.Clientset.CoreV1().Secrets(opts.Namespace).Delete(cleanCtx, cleanupSecretName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-					b.logger().Warn("failed to delete mirrored registry secret", "secret", cleanupSecretName, "error", delErr)
+				if delErr := b.Clientset.CoreV1().Secrets(opts.Namespace).Delete(cleanCtx, cleanupSecretName, delOpts); delErr != nil {
+					if !apierrors.IsNotFound(delErr) {
+						b.logger().Warn("failed to delete mirrored registry secret", "namespace", opts.Namespace, "secret", cleanupSecretName, "error", delErr)
+					}
+				} else {
+					b.logger().Info("deleted mirrored registry secret", "namespace", opts.Namespace, "secret", cleanupSecretName)
 				}
 			}
 		}()
@@ -572,7 +586,13 @@ func (b *BuildKitRunner) createBuildKitPod(ctx context.Context, opts Options, po
 	stateVol := corev1.VolumeSource{
 		EmptyDir: &corev1.EmptyDirVolumeSource{},
 	}
-	if strings.TrimSpace(opts.CacheHostPath) != "" {
+	if opts.CacheMemory {
+		stateVol = corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{
+				Medium: corev1.StorageMediumMemory,
+			},
+		}
+	} else if strings.TrimSpace(opts.CacheHostPath) != "" {
 		hpType := corev1.HostPathDirectoryOrCreate
 		stateVol = corev1.VolumeSource{
 			HostPath: &corev1.HostPathVolumeSource{
@@ -724,6 +744,9 @@ func (b *BuildKitRunner) waitBuildKitReady(ctx context.Context, ns, podName stri
 			b.logger().Warn("transient error polling buildkit pod status; retrying", "pod", podName, "error", err)
 		} else {
 			if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+				if evictMsg := formatPodEvictionMessage(ns, podName, pod); evictMsg != "" {
+					return errors.New(evictMsg)
+				}
 				return fmt.Errorf("buildkit pod %s/%s exited prematurely (phase=%s)", ns, podName, pod.Status.Phase)
 			}
 			if pod.Status.Phase == corev1.PodRunning {
@@ -879,7 +902,14 @@ func (b *BuildKitRunner) buildComponent(ctx context.Context, opts Options, podNa
 		if len(tail) > 2000 {
 			tail = tail[len(tail)-2000:]
 		}
-		return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %w\n%s", c.Name, imageRef, err, strings.TrimSpace(tail))
+		tail = strings.TrimSpace(tail)
+		if evictMsg := b.checkPodEviction(opts.Namespace, podName); evictMsg != "" {
+			if tail != "" {
+				return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %s: %w\n%s", c.Name, imageRef, evictMsg, err, tail)
+			}
+			return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %s: %w", c.Name, imageRef, evictMsg, err)
+		}
+		return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %w\n%s", c.Name, imageRef, err, tail)
 	}
 	dur := time.Since(start)
 
@@ -895,6 +925,28 @@ func (b *BuildKitRunner) buildComponent(ctx context.Context, opts Options, podNa
 		DurationSeconds: dur.Seconds(),
 		Duration:        dur,
 	}, nil
+}
+
+func (b *BuildKitRunner) checkPodEviction(ns, podName string) string {
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pod, err := b.Clientset.CoreV1().Pods(ns).Get(checkCtx, podName, metav1.GetOptions{})
+	if err != nil || pod == nil {
+		return ""
+	}
+	return formatPodEvictionMessage(ns, podName, pod)
+}
+
+func formatPodEvictionMessage(ns, podName string, pod *corev1.Pod) string {
+	if pod == nil || !strings.EqualFold(pod.Status.Reason, "Evicted") {
+		return ""
+	}
+	msg := strings.TrimSpace(pod.Status.Message)
+	if msg == "" {
+		msg = "node resource pressure"
+	}
+	return fmt.Sprintf("BuildKit pod %s/%s was evicted (phase=%s, reason=%s: %s); retry with --cache-memory or --cache-host-path /dev/shm/buildkit",
+		ns, podName, pod.Status.Phase, pod.Status.Reason, msg)
 }
 
 func (b *BuildKitRunner) readMetadataDigest(ctx context.Context, ns, podName, metaFile string) string {
