@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -41,6 +42,9 @@ const (
 	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
 	DefaultMaxSandboxesPerPod = 1000
 )
+
+// SupportedRuntimes lists every runtime a BenchmarkProfile may declare; Validate rejects others.
+var SupportedRuntimes = []string{RuntimeFastSandboxOverlayBD}
 
 // BenchmarkProfile defines the full-stack environment, runtime configuration,
 // and workload suite parameters for an opensandbox-bench run.
@@ -444,6 +448,9 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 	if strings.TrimSpace(p.Metadata.Name) == "" {
 		errs = append(errs, errors.New("metadata.name must be non-empty"))
+	}
+	if !slices.Contains(SupportedRuntimes, p.Runtime) {
+		errs = append(errs, fmt.Errorf("unsupported runtime %q (supported: %s)", p.Runtime, strings.Join(SupportedRuntimes, ", ")))
 	}
 
 	if p.Environment.Tracing.DefaultSamplerArg < 0 || p.Environment.Tracing.DefaultSamplerArg > 1 {

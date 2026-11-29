@@ -47,14 +47,16 @@ type EvictCacheOptions struct {
 	// SkipRestartRuntimePods skips recreating firecracker-runtime pods after wiping
 	// $SR/overlaybd/cache (only for unit tests using fake clientsets without a DaemonSet controller).
 	SkipRestartRuntimePods bool
+	// SkipRewarm returns right after eviction without waiting for /v1/pool idle >= PoolLow.
+	SkipRewarm bool
 }
 
 // NodeIsolationState records the changes made by IsolateFastletNode so RestoreFastletNode can undo them cleanly.
 type NodeIsolationState struct {
-	NodeName       string
-	TaintAdded     bool
-	DeletedPods    []string
-	Namespace      string
+	NodeName    string
+	TaintAdded  bool
+	DeletedPods []string
+	Namespace   string
 }
 
 // ClusterOps provides benchmark-time cluster manipulation helpers (cache eviction,
@@ -180,7 +182,7 @@ done
 		}
 	}
 
-	if poolLow <= 0 {
+	if poolLow <= 0 || opts.SkipRewarm {
 		return nil
 	}
 

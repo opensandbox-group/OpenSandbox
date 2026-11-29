@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 )
@@ -33,22 +34,99 @@ import (
 // RunnerServiceAccountName is the ServiceAccount provisioned in benchNamespace for the Runner Pod.
 const RunnerServiceAccountName = "opensandbox-bench-runner"
 
+// Options configures provisioner calls.
 type Options struct {
 	Kubeconfig   string
 	KubeContext  string
 	PrepareNodes bool
-	Client       kubernetes.Interface
-	RestConfig   *rest.Config
-	Logger       *slog.Logger
+	// Only runs just the named `env up` steps, in definition order. Mutually exclusive with Skip.
+	Only []string
+	// Skip removes the named `env up` steps from the default selection.
+	Skip []string
+	// ValuesFiles lists Helm values YAML files merged on top of stack.helmValues; later files win.
+	ValuesFiles []string
+	// ShowSecrets disables the credential redaction Plan applies to the resolved Helm values.
+	ShowSecrets bool
+	// SkipAudit skips the post-teardown leak audit in Down.
+	SkipAudit bool
+	// LeakAuditBaseline is the pre-run counter snapshot `env audit` diffs against while the
+	// stack is running (captured by `worker leak-audit baseline`). Without one, `env audit`
+	// captures it immediately before measuring and reports the delta-based gates as not_evaluated.
+	LeakAuditBaseline *collector.LeakAuditBaseline
+	// LeakAuditGrace bounds how long `env audit` waits for CR finalizers before judging
+	// (defaults to collector.DefaultLeakAuditGracePeriod).
+	LeakAuditGrace time.Duration
+	Client         kubernetes.Interface
+	RestConfig     *rest.Config
+	Logger         *slog.Logger
+}
+
+// StepResult is the outcome of one named provisioning step.
+type StepResult struct {
+	Name       string   `json:"name"`
+	Status     string   `json:"status"` // passed | failed | skipped
+	DurationMS int64    `json:"duration_ms"`
+	Error      string   `json:"error,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"` // non-fatal problems a best-effort step reported
+}
+
+// StepPlan describes one `env up` step without touching the cluster.
+type StepPlan struct {
+	Name string `json:"name"`
+	// Enabled reports whether the step runs by default for this profile and flags.
+	Enabled bool `json:"enabled"`
+	// Selected reports whether the step runs in this invocation after applying Only/Skip.
+	Selected bool `json:"selected"`
+}
+
+// UpPlan is the dry-run view of `env up`.
+type UpPlan struct {
+	Profile     string            `json:"profile"`
+	Runtime     string            `json:"runtime"`
+	Namespaces  map[string]string `json:"namespaces"`
+	ChartPath   string            `json:"chart_path"`
+	ChartExists bool              `json:"chart_path_exists"`
+	// HelmValues is the fully resolved values; credential-like keys are redacted unless
+	// Options.ShowSecrets is set.
+	HelmValues map[string]any `json:"helm_values"`
+	Steps      []StepPlan     `json:"steps"`
+}
+
+// UpResult reports which `env up` steps ran.
+type UpResult struct {
+	Steps  []StepResult `json:"steps"`
+	Passed bool         `json:"passed"`
+}
+
+// DownResult reports which `env down` steps ran and the post-teardown leak audit.
+type DownResult struct {
+	Steps        []StepResult      `json:"steps"`
+	AuditSkipped bool              `json:"audit_skipped"`
+	LeakAudit    *report.LeakAudit `json:"leak_audit,omitempty"`
+	// Warnings aggregates every best-effort step's Warnings in step order.
+	Warnings []string `json:"warnings"`
+}
+
+// PreflightResult is the complete outcome of a cluster preflight check.
+type PreflightResult struct {
+	Passed      bool                           `json:"passed"`
+	Environment *report.EnvironmentFingerprint `json:"environment"`
+	Fatal       []string                       `json:"fatal,omitempty"`
+	Warnings    []string                       `json:"warnings,omitempty"`
 }
 
 // Provisioner abstracts runtime-specific cluster preflight, full-stack bring-up,
-// and teardown so Phase 2 runtimes (Native S3/DART, classic K8s, Docker) can plug in cleanly.
+// inspection, teardown, and leak auditing so Phase 2 runtimes (Native S3/DART,
+// classic K8s, Docker) can plug in cleanly.
 type Provisioner interface {
 	Name() string
-	Preflight(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.EnvironmentFingerprint, error)
-	Up(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) error
-	Down(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error)
+	Preflight(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*PreflightResult, error)
+	Plan(prof *profile.BenchmarkProfile, opts Options) (*UpPlan, error)
+	Up(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*UpResult, error)
+	Status(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*StackStatus, error)
+	WaitReady(ctx context.Context, prof *profile.BenchmarkProfile, opts Options, timeout time.Duration) (*StackStatus, error)
+	Audit(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error)
+	Down(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*DownResult, error)
 }
 
 type Registry struct {
