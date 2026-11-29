@@ -19,6 +19,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
+import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -73,24 +74,10 @@ class HealthAdapterTest {
     }
 
     @Test
-    fun `ping caps connect read and write timeouts at five seconds`() {
+    fun `default ping timeout is five seconds`() {
         provider = provider(stagedWarmup = false)
-        val client = adapter(provider).client
 
-        assertEquals(5_000, client.connectTimeoutMillis)
-        assertEquals(5_000, client.readTimeoutMillis)
-        assertEquals(5_000, client.writeTimeoutMillis)
-        assertEquals(30_000, provider.httpClient.readTimeoutMillis, "other requests keep the request timeout")
-    }
-
-    @Test
-    fun `ping keeps a request timeout shorter than the cap`() {
-        provider = provider(stagedWarmup = false, requestTimeout = Duration.ofSeconds(2))
-        val client = adapter(provider).client
-
-        assertEquals(2_000, client.connectTimeoutMillis)
-        assertEquals(2_000, client.readTimeoutMillis)
-        assertEquals(2_000, client.writeTimeoutMillis)
+        assertEquals(Duration.ofSeconds(5), HealthAdapter.HEALTH_PING_TIMEOUT)
     }
 
     @Test
@@ -104,14 +91,42 @@ class HealthAdapterTest {
         assertFalse(healthy)
     }
 
+    @Test
+    fun `stalled ping stops at the ping timeout when the retry policy allows longer attempts`() {
+        provider =
+            provider(
+                stagedWarmup = false,
+                retryPolicy = RetryPolicy(maxRetries = 0, perAttemptTimeout = Duration.ofSeconds(30)),
+            )
+        val adapter = adapter(provider, pingTimeout = Duration.ofMillis(200))
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(5)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
+    @Test
+    fun `stalled ping stops at a request timeout shorter than the cap`() {
+        provider = provider(stagedWarmup = true, requestTimeout = Duration.ofMillis(200))
+        val adapter = adapter(provider)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(2)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
     private fun provider(
         stagedWarmup: Boolean,
         requestTimeout: Duration? = null,
+        retryPolicy: RetryPolicy? = null,
     ): HttpClientProvider {
         val config =
             ConnectionConfig.builder()
                 .protocol("http")
                 .apply { if (requestTimeout != null) requestTimeout(requestTimeout) }
+                .apply { if (retryPolicy != null) retryPolicy(retryPolicy) }
                 .build()
                 .let { if (stagedWarmup) it.copyForStagedWarmup() else it }
         return HttpClientProvider(config)

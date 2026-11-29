@@ -21,7 +21,8 @@ import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.Health
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
-import okhttp3.OkHttpClient
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.TimeUnit
@@ -35,18 +36,18 @@ internal class HealthAdapter(
     pingTimeout: Duration = HEALTH_PING_TIMEOUT,
 ) : Health {
     private val logger = LoggerFactory.getLogger(HealthAdapter::class.java)
-    internal val client =
+    private val client =
         (
             if (httpClientProvider.config.singleAttemptHealthChecks) {
                 httpClientProvider.singleAttemptClient
             } else {
                 httpClientProvider.httpClient
             }
-        ).newBuilderWithTimeoutCap(pingTimeout).addInterceptor { chain ->
+        ).newBuilder().addInterceptor { chain ->
             val builder = chain.request().newBuilder()
             execdEndpoint.headers.forEach { (key, value) -> builder.header(key, value) }
             chain.proceed(builder.build())
-        }.build()
+        }.addInterceptor(TimeoutCapInterceptor(pingTimeout)).build()
 
     override fun ping(sandboxId: String): Boolean {
         logger.debug("Checking health for sandbox: {}", sandboxId)
@@ -77,14 +78,17 @@ internal class HealthAdapter(
 }
 
 /**
- * Returns a builder whose connect, read and write timeouts are at most [cap], keeping any that
- * are already shorter. The call timeout and interceptors are left as they are.
+ * Caps the connect, read and write timeouts of each attempt at [cap], keeping any that are
+ * already shorter. Added after the client's own interceptors, it runs inside the retry
+ * interceptor, so a longer per-attempt timeout from the retry policy is capped as well.
  */
-private fun OkHttpClient.newBuilderWithTimeoutCap(cap: Duration): OkHttpClient.Builder {
-    fun capped(timeoutMillis: Int): Long = minOf(timeoutMillis.toLong(), cap.toMillis())
+private class TimeoutCapInterceptor(cap: Duration) : Interceptor {
+    private val capMillis = Math.toIntExact(cap.toMillis())
 
-    return newBuilder()
-        .connectTimeout(capped(connectTimeoutMillis), TimeUnit.MILLISECONDS)
-        .readTimeout(capped(readTimeoutMillis), TimeUnit.MILLISECONDS)
-        .writeTimeout(capped(writeTimeoutMillis), TimeUnit.MILLISECONDS)
+    override fun intercept(chain: Interceptor.Chain): Response =
+        chain
+            .withConnectTimeout(minOf(chain.connectTimeoutMillis(), capMillis), TimeUnit.MILLISECONDS)
+            .withReadTimeout(minOf(chain.readTimeoutMillis(), capMillis), TimeUnit.MILLISECONDS)
+            .withWriteTimeout(minOf(chain.writeTimeoutMillis(), capMillis), TimeUnit.MILLISECONDS)
+            .proceed(chain.request())
 }
