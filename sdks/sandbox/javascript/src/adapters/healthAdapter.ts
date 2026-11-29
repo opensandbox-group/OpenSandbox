@@ -28,14 +28,18 @@ export const HEALTH_PING_TIMEOUT_SECONDS = 5;
 export class HealthAdapter implements ExecdHealth {
   constructor(
     private readonly client: ExecdClient,
-    private readonly requestTimeoutSeconds: number | undefined,
+    private readonly requestTimeoutSeconds: number | undefined = undefined,
   ) {}
 
   async ping(signal?: AbortSignal): Promise<boolean> {
-    const perPingSeconds =
-      this.requestTimeoutSeconds === undefined
-        ? HEALTH_PING_TIMEOUT_SECONDS
-        : Math.min(this.requestTimeoutSeconds, HEALTH_PING_TIMEOUT_SECONDS);
+    // A non-positive or non-finite request timeout means "no timeout" (0 is
+    // the documented disabled value), so the per-ping cap applies on its own.
+    const capSeconds =
+      typeof this.requestTimeoutSeconds === "number" &&
+      Number.isFinite(this.requestTimeoutSeconds) &&
+      this.requestTimeoutSeconds > 0
+        ? Math.min(this.requestTimeoutSeconds, HEALTH_PING_TIMEOUT_SECONDS)
+        : HEALTH_PING_TIMEOUT_SECONDS;
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal!.reason);
     if (signal) {
@@ -46,8 +50,8 @@ export class HealthAdapter implements ExecdHealth {
       }
     }
     const timer = setTimeout(
-      () => controller.abort(new Error(`Execd ping timed out after ${perPingSeconds}s`)),
-      perPingSeconds * 1000,
+      () => controller.abort(new Error(`Execd ping timed out after ${capSeconds}s`)),
+      capSeconds * 1000,
     );
     try {
       const { error, response } = await this.client.GET("/ping", {
