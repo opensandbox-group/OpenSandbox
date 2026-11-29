@@ -21,7 +21,10 @@ import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.Health
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
+import okhttp3.OkHttpClient
 import org.slf4j.LoggerFactory
+import java.time.Duration
+import java.util.concurrent.TimeUnit
 
 /**
  * Implementation of [Health] that adapts OpenAPI-generated [HealthApi].
@@ -29,16 +32,17 @@ import org.slf4j.LoggerFactory
 internal class HealthAdapter(
     private val httpClientProvider: HttpClientProvider,
     private val execdEndpoint: SandboxEndpoint,
+    pingTimeout: Duration = HEALTH_PING_TIMEOUT,
 ) : Health {
     private val logger = LoggerFactory.getLogger(HealthAdapter::class.java)
-    private val client =
+    internal val client =
         (
             if (httpClientProvider.config.singleAttemptHealthChecks) {
                 httpClientProvider.singleAttemptClient
             } else {
                 httpClientProvider.httpClient
             }
-        ).newBuilder().addInterceptor { chain ->
+        ).newBuilderWithTimeoutCap(pingTimeout).addInterceptor { chain ->
             val builder = chain.request().newBuilder()
             execdEndpoint.headers.forEach { (key, value) -> builder.header(key, value) }
             chain.proceed(builder.build())
@@ -61,4 +65,26 @@ internal class HealthAdapter(
             false
         }
     }
+
+    internal companion object {
+        /**
+         * Caps each ping so a health connection that is accepted but never answered cannot use
+         * up the whole readiness budget. The request timeout still applies, so the shorter of
+         * the two ends a stalled ping.
+         */
+        val HEALTH_PING_TIMEOUT: Duration = Duration.ofSeconds(5)
+    }
+}
+
+/**
+ * Returns a builder whose connect, read and write timeouts are at most [cap], keeping any that
+ * are already shorter. The call timeout and interceptors are left as they are.
+ */
+private fun OkHttpClient.newBuilderWithTimeoutCap(cap: Duration): OkHttpClient.Builder {
+    fun capped(timeoutMillis: Int): Long = minOf(timeoutMillis.toLong(), cap.toMillis())
+
+    return newBuilder()
+        .connectTimeout(capped(connectTimeoutMillis), TimeUnit.MILLISECONDS)
+        .readTimeout(capped(readTimeoutMillis), TimeUnit.MILLISECONDS)
+        .writeTimeout(capped(writeTimeoutMillis), TimeUnit.MILLISECONDS)
 }

@@ -21,12 +21,15 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertTimeoutPreemptively
+import java.time.Duration
 
 class HealthAdapterTest {
     private lateinit var server: MockWebServer
@@ -69,18 +72,58 @@ class HealthAdapterTest {
         assertEquals(2, server.requestCount)
     }
 
-    private fun provider(stagedWarmup: Boolean): HttpClientProvider {
+    @Test
+    fun `ping caps connect read and write timeouts at five seconds`() {
+        provider = provider(stagedWarmup = false)
+        val client = adapter(provider).client
+
+        assertEquals(5_000, client.connectTimeoutMillis)
+        assertEquals(5_000, client.readTimeoutMillis)
+        assertEquals(5_000, client.writeTimeoutMillis)
+        assertEquals(30_000, provider.httpClient.readTimeoutMillis, "other requests keep the request timeout")
+    }
+
+    @Test
+    fun `ping keeps a request timeout shorter than the cap`() {
+        provider = provider(stagedWarmup = false, requestTimeout = Duration.ofSeconds(2))
+        val client = adapter(provider).client
+
+        assertEquals(2_000, client.connectTimeoutMillis)
+        assertEquals(2_000, client.readTimeoutMillis)
+        assertEquals(2_000, client.writeTimeoutMillis)
+    }
+
+    @Test
+    fun `stalled ping stops at the ping timeout`() {
+        provider = provider(stagedWarmup = true)
+        val adapter = adapter(provider, pingTimeout = Duration.ofMillis(200))
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(5)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
+    private fun provider(
+        stagedWarmup: Boolean,
+        requestTimeout: Duration? = null,
+    ): HttpClientProvider {
         val config =
             ConnectionConfig.builder()
                 .protocol("http")
+                .apply { if (requestTimeout != null) requestTimeout(requestTimeout) }
                 .build()
                 .let { if (stagedWarmup) it.copyForStagedWarmup() else it }
         return HttpClientProvider(config)
     }
 
-    private fun adapter(provider: HttpClientProvider): HealthAdapter =
+    private fun adapter(
+        provider: HttpClientProvider,
+        pingTimeout: Duration = HealthAdapter.HEALTH_PING_TIMEOUT,
+    ): HealthAdapter =
         HealthAdapter(
             provider,
             SandboxEndpoint("${server.hostName}:${server.port}"),
+            pingTimeout,
         )
 }
