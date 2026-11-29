@@ -79,7 +79,7 @@ public class HealthAdapterTests
             CancellationToken cancellationToken)
         {
             await Task.Delay(Timeout.Infinite, cancellationToken);
-            throw new OperationCanceledException(cancellationToken);
+            throw new UnreachableException();
         }
     }
 }

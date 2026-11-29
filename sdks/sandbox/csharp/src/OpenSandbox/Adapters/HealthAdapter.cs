@@ -24,7 +24,8 @@ internal sealed class HealthAdapter : IExecdHealth
 {
     /// <summary>
     /// Caps each ping so a health connection that is accepted but never answered cannot use up
-    /// the whole readiness budget. The request timeout still applies, so the shorter one wins.
+    /// the whole readiness budget. The request timeout still applies, so the shorter of the two
+    /// ends a stalled ping.
     /// </summary>
     internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(5);
 
@@ -45,11 +46,11 @@ internal sealed class HealthAdapter : IExecdHealth
 
     public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(PingTimeout);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(PingTimeout);
         try
         {
-            await _client.GetAsync("/ping", cancellationToken: timeout.Token).ConfigureAwait(false);
+            await _client.GetAsync("/ping", cancellationToken: deadline.Token).ConfigureAwait(false);
             return true;
         }
         catch
