@@ -416,6 +416,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the caller's workspace volumes in claim name order */
+        get: operations["listWorkspaceVolumes"];
+        put?: never;
+        /** Create a tenant-owned workspace PVC independently of a sandbox */
+        post: operations["createWorkspaceVolume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/volumes/{claimName}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                claimName: string;
+            };
+            cookie?: never;
+        };
+        /** Inspect a workspace volume and its caller-visible sandbox references */
+        get: operations["getWorkspaceVolume"];
+        put?: never;
+        post?: never;
+        /** Release an unused workspace volume */
+        delete: operations["releaseWorkspaceVolume"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/snapshots": {
         parameters: {
             query?: never;
@@ -1131,6 +1169,36 @@ export interface components {
         };
         ListSandboxesResponse: {
             items: components["schemas"]["Sandbox"][];
+            pagination: components["schemas"]["PaginationInfo"];
+        };
+        CreateWorkspaceVolumeRequest: {
+            claimName: string;
+            storageClass?: string | null;
+            storage?: string | null;
+            accessModes?: string[] | null;
+            /** @description Task labels for discovery. OpenSandbox reserves its system label prefixes. */
+            labels?: {
+                [key: string]: string;
+            };
+        };
+        WorkspaceVolume: {
+            claimName: string;
+            uid: string;
+            /** @description Name of the bound PV. */
+            volumeName: string | null;
+            /** @description Kubernetes PVC phase. */
+            phase: string;
+            deletionPending: boolean;
+            labels: {
+                [key: string]: string;
+            };
+        };
+        WorkspaceVolumeDetail: components["schemas"]["WorkspaceVolume"] & {
+            /** @description Caller-visible sandbox references, including workloads without running Pods. */
+            sandboxIds: string[];
+        };
+        ListWorkspaceVolumesResponse: {
+            items: components["schemas"]["WorkspaceVolume"][];
             pagination: components["schemas"]["PaginationInfo"];
         };
         ListSnapshotsResponse: {
@@ -3092,6 +3160,159 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    listWorkspaceVolumes: {
+        parameters: {
+            query?: {
+                /** @description URL-encoded key=value pairs joined by ampersands. All pairs must match. */
+                labels?: string;
+                page?: number;
+                pageSize?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of workspace volumes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListWorkspaceVolumesResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description Workspace volume management requires Kubernetes. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["Error"];
+        };
+    };
+    createWorkspaceVolume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWorkspaceVolumeRequest"];
+            };
+        };
+        responses: {
+            /** @description Claim created. Binding can wait for a consumer. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceVolume"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace volume management requires Kubernetes. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["Error"];
+        };
+    };
+    getWorkspaceVolume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                claimName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current PVC and sandbox reference information. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceVolumeDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            /** @description Workspace volume management requires Kubernetes. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["Error"];
+        };
+    };
+    releaseWorkspaceVolume: {
+        parameters: {
+            query?: {
+                /** @description Expected PVC UID. A mismatch returns a conflict. */
+                uid?: string;
+            };
+            header?: never;
+            path: {
+                claimName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Kubernetes deletion is pending. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The claim is absent, including on retries. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace volume management requires Kubernetes. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["Error"];
         };
     };
     listTemplates: {

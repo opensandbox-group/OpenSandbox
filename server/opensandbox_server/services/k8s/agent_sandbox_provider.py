@@ -99,16 +99,16 @@ def _find_condition(
 class AgentSandboxProvider(WorkloadProvider):
     """Workload provider for agent-sandbox Sandbox CRDs."""
 
+    group = "agents.x-k8s.io"
+    version = "v1beta1"
+    plural = "sandboxes"
+
     def __init__(
         self,
         k8s_client: K8sClient,
         app_config: Optional[AppConfig] = None,
     ):
         self.k8s_client = k8s_client
-
-        self.group = "agents.x-k8s.io"
-        self.version = "v1beta1"
-        self.plural = "sandboxes"
 
         k8s_config = app_config.kubernetes if app_config else None
         agent_config = app_config.agent_sandbox if app_config else None

@@ -151,6 +151,10 @@ def _merge_security_context(
 
 
 class BatchSandboxProvider(WorkloadProvider):
+    group = "sandbox.opensandbox.io"
+    version = "v1alpha1"
+    plural = "batchsandboxes"
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -176,10 +180,6 @@ class BatchSandboxProvider(WorkloadProvider):
         self.runtime_class = (
             self.resolver.get_k8s_runtime_class() if self.resolver else None
         )
-
-        self.group = "sandbox.opensandbox.io"
-        self.version = "v1alpha1"
-        self.plural = "batchsandboxes"
 
         self.template_manager = BatchSandboxTemplateManager(template_file_path)
         self._warn_on_restartable_template_policy()

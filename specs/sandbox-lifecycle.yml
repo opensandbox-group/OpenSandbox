@@ -44,6 +44,8 @@ security:
 tags:
   - name: Sandboxes
     description: Provision and transition sandboxes through their lifecycle
+  - name: Volumes
+    description: Manage tenant-owned workspace PVCs on the Kubernetes runtime
   - name: Snapshots
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
@@ -837,6 +839,133 @@ paths:
               $ref: '#/components/headers/RetryAfter'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /volumes:
+    post:
+      tags: [Volumes]
+      operationId: createWorkspaceVolume
+      summary: Create a tenant-owned workspace PVC independently of a sandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWorkspaceVolumeRequest'
+      responses:
+        '201':
+          description: Claim created. Binding can wait for a consumer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceVolume'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '501':
+          description: Workspace volume management requires Kubernetes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Error'
+    get:
+      tags: [Volumes]
+      operationId: listWorkspaceVolumes
+      summary: List the caller's workspace volumes in claim name order
+      parameters:
+        - in: query
+          name: labels
+          description: URL-encoded key=value pairs joined by ampersands. All pairs must match.
+          schema: { type: string }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: pageSize
+          schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+      responses:
+        '200':
+          description: One page of workspace volumes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListWorkspaceVolumesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '501':
+          description: Workspace volume management requires Kubernetes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Error'
+  /volumes/{claimName}:
+    parameters:
+      - in: path
+        name: claimName
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$', maxLength: 253 }
+    get:
+      tags: [Volumes]
+      operationId: getWorkspaceVolume
+      summary: Inspect a workspace volume and its caller-visible sandbox references
+      responses:
+        '200':
+          description: Current PVC and sandbox reference information.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceVolumeDetail'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '501':
+          description: Workspace volume management requires Kubernetes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Error'
+    delete:
+      tags: [Volumes]
+      operationId: releaseWorkspaceVolume
+      summary: Release an unused workspace volume
+      parameters:
+        - in: query
+          name: uid
+          description: Expected PVC UID. A mismatch returns a conflict.
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Kubernetes deletion is pending.
+        '204':
+          description: The claim is absent, including on retries.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '501':
+          description: Workspace volume management requires Kubernetes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Error'
   /snapshots:
     get:
       tags: [Snapshots]
@@ -1612,6 +1741,54 @@ components:
         pagination:
           $ref: '#/components/schemas/PaginationInfo'
       required: [items, pagination]
+    CreateWorkspaceVolumeRequest:
+      type: object
+      additionalProperties: false
+      required: [claimName]
+      properties:
+        claimName: { type: string, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' }
+        storageClass: { type: string, nullable: true }
+        storage: { type: string, nullable: true, pattern: '^\d+(\.\d+)?(Ki|Mi|Gi|Ti|Pi|Ei)?$' }
+        accessModes:
+          type: array
+          nullable: true
+          items: { type: string }
+        labels:
+          type: object
+          description: Task labels for discovery. OpenSandbox reserves its system label prefixes.
+          additionalProperties: { type: string }
+    WorkspaceVolume:
+      type: object
+      required: [claimName, uid, volumeName, phase, deletionPending, labels]
+      properties:
+        claimName: { type: string }
+        uid: { type: string }
+        volumeName: { type: string, nullable: true, description: Name of the bound PV. }
+        phase: { type: string, description: Kubernetes PVC phase. }
+        deletionPending: { type: boolean }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+    WorkspaceVolumeDetail:
+      allOf:
+        - $ref: '#/components/schemas/WorkspaceVolume'
+        - type: object
+          required: [sandboxIds]
+          properties:
+            sandboxIds:
+              type: array
+              description: Caller-visible sandbox references, including workloads without running Pods.
+              items: { type: string }
+    ListWorkspaceVolumesResponse:
+      type: object
+      required: [items, pagination]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkspaceVolume'
+        pagination:
+          $ref: '#/components/schemas/PaginationInfo'
     ListSnapshotsResponse:
       type: object
       properties:

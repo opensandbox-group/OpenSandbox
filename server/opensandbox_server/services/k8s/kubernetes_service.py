@@ -59,6 +59,8 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.volume_helper import build_pvc
+from opensandbox_server.services.k8s.workspace_volumes import WorkspaceVolumeService, workspace_mount_uid
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
@@ -220,6 +222,9 @@ class KubernetesSandboxService(
                 },
             ) from e
 
+        self.workspace_volumes = WorkspaceVolumeService(
+            self.k8s_client, self._resolve_namespace, self.app_config.storage.volume_default_size,
+        )
         logger.info(
             f"KubernetesSandboxService initialized: "
             f"namespace={self.namespace}, execd_image={self.execd_image}"
@@ -770,7 +775,7 @@ class KubernetesSandboxService(
                 },
             )
 
-    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[str]:
+    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> tuple[list[str], dict[str, str]]:
         """
         Ensure that PVC volumes exist before creating the workload.
 
@@ -780,11 +785,11 @@ class KubernetesSandboxService(
         Auto-created PVCs are labeled with ``opensandbox.io/volume-managed-by=server``
         and ``opensandbox.io/id=<sandbox_id>`` only when the caller opts into
         cleanup via ``deleteOnSandboxTermination=true`` — that label pair drives
-        deletion in ``_cleanup_managed_pvcs``. Pre-existing PVCs and PVCs auto-
-        created without the opt-in are never deleted by the server.
+        deletion in ``_cleanup_managed_pvcs``. Sandbox cleanup skips pre-existing
+        PVCs and PVCs created without this opt-in.
 
-        Returns the list of claim names that were freshly created with the
-        managed-by labels in this call. The caller uses this list to attach
+        Returns newly managed claim names and the UIDs of independently
+        managed workspaces used in this call. Only the newly managed claims get
         ``ownerReferences`` to the workload CR once it is created, so
         controller-driven CR deletion (TTL expiry, cascade delete) also
         garbage-collects the PVC. PVCs that were already present, opt-out
@@ -798,8 +803,6 @@ class KubernetesSandboxService(
         an opted-in PVC still degrades to a warning (the kubelet will fail
         scheduling if the PVC truly doesn't exist).
         """
-        from kubernetes.client import V1PersistentVolumeClaim, V1ObjectMeta
-
         default_size = self.app_config.storage.volume_default_size
 
         # Multiple Volume entries may legitimately mount the same PVC at
@@ -833,6 +836,7 @@ class KubernetesSandboxService(
         # storage yanked when the owner's cleanup or ownerReference GC fires.
         # We cache the get_pvc result so the create loop below doesn't refetch.
         existing_cache: dict[str, Any] = {}
+        workspace_claims: dict[str, str] = {}
         for vol in volumes:
             if vol.pvc is None:
                 continue
@@ -868,6 +872,13 @@ class KubernetesSandboxService(
             existing_cache[claim_name] = existing
             if existing is not None:
                 self._reject_pvc_owned_by_other_sandbox(existing, claim_name, sandbox_id)
+                uid = workspace_mount_uid(existing)
+                if uid is not None:
+                    workspace_claims[claim_name] = uid
+            elif not vol.pvc.create_if_not_exists:
+                raise HTTPException(
+                    404, detail={"code": "VOLUME::NOT_FOUND", "message": f"PVC '{claim_name}' does not exist."},
+                )
 
         managed_pvcs: list[str] = []
         seen_claims: set[str] = set()
@@ -885,35 +896,18 @@ class KubernetesSandboxService(
                 logger.debug(f"PVC '{claim_name}' already exists in namespace '{self._resolve_namespace()}'")
                 continue
 
-            storage = vol.pvc.storage or default_size
-            access_modes = vol.pvc.access_modes or ["ReadWriteOnce"]
-            storage_class = vol.pvc.storage_class  # None = cluster default
-
             is_managed = bool(vol.pvc.delete_on_sandbox_termination)
             pvc_labels: dict[str, str] = {}
             if is_managed:
                 pvc_labels[SANDBOX_MANAGED_VOLUMES_LABEL] = "server"
                 pvc_labels[SANDBOX_ID_LABEL] = sandbox_id
 
-            pvc_body = V1PersistentVolumeClaim(
-                metadata=V1ObjectMeta(
-                    name=claim_name,
-                    namespace=self._resolve_namespace(),
-                    labels=pvc_labels or None,
-                ),
-                spec={
-                    "accessModes": access_modes,
-                    "resources": {"requests": {"storage": storage}},
-                },
-            )
-            if storage_class is not None:
-                pvc_body.spec["storageClassName"] = storage_class
-
+            pvc_body = build_pvc(self._resolve_namespace(), vol.pvc, default_size, pvc_labels)
             try:
                 self.k8s_client.create_pvc(self._resolve_namespace(), pvc_body)
                 logger.info(
-                    f"Auto-created PVC '{claim_name}' (size={storage}, class={storage_class or '<default>'}) "
-                    f"in namespace '{self._resolve_namespace()}'"
+                    f"Auto-created PVC '{claim_name}' (size={vol.pvc.storage or default_size}, "
+                    f"class={vol.pvc.storage_class or '<default>'}) in namespace '{self._resolve_namespace()}'"
                 )
                 if is_managed:
                     managed_pvcs.append(claim_name)
@@ -964,6 +958,9 @@ class KubernetesSandboxService(
                             },
                         )
                     self._reject_pvc_owned_by_other_sandbox(racer, claim_name, sandbox_id)
+                    uid = workspace_mount_uid(racer)
+                    if uid is not None:
+                        workspace_claims[claim_name] = uid
                     # Don't add to managed_pvcs — whoever created it owns it.
                     logger.info(f"PVC '{claim_name}' was created concurrently, proceeding")
                 elif e.status == 403:
@@ -991,7 +988,7 @@ class KubernetesSandboxService(
                             "message": f"Failed to auto-create PVC '{claim_name}': {e.reason}",
                         },
                     ) from e
-        return managed_pvcs
+        return managed_pvcs, workspace_claims
 
     def _reject_pvc_owned_by_other_sandbox(
         self,
@@ -1123,6 +1120,7 @@ class KubernetesSandboxService(
         # until pod teardown.
         workload_left_alive = False
         created_managed_pvcs: list[str] = []
+        workspace_claims: dict[str, str] = {}
         try:
             ensure_volumes_valid(
                 request.volumes,
@@ -1157,7 +1155,7 @@ class KubernetesSandboxService(
 
             if request.volumes:
                 managed_pvcs_may_exist = True
-                created_managed_pvcs = await asyncio.to_thread(
+                created_managed_pvcs, workspace_claims = await asyncio.to_thread(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
 
@@ -1181,6 +1179,8 @@ class KubernetesSandboxService(
                     volumes=request.volumes,
                     platform=request.platform,
                 )
+                if workspace_claims:
+                    await asyncio.to_thread(self.workspace_volumes.confirm_mounts, workspace_claims, sandbox_id)
                 workload_left_alive = True
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.

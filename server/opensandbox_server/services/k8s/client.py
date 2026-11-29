@@ -272,14 +272,17 @@ class K8sClient:
         plural: str,
         label_selector: str = "",
         ignore_not_found: bool = True,
+        *,
+        fresh: bool = False,
     ) -> List[Dict[str, Any]]:
         """List namespaced custom resources, returning the items list.
 
         Tries the informer cache first when available, synced, and the label
         selector falls within the supported in-memory grammar. Falls back to
-        a direct API call (with rate limiting) otherwise.
+        a direct API call (with rate limiting) otherwise. Set fresh=True to
+        bypass cached reads when checking references before releasing storage.
         """
-        informer = self._get_informer(group, version, plural, namespace)
+        informer = None if fresh else self._get_informer(group, version, plural, namespace)
         if informer:
             terms = parse_selector(label_selector)
             if terms is not None:
@@ -452,14 +455,23 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
+        *,
+        uid: str | None = None,
+        resource_version: str | None = None,
     ) -> None:
         """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
         if self._write_limiter:
             self._write_limiter.acquire()
+        options = {}
+        if uid is not None:
+            options["body"] = client.V1DeleteOptions(
+                preconditions=client.V1Preconditions(uid=uid, resource_version=resource_version)
+            )
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **options,
             )
         except ApiException as e:
             if e.status == 404:

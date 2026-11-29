@@ -19,9 +19,26 @@ Volume helper utilities for Kubernetes pod specs.
 import logging
 from typing import Any, Dict, List
 
-from opensandbox_server.api.schema import Volume
+from kubernetes.client import V1ObjectMeta, V1PersistentVolumeClaim
+
+from opensandbox_server.api.schema import PVCProvisioning, Volume
 
 logger = logging.getLogger(__name__)
+
+
+def build_pvc(
+    namespace: str, request: PVCProvisioning, default_size: str, labels: dict
+) -> V1PersistentVolumeClaim:
+    spec = {
+        "accessModes": request.access_modes or ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": request.storage or default_size}},
+    }
+    if request.storage_class is not None:
+        spec["storageClassName"] = request.storage_class
+    return V1PersistentVolumeClaim(
+        metadata=V1ObjectMeta(namespace=namespace, name=request.claim_name, labels=labels or None),
+        spec=spec,
+    )
 
 
 def _get_pvc_source_read_only_policies(volumes: List[Volume]) -> Dict[str, bool]:
