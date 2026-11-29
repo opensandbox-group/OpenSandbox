@@ -103,16 +103,23 @@ func (c *FilesystemController) DownloadFile() {
 	}
 
 	// Parse Range first: the 416 error body must not carry the file's headers.
+	request := c.ctx.Request
 	var ranges []httpRange
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
 		if err != nil {
-			c.RespondError(
-				http.StatusRequestedRangeNotSatisfiable,
-				model.ErrorCodeUnknown,
-				fmt.Sprintf("invalid Range header: %s", rangeHeader),
-			)
-			return
+			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
+			case http.StatusNotModified:
+				c.ctx.Status(http.StatusNotModified)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusOK:
+				request = request.Clone(request.Context())
+				request.Header.Del("Range")
+			default:
+				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
+				return
+			}
 		}
 	}
 
@@ -131,7 +138,6 @@ func (c *FilesystemController) DownloadFile() {
 		return
 	}
 
-	request := c.ctx.Request
 	if len(ranges) > 1 {
 		// ServeContent would otherwise generate a multipart response.
 		request = request.Clone(request.Context())

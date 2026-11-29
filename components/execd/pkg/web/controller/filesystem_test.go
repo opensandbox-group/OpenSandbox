@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
@@ -995,49 +996,77 @@ func TestDownloadFileMalformedRangeErrorBody(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
 	rawURL := fmt.Sprintf("/files/download?path=%s", url.QueryEscape(target))
 
-	for _, header := range []string{"bytes=abc", "2-5", "bytes=5-2", "bytes=a-b"} {
+	for _, header := range []string{"bytes=abc", "2-5", "bytes=5-2", "bytes=a-b", "bytes=99-", "bytes=-0"} {
 		t.Run(header, func(t *testing.T) {
 			ctx, rec := newTestContext(http.MethodGet, rawURL, nil)
 			ctx.Request.Header.Set("Range", header)
 			NewFilesystemController(ctx).DownloadFile()
 
 			require.Equal(t, http.StatusRequestedRangeNotSatisfiable, rec.Code)
+			require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+			require.NotContains(t, rec.Header(), "Content-Disposition")
+			require.NotContains(t, rec.Header(), "Content-Length")
+			if header == "bytes=99-" || header == "bytes=-0" {
+				require.Equal(t, "bytes */10", rec.Header().Get("Content-Range"))
+			} else {
+				require.Empty(t, rec.Header().Get("Content-Range"))
+			}
+
 			// The error schema in specs/execd-api.yaml requires both fields.
 			var body map[string]string
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 			require.Equal(t, string(model.ErrorCodeUnknown), body["code"])
 			require.NotEmpty(t, body["message"])
 			require.Contains(t, body["message"], header)
+			if header == "bytes=99-" || header == "bytes=-0" {
+				require.Equal(t, "requested range not satisfiable: "+header, body["message"])
+			} else {
+				require.Equal(t, "invalid Range header: "+header, body["message"])
+			}
 		})
 	}
 }
 
 // The controls keep the paths around the directory check as they were: a
-// whole-file read, byte ranges, a range ServeContent answers itself, a symlink
+// whole-file read, byte ranges, an unsatisfiable range, a symlink
 // to a file and a missing file.
 func TestDownloadFileRegularFileControls(t *testing.T) {
 	tmpDir := t.TempDir()
 	target := filepath.Join(tmpDir, "data.bin")
 	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modtime := time.Unix(1_700_000_000, 500_000_000)
+	require.NoError(t, os.Chtimes(target, modtime, modtime))
 	empty := filepath.Join(tmpDir, "empty.bin")
 	require.NoError(t, os.WriteFile(empty, nil, 0o644))
 	link := filepath.Join(tmpDir, "data-link.bin")
 	symlinked := os.Symlink(target, link) == nil
 
 	tests := []struct {
-		name       string
-		path       string
-		rng        string
-		wantStatus int
-		wantBody   string
-		wantRange  string
+		name            string
+		path            string
+		rng             string
+		ifRange         string
+		ifModifiedSince string
+		wantStatus      int
+		wantBody        string
+		wantRange       string
 	}{
 		{name: "whole file", path: target, wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "empty file", path: empty, wantStatus: http.StatusOK},
 		{name: "first byte", path: target, rng: "bytes=0-0", wantStatus: http.StatusPartialContent, wantBody: "0", wantRange: "bytes 0-0/10"},
 		{name: "suffix", path: target, rng: "bytes=-3", wantStatus: http.StatusPartialContent, wantBody: "789", wantRange: "bytes 7-9/10"},
 		{name: "open ended", path: target, rng: "bytes=8-", wantStatus: http.StatusPartialContent, wantBody: "89", wantRange: "bytes 8-9/10"},
+		{name: "past end with neighbour", path: target, rng: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantBody: "01", wantRange: "bytes 0-1/10"},
+		{name: "empty file open range", path: empty, rng: "bytes=0-", wantStatus: http.StatusOK},
 		{name: "start past end", path: target, rng: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end stale If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end If-Modified-Since", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end matching If-Range", path: target, rng: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end future If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end If-Modified-Since before If-Range", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end strong If-Range", path: target, rng: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end weak If-Range", path: target, rng: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
+		{name: "past end invalid If-Range", path: target, rng: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
 		{name: "symlink to file", path: link, wantStatus: http.StatusOK, wantBody: "0123456789"},
 	}
 	for _, tt := range tests {
@@ -1050,12 +1079,30 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 			if tt.rng != "" {
 				ctx.Request.Header.Set("Range", tt.rng)
 			}
+			if tt.ifRange != "" {
+				ctx.Request.Header.Set("If-Range", tt.ifRange)
+			}
+			if tt.ifModifiedSince != "" {
+				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
+			}
 			NewFilesystemController(ctx).DownloadFile()
 
 			require.Equal(t, tt.wantStatus, rec.Code)
 			require.Equal(t, tt.wantRange, rec.Header().Get("Content-Range"))
-			if tt.wantStatus != http.StatusRequestedRangeNotSatisfiable {
+			require.Equal(t, tt.rng, ctx.Request.Header.Get("Range"))
+			if tt.wantStatus == http.StatusRequestedRangeNotSatisfiable {
+				require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+				var resp model.ErrorResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				require.Equal(t, model.ErrorCodeUnknown, resp.Code)
+				require.Equal(t, "requested range not satisfiable: "+tt.rng, resp.Message)
+			} else {
 				require.Equal(t, tt.wantBody, rec.Body.String())
+			}
+			if tt.wantStatus == http.StatusNotModified {
+				require.NotContains(t, rec.Header(), "Content-Type")
+				require.NotContains(t, rec.Header(), "Content-Disposition")
+				require.NotContains(t, rec.Header(), "Content-Length")
 			}
 		})
 	}
