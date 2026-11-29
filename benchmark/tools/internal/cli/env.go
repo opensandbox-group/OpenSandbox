@@ -110,6 +110,7 @@ func addStepSelectionFlags(cmd *cobra.Command, opts *provisioner.Options) {
 	cmd.Flags().StringArrayVar(&opts.Only, "only", nil, "Run only these env up steps (comma-separated or repeated; pipeline order applies); mutually exclusive with --skip")
 	cmd.Flags().StringArrayVar(&opts.Skip, "skip", nil, "Skip these env up steps (comma-separated or repeated)")
 	cmd.Flags().StringArrayVar(&opts.ValuesFiles, "values", nil, "Extra Helm values YAML file(s) merged on top of stack.helmValues; later files win")
+	cmd.Flags().BoolVar(&opts.ShowSecrets, "show-secrets", false, "Print credential-like Helm values (passwords, tokens, API keys) unredacted in the plan")
 }
 
 // mergeCSVFlags folds repeated and comma-separated flag values into one flat list.
@@ -125,6 +126,10 @@ func (a *App) newEnvPlanCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Show which env up steps would run and the resolved Helm values, without touching the cluster (JSON)",
+		Long: `Show which env up steps would run and the resolved Helm values, without touching the cluster (JSON).
+
+helm_values is printed with credential-like keys redacted (see --show-secrets). Redaction is
+by key name only, so free-form strings such as configToml appear verbatim.`,
 	}
 	cf := addClusterFlags(cmd, defaultProfileUsage)
 	var opts provisioner.Options

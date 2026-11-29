@@ -87,7 +87,7 @@ func ExecuteContext(ctx context.Context) error {
 		}
 	}
 	err := root.ExecuteContext(ctx)
-	if err != nil && jsonRequested && out.written == 0 {
+	if err != nil && out.written == 0 && (jsonRequested || jsonFlagInArgs(os.Args[1:])) {
 		_ = writeJSONLine(os.Stdout, struct {
 			Error    string `json:"error"`
 			ExitCode int    `json:"exit_code"`
@@ -126,6 +126,20 @@ before producing its document prints {"error":…,"exit_code":…} instead. Exit
 		a.newVersionCmd(),
 	)
 	return root
+}
+
+// jsonFlagInArgs reports whether the command line asked for JSON even when flag parsing
+// failed before the root's PersistentPreRun could record it.
+func jsonFlagInArgs(args []string) bool {
+	for _, arg := range args {
+		switch {
+		case arg == "--":
+			return false
+		case arg == "--json", strings.HasPrefix(arg, "--json=") && arg != "--json=false":
+			return true
+		}
+	}
+	return false
 }
 
 // clusterFlags holds the --kubeconfig/--context/--profile flags shared by cluster commands.

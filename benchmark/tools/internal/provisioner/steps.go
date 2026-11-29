@@ -190,6 +190,9 @@ func (p *OverlayBDProvisioner) Plan(prof *profile.BenchmarkProfile, opts Options
 	if err != nil {
 		return nil, err
 	}
+	if !opts.ShowSecrets {
+		values = redactSecrets(values)
+	}
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
 	chartPath := resolveChartPath(prof)
 	_, statErr := os.Stat(chartPath)
@@ -457,6 +460,74 @@ func resolveChartPath(prof *profile.BenchmarkProfile) string {
 		return chartPath
 	}
 	return defaultChartPath
+}
+
+// redactedValue replaces a credential-like string in the Plan output.
+const redactedValue = "***redacted***"
+
+// secretKeySuffixes lists key endings (lower-cased, punctuation removed) whose string values
+// are credentials rather than configuration: `password`, `apiKey`, `redisDSN`, `clientSecret`.
+// Keys that merely name a Secret (existingSecret, publishSecretRef) are redacted too when they
+// end in "secret"; over-redacting a name is harmless, under-redacting a credential is not.
+var secretKeySuffixes = []string{"password", "passwd", "token", "apikey", "privatekey", "secretkey", "clientsecret", "credentials", "dsn", "secret"}
+
+func isSecretKey(key string) bool {
+	normalized := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(key))
+	if normalized == "secret" {
+		return true
+	}
+	for _, suffix := range secretKeySuffixes {
+		if strings.HasSuffix(normalized, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactSecrets returns a deep copy of values in which every non-empty string leaf under a
+// credential-like key is replaced. It is a best-effort, key-name based filter for the Plan
+// output only: free-form strings (such as configToml) are printed as they are.
+func redactSecrets(values map[string]any) map[string]any {
+	out := make(map[string]any, len(values))
+	// Helm-style {name, value} pairs (env vars, headers) keep the credential in `value`
+	// while only `name` hints at it, e.g. {name: ADMIN_PASSWORD, value: ...}.
+	namedSecret := false
+	if name, ok := values["name"].(string); ok && isSecretKey(name) {
+		namedSecret = true
+	}
+	for key, value := range values {
+		if key == "value" && namedSecret {
+			if str, ok := value.(string); ok && str != "" {
+				out[key] = redactedValue
+				continue
+			}
+		}
+		out[key] = redactValue(key, value)
+	}
+	return out
+}
+
+func redactValue(key string, value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return redactSecrets(v)
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = redactValue(key, item)
+		}
+		return items
+	case string:
+		if isSecretKey(key) && v != "" {
+			return redactedValue
+		}
+	}
+	return value
 }
 
 // resolveHelmValues returns BuildHelmValues merged with any --values files (later files win).

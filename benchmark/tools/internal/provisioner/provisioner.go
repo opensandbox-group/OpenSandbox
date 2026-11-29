@@ -44,6 +44,8 @@ type Options struct {
 	Skip []string
 	// ValuesFiles lists Helm values YAML files merged on top of stack.helmValues; later files win.
 	ValuesFiles []string
+	// ShowSecrets disables the credential redaction Plan applies to the resolved Helm values.
+	ShowSecrets bool
 	// SkipAudit skips the post-teardown leak audit in Down.
 	SkipAudit  bool
 	Client     kubernetes.Interface
@@ -76,8 +78,10 @@ type UpPlan struct {
 	Namespaces  map[string]string `json:"namespaces"`
 	ChartPath   string            `json:"chart_path"`
 	ChartExists bool              `json:"chart_path_exists"`
-	HelmValues  map[string]any    `json:"helm_values"`
-	Steps       []StepPlan        `json:"steps"`
+	// HelmValues is the fully resolved values; credential-like keys are redacted unless
+	// Options.ShowSecrets is set.
+	HelmValues map[string]any `json:"helm_values"`
+	Steps      []StepPlan     `json:"steps"`
 }
 
 // UpResult reports which `env up` steps ran.
