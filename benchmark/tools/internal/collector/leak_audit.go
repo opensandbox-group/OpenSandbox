@@ -73,13 +73,15 @@ type LeakAuditOptions struct {
 }
 
 // LeakAuditBaseline captures pre-run OOM, non-idle ublk device, and fastlet admission slot baselines.
+// LeakAuditBaseline is the pre-run counter snapshot. Its JSON form is the file written by
+// `worker leak-audit baseline` and fed back through --baseline.
 type LeakAuditBaseline struct {
-	HostOOMKills          map[string]int64
-	CgroupOOMKills        int64
-	BaselineNonIdleUblk   map[string]int
-	AdmissionSlotsByState map[string]int
-	CleanSlots            int
-	TotalSlots            int
+	HostOOMKills          map[string]int64 `json:"host_oom_kills"`
+	CgroupOOMKills        int64            `json:"cgroup_oom_kills"`
+	BaselineNonIdleUblk   map[string]int   `json:"baseline_non_idle_ublk"`
+	AdmissionSlotsByState map[string]int   `json:"admission_slots_by_state,omitempty"`
+	CleanSlots            int              `json:"clean_slots"`
+	TotalSlots            int              `json:"total_slots"`
 }
 
 // LeakAuditMeasurements holds raw observed counts before pass/fail gate evaluation.
@@ -103,6 +105,9 @@ type LeakAuditMeasurements struct {
 	Checks                 map[string]string
 	Warnings               []string
 	ProbeErrors            []string
+	// AdmissionSlotsGateUnknown marks that the slot-leak gate could not be evaluated (the
+	// fastlet image exports no per-state admission slot series), as opposed to having passed.
+	AdmissionSlotsGateUnknown bool
 }
 
 // LeakAuditor verifies OSEP-0034 §4.6 zero-OOM, storage headroom, and resource cleanliness gates.
@@ -312,7 +317,9 @@ func (a *LeakAuditor) Audit(ctx context.Context, opts LeakAuditOptions) (*report
 					m.ProbeErrors = append(m.ProbeErrors, w)
 				}
 			}
-			if slots := extractAdmissionSlotsByState(promSnap); len(slots) > 0 {
+			slots := extractAdmissionSlotsByState(promSnap)
+			switch {
+			case len(slots) > 0:
 				m.AdmissionSlotsByState = slots
 				m.StuckDeletingSlots = slots["deleting"]
 				m.CleanSlotsAfter = slots["clean"]
@@ -326,10 +333,19 @@ func (a *LeakAuditor) Audit(ctx context.Context, opts LeakAuditOptions) (*report
 						m.LostCleanSlots = lost
 					}
 				}
-			} else if opts.BaselineCleanSlots > 0 {
-				msg := fmt.Sprintf("fastlet admission slot metrics unavailable after run (baseline clean=%d)", opts.BaselineCleanSlots)
+			case admissionSlotsMetricScraped(promSnap):
+				// The metric exists but carries no usable per-state series (fastlet images that
+				// do not export state="clean"): say so instead of passing the gate silently.
+				msg := "fastlet admission slots metric has no per-state series; clean-slot conservation gate not evaluated"
 				m.Warnings = append(m.Warnings, msg)
-				m.ProbeErrors = append(m.ProbeErrors, msg)
+				m.AdmissionSlotsGateUnknown = true
+			default:
+				msg := "fastlet admission slot metrics unavailable after run; slot-leak gate not evaluated"
+				m.Warnings = append(m.Warnings, msg)
+				m.AdmissionSlotsGateUnknown = true
+				if opts.BaselineCleanSlots > 0 {
+					m.ProbeErrors = append(m.ProbeErrors, fmt.Sprintf("%s (baseline clean=%d)", msg, opts.BaselineCleanSlots))
+				}
 			}
 		}
 	}
@@ -453,6 +469,16 @@ echo "stateroot_free_bytes=$(df -B1 %q 2>/dev/null | awk 'NR==2 {print $4}' || e
 	return EvaluateLeakAudit(m, opts.MinStateRootFreeGiB), nil
 }
 
+// admissionSlotsMetricScraped reports whether any fast_sandbox_fastlet_admission_slots sample
+// was scraped at all, which tells "fastlet exports no state label" from "metric absent".
+func admissionSlotsMetricScraped(snap *PromSnapshot) bool {
+	ms := snap.ByComponent[ComponentFSBFastlet]
+	if ms == nil {
+		ms = snap.Merged
+	}
+	return hasMatchingSample(ms, "fast_sandbox_fastlet_admission_slots", nil)
+}
+
 func podCgroupOOMFromPromSnapshot(snap *PromSnapshot) (int64, bool) {
 	if snap == nil {
 		return 0, false
@@ -547,7 +573,16 @@ func EvaluateLeakAudit(m LeakAuditMeasurements, minStateRootFreeGiB float64) *re
 		fail(fmt.Sprintf("residual SandboxSnapshot CRs found: %d (expected 0)", m.ResidualSnapshotCRs))
 	}
 	slotsFailed := m.StuckDeletingSlots > 0 || m.LostCleanSlots > 0 || m.NonCleanResidualSlots > 0
-	setCheck("admission_slots", slotsFailed)
+	switch {
+	case slotsFailed:
+		setCheck("admission_slots", true)
+	case m.AdmissionSlotsGateUnknown && audit.Checks["admission_slots"] != "skipped_degraded":
+		// "Not evaluated" is not "passed": record it and mark the audit incomplete.
+		audit.Checks["admission_slots"] = "unknown"
+		audit.Incomplete = true
+	default:
+		setCheck("admission_slots", false)
+	}
 	if m.StuckDeletingSlots > 0 {
 		fail(fmt.Sprintf("stuck deleting slots on fastlets: %d (expected 0)", m.StuckDeletingSlots))
 	}

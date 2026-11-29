@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 )
@@ -47,10 +48,17 @@ type Options struct {
 	// ShowSecrets disables the credential redaction Plan applies to the resolved Helm values.
 	ShowSecrets bool
 	// SkipAudit skips the post-teardown leak audit in Down.
-	SkipAudit  bool
-	Client     kubernetes.Interface
-	RestConfig *rest.Config
-	Logger     *slog.Logger
+	SkipAudit bool
+	// LeakAuditBaseline is the pre-run counter snapshot `env audit` diffs against while the
+	// stack is running (captured by `worker leak-audit baseline`). Required in that case:
+	// without it the warm ublk pool and pre-run OOM kills would be counted as leaks.
+	LeakAuditBaseline *collector.LeakAuditBaseline
+	// LeakAuditGrace bounds how long `env audit` waits for CR finalizers before judging
+	// (defaults to collector.DefaultLeakAuditGracePeriod).
+	LeakAuditGrace time.Duration
+	Client         kubernetes.Interface
+	RestConfig     *rest.Config
+	Logger         *slog.Logger
 }
 
 // StepResult is the outcome of one named provisioning step.

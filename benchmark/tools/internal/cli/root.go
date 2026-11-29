@@ -87,7 +87,7 @@ func ExecuteContext(ctx context.Context) error {
 		}
 	}
 	err := root.ExecuteContext(ctx)
-	if err != nil && out.written == 0 && (jsonRequested || jsonFlagInArgs(os.Args[1:])) {
+	if err != nil && out.written == 0 && (jsonRequested || jsonFlagInArgs(os.Args[1:]) || jsonOnlyTarget(root, os.Args[1:])) {
 		_ = writeJSONLine(os.Stdout, struct {
 			Error    string `json:"error"`
 			ExitCode int    `json:"exit_code"`
@@ -126,6 +126,17 @@ before producing its document prints {"error":…,"exit_code":…} instead. Exit
 		a.newVersionCmd(),
 	)
 	return root
+}
+
+// jsonOnlyTarget reports whether the command the arguments address is JSON-only, so a flag
+// error on it (which happens before PersistentPreRun runs) still yields a JSON document.
+func jsonOnlyTarget(root *cobra.Command, args []string) bool {
+	cmd, _, err := root.Find(args)
+	if err != nil || cmd == nil {
+		return false
+	}
+	f := cmd.Flags().Lookup("json")
+	return f != nil && f.DefValue == "true"
 }
 
 // jsonFlagInArgs reports whether the command line asked for JSON even when flag parsing

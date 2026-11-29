@@ -86,8 +86,10 @@ type cyclesSummary struct {
 // workerRunSummary is the single JSON line `worker run --json` prints on stdout. The
 // bundle on disk keeps the full detail; this is what an agent needs to branch on.
 type workerRunSummary struct {
+	Type            string                     `json:"type"` // always "worker_run": the JSON Lines `type` consumers dispatch on
 	RunID           string                     `json:"run_id"`
 	Status          string                     `json:"status"` // passed | failed
+	Error           string                     `json:"error,omitempty"`
 	OutputDir       string                     `json:"output_dir,omitempty"`
 	TemplateID      string                     `json:"template_id,omitempty"`
 	TemplateAction  string                     `json:"template_action"`
@@ -180,6 +182,8 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 	}
 
 	summary := &workerRunSummary{
+		Type:           "worker_run",
+		Status:         "failed", // flipped to passed only when every cycle completes cleanly
 		RunID:          runID,
 		OutputDir:      opts.OutputDir,
 		TemplateAction: "none",
@@ -244,6 +248,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 	if prof.Runtime == profile.RuntimeFastSandboxOverlayBD {
 		resolution, tplErr := resolveWorkerTemplate(ctx, prof, sdkCfg, opts.TemplateID, a.Logger, 2*time.Second)
+		summary.TemplateID, summary.TemplateAction = resolution.TemplateID, resolution.Action
 		if tplErr != nil {
 			return summary, fmt.Errorf("ensure overlaybd template in server catalog: %w", tplErr)
 		}
@@ -1000,7 +1005,9 @@ func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.
 // templateResolution records how the golden template used by a worker run was obtained.
 type templateResolution struct {
 	TemplateID string `json:"template_id"`
-	// Action is one of: explicit, profile, reused, adopted_pending, created, unsupported, unavailable, none.
+	// Action is one of: explicit, profile, reused, adopted_pending, created, unsupported
+	// (server without /v1/templates), unavailable (catalog unreachable; Err is set), none.
+	// Error carries the detail for the unsupported / unavailable outcomes.
 	Action      string `json:"action"`
 	Image       string `json:"image,omitempty"`
 	ManifestRef string `json:"manifest_ref,omitempty"`
@@ -1108,10 +1115,10 @@ func ensureWorkerTemplate(
 			res.Action, res.Error = "unsupported", err.Error()
 			return res, nil
 		}
-		// Degrade gracefully when running offline/unit tests without a live server.
-		log.Warn("failed to list server templates; skipping automatic template creation", "error", err)
+		// Every other failure (unreachable server, 5xx, RBAC) means the catalog could not be
+		// consulted; continuing without a template would only move the failure into the suites.
 		res.Action, res.Error = "unavailable", err.Error()
-		return res, nil
+		return res, fmt.Errorf("list server templates: %w", err)
 	}
 
 	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage); id != "" {
@@ -1190,6 +1197,7 @@ func ensureWorkerTemplate(
 	}
 	info, err := waitForServerTemplate(ctx, lc, created.TemplateID, pollInterval, log)
 	if err != nil {
+		res.Error = err.Error()
 		return res, err
 	}
 	res.ManifestRef = info.Status.ManifestRef

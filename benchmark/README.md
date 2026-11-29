@@ -98,7 +98,7 @@ Key operational behavior:
 
 Every command is designed to be composed by an agent or script: each one does a single thing, speaks JSON, and reports its outcome through the exit code.
 
-- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. A command that fails before producing its document prints `{"error": …, "exit_code": …}` instead, so stdout is never silently empty. `run --json` prints JSON Lines instead, one object per line in execution order; dispatch on `type`: `preflight` and `env_up` (with `--provision`), `runner`, the worker's `run` summary, then `env_down` (with `--teardown`). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only and reject `--json=false`.
+- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. A command that fails before producing its document prints `{"error": …, "exit_code": …}` instead, so stdout is never silently empty. `run --json` prints JSON Lines instead, one object per line in execution order; dispatch on `type`: `preflight` and `env_up` (with `--provision`), `runner`, `worker_run` (the worker's summary, which carries `status` and, on failure, `error`), then `env_down` (with `--teardown`). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only and reject `--json=false`.
 - **Exit codes**: `0` success, `1` usage or infrastructure error, `2` a check ran and failed (`preflight`, `env status`, a benchmark suite, a leak audit), `3` `compare --fail-on-regression` detected a regression, `130` interrupted. `run` propagates the in-cluster worker's exit code.
 
 | Exit | Meaning |
@@ -124,16 +124,17 @@ opensandbox-bench env up --only template,pool --json      # steps: [{name, statu
 
 # Inspect what is actually running (image digests, template phase, pool fastlets, leaked isolation taints)
 opensandbox-bench env status --json                       # exits 2 when not ready
-opensandbox-bench env status --wait --timeout 15m         # poll until ready
+opensandbox-bench env status --wait --timeout 15m         # poll until ready; a timeout is still exit 2 with the last status document
 
 # Separate teardown from verification
 opensandbox-bench env down --skip-audit --json
-opensandbox-bench env audit --json                        # exits 2 on any leak gate
+opensandbox-bench env audit --json                        # post-teardown audit: exits 2 on any leak gate
+opensandbox-bench env audit --baseline baseline.json --json   # while the stack is running (see below)
 ```
 
 A step that fails stops the pipeline; the `--json` result lists every later step as `skipped` so the next invocation can resume with `--only`. `--only` selects exactly the named steps and never opts into a gated one: `--only prepare-nodes` is rejected unless `--prepare-nodes` is passed as well, and `redis` / `otel` must be enabled by the profile. A step re-derives whatever an earlier step would have produced (the `pool` step resolves the dataplane pull secrets itself when `pull-secrets` did not run), so any `--only` combination applies the same objects as the full pipeline.
 
-`env plan` prints the full resolved Helm values, including everything passed with `--values`, with credential-like values redacted: keys ending in `password`, `token`, `api_key`, `secret`, `credentials`, or `dsn` (case and punctuation ignored) and the `value` of a `{name, value}` pair whose `name` looks like a credential. Pass `--show-secrets` to print them verbatim. Redaction goes by key name only, so free-form strings such as `configToml` appear as they are; review plan output before pasting it anywhere. `env down` runs every step before the Helm uninstall best-effort: problems are logged and listed under `warnings` in the `--json` result instead of failing the teardown, and leftover isolation taints are cleared before the uninstall so they cannot be skipped by a failed uninstall.
+`env plan` prints the full resolved Helm values, including everything passed with `--values`, with credential-like values redacted: keys ending in `password`, `token`, `api_key`, `secret`, `credentials`, or `dsn` (case and punctuation ignored), the `value` of a `{name, value}` pair whose `name` looks like a credential, and `key = value` / `key: value` assignments with such keys inside multi-line strings such as `opensandbox-server.configToml`. Pass `--show-secrets` to print them verbatim. Redaction goes by key name only, so review plan output before pasting it anywhere. `env down` runs every step before the Helm uninstall best-effort: problems are logged and listed under `warnings` in the `--json` result instead of failing the teardown, and leftover isolation taints are cleared before the uninstall so they cannot be skipped by a failed uninstall.
 
 ### Run primitives
 
@@ -142,6 +143,8 @@ A step that fails stops the pipeline; the `--json` result lists every later step
 - `--template-id <id>` uses that server-catalog template as-is, after checking that it exists and is `Succeeded` (skipped only when the server does not expose the catalog API); without it the worker lists, adopts, or creates the golden OverlayBD template.
 - `--no-leak-audit` skips the post-run leak audit; audit several runs together with `worker leak-audit baseline` before and `worker leak-audit check --baseline` after.
 - `--warmup <n>` controls the unmeasured warm-up sandbox creations per suite (default `2`, `0` disables).
+
+`env audit` has two modes. After `env down` it is the post-teardown audit: any ublk device, Firecracker PID, or OOM kill is a leak. While the stack is still running that would miscount the warm ublk pool and pre-run OOM kills, so it then behaves like `worker leak-audit check` and requires `--baseline <file>` with the counters captured by `worker leak-audit baseline` before the runs; without one it refuses. When the fastlet image exports no per-state admission slot series, the slot-leak gate cannot be evaluated: the audit then reports `checks.admission_slots: "unknown"` and `incomplete: true` with a warning instead of passing silently.
 
 Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
 

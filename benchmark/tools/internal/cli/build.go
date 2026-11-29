@@ -84,6 +84,10 @@ Prerequisites:
   - Local OpenSandbox (--opensandbox-dir) and/or fast-sandbox (--fast-sandbox-dir)
     source checkouts matching the selected --components.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
+				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
+			}
+
 			selected := splitCSV(componentsFlag)
 			plan, err := builder.ResolveComponents(selected, ociToolsImage)
 			if err != nil {
@@ -143,10 +147,6 @@ Prerequisites:
 			}
 			if needsFSB && strings.TrimSpace(fsbDir) == "" {
 				fsbDir = detectFastSandboxRepoDir(osbDir)
-			}
-
-			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
-				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
 			}
 
 			tolerations := make([]corev1.Toleration, 0, len(tolerationSpecs))

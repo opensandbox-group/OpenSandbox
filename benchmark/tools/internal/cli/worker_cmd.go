@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -120,6 +121,10 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		opts.LeakAuditGraceSet = cmd.Flags().Changed("leak-audit-grace")
 		summary, err := a.runWorker(cmd.Context(), opts)
+		if summary != nil && err != nil {
+			summary.Status = "failed"
+			summary.Error = err.Error()
+		}
 		if opts.AsJSON && summary != nil {
 			if writeErr := writeJSONLine(cmd.OutOrStdout(), summary); writeErr != nil {
 				return writeErr
@@ -244,6 +249,9 @@ func (a *App) newWorkerTemplateCmd() *cobra.Command {
 			return err
 		}
 		res, err := resolveWorkerTemplate(cmd.Context(), prof, sdkCfg, templateID, a.Logger, pollInterval)
+		if err != nil {
+			res.Error = err.Error()
+		}
 		if res.Action != "none" {
 			if writeErr := writeJSON(cmd.OutOrStdout(), res); writeErr != nil {
 				return writeErr
@@ -467,6 +475,9 @@ around several ` + "`worker run --no-leak-audit`" + ` invocations to audit them 
 		raw, err := json.MarshalIndent(baseline, "", "  ")
 		if err != nil {
 			return fmt.Errorf("encode leak-audit baseline: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(baselineOutput), 0o755); err != nil {
+			return fmt.Errorf("create leak-audit baseline directory: %w", err)
 		}
 		if err := os.WriteFile(baselineOutput, append(raw, '\n'), 0o644); err != nil {
 			return fmt.Errorf("write leak-audit baseline %s: %w", baselineOutput, err)

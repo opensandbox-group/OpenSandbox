@@ -24,6 +24,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
+
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/provisioner"
 )
 
@@ -195,6 +197,9 @@ residual Sandbox CRs, and any node still carrying the bench isolation taint.
 		}
 		status, waitErr := prov.WaitReady(cmd.Context(), prof, opts, timeout)
 		if status == nil {
+			if waitErr != nil && errors.Is(waitErr, context.DeadlineExceeded) {
+				return VerificationError(fmt.Errorf("stack not ready after %s: no status could be obtained (%w)", timeout, waitErr))
+			}
 			return waitErr
 		}
 		if err := writeJSON(cmd.OutOrStdout(), status); err != nil {
@@ -253,14 +258,38 @@ func (a *App) newEnvUpCmd() *cobra.Command {
 		opts := a.provisionerOptions(cf, kc)
 		opts.Only, opts.Skip, opts.ValuesFiles, opts.PrepareNodes = selection.Only, selection.Skip, selection.ValuesFiles, selection.PrepareNodes
 		res, err := prov.Up(cmd.Context(), prof, opts)
-		if res != nil && *asJSON {
-			if writeErr := writeJSON(cmd.OutOrStdout(), res); writeErr != nil {
-				return writeErr
+		if res != nil {
+			if *asJSON {
+				if writeErr := writeJSON(cmd.OutOrStdout(), res); writeErr != nil {
+					return writeErr
+				}
+			} else {
+				renderStepResults(cmd.OutOrStdout(), res.Steps)
 			}
 		}
 		return err
 	}
 	return cmd
+}
+
+// renderStepResults prints one line per step for humans; JSON consumers get the same data
+// from the --json document.
+func renderStepResults(w io.Writer, steps []provisioner.StepResult) {
+	for _, step := range steps {
+		mark := "✓"
+		if step.Status == "failed" {
+			mark = "✗"
+		} else if step.Status == "skipped" {
+			mark = "-"
+		}
+		_, _ = fmt.Fprintf(w, "%s %s (%dms)\n", mark, step.Name, step.DurationMS)
+		for _, warning := range step.Warnings {
+			_, _ = fmt.Fprintf(w, "  ! %s\n", warning)
+		}
+		if step.Error != "" {
+			_, _ = fmt.Fprintf(w, "  %s\n", step.Error)
+		}
+	}
 }
 
 func renderPlan(w io.Writer, plan *provisioner.UpPlan) {
@@ -285,20 +314,40 @@ func renderPlan(w io.Writer, plan *provisioner.UpPlan) {
 func (a *App) newEnvAuditCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "audit",
-		Short: "Run the post-teardown leak audit (residual CRs, ublk devices, Firecracker PIDs, OOM kills, StateRoot headroom) (JSON)",
+		Short: "Check the cluster for leaks (JSON); exits 2 when any leak gate fails",
+		Long: `Check the cluster for leaks (JSON); exits 2 when any leak gate fails.
+
+While the benchmark stack is running this is the same audit as ` + "`worker leak-audit check`" + `:
+it subtracts the warm ublk pool and the pre-run counters recorded in --baseline, so a
+baseline captured by ` + "`worker leak-audit baseline`" + ` before the runs is required. Once the
+stack is torn down it runs the post-teardown audit instead, where any ublk device or
+Firecracker PID is a leak.`,
 	}
 	cf := addClusterFlags(cmd, defaultProfileUsage)
+	var opts provisioner.Options
+	var auditBaselinePath string
+	cmd.Flags().StringVar(&auditBaselinePath, "baseline", "", "Leak-audit baseline JSON written by 'worker leak-audit baseline' (required while the stack is running)")
+	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "grace", collector.DefaultLeakAuditGracePeriod, "How long to wait for async CR finalizer cleanup before judging residual CRs")
 	addJSONOnlyFlag(cmd)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		prov, prof, err := a.provisioner(cf.Profile)
 		if err != nil {
 			return err
 		}
+		if auditBaselinePath != "" {
+			baseline, err := loadLeakAuditBaseline(auditBaselinePath)
+			if err != nil {
+				return err
+			}
+			opts.LeakAuditBaseline = &baseline
+		}
 		kc, err := a.NewKubeClients(cf.Kubeconfig, cf.KubeContext)
 		if err != nil {
 			return err
 		}
-		audit, err := prov.Audit(cmd.Context(), prof, a.provisionerOptions(cf, kc))
+		auditOpts := a.provisionerOptions(cf, kc)
+		auditOpts.LeakAuditBaseline, auditOpts.LeakAuditGrace = opts.LeakAuditBaseline, opts.LeakAuditGrace
+		audit, err := prov.Audit(cmd.Context(), prof, auditOpts)
 		if audit != nil {
 			if writeErr := writeJSON(cmd.OutOrStdout(), audit); writeErr != nil {
 				return writeErr
@@ -341,8 +390,11 @@ func (a *App) newEnvDownCmd() *cobra.Command {
 				if writeErr := writeJSON(cmd.OutOrStdout(), res); writeErr != nil {
 					return writeErr
 				}
-			} else if res.LeakAudit != nil {
-				renderLeakAuditSummary(cmd.OutOrStdout(), res.LeakAudit)
+			} else {
+				renderStepResults(cmd.OutOrStdout(), res.Steps)
+				if res.LeakAudit != nil {
+					renderLeakAuditSummary(cmd.OutOrStdout(), res.LeakAudit)
+				}
 			}
 		}
 		if err != nil {

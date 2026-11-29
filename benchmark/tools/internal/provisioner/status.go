@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,10 +63,11 @@ type WorkloadStatus struct {
 
 // HelmReleaseStatus reports the Helm release that owns the OpenSandbox stack.
 type HelmReleaseStatus struct {
-	Name         string `json:"name"`
-	Namespace    string `json:"namespace"`
-	Status       string `json:"status"` // Helm release status, or not_found / unknown
-	ChartVersion string `json:"chart_version,omitempty"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace"`
+	Status    string `json:"status"` // Helm release status, or not_found / unknown
+	// Revision is the release revision (`version` in `helm status -o json`, an integer).
+	Revision     int    `json:"revision"`
 	AppVersion   string `json:"app_version,omitempty"`
 	LastDeployed string `json:"last_deployed,omitempty"`
 	Error        string `json:"error,omitempty"`
@@ -267,8 +269,10 @@ func (p *OverlayBDProvisioner) status(ctx context.Context, rc *resolvedClients, 
 	return st, nil
 }
 
-// WaitReady polls Status until the stack is ready or timeout elapses, returning the last
-// status observed either way (nil only when no probe succeeded).
+// WaitReady polls Status until the stack is ready or timeout elapses. On timeout it still
+// returns a status document: the last one observed, or — when not a single probe finished
+// inside the timeout — one taken afterwards under an independent bounded context, so the
+// caller can always report what was wrong instead of a bare "deadline exceeded".
 func (p *OverlayBDProvisioner) WaitReady(ctx context.Context, prof *profile.BenchmarkProfile, opts Options, timeout time.Duration) (*StackStatus, error) {
 	if prof == nil {
 		return nil, fmt.Errorf("benchmark profile must not be nil")
@@ -297,8 +301,22 @@ func (p *OverlayBDProvisioner) WaitReady(ctx context.Context, prof *profile.Benc
 		last = st
 		return st.Ready, nil
 	})
+	if err != nil && last == nil && ctx.Err() == nil {
+		finalCtx, cancel := context.WithTimeout(context.Background(), finalStatusProbeTimeout)
+		defer cancel()
+		if helm == nil {
+			helm = p.helmReleaseStatus(finalCtx, rc, opts, systemNS)
+		}
+		if st, stErr := p.status(finalCtx, rc, prof, opts, helm); stErr == nil {
+			last = st
+		}
+	}
 	return last, err
 }
+
+// finalStatusProbeTimeout bounds the one extra Status taken after a --wait timeout that
+// produced no document at all.
+const finalStatusProbeTimeout = 30 * time.Second
 
 func boolCheck(ok bool) string {
 	if ok {
@@ -415,25 +433,41 @@ func (p *OverlayBDProvisioner) helmReleaseStatus(ctx context.Context, rc *resolv
 	if warning := strings.TrimSpace(string(stderr)); warning != "" {
 		hs.Warnings = []string{"helm status stderr: " + warning}
 	}
+	parsed, err := ParseHelmStatus(stdout)
+	if err != nil {
+		hs.Error = err.Error()
+		return hs
+	}
+	hs.Name, hs.Status, hs.Revision = parsed.Name, parsed.Status, parsed.Revision
+	hs.AppVersion, hs.LastDeployed = parsed.AppVersion, parsed.LastDeployed
+	return hs
+}
+
+// ParseHelmStatus decodes the stdout of `helm status -o json` (Helm 3). Helm emits the
+// release revision as the integer `version`; json.Number also tolerates a quoted one.
+func ParseHelmStatus(stdout []byte) (HelmReleaseStatus, error) {
 	var parsed struct {
-		Name       string `json:"name"`
-		Version    string `json:"version"`
-		AppVersion string `json:"app_version"`
+		Name       string      `json:"name"`
+		Version    json.Number `json:"version"`
+		AppVersion string      `json:"app_version"`
 		Info       struct {
 			Status       string `json:"status"`
 			LastDeployed string `json:"last_deployed"`
 		} `json:"info"`
 	}
 	if err := json.Unmarshal(stdout, &parsed); err != nil {
-		hs.Error = fmt.Sprintf("parse `helm status` stdout: %v", err)
-		return hs
+		return HelmReleaseStatus{}, fmt.Errorf("parse `helm status` stdout: %w", err)
 	}
-	hs.Name = parsed.Name
-	hs.Status = parsed.Info.Status
-	hs.ChartVersion = parsed.Version
-	hs.AppVersion = parsed.AppVersion
-	hs.LastDeployed = parsed.Info.LastDeployed
-	return hs
+	hs := HelmReleaseStatus{
+		Name:         parsed.Name,
+		Status:       parsed.Info.Status,
+		AppVersion:   parsed.AppVersion,
+		LastDeployed: parsed.Info.LastDeployed,
+	}
+	if rev, err := strconv.Atoi(parsed.Version.String()); err == nil {
+		hs.Revision = rev
+	}
+	return hs, nil
 }
 
 // templateStatus prefers the opensandbox-server catalog (the source `env up` uses) and

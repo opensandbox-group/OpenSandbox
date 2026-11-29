@@ -18,12 +18,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -238,7 +240,11 @@ func (p *OverlayBDProvisioner) Up(ctx context.Context, prof *profile.BenchmarkPr
 	return result, err
 }
 
-// Audit runs the post-teardown leak audit against the current cluster state.
+// Audit checks the cluster for leaks. While the stack is running it behaves like the
+// in-cluster `worker leak-audit check`: warm-pool ublk devices and the pre-run OOM counters
+// recorded in Options.LeakAuditBaseline are subtracted instead of being reported as leaks
+// (the baseline is required in that case). Once the stack is gone it runs the post-teardown
+// audit, where any ublk device or Firecracker PID is a leak.
 func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error) {
 	if prof == nil {
 		return nil, fmt.Errorf("benchmark profile must not be nil")
@@ -248,7 +254,63 @@ func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.Benchmar
 		return nil, err
 	}
 	_, resourceNS, benchNS := resolveNamespaces(prof)
-	return p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
+
+	running := false
+	if rc.restCfg != nil {
+		if running, err = p.stackRunning(ctx, rc, prof); err != nil {
+			return nil, err
+		}
+	}
+	if !running {
+		return p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
+	}
+	if opts.LeakAuditBaseline == nil {
+		return nil, fmt.Errorf("the benchmark stack is still running, so a post-teardown audit would count the warm ublk pool and pre-run OOM kills as leaks; pass --baseline captured by `worker leak-audit baseline` before the run, or tear the stack down first")
+	}
+
+	clients, err := collector.NewClientsFromConfig(rc.restCfg, rc.logger)
+	if err != nil {
+		return nil, err
+	}
+	base := opts.LeakAuditBaseline
+	grace := opts.LeakAuditGrace
+	if grace <= 0 {
+		grace = collector.DefaultLeakAuditGracePeriod
+	}
+	return collector.NewLeakAuditor(collector.ConfigFromProfile(prof), clients).Audit(ctx, collector.LeakAuditOptions{
+		MinStateRootFreeGiB:    highDensityMinStateRootFreeGiB(prof),
+		BaselineHostOOMKills:   base.HostOOMKills,
+		BaselineCgroupOOMKills: base.CgroupOOMKills,
+		BaselineCleanSlots:     base.CleanSlots,
+		BaselineNonIdleUblk:    base.BaselineNonIdleUblk,
+		GracePeriod:            grace,
+		PollInterval:           p.pollInterval(),
+	})
+}
+
+// stackRunning reports whether any firecracker-runtime pod is still up, i.e. whether the
+// data plane that owns the warm ublk pool exists.
+func (p *OverlayBDProvisioner) stackRunning(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile) (bool, error) {
+	systemNS, resourceNS, _ := resolveNamespaces(prof)
+	for _, ns := range uniqueStrings(systemNS, resourceNS) {
+		pods, err := rc.kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: "app=fast-sandbox,component=firecracker-runtime"})
+		if err != nil {
+			return false, fmt.Errorf("list firecracker-runtime pods in %q: %w", ns, err)
+		}
+		for i := range pods.Items {
+			if pods.Items[i].Status.Phase == corev1.PodRunning && pods.Items[i].DeletionTimestamp == nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func highDensityMinStateRootFreeGiB(prof *profile.BenchmarkProfile) float64 {
+	if prof != nil && prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
+		return float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
+	}
+	return 0
 }
 
 // Down tears the stack down by running the teardown steps in order and finishes with the
@@ -490,8 +552,9 @@ func isSecretKey(key string) bool {
 }
 
 // redactSecrets returns a deep copy of values in which every non-empty string leaf under a
-// credential-like key is replaced. It is a best-effort, key-name based filter for the Plan
-// output only: free-form strings (such as configToml) are printed as they are.
+// credential-like key is replaced, and every `key = value` assignment inside multi-line
+// strings (such as opensandbox-server.configToml) is redacted the same way. It is a
+// best-effort, key-name based filter for the Plan output only.
 func redactSecrets(values map[string]any) map[string]any {
 	out := make(map[string]any, len(values))
 	// Helm-style {name, value} pairs (env vars, headers) keep the credential in `value`
@@ -526,8 +589,39 @@ func redactValue(key string, value any) any {
 		if isSecretKey(key) && v != "" {
 			return redactedValue
 		}
+		if strings.Contains(v, "\n") {
+			return redactInlineSecrets(v)
+		}
 	}
 	return value
+}
+
+// inlineAssignment matches one `key = value` (TOML), `key: value` (YAML-like) or `KEY=value`
+// (environment style) line inside a free-form string such as opensandbox-server.configToml.
+var inlineAssignment = regexp.MustCompile(`^(\s*)([A-Za-z0-9_.-]+)(\s*(?:=|:)\s*)(.*?)(\s*,?)$`)
+
+// redactInlineSecrets applies the key-name redaction to each assignment line of a multi-line
+// string, leaving section headers, comments, and non-empty non-secret values untouched.
+func redactInlineSecrets(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		m := inlineAssignment.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		val := strings.TrimSpace(m[4])
+		if val == "" || val == `""` || val == "''" {
+			continue
+		}
+		if isSecretKey(m[2]) {
+			quote := `"`
+			if strings.HasPrefix(val, "'") {
+				quote = "'"
+			}
+			lines[i] = m[1] + m[2] + m[3] + quote + redactedValue + quote + m[5]
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // resolveHelmValues returns BuildHelmValues merged with any --values files (later files win).
