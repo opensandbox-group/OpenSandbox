@@ -61,13 +61,13 @@ type Metadata struct {
 }
 
 type EnvironmentSpec struct {
-	SystemNamespace     string       `yaml:"systemNamespace" json:"systemNamespace"`
-	ResourceNamespace   string       `yaml:"resourceNamespace" json:"resourceNamespace"`
-	BenchNamespace      string       `yaml:"benchNamespace" json:"benchNamespace"`
-	PrepareNodes        bool         `yaml:"prepareNodes" json:"prepareNodes"`
-	Runner              RunnerSpec   `yaml:"runner" json:"runner"`
-	ImageRegistryMirror string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
-	Registry            RegistrySpec `yaml:"registry" json:"registry"`
+	SystemNamespace       string       `yaml:"systemNamespace" json:"systemNamespace"`
+	ResourceNamespace     string       `yaml:"resourceNamespace" json:"resourceNamespace"`
+	BenchNamespace        string       `yaml:"benchNamespace" json:"benchNamespace"`
+	PrepareNodes          bool         `yaml:"prepareNodes" json:"prepareNodes"`
+	Runner                RunnerSpec   `yaml:"runner" json:"runner"`
+	ImageRegistryMirror   string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
+	Registry              RegistrySpec `yaml:"registry" json:"registry"`
 	Redis                 RedisSpec    `yaml:"redis" json:"redis"`
 	Tracing               TracingSpec  `yaml:"tracing" json:"tracing"`
 	LeakAuditGraceSeconds *int         `yaml:"leakAuditGraceSeconds,omitempty" json:"leakAuditGraceSeconds,omitempty"`

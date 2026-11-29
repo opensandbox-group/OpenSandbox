@@ -45,12 +45,12 @@ const (
 	DefaultRunnerPodName            = "opensandbox-bench-runner"
 	DefaultRunnerServiceAccountName = "opensandbox-bench-runner"
 	DefaultRunnerContainerName      = "runner"
-	DefaultRemoteBinaryPath    = "/tmp/opensandbox-bench"
-	DefaultRemoteProfilePath   = "/tmp/bench-profile.yaml"
-	DefaultRemoteAPIKeyPath    = "/tmp/.opensandbox-api-key"
-	DefaultRemoteBundleDir     = "/tmp/run-bundle"
-	FirecrackerNodeLabelKey    = "fast-sandbox.io/firecracker-node"
-	RunnerSpecHashAnnotation   = "bench.opensandbox.io/runner-spec-hash"
+	DefaultRemoteBinaryPath         = "/tmp/opensandbox-bench"
+	DefaultRemoteProfilePath        = "/tmp/bench-profile.yaml"
+	DefaultRemoteAPIKeyPath         = "/tmp/.opensandbox-api-key"
+	DefaultRemoteBundleDir          = "/tmp/run-bundle"
+	FirecrackerNodeLabelKey         = "fast-sandbox.io/firecracker-node"
+	RunnerSpecHashAnnotation        = "bench.opensandbox.io/runner-spec-hash"
 )
 
 // ExecRequest describes a single command executed inside a container via pods/exec.

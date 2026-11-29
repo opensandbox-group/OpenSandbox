@@ -67,22 +67,22 @@ type MetricsSnapshotter interface {
 // StepTelemetrySnapshot holds a synchronized point-in-time host memory,
 // Firecracker smaps_rollup PSS/RSS, daemon RSS, and CPU/Load snapshot.
 type StepTelemetrySnapshot struct {
-	MemTotalMiB          float64 `json:"mem_total_mib,omitempty"`
-	MemAvailableMiB      float64 `json:"mem_available_mib,omitempty"`
-	CachedMiB            float64 `json:"cached_mib,omitempty"`
-	BuffersMiB           float64 `json:"buffers_mib,omitempty"`
-	SlabMiB              float64 `json:"slab_mib,omitempty"`
-	SReclaimableMiB      float64 `json:"sreclaimable_mib,omitempty"`
-	SUnreclaimMiB        float64 `json:"sunreclaim_mib,omitempty"`
-	FCPIDCount           int     `json:"fc_pid_count,omitempty"`
-	FCPssAvgMiB          float64 `json:"fc_pss_avg_mib,omitempty"`
-	FCRssAvgMiB          float64 `json:"fc_rss_avg_mib,omitempty"`
-	FastletRSSMiB        float64 `json:"fastlet_rss_mib,omitempty"`
-	EgressRSSMiB         float64 `json:"egress_rss_mib,omitempty"`
-	UblkdRSSMiB          float64 `json:"ublkd_rss_mib,omitempty"`
-	ProxyRSSMiB          float64 `json:"proxy_rss_mib,omitempty"`
-	CPUUtilPct           float64 `json:"cpu_util_pct,omitempty"`
-	Load1m               float64 `json:"load_1m,omitempty"`
+	MemTotalMiB            float64            `json:"mem_total_mib,omitempty"`
+	MemAvailableMiB        float64            `json:"mem_available_mib,omitempty"`
+	CachedMiB              float64            `json:"cached_mib,omitempty"`
+	BuffersMiB             float64            `json:"buffers_mib,omitempty"`
+	SlabMiB                float64            `json:"slab_mib,omitempty"`
+	SReclaimableMiB        float64            `json:"sreclaimable_mib,omitempty"`
+	SUnreclaimMiB          float64            `json:"sunreclaim_mib,omitempty"`
+	FCPIDCount             int                `json:"fc_pid_count,omitempty"`
+	FCPssAvgMiB            float64            `json:"fc_pss_avg_mib,omitempty"`
+	FCRssAvgMiB            float64            `json:"fc_rss_avg_mib,omitempty"`
+	FastletRSSMiB          float64            `json:"fastlet_rss_mib,omitempty"`
+	EgressRSSMiB           float64            `json:"egress_rss_mib,omitempty"`
+	UblkdRSSMiB            float64            `json:"ublkd_rss_mib,omitempty"`
+	ProxyRSSMiB            float64            `json:"proxy_rss_mib,omitempty"`
+	CPUUtilPct             float64            `json:"cpu_util_pct,omitempty"`
+	Load1m                 float64            `json:"load_1m,omitempty"`
 	CPUPressureSomeAvg60   float64            `json:"cpu_psi_some_avg60,omitempty"`
 	MemPressureFullAvg60   float64            `json:"mem_psi_full_avg60,omitempty"`
 	PerNodeMemAvailableMiB map[string]float64 `json:"per_node_mem_available_mib,omitempty"`

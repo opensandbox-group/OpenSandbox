@@ -219,7 +219,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 		}
 
 		var (
-			firstErr          error
+			firstErr           error
 			cyclePeakSandboxes int
 		)
 		for idx, s := range selected {

@@ -48,9 +48,11 @@ type stubWorkerSuite struct {
 	runErr error
 }
 
-func (s *stubWorkerSuite) Name() string                { return s.name }
-func (s *stubWorkerSuite) Description() string         { return "stub suite" }
-func (s *stubWorkerSuite) SupportedRuntimes() []string { return []string{profile.RuntimeFastSandboxOverlayBD} }
+func (s *stubWorkerSuite) Name() string        { return s.name }
+func (s *stubWorkerSuite) Description() string { return "stub suite" }
+func (s *stubWorkerSuite) SupportedRuntimes() []string {
+	return []string{profile.RuntimeFastSandboxOverlayBD}
+}
 func (s *stubWorkerSuite) Run(_ context.Context, _ suite.RunContext) (*report.SuiteResult, []suite.OperationSample, error) {
 	return s.result, nil, s.runErr
 }

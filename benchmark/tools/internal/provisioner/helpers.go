@@ -47,9 +47,9 @@ import (
 )
 
 const (
-	defaultHelmReleaseName = "opensandbox"
-	defaultPollInterval    = 2 * time.Second
-	defaultReadyTimeout    = 10 * time.Minute
+	defaultHelmReleaseName   = "opensandbox"
+	defaultPollInterval      = 2 * time.Second
+	defaultReadyTimeout      = 10 * time.Minute
 	defaultStateRoot         = "/var/lib/fast-sandbox/firecracker"
 	defaultUblkdSocketPath   = "/run/fast-sandbox/overlaybd/ublkd.sock"
 	defaultOverlayBDCredPath = "/run/fast-sandbox/overlaybd/cred.json"
@@ -61,16 +61,16 @@ const (
 	goldenTemplateRoleValue      = "golden"
 	opensandboxServerServiceName = "opensandbox-server"
 
-	firecrackerNodeLabelKey    = "fast-sandbox.io/firecracker-node"
-	firecrackerReadyCondition  = corev1.NodeConditionType("FirecrackerReady")
-	runnerServiceAccountName   = RunnerServiceAccountName
-	runnerClusterRoleName      = RunnerServiceAccountName
-	ephemeralRegistryName      = "opensandbox-bench-registry"
-	ephemeralRegistryPort      = 5000
-	ephemeralRegistryTLSSecret = "opensandbox-bench-registry-tls"
-	ephemeralRegistryCASecret  = "opensandbox-bench-registry-ca"
-	agentRegistrySecretName    = "fast-sandbox-agent-registry"
-	ociPublishSecretName       = "template-oci-publish-secret"
+	firecrackerNodeLabelKey          = "fast-sandbox.io/firecracker-node"
+	firecrackerReadyCondition        = corev1.NodeConditionType("FirecrackerReady")
+	runnerServiceAccountName         = RunnerServiceAccountName
+	runnerClusterRoleName            = RunnerServiceAccountName
+	ephemeralRegistryName            = "opensandbox-bench-registry"
+	ephemeralRegistryPort            = 5000
+	ephemeralRegistryTLSSecret       = "opensandbox-bench-registry-tls"
+	ephemeralRegistryCASecret        = "opensandbox-bench-registry-ca"
+	agentRegistrySecretName          = "fast-sandbox-agent-registry"
+	ociPublishSecretName             = "template-oci-publish-secret"
 	ephemeralRedisName               = "opensandbox-bench-redis"
 	ephemeralRedisPort               = 6379
 	otelObsNamespace                 = "opensandbox-bench-obs"

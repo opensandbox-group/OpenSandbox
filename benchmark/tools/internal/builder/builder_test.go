@@ -1134,9 +1134,9 @@ func TestBuildKitRunner_DeletesPodAndSecretOnContextCancellation(t *testing.T) {
 	)
 
 	var (
-		delMu          sync.Mutex
-		podDelOpts     *metav1.DeleteOptions
-		secretDelOpts  *metav1.DeleteOptions
+		delMu         sync.Mutex
+		podDelOpts    *metav1.DeleteOptions
+		secretDelOpts *metav1.DeleteOptions
 	)
 	cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if da, ok := action.(k8stesting.DeleteAction); ok {
