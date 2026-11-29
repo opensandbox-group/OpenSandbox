@@ -24,6 +24,9 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 |-------|------------------|
 | `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
 | `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
+| `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash) |
+| `rootfs-only-restore` | RootfsOnly snapshot create/fork across source stall, warm/cold cache, fan-out, cross-node, and resource overrides |
+| `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
 | `high-density-soak` | Multi-node active sandbox capacity, memory oversubscription ratios, Firecracker PSS/RSS, and OOM behavior |
 | `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |
 | `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
@@ -87,9 +90,58 @@ Run a suite inside a Kubernetes cluster (`opensandbox-bench run` launches an iso
 
 Key operational behavior:
 
-- **Runner lifecycle**: Creates `opensandbox-bench-runner-<id>` (avoiding `fast-sandbox.io/firecracker-node=true` nodes) and deletes it automatically on exit unless `--keep-runner` is set; pass `--worker-binary` to skip local cross-compilation.
-- **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:8080` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
+- **Runner lifecycle**: Creates `opensandbox-bench-runner-<id>` (avoiding `fast-sandbox.io/firecracker-node=true` nodes) and deletes it automatically on exit unless `--keep-runner` is set; pass `--worker-binary` to skip local cross-compilation. `--runner-pod <name>` reuses (or creates) a named Runner Pod across runs and keeps it on exit unless `--keep-runner=false` is passed explicitly.
+- **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:80` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
 - **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources.
+
+## CLI Contract for Automation
+
+Every command is designed to be composed by an agent or script: each one does a single thing, speaks JSON, and reports its outcome through the exit code.
+
+- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. `run --json` prints JSON Lines instead (one object per line: `runner`, then `preflight` / `env_up` / `env_down` when `--provision` / `--teardown` are used, then the worker's `run` summary). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only.
+- **Exit codes**: `0` success, `1` usage or infrastructure error, `2` a check ran and failed (`preflight`, `env status`, a benchmark suite, a leak audit), `3` `compare --fail-on-regression` detected a regression, `130` interrupted. `run` propagates the in-cluster worker's exit code.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Success (all checks that ran passed) |
+| `1` | Usage, input, or infrastructure error |
+| `2` | Verification failed: preflight, stack readiness, suite, or leak audit |
+| `3` | Regression detected by `compare --fail-on-regression` |
+| `130` | Interrupted (SIGINT/SIGTERM) |
+
+### Environment primitives
+
+`env up` runs a fixed pipeline of idempotent steps, in this order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes`, `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. `prepare-nodes` is opt-in (`--prepare-nodes`); `redis` and `otel` follow the profile.
+
+```bash
+# What would run for this profile, and the exact Helm values? (no cluster access)
+opensandbox-bench env plan --profile my-profile.yaml
+opensandbox-bench env up --dry-run --skip otel            # same plan as text
+
+# Provision or repair one stage at a time; extra Helm values close the `build --write-values` seam
+opensandbox-bench env up --values build/helm-overrides.yaml --json
+opensandbox-bench env up --only template,pool --json      # steps: [{name, status, duration_ms, error}]
+
+# Inspect what is actually running (image digests, template phase, pool fastlets, leaked isolation taints)
+opensandbox-bench env status --json                       # exits 2 when not ready
+opensandbox-bench env status --wait --timeout 15m         # poll until ready
+
+# Separate teardown from verification
+opensandbox-bench env down --skip-audit --json
+opensandbox-bench env audit --json                        # exits 2 on any leak gate
+```
+
+A step that fails stops the pipeline; the `--json` result lists every later step as `skipped` so the next invocation can resume with `--only`.
+
+### Run primitives
+
+`run` (and the in-cluster `worker run` it drives) hides three side effects by default; each has an opt-out so the step can be done explicitly instead:
+
+- `--template-id <id>` uses that server-catalog template as-is; without it the worker lists, adopts, or creates the golden OverlayBD template.
+- `--no-leak-audit` skips the post-run leak audit; audit several runs together with `worker leak-audit baseline` before and `worker leak-audit check --baseline` after.
+- `--warmup <n>` controls the unmeasured warm-up sandbox creations per suite (default `2`, `0` disables).
+
+Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
 
 ## Reference ACK Environment
 

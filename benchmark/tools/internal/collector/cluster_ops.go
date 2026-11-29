@@ -47,6 +47,8 @@ type EvictCacheOptions struct {
 	// SkipRestartRuntimePods skips recreating firecracker-runtime pods after wiping
 	// $SR/overlaybd/cache (only for unit tests using fake clientsets without a DaemonSet controller).
 	SkipRestartRuntimePods bool
+	// SkipRewarm returns right after eviction without waiting for /v1/pool idle >= PoolLow.
+	SkipRewarm bool
 }
 
 // NodeIsolationState records the changes made by IsolateFastletNode so RestoreFastletNode can undo them cleanly.
@@ -180,7 +182,7 @@ done
 		}
 	}
 
-	if poolLow <= 0 {
+	if poolLow <= 0 || opts.SkipRewarm {
 		return nil
 	}
 

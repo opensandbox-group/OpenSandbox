@@ -20,8 +20,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
@@ -497,16 +497,16 @@ func helmDependenciesNeedUpdate(chartPath string, meta helmChartFile) (bool, str
 }
 
 func (p *OverlayBDProvisioner) installHelmStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, opts Options, systemNS string) error {
-	chartPath := strings.TrimSpace(prof.Stack.ChartPath)
-	if chartPath == "" {
-		chartPath = "manifests/charts/opensandbox"
-	}
+	chartPath := resolveChartPath(prof)
 
 	if err := p.ensureHelmChartDependencies(ctx, rc, chartPath); err != nil {
 		return err
 	}
 
-	values := BuildHelmValues(prof)
+	values, err := resolveHelmValues(prof, opts.ValuesFiles)
+	if err != nil {
+		return err
+	}
 	rawYAML, err := yaml.Marshal(values)
 	if err != nil {
 		return fmt.Errorf("marshal helm values: %w", err)
@@ -570,11 +570,11 @@ func (p *OverlayBDProvisioner) uninstallHelmStack(ctx context.Context, rc *resol
 
 func (p *OverlayBDProvisioner) waitForStackReady(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS string) error {
 	for _, dep := range []string{"opensandbox-server", "opensandbox-ingress-gateway", "fast-sandbox-controller"} {
-		if err := p.waitForDeploymentReady(ctx, rc.kube, systemNS, dep); err != nil {
+		if err := p.waitForDeploymentReady(ctx, rc, systemNS, dep); err != nil {
 			return err
 		}
 	}
-	if err := p.waitForDaemonSetReady(ctx, rc.kube, systemNS, "firecracker-runtime"); err != nil {
+	if err := p.waitForDaemonSetReady(ctx, rc, systemNS, "firecracker-runtime"); err != nil {
 		return err
 	}
 	if err := p.waitForFirecrackerNodesReady(ctx, rc); err != nil {
@@ -589,46 +589,15 @@ func (p *OverlayBDProvisioner) waitForStackReady(ctx context.Context, rc *resolv
 }
 
 func (p *OverlayBDProvisioner) waitForFirecrackerNodesReady(ctx context.Context, rc *resolvedClients) error {
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
-	var lastErr error
-	for {
-		nodeList, err := rc.kube.CoreV1().Nodes().List(waitCtx, metav1.ListOptions{})
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("nodes with label %s=true and condition %s=True", firecrackerNodeLabelKey, firecrackerReadyCondition), func(ctx context.Context) (bool, error) {
+		nodeList, err := rc.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		if err != nil {
-			if ctx.Err() == nil && isTransientPollError(err) {
-				lastErr = err
-				rc.logger.Warn("transient error listing nodes for FirecrackerReady check; retrying", "error", err)
-			} else {
-				return fmt.Errorf("list nodes for FirecrackerReady check: %w", err)
-			}
-		} else {
-			lastErr = nil
-			readyCount := 0
-			for _, n := range nodeList.Items {
-				if n.Labels[firecrackerNodeLabelKey] == "true" && hasFirecrackerReadyCondition(&n) {
-					readyCount++
-				}
-			}
-			if readyCount > 0 {
-				return nil
-			}
+			return false, fmt.Errorf("list nodes for FirecrackerReady check: %w", err)
 		}
-
-		select {
-		case <-waitCtx.Done():
-			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for nodes with label %s=true and condition %s=True (last error: %v): %w",
-					firecrackerNodeLabelKey, firecrackerReadyCondition, lastErr, waitCtx.Err())
-			}
-			return fmt.Errorf("timed out waiting for nodes with label %s=true and condition %s=True: %w",
-				firecrackerNodeLabelKey, firecrackerReadyCondition, waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+		return slices.ContainsFunc(nodeList.Items, func(n corev1.Node) bool {
+			return n.Labels[firecrackerNodeLabelKey] == "true" && hasFirecrackerReadyCondition(&n)
+		}), nil
+	})
 }
 
 func hasFirecrackerReadyCondition(node *corev1.Node) bool {
@@ -652,59 +621,32 @@ func (p *OverlayBDProvisioner) waitForUblkdPoolWarm(ctx context.Context, rc *res
 		return fmt.Errorf("cannot verify overlaybd-ublkd /v1/pool readiness: pod execer is nil")
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
 	probeCmd := []string{"sh", "-ec", fmt.Sprintf("curl -fsS --max-time 2 --unix-socket %s http://localhost/v1/pool", defaultUblkdSocketPath)}
-
-	var lastErr error
-	for {
-		pods, err := rc.kube.CoreV1().Pods(systemNS).List(waitCtx, metav1.ListOptions{
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("overlaybd-ublkd /v1/pool idle >= %d across firecracker-runtime pods", poolLow), func(ctx context.Context) (bool, error) {
+		pods, err := rc.kube.CoreV1().Pods(systemNS).List(ctx, metav1.ListOptions{
 			LabelSelector: "app=fast-sandbox,component=firecracker-runtime",
 		})
 		if err != nil {
-			if ctx.Err() == nil && isTransientPollError(err) {
-				lastErr = err
-				rc.logger.Warn("transient error listing firecracker-runtime pods; retrying", "namespace", systemNS, "error", err)
-			} else {
-				return fmt.Errorf("list firecracker-runtime pods: %w", err)
+			return false, fmt.Errorf("list firecracker-runtime pods: %w", err)
+		}
+		if len(pods.Items) == 0 {
+			return false, nil
+		}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.Status.Phase != corev1.PodRunning || !isPodReady(pod) {
+				return false, nil
 			}
-		} else {
-			lastErr = nil
-			if len(pods.Items) > 0 {
-				allWarm := true
-				for _, pod := range pods.Items {
-					if pod.Status.Phase != corev1.PodRunning || !isPodReady(&pod) {
-						allWarm = false
-						break
-					}
-					stdout, _, execErr := rc.execer.Exec(waitCtx, systemNS, pod.Name, "overlaybd-ublkd", probeCmd)
-					if execErr != nil {
-						allWarm = false
-						break
-					}
-					var st ublkdPoolStatus
-					if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil || st.Idle < poolLow {
-						allWarm = false
-						break
-					}
-				}
-				if allWarm {
-					return nil
-				}
+			// A failed probe (pod restarting, socket not yet open) keeps polling rather than failing.
+			stdout, _, execErr := rc.execer.Exec(ctx, systemNS, pod.Name, "overlaybd-ublkd", probeCmd)
+			if execErr != nil {
+				return false, nil
+			}
+			var st ublkdPoolStatus
+			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil || st.Idle < poolLow {
+				return false, nil
 			}
 		}
-
-		select {
-		case <-waitCtx.Done():
-			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for overlaybd-ublkd /v1/pool idle >= %d across firecracker-runtime pods (last error: %v): %w", poolLow, lastErr, waitCtx.Err())
-			}
-			return fmt.Errorf("timed out waiting for overlaybd-ublkd /v1/pool idle >= %d across firecracker-runtime pods: %w", poolLow, waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+		return true, nil
+	})
 }

@@ -28,6 +28,6 @@ func main() {
 	defer stop()
 
 	if err := cli.NewRootCmd().ExecuteContext(ctx); err != nil {
-		os.Exit(1)
+		os.Exit(cli.ExitCode(err))
 	}
 }

@@ -1,0 +1,446 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package provisioner
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
+	"gopkg.in/yaml.v3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
+)
+
+// `env up` step names, in execution order.
+const (
+	StepNamespaces     = "namespaces"
+	StepRunnerRBAC     = "runner-rbac"
+	StepLoggingConfig  = "logging-config"
+	StepSecureAccess   = "secure-access-secret"
+	StepPrepareNodes   = "prepare-nodes"
+	StepRegistry       = "registry"
+	StepRegistryConfig = "registry-config"
+	StepRedis          = "redis"
+	StepOTel           = "otel"
+	StepKernel         = "kernel"
+	StepHelm           = "helm"
+	StepControllerCIDR = "controller-cidr"
+	StepWaitReady      = "wait-ready"
+	StepPullSecrets    = "pull-secrets"
+	StepOverlayBDCreds = "overlaybd-creds"
+	StepTemplate       = "template"
+	StepPool           = "pool"
+)
+
+// `env down` step names, in execution order.
+const (
+	StepServerTemplates = "server-templates"
+	StepCRDs            = "crds"
+	StepHelmUninstall   = "helm"
+	StepResources       = "resources"
+	StepNodeTaints      = "node-taints"
+	StepAudit           = "audit"
+)
+
+// upEnv carries the resolved dependencies shared by the `env up` step closures.
+type upEnv struct {
+	rc          *resolvedClients
+	prof        *profile.BenchmarkProfile
+	opts        Options
+	systemNS    string
+	resourceNS  string
+	benchNS     string
+	pullSecrets []string
+}
+
+type upStepDef struct {
+	name    string
+	enabled func(prof *profile.BenchmarkProfile, opts Options) bool
+	run     func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error
+}
+
+func alwaysEnabled(*profile.BenchmarkProfile, Options) bool { return true }
+
+// upSteps is the ordered, idempotent `env up` pipeline. Every entry is independently
+// runnable through `env up --only <name>` so callers can provision or repair one stage at a time.
+var upSteps = []upStepDef{
+	{StepNamespaces, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		for _, ns := range uniqueStrings(e.systemNS, e.resourceNS, e.benchNS) {
+			if err := ensureNamespace(ctx, e.rc.kube, ns); err != nil {
+				return err
+			}
+		}
+		return nil
+	}},
+	{StepRunnerRBAC, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureRunnerRBAC(ctx, e.rc.kube, e.benchNS)
+	}},
+	{StepLoggingConfig, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureFastSandboxLoggingConfig(ctx, e.rc.kube, e.systemNS, e.resourceNS)
+	}},
+	{StepSecureAccess, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureSecureAccessSecret(ctx, e.rc.kube, e.systemNS)
+	}},
+	{StepPrepareNodes, func(prof *profile.BenchmarkProfile, opts Options) bool {
+		return opts.PrepareNodes || prof.Environment.PrepareNodes
+	}, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.prepareNodes(ctx, e.rc, e.prof, e.benchNS)
+	}},
+	{StepRegistry, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		if e.prof.Environment.Registry.EphemeralInCluster {
+			return p.deployEphemeralRegistry(ctx, e.rc, e.prof, e.systemNS, e.resourceNS, e.benchNS)
+		}
+		return p.ensureAgentRegistrySecretIfMissing(ctx, e.rc.kube, e.systemNS)
+	}},
+	{StepRegistryConfig, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureFastSandboxRegistryConfig(ctx, e.rc.kube, e.prof, e.resourceNS, e.benchNS)
+	}},
+	{StepRedis, func(prof *profile.BenchmarkProfile, _ Options) bool {
+		return prof.Environment.Redis.Enabled
+	}, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.deployRedis(ctx, e.rc, e.prof, e.benchNS)
+	}},
+	{StepOTel, func(prof *profile.BenchmarkProfile, _ Options) bool {
+		return prof.Environment.Tracing.InCluster
+	}, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.deployOTelStack(ctx, e.rc, e.prof)
+	}},
+	{StepKernel, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureFirecrackerKernel(ctx, e.rc, e.prof, e.benchNS)
+	}},
+	{StepHelm, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.installHelmStack(ctx, e.rc, e.prof, e.opts, e.systemNS)
+	}},
+	{StepControllerCIDR, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureControllerNetworkCIDR(ctx, e.rc, e.prof, e.systemNS)
+	}},
+	{StepWaitReady, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.waitForStackReady(ctx, e.rc, e.prof, e.systemNS)
+	}},
+	{StepPullSecrets, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		pullSecrets, err := p.ensureDataplaneImagePullSecrets(ctx, e.rc, e.prof, e.resourceNS, e.benchNS)
+		if err != nil {
+			return err
+		}
+		e.pullSecrets = pullSecrets
+		return nil
+	}},
+	{StepOverlayBDCreds, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.cleanStaleOverlayBDCredentials(ctx, e.rc, e.systemNS, e.resourceNS)
+	}},
+	{StepTemplate, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureGoldenTemplate(ctx, e.rc, e.prof, e.systemNS, e.resourceNS, e.benchNS)
+	}},
+	{StepPool, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureResourceAwarePool(ctx, e.rc, e.prof, e.resourceNS, e.pullSecrets)
+	}},
+}
+
+// Plan resolves which `env up` steps would run and the exact Helm values they would
+// install, without touching the cluster.
+func (p *OverlayBDProvisioner) Plan(prof *profile.BenchmarkProfile, opts Options) (*UpPlan, error) {
+	if prof == nil {
+		return nil, fmt.Errorf("benchmark profile must not be nil")
+	}
+	if err := prof.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid benchmark profile: %w", err)
+	}
+	enabled := make(map[string]bool, len(upSteps))
+	names := make([]string, 0, len(upSteps))
+	for _, def := range upSteps {
+		names = append(names, def.name)
+		enabled[def.name] = def.enabled(prof, opts)
+	}
+	steps, err := planSteps(names, func(name string) bool { return enabled[name] }, opts)
+	if err != nil {
+		return nil, err
+	}
+	values, err := resolveHelmValues(prof, opts.ValuesFiles)
+	if err != nil {
+		return nil, err
+	}
+	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
+	chartPath := resolveChartPath(prof)
+	_, statErr := os.Stat(chartPath)
+	return &UpPlan{
+		Profile:     prof.Metadata.Name,
+		Runtime:     prof.Runtime,
+		Namespaces:  map[string]string{"system": systemNS, "resource": resourceNS, "bench": benchNS},
+		ChartPath:   chartPath,
+		ChartExists: statErr == nil,
+		HelmValues:  values,
+		Steps:       steps,
+	}, nil
+}
+
+// Up provisions the benchmark stack by running the selected entries of upSteps in order.
+// It stops at the first failure; UpResult lists every step that ran plus the ones skipped.
+func (p *OverlayBDProvisioner) Up(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*UpResult, error) {
+	plan, err := p.Plan(prof, opts)
+	if err != nil {
+		return nil, err
+	}
+	selected := selectedStepNames(plan.Steps)
+	result := &UpResult{Passed: true, Steps: []StepResult{}}
+	if len(selected) == 0 {
+		return result, nil
+	}
+
+	rc, err := p.resolveClients(opts)
+	if err != nil {
+		return nil, err
+	}
+	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
+	e := &upEnv{rc: rc, prof: prof, opts: opts, systemNS: systemNS, resourceNS: resourceNS, benchNS: benchNS}
+
+	steps := make([]namedStep, 0, len(upSteps))
+	for _, def := range upSteps {
+		steps = append(steps, namedStep{name: def.name, run: func(ctx context.Context) error {
+			return def.run(p, ctx, e)
+		}})
+	}
+	result.Steps, err = runSteps(ctx, steps, selected)
+	result.Passed = err == nil
+	return result, err
+}
+
+// Audit runs the post-teardown leak audit against the current cluster state.
+func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error) {
+	if prof == nil {
+		return nil, fmt.Errorf("benchmark profile must not be nil")
+	}
+	rc, err := p.resolveClients(opts)
+	if err != nil {
+		return nil, err
+	}
+	_, resourceNS, benchNS := resolveNamespaces(prof)
+	return p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
+}
+
+// Down tears the stack down by running the teardown steps in order and finishes with the
+// post-teardown leak audit unless Options.SkipAudit is set. Every step before the audit is
+// best-effort except the Helm uninstall, whose failure aborts the teardown.
+func (p *OverlayBDProvisioner) Down(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*DownResult, error) {
+	if prof == nil {
+		return nil, fmt.Errorf("benchmark profile must not be nil")
+	}
+	rc, err := p.resolveClients(opts)
+	if err != nil {
+		return nil, err
+	}
+	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
+	result := &DownResult{AuditSkipped: opts.SkipAudit}
+
+	steps := []namedStep{
+		{name: StepServerTemplates, run: func(ctx context.Context) error {
+			p.deleteServerTemplates(ctx, rc, systemNS)
+			return nil
+		}},
+		{name: StepCRDs, run: func(ctx context.Context) error {
+			if rc.dyn == nil {
+				return nil
+			}
+			for _, gvr := range []schema.GroupVersionResource{sandboxGVR, sandboxSnapshotGVR, sandboxPoolGVR, sandboxTemplateGVR} {
+				if err := deleteAllCRs(ctx, rc, gvr, resourceNS); err != nil {
+					rc.logger.Warn("failed deleting CRs during teardown", "resource", gvr.Resource, "namespace", resourceNS, "error", err)
+				}
+			}
+			return nil
+		}},
+		{name: StepOverlayBDCreds, run: func(ctx context.Context) error {
+			if err := p.cleanStaleOverlayBDCredentials(ctx, rc, systemNS, resourceNS); err != nil {
+				rc.logger.Warn("stale overlaybd cred.json cleanup warning during teardown", "error", err)
+			}
+			return nil
+		}},
+		{name: StepHelmUninstall, run: func(ctx context.Context) error {
+			return p.uninstallHelmStack(ctx, rc, opts, systemNS)
+		}},
+		{name: StepResources, run: func(ctx context.Context) error {
+			p.deleteBenchResources(ctx, rc, prof, systemNS, resourceNS, benchNS)
+			return nil
+		}},
+		{name: StepNodeTaints, run: func(ctx context.Context) error {
+			return p.removeBenchIsolationTaints(ctx, rc)
+		}},
+		{name: StepAudit, run: func(ctx context.Context) error {
+			audit, err := p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
+			result.LeakAudit = audit
+			return err
+		}},
+	}
+	selected := make(map[string]bool, len(steps))
+	for _, s := range steps {
+		selected[s.name] = !(s.name == StepAudit && opts.SkipAudit)
+	}
+	result.Steps, err = runSteps(ctx, steps, selected)
+	return result, err
+}
+
+// deleteServerTemplates removes benchmark-managed templates from the opensandbox-server catalog.
+func (p *OverlayBDProvisioner) deleteServerTemplates(ctx context.Context, rc *resolvedClients, systemNS string) {
+	tplClient := rc.templateCatalogClient(systemNS)
+	if tplClient == nil {
+		return
+	}
+	listResp, err := tplClient.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
+	if err != nil || listResp == nil {
+		return
+	}
+	for _, tpl := range listResp.Items {
+		if tpl.Metadata[managedByLabelKey] != managedByLabelValue && tpl.Metadata[goldenTemplateRoleKey] != goldenTemplateRoleValue {
+			continue
+		}
+		if delErr := tplClient.DeleteTemplate(ctx, tpl.TemplateID); delErr != nil && !isUnsupportedTemplateAPIError(delErr) {
+			rc.logger.Warn("failed deleting benchmark template from server catalog during teardown",
+				"templateId", tpl.TemplateID, "error", delErr)
+		}
+	}
+}
+
+// removeBenchIsolationTaints restores every node still carrying the bench isolation taint,
+// which cross-node suites leave behind when they are killed before their cleanup runs.
+func (p *OverlayBDProvisioner) removeBenchIsolationTaints(ctx context.Context, rc *resolvedClients) error {
+	nodes, err := rc.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list nodes for isolation taint cleanup: %w", err)
+	}
+	ops := collector.NewClusterOps(collector.Config{}, &collector.Clients{Clientset: rc.kube})
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if !hasIsolationTaint(node) {
+			continue
+		}
+		if err := ops.RestoreFastletNode(ctx, node.Name); err != nil {
+			rc.logger.Warn("failed to remove bench isolation taint during teardown", "node", node.Name, "error", err)
+			continue
+		}
+		rc.logger.Info("removed bench isolation taint", "node", node.Name)
+	}
+	return nil
+}
+
+type namedStep struct {
+	name string
+	run  func(ctx context.Context) error
+}
+
+// runSteps executes the selected steps in order, stopping at the first failure and
+// marking every remaining selected step as skipped.
+func runSteps(ctx context.Context, steps []namedStep, selected map[string]bool) ([]StepResult, error) {
+	results := make([]StepResult, 0, len(steps))
+	for i, s := range steps {
+		if !selected[s.name] {
+			continue
+		}
+		start := time.Now()
+		err := s.run(ctx)
+		sr := StepResult{Name: s.name, DurationMS: time.Since(start).Milliseconds(), Status: "passed"}
+		if err != nil {
+			sr.Status, sr.Error = "failed", err.Error()
+			results = append(results, sr)
+			for _, rest := range steps[i+1:] {
+				if selected[rest.name] {
+					results = append(results, StepResult{Name: rest.name, Status: "skipped"})
+				}
+			}
+			return results, fmt.Errorf("step %q: %w", s.name, err)
+		}
+		results = append(results, sr)
+	}
+	return results, nil
+}
+
+// planSteps applies Only/Skip to an ordered step list. enabled reports whether a step runs
+// by default; when Only is set it replaces the default selection entirely.
+func planSteps(names []string, enabled func(name string) bool, opts Options) ([]StepPlan, error) {
+	if len(opts.Only) > 0 && len(opts.Skip) > 0 {
+		return nil, fmt.Errorf("--only and --skip are mutually exclusive")
+	}
+	for _, name := range append(slices.Clone(opts.Only), opts.Skip...) {
+		if !slices.Contains(names, name) {
+			return nil, fmt.Errorf("unknown step %q (available: %s)", name, strings.Join(names, ", "))
+		}
+	}
+	plans := make([]StepPlan, 0, len(names))
+	for _, name := range names {
+		isEnabled := enabled(name)
+		selected := isEnabled
+		if len(opts.Only) > 0 {
+			selected = slices.Contains(opts.Only, name)
+		}
+		if slices.Contains(opts.Skip, name) {
+			selected = false
+		}
+		plans = append(plans, StepPlan{Name: name, Enabled: isEnabled, Selected: selected})
+	}
+	return plans, nil
+}
+
+func selectedStepNames(plans []StepPlan) map[string]bool {
+	selected := make(map[string]bool, len(plans))
+	for _, plan := range plans {
+		if plan.Selected {
+			selected[plan.Name] = true
+		}
+	}
+	return selected
+}
+
+func resolveChartPath(prof *profile.BenchmarkProfile) string {
+	if chartPath := strings.TrimSpace(prof.Stack.ChartPath); chartPath != "" {
+		return chartPath
+	}
+	return defaultChartPath
+}
+
+// resolveHelmValues returns BuildHelmValues merged with any --values files (later files win).
+func resolveHelmValues(prof *profile.BenchmarkProfile, valuesFiles []string) (map[string]any, error) {
+	values := BuildHelmValues(prof)
+	if len(valuesFiles) == 0 {
+		return values, nil
+	}
+	extra, err := loadValuesFiles(valuesFiles)
+	if err != nil {
+		return nil, err
+	}
+	mergeMaps(values, extra)
+	return values, nil
+}
+
+func loadValuesFiles(paths []string) (map[string]any, error) {
+	merged := make(map[string]any)
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read Helm values %q: %w", path, err)
+		}
+		var values map[string]any
+		if err := yaml.Unmarshal(raw, &values); err != nil {
+			return nil, fmt.Errorf("parse Helm values %q: %w", path, err)
+		}
+		mergeMaps(merged, values)
+	}
+	return merged, nil
+}
