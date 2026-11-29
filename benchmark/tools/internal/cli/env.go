@@ -318,15 +318,16 @@ func (a *App) newEnvAuditCmd() *cobra.Command {
 		Long: `Check the cluster for leaks (JSON); exits 2 when any leak gate fails.
 
 While the benchmark stack is running this is the same audit as ` + "`worker leak-audit check`" + `:
-it subtracts the warm ublk pool and the pre-run counters recorded in --baseline, so a
-baseline captured by ` + "`worker leak-audit baseline`" + ` before the runs is required. Once the
-stack is torn down it runs the post-teardown audit instead, where any ublk device or
-Firecracker PID is a leak.`,
+it subtracts the warm ublk pool and the pre-run counters recorded in --baseline. Without
+--baseline the counters are captured immediately before the audit, so the OOM-kill,
+ublk-device, and clean-slot gates compare the cluster with itself and are reported as
+not_evaluated (incomplete=true) with a warning. Once the stack is torn down it runs the
+post-teardown audit instead, where any ublk device or Firecracker PID is a leak.`,
 	}
 	cf := addClusterFlags(cmd, defaultProfileUsage)
 	var opts provisioner.Options
 	var auditBaselinePath string
-	cmd.Flags().StringVar(&auditBaselinePath, "baseline", "", "Leak-audit baseline JSON written by 'worker leak-audit baseline' (required while the stack is running)")
+	cmd.Flags().StringVar(&auditBaselinePath, "baseline", "", "Leak-audit baseline JSON written by 'worker leak-audit baseline'; without it the delta-based gates are reported as not_evaluated while the stack is running")
 	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "grace", collector.DefaultLeakAuditGracePeriod, "How long to wait for async CR finalizer cleanup before judging residual CRs")
 	addJSONOnlyFlag(cmd)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {

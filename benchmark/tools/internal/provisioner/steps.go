@@ -242,8 +242,11 @@ func (p *OverlayBDProvisioner) Up(ctx context.Context, prof *profile.BenchmarkPr
 
 // Audit checks the cluster for leaks. While the stack is running it behaves like the
 // in-cluster `worker leak-audit check`: warm-pool ublk devices and the pre-run OOM counters
-// recorded in Options.LeakAuditBaseline are subtracted instead of being reported as leaks
-// (the baseline is required in that case). Once the stack is gone it runs the post-teardown
+// recorded in Options.LeakAuditBaseline are subtracted instead of being reported as leaks.
+// Without a baseline on a running stack one is captured immediately before the audit, which
+// keeps the command usable but leaves every delta-based gate (OOM kills, ublk devices,
+// clean slots) comparing the cluster with itself; those gates are then reported as
+// "not_evaluated" with incomplete=true. Once the stack is gone it runs the post-teardown
 // audit, where any ublk device or Firecracker PID is a leak.
 func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error) {
 	if prof == nil {
@@ -264,20 +267,25 @@ func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.Benchmar
 	if !running {
 		return p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
 	}
-	if opts.LeakAuditBaseline == nil {
-		return nil, fmt.Errorf("the benchmark stack is still running, so a post-teardown audit would count the warm ublk pool and pre-run OOM kills as leaks; pass --baseline captured by `worker leak-audit baseline` before the run, or tear the stack down first")
-	}
 
 	clients, err := collector.NewClientsFromConfig(rc.restCfg, rc.logger)
 	if err != nil {
 		return nil, err
 	}
-	base := opts.LeakAuditBaseline
+	auditor := collector.NewLeakAuditor(collector.ConfigFromProfile(prof), clients)
+	autoBaseline := opts.LeakAuditBaseline == nil
+	var base collector.LeakAuditBaseline
+	if autoBaseline {
+		rc.logger.Warn("env audit without --baseline on a running stack: counters are captured immediately before the audit, so the OOM-kill, ublk-device, and clean-slot gates are not evaluated; capture one with `worker leak-audit baseline` before the runs to evaluate them")
+		base = auditor.CaptureFullBaseline(ctx)
+	} else {
+		base = *opts.LeakAuditBaseline
+	}
 	grace := opts.LeakAuditGrace
 	if grace <= 0 {
 		grace = collector.DefaultLeakAuditGracePeriod
 	}
-	return collector.NewLeakAuditor(collector.ConfigFromProfile(prof), clients).Audit(ctx, collector.LeakAuditOptions{
+	audit, err := auditor.Audit(ctx, collector.LeakAuditOptions{
 		MinStateRootFreeGiB:    highDensityMinStateRootFreeGiB(prof),
 		BaselineHostOOMKills:   base.HostOOMKills,
 		BaselineCgroupOOMKills: base.CgroupOOMKills,
@@ -286,6 +294,29 @@ func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.Benchmar
 		GracePeriod:            grace,
 		PollInterval:           p.pollInterval(),
 	})
+	if autoBaseline {
+		markSelfComparedGates(audit)
+	}
+	return audit, err
+}
+
+// markSelfComparedGates relabels the gates whose baseline was taken in the same breath as
+// the measurement: whatever they computed is a comparison of the cluster with itself, not a
+// verdict, so they must not read as "pass".
+func markSelfComparedGates(audit *report.LeakAudit) {
+	if audit == nil {
+		return
+	}
+	if audit.Checks == nil {
+		audit.Checks = make(map[string]string)
+	}
+	audit.Incomplete = true
+	audit.Warnings = append(audit.Warnings, "no --baseline given: counters were captured immediately before this audit, so the OOM-kill, ublk-device, and clean-slot gates were not evaluated")
+	for _, gate := range []string{"host_oom", "pod_cgroup_oom", "ublk_devices"} {
+		if status := audit.Checks[gate]; status == "" || status == "pass" {
+			audit.Checks[gate] = "not_evaluated"
+		}
+	}
 }
 
 // stackRunning reports whether any firecracker-runtime pod is still up, i.e. whether the

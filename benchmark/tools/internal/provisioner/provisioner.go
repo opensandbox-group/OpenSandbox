@@ -50,8 +50,8 @@ type Options struct {
 	// SkipAudit skips the post-teardown leak audit in Down.
 	SkipAudit bool
 	// LeakAuditBaseline is the pre-run counter snapshot `env audit` diffs against while the
-	// stack is running (captured by `worker leak-audit baseline`). Required in that case:
-	// without it the warm ublk pool and pre-run OOM kills would be counted as leaks.
+	// stack is running (captured by `worker leak-audit baseline`). Without one, `env audit`
+	// captures it immediately before measuring and reports the delta-based gates as not_evaluated.
 	LeakAuditBaseline *collector.LeakAuditBaseline
 	// LeakAuditGrace bounds how long `env audit` waits for CR finalizers before judging
 	// (defaults to collector.DefaultLeakAuditGracePeriod).
