@@ -936,10 +936,10 @@ func ensureWorkerTemplate(
 	}
 	lc := opensandbox.NewLifecycleClient(baseURL, sdkCfg.GetAPIKey(), opts...)
 
-	listResp, err := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 50})
+	allTemplates, err := listAllServerTemplates(ctx, lc)
 	if err != nil {
 		var apiErr *opensandbox.APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed) {
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed || apiErr.StatusCode == http.StatusNotImplemented) {
 			log.Info("server does not expose /v1/templates; skipping automatic template resolution", "status", apiErr.StatusCode)
 			return "", nil
 		}
@@ -948,8 +948,21 @@ func ensureWorkerTemplate(
 		return "", nil
 	}
 
-	if id := pickSucceededTemplate(listResp.Items, prof.Stack.Template.BaseImage); id != "" {
+	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage); id != "" {
+		log.Info("reusing existing Succeeded template from server catalog",
+			"templateId", id, "image", prof.Stack.Template.BaseImage)
 		return id, nil
+	}
+
+	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage); pendingID != "" {
+		log.Info("found in-progress OverlayBD template in server catalog; waiting for completion instead of creating duplicate",
+			"templateId", pendingID, "image", prof.Stack.Template.BaseImage)
+		if readyID, waitErr := waitForServerTemplate(ctx, lc, pendingID, pollInterval, log); waitErr == nil {
+			return readyID, nil
+		} else {
+			log.Warn("in-progress catalog template did not succeed; falling back to creating a fresh template",
+				"templateId", pendingID, "error", waitErr)
+		}
 	}
 
 	publish := strings.TrimSpace(prof.Stack.Template.Publish)
@@ -986,7 +999,8 @@ func ensureWorkerTemplate(
 			"disk":   fmt.Sprintf("%dGi", diskGiB),
 		},
 		Metadata: map[string]string{
-			"app.kubernetes.io/managed-by": "opensandbox-bench",
+			suite.TemplateManagedByKey: suite.TemplateManagedByValue,
+			suite.TemplateRoleKey:      suite.TemplateRoleGolden,
 		},
 	}
 
@@ -995,7 +1009,7 @@ func ensureWorkerTemplate(
 	created, err := lc.CreateTemplate(ctx, req)
 	if err != nil {
 		var apiErr *opensandbox.APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed) {
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed || apiErr.StatusCode == http.StatusNotImplemented) {
 			log.Info("server does not support POST /v1/templates; skipping", "status", apiErr.StatusCode)
 			return "", nil
 		}
@@ -1004,7 +1018,32 @@ func ensureWorkerTemplate(
 	if created.Status.Phase == opensandbox.TemplatePhaseSucceeded {
 		return created.TemplateID, nil
 	}
+	return waitForServerTemplate(ctx, lc, created.TemplateID, pollInterval, log)
+}
 
+func listAllServerTemplates(ctx context.Context, lc *opensandbox.LifecycleClient) ([]opensandbox.TemplateInfo, error) {
+	const (
+		pageSize = 200
+		maxPages = 10
+	)
+	var all []opensandbox.TemplateInfo
+	for page := 1; page <= maxPages; page++ {
+		resp, err := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{
+			Page:     page,
+			PageSize: pageSize,
+		})
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, resp.Items...)
+		if !resp.Pagination.HasNextPage || len(resp.Items) == 0 {
+			break
+		}
+	}
+	return all, nil
+}
+
+func waitForServerTemplate(ctx context.Context, lc *opensandbox.LifecycleClient, templateID string, pollInterval time.Duration, log *slog.Logger) (string, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(pollInterval)
@@ -1013,9 +1052,9 @@ func ensureWorkerTemplate(
 	for {
 		select {
 		case <-waitCtx.Done():
-			return "", fmt.Errorf("timed out waiting for template %q to reach Succeeded: %w", created.TemplateID, waitCtx.Err())
+			return "", fmt.Errorf("timed out waiting for template %q to reach Succeeded: %w", templateID, waitCtx.Err())
 		case <-ticker.C:
-			info, gErr := lc.GetTemplate(waitCtx, created.TemplateID)
+			info, gErr := lc.GetTemplate(waitCtx, templateID)
 			if gErr != nil {
 				continue
 			}
@@ -1031,25 +1070,5 @@ func ensureWorkerTemplate(
 }
 
 func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
-	var fallbackOverlayBD, fallbackAny string
-	for _, tpl := range items {
-		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || tpl.TemplateID == "" {
-			continue
-		}
-		if tpl.Format == opensandbox.TemplateFormatOverlayBD {
-			if preferredImage != "" && tpl.Image == preferredImage {
-				return tpl.TemplateID
-			}
-			if fallbackOverlayBD == "" {
-				fallbackOverlayBD = tpl.TemplateID
-			}
-		}
-		if fallbackAny == "" {
-			fallbackAny = tpl.TemplateID
-		}
-	}
-	if fallbackOverlayBD != "" {
-		return fallbackOverlayBD
-	}
-	return fallbackAny
+	return suite.PickBestSucceededTemplate(items, preferredImage)
 }

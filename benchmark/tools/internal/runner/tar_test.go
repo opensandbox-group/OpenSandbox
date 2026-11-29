@@ -17,8 +17,11 @@ package runner
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -171,4 +174,46 @@ func TestExtractTarRejectsNonEmptyOrSymlinkDest(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "must not be a symlink")
 	})
+}
+
+func TestCompressFileAndSplitUploadChunksRoundTrip(t *testing.T) {
+	srcPath := filepath.Join(t.TempDir(), "worker-bin")
+	// Repetitive + varied payload so gzip actually compresses significantly.
+	raw := bytes.Repeat([]byte("opensandbox-bench-worker-binary-segment-0123456789\n"), 2000)
+	require.NoError(t, os.WriteFile(srcPath, raw, 0o755))
+
+	fileHash, err := FileSHA256(srcPath)
+	require.NoError(t, err)
+	require.Equal(t, BytesSHA256(raw), fileHash)
+
+	payload, err := CompressFileToGzip(srcPath)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(raw)), payload.RawSize)
+	require.Equal(t, fileHash, payload.RawSHA256)
+	require.Equal(t, BytesSHA256(payload.GzipData), payload.GzipSHA256)
+	require.Less(t, len(payload.GzipData), len(raw)/4, "expected strong gzip compression on binary-like data")
+
+	chunks := SplitUploadChunks(payload.GzipData, 128)
+	require.Greater(t, len(chunks), 2)
+
+	var reassembled bytes.Buffer
+	for i, ch := range chunks {
+		require.Equal(t, i, ch.Index)
+		require.LessOrEqual(t, len(ch.Data), 128)
+		require.Equal(t, BytesSHA256(ch.Data), ch.SHA256)
+		reassembled.Write(ch.Data)
+	}
+	require.Equal(t, payload.GzipSHA256, BytesSHA256(reassembled.Bytes()))
+
+	gzr, err := gzip.NewReader(&reassembled)
+	require.NoError(t, err)
+	decoded, err := io.ReadAll(gzr)
+	require.NoError(t, err)
+	require.NoError(t, gzr.Close())
+	require.Equal(t, raw, decoded)
+
+	// Verify ParseSHA256SumOutput handles BusyBox/GNU formatting and rejects malformed lines.
+	require.Equal(t, fileHash, ParseSHA256SumOutput(strings.ToUpper(fileHash)+"  /tmp/opensandbox-bench\n"))
+	require.Equal(t, "", ParseSHA256SumOutput(""))
+	require.Equal(t, "", ParseSHA256SumOutput("not-a-valid-sha256 /tmp/file"))
 }

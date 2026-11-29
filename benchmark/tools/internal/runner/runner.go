@@ -79,7 +79,7 @@ func LoadKubeClientsWithContext(kubeconfig, kubeContext string) (*KubeClients, e
 	return &KubeClients{RestConfig: cfg, Clientset: cs}, nil
 }
 
-// CrossCompileLinuxBinary builds a static Linux opensandbox-bench binary (CGO_ENABLED=0)
+// CrossCompileLinuxBinary builds a stripped static Linux opensandbox-bench binary (CGO_ENABLED=0)
 // for isomorphic injection into the in-cluster Bench Runner Pod (OSEP-0034 §1).
 func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath string) error {
 	if goArch == "" {
@@ -88,7 +88,7 @@ func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return fmt.Errorf("create output dir: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outputPath, "./cmd/opensandbox-bench")
+	cmd := exec.CommandContext(ctx, "go", crossCompileArgs(outputPath)...)
 	cmd.Dir = moduleDir
 	cmd.Env = append(os.Environ(),
 		"CGO_ENABLED=0",
@@ -102,10 +102,15 @@ func CrossCompileLinuxBinary(ctx context.Context, moduleDir, goArch, outputPath 
 	return nil
 }
 
+func crossCompileArgs(outputPath string) []string {
+	return []string{"build", "-trimpath", "-ldflags", "-s -w", "-o", outputPath, "./cmd/opensandbox-bench"}
+}
+
 // RemoteRunner abstracts the in-cluster Bench Bastion/Runner Pod lifecycle so all
 // workload traffic and white-box scraping execute inside the cluster network.
 type RemoteRunner interface {
 	EnsureRunnerPod(ctx context.Context, prof *profile.BenchmarkProfile) (podName string, err error)
+	EnsureNamedRunnerPod(ctx context.Context, prof *profile.BenchmarkProfile, podName string) (string, error)
 	DeleteRunnerPod(ctx context.Context, namespace, podName string) error
 	DetectClusterArch(ctx context.Context, namespace, podName string) (string, error)
 	InjectBinary(ctx context.Context, namespace, podName, localBinaryPath, remotePath string) error

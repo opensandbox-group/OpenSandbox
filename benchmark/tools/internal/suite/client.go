@@ -311,10 +311,19 @@ type ResumeResult struct {
 	Execd       *opensandbox.ExecdClient
 }
 
+const (
+	// Template metadata keys shared between `opensandbox-bench env up` and `worker run`
+	// so `opensandbox-bench run` reliably adopts the pre-built golden template.
+	TemplateManagedByKey   = "app.kubernetes.io/managed-by"
+	TemplateManagedByValue = "opensandbox-bench"
+	TemplateRoleKey        = "bench.opensandbox.io/role"
+	TemplateRoleGolden     = "golden"
+)
+
 // ResolveTemplateID determines the golden template ID to use for sandbox creation.
-// Priority: BenchHooks.TemplateID -> profile.Extensions["templateId"] -> first Succeeded
-// template from GET /v1/templates (preferring a baseImage match). Returns "" if none exists
-// so callers can fall back to direct image creation.
+// Priority: BenchHooks.TemplateID -> profile.Extensions["templateId"] -> best Succeeded
+// template from GET /v1/templates (preferring env up's golden OverlayBD template matching baseImage).
+// Returns "" if none exists so callers can fall back to direct image creation.
 func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.BenchmarkProfile) (string, error) {
 	if c.hooks.TemplateID != "" {
 		return c.hooks.TemplateID, nil
@@ -325,7 +334,7 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		}
 	}
 
-	resp, err := c.lifecycle.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 50})
+	resp, err := c.lifecycle.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
 	if err != nil {
 		// Servers without /v1/templates or direct-image test servers may return 404/405.
 		var apiErr *opensandbox.APIError
@@ -335,23 +344,97 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		return "", err
 	}
 
-	var fallback string
 	wantImage := ""
 	if prof != nil {
 		wantImage = prof.Stack.Template.BaseImage
 	}
-	for _, tpl := range resp.Items {
-		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded {
+	return PickBestSucceededTemplate(resp.Items, wantImage), nil
+}
+
+// PickBestSucceededTemplate selects the highest-priority Succeeded template from items.
+// It prioritizes OverlayBD templates matching preferredImage that were tagged as the
+// golden benchmark template by `opensandbox-bench env up`, then any OverlayBD match,
+// then any Succeeded OverlayBD template, and finally any Succeeded template.
+func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
+	bestID := ""
+	bestScore := 0
+	for _, tpl := range items {
+		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || strings.TrimSpace(tpl.TemplateID) == "" {
 			continue
 		}
-		if wantImage != "" && tpl.Image == wantImage {
-			return tpl.TemplateID, nil
-		}
-		if fallback == "" {
-			fallback = tpl.TemplateID
+		score := scoreTemplateCandidate(tpl, preferredImage)
+		if score > bestScore {
+			bestScore = score
+			bestID = tpl.TemplateID
 		}
 	}
-	return fallback, nil
+	return bestID
+}
+
+// PickPendingOverlayBDTemplate returns an in-flight (Pending/Building) OverlayBD template
+// matching preferredImage (preferring golden benchmark templates) so a worker can wait for
+// an already-running `env up` build instead of creating a duplicate template.
+func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
+	bestID := ""
+	bestScore := 0
+	for _, tpl := range items {
+		if tpl.Format != opensandbox.TemplateFormatOverlayBD || strings.TrimSpace(tpl.TemplateID) == "" {
+			continue
+		}
+		if tpl.Status.Phase != opensandbox.TemplatePhasePending && tpl.Status.Phase != opensandbox.TemplatePhaseBuilding {
+			continue
+		}
+		if preferredImage != "" && !templateImageMatches(tpl.Image, preferredImage) && !isGoldenBenchTemplate(tpl) {
+			continue
+		}
+		score := scoreTemplateCandidate(tpl, preferredImage)
+		if score > bestScore {
+			bestScore = score
+			bestID = tpl.TemplateID
+		}
+	}
+	return bestID
+}
+
+func scoreTemplateCandidate(tpl opensandbox.TemplateInfo, preferredImage string) int {
+	isOverlayBD := tpl.Format == opensandbox.TemplateFormatOverlayBD
+	if !isOverlayBD {
+		return 1
+	}
+	imgMatch := preferredImage != "" && templateImageMatches(tpl.Image, preferredImage)
+	golden := isGoldenBenchTemplate(tpl)
+	managed := tpl.Metadata[TemplateManagedByKey] == TemplateManagedByValue
+
+	switch {
+	case imgMatch && golden:
+		return 6
+	case imgMatch && managed:
+		return 5
+	case imgMatch:
+		return 4
+	case golden:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func isGoldenBenchTemplate(tpl opensandbox.TemplateInfo) bool {
+	return tpl.Metadata[TemplateRoleKey] == TemplateRoleGolden &&
+		tpl.Metadata[TemplateManagedByKey] == TemplateManagedByValue
+}
+
+func templateImageMatches(actual, preferred string) bool {
+	actual = strings.TrimSpace(actual)
+	preferred = strings.TrimSpace(preferred)
+	if actual == "" || preferred == "" {
+		return false
+	}
+	if actual == preferred {
+		return true
+	}
+	// Handle mirror-prefixed image references (e.g. registry.example.com/python:3.12-bookworm vs python:3.12-bookworm).
+	return strings.HasSuffix(actual, "/"+preferred)
 }
 
 // CreateSandbox executes POST /v1/sandboxes, records exact t_api_ack and Running/Pending

@@ -19,11 +19,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -32,6 +38,7 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/suite"
 )
 
@@ -301,4 +308,295 @@ func TestCLIContextAndBuildFlagsRegistered(t *testing.T) {
 	err = cmd2.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "mutually exclusive")
+
+	runCmd, _, err := root.Find([]string{"run"})
+	require.NoError(t, err)
+	require.NotNil(t, runCmd.Flags().Lookup("runner-pod"))
+}
+
+type fakeRemoteRunner struct {
+	ensureCalls      int
+	ensureNamedCalls []string
+	deleteCalls      []string
+	injectBinCalls   []string
+	execArgs         []string
+	pullRemoteDirs   []string
+}
+
+func (f *fakeRemoteRunner) EnsureRunnerPod(_ context.Context, _ *profile.BenchmarkProfile) (string, error) {
+	f.ensureCalls++
+	return "opensandbox-bench-runner-ephemeral", nil
+}
+
+func (f *fakeRemoteRunner) EnsureNamedRunnerPod(_ context.Context, _ *profile.BenchmarkProfile, podName string) (string, error) {
+	f.ensureNamedCalls = append(f.ensureNamedCalls, podName)
+	return podName, nil
+}
+
+func (f *fakeRemoteRunner) DeleteRunnerPod(_ context.Context, _, podName string) error {
+	f.deleteCalls = append(f.deleteCalls, podName)
+	return nil
+}
+
+func (f *fakeRemoteRunner) DetectClusterArch(_ context.Context, _, _ string) (string, error) {
+	return "amd64", nil
+}
+
+func (f *fakeRemoteRunner) InjectBinary(_ context.Context, _, podName, localPath, _ string) error {
+	f.injectBinCalls = append(f.injectBinCalls, podName+":"+localPath)
+	return nil
+}
+
+func (f *fakeRemoteRunner) InjectBytes(_ context.Context, _, _ string, _ []byte, _ string, _ int64) error {
+	return nil
+}
+
+func (f *fakeRemoteRunner) ExecWorker(_ context.Context, _, _, _ string, args []string, _, _ io.Writer) error {
+	f.execArgs = append([]string(nil), args...)
+	return nil
+}
+
+func (f *fakeRemoteRunner) PullBundle(_ context.Context, _, _, remoteBundleDir, _ string) error {
+	f.pullRemoteDirs = append(f.pullRemoteDirs, remoteBundleDir)
+	return nil
+}
+
+func TestCLIRunRunnerPodReusePreservationAndMultiSuite(t *testing.T) {
+	binFile := filepath.Join(t.TempDir(), "worker-linux-amd64")
+	require.NoError(t, os.WriteFile(binFile, []byte("fake-worker"), 0o755))
+
+	t.Run("reused runner pod preserved by default with multi-suite and unique bundle dir", func(t *testing.T) {
+		fakeRem := &fakeRemoteRunner{}
+		app := NewDefaultApp()
+		app.NewRemoteRunner = func(_, _ string) (runner.RemoteRunner, *runner.KubeClients, error) {
+			return fakeRem, nil, nil
+		}
+
+		cmd := app.RootCmd()
+		cmd.SetArgs([]string{
+			"run",
+			"--runner-pod", "opensandbox-bench-runner-shared",
+			"--worker-binary", binFile,
+			"--suite", "schedule-burst,steady-churn",
+			"--output", t.TempDir(),
+		})
+		require.NoError(t, cmd.Execute())
+
+		require.Equal(t, 0, fakeRem.ensureCalls)
+		require.Equal(t, []string{"opensandbox-bench-runner-shared"}, fakeRem.ensureNamedCalls)
+		require.Empty(t, fakeRem.deleteCalls, "reused --runner-pod must be preserved on exit by default")
+		require.Len(t, fakeRem.pullRemoteDirs, 1)
+		require.NotEqual(t, runner.DefaultRemoteBundleDir, fakeRem.pullRemoteDirs[0], "reused pod should use a per-run remote bundle dir")
+		require.True(t, strings.HasPrefix(fakeRem.pullRemoteDirs[0], runner.DefaultRemoteBundleDir+"-"))
+
+		joined := strings.Join(fakeRem.execArgs, " ")
+		require.Contains(t, joined, "--suite schedule-burst,steady-churn")
+		require.Contains(t, joined, "--output "+fakeRem.pullRemoteDirs[0])
+	})
+
+	t.Run("explicit --keep-runner=false deletes named runner pod on exit", func(t *testing.T) {
+		fakeRem := &fakeRemoteRunner{}
+		app := NewDefaultApp()
+		app.NewRemoteRunner = func(_, _ string) (runner.RemoteRunner, *runner.KubeClients, error) {
+			return fakeRem, nil, nil
+		}
+
+		cmd := app.RootCmd()
+		cmd.SetArgs([]string{
+			"run",
+			"--runner-pod", "opensandbox-bench-runner-temp",
+			"--keep-runner=false",
+			"--worker-binary", binFile,
+			"--suite", "schedule-burst",
+		})
+		require.NoError(t, cmd.Execute())
+		require.Equal(t, []string{"opensandbox-bench-runner-temp"}, fakeRem.deleteCalls)
+	})
+}
+
+func TestCLIWorkerRunMultiSuiteCommaSeparated(t *testing.T) {
+	outDir := t.TempDir()
+	reg := suite.NewRegistry()
+	reg.MustRegister(&stubWorkerSuite{
+		name: "schedule-burst",
+		result: &report.SuiteResult{
+			Name:         "schedule-burst",
+			Status:       "passed",
+			TotalOps:     10,
+			SucceededOps: 10,
+		},
+	})
+	reg.MustRegister(&stubWorkerSuite{
+		name: "steady-churn",
+		result: &report.SuiteResult{
+			Name:         "steady-churn",
+			Status:       "passed",
+			TotalOps:     20,
+			SucceededOps: 20,
+		},
+	})
+
+	app := NewDefaultApp()
+	app.Suites = reg
+	app.NewCollectorClients = func() (*collector.Clients, error) {
+		return nil, errors.New("sdk-only")
+	}
+
+	cmd := app.RootCmd()
+	cmd.SetArgs([]string{
+		"worker", "run",
+		"--suite", "schedule-burst,steady-churn",
+		"--output", outDir,
+		"--allow-degraded-telemetry",
+	})
+	require.NoError(t, cmd.Execute())
+
+	rep, err := report.Load(filepath.Join(outDir, "report.json"))
+	require.NoError(t, err)
+	require.Contains(t, rep.Suites, "schedule-burst")
+	require.Contains(t, rep.Suites, "steady-churn")
+	require.Equal(t, 10, rep.Suites["schedule-burst"].SucceededOps)
+	require.Equal(t, 20, rep.Suites["steady-churn"].SucceededOps)
+}
+
+func TestEnsureWorkerTemplate_ReusesGoldenWaitsPendingAndCreatesFallback(t *testing.T) {
+	prof := &profile.BenchmarkProfile{}
+	prof.Runtime = profile.RuntimeFastSandboxOverlayBD
+	prof.Environment.BenchNamespace = "opensandbox-bench-run"
+	prof.Stack.Template.BaseImage = "python:3.12-bookworm"
+	prof.Stack.Template.VCPUs = 2
+	prof.Stack.Template.MemoryMiB = 2048
+	prof.Stack.Template.DiskGiB = 10
+
+	t.Run("reuses pre-built golden template from env up without POST", func(t *testing.T) {
+		var postCalls int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/templates":
+				_ = json.NewEncoder(w).Encode(opensandbox.ListTemplatesResponse{
+					Items: []opensandbox.TemplateInfo{
+						{
+							TemplateID: "tpl-other",
+							Image:      "python:3.12-bookworm",
+							Format:     opensandbox.TemplateFormatOverlayBD,
+							Status:     opensandbox.TemplateStatus{Phase: opensandbox.TemplatePhaseSucceeded},
+						},
+						{
+							TemplateID: "tpl-env-up-golden",
+							Image:      "python:3.12-bookworm",
+							Format:     opensandbox.TemplateFormatOverlayBD,
+							Status:     opensandbox.TemplateStatus{Phase: opensandbox.TemplatePhaseSucceeded},
+							Metadata: map[string]string{
+								suite.TemplateManagedByKey: suite.TemplateManagedByValue,
+								suite.TemplateRoleKey:      suite.TemplateRoleGolden,
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/templates":
+				atomic.AddInt32(&postCalls, 1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		id, err := ensureWorkerTemplate(context.Background(), prof, opensandbox.ConnectionConfig{
+			Domain:     strings.TrimPrefix(srv.URL, "http://"),
+			Protocol:   "http",
+			HTTPClient: srv.Client(),
+		}, nil, time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, "tpl-env-up-golden", id)
+		require.Zero(t, atomic.LoadInt32(&postCalls), "must not rebuild duplicate template when golden template already exists")
+	})
+
+	t.Run("waits on in-progress Building golden template instead of duplicating", func(t *testing.T) {
+		var postCalls int32
+		var getCalls int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/templates":
+				_ = json.NewEncoder(w).Encode(opensandbox.ListTemplatesResponse{
+					Items: []opensandbox.TemplateInfo{
+						{
+							TemplateID: "tpl-building-golden",
+							Image:      "python:3.12-bookworm",
+							Format:     opensandbox.TemplateFormatOverlayBD,
+							Status:     opensandbox.TemplateStatus{Phase: opensandbox.TemplatePhaseBuilding},
+							Metadata: map[string]string{
+								suite.TemplateManagedByKey: suite.TemplateManagedByValue,
+								suite.TemplateRoleKey:      suite.TemplateRoleGolden,
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/templates/tpl-building-golden":
+				n := atomic.AddInt32(&getCalls, 1)
+				phase := opensandbox.TemplatePhaseBuilding
+				if n >= 2 {
+					phase = opensandbox.TemplatePhaseSucceeded
+				}
+				_ = json.NewEncoder(w).Encode(opensandbox.TemplateInfo{
+					TemplateID: "tpl-building-golden",
+					Image:      "python:3.12-bookworm",
+					Format:     opensandbox.TemplateFormatOverlayBD,
+					Status:     opensandbox.TemplateStatus{Phase: phase, ManifestRef: "oci://reg/opensandbox/templates@sha256:abc"},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/templates":
+				atomic.AddInt32(&postCalls, 1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		id, err := ensureWorkerTemplate(context.Background(), prof, opensandbox.ConnectionConfig{
+			Domain:     strings.TrimPrefix(srv.URL, "http://"),
+			Protocol:   "http",
+			HTTPClient: srv.Client(),
+		}, nil, time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, "tpl-building-golden", id)
+		require.Zero(t, atomic.LoadInt32(&postCalls))
+		require.GreaterOrEqual(t, atomic.LoadInt32(&getCalls), int32(2))
+	})
+
+	t.Run("creates golden template with matching metadata when catalog is empty", func(t *testing.T) {
+		var gotReq opensandbox.CreateTemplateRequest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/templates":
+				_ = json.NewEncoder(w).Encode(opensandbox.ListTemplatesResponse{})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/templates":
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotReq))
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(opensandbox.TemplateInfo{
+					TemplateID: "tpl-created-golden",
+					Image:      gotReq.Image,
+					Format:     gotReq.Format,
+					Status:     opensandbox.TemplateStatus{Phase: opensandbox.TemplatePhaseSucceeded},
+					Metadata:   gotReq.Metadata,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		id, err := ensureWorkerTemplate(context.Background(), prof, opensandbox.ConnectionConfig{
+			Domain:     strings.TrimPrefix(srv.URL, "http://"),
+			Protocol:   "http",
+			HTTPClient: srv.Client(),
+		}, nil, time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, "tpl-created-golden", id)
+		require.Equal(t, suite.TemplateManagedByValue, gotReq.Metadata[suite.TemplateManagedByKey])
+		require.Equal(t, suite.TemplateRoleGolden, gotReq.Metadata[suite.TemplateRoleKey])
+	})
 }

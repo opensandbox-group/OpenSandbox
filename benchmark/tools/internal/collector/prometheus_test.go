@@ -338,3 +338,83 @@ func TestPrometheusScraperDiscoverAndGracefulDegradation(t *testing.T) {
 		t.Fatalf("expected scraped metric=7 despite partial failure, got %v", got)
 	}
 }
+
+func TestPrometheusScraper_FastletPodProxyFallbackWithoutContainerWget(t *testing.T) {
+	const fastletMetrics = `
+# TYPE fast_sandbox_fastlet_admission_slots gauge
+fast_sandbox_fastlet_admission_slots{state="capacity"} 120
+fast_sandbox_fastlet_admission_slots{state="used"} 0
+# TYPE fastlet_network_slots gauge
+fastlet_network_slots{phase="clean"} 120
+`
+	var proxyCalls int
+	var gotNS, gotPod, gotPath string
+	var gotPort int
+
+	// Direct PodIP HTTP fails (e.g. out-of-cluster scrape or NetworkPolicy); scraper must fall back
+	// to K8s apiserver pod proxy without invoking container exec / wget.
+	scraper := NewPrometheusScraper(DefaultConfig(), &Clients{
+		HTTPClient: &fakeHTTPDoer{fn: func(req *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("dial tcp %s: connection refused", req.URL.Host)
+		}},
+		PodProxyGet: func(_ context.Context, namespace, podName string, port int, path string) ([]byte, error) {
+			proxyCalls++
+			gotNS, gotPod, gotPort, gotPath = namespace, podName, port, path
+			return []byte(fastletMetrics), nil
+		},
+	})
+
+	snap := scraper.ScrapeTargets(context.Background(), []ScrapeTarget{{
+		Component: ComponentFSBFastlet,
+		Namespace: "opensandbox-dataplane",
+		PodName:   "opensandbox-bench-pool-fastlet-q7jnd",
+		Port:      5758,
+		Path:      "/metrics",
+		URL:       "http://10.0.0.20:5758/metrics",
+	}})
+	if len(snap.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings when pod proxy succeeds, got %v", snap.Warnings)
+	}
+	if proxyCalls != 1 {
+		t.Fatalf("expected 1 pod proxy fallback call, got %d", proxyCalls)
+	}
+	if gotNS != "opensandbox-dataplane" || gotPod != "opensandbox-bench-pool-fastlet-q7jnd" || gotPort != 5758 || gotPath != "/metrics" {
+		t.Fatalf("unexpected pod proxy args: ns=%q pod=%q port=%d path=%q", gotNS, gotPod, gotPort, gotPath)
+	}
+	if got := snap.Merged.Sum("fast_sandbox_fastlet_admission_slots", map[string]string{"state": "capacity"}); got != 120 {
+		t.Fatalf("expected capacity=120 from pod proxy scrape, got %v", got)
+	}
+	if got := snap.Merged.Sum("fastlet_network_slots", map[string]string{"phase": "clean"}); got != 120 {
+		t.Fatalf("expected clean=120 from pod proxy scrape, got %v", got)
+	}
+
+	// Verify direct HTTP fast path does NOT invoke pod proxy when PodIP is directly reachable.
+	proxyCalls = 0
+	directScraper := NewPrometheusScraper(DefaultConfig(), &Clients{
+		HTTPClient: &fakeHTTPDoer{fn: func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(fastletMetrics)),
+				Header:     make(http.Header),
+			}, nil
+		}},
+		PodProxyGet: func(_ context.Context, _, _ string, _ int, _ string) ([]byte, error) {
+			proxyCalls++
+			return nil, fmt.Errorf("pod proxy should not be called when direct HTTP succeeds")
+		},
+	})
+	directSnap := directScraper.ScrapeTargets(context.Background(), []ScrapeTarget{{
+		Component: ComponentFSBFastlet,
+		Namespace: "opensandbox-dataplane",
+		PodName:   "opensandbox-bench-pool-fastlet-q7jnd",
+		Port:      5758,
+		Path:      "/metrics",
+		URL:       "http://10.0.0.20:5758/metrics",
+	}})
+	if len(directSnap.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings on direct HTTP scrape, got %v", directSnap.Warnings)
+	}
+	if proxyCalls != 0 {
+		t.Fatalf("expected 0 pod proxy calls when direct HTTP succeeded, got %d", proxyCalls)
+	}
+}

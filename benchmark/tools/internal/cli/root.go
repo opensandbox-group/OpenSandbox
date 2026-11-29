@@ -16,6 +16,8 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -218,7 +220,7 @@ func (a *App) newEnvCmd() *cobra.Command {
 
 func (a *App) newRunCmd() *cobra.Command {
 	var kubeconfig, kubeContext, profilePath, suitesFlag, outputDir string
-	var workerBinary, moduleDir, serverDomain, apiKey, runID string
+	var workerBinary, moduleDir, serverDomain, apiKey, runID, runnerPod string
 	var provision, teardown, keepRunner, allowDegradedTelemetry bool
 	var cycles int
 	var leakAuditGrace time.Duration
@@ -303,11 +305,30 @@ func (a *App) newRunCmd() *cobra.Command {
 			}
 
 			ns := prof.Environment.BenchNamespace
-			podName, err := rem.EnsureRunnerPod(ctx, prof)
+			if ns == "" {
+				ns = "opensandbox-bench"
+			}
+			runnerPod = strings.TrimSpace(runnerPod)
+			var podName string
+			if runnerPod != "" {
+				podName, err = rem.EnsureNamedRunnerPod(ctx, prof, runnerPod)
+			} else {
+				podName, err = rem.EnsureRunnerPod(ctx, prof)
+			}
 			if err != nil {
 				return err
 			}
-			if !keepRunner {
+
+			shouldDeleteRunner := !keepRunner
+			if runnerPod != "" {
+				// Preserve reused/named runner pods across suites unless the caller explicitly passed --keep-runner=false.
+				if cmd.Flags().Changed("keep-runner") {
+					shouldDeleteRunner = !keepRunner
+				} else {
+					shouldDeleteRunner = false
+				}
+			}
+			if shouldDeleteRunner {
 				defer func() {
 					// Use an independent bounded context so Ctrl-C or worker timeout still cleans up the Runner Pod.
 					delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -316,6 +337,8 @@ func (a *App) newRunCmd() *cobra.Command {
 						a.Logger.Warn("failed to delete runner pod", "namespace", ns, "pod", podName, "error", delErr)
 					}
 				}()
+			} else {
+				a.Logger.Info("preserving runner pod on exit for reuse", "namespace", ns, "pod", podName)
 			}
 
 			binPath := workerBinary
@@ -347,6 +370,11 @@ func (a *App) newRunCmd() *cobra.Command {
 				return err
 			}
 
+			remoteBundleDir := runner.DefaultRemoteBundleDir
+			if runnerPod != "" {
+				remoteBundleDir = uniqueRemoteBundleDir()
+			}
+
 			effectiveServer := serverDomain
 			if effectiveServer == "" {
 				effectiveServer = defaultServerDomain(prof)
@@ -355,7 +383,7 @@ func (a *App) newRunCmd() *cobra.Command {
 				"worker", "run",
 				"--profile", runner.DefaultRemoteProfilePath,
 				"--suite", strings.Join(suiteNames, ","),
-				"--output", runner.DefaultRemoteBundleDir,
+				"--output", remoteBundleDir,
 				"--server", effectiveServer,
 			}
 			if apiKey != "" {
@@ -398,7 +426,7 @@ func (a *App) newRunCmd() *cobra.Command {
 			if outputDir != "" {
 				// Use an independent bounded context so partial bundles are still pulled on caller cancellation/timeout.
 				pullCtx, pullCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-				pullErr := rem.PullBundle(pullCtx, ns, podName, runner.DefaultRemoteBundleDir, outputDir)
+				pullErr := rem.PullBundle(pullCtx, ns, podName, remoteBundleDir, outputDir)
 				pullCancel()
 				if pullErr != nil {
 					if execErr == nil {
@@ -407,7 +435,7 @@ func (a *App) newRunCmd() *cobra.Command {
 					a.Logger.Warn("failed to pull partial bundle after worker error", "error", pullErr)
 				}
 			} else {
-				a.Logger.Warn("no --output directory specified; run bundle inside runner pod will not be pulled locally")
+				a.Logger.Warn("no --output directory specified; run bundle inside runner pod will not be pulled locally", "remoteBundleDir", remoteBundleDir)
 			}
 			return execErr
 		},
@@ -422,9 +450,10 @@ func (a *App) newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&serverDomain, "server", "", "Override in-cluster opensandbox-server host:port passed to worker")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "OpenSandbox API key passed to worker")
 	cmd.Flags().StringVar(&runID, "run-id", "", "Benchmark run identifier passed to worker")
+	cmd.Flags().StringVar(&runnerPod, "runner-pod", "", "Reuse (or create) a named Runner Pod in benchNamespace across runs; skips worker upload when SHA-256 matches and preserves the pod on exit unless --keep-runner=false is explicitly passed")
 	cmd.Flags().BoolVar(&provision, "provision", false, "Run preflight + env up before executing suites")
 	cmd.Flags().BoolVar(&teardown, "teardown", false, "Run env down after executing suites (preserving bundle on failure)")
-	cmd.Flags().BoolVar(&keepRunner, "keep-runner", false, "Keep the in-cluster Runner Pod after execution for debugging")
+	cmd.Flags().BoolVar(&keepRunner, "keep-runner", false, "Keep the in-cluster Runner Pod after execution for debugging (defaults to true when --runner-pod is set)")
 	cmd.Flags().IntVar(&cycles, "cycles", 1, "Number of consecutive benchmark cycles to run and aggregate")
 	cmd.Flags().DurationVar(&leakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit (e.g. 30s, 0s)")
 	cmd.Flags().BoolVar(&allowDegradedTelemetry, "allow-degraded-telemetry", false, "Allow benchmark execution when Telemetry Preflight detects missing RBAC or runtime pods (marks report telemetry_status=degraded)")
@@ -741,6 +770,14 @@ func defaultServerDomain(prof *profile.BenchmarkProfile) string {
 		ns = "opensandbox-system"
 	}
 	return fmt.Sprintf("opensandbox-server.%s.svc:80", ns)
+}
+
+func uniqueRemoteBundleDir() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%s-%s", runner.DefaultRemoteBundleDir, hex.EncodeToString(b[:]))
+	}
+	return fmt.Sprintf("%s-%d", runner.DefaultRemoteBundleDir, time.Now().UTC().UnixNano())
 }
 
 func splitCSV(v string) []string {

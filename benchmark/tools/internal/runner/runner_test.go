@@ -70,3 +70,13 @@ contexts:
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "does-not-exist")
 }
+
+func TestCrossCompileArgsStripsDebugSymbols(t *testing.T) {
+	args := crossCompileArgs("/tmp/opensandbox-bench-linux-amd64")
+	require.Contains(t, args, "-trimpath")
+	require.Contains(t, args, "-ldflags")
+	require.Contains(t, args, "-s -w")
+	require.Equal(t, []string{
+		"build", "-trimpath", "-ldflags", "-s -w", "-o", "/tmp/opensandbox-bench-linux-amd64", "./cmd/opensandbox-bench",
+	}, args)
+}
