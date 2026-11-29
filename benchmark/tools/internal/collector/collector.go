@@ -163,7 +163,10 @@ type Clients struct {
 	DynamicClient dynamic.Interface
 	Execer        runner.PodExecer
 	HTTPClient    HTTPDoer
-	Logger        *slog.Logger
+	// PodProxyGet optionally overrides Kubernetes API server pod proxy GET requests
+	// (/api/v1/namespaces/<ns>/pods/http:<pod>:<port>/proxy<path>) for unit tests.
+	PodProxyGet func(ctx context.Context, namespace, podName string, port int, path string) ([]byte, error)
+	Logger      *slog.Logger
 }
 
 // NewClientsFromConfig builds production Clients from a Kubernetes rest.Config.

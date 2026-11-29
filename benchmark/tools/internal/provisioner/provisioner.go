@@ -35,6 +35,7 @@ const RunnerServiceAccountName = "opensandbox-bench-runner"
 
 type Options struct {
 	Kubeconfig   string
+	KubeContext  string
 	PrepareNodes bool
 	Client       kubernetes.Interface
 	RestConfig   *rest.Config
@@ -109,13 +110,14 @@ func DefaultRegistry() *Registry {
 // OverlayBDProvisioner implements Phase 1 full-stack provisioning, preflight,
 // and teardown for the fast-sandbox OverlayBD (OCI) + ResourceAware stack.
 type OverlayBDProvisioner struct {
-	DynamicClient dynamic.Interface
-	CmdRunner     CommandRunner
-	PodExecer     PodExecer
-	LogReader     PodLogReader
-	PollInterval  time.Duration
-	ReadyTimeout  time.Duration
-	HelmRelease   string
+	DynamicClient  dynamic.Interface
+	CmdRunner      CommandRunner
+	PodExecer      PodExecer
+	LogReader      PodLogReader
+	TemplateClient TemplateCatalogClient
+	PollInterval   time.Duration
+	ReadyTimeout   time.Duration
+	HelmRelease    string
 }
 
 // NewOverlayBDProvisioner constructs a default OverlayBDProvisioner.

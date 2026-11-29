@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -60,6 +61,7 @@ type Options struct {
 	RegistrySecretNamespace string
 	BuildKitImage           string
 	CacheHostPath           string
+	CacheMemory             bool
 	OCIToolsImageOverride   string
 	GoProxy                 string
 	PipIndexURL             string
@@ -67,7 +69,67 @@ type Options struct {
 	KeepBuilder             bool
 	NoPush                  bool
 	PlainHTTP               bool
+	Tolerations             []corev1.Toleration
 	ProgressWriter          io.Writer
+}
+
+var errRegistrySecretNotFound = errors.New("registry secret not found")
+
+// ParseToleration parses a Kubernetes toleration shorthand specification:
+//   - "key=value:Effect" (Equal)
+//   - "key:Effect"       (Exists)
+//   - "key=value"        (Equal, any effect)
+//   - "key"              (Exists, any effect)
+//   - ":Effect" or "*"   (Exists, matches all keys)
+func ParseToleration(spec string) (corev1.Toleration, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return corev1.Toleration{}, fmt.Errorf("empty toleration specification")
+	}
+	if s == "*" {
+		return corev1.Toleration{Operator: corev1.TolerationOpExists}, nil
+	}
+
+	keyVal := s
+	var effect corev1.TaintEffect
+	if idx := strings.LastIndex(s, ":"); idx >= 0 {
+		keyVal = s[:idx]
+		rawEffect := strings.TrimSpace(s[idx+1:])
+		if rawEffect != "" {
+			switch corev1.TaintEffect(rawEffect) {
+			case corev1.TaintEffectNoSchedule, corev1.TaintEffectPreferNoSchedule, corev1.TaintEffectNoExecute:
+				effect = corev1.TaintEffect(rawEffect)
+			default:
+				return corev1.Toleration{}, fmt.Errorf("invalid toleration effect %q in %q (valid: NoSchedule, PreferNoSchedule, NoExecute)", rawEffect, spec)
+			}
+		}
+	}
+
+	keyVal = strings.TrimSpace(keyVal)
+	if keyVal == "" || keyVal == "*" {
+		return corev1.Toleration{
+			Operator: corev1.TolerationOpExists,
+			Effect:   effect,
+		}, nil
+	}
+	if eq := strings.Index(keyVal, "="); eq >= 0 {
+		key := strings.TrimSpace(keyVal[:eq])
+		val := strings.TrimSpace(keyVal[eq+1:])
+		if key == "" {
+			return corev1.Toleration{}, fmt.Errorf("toleration %q has empty key before '='", spec)
+		}
+		return corev1.Toleration{
+			Key:      key,
+			Operator: corev1.TolerationOpEqual,
+			Value:    val,
+			Effect:   effect,
+		}, nil
+	}
+	return corev1.Toleration{
+		Key:      keyVal,
+		Operator: corev1.TolerationOpExists,
+		Effect:   effect,
+	}, nil
 }
 
 // BuildKitRunner orchestrates a temporary in-cluster BuildKit pod on an x86_64/amd64
@@ -139,14 +201,20 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 	if strings.TrimSpace(opts.BuildKitImage) == "" {
 		opts.BuildKitImage = DefaultBuildKitImage
 	}
-	if strings.TrimSpace(opts.RegistrySecretName) == "" {
-		opts.RegistrySecretName = DefaultRegistrySecretName
-	}
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 2
 	}
 	if opts.ProgressWriter != nil {
 		opts.ProgressWriter = &lockedWriter{w: opts.ProgressWriter}
+	}
+
+	if strings.TrimSpace(opts.Registry) != "" && !opts.PlainHTTP && isLikelyPlainHTTPRegistry(opts.Registry) {
+		opts.PlainHTTP = true
+		b.logger().Info("enabled plain-HTTP BuildKit registry mode for in-cluster/local registry", "registry", opts.Registry)
+	}
+	secretOptional := opts.NoPush || (strings.TrimSpace(opts.Registry) != "" && opts.PlainHTTP)
+	if strings.TrimSpace(opts.RegistrySecretName) == "" && !secretOptional {
+		opts.RegistrySecretName = DefaultRegistrySecretName
 	}
 
 	plan, err := ResolveComponents(opts.Components, opts.OCIToolsImageOverride)
@@ -164,6 +232,9 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 
 	if opts.Platform != DefaultPlatform {
 		return nil, fmt.Errorf("opensandbox-bench build only supports --platform %s (BuildKit pod schedules on kubernetes.io/arch=amd64 nodes; got %q)", DefaultPlatform, opts.Platform)
+	}
+	if opts.CacheMemory && strings.TrimSpace(opts.CacheHostPath) != "" {
+		return nil, fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
 	}
 
 	needsOSB, needsFSB := false, false
@@ -195,36 +266,65 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		return nil, err
 	}
 
-	// Locate and optionally mirror the cluster's dockerconfigjson ACR secret.
-	secretData, secretSrcNS, err := b.findRegistrySecret(ctx, opts.RegistrySecretName, opts.RegistrySecretNamespace, opts.Namespace)
-	if err != nil {
-		return nil, err
+	// Locate and optionally mirror the cluster's dockerconfigjson registry secret.
+	// When --no-push or plain-HTTP with an explicit --registry is used, a missing
+	// registry secret is permitted and BuildKit runs without mounted Docker auth.
+	var (
+		secretData        []byte
+		secretSrcNS       string
+		mountedSecretName string
+		cleanupSecretName string
+		usedRegistrySec   string
+	)
+	if strings.TrimSpace(opts.RegistrySecretName) != "" {
+		var secErr error
+		secretData, secretSrcNS, secErr = b.findRegistrySecret(ctx, opts.RegistrySecretName, opts.RegistrySecretNamespace, opts.Namespace)
+		if secErr != nil {
+			if secretOptional && errors.Is(secErr, errRegistrySecretNotFound) {
+				b.logger().Info("registry secret not found; continuing without registry authentication",
+					"secret", opts.RegistrySecretName, "no_push", opts.NoPush, "plain_http", opts.PlainHTTP, "registry", opts.Registry)
+			} else {
+				return nil, secErr
+			}
+		}
 	}
 	if strings.TrimSpace(opts.Registry) == "" {
-		hosts := extractDockerConfigHosts(secretData)
-		if len(hosts) == 0 {
-			return nil, fmt.Errorf("--registry is required (no registry hosts found in secret %s/%s)", secretSrcNS, opts.RegistrySecretName)
+		if len(secretData) > 0 {
+			hosts := extractDockerConfigHosts(secretData)
+			if len(hosts) == 0 {
+				if !opts.NoPush {
+					return nil, fmt.Errorf("--registry is required (no registry hosts found in secret %s/%s)", secretSrcNS, opts.RegistrySecretName)
+				}
+			} else if len(hosts) > 1 {
+				if !opts.NoPush {
+					return nil, fmt.Errorf("--registry is required (secret %s/%s contains multiple registry hosts: %s)", secretSrcNS, opts.RegistrySecretName, strings.Join(hosts, ", "))
+				}
+			} else {
+				opts.Registry = hosts[0]
+				b.logger().Info("auto-detected target registry from cluster secret", "registry", opts.Registry, "secret", secretSrcNS+"/"+opts.RegistrySecretName)
+			}
+		} else if !opts.NoPush {
+			return nil, fmt.Errorf("--registry is required when no registry secret is configured")
 		}
-		if len(hosts) > 1 {
-			return nil, fmt.Errorf("--registry is required (secret %s/%s contains multiple registry hosts: %s)", secretSrcNS, opts.RegistrySecretName, strings.Join(hosts, ", "))
-		}
-		opts.Registry = hosts[0]
-		b.logger().Info("auto-detected target registry from cluster secret", "registry", opts.Registry, "secret", secretSrcNS+"/"+opts.RegistrySecretName)
 	}
-	if !opts.PlainHTTP && isLikelyPlainHTTPRegistry(opts.Registry) {
+	if strings.TrimSpace(opts.Registry) != "" && !opts.PlainHTTP && isLikelyPlainHTTPRegistry(opts.Registry) {
 		opts.PlainHTTP = true
 		b.logger().Info("enabled plain-HTTP BuildKit registry mode for in-cluster/local registry", "registry", opts.Registry)
 	}
 
 	suffix := shortRandHex(4)
-	mountedSecretName := opts.RegistrySecretName
-	var cleanupSecretName string
-	if secretSrcNS != opts.Namespace {
-		mountedSecretName = fmt.Sprintf("opensandbox-bench-buildkit-reg-%s", suffix)
-		if err := b.createMirroredSecret(ctx, opts.Namespace, mountedSecretName, secretData); err != nil {
-			return nil, err
+	if len(secretData) > 0 {
+		mountedSecretName = opts.RegistrySecretName
+		if !opts.NoPush && !opts.PlainHTTP {
+			usedRegistrySec = opts.RegistrySecretName
 		}
-		cleanupSecretName = mountedSecretName
+		if secretSrcNS != opts.Namespace {
+			mountedSecretName = fmt.Sprintf("opensandbox-bench-buildkit-reg-%s", suffix)
+			if err := b.createMirroredSecret(ctx, opts.Namespace, mountedSecretName, secretData); err != nil {
+				return nil, err
+			}
+			cleanupSecretName = mountedSecretName
+		}
 	}
 
 	podName := fmt.Sprintf("opensandbox-bench-buildkit-%s", suffix)
@@ -232,12 +332,22 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		defer func() {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if delErr := b.Clientset.CoreV1().Pods(opts.Namespace).Delete(cleanCtx, podName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-				b.logger().Warn("failed to delete temporary buildkit pod", "pod", podName, "error", delErr)
+			propagation := metav1.DeletePropagationBackground
+			delOpts := metav1.DeleteOptions{PropagationPolicy: &propagation}
+			if delErr := b.Clientset.CoreV1().Pods(opts.Namespace).Delete(cleanCtx, podName, delOpts); delErr != nil {
+				if !apierrors.IsNotFound(delErr) {
+					b.logger().Warn("failed to delete temporary buildkit pod", "namespace", opts.Namespace, "pod", podName, "error", delErr)
+				}
+			} else {
+				b.logger().Info("deleted temporary buildkit pod", "namespace", opts.Namespace, "pod", podName)
 			}
 			if cleanupSecretName != "" {
-				if delErr := b.Clientset.CoreV1().Secrets(opts.Namespace).Delete(cleanCtx, cleanupSecretName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-					b.logger().Warn("failed to delete mirrored registry secret", "secret", cleanupSecretName, "error", delErr)
+				if delErr := b.Clientset.CoreV1().Secrets(opts.Namespace).Delete(cleanCtx, cleanupSecretName, delOpts); delErr != nil {
+					if !apierrors.IsNotFound(delErr) {
+						b.logger().Warn("failed to delete mirrored registry secret", "namespace", opts.Namespace, "secret", cleanupSecretName, "error", delErr)
+					}
+				} else {
+					b.logger().Info("deleted mirrored registry secret", "namespace", opts.Namespace, "secret", cleanupSecretName)
 				}
 			}
 		}()
@@ -273,24 +383,16 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		return nil, err
 	}
 
-	// Upload source contexts once per required repository.
+	// Stream source contexts once per required repository without buffering the full tar.gz in RAM.
 	if needsOSB {
-		b.logger().Info("packaging and uploading OpenSandbox build context", "dir", opts.OpenSandboxDir)
-		tarGz, err := ArchiveRepoContext(opts.OpenSandboxDir, RepoOpenSandbox, plan, nil)
-		if err != nil {
-			return nil, err
-		}
-		if err := b.uploadTarGz(ctx, opts.Namespace, podName, path.Join(buildkitWorkspaceRoot, string(RepoOpenSandbox)), tarGz); err != nil {
+		b.logger().Info("streaming OpenSandbox build context", "dir", opts.OpenSandboxDir)
+		if err := b.streamRepoContext(ctx, opts.Namespace, podName, path.Join(buildkitWorkspaceRoot, string(RepoOpenSandbox)), opts.OpenSandboxDir, RepoOpenSandbox, plan, nil); err != nil {
 			return nil, fmt.Errorf("upload OpenSandbox context: %w", err)
 		}
 	}
 	if needsFSB {
-		b.logger().Info("packaging and uploading fast-sandbox build context", "dir", opts.FastSandboxDir, "prebuilt_binaries", len(fsbExtraFiles))
-		tarGz, err := ArchiveRepoContext(opts.FastSandboxDir, RepoFastSandbox, plan, fsbExtraFiles)
-		if err != nil {
-			return nil, err
-		}
-		if err := b.uploadTarGz(ctx, opts.Namespace, podName, path.Join(buildkitWorkspaceRoot, string(RepoFastSandbox)), tarGz); err != nil {
+		b.logger().Info("streaming fast-sandbox build context", "dir", opts.FastSandboxDir, "prebuilt_binaries", len(fsbExtraFiles))
+		if err := b.streamRepoContext(ctx, opts.Namespace, podName, path.Join(buildkitWorkspaceRoot, string(RepoFastSandbox)), opts.FastSandboxDir, RepoFastSandbox, plan, fsbExtraFiles); err != nil {
 			return nil, fmt.Errorf("upload fast-sandbox context: %w", err)
 		}
 	}
@@ -331,13 +433,10 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		}
 	}
 
+	errsByName := make(map[string]error)
 	if len(stage2) > 0 {
-		stageCtx, cancelStage := context.WithCancel(ctx)
-		defer cancelStage()
-
 		sem := make(chan struct{}, opts.Concurrency)
 		var wg sync.WaitGroup
-		var firstErr error
 		var errMu sync.Mutex
 
 		for _, comp := range stage2 {
@@ -347,20 +446,24 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 				defer wg.Done()
 				select {
 				case sem <- struct{}{}:
-				case <-stageCtx.Done():
+				case <-ctx.Done():
+					errMu.Lock()
+					errsByName[c.Name] = fmt.Errorf("%s: %w", c.Name, ctx.Err())
+					errMu.Unlock()
 					return
 				}
 				defer func() { <-sem }()
-				if stageCtx.Err() != nil {
+				if ctx.Err() != nil {
+					errMu.Lock()
+					errsByName[c.Name] = fmt.Errorf("%s: %w", c.Name, ctx.Err())
+					errMu.Unlock()
 					return
 				}
-				res, err := b.buildComponent(stageCtx, opts, podName, c, ociToolsRef, osbCommit, fsbCommit)
+				res, err := b.buildComponent(ctx, opts, podName, c, ociToolsRef, osbCommit, fsbCommit)
 				if err != nil {
+					b.logger().Error("component build failed; continuing remaining components", "component", c.Name, "error", err)
 					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancelStage()
-					}
+					errsByName[c.Name] = err
 					errMu.Unlock()
 					return
 				}
@@ -370,9 +473,6 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 			}()
 		}
 		wg.Wait()
-		if firstErr != nil {
-			return nil, firstErr
-		}
 	}
 
 	orderedResults := make([]ComponentBuildResult, 0, len(plan))
@@ -382,16 +482,29 @@ func (b *BuildKitRunner) Run(ctx context.Context, opts Options) (*BuildManifest,
 		}
 	}
 
-	return &BuildManifest{
+	manifest := &BuildManifest{
 		TimestampUTC:      time.Now().UTC().Format(time.RFC3339),
 		Platform:          opts.Platform,
 		Registry:          opts.Registry,
 		RepoPrefix:        opts.RepoPrefix,
 		Tag:               opts.Tag,
+		RegistrySecret:    usedRegistrySec,
 		OpenSandboxCommit: osbCommit,
 		FastSandboxCommit: fsbCommit,
 		Images:            orderedResults,
-	}, nil
+	}
+
+	if len(errsByName) > 0 {
+		stageErrs := make([]error, 0, len(errsByName))
+		for _, c := range stage2 {
+			if err, ok := errsByName[c.Name]; ok {
+				stageErrs = append(stageErrs, err)
+			}
+		}
+		return manifest, fmt.Errorf("%d component build(s) failed:\n%w", len(stageErrs), errors.Join(stageErrs...))
+	}
+
+	return manifest, nil
 }
 
 func (b *BuildKitRunner) ensureNamespace(ctx context.Context, ns string) error {
@@ -447,7 +560,7 @@ func (b *BuildKitRunner) findRegistrySecret(ctx context.Context, secretName, exp
 		}
 		return raw, ns, nil
 	}
-	return nil, "", fmt.Errorf("registry secret %q not found in namespaces %v", secretName, candidates)
+	return nil, "", fmt.Errorf("%w: %q in namespaces %v", errRegistrySecretNotFound, secretName, candidates)
 }
 
 func (b *BuildKitRunner) createMirroredSecret(ctx context.Context, ns, name string, dockerConfigJSON []byte) error {
@@ -473,7 +586,13 @@ func (b *BuildKitRunner) createBuildKitPod(ctx context.Context, opts Options, po
 	stateVol := corev1.VolumeSource{
 		EmptyDir: &corev1.EmptyDirVolumeSource{},
 	}
-	if strings.TrimSpace(opts.CacheHostPath) != "" {
+	if opts.CacheMemory {
+		stateVol = corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{
+				Medium: corev1.StorageMediumMemory,
+			},
+		}
+	} else if strings.TrimSpace(opts.CacheHostPath) != "" {
 		hpType := corev1.HostPathDirectoryOrCreate
 		stateVol = corev1.VolumeSource{
 			HostPath: &corev1.HostPathVolumeSource{
@@ -501,6 +620,43 @@ func (b *BuildKitRunner) createBuildKitPod(ctx context.Context, opts Options, po
 	}
 
 	automountSA := false
+	volumeMounts := []corev1.VolumeMount{
+		{Name: "buildkit-state", MountPath: "/var/lib/buildkit"},
+		{Name: "workspace", MountPath: buildkitWorkspaceRoot},
+	}
+	volumes := []corev1.Volume{
+		{
+			Name:         "buildkit-state",
+			VolumeSource: stateVol,
+		},
+		{
+			Name: "workspace",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		},
+	}
+	var imagePullSecrets []corev1.LocalObjectReference
+	if strings.TrimSpace(secretName) != "" {
+		imagePullSecrets = []corev1.LocalObjectReference{{Name: secretName}}
+		volumeMounts = append([]corev1.VolumeMount{
+			{Name: "docker-config", MountPath: "/root/.docker", ReadOnly: true},
+		}, volumeMounts...)
+		volumes = append([]corev1.Volume{
+			{
+				Name: "docker-config",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: secretName,
+						Items: []corev1.KeyToPath{
+							{Key: corev1.DockerConfigJsonKey, Path: "config.json"},
+						},
+					},
+				},
+			},
+		}, volumes...)
+	}
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -513,9 +669,8 @@ func (b *BuildKitRunner) createBuildKitPod(ctx context.Context, opts Options, po
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: &automountSA,
 			RestartPolicy:                corev1.RestartPolicyNever,
-			ImagePullSecrets: []corev1.LocalObjectReference{
-				{Name: secretName},
-			},
+			ImagePullSecrets:             imagePullSecrets,
+			Tolerations:                  opts.Tolerations,
 			NodeSelector: map[string]string{
 				"kubernetes.io/arch": "amd64",
 			},
@@ -557,36 +712,10 @@ func (b *BuildKitRunner) createBuildKitPod(ctx context.Context, opts Options, po
 							corev1.ResourceMemory: resource.MustParse("32Gi"),
 						},
 					},
-					VolumeMounts: []corev1.VolumeMount{
-						{Name: "docker-config", MountPath: "/root/.docker", ReadOnly: true},
-						{Name: "buildkit-state", MountPath: "/var/lib/buildkit"},
-						{Name: "workspace", MountPath: buildkitWorkspaceRoot},
-					},
+					VolumeMounts: volumeMounts,
 				},
 			},
-			Volumes: []corev1.Volume{
-				{
-					Name: "docker-config",
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							SecretName: secretName,
-							Items: []corev1.KeyToPath{
-								{Key: corev1.DockerConfigJsonKey, Path: "config.json"},
-							},
-						},
-					},
-				},
-				{
-					Name:         "buildkit-state",
-					VolumeSource: stateVol,
-				},
-				{
-					Name: "workspace",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{},
-					},
-				},
-			},
+			Volumes: volumes,
 		},
 	}
 
@@ -615,6 +744,9 @@ func (b *BuildKitRunner) waitBuildKitReady(ctx context.Context, ns, podName stri
 			b.logger().Warn("transient error polling buildkit pod status; retrying", "pod", podName, "error", err)
 		} else {
 			if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+				if evictMsg := formatPodEvictionMessage(ns, podName, pod); evictMsg != "" {
+					return errors.New(evictMsg)
+				}
 				return fmt.Errorf("buildkit pod %s/%s exited prematurely (phase=%s)", ns, podName, pod.Status.Phase)
 			}
 			if pod.Status.Phase == corev1.PodRunning {
@@ -645,7 +777,32 @@ func (b *BuildKitRunner) waitBuildKitReady(ctx context.Context, ns, podName stri
 	}
 }
 
-func (b *BuildKitRunner) uploadTarGz(ctx context.Context, ns, podName, remoteDir string, tarGz []byte) error {
+func (b *BuildKitRunner) streamRepoContext(ctx context.Context, ns, podName, remoteDir, repoDir string, kind RepoKind, components []ComponentSpec, extraFiles []VirtualFile) error {
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		err := WriteRepoContextTarGz(pw, repoDir, kind, components, extraFiles)
+		_ = pw.CloseWithError(err)
+		errCh <- err
+	}()
+
+	execErr := b.uploadTarGzStream(ctx, ns, podName, remoteDir, pr)
+	_ = pr.Close()
+	archiveErr := <-errCh
+
+	if execErr != nil {
+		if archiveErr != nil && !errors.Is(archiveErr, io.ErrClosedPipe) {
+			return fmt.Errorf("archive %s context: %w (exec: %v)", kind, archiveErr, execErr)
+		}
+		return execErr
+	}
+	if archiveErr != nil {
+		return fmt.Errorf("archive %s context: %w", kind, archiveErr)
+	}
+	return nil
+}
+
+func (b *BuildKitRunner) uploadTarGzStream(ctx context.Context, ns, podName, remoteDir string, tarGz io.Reader) error {
 	var stderr bytes.Buffer
 	cmd := []string{"sh", "-c", fmt.Sprintf("mkdir -p %q && tar -xzf - -C %q", remoteDir, remoteDir)}
 	if err := b.Execer.Exec(ctx, runner.ExecRequest{
@@ -653,7 +810,7 @@ func (b *BuildKitRunner) uploadTarGz(ctx context.Context, ns, podName, remoteDir
 		PodName:   podName,
 		Container: buildkitContainerName,
 		Command:   cmd,
-		Stdin:     bytes.NewReader(tarGz),
+		Stdin:     tarGz,
 		Stderr:    &stderr,
 	}); err != nil {
 		return fmt.Errorf("extract context into %s: %w (stderr: %s)", remoteDir, err, strings.TrimSpace(stderr.String()))
@@ -745,7 +902,14 @@ func (b *BuildKitRunner) buildComponent(ctx context.Context, opts Options, podNa
 		if len(tail) > 2000 {
 			tail = tail[len(tail)-2000:]
 		}
-		return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %w\n%s", c.Name, imageRef, err, strings.TrimSpace(tail))
+		tail = strings.TrimSpace(tail)
+		if evictMsg := b.checkPodEviction(opts.Namespace, podName); evictMsg != "" {
+			if tail != "" {
+				return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %s: %w\n%s", c.Name, imageRef, evictMsg, err, tail)
+			}
+			return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %s: %w", c.Name, imageRef, evictMsg, err)
+		}
+		return ComponentBuildResult{}, fmt.Errorf("buildctl build %s (%s): %w\n%s", c.Name, imageRef, err, tail)
 	}
 	dur := time.Since(start)
 
@@ -761,6 +925,28 @@ func (b *BuildKitRunner) buildComponent(ctx context.Context, opts Options, podNa
 		DurationSeconds: dur.Seconds(),
 		Duration:        dur,
 	}, nil
+}
+
+func (b *BuildKitRunner) checkPodEviction(ns, podName string) string {
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pod, err := b.Clientset.CoreV1().Pods(ns).Get(checkCtx, podName, metav1.GetOptions{})
+	if err != nil || pod == nil {
+		return ""
+	}
+	return formatPodEvictionMessage(ns, podName, pod)
+}
+
+func formatPodEvictionMessage(ns, podName string, pod *corev1.Pod) string {
+	if pod == nil || !strings.EqualFold(pod.Status.Reason, "Evicted") {
+		return ""
+	}
+	msg := strings.TrimSpace(pod.Status.Message)
+	if msg == "" {
+		msg = "node resource pressure"
+	}
+	return fmt.Sprintf("BuildKit pod %s/%s was evicted (phase=%s, reason=%s: %s); retry with --cache-memory or --cache-host-path /dev/shm/buildkit",
+		ns, podName, pod.Status.Phase, pod.Status.Reason, msg)
 }
 
 func (b *BuildKitRunner) readMetadataDigest(ctx context.Context, ns, podName, metaFile string) string {

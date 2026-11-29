@@ -17,16 +17,19 @@ package provisioner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -44,26 +47,30 @@ import (
 )
 
 const (
-	defaultHelmReleaseName = "opensandbox"
-	defaultPollInterval    = 2 * time.Second
-	defaultReadyTimeout    = 10 * time.Minute
-	defaultStateRoot       = "/var/lib/fast-sandbox/firecracker"
-	defaultUblkdSocketPath = "/run/fast-sandbox/overlaybd/ublkd.sock"
-	defaultProbeImage      = "alpine:3.20"
+	defaultHelmReleaseName   = "opensandbox"
+	defaultPollInterval      = 2 * time.Second
+	defaultReadyTimeout      = 10 * time.Minute
+	defaultStateRoot         = "/var/lib/fast-sandbox/firecracker"
+	defaultUblkdSocketPath   = "/run/fast-sandbox/overlaybd/ublkd.sock"
+	defaultOverlayBDCredPath = "/run/fast-sandbox/overlaybd/cred.json"
+	defaultProbeImage        = "alpine:3.20"
 
-	managedByLabelKey   = "app.kubernetes.io/managed-by"
-	managedByLabelValue = "opensandbox-bench"
+	managedByLabelKey            = "app.kubernetes.io/managed-by"
+	managedByLabelValue          = "opensandbox-bench"
+	goldenTemplateRoleKey        = "bench.opensandbox.io/role"
+	goldenTemplateRoleValue      = "golden"
+	opensandboxServerServiceName = "opensandbox-server"
 
-	firecrackerNodeLabelKey    = "fast-sandbox.io/firecracker-node"
-	firecrackerReadyCondition  = corev1.NodeConditionType("FirecrackerReady")
-	runnerServiceAccountName   = RunnerServiceAccountName
-	runnerClusterRoleName      = RunnerServiceAccountName
-	ephemeralRegistryName      = "opensandbox-bench-registry"
-	ephemeralRegistryPort      = 5000
-	ephemeralRegistryTLSSecret = "opensandbox-bench-registry-tls"
-	ephemeralRegistryCASecret  = "opensandbox-bench-registry-ca"
-	agentRegistrySecretName    = "fast-sandbox-agent-registry"
-	ociPublishSecretName       = "template-oci-publish-secret"
+	firecrackerNodeLabelKey          = "fast-sandbox.io/firecracker-node"
+	firecrackerReadyCondition        = corev1.NodeConditionType("FirecrackerReady")
+	runnerServiceAccountName         = RunnerServiceAccountName
+	runnerClusterRoleName            = RunnerServiceAccountName
+	ephemeralRegistryName            = "opensandbox-bench-registry"
+	ephemeralRegistryPort            = 5000
+	ephemeralRegistryTLSSecret       = "opensandbox-bench-registry-tls"
+	ephemeralRegistryCASecret        = "opensandbox-bench-registry-ca"
+	agentRegistrySecretName          = "fast-sandbox-agent-registry"
+	ociPublishSecretName             = "template-oci-publish-secret"
 	ephemeralRedisName               = "opensandbox-bench-redis"
 	ephemeralRedisPort               = 6379
 	otelObsNamespace                 = "opensandbox-bench-obs"
@@ -105,7 +112,22 @@ var (
 		Version:  "v1alpha2",
 		Resource: "sandboxtemplates",
 	}
+	apiServiceGVR = schema.GroupVersionResource{
+		Group:    "apiregistration.k8s.io",
+		Version:  "v1",
+		Resource: "apiservices",
+	}
 )
+
+// TemplateCatalogClient abstracts opensandbox-server's /v1/templates API so
+// provisioner template creation/reuse can be exercised over Kubernetes Service
+// Proxy in production and mocked cleanly in unit tests.
+type TemplateCatalogClient interface {
+	ListTemplates(ctx context.Context, opts opensandbox.ListTemplatesOptions) (*opensandbox.ListTemplatesResponse, error)
+	CreateTemplate(ctx context.Context, req opensandbox.CreateTemplateRequest) (*opensandbox.TemplateInfo, error)
+	GetTemplate(ctx context.Context, templateID string) (*opensandbox.TemplateInfo, error)
+	DeleteTemplate(ctx context.Context, templateID string) error
+}
 
 // CommandRunner abstracts external CLI invocations (e.g. helm) for unit testing.
 type CommandRunner interface {
@@ -183,12 +205,39 @@ func (defaultPodLogReader) ReadLogs(ctx context.Context, client kubernetes.Inter
 }
 
 type resolvedClients struct {
-	kube   kubernetes.Interface
-	dyn    dynamic.Interface
-	execer PodExecer
-	logs   PodLogReader
-	cmd    CommandRunner
-	logger *slog.Logger
+	kube      kubernetes.Interface
+	dyn       dynamic.Interface
+	restCfg   *rest.Config
+	execer    PodExecer
+	logs      PodLogReader
+	cmd       CommandRunner
+	templates TemplateCatalogClient
+	logger    *slog.Logger
+}
+
+func (rc *resolvedClients) templateCatalogClient(systemNS string) TemplateCatalogClient {
+	if rc == nil {
+		return nil
+	}
+	if rc.templates != nil {
+		return rc.templates
+	}
+	if rc.restCfg == nil || strings.TrimSpace(rc.restCfg.Host) == "" {
+		return nil
+	}
+	httpClient, err := rest.HTTPClientFor(rc.restCfg)
+	if err != nil {
+		rc.logger.Warn("failed to construct HTTP client for opensandbox-server service proxy; falling back to CRD", "error", err)
+		return nil
+	}
+	baseURL := fmt.Sprintf(
+		"%s/api/v1/namespaces/%s/services/http:%s:80/proxy/%s",
+		strings.TrimRight(rc.restCfg.Host, "/"),
+		systemNS,
+		opensandboxServerServiceName,
+		opensandbox.APIVersion,
+	)
+	return opensandbox.NewLifecycleClient(baseURL, "", opensandbox.WithHTTPClient(httpClient))
 }
 
 func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, error) {
@@ -204,7 +253,7 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	restCfg := opts.RestConfig
 	needRestCfg := restCfg == nil && (kube == nil || dyn == nil || execer == nil)
 	if needRestCfg {
-		cfg, err := loadRestConfig(opts.Kubeconfig)
+		cfg, err := loadRestConfig(opts.Kubeconfig, opts.KubeContext)
 		if err == nil {
 			restCfg = cfg
 		} else if kube == nil {
@@ -240,28 +289,32 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	}
 
 	return &resolvedClients{
-		kube:   kube,
-		dyn:    dyn,
-		execer: execer,
-		logs:   logReader,
-		cmd:    cmdRunner,
-		logger: logger,
+		kube:      kube,
+		dyn:       dyn,
+		restCfg:   restCfg,
+		execer:    execer,
+		logs:      logReader,
+		cmd:       cmdRunner,
+		templates: p.TemplateClient,
+		logger:    logger,
 	}, nil
 }
 
-func loadRestConfig(kubeconfig string) (*rest.Config, error) {
+func loadRestConfig(kubeconfig, kubeContext string) (*rest.Config, error) {
+	if kubeconfig == "" && kubeContext == "" && os.Getenv("KUBECONFIG") == "" {
+		if cfg, err := rest.InClusterConfig(); err == nil {
+			return cfg, nil
+		}
+	}
+	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfig != "" {
-		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+		loadingRules.ExplicitPath = kubeconfig
 	}
-	if envKC := os.Getenv("KUBECONFIG"); envKC != "" {
-		return clientcmd.BuildConfigFromFlags("", envKC)
+	overrides := &clientcmd.ConfigOverrides{}
+	if kubeContext != "" {
+		overrides.CurrentContext = kubeContext
 	}
-	cfg, err := rest.InClusterConfig()
-	if err == nil {
-		return cfg, nil
-	}
-	home, _ := os.UserHomeDir()
-	return clientcmd.BuildConfigFromFlags("", filepath.Join(home, ".kube", "config"))
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
 }
 
 func (p *OverlayBDProvisioner) pollInterval() time.Duration {
@@ -596,4 +649,78 @@ func normalizeArch(arch string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(arch))
 	}
+}
+
+func resolvedPublishSecretName(prof *profile.BenchmarkProfile) string {
+	if prof != nil {
+		if name := strings.TrimSpace(prof.Stack.Template.PublishSecretRef); name != "" {
+			return name
+		}
+	}
+	return ociPublishSecretName
+}
+
+// isTransientPollError reports whether err looks like a transient transport or
+// API server error (TCP reset, EOF, HTTP/2 connection drop, temporary timeout,
+// 429/503/504) that should be retried until the outer poll deadline expires.
+func isTransientPollError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	// Permanent Kubernetes API errors must fail fast.
+	if apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsNotFound(err) {
+		return false
+	}
+	if apierrors.IsTimeout(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsInternalError(err) {
+		return true
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+
+	lower := strings.ToLower(err.Error())
+	for _, substr := range []string{
+		"connection reset by peer",
+		"broken pipe",
+		"unexpected eof",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+		"client.timeout exceeded",
+		"i/o timeout",
+		"tls handshake timeout",
+		"connection refused",
+		"use of closed network connection",
+		"server closed idle connection",
+		"stream error:",
+		"no such host",
+		"temporary failure in name resolution",
+	} {
+		if strings.Contains(lower, substr) {
+			return true
+		}
+	}
+	trimmed := strings.TrimSpace(lower)
+	return trimmed == "eof" || strings.HasSuffix(trimmed, ": eof") || strings.HasSuffix(trimmed, " eof")
 }

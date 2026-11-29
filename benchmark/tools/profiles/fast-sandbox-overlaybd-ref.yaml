@@ -10,8 +10,8 @@ environment:
   prepareNodes: false
   runner:
     baseImage: alpine:3.20
-    cpuLimit: "4"
-    memoryLimit: "4Gi"
+    cpuLimit: "8"
+    memoryLimit: "8Gi"
   imageRegistryMirror: ""
   registry:
     ephemeralInCluster: true
@@ -32,14 +32,14 @@ stack:
       oci:
         enabled: true
         cacheSizeGB: 64
-        poolLow: 32
-        poolHigh: 64
+        poolLow: 64
+        poolHigh: 96
         poolSizeGB: 2
     pool:
       mode: ResourceAware
       minFastlets: 2
       maxFastlets: 2
-      maxSandboxesPerPod: 500
+      maxSandboxesPerPod: 1000
       overcommitRatio:
         cpu: 8
         memory: 4
@@ -49,15 +49,15 @@ stack:
           cpu: "2"
           memory: "4Gi"
         limits:
-          cpu: "4"
+          cpu: "8"
           memory: "16Gi"
       fastletProxyResources:
         requests:
           cpu: "2"
           memory: "4Gi"
         limits:
-          cpu: "2"
-          memory: "4Gi"
+          cpu: "4"
+          memory: "8Gi"
       podAntiAffinity: true
       spillDir: /dev/shm/fsb-spill
       blobCacheMaxBytes: 68719476736

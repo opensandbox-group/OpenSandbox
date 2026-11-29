@@ -36,9 +36,10 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName      = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR  = "172.16.0.0/20"
+	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
+	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod = 1000
 )
 
 // BenchmarkProfile defines the full-stack environment, runtime configuration,
@@ -60,13 +61,13 @@ type Metadata struct {
 }
 
 type EnvironmentSpec struct {
-	SystemNamespace     string       `yaml:"systemNamespace" json:"systemNamespace"`
-	ResourceNamespace   string       `yaml:"resourceNamespace" json:"resourceNamespace"`
-	BenchNamespace      string       `yaml:"benchNamespace" json:"benchNamespace"`
-	PrepareNodes        bool         `yaml:"prepareNodes" json:"prepareNodes"`
-	Runner              RunnerSpec   `yaml:"runner" json:"runner"`
-	ImageRegistryMirror string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
-	Registry            RegistrySpec `yaml:"registry" json:"registry"`
+	SystemNamespace       string       `yaml:"systemNamespace" json:"systemNamespace"`
+	ResourceNamespace     string       `yaml:"resourceNamespace" json:"resourceNamespace"`
+	BenchNamespace        string       `yaml:"benchNamespace" json:"benchNamespace"`
+	PrepareNodes          bool         `yaml:"prepareNodes" json:"prepareNodes"`
+	Runner                RunnerSpec   `yaml:"runner" json:"runner"`
+	ImageRegistryMirror   string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
+	Registry              RegistrySpec `yaml:"registry" json:"registry"`
 	Redis                 RedisSpec    `yaml:"redis" json:"redis"`
 	Tracing               TracingSpec  `yaml:"tracing" json:"tracing"`
 	LeakAuditGraceSeconds *int         `yaml:"leakAuditGraceSeconds,omitempty" json:"leakAuditGraceSeconds,omitempty"`
@@ -330,7 +331,7 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			pool.Mode = PoolModeResourceAware
 		}
 		if pool.MaxSandboxesPerPod == 0 {
-			pool.MaxSandboxesPerPod = 500
+			pool.MaxSandboxesPerPod = DefaultMaxSandboxesPerPod
 		}
 		if pool.OvercommitRatio.CPU == 0 {
 			pool.OvercommitRatio.CPU = 1
