@@ -1,0 +1,554 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
+	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
+)
+
+// workerTarget holds the flags that point a worker command at the in-cluster server.
+type workerTarget struct {
+	ProfilePath string
+	Server      string
+	APIKey      string
+	APIKeyFile  string
+}
+
+func addWorkerTargetFlags(cmd *cobra.Command) *workerTarget {
+	var t workerTarget
+	cmd.Flags().StringVar(&t.ProfilePath, "profile", "", defaultProfileUsage)
+	cmd.Flags().StringVar(&t.Server, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&t.APIKey, "api-key", "", "OpenSandbox API key")
+	cmd.Flags().StringVar(&t.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
+	return &t
+}
+
+// sdkConfig loads the profile and builds the SDK connection config the target describes.
+func (t *workerTarget) sdkConfig() (*profile.BenchmarkProfile, opensandbox.ConnectionConfig, error) {
+	prof, err := profile.Load(t.ProfilePath)
+	if err != nil {
+		return nil, opensandbox.ConnectionConfig{}, err
+	}
+	apiKey, err := resolveAPIKey(t.APIKey, t.APIKeyFile)
+	if err != nil {
+		return nil, opensandbox.ConnectionConfig{}, err
+	}
+	server := t.Server
+	if server == "" {
+		server = defaultServerDomain(prof)
+	}
+	return prof, opensandbox.ConnectionConfig{Domain: server, Protocol: "http", APIKey: apiKey}, nil
+}
+
+func resolveAPIKey(apiKey, apiKeyFile string) (string, error) {
+	if apiKeyFile == "" {
+		return apiKey, nil
+	}
+	rawKey, err := os.ReadFile(apiKeyFile)
+	if err != nil {
+		return "", fmt.Errorf("read api-key-file %q: %w", apiKeyFile, err)
+	}
+	return strings.TrimSpace(string(rawKey)), nil
+}
+
+// workerClients builds the in-cluster telemetry clients and collector config for a profile.
+func (a *App) workerClients(prof *profile.BenchmarkProfile) (*collector.Clients, collector.Config, error) {
+	if a.NewCollectorClients == nil {
+		return nil, collector.Config{}, fmt.Errorf("worker commands require in-cluster telemetry clients")
+	}
+	clients, err := a.NewCollectorClients()
+	if err != nil {
+		return nil, collector.Config{}, fmt.Errorf("in-cluster Kubernetes client unavailable (worker commands run inside the Runner Pod): %w", err)
+	}
+	return clients, collector.ConfigFromProfile(prof), nil
+}
+
+func (a *App) newWorkerCmd() *cobra.Command {
+	workerCmd := &cobra.Command{
+		Use:   "worker",
+		Short: "In-cluster worker subcommands executed inside the Bench Runner Pod",
+		Long: `In-cluster worker subcommands executed inside the Bench Runner Pod.
+
+` + "`worker run`" + ` composes telemetry preflight, template resolution, the suites, and a
+post-run leak audit. The other subcommands expose each of those steps on its own (all
+JSON on stdout) so callers can sequence them explicitly.`,
+	}
+	workerCmd.AddCommand(
+		a.newWorkerRunCmd(),
+		a.newWorkerPreflightCmd(),
+		a.newWorkerTemplateCmd(),
+		a.newWorkerCacheCmd(),
+		a.newWorkerNodeCmd(),
+		a.newWorkerRegistryGCCmd(),
+		a.newWorkerLeakAuditCmd(),
+	)
+	return workerCmd
+}
+
+func (a *App) newWorkerRunCmd() *cobra.Command {
+	var opts workerRunOptions
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "Execute benchmark suites directly inside the cluster network",
+	}
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		opts.LeakAuditGraceSet = cmd.Flags().Changed("leak-audit-grace")
+		summary, err := a.runWorker(cmd.Context(), opts)
+		if summary != nil && err != nil {
+			summary.Status = "failed"
+			summary.Error = err.Error()
+		}
+		if opts.AsJSON && summary != nil {
+			if writeErr := writeJSONLine(cmd.OutOrStdout(), summary); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
+	}
+	cmd.Flags().StringVar(&opts.ProfilePath, "profile", "", defaultProfileUsage)
+	cmd.Flags().StringVar(&opts.SuitesFlag, "suite", "all", "Comma-separated suite names or 'all'")
+	cmd.Flags().StringVar(&opts.OutputDir, "output", "/tmp/run-bundle", "Output directory inside Runner Pod")
+	cmd.Flags().StringVar(&opts.ServerDomain, "server", "", "In-cluster opensandbox-server host:port (defaults to opensandbox-server.<systemNamespace>.svc:80)")
+	cmd.Flags().StringVar(&opts.APIKey, "api-key", "", "OpenSandbox API key")
+	cmd.Flags().StringVar(&opts.APIKeyFile, "api-key-file", "", "Path to file containing OpenSandbox API key (preferred over --api-key)")
+	cmd.Flags().StringVar(&opts.RunID, "run-id", "", "Benchmark run identifier")
+	cmd.Flags().IntVar(&opts.Cycles, "cycles", 1, "Number of consecutive benchmark cycles to execute")
+	cmd.Flags().IntVar(&opts.Warmup, "warmup", 2, "Unmeasured warmup sandbox creations per suite (0 disables warmup)")
+	cmd.Flags().StringVar(&opts.TemplateID, "template-id", "", "Use this server-catalog template ID as-is; the worker will not create templates")
+	cmd.Flags().BoolVar(&opts.NoLeakAudit, "no-leak-audit", false, "Skip the post-run leak audit (run 'worker leak-audit' around several runs instead)")
+	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit")
+	cmd.Flags().BoolVar(&opts.AllowDegradedTelemetry, "allow-degraded-telemetry", false, "Allow degraded telemetry when RBAC or runtime pod probes are unavailable")
+	cmd.Flags().StringVar(&opts.OpenSandboxCommit, "opensandbox-commit", "", "OpenSandbox git commit SHA stamped into report provenance")
+	cmd.Flags().StringVar(&opts.OpenSandboxTag, "opensandbox-tag", "", "OpenSandbox git tag stamped into report provenance")
+	cmd.Flags().StringVar(&opts.FastSandboxCommit, "fast-sandbox-commit", "", "fast-sandbox git commit SHA stamped into report provenance")
+	cmd.Flags().StringVar(&opts.FastSandboxTag, "fast-sandbox-tag", "", "fast-sandbox git tag stamped into report provenance")
+	cmd.Flags().StringVar(&opts.BenchGitCommit, "bench-git-commit", "", "Benchmark harness git commit SHA stamped into report provenance")
+	cmd.Flags().BoolVar(&opts.AsJSON, "json", false, "Print the run summary as one JSON line on stdout")
+	return cmd
+}
+
+func (a *App) newWorkerPreflightCmd() *cobra.Command {
+	target := &workerTarget{}
+	cmd := &cobra.Command{
+		Use:   "preflight",
+		Short: "Verify the worker's RBAC, CRD, and firecracker-runtime exec access (JSON); exits 2 when degraded",
+	}
+	var timeout time.Duration
+	cmd.Flags().StringVar(&target.ProfilePath, "profile", "", defaultProfileUsage)
+	cmd.Flags().DurationVar(&timeout, "timeout", 20*time.Second, "Give up probing after this duration")
+	addJSONOnlyFlag(cmd)
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(target.ProfilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		probeCtx, cancel := context.WithTimeout(cmd.Context(), timeout)
+		defer cancel()
+		res := collector.RunTelemetryPreflight(probeCtx, cfg, clients)
+		if err := writeJSON(cmd.OutOrStdout(), res); err != nil {
+			return err
+		}
+		if !res.OK() {
+			return VerificationError(fmt.Errorf("telemetry preflight failed (%s)", strings.Join(res.Missing, "; ")))
+		}
+		return nil
+	}
+	return cmd
+}
+
+type templateInfo struct {
+	ID          string            `json:"id"`
+	Phase       string            `json:"phase"`
+	Format      string            `json:"format,omitempty"`
+	Image       string            `json:"image,omitempty"`
+	ManifestRef string            `json:"manifest_ref,omitempty"`
+	Message     string            `json:"message,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+func (a *App) newWorkerTemplateCmd() *cobra.Command {
+	templateCmd := &cobra.Command{
+		Use:   "template",
+		Short: "Inspect or resolve the golden OverlayBD template in the opensandbox-server catalog (JSON)",
+	}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List every template in the server catalog",
+	}
+	listTarget := addWorkerTargetFlags(listCmd)
+	addJSONOnlyFlag(listCmd)
+	listCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		_, sdkCfg, err := listTarget.sdkConfig()
+		if err != nil {
+			return err
+		}
+		all, err := listAllServerTemplates(cmd.Context(), newWorkerTemplateClient(sdkCfg))
+		if err != nil {
+			return err
+		}
+		infos := make([]templateInfo, 0, len(all))
+		for _, tpl := range all {
+			infos = append(infos, templateInfo{
+				ID:          tpl.TemplateID,
+				Phase:       string(tpl.Status.Phase),
+				Format:      string(tpl.Format),
+				Image:       tpl.Image,
+				ManifestRef: tpl.Status.ManifestRef,
+				Message:     tpl.Status.Message,
+				Metadata:    tpl.Metadata,
+			})
+		}
+		return writeJSON(cmd.OutOrStdout(), infos)
+	}
+
+	ensureCmd := &cobra.Command{
+		Use:   "ensure",
+		Short: "Resolve (creating or adopting when needed) the golden OverlayBD template; prints the template ID and how it was obtained",
+	}
+	ensureTarget := addWorkerTargetFlags(ensureCmd)
+	var templateID string
+	var pollInterval time.Duration
+	ensureCmd.Flags().StringVar(&templateID, "template-id", "", "Return this template ID as-is after checking it is Succeeded; nothing is listed or created")
+	ensureCmd.Flags().DurationVar(&pollInterval, "poll-interval", 2*time.Second, "Poll interval while waiting for a template build")
+	addJSONOnlyFlag(ensureCmd)
+	ensureCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, sdkCfg, err := ensureTarget.sdkConfig()
+		if err != nil {
+			return err
+		}
+		res, err := resolveWorkerTemplate(cmd.Context(), prof, sdkCfg, templateID, a.Logger, pollInterval)
+		if err != nil {
+			res.Error = err.Error()
+		}
+		if res.Action != "none" {
+			if writeErr := writeJSON(cmd.OutOrStdout(), res); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
+	}
+
+	templateCmd.AddCommand(listCmd, ensureCmd)
+	return templateCmd
+}
+
+func (a *App) newWorkerCacheCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "cache",
+		Short: "Manipulate node-side OverlayBD caches",
+	}
+	evictCmd := &cobra.Command{
+		Use:   "evict",
+		Short: "Wipe OverlayBD blob/manifest/block caches on --node (or every runtime node) and wait for the ublk pool to re-warm (JSON)",
+		Long: `Wipe OverlayBD blob/manifest/block caches on --node (or every runtime node) and wait for the ublk pool to re-warm (JSON).
+
+Evicting restarts the firecracker-runtime DaemonSet pods on the target nodes so
+overlaybd-ublkd drops its in-memory cache index. The pause-resume and
+rootfs-only-restore suites do this themselves for their cache-evicted modes.`,
+	}
+	var profilePath, node string
+	var poolLow int
+	var noRewarm bool
+	var rewarmTimeout, pollInterval time.Duration
+	evictCmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
+	evictCmd.Flags().StringVar(&node, "node", "", "Restrict eviction to this Kubernetes node (defaults to every runtime node)")
+	evictCmd.Flags().IntVar(&poolLow, "pool-low", 0, "Minimum idle /v1/pool devices to wait for per node (defaults to stack.fastSandbox.runtime.oci.poolLow)")
+	evictCmd.Flags().BoolVar(&noRewarm, "no-rewarm", false, "Return right after eviction instead of waiting for the ublk pool to re-warm")
+	evictCmd.Flags().DurationVar(&rewarmTimeout, "rewarm-timeout", 2*time.Minute, "How long to wait for restarted runtime pods and the ublk pool to re-warm")
+	evictCmd.Flags().DurationVar(&pollInterval, "poll-interval", time.Second, "Poll cadence while waiting for restarted runtime pods and the ublk pool")
+	addJSONOnlyFlag(evictCmd)
+	evictCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(profilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		effectivePoolLow := poolLow
+		if effectivePoolLow <= 0 {
+			effectivePoolLow = cfg.PoolLow
+		}
+		ops := collector.NewClusterOps(cfg, clients)
+		err = ops.EvictOverlayBDCaches(cmd.Context(), collector.EvictCacheOptions{
+			NodeName:      node,
+			PoolLow:       poolLow,
+			RewarmTimeout: rewarmTimeout,
+			PollInterval:  pollInterval,
+			SkipRewarm:    noRewarm,
+		})
+		if err != nil {
+			return err
+		}
+		target := node
+		if target == "" {
+			target = "*"
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Node    string `json:"node"`
+			Rewarm  bool   `json:"rewarm"`
+			PoolLow int    `json:"pool_low"`
+		}{Node: target, Rewarm: !noRewarm, PoolLow: effectivePoolLow})
+	}
+
+	cmd.AddCommand(evictCmd)
+	return cmd
+}
+
+func (a *App) newWorkerNodeCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "node",
+		Short: "Toggle the bench isolation taint that keeps fastlets off a source node for cross-node suites",
+	}
+
+	isolateCmd := &cobra.Command{
+		Use:   "isolate",
+		Short: "Add the bench NoSchedule taint to --node and delete its fastlet pods so restores land on another node (JSON)",
+	}
+	var profilePath, node string
+	isolateCmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
+	isolateCmd.Flags().StringVar(&node, "node", "", "Node to isolate (required)")
+	_ = isolateCmd.MarkFlagRequired("node")
+	addJSONOnlyFlag(isolateCmd)
+	isolateCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(profilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		state, err := collector.NewClusterOps(cfg, clients).IsolateFastletNode(cmd.Context(), node)
+		if state != nil {
+			if writeErr := writeJSON(cmd.OutOrStdout(), struct {
+				Node        string   `json:"node"`
+				TaintAdded  bool     `json:"taint_added"`
+				DeletedPods []string `json:"deleted_pods"`
+			}{Node: state.NodeName, TaintAdded: state.TaintAdded, DeletedPods: append([]string{}, state.DeletedPods...)}); writeErr != nil {
+				return writeErr
+			}
+		}
+		return err
+	}
+
+	restoreCmd := &cobra.Command{
+		Use:   "restore",
+		Short: "Remove the bench isolation taint from --node so fastlets can be scheduled there again (JSON)",
+	}
+	var restoreProfilePath, restoreNode string
+	restoreCmd.Flags().StringVar(&restoreProfilePath, "profile", "", defaultProfileUsage)
+	restoreCmd.Flags().StringVar(&restoreNode, "node", "", "Node to restore (required)")
+	_ = restoreCmd.MarkFlagRequired("node")
+	addJSONOnlyFlag(restoreCmd)
+	restoreCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(restoreProfilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		hadTaint := false
+		if clients.Clientset != nil {
+			if n, getErr := clients.Clientset.CoreV1().Nodes().Get(cmd.Context(), restoreNode, metav1.GetOptions{}); getErr == nil {
+				hadTaint = slices.ContainsFunc(n.Spec.Taints, func(t corev1.Taint) bool {
+					return t.Key == collector.IsolationTaintKey
+				})
+			}
+		}
+		if err := collector.NewClusterOps(cfg, clients).RestoreFastletNode(cmd.Context(), restoreNode); err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Node         string `json:"node"`
+			TaintRemoved bool   `json:"taint_removed"`
+		}{Node: restoreNode, TaintRemoved: hadTaint})
+	}
+
+	cmd.AddCommand(isolateCmd, restoreCmd)
+	return cmd
+}
+
+func (a *App) newWorkerRegistryGCCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "registry-gc",
+		Short: "Run garbage-collect --delete-untagged inside the ephemeral registry in environment.benchNamespace (JSON)",
+		Long: `Run garbage-collect --delete-untagged inside the ephemeral registry in environment.benchNamespace (JSON).
+
+The target namespace comes from the profile on purpose: the bench registry is the only one
+this command is allowed to prune, so it cannot be pointed at a registry anyone else owns.`,
+	}
+	var profilePath string
+	cmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
+	addJSONOnlyFlag(cmd)
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(profilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		gcCtx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
+		defer cancel()
+		if err := collector.NewClusterOps(cfg, clients).TriggerRegistryGC(gcCtx, cfg.BenchNamespace); err != nil {
+			return err
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Namespace string `json:"namespace"`
+		}{Namespace: cfg.BenchNamespace})
+	}
+	return cmd
+}
+
+func (a *App) newWorkerLeakAuditCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "leak-audit",
+		Short: "Capture a pre-run baseline, then check the cluster for leaks after one or more runs (JSON)",
+		Long: `Capture a pre-run baseline, then check the cluster for leaks after one or more runs (JSON).
+
+` + "`baseline`" + ` records OOM-kill, ublk-device, and admission-slot counters;
+` + "`check --baseline`" + ` diffs against it and exits 2 when any gate fails. Use these
+around several ` + "`worker run --no-leak-audit`" + ` invocations to audit them together.`,
+	}
+
+	baselineCmd := &cobra.Command{
+		Use:   "baseline",
+		Short: "Capture pre-run leak counters into a file ('-' for stdout)",
+	}
+	var baselineProfilePath, baselineOutput string
+	baselineCmd.Flags().StringVar(&baselineProfilePath, "profile", "", defaultProfileUsage)
+	baselineCmd.Flags().StringVar(&baselineOutput, "output", "", "File to write the baseline JSON to, or '-' for stdout (required)")
+	_ = baselineCmd.MarkFlagRequired("output")
+	addJSONOnlyFlag(baselineCmd)
+	baselineCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(baselineProfilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		baseCtx, cancel := context.WithTimeout(cmd.Context(), 20*time.Second)
+		defer cancel()
+		baseline := collector.NewLeakAuditor(cfg, clients).CaptureFullBaseline(baseCtx)
+		if baselineOutput == "-" {
+			return writeJSON(cmd.OutOrStdout(), baseline)
+		}
+		raw, err := json.MarshalIndent(baseline, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode leak-audit baseline: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(baselineOutput), 0o755); err != nil {
+			return fmt.Errorf("create leak-audit baseline directory: %w", err)
+		}
+		if err := os.WriteFile(baselineOutput, append(raw, '\n'), 0o644); err != nil {
+			return fmt.Errorf("write leak-audit baseline %s: %w", baselineOutput, err)
+		}
+		return writeJSON(cmd.OutOrStdout(), struct {
+			BaselineFile string `json:"baseline_file"`
+		}{BaselineFile: baselineOutput})
+	}
+
+	checkCmd := &cobra.Command{
+		Use:   "check",
+		Short: "Run the leak audit, optionally diffing against a saved baseline; exits 2 when any gate fails",
+	}
+	var checkProfilePath, baselinePath string
+	var grace time.Duration
+	checkCmd.Flags().StringVar(&checkProfilePath, "profile", "", defaultProfileUsage)
+	checkCmd.Flags().StringVar(&baselinePath, "baseline", "", "Baseline JSON written by 'worker leak-audit baseline' (without it, cumulative counters are reported as-is)")
+	checkCmd.Flags().DurationVar(&grace, "grace", collector.DefaultLeakAuditGracePeriod, "How long to wait for async CR finalizer cleanup before judging residual CRs")
+	addJSONOnlyFlag(checkCmd)
+	checkCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		prof, err := profile.Load(checkProfilePath)
+		if err != nil {
+			return err
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		auditOpts := collector.LeakAuditOptions{GracePeriod: grace, DegradedTelemetry: false}
+		if prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
+			auditOpts.MinStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
+		}
+		if baselinePath != "" {
+			baseline, err := loadLeakAuditBaseline(baselinePath)
+			if err != nil {
+				return err
+			}
+			auditOpts.BaselineHostOOMKills = baseline.HostOOMKills
+			auditOpts.BaselineCgroupOOMKills = baseline.CgroupOOMKills
+			auditOpts.BaselineCleanSlots = baseline.CleanSlots
+			auditOpts.BaselineNonIdleUblk = baseline.BaselineNonIdleUblk
+		}
+		auditCtx, cancel := context.WithTimeout(cmd.Context(), grace+45*time.Second)
+		defer cancel()
+		audit, err := collector.NewLeakAuditor(cfg, clients).Audit(auditCtx, auditOpts)
+		if audit != nil {
+			if writeErr := writeJSON(cmd.OutOrStdout(), audit); writeErr != nil {
+				return writeErr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if !audit.Passed {
+			return VerificationError(fmt.Errorf("leak audit failed (%d failure(s))", len(audit.Failures)))
+		}
+		return nil
+	}
+
+	cmd.AddCommand(baselineCmd, checkCmd)
+	return cmd
+}
+
+func loadLeakAuditBaseline(path string) (collector.LeakAuditBaseline, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return collector.LeakAuditBaseline{}, fmt.Errorf("read leak-audit baseline %q: %w", path, err)
+	}
+	var baseline collector.LeakAuditBaseline
+	if err := json.Unmarshal(raw, &baseline); err != nil {
+		return collector.LeakAuditBaseline{}, fmt.Errorf("parse leak-audit baseline %q: %w", path, err)
+	}
+	return baseline, nil
+}

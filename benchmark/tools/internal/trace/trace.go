@@ -17,7 +17,9 @@ package trace
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,11 +53,21 @@ type Backend interface {
 	GetTrace(ctx context.Context, traceID string) (*Trace, error)
 }
 
-// LoadBundleTraces reads all saved trace JSON files from <bundleDir>/traces/.
+// LoadBundleTraces reads all saved trace JSON files from <bundleDir>/traces/, slowest
+// first. A bundle without a traces directory simply yields no traces; a bundle directory
+// that does not exist is an error.
 func LoadBundleTraces(bundleDir string) ([]*Trace, error) {
+	if info, err := os.Stat(bundleDir); err != nil {
+		return nil, fmt.Errorf("read run bundle %q: %w", bundleDir, err)
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("read run bundle %q: not a directory", bundleDir)
+	}
 	tracesDir := filepath.Join(bundleDir, "traces")
 	entries, err := os.ReadDir(tracesDir)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("read traces dir %q: %w", tracesDir, err)
 	}
 	var out []*Trace
