@@ -30,15 +30,15 @@ export class HealthAdapter implements ExecdHealth {
   ) {}
 
   async ping(signal?: AbortSignal): Promise<boolean> {
-    const timeout = new AbortController();
+    const deadline = new AbortController();
     const timer = setTimeout(
-      () => timeout.abort(new Error(`Execd ping timed out after ${this.pingTimeoutMs}ms`)),
+      () => deadline.abort(new Error(`Execd ping timed out after ${this.pingTimeoutMs}ms`)),
       this.pingTimeoutMs,
     );
     try {
       const { error, response } = await this.client.GET("/ping", {
         parseAs: "text",
-        signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
+        signal: signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
       });
       throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
       return true;
