@@ -22,18 +22,34 @@ namespace OpenSandbox.Adapters;
 /// </summary>
 internal sealed class HealthAdapter : IExecdHealth
 {
+    /// <summary>
+    /// Caps each ping so a health connection that is accepted but never answered cannot use up
+    /// the whole readiness budget. The request timeout still applies, so the shorter one wins.
+    /// </summary>
+    internal static readonly TimeSpan DefaultPingTimeout = TimeSpan.FromSeconds(5);
+
     private readonly HttpClientWrapper _client;
 
     public HealthAdapter(HttpClientWrapper client)
+        : this(client, DefaultPingTimeout)
+    {
+    }
+
+    internal HealthAdapter(HttpClientWrapper client, TimeSpan pingTimeout)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        PingTimeout = pingTimeout;
     }
+
+    internal TimeSpan PingTimeout { get; }
 
     public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
     {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(PingTimeout);
         try
         {
-            await _client.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _client.GetAsync("/ping", cancellationToken: timeout.Token).ConfigureAwait(false);
             return true;
         }
         catch
