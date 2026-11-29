@@ -36,9 +36,10 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName      = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR  = "172.16.0.0/20"
+	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
+	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod = 1000
 )
 
 // BenchmarkProfile defines the full-stack environment, runtime configuration,
@@ -330,7 +331,7 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			pool.Mode = PoolModeResourceAware
 		}
 		if pool.MaxSandboxesPerPod == 0 {
-			pool.MaxSandboxesPerPod = 500
+			pool.MaxSandboxesPerPod = DefaultMaxSandboxesPerPod
 		}
 		if pool.OvercommitRatio.CPU == 0 {
 			pool.OvercommitRatio.CPU = 1

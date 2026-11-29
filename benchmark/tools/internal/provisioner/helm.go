@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -188,7 +189,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		"kubeClientQPS":   200,
 		"kubeClientBurst": 400,
 		"fastletProxy": map[string]any{
-			"resources": buildContainerResources(prof.Stack.FastSandbox.Pool.FastletProxyResources, "2", "4Gi", "2", "4Gi"),
+			"resources": buildContainerResources(prof.Stack.FastSandbox.Pool.FastletProxyResources, "2", "4Gi", "4", "8Gi"),
 		},
 	}
 
@@ -356,10 +357,153 @@ func mergeMaps(dst, src map[string]any) {
 	}
 }
 
+type helmChartFile struct {
+	Name         string                `yaml:"name"`
+	Version      string                `yaml:"version"`
+	Dependencies []helmChartDependency `yaml:"dependencies"`
+}
+
+type helmChartDependency struct {
+	Name       string `yaml:"name"`
+	Version    string `yaml:"version"`
+	Repository string `yaml:"repository"`
+}
+
+type helmChartLock struct {
+	Dependencies []helmChartDependency `yaml:"dependencies"`
+}
+
+func (p *OverlayBDProvisioner) ensureHelmChartDependencies(ctx context.Context, rc *resolvedClients, chartPath string) error {
+	info, err := os.Stat(chartPath)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	chartYAMLPath := filepath.Join(chartPath, "Chart.yaml")
+	rawChart, err := os.ReadFile(chartYAMLPath)
+	if err != nil {
+		return nil
+	}
+	var meta helmChartFile
+	if err := yaml.Unmarshal(rawChart, &meta); err != nil {
+		return fmt.Errorf("parse %s: %w", chartYAMLPath, err)
+	}
+	if len(meta.Dependencies) == 0 {
+		return nil
+	}
+
+	needsUpdate, reason := helmDependenciesNeedUpdate(chartPath, meta)
+	if !needsUpdate {
+		return nil
+	}
+
+	rc.logger.Info("updating stale or missing Helm chart dependencies", "chart", chartPath, "reason", reason)
+	if _, err := rc.cmd.Run(ctx, "helm", "dependency", "update", chartPath); err != nil {
+		return fmt.Errorf("helm dependency update %s: %w", chartPath, err)
+	}
+	return nil
+}
+
+func helmDependenciesNeedUpdate(chartPath string, meta helmChartFile) (bool, string) {
+	chartsDir := filepath.Join(chartPath, "charts")
+	entries, err := os.ReadDir(chartsDir)
+	if err != nil {
+		return true, "charts/ directory is missing"
+	}
+
+	lockVersions := make(map[string]string)
+	if rawLock, err := os.ReadFile(filepath.Join(chartPath, "Chart.lock")); err == nil {
+		var lock helmChartLock
+		if yaml.Unmarshal(rawLock, &lock) == nil {
+			for _, d := range lock.Dependencies {
+				if d.Name != "" {
+					lockVersions[d.Name] = strings.TrimSpace(d.Version)
+				}
+			}
+		}
+	}
+
+	for _, dep := range meta.Dependencies {
+		depName := strings.TrimSpace(dep.Name)
+		if depName == "" {
+			continue
+		}
+		expectedVer := strings.TrimSpace(dep.Version)
+		var subChartYAMLPath string
+		if strings.HasPrefix(dep.Repository, "file://") {
+			relPath := strings.TrimPrefix(dep.Repository, "file://")
+			subDir := filepath.Join(chartPath, filepath.FromSlash(relPath))
+			subChartYAMLPath = filepath.Join(subDir, "Chart.yaml")
+			if rawSub, readErr := os.ReadFile(subChartYAMLPath); readErr == nil {
+				var subMeta helmChartFile
+				if yaml.Unmarshal(rawSub, &subMeta) == nil && strings.TrimSpace(subMeta.Version) != "" {
+					expectedVer = strings.TrimSpace(subMeta.Version)
+				}
+			}
+		}
+
+		if lockVer, ok := lockVersions[depName]; ok && expectedVer != "" && lockVer != expectedVer {
+			return true, fmt.Sprintf("Chart.lock pins %s=%s but local chart expects %s", depName, lockVer, expectedVer)
+		}
+
+		expectedArchive := fmt.Sprintf("%s-%s.tgz", depName, expectedVer)
+		archivePrefix := depName + "-"
+		foundExpectedArchive := false
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, archivePrefix) || !strings.HasSuffix(name, ".tgz") {
+				continue
+			}
+			verPart := strings.TrimSuffix(strings.TrimPrefix(name, archivePrefix), ".tgz")
+			// Guard against prefix collisions (e.g., "foo-bar-1.0.0.tgz" vs dep "foo"):
+			// chart versions start with an ASCII digit.
+			if verPart == "" || verPart[0] < '0' || verPart[0] > '9' {
+				continue
+			}
+			if name != expectedArchive {
+				return true, fmt.Sprintf("stale subchart archive %s (expected %s)", name, expectedArchive)
+			}
+			foundExpectedArchive = true
+		}
+
+		if foundExpectedArchive {
+			if subChartYAMLPath != "" {
+				subInfo, sErr := os.Stat(subChartYAMLPath)
+				tgzInfo, tErr := os.Stat(filepath.Join(chartsDir, expectedArchive))
+				if sErr == nil && tErr == nil && subInfo.ModTime().After(tgzInfo.ModTime()) {
+					return true, fmt.Sprintf("local subchart %s Chart.yaml is newer than %s", depName, expectedArchive)
+				}
+			}
+			continue
+		}
+
+		// Accept an unpacked subchart directory in charts/<depName> if its Chart.yaml matches.
+		unpackedChartYAML := filepath.Join(chartsDir, depName, "Chart.yaml")
+		if rawUnpacked, uErr := os.ReadFile(unpackedChartYAML); uErr == nil {
+			var unpackedMeta helmChartFile
+			if yaml.Unmarshal(rawUnpacked, &unpackedMeta) == nil &&
+				(expectedVer == "" || strings.TrimSpace(unpackedMeta.Version) == expectedVer) {
+				continue
+			}
+			return true, fmt.Sprintf("unpacked subchart %s version %q mismatches expected %q", depName, unpackedMeta.Version, expectedVer)
+		}
+
+		return true, fmt.Sprintf("missing subchart archive %s", expectedArchive)
+	}
+
+	return false, ""
+}
+
 func (p *OverlayBDProvisioner) installHelmStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, opts Options, systemNS string) error {
 	chartPath := strings.TrimSpace(prof.Stack.ChartPath)
 	if chartPath == "" {
 		chartPath = "manifests/charts/opensandbox"
+	}
+
+	if err := p.ensureHelmChartDependencies(ctx, rc, chartPath); err != nil {
+		return err
 	}
 
 	values := BuildHelmValues(prof)
@@ -451,23 +595,35 @@ func (p *OverlayBDProvisioner) waitForFirecrackerNodesReady(ctx context.Context,
 	ticker := time.NewTicker(p.pollInterval())
 	defer ticker.Stop()
 
+	var lastErr error
 	for {
 		nodeList, err := rc.kube.CoreV1().Nodes().List(waitCtx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list nodes for FirecrackerReady check: %w", err)
-		}
-		readyCount := 0
-		for _, n := range nodeList.Items {
-			if n.Labels[firecrackerNodeLabelKey] == "true" && hasFirecrackerReadyCondition(&n) {
-				readyCount++
+			if ctx.Err() == nil && isTransientPollError(err) {
+				lastErr = err
+				rc.logger.Warn("transient error listing nodes for FirecrackerReady check; retrying", "error", err)
+			} else {
+				return fmt.Errorf("list nodes for FirecrackerReady check: %w", err)
 			}
-		}
-		if readyCount > 0 {
-			return nil
+		} else {
+			lastErr = nil
+			readyCount := 0
+			for _, n := range nodeList.Items {
+				if n.Labels[firecrackerNodeLabelKey] == "true" && hasFirecrackerReadyCondition(&n) {
+					readyCount++
+				}
+			}
+			if readyCount > 0 {
+				return nil
+			}
 		}
 
 		select {
 		case <-waitCtx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for nodes with label %s=true and condition %s=True (last error: %v): %w",
+					firecrackerNodeLabelKey, firecrackerReadyCondition, lastErr, waitCtx.Err())
+			}
 			return fmt.Errorf("timed out waiting for nodes with label %s=true and condition %s=True: %w",
 				firecrackerNodeLabelKey, firecrackerReadyCondition, waitCtx.Err())
 		case <-ticker.C:
@@ -504,38 +660,49 @@ func (p *OverlayBDProvisioner) waitForUblkdPoolWarm(ctx context.Context, rc *res
 
 	probeCmd := []string{"sh", "-ec", fmt.Sprintf("curl -fsS --max-time 2 --unix-socket %s http://localhost/v1/pool", defaultUblkdSocketPath)}
 
+	var lastErr error
 	for {
 		pods, err := rc.kube.CoreV1().Pods(systemNS).List(waitCtx, metav1.ListOptions{
 			LabelSelector: "app=fast-sandbox,component=firecracker-runtime",
 		})
 		if err != nil {
-			return fmt.Errorf("list firecracker-runtime pods: %w", err)
-		}
-		if len(pods.Items) > 0 {
-			allWarm := true
-			for _, pod := range pods.Items {
-				if pod.Status.Phase != corev1.PodRunning || !isPodReady(&pod) {
-					allWarm = false
-					break
-				}
-				stdout, _, execErr := rc.execer.Exec(waitCtx, systemNS, pod.Name, "overlaybd-ublkd", probeCmd)
-				if execErr != nil {
-					allWarm = false
-					break
-				}
-				var st ublkdPoolStatus
-				if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil || st.Idle < poolLow {
-					allWarm = false
-					break
-				}
+			if ctx.Err() == nil && isTransientPollError(err) {
+				lastErr = err
+				rc.logger.Warn("transient error listing firecracker-runtime pods; retrying", "namespace", systemNS, "error", err)
+			} else {
+				return fmt.Errorf("list firecracker-runtime pods: %w", err)
 			}
-			if allWarm {
-				return nil
+		} else {
+			lastErr = nil
+			if len(pods.Items) > 0 {
+				allWarm := true
+				for _, pod := range pods.Items {
+					if pod.Status.Phase != corev1.PodRunning || !isPodReady(&pod) {
+						allWarm = false
+						break
+					}
+					stdout, _, execErr := rc.execer.Exec(waitCtx, systemNS, pod.Name, "overlaybd-ublkd", probeCmd)
+					if execErr != nil {
+						allWarm = false
+						break
+					}
+					var st ublkdPoolStatus
+					if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil || st.Idle < poolLow {
+						allWarm = false
+						break
+					}
+				}
+				if allWarm {
+					return nil
+				}
 			}
 		}
 
 		select {
 		case <-waitCtx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for overlaybd-ublkd /v1/pool idle >= %d across firecracker-runtime pods (last error: %v): %w", poolLow, lastErr, waitCtx.Err())
+			}
 			return fmt.Errorf("timed out waiting for overlaybd-ublkd /v1/pool idle >= %d across firecracker-runtime pods: %w", poolLow, waitCtx.Err())
 		case <-ticker.C:
 		}

@@ -16,14 +16,18 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
@@ -72,6 +76,8 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 	if ver, err := rc.kube.Discovery().ServerVersion(); err == nil && ver != nil {
 		fp.KubernetesVersion = ver.GitVersion
 	}
+
+	p.checkUnavailableAPIServices(ctx, rc, opts)
 
 	nodeList, err := rc.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -328,6 +334,105 @@ func parseNodeProbeOutput(raw string) *nodeProbeResult {
 	return res
 }
 
+type unavailableAPIService struct {
+	Name    string
+	Reason  string
+	Message string
+}
+
+func (p *OverlayBDProvisioner) checkUnavailableAPIServices(ctx context.Context, rc *resolvedClients, opts Options) {
+	broken, err := listUnavailableAPIServices(ctx, rc)
+	if err != nil {
+		rc.logger.Debug("skipping APIService health preflight check", "error", err)
+		return
+	}
+	if len(broken) == 0 {
+		return
+	}
+
+	names := make([]string, 0, len(broken))
+	details := make([]string, 0, len(broken))
+	for _, svc := range broken {
+		names = append(names, svc.Name)
+		detail := svc.Name
+		if svc.Reason != "" {
+			detail += " (" + svc.Reason + ")"
+		}
+		if svc.Message != "" {
+			detail += ": " + svc.Message
+		}
+		details = append(details, detail)
+	}
+
+	cleanupCmd := "kubectl delete apiservice " + strings.Join(names, " ")
+	if strings.TrimSpace(opts.KubeContext) != "" {
+		cleanupCmd = fmt.Sprintf("kubectl --context %s delete apiservice %s", strings.TrimSpace(opts.KubeContext), strings.Join(names, " "))
+	}
+
+	rc.logger.Warn(
+		"unavailable APIService(s) detected (Available=False); broken aggregated APIServices cause Helm discovery hangs and timeouts during env up — remove stale APIService(s) before installing",
+		"apiservices", names,
+		"details", details,
+		"cleanup_command", cleanupCmd,
+	)
+}
+
+func listUnavailableAPIServices(ctx context.Context, rc *resolvedClients) ([]unavailableAPIService, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	var items []unstructured.Unstructured
+	if rc.dyn != nil {
+		list, err := rc.dyn.Resource(apiServiceGVR).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		items = list.Items
+	} else if rc.kube != nil && rc.kube.Discovery() != nil && rc.kube.Discovery().RESTClient() != nil {
+		raw, err := rc.kube.Discovery().RESTClient().Get().
+			AbsPath("/apis/apiregistration.k8s.io/v1/apiservices").
+			DoRaw(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var list unstructured.UnstructuredList
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		items = list.Items
+	} else {
+		return nil, nil
+	}
+
+	var broken []unavailableAPIService
+	for _, item := range items {
+		conds, found, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+		if !found {
+			continue
+		}
+		for _, c := range conds {
+			m, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			cType, _ := m["type"].(string)
+			cStatus, _ := m["status"].(string)
+			if cType == "Available" && strings.EqualFold(cStatus, "False") {
+				reason, _ := m["reason"].(string)
+				msg, _ := m["message"].(string)
+				broken = append(broken, unavailableAPIService{
+					Name:    item.GetName(),
+					Reason:  reason,
+					Message: msg,
+				})
+				break
+			}
+		}
+	}
+	sort.Slice(broken, func(i, j int) bool { return broken[i].Name < broken[j].Name })
+	return broken, nil
+}
+
 func (p *OverlayBDProvisioner) waitForPodTerminal(ctx context.Context, client kubernetes.Interface, namespace, podName string) error {
 	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
 	defer cancel()
@@ -335,19 +440,30 @@ func (p *OverlayBDProvisioner) waitForPodTerminal(ctx context.Context, client ku
 	ticker := time.NewTicker(p.pollInterval())
 	defer ticker.Stop()
 
+	var lastErr error
 	for {
 		pod, err := client.CoreV1().Pods(namespace).Get(waitCtx, podName, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("poll pod %s/%s: %w", namespace, podName, err)
-		}
-		switch pod.Status.Phase {
-		case corev1.PodSucceeded:
-			return nil
-		case corev1.PodFailed:
-			return fmt.Errorf("pod %s/%s failed", namespace, podName)
+			if ctx.Err() == nil && isTransientPollError(err) {
+				lastErr = err
+				slog.Default().Warn("transient error polling pod; retrying", "namespace", namespace, "pod", podName, "error", err)
+			} else {
+				return fmt.Errorf("poll pod %s/%s: %w", namespace, podName, err)
+			}
+		} else {
+			lastErr = nil
+			switch pod.Status.Phase {
+			case corev1.PodSucceeded:
+				return nil
+			case corev1.PodFailed:
+				return fmt.Errorf("pod %s/%s failed", namespace, podName)
+			}
 		}
 		select {
 		case <-waitCtx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for pod %s/%s to complete (last error: %v): %w", namespace, podName, lastErr, waitCtx.Err())
+			}
 			return fmt.Errorf("timed out waiting for pod %s/%s to complete: %w", namespace, podName, waitCtx.Err())
 		case <-ticker.C:
 		}
