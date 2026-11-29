@@ -16,15 +16,34 @@ import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { ExecdHealth } from "../services/execdHealth.js";
 
+/**
+ * Caps each ping so a health connection that is accepted but never answered
+ * cannot use up the whole readiness budget. The request timeout still applies,
+ * so the shorter of the two ends a stalled ping.
+ */
+const HEALTH_PING_TIMEOUT_MS = 5_000;
+
 export class HealthAdapter implements ExecdHealth {
-  constructor(private readonly client: ExecdClient) {}
+  constructor(
+    private readonly client: ExecdClient,
+    private readonly pingTimeoutMs = HEALTH_PING_TIMEOUT_MS,
+  ) {}
 
   async ping(signal?: AbortSignal): Promise<boolean> {
-    const { error, response } = await this.client.GET("/ping", {
-      parseAs: "text",
-      signal,
-    });
-    throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
-    return true;
+    const timeout = new AbortController();
+    const timer = setTimeout(
+      () => timeout.abort(new Error(`Execd ping timed out after ${this.pingTimeoutMs}ms`)),
+      this.pingTimeoutMs,
+    );
+    try {
+      const { error, response } = await this.client.GET("/ping", {
+        parseAs: "text",
+        signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
+      });
+      throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
