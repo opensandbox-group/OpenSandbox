@@ -26,6 +26,20 @@ from opensandbox_server.api.schema import PVCProvisioning, Volume
 logger = logging.getLogger(__name__)
 
 
+def template_claim_names(template: dict[str, Any]) -> set[str]:
+    """Return PVC names from the volumes in a Kubernetes PodTemplateSpec."""
+    spec = template.get("spec") or {}
+    if not isinstance(spec, dict) or not isinstance(spec.get("volumes"), list):
+        return set()
+    names = set()
+    for volume in spec["volumes"]:
+        claim = volume.get("persistentVolumeClaim") if isinstance(volume, dict) else None
+        name = claim.get("claimName") if isinstance(claim, dict) else None
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
 def build_pvc(
     namespace: str, request: PVCProvisioning, default_size: str, labels: dict
 ) -> V1PersistentVolumeClaim:

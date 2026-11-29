@@ -863,6 +863,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
         '501':
           description: Workspace volume management requires Kubernetes.
           content:
@@ -897,6 +899,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
         '501':
           description: Workspace volume management requires Kubernetes.
           content:
@@ -928,6 +932,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
         '501':
           description: Workspace volume management requires Kubernetes.
           content:
@@ -958,6 +964,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/RequestValidationFailed'
         '501':
           description: Workspace volume management requires Kubernetes.
           content:
@@ -1634,6 +1642,12 @@ components:
         type: integer
         minimum: 1
   responses:
+    RequestValidationFailed:
+      description: Invalid request body, path or query parameters.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RequestValidationErrorResponse'
     Error:
       description: Error response envelope
       content:
@@ -2743,6 +2757,24 @@ components:
 
             Example: "2025-11-16T14:30:45Z"
       additionalProperties: false
+    RequestValidationErrorResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: array
+          items:
+            type: object
+            required: [loc, msg, type]
+            properties:
+              loc:
+                type: array
+                items:
+                  oneOf:
+                    - type: string
+                    - type: integer
+              msg: { type: string }
+              type: { type: string }
     ErrorResponse:
       type: object
       description: |

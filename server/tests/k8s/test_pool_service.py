@@ -17,14 +17,14 @@ import json
 import pytest
 from copy import deepcopy
 from unittest.mock import MagicMock
-from kubernetes.client import ApiException
+from kubernetes.client import ApiException, V1ObjectMeta, V1PersistentVolumeClaim
 
 from opensandbox_server.api.schema import (
     CreatePoolRequest,
     PoolCapacitySpec,
     UpdatePoolRequest,
 )
-from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.constants import SANDBOX_MANAGED_VOLUMES_LABEL, SandboxErrorCodes
 from opensandbox_server.services.k8s.pool_service import PoolService
 from fastapi import HTTPException
 
@@ -197,6 +197,7 @@ class TestCreatePool:
             template=template,
             capacitySpec=_capacity_spec(),
         )
+        svc._k8s_client.get_pvc.return_value = V1PersistentVolumeClaim(metadata=V1ObjectMeta())
         expected_template = deepcopy(request.template)
 
         svc.create_pool(request)
@@ -205,6 +206,22 @@ class TestCreatePool:
         assert body["spec"]["template"] == expected_template
         assert request.template == expected_template
         assert template == expected_template
+
+    def test_create_pool_rejects_workspace_pvc_before_creating_resource(self):
+        svc, api = _make_pool_service()
+        svc._k8s_client.get_pvc.return_value = V1PersistentVolumeClaim(
+            metadata=V1ObjectMeta(labels={SANDBOX_MANAGED_VOLUMES_LABEL: "workspace"})
+        )
+        request = CreatePoolRequest(
+            name="shared",
+            capacitySpec=_capacity_spec(),
+            template={"spec": {"volumes": [{"persistentVolumeClaim": {"claimName": "work"}}]}},
+        )
+        with pytest.raises(HTTPException) as error:
+            svc.create_pool(request)
+        assert error.value.status_code == 400
+        svc._k8s_client.get_pvc.assert_called_once_with("test-ns", "work")
+        api.create_namespaced_custom_object.assert_not_called()
 
     def test_create_pool_returns_pool_response(self):
         svc, mock_api = _make_pool_service()

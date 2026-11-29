@@ -34,8 +34,13 @@ from opensandbox_server.services.constants import (
 from opensandbox_server.services.helpers import build_pagination_info
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
-from opensandbox_server.services.k8s.client import K8sClient
-from opensandbox_server.services.k8s.volume_helper import build_pvc
+from opensandbox_server.services.k8s.client import (
+    K8sClient,
+    OPENSANDBOX_API_GROUP,
+    OPENSANDBOX_API_VERSION,
+    POOL_PLURAL,
+)
+from opensandbox_server.services.k8s.volume_helper import build_pvc, template_claim_names
 from opensandbox_server.services.validators import ensure_metadata_labels
 from opensandbox_server.tenants.context import get_current_tenant
 
@@ -98,6 +103,8 @@ class WorkspaceVolumeService:
         tenant = _tenant_name()
         if tenant is not None:
             labels[SANDBOX_TENANT_LABEL] = tenant
+        if self._pool_references_claim(request.claim_name):
+            raise _error(409, "IN_USE", "A shared Pool already references this claim name.")
         pvc = build_pvc(self.resolve_namespace(), request, self.default_size, labels)
         return _summary(self.client.create_pvc(self.resolve_namespace(), pvc))
 
@@ -132,6 +139,20 @@ class WorkspaceVolumeService:
                 raise _error(404, "NOT_FOUND", "Workspace volume not found.")
         return pvc
 
+    def _pool_references_claim(self, claim_name: str) -> bool:
+        pools = self.client.list_custom_objects(
+            OPENSANDBOX_API_GROUP,
+            OPENSANDBOX_API_VERSION,
+            self.resolve_namespace(),
+            POOL_PLURAL,
+            fresh=True,
+        )
+        for pool in pools:
+            spec = pool.get("spec") or {}
+            if claim_name in template_claim_names(spec.get("template") or {}):
+                return True
+        return False
+
     def _references(self, claim_name: str) -> Iterator[dict]:
         # A pending or paused sandbox may have no Pod. Consult the API server,
         # since an informer can still be catching up to a successful mount.
@@ -146,11 +167,7 @@ class WorkspaceVolumeService:
             for workload in workloads:
                 spec = workload.get("spec") or {}
                 template = spec.get("template") or spec.get("podTemplate") or {}
-                volumes = (template.get("spec") or {}).get("volumes") or []
-                if any(
-                    (v.get("persistentVolumeClaim") or {}).get("claimName") == claim_name
-                    for v in volumes
-                ):
+                if claim_name in template_claim_names(template):
                     yield workload["metadata"].get("labels") or {}
         for pod in self.client.list_pods(self.resolve_namespace()):
             if any(
@@ -181,8 +198,11 @@ class WorkspaceVolumeService:
             raise _error(409, "UID_MISMATCH", "The volume UID has changed.")
         if meta.deletion_timestamp:
             return False
-        if next(self._references(claim_name), None) is not None:
-            raise _error(409, "IN_USE", "A sandbox or Pod still references this volume.")
+        if (
+            self._pool_references_claim(claim_name)
+            or next(self._references(claim_name), None) is not None
+        ):
+            raise _error(409, "IN_USE", "A Pool, sandbox or Pod still references this volume.")
         self.client.delete_pvc(
             self.resolve_namespace(),
             claim_name,

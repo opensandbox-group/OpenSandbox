@@ -132,12 +132,33 @@ def test_workload_without_pod_remains_in_use(api, k8s_service, group, template):
 
     def list_workloads(api_group, version, namespace, plural, *, fresh):
         assert namespace == "shared" and fresh
-        return workloads if api_group == group else []
+        return workloads if api_group == group and plural != "pools" else []
 
     k8s_service.k8s_client.list_custom_objects.side_effect = list_workloads
     assert api.get("/v1/volumes/work").json()["sandboxIds"] == ["paused"]
     assert api.delete("/v1/volumes/work").status_code == 409
     k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+
+def test_zero_pod_pool_reserves_name_and_blocks_release_until_reference_removed(api, k8s_service):
+    client = k8s_service.k8s_client
+    volumes = [{"name": "data", "persistentVolumeClaim": {"claimName": "work"}}]
+    pool = {"spec": {"template": {"spec": {"volumes": volumes}}}}
+
+    def list_resources(group, version, namespace, plural, *, fresh):
+        assert namespace == "shared" and fresh
+        return [{}, pool] if plural == "pools" else []
+
+    client.list_custom_objects.side_effect = list_resources
+    assert api.post("/v1/volumes", json={"claimName": "work"}).status_code == 409
+    client.create_pvc.assert_not_called()
+    client.get_pvc.return_value = claim()
+    assert api.get("/v1/volumes/work").json()["sandboxIds"] == []
+    assert api.delete("/v1/volumes/work").status_code == 409
+    client.delete_pvc.assert_not_called()
+    volumes.clear()
+    client.get_pvc.side_effect = [claim(), None]
+    assert api.delete("/v1/volumes/work").status_code == 204
 
 
 def test_pod_without_sandbox_id_still_blocks_release(api, k8s_service):

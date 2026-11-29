@@ -97,6 +97,8 @@ from .pvc import PVC
 from .renew_sandbox_expiration_request import RenewSandboxExpirationRequest
 from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
 from .renewal_policy import RenewalPolicy
+from .request_validation_error_response import RequestValidationErrorResponse
+from .request_validation_error_response_detail_item import RequestValidationErrorResponseDetailItem
 from .resource_limits import ResourceLimits
 from .resource_requests import ResourceRequests
 from .sandbox import Sandbox
@@ -194,6 +196,8 @@ __all__ = (
     "RenewalPolicy",
     "RenewSandboxExpirationRequest",
     "RenewSandboxExpirationResponse",
+    "RequestValidationErrorResponse",
+    "RequestValidationErrorResponseDetailItem",
     "ResourceLimits",
     "ResourceRequests",
     "Sandbox",

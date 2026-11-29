@@ -29,7 +29,7 @@ from opensandbox_server.api.schema import (
     PoolStatus,
     UpdatePoolRequest,
 )
-from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.constants import SANDBOX_MANAGED_VOLUMES_LABEL, SandboxErrorCodes
 from opensandbox_server.services.k8s.client import (
     K8sClient,
     OPENSANDBOX_API_GROUP,
@@ -37,6 +37,7 @@ from opensandbox_server.services.k8s.client import (
     POOL_KIND,
     POOL_PLURAL,
 )
+from opensandbox_server.services.k8s.volume_helper import template_claim_names
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class PoolService:
     """Service for managing Pool CRD resources in Kubernetes."""
 
     def __init__(self, k8s_client: K8sClient, namespace: str) -> None:
+        self._k8s_client = k8s_client
         self._custom_api = k8s_client.get_custom_objects_api()
         self._namespace = namespace
 
@@ -128,6 +130,17 @@ class PoolService:
         )
 
         try:
+            for claim_name in template_claim_names(request.template):
+                pvc = self._k8s_client.get_pvc(self._namespace, claim_name)
+                labels = pvc.metadata.labels if pvc is not None else None
+                if labels and labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) == "workspace":
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "code": SandboxErrorCodes.INVALID_PARAMETER,
+                            "message": "A shared Pool cannot mount a private workspace volume.",
+                        },
+                    )
             created = self._custom_api.create_namespaced_custom_object(
                 group=OPENSANDBOX_API_GROUP,
                 version=OPENSANDBOX_API_VERSION,
@@ -157,6 +170,8 @@ class PoolService:
                     "message": f"Failed to create pool: {e.reason}",
                 },
             ) from e
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Unexpected error creating pool {request.name}: {e}")
             raise HTTPException(

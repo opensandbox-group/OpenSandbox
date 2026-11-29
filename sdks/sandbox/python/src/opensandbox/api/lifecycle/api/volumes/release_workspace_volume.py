@@ -24,6 +24,7 @@ import httpx
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
+from ...models.request_validation_error_response import RequestValidationErrorResponse
 from ...types import UNSET, Response, Unset
 
 
@@ -52,7 +53,9 @@ def _get_kwargs(
     return _kwargs
 
 
-def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Any | ErrorResponse | None:
+def _parse_response(
+    *, client: AuthenticatedClient | Client, response: httpx.Response
+) -> Any | ErrorResponse | RequestValidationErrorResponse | None:
     if response.status_code == 202:
         response_202 = cast(Any, None)
         return response_202
@@ -93,6 +96,11 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
 
         return response_409
 
+    if response.status_code == 422:
+        response_422 = RequestValidationErrorResponse.from_dict(response.json())
+
+        return response_422
+
     if response.status_code == 501:
         try:
             response_501 = ErrorResponse.from_dict(response.json())
@@ -115,7 +123,9 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
         return None
 
 
-def _build_response(*, client: AuthenticatedClient | Client, response: httpx.Response) -> Response[Any | ErrorResponse]:
+def _build_response(
+    *, client: AuthenticatedClient | Client, response: httpx.Response
+) -> Response[Any | ErrorResponse | RequestValidationErrorResponse]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -129,7 +139,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
     uid: UUID | Unset = UNSET,
-) -> Response[Any | ErrorResponse]:
+) -> Response[Any | ErrorResponse | RequestValidationErrorResponse]:
     """Release an unused workspace volume
 
     Args:
@@ -141,7 +151,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | ErrorResponse]
+        Response[Any | ErrorResponse | RequestValidationErrorResponse]
     """
 
     kwargs = _get_kwargs(
@@ -161,7 +171,7 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
     uid: UUID | Unset = UNSET,
-) -> Any | ErrorResponse | None:
+) -> Any | ErrorResponse | RequestValidationErrorResponse | None:
     """Release an unused workspace volume
 
     Args:
@@ -173,7 +183,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | ErrorResponse
+        Any | ErrorResponse | RequestValidationErrorResponse
     """
 
     return sync_detailed(
@@ -188,7 +198,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
     uid: UUID | Unset = UNSET,
-) -> Response[Any | ErrorResponse]:
+) -> Response[Any | ErrorResponse | RequestValidationErrorResponse]:
     """Release an unused workspace volume
 
     Args:
@@ -200,7 +210,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | ErrorResponse]
+        Response[Any | ErrorResponse | RequestValidationErrorResponse]
     """
 
     kwargs = _get_kwargs(
@@ -218,7 +228,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
     uid: UUID | Unset = UNSET,
-) -> Any | ErrorResponse | None:
+) -> Any | ErrorResponse | RequestValidationErrorResponse | None:
     """Release an unused workspace volume
 
     Args:
@@ -230,7 +240,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | ErrorResponse
+        Any | ErrorResponse | RequestValidationErrorResponse
     """
 
     return (

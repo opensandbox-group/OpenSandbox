@@ -23,6 +23,7 @@ from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.create_workspace_volume_request import CreateWorkspaceVolumeRequest
 from ...models.error_response import ErrorResponse
+from ...models.request_validation_error_response import RequestValidationErrorResponse
 from ...models.workspace_volume import WorkspaceVolume
 from ...types import Response
 
@@ -48,7 +49,7 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> ErrorResponse | WorkspaceVolume | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume | None:
     if response.status_code == 201:
         response_201 = WorkspaceVolume.from_dict(response.json())
 
@@ -78,6 +79,11 @@ def _parse_response(
 
         return response_409
 
+    if response.status_code == 422:
+        response_422 = RequestValidationErrorResponse.from_dict(response.json())
+
+        return response_422
+
     if response.status_code == 501:
         try:
             response_501 = ErrorResponse.from_dict(response.json())
@@ -102,7 +108,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[ErrorResponse | WorkspaceVolume]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -115,7 +121,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
-) -> Response[ErrorResponse | WorkspaceVolume]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]:
     """Create a tenant-owned workspace PVC independently of a sandbox
 
     Args:
@@ -126,7 +132,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[ErrorResponse | WorkspaceVolume]
+        Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]
     """
 
     kwargs = _get_kwargs(
@@ -144,7 +150,7 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
-) -> ErrorResponse | WorkspaceVolume | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume | None:
     """Create a tenant-owned workspace PVC independently of a sandbox
 
     Args:
@@ -155,7 +161,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        ErrorResponse | WorkspaceVolume
+        ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume
     """
 
     return sync_detailed(
@@ -168,7 +174,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
-) -> Response[ErrorResponse | WorkspaceVolume]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]:
     """Create a tenant-owned workspace PVC independently of a sandbox
 
     Args:
@@ -179,7 +185,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[ErrorResponse | WorkspaceVolume]
+        Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]
     """
 
     kwargs = _get_kwargs(
@@ -195,7 +201,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
-) -> ErrorResponse | WorkspaceVolume | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume | None:
     """Create a tenant-owned workspace PVC independently of a sandbox
 
     Args:
@@ -206,7 +212,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        ErrorResponse | WorkspaceVolume
+        ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume
     """
 
     return (

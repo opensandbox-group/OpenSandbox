@@ -23,6 +23,7 @@ import httpx
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
+from ...models.request_validation_error_response import RequestValidationErrorResponse
 from ...models.workspace_volume_detail import WorkspaceVolumeDetail
 from ...types import Response
 
@@ -42,7 +43,7 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> ErrorResponse | WorkspaceVolumeDetail | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail | None:
     if response.status_code == 200:
         response_200 = WorkspaceVolumeDetail.from_dict(response.json())
 
@@ -72,6 +73,11 @@ def _parse_response(
 
         return response_404
 
+    if response.status_code == 422:
+        response_422 = RequestValidationErrorResponse.from_dict(response.json())
+
+        return response_422
+
     if response.status_code == 501:
         try:
             response_501 = ErrorResponse.from_dict(response.json())
@@ -96,7 +102,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[ErrorResponse | WorkspaceVolumeDetail]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -109,7 +115,7 @@ def sync_detailed(
     claim_name: str,
     *,
     client: AuthenticatedClient | Client,
-) -> Response[ErrorResponse | WorkspaceVolumeDetail]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail]:
     """Inspect a workspace volume and its caller-visible sandbox references
 
     Args:
@@ -120,7 +126,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[ErrorResponse | WorkspaceVolumeDetail]
+        Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail]
     """
 
     kwargs = _get_kwargs(
@@ -138,7 +144,7 @@ def sync(
     claim_name: str,
     *,
     client: AuthenticatedClient | Client,
-) -> ErrorResponse | WorkspaceVolumeDetail | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail | None:
     """Inspect a workspace volume and its caller-visible sandbox references
 
     Args:
@@ -149,7 +155,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        ErrorResponse | WorkspaceVolumeDetail
+        ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail
     """
 
     return sync_detailed(
@@ -162,7 +168,7 @@ async def asyncio_detailed(
     claim_name: str,
     *,
     client: AuthenticatedClient | Client,
-) -> Response[ErrorResponse | WorkspaceVolumeDetail]:
+) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail]:
     """Inspect a workspace volume and its caller-visible sandbox references
 
     Args:
@@ -173,7 +179,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[ErrorResponse | WorkspaceVolumeDetail]
+        Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail]
     """
 
     kwargs = _get_kwargs(
@@ -189,7 +195,7 @@ async def asyncio(
     claim_name: str,
     *,
     client: AuthenticatedClient | Client,
-) -> ErrorResponse | WorkspaceVolumeDetail | None:
+) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail | None:
     """Inspect a workspace volume and its caller-visible sandbox references
 
     Args:
@@ -200,7 +206,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        ErrorResponse | WorkspaceVolumeDetail
+        ErrorResponse | RequestValidationErrorResponse | WorkspaceVolumeDetail
     """
 
     return (

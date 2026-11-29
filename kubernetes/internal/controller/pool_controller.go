@@ -114,6 +114,7 @@ type PoolReconciler struct {
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=pools/finalizers,verbs=update
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=batchsandboxes,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get
 // +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -723,6 +724,32 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 		Complete(r)
 }
 
+// Pools can be submitted directly to Kubernetes. Check the live claim before
+// warming Pods and before handing out Pods from a previous template revision.
+func checkPoolClaims(ctx context.Context, reader client.Reader, namespace string, volumes []corev1.Volume, checked map[string]error) error {
+	for _, volume := range volumes {
+		source := volume.PersistentVolumeClaim
+		if source == nil {
+			continue
+		}
+		err, found := checked[source.ClaimName]
+		if !found {
+			key := client.ObjectKey{Namespace: namespace, Name: source.ClaimName}
+			claim := &corev1.PersistentVolumeClaim{}
+			if err = reader.Get(ctx, key, claim); err != nil {
+				err = fmt.Errorf("read shared Pool PVC %s: %w", key, err)
+			} else if claim.Labels["opensandbox.io/volume-managed-by"] == "workspace" {
+				err = fmt.Errorf("shared Pool cannot mount private workspace PVC %s", key)
+			}
+			checked[source.ClaimName] = err
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toAllocate map[string][]string) error {
 	// 1. Compute latest allocated pods per sandbox (merge current + newly allocated).
 	toSyncMap := r.getLatestAllocated(ctx, pool, batchSandboxes, toAllocate)
@@ -1243,6 +1270,12 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		notReadyCnt := r.countNotReadyPods(schedulablePods)
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
+		if createCnt > 0 && pool.Spec.Template != nil {
+			if err := checkPoolClaims(ctx, r.APIReader, pool.Namespace, pool.Spec.Template.Spec.Volumes, map[string]error{}); err != nil {
+				errs = append(errs, err)
+				createCnt = 0
+			}
+		}
 		if createCnt > 0 {
 			log.Info("Scaling up pool with constraint", "pool", pool.Name,
 				"createCnt", createCnt, "scaleMaxUnavailable", scaleMaxUnavailable,

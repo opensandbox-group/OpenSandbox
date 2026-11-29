@@ -1981,6 +1981,13 @@ export interface components {
              */
             expiresAt: string;
         };
+        RequestValidationErrorResponse: {
+            detail: {
+                loc: (string | number)[];
+                msg: string;
+                type: string;
+            }[];
+        };
         /**
          * @description Standard error response for all non-2xx HTTP responses.
          *     HTTP status code indicates the error category; code and message provide details.
@@ -2541,6 +2548,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description Invalid request body, path or query parameters. */
+        RequestValidationFailed: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["RequestValidationErrorResponse"];
+            };
+        };
         /** @description Error response envelope */
         Error: {
             headers: {
@@ -3187,6 +3203,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            422: components["responses"]["RequestValidationFailed"];
             /** @description Workspace volume management requires Kubernetes. */
             501: {
                 headers: {
@@ -3224,6 +3241,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["RequestValidationFailed"];
             /** @description Workspace volume management requires Kubernetes. */
             501: {
                 headers: {
@@ -3259,6 +3277,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            422: components["responses"]["RequestValidationFailed"];
             /** @description Workspace volume management requires Kubernetes. */
             501: {
                 headers: {
@@ -3303,6 +3322,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["RequestValidationFailed"];
             /** @description Workspace volume management requires Kubernetes. */
             501: {
                 headers: {

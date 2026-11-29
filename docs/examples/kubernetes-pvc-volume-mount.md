@@ -42,7 +42,7 @@ uv pip install opensandbox
 
 ## Tenant-owned workspace volumes
 
-Use the Kubernetes Lifecycle API to create a workspace before starting a sandbox. The server records its owner independently of the sandbox. Authenticate each request with the same OpenSandbox API key used for sandbox creation. With custom RBAC, grant the server permission to list Pods, BatchSandboxes and `agents.x-k8s.io` Sandboxes in workspace namespaces so it can check references across workload providers.
+Use the Kubernetes Lifecycle API to create a workspace before starting a sandbox. The server records its owner independently of the sandbox. Authenticate each request with the same OpenSandbox API key used for sandbox creation. With custom RBAC, grant the server permission to list Pods, Pools, BatchSandboxes and `agents.x-k8s.io` Sandboxes in workspace namespaces so it can check references across workload providers.
 
 ```shell
 curl --fail-with-body -X POST "$OPEN_SANDBOX_BASE_URL/v1/volumes" -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY" -H 'Content-Type: application/json' -d '{"claimName":"task-work","storage":"1Gi","labels":{"task":"build"}}'
@@ -52,7 +52,7 @@ curl --fail-with-body "$OPEN_SANDBOX_BASE_URL/v1/volumes/task-work" -H "OPEN-SAN
 
 Mount `task-work` using `pvc.claimName` and `createIfNotExists: false` in each sandbox. A claim may stay `Pending` until the first consumer is scheduled. The detail response includes its UID, bound PV name, PVC phase, deletion status and the IDs of referencing sandboxes visible to the caller. A paused sandbox can retain a reference without a running Pod.
 
-After the last consumer has finished and the workspace has been archived, call `DELETE /v1/volumes/task-work?uid=<uid-from-create>`. The optional UID protects a replacement with the same name. A conflict (409) means the claim is in use or its identity or version changed. A pending deletion returns 202. Retry until the server returns 204 for an absent claim. The storage class determines what happens to the underlying PV. Only claims created through the workspace volume API can be managed this way.
+After the last consumer has finished and the workspace has been archived, call `DELETE /v1/volumes/task-work?uid=<uid-from-create>`. The optional UID protects a replacement with the same name. A Pool template also keeps its claim in use when the Pool has zero Pods. A conflict (409) means the claim is in use or its identity or version changed. A pending deletion returns 202. Retry until the server returns 204 for an absent claim. The storage class determines what happens to the underlying PV. Only claims created through the workspace volume API can be managed this way.
 
 ## Mode 1: Bring your own PVC
 
@@ -165,10 +165,10 @@ spec:
     poolMin: 5
 ```
 
-Apply the Pool manifest to the cluster before allocating sandboxes from it. Sandboxes then select the preconfigured Pool with `extensions.poolRef` and do not pass a per-sandbox `volumes` list.
+Apply the Pool manifest to the cluster before allocating sandboxes from it. Sandboxes then select the preconfigured Pool with `extensions.poolRef` and do not pass a per-sandbox `volumes` list. With custom RBAC, grant the Pool controller `get` on `persistentvolumeclaims` so it can verify that the claim is shareable.
 
 ::: warning Static pool storage only
-The PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
+Pool templates require a shared PVC. Tenant-owned workspace volumes are reserved for individual sandbox mounts. The shared PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
 :::
 
 ## Mode 2: Server-managed PVC
