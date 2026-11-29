@@ -43,6 +43,37 @@ make build                  # host binary (use `make build-linux` for static Lin
 ./bin/opensandbox-bench plot ../reports/<run>/report.json --output report.html
 ```
 
+## Building Full-Stack x86 Images In-Cluster (`opensandbox-bench build`)
+
+`opensandbox-bench build` compiles full-stack `linux/amd64` OpenSandbox and `fast-sandbox` container images inside the target Kubernetes/ACK cluster using a temporary privileged `moby/buildkit` Pod, then pushes them directly to ACR or any OCI registry authenticated by an existing cluster `kubernetes.io/dockerconfigjson` Secret. This avoids slow local ARM64-to-AMD64 QEMU builds and leverages VPC-local push/pull bandwidth.
+
+```bash
+# Preview the resolved full-stack component matrix without launching a Pod
+./bin/opensandbox-bench build --list --tag dev-rc5
+
+# Build and push all 11 Firecracker-stack components (+ shared oci-tools base)
+./bin/opensandbox-bench build \
+  --kubeconfig ~/.kube/config \
+  --opensandbox-dir /path/to/OpenSandbox \
+  --fast-sandbox-dir /path/to/fast-sandbox \
+  --components all \
+  --tag dev-rc5 \
+  --cache-host-path /var/lib/opensandbox-bench/buildkit-cache \
+  --concurrency 3 \
+  --write-manifest ./build-manifest.json \
+  --write-values ./helm-overrides.yaml \
+  --verbose
+```
+
+### Prerequisites & Operational Behavior
+
+- **RBAC & node requirements**: The `kubeconfig` user needs `namespaces` (`get`, `create`), `pods` (`get`, `create`, `delete`), `pods/exec` (`create`), and `secrets` (`get`, `create`, `delete`) in `--namespace` (default `opensandbox-bench-run`), plus `secrets` (`get`) in `--registry-secret-namespace`. At least one `kubernetes.io/arch=amd64` node must permit a privileged `moby/buildkit` Pod (soft anti-affinity prefers non-`fast-sandbox.io/firecracker-node=true` nodes when available).
+- **Registry authentication & plain-HTTP registries**: By default, `build` looks up `--registry-secret` (default `template-oci-publish-secret`) across `--namespace`, `opensandbox-system`, `opensandbox-dataplane`, and `default`, auto-detects the target registry host from `.dockerconfigjson` when `--registry` is omitted, and temporarily mirrors the secret into `--namespace` if needed (cleaned up on exit unless `--keep-builder` is set). For in-cluster plain-HTTP registries (such as `opensandbox-bench-registry.<ns>.svc:5000`), BuildKit is automatically configured with `http = true` and `registry.insecure=true` (or pass `--plain-http` explicitly).
+- **Source checkouts & `.dockerignore` filtering**: Pass `--opensandbox-dir` (auto-detected from cwd) and `--fast-sandbox-dir` (auto-detected from `.fast-sandbox/src` or `../fast-sandbox`). Each component's `<Dockerfile>.dockerignore` (or `.dockerignore`) is applied locally before archiving so ignored files (such as `.env` files or local credentials) are never uploaded to the cluster. `fast-sandbox` components only support `--platform linux/amd64`; binaries expected under `.build/linux-amd64/` are cross-compiled in a temp directory and injected into the tar stream without modifying the local checkout.
+- **Auto-tagging & Helm overrides**: When `--tag` is omitted, the generated tag embeds the short commit SHA(s) of all selected source repositories plus a `-dirty-<timestamp>` suffix when uncommitted edits exist. Passing `--write-values` emits a ready-to-apply Helm override file with `enabled: true` set for optional charts (`ingress-gateway`, `fast-sandbox`).
+
+## Running Benchmarks In-Cluster (`opensandbox-bench run`)
+
 Run a suite inside a Kubernetes cluster (`opensandbox-bench run` launches an isolated Runner Pod in `environment.benchNamespace` via `pods/exec`, runs `worker run` in-cluster, and pulls the bundle into `--output`):
 
 ```bash
