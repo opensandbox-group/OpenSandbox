@@ -402,7 +402,7 @@ func launchManagedWith(cmd *exec.Cmd, startFn func() error, opts ...launchOption
 	if initReaper != nil {
 		initReaper.mu.Lock()
 	}
-	err = cgroupQoS.startWithPlacement(cmd, startFn, noQoS)
+	cgroupErrRead, cgroupErrWrite, err := cgroupQoS.startWithPlacement(cmd, startFn, noQoS)
 	if initReaper != nil {
 		if err == nil {
 			initReaper.owned[cmd.Process.Pid] = mp
@@ -412,28 +412,45 @@ func launchManagedWith(cmd *exec.Cmd, startFn func() error, opts ...launchOption
 	if err != nil {
 		return nil, err
 	}
+	if cgroupErrRead != nil {
+		defer cgroupErrRead.Close()
+		defer cgroupErrWrite.Close()
+		if err := awaitExecErrorPipe(mp, cmd, originalPath, cgroupErrRead, cgroupErrWrite); err != nil {
+			return nil, err
+		}
+	}
 	if policyFile != nil && execErrorWrite != nil {
-		_ = execErrorWrite.Close()
-		var value [4]byte
-		n, readErr := io.ReadFull(execErrorRead, value[:])
-		if n == 0 && errors.Is(readErr, io.EOF) {
-			return mp, nil
+		if err := awaitExecErrorPipe(mp, cmd, originalPath, execErrorRead, execErrorWrite); err != nil {
+			return nil, err
 		}
-		if readErr == nil {
-			readErr = syscall.Errno(binary.NativeEndian.Uint32(value[:]))
-		}
-		// The registered child must be reaped before reporting a synchronous start failure.
-		_ = mp.Wait()
-		if initReaper != nil {
-			// Release the reaped process so Cmd.Wait only drains and closes its pipes.
-			_ = cmd.Process.Release()
-			_ = cmd.Wait()
-		}
-		cmd.Process = nil
-		cmd.ProcessState = nil
-		return nil, &os.PathError{Op: "fork/exec", Path: originalPath, Err: readErr}
 	}
 	return mp, nil
+}
+
+// awaitExecErrorPipe waits for a pre-exec helper (opensandbox-launcher or
+// --cgroup-wait) to either succeed (EOF via FD_CLOEXEC) or write a 4-byte
+// native-endian errno. On failure the child is reaped before returning a
+// synchronous PathError matching exec.Cmd.Start.
+func awaitExecErrorPipe(mp *managedProcess, cmd *exec.Cmd, originalPath string, errRead, errWrite *os.File) error {
+	_ = errWrite.Close()
+	var value [4]byte
+	n, readErr := io.ReadFull(errRead, value[:])
+	if n == 0 && errors.Is(readErr, io.EOF) {
+		return nil
+	}
+	if readErr == nil {
+		readErr = syscall.Errno(binary.NativeEndian.Uint32(value[:]))
+	}
+	// The registered child must be reaped before reporting a synchronous start failure.
+	_ = mp.Wait()
+	if initReaper != nil {
+		// Release the reaped process so Cmd.Wait only drains and closes its pipes.
+		_ = cmd.Process.Release()
+		_ = cmd.Wait()
+	}
+	cmd.Process = nil
+	cmd.ProcessState = nil
+	return &os.PathError{Op: "fork/exec", Path: originalPath, Err: readErr}
 }
 
 func launchManaged(cmd *exec.Cmd, opts ...launchOption) (*managedProcess, error) {

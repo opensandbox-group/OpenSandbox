@@ -176,6 +176,71 @@ PY
 
 grep -q '^oom_kill [1-9]' /sys/fs/cgroup/opensandbox-workload/memory.events
 grep -q '^oom_kill 0$' /sys/fs/cgroup/opensandbox-system/memory.events
+
+echo "=== [8] Pre-exec fallback (EXECD_CLONE3_COMPAT=1) sync exec error & placement ==="
+kill "${EXECD_PID}" 2>/dev/null || true
+wait "${EXECD_PID}" 2>/dev/null || true
+
+cat >/tmp/isolation-standard.toml <<'TOML'
+[qos]
+entrypoint = "standard"
+
+[qos.cgroup]
+enabled = true
+TOML
+
+# 8a: Missing standard ENTRYPOINT under fallback must fail synchronously at startup.
+if EXECD_INIT=1 EXECD_CLONE3_COMPAT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-standard.toml \
+  /usr/local/bin/execd --init --port 44773 -- /nonexistent/entrypoint-binary >/tmp/execd-missing-ep.log 2>&1; then
+  echo "FAIL: execd with missing ENTRYPOINT unexpectedly succeeded" >&2
+  cat /tmp/execd-missing-ep.log >&2 || true
+  exit 1
+fi
+grep -q 'start user entrypoint' /tmp/execd-missing-ep.log
+grep -q '/nonexistent/entrypoint-binary' /tmp/execd-missing-ep.log
+grep -q 'no such file or directory' /tmp/execd-missing-ep.log
+
+# 8b: Fallback placement succeeds and missing argv command returns synchronous fork/exec PathError.
+EXECD_INIT=1 EXECD_CLONE3_COMPAT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-standard.toml \
+  /usr/local/bin/execd --init --port 44773 -- /bin/sleep 300 >/tmp/execd-fallback.log 2>&1 &
+EXECD_PID=$!
+ready=0
+for _ in $(seq 1 50); do
+  if python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:44773/ping", timeout=1)' 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "${ready}" -ne 1 ]; then
+  echo "FAIL: fallback execd did not become ready" >&2
+  cat /tmp/execd-fallback.log >&2 || true
+  exit 1
+fi
+
+python3 - <<'PY'
+import json, urllib.request
+# Normal command still lands in /opensandbox-workload via pre-exec barrier.
+req = urllib.request.Request(
+    "http://127.0.0.1:44773/command",
+    data=json.dumps({"command": "cat /proc/self/cgroup"}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+body = urllib.request.urlopen(req, timeout=5).read().decode()
+assert "/opensandbox-workload" in body, body
+
+# Nonexistent argv binary reports synchronous fork/exec PathError with full path.
+req = urllib.request.Request(
+    "http://127.0.0.1:44773/command",
+    data=json.dumps({"argv": ["/nonexistent/fallback-bin"]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+body = urllib.request.urlopen(req, timeout=5).read().decode()
+print("missing argv SSE:", body.strip())
+assert "fork/exec /nonexistent/fallback-bin: no such file or directory" in body, body
+print("OK: fallback placement and synchronous exec error verified")
+PY
+
 echo "=== ALL CGROUP V2 QOS SMOKE CHECKS PASSED ==="
 EOF
 chmod +x "${TMP_DIR}/verify.sh"

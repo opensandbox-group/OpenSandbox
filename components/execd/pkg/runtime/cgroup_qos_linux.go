@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -91,13 +92,23 @@ var cgroupQoS = cgroupQoSState{workloadFD: -1}
 // RunCgroupWaitHelper implements the pre-exec stop/ack barrier for the
 // cgroup.procs fallback path: it blocks on the inherited ack pipe until the
 // parent moves this PID into opensandbox-workload, then execs the target.
+// If an exec-error pipe fd (>= 3) is provided, it is marked FD_CLOEXEC so a
+// successful exec signals EOF to the parent while an exec failure reports the
+// 4-byte native-endian errno synchronously.
 func RunCgroupWaitHelper(args []string) error {
-	if len(args) < 3 || args[1] != "--" {
+	if len(args) < 4 || args[2] != "--" {
 		return fmt.Errorf("invalid %s arguments", CgroupWaitArg)
 	}
 	ackFD, err := strconv.Atoi(args[0])
 	if err != nil || ackFD < 3 {
 		return fmt.Errorf("invalid ack fd %q", args[0])
+	}
+	errFD, err := strconv.Atoi(args[1])
+	if err != nil || (errFD != -1 && errFD < 3) {
+		return fmt.Errorf("invalid exec-error fd %q", args[1])
+	}
+	if errFD >= 3 {
+		_, _ = unix.FcntlInt(uintptr(errFD), unix.F_SETFD, unix.FD_CLOEXEC)
 	}
 	var buf [1]byte
 	for {
@@ -107,19 +118,40 @@ func RunCgroupWaitHelper(args []string) error {
 		}
 		_ = unix.Close(ackFD)
 		if readErr != nil {
+			reportCgroupExecError(errFD, readErr)
 			return fmt.Errorf("cgroup wait barrier read failed: %w", readErr)
 		}
 		if n == 0 {
+			reportCgroupExecError(errFD, syscall.EPIPE)
 			return errors.New("cgroup wait barrier closed before ack")
 		}
 		break
 	}
-	targetArgs := args[2:]
+	targetArgs := args[3:]
 	targetPath, err := exec.LookPath(targetArgs[0])
 	if err != nil {
 		targetPath = targetArgs[0]
 	}
-	return syscall.Exec(targetPath, targetArgs, os.Environ())
+	execErr := syscall.Exec(targetPath, targetArgs, os.Environ())
+	if reportCgroupExecError(errFD, execErr) {
+		os.Exit(127)
+	}
+	return execErr
+}
+
+func reportCgroupExecError(errFD int, err error) bool {
+	if errFD < 3 {
+		return false
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) || errno == 0 || errno > math.MaxUint32 {
+		errno = syscall.ENOENT
+	}
+	var raw [4]byte
+	binary.NativeEndian.PutUint32(raw[:], uint32(errno))
+	_, writeErr := unix.Write(errFD, raw[:])
+	_ = unix.Close(errFD)
+	return writeErr == nil
 }
 
 // InitCgroupQoS initializes OSEP-0031 Phase 2 cgroup v2 isolation.
@@ -332,29 +364,25 @@ func (s *cgroupQoSState) preparePlacement(cmd *exec.Cmd, skip bool) (appliedFD b
 	return true, false
 }
 
-func (s *cgroupQoSState) startWithPlacement(cmd *exec.Cmd, startFn func() error, skip bool) error {
+func (s *cgroupQoSState) startWithPlacement(cmd *exec.Cmd, startFn func() error, skip bool) (*os.File, *os.File, error) {
 	_, needFallback := s.preparePlacement(cmd, skip)
 	if !needFallback {
-		return startFn()
+		return nil, nil, startFn()
 	}
 	return s.startWithPreExecBarrier(cmd, startFn)
 }
 
-func (s *cgroupQoSState) startWithPreExecBarrier(cmd *exec.Cmd, startFn func() error) error {
+func (s *cgroupQoSState) startWithPreExecBarrier(cmd *exec.Cmd, startFn func() error) (*os.File, *os.File, error) {
 	selfExe, exeErr := cgroupQoSSelfExe()
 	ackR, ackW, pipeErr := os.Pipe()
-	if exeErr != nil || pipeErr != nil {
-		if ackR != nil {
-			_ = ackR.Close()
-		}
-		if ackW != nil {
-			_ = ackW.Close()
-		}
+	errR, errW, errPipeErr := os.Pipe()
+	if exeErr != nil || pipeErr != nil || errPipeErr != nil {
+		closeFiles(ackR, ackW, errR, errW)
 		err := startFn()
 		if err == nil && cmd.Process != nil {
 			s.movePIDToWorkload(cmd.Process.Pid)
 		}
-		return err
+		return nil, nil, err
 	}
 	defer ackW.Close()
 
@@ -367,20 +395,30 @@ func (s *cgroupQoSState) startWithPreExecBarrier(cmd *exec.Cmd, startFn func() e
 	}
 
 	ackFD := 3 + len(cmd.ExtraFiles)
-	cmd.ExtraFiles = append(cmd.ExtraFiles, ackR)
+	errFD := ackFD + 1
+	cmd.ExtraFiles = append(cmd.ExtraFiles, ackR, errW)
 	cmd.Path = selfExe
-	cmd.Args = append([]string{selfExe, CgroupWaitArg, strconv.Itoa(ackFD), "--"}, origArgs...)
+	cmd.Args = append([]string{selfExe, CgroupWaitArg, strconv.Itoa(ackFD), strconv.Itoa(errFD), "--"}, origArgs...)
 
 	err := startFn()
 	_ = ackR.Close()
 	if err != nil {
-		return err
+		closeFiles(errR, errW)
+		return nil, nil, err
 	}
 	if cmd.Process != nil {
 		s.movePIDToWorkload(cmd.Process.Pid)
 	}
 	_, _ = ackW.Write([]byte{1})
-	return nil
+	return errR, errW, nil
+}
+
+func closeFiles(files ...*os.File) {
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
 }
 
 func (s *cgroupQoSState) movePIDToWorkload(pid int) {
