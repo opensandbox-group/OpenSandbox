@@ -2965,15 +2965,16 @@ spec:
         call_kwargs = mock_k8s_client.patch_custom_object.call_args.kwargs
         assert call_kwargs["body"] == {"spec": {"pause": False}}
 
-    def test_resume_sandbox_paused_with_resume_failed_allows_retry(self, mock_k8s_client):
+    @pytest.mark.parametrize("phase,reason", [("Paused", "SnapshotNotReady"), ("Failed", "PodStartFailed")])
+    def test_resume_sandbox_with_resume_failed_allows_retry(self, mock_k8s_client, phase, reason):
         """Resume retry performs an internal nil->false double patch."""
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
             "metadata": {"name": "test-id", "namespace": "test-ns"},
             "status": {
-                "phase": "Paused",
+                "phase": phase,
                 "conditions": [
-                    {"type": "ResumeFailed", "status": "True", "reason": "SnapshotNotReady"}
+                    {"type": "ResumeFailed", "status": "True", "reason": reason}
                 ],
             },
         }
@@ -2996,13 +2997,13 @@ spec:
             ("Failed", [], "not available"),
             (
                 "Failed",
-                [{"type": "ResumeFailed", "status": "True", "reason": "PodStartFailed"}],
-                "resume caused pod start failure",
+                [{"type": "ResumeFailed", "status": "False", "reason": "PodStartFailed"}],
+                "not available",
             ),
             ("Pending", [], "being created"),
             ("Completed", [], "has completed"),
         ],
-        ids=["resuming", "pausing", "running", "failed", "failed-resume-failed", "pending", "completed"],
+        ids=["resuming", "pausing", "running", "failed", "failed-resume-condition-false", "pending", "completed"],
     )
     def test_resume_sandbox_rejects_non_resumable_phase(self, mock_k8s_client, phase, conditions, expected_match):
         """Resume is rejected unless the workload phase is Paused."""
