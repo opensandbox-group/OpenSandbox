@@ -153,7 +153,17 @@ var upSteps = []upStepDef{
 		return p.ensureGoldenTemplate(ctx, e.rc, e.prof, e.systemNS, e.resourceNS, e.benchNS)
 	}},
 	{StepPool, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
-		return p.ensureResourceAwarePool(ctx, e.rc, e.prof, e.resourceNS, e.pullSecrets)
+		pullSecrets := e.pullSecrets
+		if pullSecrets == nil {
+			// `--only pool` / `--skip pull-secrets` must not upsert the pool without the
+			// dataplane pull secrets the full pipeline would have attached.
+			var err error
+			pullSecrets, err = p.resolveDataplaneImagePullSecrets(ctx, e.rc.kube, e.prof, e.resourceNS, e.benchNS)
+			if err != nil {
+				return err
+			}
+		}
+		return p.ensureResourceAwarePool(ctx, e.rc, e.prof, e.resourceNS, pullSecrets)
 	}},
 }
 
@@ -240,7 +250,8 @@ func (p *OverlayBDProvisioner) Audit(ctx context.Context, prof *profile.Benchmar
 
 // Down tears the stack down by running the teardown steps in order and finishes with the
 // post-teardown leak audit unless Options.SkipAudit is set. Every step before the audit is
-// best-effort except the Helm uninstall, whose failure aborts the teardown.
+// best-effort (problems are logged and recorded as step warnings) except the Helm uninstall,
+// whose failure aborts the teardown; isolation taints are therefore cleared before it.
 func (p *OverlayBDProvisioner) Down(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*DownResult, error) {
 	if prof == nil {
 		return nil, fmt.Errorf("benchmark profile must not be nil")
@@ -250,40 +261,38 @@ func (p *OverlayBDProvisioner) Down(ctx context.Context, prof *profile.Benchmark
 		return nil, err
 	}
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
-	result := &DownResult{AuditSkipped: opts.SkipAudit}
+	result := &DownResult{AuditSkipped: opts.SkipAudit, Warnings: []string{}}
 
 	steps := []namedStep{
-		{name: StepServerTemplates, run: func(ctx context.Context) error {
-			p.deleteServerTemplates(ctx, rc, systemNS)
-			return nil
-		}},
-		{name: StepCRDs, run: func(ctx context.Context) error {
+		bestEffortStep(StepServerTemplates, rc, func(ctx context.Context, warn warningSink) {
+			p.deleteServerTemplates(ctx, rc, systemNS, warn)
+		}),
+		bestEffortStep(StepCRDs, rc, func(ctx context.Context, warn warningSink) {
 			if rc.dyn == nil {
-				return nil
+				return
 			}
 			for _, gvr := range []schema.GroupVersionResource{sandboxGVR, sandboxSnapshotGVR, sandboxPoolGVR, sandboxTemplateGVR} {
 				if err := deleteAllCRs(ctx, rc, gvr, resourceNS); err != nil {
-					rc.logger.Warn("failed deleting CRs during teardown", "resource", gvr.Resource, "namespace", resourceNS, "error", err)
+					warn("failed deleting %s CRs in %s: %v", gvr.Resource, resourceNS, err)
 				}
 			}
-			return nil
-		}},
-		{name: StepOverlayBDCreds, run: func(ctx context.Context) error {
-			if err := p.cleanStaleOverlayBDCredentials(ctx, rc, systemNS, resourceNS); err != nil {
-				rc.logger.Warn("stale overlaybd cred.json cleanup warning during teardown", "error", err)
+		}),
+		bestEffortStep(StepNodeTaints, rc, func(ctx context.Context, warn warningSink) {
+			if err := p.removeBenchIsolationTaints(ctx, rc, warn); err != nil {
+				warn("%v", err)
 			}
-			return nil
-		}},
+		}),
+		bestEffortStep(StepOverlayBDCreds, rc, func(ctx context.Context, warn warningSink) {
+			if err := p.cleanStaleOverlayBDCredentials(ctx, rc, systemNS, resourceNS); err != nil {
+				warn("stale overlaybd cred.json cleanup: %v", err)
+			}
+		}),
 		{name: StepHelmUninstall, run: func(ctx context.Context) error {
 			return p.uninstallHelmStack(ctx, rc, opts, systemNS)
 		}},
-		{name: StepResources, run: func(ctx context.Context) error {
-			p.deleteBenchResources(ctx, rc, prof, systemNS, resourceNS, benchNS)
-			return nil
-		}},
-		{name: StepNodeTaints, run: func(ctx context.Context) error {
-			return p.removeBenchIsolationTaints(ctx, rc)
-		}},
+		bestEffortStep(StepResources, rc, func(ctx context.Context, warn warningSink) {
+			p.deleteBenchResources(ctx, rc, prof, systemNS, resourceNS, benchNS, warn)
+		}),
 		{name: StepAudit, run: func(ctx context.Context) error {
 			audit, err := p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
 			result.LeakAudit = audit
@@ -295,17 +304,23 @@ func (p *OverlayBDProvisioner) Down(ctx context.Context, prof *profile.Benchmark
 		selected[s.name] = !(s.name == StepAudit && opts.SkipAudit)
 	}
 	result.Steps, err = runSteps(ctx, steps, selected)
+	for _, sr := range result.Steps {
+		result.Warnings = append(result.Warnings, sr.Warnings...)
+	}
 	return result, err
 }
 
 // deleteServerTemplates removes benchmark-managed templates from the opensandbox-server catalog.
-func (p *OverlayBDProvisioner) deleteServerTemplates(ctx context.Context, rc *resolvedClients, systemNS string) {
+func (p *OverlayBDProvisioner) deleteServerTemplates(ctx context.Context, rc *resolvedClients, systemNS string, warn warningSink) {
 	tplClient := rc.templateCatalogClient(systemNS)
 	if tplClient == nil {
 		return
 	}
 	listResp, err := tplClient.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
 	if err != nil || listResp == nil {
+		if err != nil && !isUnsupportedTemplateAPIError(err) {
+			warn("listing server templates before deleting benchmark templates: %v", err)
+		}
 		return
 	}
 	for _, tpl := range listResp.Items {
@@ -313,15 +328,14 @@ func (p *OverlayBDProvisioner) deleteServerTemplates(ctx context.Context, rc *re
 			continue
 		}
 		if delErr := tplClient.DeleteTemplate(ctx, tpl.TemplateID); delErr != nil && !isUnsupportedTemplateAPIError(delErr) {
-			rc.logger.Warn("failed deleting benchmark template from server catalog during teardown",
-				"templateId", tpl.TemplateID, "error", delErr)
+			warn("deleting benchmark template %q from the server catalog: %v", tpl.TemplateID, delErr)
 		}
 	}
 }
 
 // removeBenchIsolationTaints restores every node still carrying the bench isolation taint,
 // which cross-node suites leave behind when they are killed before their cleanup runs.
-func (p *OverlayBDProvisioner) removeBenchIsolationTaints(ctx context.Context, rc *resolvedClients) error {
+func (p *OverlayBDProvisioner) removeBenchIsolationTaints(ctx context.Context, rc *resolvedClients, warn warningSink) error {
 	nodes, err := rc.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list nodes for isolation taint cleanup: %w", err)
@@ -333,7 +347,7 @@ func (p *OverlayBDProvisioner) removeBenchIsolationTaints(ctx context.Context, r
 			continue
 		}
 		if err := ops.RestoreFastletNode(ctx, node.Name); err != nil {
-			rc.logger.Warn("failed to remove bench isolation taint during teardown", "node", node.Name, "error", err)
+			warn("removing bench isolation taint from node %q: %v", node.Name, err)
 			continue
 		}
 		rc.logger.Info("removed bench isolation taint", "node", node.Name)
@@ -341,9 +355,29 @@ func (p *OverlayBDProvisioner) removeBenchIsolationTaints(ctx context.Context, r
 	return nil
 }
 
+// warningSink records a non-fatal problem: it is logged and attached to the step result.
+type warningSink func(format string, args ...any)
+
+// bestEffortStep wraps a teardown action that must never abort the pipeline. Anything the
+// action reports through its sink is logged and returned as the step's Warnings; the step
+// itself still counts as passed.
+func bestEffortStep(name string, rc *resolvedClients, action func(ctx context.Context, warn warningSink)) namedStep {
+	var warnings []string
+	return namedStep{name: name, warnings: &warnings, run: func(ctx context.Context) error {
+		action(ctx, func(format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			warnings = append(warnings, msg)
+			rc.logger.Warn("best-effort teardown step reported a problem", "step", name, "error", msg)
+		})
+		return nil
+	}}
+}
+
 type namedStep struct {
 	name string
 	run  func(ctx context.Context) error
+	// warnings, when set, collects the non-fatal problems the step reported.
+	warnings *[]string
 }
 
 // runSteps executes the selected steps in order, stopping at the first failure and
@@ -357,6 +391,9 @@ func runSteps(ctx context.Context, steps []namedStep, selected map[string]bool) 
 		start := time.Now()
 		err := s.run(ctx)
 		sr := StepResult{Name: s.name, DurationMS: time.Since(start).Milliseconds(), Status: "passed"}
+		if s.warnings != nil {
+			sr.Warnings = *s.warnings
+		}
 		if err != nil {
 			sr.Status, sr.Error = "failed", err.Error()
 			results = append(results, sr)
@@ -373,7 +410,8 @@ func runSteps(ctx context.Context, steps []namedStep, selected map[string]bool) 
 }
 
 // planSteps applies Only/Skip to an ordered step list. enabled reports whether a step runs
-// by default; when Only is set it replaces the default selection entirely.
+// by default; when Only is set it replaces the default selection entirely, but it can never
+// select a step that enabled reports as disabled.
 func planSteps(names []string, enabled func(name string) bool, opts Options) ([]StepPlan, error) {
 	if len(opts.Only) > 0 && len(opts.Skip) > 0 {
 		return nil, fmt.Errorf("--only and --skip are mutually exclusive")
@@ -381,6 +419,12 @@ func planSteps(names []string, enabled func(name string) bool, opts Options) ([]
 	for _, name := range append(slices.Clone(opts.Only), opts.Skip...) {
 		if !slices.Contains(names, name) {
 			return nil, fmt.Errorf("unknown step %q (available: %s)", name, strings.Join(names, ", "))
+		}
+	}
+	// Steps gated by a flag or by the profile stay gated: --only cannot opt into them.
+	for _, name := range opts.Only {
+		if !enabled(name) {
+			return nil, fmt.Errorf("--only selects step %q, which is disabled for this profile and flags (enable it explicitly, e.g. --prepare-nodes)", name)
 		}
 	}
 	plans := make([]StepPlan, 0, len(names))

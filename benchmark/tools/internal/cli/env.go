@@ -90,9 +90,20 @@ individual steps; ` + "`env plan`" + ` shows which steps apply to a profile.`,
 }
 
 // addJSONOnlyFlag registers --json for a command whose only output format is JSON, so
-// every command accepts the same flag.
+// every command accepts the same flag. Passing --json=false explicitly is an error rather
+// than a silently ignored request.
 func addJSONOnlyFlag(cmd *cobra.Command) {
-	cmd.Flags().Bool("json", true, "Print the result as JSON on stdout (this command has no text format)")
+	cmd.Flags().Bool("json", true, "Print the result as JSON on stdout (this command only produces JSON)")
+	prev := cmd.PreRunE
+	cmd.PreRunE = func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("json") && cmd.Flags().Lookup("json").Value.String() != "true" {
+			return fmt.Errorf("--json=false is not supported: %s only produces JSON", cmd.CommandPath())
+		}
+		if prev != nil {
+			return prev(cmd, args)
+		}
+		return nil
+	}
 }
 
 func addStepSelectionFlags(cmd *cobra.Command, opts *provisioner.Options) {

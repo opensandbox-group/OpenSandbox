@@ -26,8 +26,14 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Once the first signal has cancelled ctx, hand signals back to the OS so a second
+	// Ctrl-C terminates immediately instead of waiting on deferred cleanup.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 
-	if err := cli.NewRootCmd().ExecuteContext(ctx); err != nil {
+	if err := cli.ExecuteContext(ctx); err != nil {
 		os.Exit(cli.ExitCode(err))
 	}
 }

@@ -69,6 +69,8 @@ type HelmReleaseStatus struct {
 	AppVersion   string `json:"app_version,omitempty"`
 	LastDeployed string `json:"last_deployed,omitempty"`
 	Error        string `json:"error,omitempty"`
+	// Warnings carries what Helm printed to stderr while the command still succeeded.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // TemplateStatus reports the golden OverlayBD template benchmark sandboxes are created from.
@@ -119,6 +121,12 @@ func (p *OverlayBDProvisioner) Status(ctx context.Context, prof *profile.Benchma
 	if err != nil {
 		return nil, err
 	}
+	return p.status(ctx, rc, prof, opts, nil)
+}
+
+// status is Status with the clients resolved once. helm, when non-nil, is reused instead
+// of running `helm status` again so WaitReady does not spawn a process on every poll.
+func (p *OverlayBDProvisioner) status(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, opts Options, helm *HelmReleaseStatus) (*StackStatus, error) {
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
 	st := &StackStatus{
 		FailedChecks:  []string{},
@@ -146,7 +154,11 @@ func (p *OverlayBDProvisioner) Status(ctx context.Context, prof *profile.Benchma
 		}
 	}
 
-	st.HelmRelease = p.helmReleaseStatus(ctx, rc, opts, systemNS)
+	if helm == nil {
+		helm = p.helmReleaseStatus(ctx, rc, opts, systemNS)
+	}
+	st.HelmRelease = helm
+	st.Warnings = append(st.Warnings, helm.Warnings...)
 	st.Checks["helm"] = boolCheck(st.HelmRelease.Status == "deployed")
 
 	for _, name := range []string{"opensandbox-server", "opensandbox-ingress-gateway", "fast-sandbox-controller"} {
@@ -258,13 +270,27 @@ func (p *OverlayBDProvisioner) Status(ctx context.Context, prof *profile.Benchma
 // WaitReady polls Status until the stack is ready or timeout elapses, returning the last
 // status observed either way (nil only when no probe succeeded).
 func (p *OverlayBDProvisioner) WaitReady(ctx context.Context, prof *profile.BenchmarkProfile, opts Options, timeout time.Duration) (*StackStatus, error) {
+	if prof == nil {
+		return nil, fmt.Errorf("benchmark profile must not be nil")
+	}
 	rc, err := p.resolveClients(opts)
 	if err != nil {
 		return nil, err
 	}
-	var last *StackStatus
+	systemNS, _, _ := resolveNamespaces(prof)
+	var (
+		last  *StackStatus
+		helm  *HelmReleaseStatus
+		polls int
+	)
 	err = p.pollUntil(ctx, rc, timeout, "benchmark stack to become ready", func(ctx context.Context) (bool, error) {
-		st, err := p.Status(ctx, prof, opts)
+		polls++
+		// `helm status` is a process spawn. Query it on the first poll and then every ~30 s
+		// (15 polls at the default interval) instead of on every 2 s poll.
+		if helm == nil || polls%15 == 0 {
+			helm = p.helmReleaseStatus(ctx, rc, opts, systemNS)
+		}
+		st, err := p.status(ctx, rc, prof, opts, helm)
 		if err != nil {
 			return false, err
 		}
@@ -374,15 +400,20 @@ func (p *OverlayBDProvisioner) helmReleaseStatus(ctx context.Context, rc *resolv
 	if opts.KubeContext != "" {
 		args = append(args, "--kube-context", opts.KubeContext)
 	}
-	out, err := rc.cmd.Run(ctx, "helm", args...)
+	stdout, stderr, err := rc.cmd.Run(ctx, "helm", args...)
 	if err != nil {
 		// `helm status` exits non-zero both when the release is absent and when Helm itself cannot run.
-		detail := strings.TrimSpace(string(out))
+		detail := strings.TrimSpace(strings.TrimSpace(string(stderr)) + "\n" + strings.TrimSpace(string(stdout)))
 		if strings.Contains(strings.ToLower(detail), "not found") {
 			hs.Status = "not_found"
 		}
 		hs.Error = detail
 		return hs
+	}
+	// Helm writes warnings (e.g. a group-readable kubeconfig) to stderr; they do not
+	// affect the release, so surface them as warnings instead of letting them corrupt the JSON.
+	if warning := strings.TrimSpace(string(stderr)); warning != "" {
+		hs.Warnings = []string{"helm status stderr: " + warning}
 	}
 	var parsed struct {
 		Name       string `json:"name"`
@@ -393,8 +424,8 @@ func (p *OverlayBDProvisioner) helmReleaseStatus(ctx context.Context, rc *resolv
 			LastDeployed string `json:"last_deployed"`
 		} `json:"info"`
 	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		hs.Error = fmt.Sprintf("parse `helm status` output: %v", err)
+	if err := json.Unmarshal(stdout, &parsed); err != nil {
+		hs.Error = fmt.Sprintf("parse `helm status` stdout: %v", err)
 		return hs
 	}
 	hs.Name = parsed.Name

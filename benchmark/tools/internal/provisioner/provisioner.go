@@ -53,10 +53,11 @@ type Options struct {
 
 // StepResult is the outcome of one named provisioning step.
 type StepResult struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"` // passed | failed | skipped
-	DurationMS int64  `json:"duration_ms"`
-	Error      string `json:"error,omitempty"`
+	Name       string   `json:"name"`
+	Status     string   `json:"status"` // passed | failed | skipped
+	DurationMS int64    `json:"duration_ms"`
+	Error      string   `json:"error,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"` // non-fatal problems a best-effort step reported
 }
 
 // StepPlan describes one `env up` step without touching the cluster.
@@ -90,6 +91,8 @@ type DownResult struct {
 	Steps        []StepResult      `json:"steps"`
 	AuditSkipped bool              `json:"audit_skipped"`
 	LeakAudit    *report.LeakAudit `json:"leak_audit,omitempty"`
+	// Warnings aggregates every best-effort step's Warnings in step order.
+	Warnings []string `json:"warnings"`
 }
 
 // PreflightResult is the complete outcome of a cluster preflight check.

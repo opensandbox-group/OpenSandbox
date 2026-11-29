@@ -397,7 +397,7 @@ func (p *OverlayBDProvisioner) ensureHelmChartDependencies(ctx context.Context, 
 	}
 
 	rc.logger.Info("updating stale or missing Helm chart dependencies", "chart", chartPath, "reason", reason)
-	if _, err := rc.cmd.Run(ctx, "helm", "dependency", "update", chartPath); err != nil {
+	if _, _, err := rc.cmd.Run(ctx, "helm", "dependency", "update", chartPath); err != nil {
 		return fmt.Errorf("helm dependency update %s: %w", chartPath, err)
 	}
 	return nil
@@ -543,7 +543,7 @@ func (p *OverlayBDProvisioner) installHelmStack(ctx context.Context, rc *resolve
 	}
 
 	rc.logger.Info("installing OpenSandbox + fast-sandbox Helm stack", "release", p.helmReleaseName(), "chart", chartPath, "namespace", systemNS)
-	if _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {
+	if _, _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {
 		return fmt.Errorf("helm upgrade --install: %w", err)
 	}
 	return nil
@@ -562,7 +562,7 @@ func (p *OverlayBDProvisioner) uninstallHelmStack(ctx context.Context, rc *resol
 		args = append(args, "--kube-context", opts.KubeContext)
 	}
 	rc.logger.Info("uninstalling Helm release", "release", p.helmReleaseName(), "namespace", systemNS)
-	if _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {
+	if _, _, err := rc.cmd.Run(ctx, "helm", args...); err != nil {
 		return fmt.Errorf("helm uninstall: %w", err)
 	}
 	return nil

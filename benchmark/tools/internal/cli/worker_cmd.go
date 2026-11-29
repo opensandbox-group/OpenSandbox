@@ -399,11 +399,14 @@ func (a *App) newWorkerNodeCmd() *cobra.Command {
 func (a *App) newWorkerRegistryGCCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "registry-gc",
-		Short: "Run garbage-collect inside the ephemeral in-cluster OCI registry (JSON)",
+		Short: "Run garbage-collect --delete-untagged inside the ephemeral registry in environment.benchNamespace (JSON)",
+		Long: `Run garbage-collect --delete-untagged inside the ephemeral registry in environment.benchNamespace (JSON).
+
+The target namespace comes from the profile on purpose: the bench registry is the only one
+this command is allowed to prune, so it cannot be pointed at a registry anyone else owns.`,
 	}
-	var profilePath, namespace string
+	var profilePath string
 	cmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
-	cmd.Flags().StringVar(&namespace, "namespace", "", "Namespace holding the registry Pod (defaults to environment.benchNamespace)")
 	addJSONOnlyFlag(cmd)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		prof, err := profile.Load(profilePath)
@@ -414,18 +417,14 @@ func (a *App) newWorkerRegistryGCCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		target := namespace
-		if target == "" {
-			target = cfg.BenchNamespace
-		}
 		gcCtx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
 		defer cancel()
-		if err := collector.NewClusterOps(cfg, clients).TriggerRegistryGC(gcCtx, target); err != nil {
+		if err := collector.NewClusterOps(cfg, clients).TriggerRegistryGC(gcCtx, cfg.BenchNamespace); err != nil {
 			return err
 		}
 		return writeJSON(cmd.OutOrStdout(), struct {
 			Namespace string `json:"namespace"`
-		}{Namespace: target})
+		}{Namespace: cfg.BenchNamespace})
 	}
 	return cmd
 }
@@ -449,6 +448,7 @@ around several ` + "`worker run --no-leak-audit`" + ` invocations to audit them 
 	baselineCmd.Flags().StringVar(&baselineProfilePath, "profile", "", defaultProfileUsage)
 	baselineCmd.Flags().StringVar(&baselineOutput, "output", "", "File to write the baseline JSON to, or '-' for stdout (required)")
 	_ = baselineCmd.MarkFlagRequired("output")
+	addJSONOnlyFlag(baselineCmd)
 	baselineCmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		prof, err := profile.Load(baselineProfilePath)
 		if err != nil {
@@ -471,8 +471,9 @@ around several ` + "`worker run --no-leak-audit`" + ` invocations to audit them 
 		if err := os.WriteFile(baselineOutput, append(raw, '\n'), 0o644); err != nil {
 			return fmt.Errorf("write leak-audit baseline %s: %w", baselineOutput, err)
 		}
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "wrote leak-audit baseline to %s\n", baselineOutput)
-		return nil
+		return writeJSON(cmd.OutOrStdout(), struct {
+			BaselineFile string `json:"baseline_file"`
+		}{BaselineFile: baselineOutput})
 	}
 
 	checkCmd := &cobra.Command{

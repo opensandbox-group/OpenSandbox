@@ -21,7 +21,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -165,13 +164,9 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		return nil, err
 	}
 
-	resolvedAPIKey := opts.APIKey
-	if opts.APIKeyFile != "" {
-		rawKey, err := os.ReadFile(opts.APIKeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("read api-key-file %q: %w", opts.APIKeyFile, err)
-		}
-		resolvedAPIKey = strings.TrimSpace(string(rawKey))
+	resolvedAPIKey, err := resolveAPIKey(opts.APIKey, opts.APIKeyFile)
+	if err != nil {
+		return nil, err
 	}
 
 	resolvedServer := opts.ServerDomain
@@ -1025,13 +1020,37 @@ func resolveWorkerTemplate(
 	if prof == nil {
 		return templateResolution{Action: "none"}, nil
 	}
+	if log == nil {
+		log = slog.Default()
+	}
 	if explicitID != "" {
 		res := templateResolution{TemplateID: explicitID, Action: "explicit", Image: prof.Stack.Template.BaseImage}
-		if info, err := newWorkerTemplateClient(sdkCfg).GetTemplate(ctx, explicitID); err == nil && info != nil {
+		lc := newWorkerTemplateClient(sdkCfg)
+		info, err := lc.GetTemplate(ctx, explicitID)
+		switch {
+		case err == nil:
+			if info == nil {
+				return res, fmt.Errorf("template %q: server returned an empty response", explicitID)
+			}
 			res.ManifestRef = info.Status.ManifestRef
 			if info.Status.Phase != opensandbox.TemplatePhaseSucceeded {
 				return res, fmt.Errorf("template %q is in phase %s, not Succeeded", explicitID, info.Status.Phase)
 			}
+		case isUnsupportedTemplateAPI(err):
+			// 404/405/501 is ambiguous: the catalog API may be absent, or the ID may be unknown.
+			// Only a server that answers ListTemplates can vouch that the catalog exists.
+			_, listErr := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 1})
+			switch {
+			case listErr == nil:
+				return res, fmt.Errorf("template %q not found in the server catalog", explicitID)
+			case isUnsupportedTemplateAPI(listErr):
+				log.Warn("server does not expose /v1/templates; using --template-id without verification",
+					"templateId", explicitID, "error", err)
+			default:
+				return res, fmt.Errorf("verify template %q: %w", explicitID, listErr)
+			}
+		default:
+			return res, fmt.Errorf("get template %q: %w", explicitID, err)
 		}
 		return res, nil
 	}

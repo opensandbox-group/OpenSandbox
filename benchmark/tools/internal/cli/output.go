@@ -30,6 +30,19 @@ func addJSONFlag(cmd *cobra.Command) *bool {
 	return &asJSON
 }
 
+// countingWriter forwards writes and counts the bytes that reached stdout, so
+// ExecuteContext can tell "printed a document" from "failed silently".
+type countingWriter struct {
+	w       io.Writer
+	written int
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.written += n
+	return n, err
+}
+
 // writeJSON encodes v as indented JSON followed by a newline. encoding/json sorts map
 // keys, so the same input always produces the same bytes.
 func writeJSON(w io.Writer, v any) error {

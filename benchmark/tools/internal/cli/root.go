@@ -15,6 +15,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -70,6 +71,31 @@ func NewRootCmd() *cobra.Command {
 	return NewDefaultApp().RootCmd()
 }
 
+// ExecuteContext runs the root command for main. When the executed command was asked for
+// JSON but failed before writing anything to stdout (usage or infrastructure error), it
+// prints a single {"error":…,"exit_code":…} object so a JSON consumer never sees empty
+// output. Verification failures already print their document and are left untouched.
+func ExecuteContext(ctx context.Context) error {
+	root := NewDefaultApp().RootCmd()
+	out := &countingWriter{w: os.Stdout}
+	root.SetOut(out)
+
+	var jsonRequested bool
+	root.PersistentPreRun = func(cmd *cobra.Command, _ []string) {
+		if f := cmd.Flags().Lookup("json"); f != nil {
+			jsonRequested = f.Value.String() == "true"
+		}
+	}
+	err := root.ExecuteContext(ctx)
+	if err != nil && jsonRequested && out.written == 0 {
+		_ = writeJSONLine(os.Stdout, struct {
+			Error    string `json:"error"`
+			ExitCode int    `json:"exit_code"`
+		}{Error: err.Error(), ExitCode: ExitCode(err)})
+	}
+	return err
+}
+
 func (a *App) RootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "opensandbox-bench",
@@ -79,7 +105,8 @@ func (a *App) RootCmd() *cobra.Command {
 		Long: `Standalone OpenSandbox benchmark harness (OSEP-0034).
 
 Every command accepts --json and then prints exactly one JSON document on stdout
-(` + "`run --json`" + ` prints JSON Lines); logs always go to stderr. Exit codes:
+(` + "`run --json`" + ` prints JSON Lines); logs always go to stderr. A command that fails
+before producing its document prints {"error":…,"exit_code":…} instead. Exit codes:
 0 = success, 1 = usage or infrastructure error, 2 = a check ran and failed
 (preflight, readiness, suite, leak audit), 3 = regression detected by
 ` + "`compare --fail-on-regression`" + `, 130 = interrupted.`,

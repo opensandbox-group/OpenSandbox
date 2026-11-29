@@ -53,10 +53,10 @@ type EvictCacheOptions struct {
 
 // NodeIsolationState records the changes made by IsolateFastletNode so RestoreFastletNode can undo them cleanly.
 type NodeIsolationState struct {
-	NodeName       string
-	TaintAdded     bool
-	DeletedPods    []string
-	Namespace      string
+	NodeName    string
+	TaintAdded  bool
+	DeletedPods []string
+	Namespace   string
 }
 
 // ClusterOps provides benchmark-time cluster manipulation helpers (cache eviction,

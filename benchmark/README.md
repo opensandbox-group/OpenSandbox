@@ -98,7 +98,7 @@ Key operational behavior:
 
 Every command is designed to be composed by an agent or script: each one does a single thing, speaks JSON, and reports its outcome through the exit code.
 
-- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. `run --json` prints JSON Lines instead (one object per line: `runner`, then `preflight` / `env_up` / `env_down` when `--provision` / `--teardown` are used, then the worker's `run` summary). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only.
+- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. A command that fails before producing its document prints `{"error": …, "exit_code": …}` instead, so stdout is never silently empty. `run --json` prints JSON Lines instead, one object per line in execution order; dispatch on `type`: `preflight` and `env_up` (with `--provision`), `runner`, the worker's `run` summary, then `env_down` (with `--teardown`). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only and reject `--json=false`.
 - **Exit codes**: `0` success, `1` usage or infrastructure error, `2` a check ran and failed (`preflight`, `env status`, a benchmark suite, a leak audit), `3` `compare --fail-on-regression` detected a regression, `130` interrupted. `run` propagates the in-cluster worker's exit code.
 
 | Exit | Meaning |
@@ -120,7 +120,7 @@ opensandbox-bench env up --dry-run --skip otel            # same plan as text
 
 # Provision or repair one stage at a time; extra Helm values close the `build --write-values` seam
 opensandbox-bench env up --values build/helm-overrides.yaml --json
-opensandbox-bench env up --only template,pool --json      # steps: [{name, status, duration_ms, error}]
+opensandbox-bench env up --only template,pool --json      # steps: [{name, status, duration_ms, error, warnings}]
 
 # Inspect what is actually running (image digests, template phase, pool fastlets, leaked isolation taints)
 opensandbox-bench env status --json                       # exits 2 when not ready
@@ -131,13 +131,15 @@ opensandbox-bench env down --skip-audit --json
 opensandbox-bench env audit --json                        # exits 2 on any leak gate
 ```
 
-A step that fails stops the pipeline; the `--json` result lists every later step as `skipped` so the next invocation can resume with `--only`.
+A step that fails stops the pipeline; the `--json` result lists every later step as `skipped` so the next invocation can resume with `--only`. `--only` selects exactly the named steps and never opts into a gated one: `--only prepare-nodes` is rejected unless `--prepare-nodes` is passed as well, and `redis` / `otel` must be enabled by the profile. A step re-derives whatever an earlier step would have produced (the `pool` step resolves the dataplane pull secrets itself when `pull-secrets` did not run), so any `--only` combination applies the same objects as the full pipeline.
+
+`env plan` prints the full resolved Helm values, including everything passed with `--values`; treat its output like the values files themselves. `env down` runs every step before the Helm uninstall best-effort: problems are logged and listed under `warnings` in the `--json` result instead of failing the teardown, and leftover isolation taints are cleared before the uninstall so they cannot be skipped by a failed uninstall.
 
 ### Run primitives
 
 `run` (and the in-cluster `worker run` it drives) hides three side effects by default; each has an opt-out so the step can be done explicitly instead:
 
-- `--template-id <id>` uses that server-catalog template as-is; without it the worker lists, adopts, or creates the golden OverlayBD template.
+- `--template-id <id>` uses that server-catalog template as-is, after checking that it exists and is `Succeeded` (skipped only when the server does not expose the catalog API); without it the worker lists, adopts, or creates the golden OverlayBD template.
 - `--no-leak-audit` skips the post-run leak audit; audit several runs together with `worker leak-audit baseline` before and `worker leak-audit check --baseline` after.
 - `--warmup <n>` controls the unmeasured warm-up sandbox creations per suite (default `2`, `0` disables).
 

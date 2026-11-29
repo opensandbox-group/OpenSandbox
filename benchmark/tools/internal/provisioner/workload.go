@@ -737,10 +737,10 @@ func deleteAllCRs(ctx context.Context, rc *resolvedClients, gvr schema.GroupVers
 	return nil
 }
 
-func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string) {
+func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string, warn warningSink) {
 	ignoreNotFound := func(err error, what string) {
 		if err != nil && !apierrors.IsNotFound(err) {
-			rc.logger.Warn("teardown resource deletion warning", "resource", what, "error", err)
+			warn("deleting %s: %v", what, err)
 		}
 	}
 

@@ -130,20 +130,24 @@ type TemplateCatalogClient interface {
 	DeleteTemplate(ctx context.Context, templateID string) error
 }
 
-// CommandRunner abstracts external CLI invocations (e.g. helm) for unit testing.
+// CommandRunner abstracts external CLI invocations (helm) and keeps stdout separate from
+// stderr so callers can parse a command's stdout even when it emits warnings.
 type CommandRunner interface {
-	Run(ctx context.Context, name string, args ...string) ([]byte, error)
+	Run(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
 }
 
 type execCommandRunner struct{}
 
-func (execCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+func (execCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
 	if err != nil {
-		return out, fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return stdout.Bytes(), stderr.Bytes(),
+			fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(stdout.String()+stderr.String()))
 	}
-	return out, nil
+	return stdout.Bytes(), stderr.Bytes(), nil
 }
 
 // PodExecer abstracts Kubernetes pods/exec commands so runtime probes can be unit tested.

@@ -15,6 +15,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,18 +117,33 @@ func (a *App) newProfileCmd() *cobra.Command {
 	var initName, initOut string
 	initCmd := &cobra.Command{
 		Use:   "init",
-		Short: "Write an embedded reference BenchmarkProfile YAML to stdout or a file",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			raw, err := profile.EmbeddedRaw(initName)
+		Short: "Write an embedded reference BenchmarkProfile YAML to stdout or a file (--json: the same profile with defaults applied, as JSON)",
+	}
+	initAsJSON := addJSONFlag(initCmd)
+	initCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		raw, err := profile.EmbeddedRaw(initName)
+		if err != nil {
+			return err
+		}
+		if *initAsJSON {
+			prof, err := profile.Parse(raw)
 			if err != nil {
 				return err
 			}
 			if initOut == "" || initOut == "-" {
-				_, err := cmd.OutOrStdout().Write(raw)
-				return err
+				return writeJSON(cmd.OutOrStdout(), prof)
 			}
-			return os.WriteFile(initOut, raw, 0o644)
-		},
+			data, err := json.MarshalIndent(prof, "", "  ")
+			if err != nil {
+				return fmt.Errorf("encode profile: %w", err)
+			}
+			return os.WriteFile(initOut, append(data, '\n'), 0o644)
+		}
+		if initOut == "" || initOut == "-" {
+			_, err := cmd.OutOrStdout().Write(raw)
+			return err
+		}
+		return os.WriteFile(initOut, raw, 0o644)
 	}
 	initCmd.Flags().StringVar(&initName, "name", profile.DefaultProfileName, "Embedded profile name")
 	initCmd.Flags().StringVarP(&initOut, "output", "o", "-", "Output path ('-' for stdout)")
