@@ -16,7 +16,6 @@ package cli
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/provisioner"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 )
 
@@ -120,20 +120,19 @@ func parseFastSandboxCommitFile(path string) string {
 	return ""
 }
 
-func renderPreflightSummary(w io.Writer, env *report.EnvironmentFingerprint, asJSON bool) error {
+func renderPreflightSummary(w io.Writer, res *provisioner.PreflightResult) {
+	if res == nil {
+		res = &provisioner.PreflightResult{}
+	}
+	env := res.Environment
 	if env == nil {
 		env = &report.EnvironmentFingerprint{}
 	}
-	if asJSON {
-		raw, err := json.MarshalIndent(env, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshal environment fingerprint: %w", err)
-		}
-		_, err = fmt.Fprintf(w, "%s\n", raw)
-		return err
+	if res.Passed {
+		fmt.Fprintln(w, "Preflight PASSED")
+	} else {
+		fmt.Fprintln(w, "Preflight FAILED")
 	}
-
-	fmt.Fprintf(w, "Preflight PASSED\n")
 	fmt.Fprintf(w, "  Kubernetes: %s  Arch: %s  PoolMode: %s\n",
 		emptyDash(env.KubernetesVersion), emptyDash(env.ClusterArch), emptyDash(env.PoolMode))
 	fmt.Fprintf(w, "  Nodes inspected: %d\n", len(env.Nodes))
@@ -164,7 +163,12 @@ func renderPreflightSummary(w io.Writer, env *report.EnvironmentFingerprint, asJ
 	default:
 		fmt.Fprintf(w, "  CPU homogeneity: HETEROGENEOUS (%d distinct CPU identities; cross-node checkpoint resume may fail)\n", len(cpuIdentities))
 	}
-	return nil
+	for _, warning := range res.Warnings {
+		fmt.Fprintf(w, "  Warning: %s\n", warning)
+	}
+	for _, fatal := range res.Fatal {
+		fmt.Fprintf(w, "  Failure: %s\n", fatal)
+	}
 }
 
 func renderLeakAuditSummary(w io.Writer, audit *report.LeakAudit) {

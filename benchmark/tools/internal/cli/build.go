@@ -15,14 +15,11 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -66,6 +63,7 @@ func (a *App) newBuildCmd() *cobra.Command {
 		baseValues       string
 		tolerationSpecs  []string
 		imagePullSecrets []string
+		asJSON           bool
 	)
 
 	cmd := &cobra.Command{
@@ -86,6 +84,10 @@ Prerequisites:
   - Local OpenSandbox (--opensandbox-dir) and/or fast-sandbox (--fast-sandbox-dir)
     source checkouts matching the selected --components.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
+				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
+			}
+
 			selected := splitCSV(componentsFlag)
 			plan, err := builder.ResolveComponents(selected, ociToolsImage)
 			if err != nil {
@@ -93,8 +95,6 @@ Prerequisites:
 			}
 
 			if listOnly {
-				tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-				fmt.Fprintln(tw, "COMPONENT\tREPO\tDOCKERFILE\tCONTEXT\tIMAGE")
 				previewReg := registry
 				if previewReg == "" {
 					previewReg = "<auto-from-secret>"
@@ -103,10 +103,20 @@ Prerequisites:
 				if previewTag == "" {
 					previewTag = "<bench-commit>"
 				}
+				rows := make([]buildPlanRow, 0, len(plan))
 				for _, c := range plan {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-						c.Name, c.Repo, c.Dockerfile, c.ContextDir,
-						builder.FullImageRef(previewReg, repoPrefix, c.Name, previewTag))
+					rows = append(rows, buildPlanRow{
+						Component: c.Name, Repo: string(c.Repo), Dockerfile: c.Dockerfile, ContextDir: c.ContextDir,
+						Image: builder.FullImageRef(previewReg, repoPrefix, c.Name, previewTag),
+					})
+				}
+				if asJSON {
+					return writeJSON(cmd.OutOrStdout(), rows)
+				}
+				tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+				fmt.Fprintln(tw, "COMPONENT\tREPO\tDOCKERFILE\tCONTEXT\tIMAGE")
+				for _, row := range rows {
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", row.Component, row.Repo, row.Dockerfile, row.ContextDir, row.Image)
 				}
 				return tw.Flush()
 			}
@@ -137,10 +147,6 @@ Prerequisites:
 			}
 			if needsFSB && strings.TrimSpace(fsbDir) == "" {
 				fsbDir = detectFastSandboxRepoDir(osbDir)
-			}
-
-			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
-				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
 			}
 
 			tolerations := make([]corev1.Toleration, 0, len(tolerationSpecs))
@@ -185,14 +191,8 @@ Prerequisites:
 				opts.ProgressWriter = cmd.ErrOrStderr()
 			}
 
-			parentCtx := cmd.Context()
-			if parentCtx == nil {
-				parentCtx = context.Background()
-			}
-			runCtx, stopSignals := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-			defer stopSignals()
-
-			manifest, runErr := bk.Run(runCtx, opts)
+			// main.go already cancels cmd.Context() on SIGINT/SIGTERM.
+			manifest, runErr := bk.Run(cmd.Context(), opts)
 			if manifest != nil && len(manifest.Images) > 0 && writeManifest != "" {
 				if err := writeBuildManifestFile(writeManifest, manifest); err != nil {
 					if runErr == nil {
@@ -239,6 +239,9 @@ Prerequisites:
 				}
 			}
 
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), manifest)
+			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
 			fmt.Fprintln(tw, "COMPONENT\tIMAGE\tDIGEST\tDURATION")
 			for _, img := range manifest.Images {
@@ -251,6 +254,7 @@ Prerequisites:
 			return tw.Flush()
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the build manifest (or plan with --list) as JSON on stdout")
 
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
 	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
@@ -284,6 +288,15 @@ Prerequisites:
 	cmd.Flags().StringArrayVar(&imagePullSecrets, "image-pull-secret", nil, "Repeatable imagePullSecrets name to emit in --write-values (defaults to --registry-secret for authenticated pushes)")
 
 	return cmd
+}
+
+// buildPlanRow is one entry of the `build --list` matrix.
+type buildPlanRow struct {
+	Component  string `json:"component"`
+	Repo       string `json:"repo"`
+	Dockerfile string `json:"dockerfile"`
+	ContextDir string `json:"context_dir"`
+	Image      string `json:"image"`
 }
 
 func readServerConfigTomlFromValues(valuesPath string) (string, error) {

@@ -91,7 +91,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 		if err != nil {
 			return nil, err
 		}
-		log.Infof("fast-sandbox mitmproxy: shared listener with installation-only subject receiver (fingerprint %s)", fp)
+		log.Infof("fast-sandbox mitmproxy: shared listener with subject revision receiver (fingerprint %s)", fp)
 		return m, nil
 	}
 

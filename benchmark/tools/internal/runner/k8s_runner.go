@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -687,72 +689,58 @@ func runnerSpecHash(prof *profile.BenchmarkProfile) string {
 }
 
 func (r *K8sRunner) waitForPodReady(ctx context.Context, ns, podName string) error {
-	timeout := r.ReadyTimeout
-	if timeout <= 0 {
-		timeout = 2 * time.Minute
-	}
-	interval := r.PollInterval
-	if interval <= 0 {
-		interval = 500 * time.Millisecond
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		pod, err := r.Clientset.CoreV1().Pods(ns).Get(waitCtx, podName, metav1.GetOptions{})
+	err := wait.PollUntilContextTimeout(ctx, r.pollInterval(), r.readyTimeout(), true, func(ctx context.Context) (bool, error) {
+		pod, err := r.Clientset.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("poll runner pod %s/%s: %w", ns, podName, err)
+			return false, fmt.Errorf("poll runner pod %s/%s: %w", ns, podName, err)
 		}
 		if pod.Status.Phase == corev1.PodRunning && isPodReady(pod) {
-			return nil
+			return true, nil
 		}
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-			return fmt.Errorf("runner pod %s/%s exited prematurely in phase %s", ns, podName, pod.Status.Phase)
+			return false, fmt.Errorf("runner pod %s/%s exited prematurely in phase %s", ns, podName, pod.Status.Phase)
 		}
-
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for runner pod %s/%s to become Ready: %w", ns, podName, waitCtx.Err())
-		case <-ticker.C:
-		}
+		return false, nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("timed out waiting for runner pod %s/%s to become Ready: %w", ns, podName, err)
 	}
+	return err
 }
 
 func (r *K8sRunner) waitForPodDeleted(ctx context.Context, ns, podName string) error {
-	timeout := r.DeleteTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	interval := r.PollInterval
-	if interval <= 0 {
-		interval = 500 * time.Millisecond
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		_, err := r.Clientset.CoreV1().Pods(ns).Get(waitCtx, podName, metav1.GetOptions{})
+	err := wait.PollUntilContextTimeout(ctx, r.pollInterval(), r.deleteTimeout(), true, func(ctx context.Context) (bool, error) {
+		_, err := r.Clientset.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			return true, nil
 		}
-		if err != nil {
-			return fmt.Errorf("wait for runner pod %s/%s deletion: %w", ns, podName, err)
-		}
-
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for runner pod %s/%s to terminate: %w", ns, podName, waitCtx.Err())
-		case <-ticker.C:
-		}
+		return false, err
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("timed out waiting for runner pod %s/%s to terminate: %w", ns, podName, err)
 	}
+	return err
+}
+
+func (r *K8sRunner) pollInterval() time.Duration {
+	if r.PollInterval > 0 {
+		return r.PollInterval
+	}
+	return 500 * time.Millisecond
+}
+
+func (r *K8sRunner) readyTimeout() time.Duration {
+	if r.ReadyTimeout > 0 {
+		return r.ReadyTimeout
+	}
+	return 2 * time.Minute
+}
+
+func (r *K8sRunner) deleteTimeout() time.Duration {
+	if r.DeleteTimeout > 0 {
+		return r.DeleteTimeout
+	}
+	return 30 * time.Second
 }
 
 func isPodReady(pod *corev1.Pod) bool {
