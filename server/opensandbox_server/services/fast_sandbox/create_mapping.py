@@ -308,6 +308,8 @@ def _runtime_init_input(
             raise UnsupportedFieldError("env", f"environment variable {key!r} is reserved by execd")
         if value is None:
             raise UnsupportedFieldError("env", f"null value for environment variable {key!r} is not supported")
+        if "\x00" in key or "\x00" in value:
+            raise UnsupportedFieldError("env", "environment variable keys and values must not contain NUL")
 
     # A new sandbox identity starts at generation 1; retries reuse the same input.
     init_input = {

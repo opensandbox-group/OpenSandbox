@@ -112,7 +112,7 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     help=(
         "JSON request file in the public CreateSandboxRequest wire format "
         "(camelCase keys: image/templateId/snapshotId, timeout in seconds, resourceLimits, "
-        "networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
+        "env, networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
         "--skip-health-check, --ready-timeout and -o still apply."
     ),
 )
@@ -123,7 +123,7 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     default=None,
     help="Sandbox lifetime (e.g. 10m, 1h), 'none' for manual cleanup, or omit to use defaults.timeout / SDK default TTL.",
 )
-@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable.")
+@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable. With --template, overrides env for new commands/sessions; does not restart the entrypoint.")
 @click.option("--metadata", "-m", "metadata_kv", multiple=True, type=KEY_VALUE, help="Metadata (KEY=VALUE). Repeatable.")
 @click.option("--extension", "extensions_kv", multiple=True, type=KEY_VALUE, help="Extension parameter (KEY=VALUE). Repeatable.")
 @click.option("--resource", "resources_kv", multiple=True, type=KEY_VALUE, help="Resource limit (e.g. cpu=1 memory=2Gi). Repeatable.")
@@ -245,8 +245,6 @@ def sandbox_create(
                 conflicts.append("--image")
             if image_auth_username or image_auth_password:
                 conflicts.append("--image-auth-username/--image-auth-password")
-            if envs:
-                conflicts.append("--env")
             if resources_kv:
                 conflicts.append("--resource")
             if entrypoint:
@@ -352,6 +350,8 @@ def sandbox_create(
             template_kwargs: dict = {}
             if ready_timeout is not None:
                 template_kwargs["ready_timeout"] = ready_timeout
+            if env is not None:
+                template_kwargs["env"] = env
             if metadata is not None:
                 template_kwargs["metadata"] = metadata
             if extensions is not None:
@@ -449,11 +449,10 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (metadata, extensions, networkPolicy and timeout stay allowed).
+# the server (env, metadata, extensions, networkPolicy and timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
-    "env",
     "entrypoint",
     "volumes",
     "platform",

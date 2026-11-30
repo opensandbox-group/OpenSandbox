@@ -560,7 +560,10 @@ def test_map_template_rejects_reserved_env_case_insensitively(key):
         _map_template(_template_request(env={key.lower(): "value"}))
 
 
-@pytest.mark.parametrize("env", [{"A": None}, {"": "x"}, {"A" * 257: "x"}, {"环" * 86: "x"}, {"\ud800": "x"}])
+@pytest.mark.parametrize("env", [
+    {"A": None}, {"": "x"}, {"A" * 257: "x"}, {"环" * 86: "x"}, {"\ud800": "x"},
+    {"A\x00B": "x"}, {"A": "private\x00value"},
+])
 def test_map_template_rejects_invalid_init_env(env):
     with pytest.raises(UnsupportedFieldError, match="env"):
         _map_template(_template_request(env=env))
@@ -851,6 +854,7 @@ def test_map_snapshot_rejects_authentication_downgrade():
 @pytest.mark.parametrize("env", [
     {"APP": None}, {"": "x"}, {"A" * 257: "x"}, {"环" * 86: "x"},
     {"\ud800": "x"}, {"execd_access_token": "forbidden"}, {"EXECD_RUNTIME_INIT": "1"},
+    {"A\x00B": "x"}, {"A": "private\x00value"},
 ])
 @pytest.mark.parametrize("inherited", [False, True])
 def test_map_snapshot_validates_merged_runtime_env(env, inherited):

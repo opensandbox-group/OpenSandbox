@@ -2577,6 +2577,29 @@ def test_snapshot_runtime_env_merge_and_identity_binding(
         assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER not in endpoint.json()["headers"]
 
 
+@pytest.mark.parametrize("source,inherited", [
+    ("template", False), ("full", False), ("rootfsOnly", False),
+    ("full", True), ("rootfsOnly", True),
+])
+@pytest.mark.parametrize("env", [{"A\x00B": "value"}, {"A": "private\x00value"}])
+def test_runtime_init_rejects_nul_env_before_fastpath(
+    http_fsb, fsb_restore, template_artifact, source, inherited, env,
+):
+    client, fake, _ = http_fsb
+    fake.pools[_DEFAULT_POOL] = _pool_cr(handlers=("egress", "runtime-init"))
+    body = template_artifact if source == "template" else fsb_restore(
+        mode=source, runtime_envs=env if inherited else {},
+    )
+    if not inherited:
+        body["env"] = env
+    response = client.post("/v1/sandboxes", json=body)
+    assert response.status_code == 400
+    assert "NUL" in response.text
+    assert "private" not in response.text
+    assert fake.last_create is None
+    assert fake.rootfs_request is None
+
+
 @pytest.mark.parametrize("rbac_fallback", [False, True])
 @pytest.mark.parametrize("source,reason", [
     (source, reason)
