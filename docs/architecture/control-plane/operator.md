@@ -44,6 +44,8 @@ If `poolRef` is empty, the controller can still auto-select a pool using configu
 
 Status separates sandbox health from task progress: `replicas` / `allocated` / `ready` and `phase` / `conditions` describe the runtime; `taskRunning` / `taskSucceed` / `taskFailed` / `taskPending` / `taskUnknown` counters plus `taskLastErrorMessage` describe tasks.
 
+When a `BatchSandbox` fails, the lifecycle API reports the active `PodFailed` condition's reason, such as `ContainerFailed`, `InitContainerFailed`, `PodFailed`, or `PodDisrupted`. `PodDisrupted` means Kubernetes reported `DisruptionTarget=True` on the failed Pod. `Evicted` alone does not imply disruption: a Pod that exceeds its own storage limit can also report `Evicted`. The message includes available container exit details, the sample Pod's reason, and the active disruption condition's reason. Clients should use `status.state == "Failed"` to detect failures in general; `FAILED` remains the fallback when there is no active `PodFailed` reason.
+
 ## Pool
 
 `Pool` holds pre-warmed pods so that allocation becomes a claim on existing capacity instead of a scheduling round-trip.

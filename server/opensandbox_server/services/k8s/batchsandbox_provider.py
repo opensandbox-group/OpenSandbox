@@ -988,13 +988,15 @@ class BatchSandboxProvider(WorkloadProvider):
         return False
 
     @staticmethod
-    def _first_true_condition_message(conditions: List[Dict[str, Any]], condition_types: List[str]) -> Optional[str]:
+    def _first_true_condition_text(
+        conditions: List[Dict[str, Any]], condition_types: List[str], field: str
+    ) -> Optional[str]:
         for condition_type in condition_types:
             for cond in conditions:
                 if cond.get("type") == condition_type and cond.get("status") == "True":
-                    message = cond.get("message")
-                    if isinstance(message, str) and message.strip():
-                        return message
+                    value = cond.get(field)
+                    if isinstance(value, str) and value.strip():
+                        return value
         return None
 
     @staticmethod
@@ -1304,10 +1306,16 @@ class BatchSandboxProvider(WorkloadProvider):
 
         # Phase is authoritative when set (Pausing/Paused/Resuming/Failed/Completed)
         phase = status.get("phase", "")
-        failed_message = self._first_true_condition_message(
-            status.get("conditions", []),
-            ["PodFailed", "ResumeFailed", "PauseFailed"],
-        )
+        conditions = status.get("conditions", [])
+        if phase == "Failed":
+            return {
+                "state": "Failed",
+                "reason": self._first_true_condition_text(conditions, ["PodFailed"], "reason") or "FAILED",
+                "message": self._first_true_condition_text(
+                    conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
+                ) or "Operation failed",
+                "last_transition_at": creation_timestamp,
+            }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
             "Succeed": ("RUNNING", "Sandbox is running"),
@@ -1315,7 +1323,6 @@ class BatchSandboxProvider(WorkloadProvider):
             "Pausing": ("PAUSING", "Pausing sandbox"),
             "Paused": ("PAUSED", "Sandbox is paused"),
             "Resuming": ("RESUMING", "Resuming sandbox"),
-            "Failed": ("FAILED", failed_message or "Operation failed"),
             "Completed": ("SANDBOX_COMPLETED", "Sandbox workload completed"),
         }
         # A failed task must not be reported as a healthy sandbox. Neither signal below can
@@ -1325,9 +1332,9 @@ class BatchSandboxProvider(WorkloadProvider):
         # ran is indistinguishable from a healthy one over the API.
         #
         # Lifecycle phases stay authoritative: Pausing/Paused/Resuming are driven by an
-        # explicit user operation, and Failed already reports itself with a better message.
+        # explicit user operation.
         task_failed = int(status.get("taskFailed") or 0)
-        if task_failed > 0 and phase not in ("Pausing", "Paused", "Resuming", "Failed"):
+        if task_failed > 0 and phase not in ("Pausing", "Paused", "Resuming"):
             return {
                 "state": "Failed",
                 "reason": "TASK_FAILED",
@@ -1362,11 +1369,11 @@ class BatchSandboxProvider(WorkloadProvider):
                 "last_transition_at": last_transition_at,
             }
 
-        conditions = status.get("conditions", [])
         if self._has_true_condition(conditions, "PoolAllocationPending"):
-            pool_capacity_message = self._first_true_condition_message(
+            pool_capacity_message = self._first_true_condition_text(
                 conditions,
                 ["PoolAllocationPending"],
+                "message",
             ) or "Pool capacity is currently unavailable"
             return {
                 "state": "Pending",
