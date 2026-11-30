@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -68,8 +69,9 @@ func TestLifecycleListPagination(t *testing.T) {
 					})
 					err := endpoint.list(client, tc.page, tc.pageSize)
 					if tc.errField != "" {
-						if err == nil || !strings.Contains(err.Error(), tc.errField+" must ") {
-							t.Errorf("error = %v, want validation error for %s", err, tc.errField)
+						var invalid *InvalidArgumentError
+						if !errors.As(err, &invalid) || invalid.Field != tc.errField {
+							t.Errorf("error = %v, want InvalidArgumentError for %s", err, tc.errField)
 						}
 						select {
 						case request := <-requests:
