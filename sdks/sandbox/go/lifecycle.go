@@ -60,10 +60,10 @@ type ListOptions struct {
 
 func setListPagination(params url.Values, page, pageSize int) error {
 	if page < 0 {
-		return fmt.Errorf("opensandbox: page must be non-negative, got %d", page)
+		return &InvalidArgumentError{Field: "page", Message: "must not be negative"}
 	}
 	if pageSize < 0 {
-		return fmt.Errorf("opensandbox: pageSize must be non-negative, got %d", pageSize)
+		return &InvalidArgumentError{Field: "pageSize", Message: "must not be negative"}
 	}
 	if page > 0 {
 		params.Set("page", strconv.Itoa(page))
