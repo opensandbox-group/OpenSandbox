@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,6 +90,101 @@ func TestRunCommandForegroundNullExitCodeDrainsTrailingOutput(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, frames, got)
+		})
+	}
+}
+
+func TestRunCommandForegroundTruncatedTerminalPreservesReadError(t *testing.T) {
+	const stdoutFrame = `{"type":"stdout","text":"kept"}`
+	terminals := []struct {
+		name  string
+		event string
+		data  string
+	}{
+		{
+			name:  "execution_complete",
+			event: "execution_complete",
+			data:  `{"type":"execution_complete","exit_code":0}`,
+		},
+		{
+			name:  "error",
+			event: "error",
+			data:  `{"type":"error","error":{"ename":"CommandExecError","evalue":"7","exit_code":7}}`,
+		},
+	}
+
+	for _, terminal := range terminals {
+		for _, ending := range []struct{ name, value string }{{"LF", "\n"}, {"CRLF", "\r\n"}, {"CR", "\r"}} {
+			for _, terminatedLine := range []bool{false, true} {
+				lineState := "unterminated-line"
+				if terminatedLine {
+					lineState = "terminated-line"
+				}
+				t.Run(terminal.name+"/"+ending.name+"/"+lineState, func(t *testing.T) {
+					payload := strings.Join([]string{
+						"event: stdout",
+						"data: " + stdoutFrame,
+						"",
+						"event: " + terminal.event,
+						"data: " + terminal.data,
+					}, ending.value)
+					if terminatedLine {
+						payload += ending.value
+					}
+					body := &sseLineEndingBody{Reader: io.MultiReader(
+						strings.NewReader(payload),
+						sseLineEndingReadFunc(func([]byte) (int, error) {
+							return 0, io.ErrUnexpectedEOF
+						}),
+					)}
+					client := NewExecdClient("https://example.com", "tok", WithHTTPClient(&http.Client{
+						Transport: sseLineEndingTransport{body: body},
+					}))
+
+					var got []string
+					err := client.RunCommand(context.Background(), RunCommandRequest{Command: "echo kept"}, func(event StreamEvent) error {
+						got = append(got, event.Data)
+						return nil
+					})
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					require.Equal(t, []string{stdoutFrame}, got)
+					require.True(t, body.closed, "stream response must be closed")
+				})
+			}
+		}
+
+		t.Run(terminal.name+"/truncated-http-sse", func(t *testing.T) {
+			payload := "data: " + stdoutFrame + "\n\ndata: " + terminal.data + "\n"
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Length", fmt.Sprint(len(payload)+10))
+				_, _ = io.WriteString(w, payload)
+			})
+			var got []string
+			err := client.RunCommand(context.Background(), RunCommandRequest{Command: "echo kept"}, func(event StreamEvent) error {
+				got = append(got, event.Data)
+				return nil
+			})
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, []string{stdoutFrame}, got)
+		})
+
+		t.Run(terminal.name+"/truncated-http-raw-json", func(t *testing.T) {
+			payload := stdoutFrame + "\n\n" + terminal.data
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Content-Length", fmt.Sprint(len(payload)+10))
+				_, _ = io.WriteString(w, payload)
+			})
+			var got []string
+			err := client.RunCommand(context.Background(), RunCommandRequest{Command: "echo kept"}, func(event StreamEvent) error {
+				got = append(got, event.Data)
+				return nil
+			})
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, []string{stdoutFrame}, got)
 		})
 	}
 }
