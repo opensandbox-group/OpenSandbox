@@ -27,7 +27,8 @@
 //
 // With persistence enabled (OSEP-0022 stage 2) every write runs the commit
 // protocol — persist → apply → ack — so the ack means durable AND applied
-// (see fastsandbox_vault_persist.go).
+// (see fastsandbox_vault_persist.go). Credential-bound mode also waits for the
+// proxy to confirm installation before replying with success.
 package main
 
 import (
@@ -60,6 +61,13 @@ func validVaultSubjectID(uid string) bool {
 
 // handleVaultRelay serves /vault/{sandboxUid} for all four relay verbs.
 func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *http.Request) {
+	var respond func()
+	// In v2 compatibility mode release the owner stripe before waiting for IPC.
+	defer func() {
+		if respond != nil {
+			respond()
+		}
+	}()
 	prefix := constants.VaultRelayPathPrefix
 	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
 		prefix = constants.ActionsV2VaultRelayPathPrefix
@@ -98,7 +106,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 		}
 		writeJSON(w, http.StatusOK, full)
 	case http.MethodPost, http.MethodPut, http.MethodDelete:
-		s.handleVaultRelayWrite(w, r, subj)
+		respond = s.handleVaultRelayWrite(w, r, subj)
 	default:
 		w.Header().Set("Allow", "GET, POST, PUT, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -120,7 +128,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 // persist → apply → ack, so acked ⇒ durable and applied. Persistence
 // failures answer only the retryable classification (500, or 503 while
 // latched); detailed I/O errors stay in the log — they carry host paths.
-func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) {
+func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) func() {
 	var (
 		createReq  credentialvault.CreateRequest
 		replaceReq credentialvault.ReplaceRequest
@@ -129,12 +137,12 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 	case http.MethodPost:
 		if err := credentialvault.ReadJSON(r, &createReq); err != nil {
 			http.Error(w, "invalid credential vault request: "+err.Error(), http.StatusBadRequest)
-			return
+			return nil
 		}
 	case http.MethodPut:
 		if err := credentialvault.ReadJSON(r, &replaceReq); err != nil {
 			http.Error(w, "invalid credential vault replace request: "+err.Error(), http.StatusBadRequest)
-			return
+			return nil
 		}
 	case http.MethodDelete:
 		// No body.
@@ -144,13 +152,13 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 
 	if s.subjectRebindingNow(subj) {
 		http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	// Capture the request identity before either serialization lock. A queued
 	// headerless write must not adopt a successor published while it waits.
 	fence, registered := s.reg.Fence(subj)
 	// Capture a response while committing; no network output holds s.mu.
-	respond := func() func() {
+	return func() func() {
 		if s.subjectRebinding(subj) {
 			return func() { http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable) }
 		}
@@ -232,9 +240,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			if commitErr != nil {
 				return func() { writeVaultRelayError(w, commitErr) }
 			}
-			s.recordSubjectSnapshotLocked(subj, fence)
 			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-			return func() { writeVaultRelayWriteResponse(w, r, state, created) }
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
 
 		// Persistence enabled: encode the candidate — stamped with the owning
@@ -255,6 +262,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
 		}
+		var state credentialvault.State
 		err = s.persistVaultCandidateLocked(
 			subj,
 			func(fs vaultFileStore) (policy.FileMutationState, error) {
@@ -264,7 +272,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return fs.SaveRaw(payload)
 			},
 			func() error {
-				_, commitErr := store.CommitCandidate(candidate)
+				var commitErr error
+				state, commitErr = store.CommitCandidate(candidate)
 				return commitErr
 			},
 		)
@@ -278,20 +287,31 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			}
 			return func() { http.Error(w, "vault persistence failure", status) }
 		}
-		s.recordSubjectSnapshotLocked(subj, fence)
 		if r.Method == http.MethodDelete {
 			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
-			return func() { w.WriteHeader(http.StatusNoContent) }
-		}
-		state, err := store.Sanitized()
-		if err != nil {
-			log.Errorf("subject %s: vault sanitized read failed: %v", subj, err)
-			return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
 		}
 		logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-		return func() { writeVaultRelayWriteResponse(w, r, state, created) }
+		return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 	}()
-	respond()
+}
+
+// Capture the exact install while publishing the local mutation. Only the
+// response callback waits, after releasing the commit locks.
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+	d := s.subjectDrain
+	if d == nil || !d.tlsAdmission {
+		s.recordSubjectSnapshotLocked(subj, fence)
+		return success
+	}
+	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
+	return func() {
+		if s.awaitVaultWriteACK(r.Context(), intent) {
+			success()
+			return
+		}
+		http.Error(w, "Vault write: proxy installation not confirmed", http.StatusServiceUnavailable)
+	}
 }
 
 // writeVaultRelayWriteResponse maps the committed mutation onto the relay

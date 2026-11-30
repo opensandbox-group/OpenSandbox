@@ -321,18 +321,17 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		return
 	}
 	subj := subject.FromSandboxUID(uid)
-	gate := s.ownerLock(subj)
-	gate.RLock()
-	defer gate.RUnlock()
-	record := s.readWriterOwner(w, r, uid, nil)
-	if record == nil {
-		return
-	}
-	if record.VaultContract == nil {
-		http.Error(w, "Vault writer not selected", 404)
-		return
-	}
 	respond := func() func() {
+		gate := s.ownerLock(subj)
+		gate.RLock()
+		defer gate.RUnlock()
+		record := s.readWriterOwner(w, r, uid, nil)
+		if record == nil {
+			return nil // readWriterOwner already sent the error
+		}
+		if record.VaultContract == nil {
+			return func() { http.Error(w, "Vault writer not selected", 404) }
+		}
 		s.policyCommitMu.Lock()
 		defer s.policyCommitMu.Unlock()
 		pol := s.vaultValidationPolicy(subj)
@@ -417,7 +416,6 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		if err != nil {
 			return func() { http.Error(w, "Vault persistence not confirmed", 503) }
 		}
-		s.recordSubjectSnapshotLocked(subj, entry.fence)
 		logVaultCommitted(subj, vaultMutationAction(r.Method, candidate.Created()), state, vf.StateRevision)
 		status := http.StatusNoContent
 		if r.Method == http.MethodPost || r.Method == http.MethodPut && candidate.Created() {
@@ -425,15 +423,17 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		} else if r.Method == http.MethodPut {
 			status = http.StatusOK
 		}
-		return func() {
+		return s.vaultWriteResponseLocked(w, r, subj, entry.fence, func() {
 			if status == http.StatusNoContent {
 				w.WriteHeader(status)
 			} else {
 				writeJSON(w, status, state)
 			}
-		}
+		})
 	}()
-	respond()
+	if respond != nil {
+		respond()
+	}
 }
 
 // Called under the exclusive owner stripe after durable phase=retiring.
