@@ -49,7 +49,7 @@ elif [ "$COMPONENT" == "image-committer" ]; then
     IMAGE_NAME="image-committer"
     BUILD_ARG=""
     DOCKERFILE="Dockerfile.image-committer"
-    for name in NERDCTL_VERSION NERDCTL_DOWNLOAD_BASE; do
+    for name in NERDCTL_VERSION NERDCTL_DOWNLOAD_BASE NERDCTL_SHA256_AMD64 NERDCTL_SHA256_ARM64; do
         build_arg_if_set "${name}"
     done
 else

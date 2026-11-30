@@ -17,6 +17,9 @@ ARG APT_MIRROR=mirrors.aliyun.com
 # Debian does not package nerdctl; pinned to the version alpine:3.19 shipped.
 ARG NERDCTL_VERSION=1.7.6
 ARG NERDCTL_DOWNLOAD_BASE=https://github.com/containerd/nerdctl/releases/download
+# From the signed SHA256SUMS of the v1.7.6 release.
+ARG NERDCTL_SHA256_AMD64=0326d6a42dbec5c104ed9d7aa8cbc62727433dbe000cf21cc29d06b22507e0f0
+ARG NERDCTL_SHA256_ARM64=4fa0a6e936c7a9cb9bb81e784fddaa593cb00afb48b08842e3f0503748c21348
 
 FROM golang:1.26.11-alpine AS builder
 
@@ -45,6 +48,8 @@ FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS nerdctl
 ARG APT_MIRROR
 ARG NERDCTL_VERSION
 ARG NERDCTL_DOWNLOAD_BASE
+ARG NERDCTL_SHA256_AMD64
+ARG NERDCTL_SHA256_ARM64
 ARG TARGETARCH
 RUN if [ -n "${APT_MIRROR}" ]; then \
         sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
@@ -57,6 +62,11 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL --retry 3 -o /tmp/nerdctl.tar.gz \
         "${NERDCTL_DOWNLOAD_BASE}/v${NERDCTL_VERSION}/nerdctl-${NERDCTL_VERSION}-linux-${TARGETARCH}.tar.gz" \
+    && case "${TARGETARCH}" in \
+        amd64) echo "${NERDCTL_SHA256_AMD64}  /tmp/nerdctl.tar.gz" | sha256sum -c - ;; \
+        arm64) echo "${NERDCTL_SHA256_ARM64}  /tmp/nerdctl.tar.gz" | sha256sum -c - ;; \
+        *) echo "unsupported TARGETARCH for nerdctl: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
     && tar -xzf /tmp/nerdctl.tar.gz -C /tmp nerdctl \
     && install -m 0755 /tmp/nerdctl /usr/local/bin/nerdctl
 
