@@ -217,6 +217,12 @@ class HelmOptionsTests(unittest.TestCase):
         )
 
     def test_reject_invalid_extra_files(self) -> None:
+        for files in ("file", True, 42, [], ["file"]):
+            with self.subTest(files=files):
+                result = render(CHARTS / "server", {"extraFiles": files})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("extraFiles: expected a mapping", result.stderr)
+
         for name in (
             "config.toml",
             "",

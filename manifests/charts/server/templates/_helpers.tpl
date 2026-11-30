@@ -91,6 +91,9 @@ Image pull policy
 
 {{/* Validate file names for both ConfigMap keys and subPath mounts. */}}
 {{- define "opensandbox-server.extraFiles.validate" -}}
+{{- if and (hasKey .Values "extraFiles") (not (kindIs "map" .Values.extraFiles)) -}}
+{{- fail "extraFiles: expected a mapping of file names to string content" -}}
+{{- end -}}
 {{- $serverFastpath := .Values.server.fastpath | default dict -}}
 {{- range $name, $content := .Values.extraFiles -}}
 {{- if or (eq $name "config.toml") (eq $name ".") (hasPrefix ".." $name) (gt (len $name) 253) (not (regexMatch "^[a-zA-Z0-9._-]+$" $name)) -}}
