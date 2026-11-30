@@ -38,6 +38,9 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	if hooks.NodeIsolator != nil {
 		rootfsOpts = append(rootfsOpts, WithRootfsNodeIsolator(hooks.NodeIsolator.IsolateNodeFastlets))
 	}
+	if hooks.CacheEvictor != nil {
+		rootfsOpts = append(rootfsOpts, WithRootfsCacheEvictor(hooks.CacheEvictor.EvictOverlayBDCaches))
+	}
 	reg.MustRegister(NewRootfsOnlyRestoreSuite(rootfsOpts...))
 
 	var wakeOpts []WakeStormOption
@@ -55,6 +58,13 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	}
 	reg.MustRegister(NewHighDensitySoakSuite(soakOpts...))
 	reg.MustRegister(NewDensityRampSuite())
+	reg.MustRegister(NewDataplaneMicrobenchSuite(lifecycleOpts...))
+
+	var noisyOpts []NoisyNeighborOption
+	if hooks.CacheEvictor != nil || hooks.NodeIsolator != nil || hooks.NodeResolver != nil || hooks.MetricsSnapshotter != nil || hooks.TemplateID != "" {
+		noisyOpts = append(noisyOpts, WithNoisyNeighborHooks(hooks))
+	}
+	reg.MustRegister(NewNoisyNeighborSuite(noisyOpts...))
 
 	return reg
 }

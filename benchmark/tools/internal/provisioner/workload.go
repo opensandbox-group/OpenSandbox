@@ -16,11 +16,14 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,96 +36,59 @@ import (
 
 const leakAuditContainerName = "audit"
 
-// Up provisions the full Phase 1 fast-sandbox OverlayBD benchmark stack:
-// namespaces + Runner RBAC, optional host preparation, ephemeral HTTP registry,
-// conditional Redis, OpenSandbox + fast-sandbox Helm chart (tracing disabled),
-// readiness checks, golden OverlayBD SandboxTemplate, and ResourceAware SandboxPool.
-func (p *OverlayBDProvisioner) Up(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) error {
-	if prof == nil {
-		return fmt.Errorf("benchmark profile must not be nil")
-	}
-	if err := prof.Validate(); err != nil {
-		return fmt.Errorf("invalid benchmark profile: %w", err)
-	}
+var errTemplateEndpointUnsupported = errors.New("opensandbox-server does not expose /v1/templates")
 
-	rc, err := p.resolveClients(opts)
+func (p *OverlayBDProvisioner) ensureControllerNetworkCIDR(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS string) error {
+	if rc == nil || rc.kube == nil || prof == nil {
+		return nil
+	}
+	cidr := strings.TrimSpace(prof.Stack.FastSandbox.Pool.NetworkCIDR)
+	if cidr == "" {
+		cidr = profile.DefaultPoolNetworkCIDR
+	}
+	dep, err := rc.kube.AppsV1().Deployments(systemNS).Get(ctx, "fast-sandbox-controller", metav1.GetOptions{})
 	if err != nil {
-		return err
+		return fmt.Errorf("get Deployment %s/fast-sandbox-controller for FAST_SANDBOX_NETWORK_CIDR: %w", systemNS, err)
 	}
-
-	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
-
-	// 1. Namespaces & Runner Pod RBAC.
-	for _, ns := range uniqueStrings(systemNS, resourceNS, benchNS) {
-		if err := ensureNamespace(ctx, rc.kube, ns); err != nil {
-			return err
+	if len(dep.Spec.Template.Spec.Containers) == 0 {
+		return fmt.Errorf("Deployment %s/fast-sandbox-controller has no containers", systemNS)
+	}
+	c := &dep.Spec.Template.Spec.Containers[0]
+	updated := false
+	for i := range c.Env {
+		if c.Env[i].Name == "FAST_SANDBOX_NETWORK_CIDR" {
+			if c.Env[i].Value == cidr {
+				return nil
+			}
+			c.Env[i].Value = cidr
+			updated = true
+			break
 		}
 	}
-	if err := p.ensureRunnerRBAC(ctx, rc.kube, benchNS); err != nil {
-		return err
+	if !updated {
+		c.Env = append(c.Env, corev1.EnvVar{
+			Name:  "FAST_SANDBOX_NETWORK_CIDR",
+			Value: cidr,
+		})
 	}
-	if err := p.ensureFastSandboxLoggingConfig(ctx, rc.kube, systemNS, resourceNS); err != nil {
-		return err
+	if _, err := rc.kube.AppsV1().Deployments(systemNS).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("set FAST_SANDBOX_NETWORK_CIDR=%s on %s/fast-sandbox-controller: %w", cidr, systemNS, err)
 	}
-	if err := p.ensureSecureAccessSecret(ctx, rc.kube, systemNS); err != nil {
-		return err
-	}
-
-	// 2. Opt-in host node preparation.
-	if opts.PrepareNodes || prof.Environment.PrepareNodes {
-		if err := p.prepareNodes(ctx, rc, prof, benchNS); err != nil {
-			return err
-		}
-	}
-
-	// 3. Supporting infrastructure in benchNamespace and optional in-cluster OTel stack.
-	if prof.Environment.Registry.EphemeralInCluster {
-		if err := p.deployEphemeralRegistry(ctx, rc, prof, systemNS, resourceNS, benchNS); err != nil {
-			return err
-		}
-	} else {
-		if err := p.ensureAgentRegistrySecretIfMissing(ctx, rc.kube, systemNS); err != nil {
-			return err
-		}
-	}
-	if err := p.ensureFastSandboxRegistryConfig(ctx, rc.kube, prof, resourceNS, benchNS); err != nil {
-		return err
-	}
-	if prof.Environment.Redis.Enabled {
-		if err := p.deployRedis(ctx, rc, prof, benchNS); err != nil {
-			return err
-		}
-	}
-	if prof.Environment.Tracing.InCluster {
-		if err := p.deployOTelStack(ctx, rc, prof); err != nil {
-			return err
-		}
-	}
-
-	// 4. Stage Firecracker direct-boot kernel (required for FSEP-0001 RootfsOnly
-	// snapshot restore), then install OpenSandbox + fast-sandbox Helm stack.
-	if err := p.ensureFirecrackerKernel(ctx, rc, prof, benchNS); err != nil {
-		return err
-	}
-	if err := p.installHelmStack(ctx, rc, prof, opts, systemNS); err != nil {
-		return err
-	}
-	if err := p.waitForStackReady(ctx, rc, prof, systemNS); err != nil {
-		return err
-	}
-
-	// 5. Golden OverlayBD SandboxTemplate and ResourceAware SandboxPool.
-	if err := p.ensureGoldenTemplate(ctx, rc, prof, resourceNS, benchNS); err != nil {
-		return err
-	}
-	if err := p.ensureResourceAwarePool(ctx, rc, prof, resourceNS); err != nil {
-		return err
-	}
-
 	return nil
 }
 
-func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, resourceNS, benchNS string) error {
+func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string) error {
+	if tplClient := rc.templateCatalogClient(systemNS); tplClient != nil {
+		err := p.ensureGoldenTemplateViaServer(ctx, rc, tplClient, prof, benchNS)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, errTemplateEndpointUnsupported) {
+			return err
+		}
+		rc.logger.Info("opensandbox-server does not expose /v1/templates; falling back to direct SandboxTemplate CR")
+	}
+
 	if rc.dyn == nil {
 		return fmt.Errorf("dynamic client is required to manage SandboxTemplate CRs")
 	}
@@ -132,36 +98,224 @@ func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *res
 	if err := upsertUnstructured(ctx, res, tmpl); err != nil {
 		return fmt.Errorf("apply SandboxTemplate %s/%s: %w", resourceNS, defaultTemplateName, err)
 	}
+	return p.waitForSandboxTemplateReady(ctx, rc, res, resourceNS, defaultTemplateName)
+}
 
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
+func isUnsupportedTemplateAPIError(err error) bool {
+	var apiErr *opensandbox.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
 
-	for {
-		obj, err := res.Get(waitCtx, defaultTemplateName, metav1.GetOptions{})
+func (p *OverlayBDProvisioner) ensureGoldenTemplateViaServer(
+	ctx context.Context,
+	rc *resolvedClients,
+	tplClient TemplateCatalogClient,
+	prof *profile.BenchmarkProfile,
+	benchNS string,
+) error {
+	listResp, err := p.listServerTemplatesWithRetry(ctx, rc, tplClient)
+	if err != nil {
+		if isUnsupportedTemplateAPIError(err) {
+			return errTemplateEndpointUnsupported
+		}
+		return fmt.Errorf("list server templates: %w", err)
+	}
+
+	if existing := pickMatchingCatalogTemplate(listResp.Items, prof.Stack.Template.BaseImage); existing != nil {
+		switch existing.Status.Phase {
+		case opensandbox.TemplatePhaseSucceeded:
+			if !strings.HasPrefix(existing.Status.ManifestRef, "oci://") {
+				return fmt.Errorf("server template %q succeeded with non-OCI manifestRef %q (expected oci:// prefix)", existing.TemplateID, existing.Status.ManifestRef)
+			}
+			rc.logger.Info("reusing existing Succeeded golden OverlayBD template from server catalog",
+				"templateId", existing.TemplateID, "manifestRef", existing.Status.ManifestRef)
+			return nil
+		case opensandbox.TemplatePhasePending, opensandbox.TemplatePhaseBuilding:
+			rc.logger.Info("waiting for in-flight golden OverlayBD template in server catalog",
+				"templateId", existing.TemplateID, "phase", existing.Status.Phase)
+			return p.waitForServerTemplateReady(ctx, rc, tplClient, existing.TemplateID)
+		}
+	}
+
+	tpl := prof.Stack.Template
+	vcpus := tpl.VCPUs
+	if vcpus <= 0 {
+		vcpus = 1
+	}
+	memMiB := tpl.MemoryMiB
+	if memMiB <= 0 {
+		memMiB = 2048
+	}
+	diskGiB := tpl.DiskGiB
+	if diskGiB <= 0 {
+		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+	}
+	if diskGiB <= 0 {
+		diskGiB = 2
+	}
+	publishTarget := strings.TrimSpace(tpl.Publish)
+	if publishTarget == "" {
+		publishTarget = fmt.Sprintf("oci://%s/opensandbox/templates", ephemeralRegistryHost(benchNS))
+	}
+
+	req := opensandbox.CreateTemplateRequest{
+		Image:   tpl.BaseImage,
+		Publish: publishTarget,
+		Format:  opensandbox.TemplateFormatOverlayBD,
+		ResourceLimits: opensandbox.ResourceLimits{
+			"cpu":    strconv.Itoa(vcpus),
+			"memory": fmt.Sprintf("%dMi", memMiB),
+			"disk":   fmt.Sprintf("%dGi", diskGiB),
+		},
+		Metadata: map[string]string{
+			managedByLabelKey:     managedByLabelValue,
+			goldenTemplateRoleKey: goldenTemplateRoleValue,
+		},
+	}
+
+	rc.logger.Info("creating golden OverlayBD template via opensandbox-server /v1/templates",
+		"image", req.Image, "publish", req.Publish)
+	created, err := tplClient.CreateTemplate(ctx, req)
+	if err != nil {
+		if isUnsupportedTemplateAPIError(err) {
+			return errTemplateEndpointUnsupported
+		}
+		return fmt.Errorf("create server template: %w", err)
+	}
+	if created.Status.Phase == opensandbox.TemplatePhaseSucceeded {
+		if !strings.HasPrefix(created.Status.ManifestRef, "oci://") {
+			return fmt.Errorf("server template %q succeeded with non-OCI manifestRef %q (expected oci:// prefix)", created.TemplateID, created.Status.ManifestRef)
+		}
+		rc.logger.Info("golden OverlayBD template ready in server catalog",
+			"templateId", created.TemplateID, "manifestRef", created.Status.ManifestRef)
+		return nil
+	}
+	return p.waitForServerTemplateReady(ctx, rc, tplClient, created.TemplateID)
+}
+
+func (p *OverlayBDProvisioner) listServerTemplatesWithRetry(
+	ctx context.Context,
+	rc *resolvedClients,
+	tplClient TemplateCatalogClient,
+) (*opensandbox.ListTemplatesResponse, error) {
+	var resp *opensandbox.ListTemplatesResponse
+	err := p.pollUntil(ctx, rc, p.readyTimeout(), "server template catalog", func(ctx context.Context) (bool, error) {
+		got, err := tplClient.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
 		if err != nil {
-			return fmt.Errorf("poll SandboxTemplate %s/%s: %w", resourceNS, defaultTemplateName, err)
+			return false, err
+		}
+		resp = got
+		return true, nil
+	})
+	return resp, err
+}
+
+func (p *OverlayBDProvisioner) waitForServerTemplateReady(
+	ctx context.Context,
+	rc *resolvedClients,
+	tplClient TemplateCatalogClient,
+	templateID string,
+) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("server template %q to succeed", templateID), func(ctx context.Context) (bool, error) {
+		info, err := tplClient.GetTemplate(ctx, templateID)
+		if err != nil {
+			return false, fmt.Errorf("poll server template %q: %w", templateID, err)
+		}
+		switch info.Status.Phase {
+		case opensandbox.TemplatePhaseSucceeded:
+			if !strings.HasPrefix(info.Status.ManifestRef, "oci://") {
+				return false, fmt.Errorf("server template %q succeeded with non-OCI manifestRef %q (expected oci:// prefix)", templateID, info.Status.ManifestRef)
+			}
+			rc.logger.Info("golden OverlayBD template ready in server catalog",
+				"templateId", templateID, "manifestRef", info.Status.ManifestRef)
+			return true, nil
+		case opensandbox.TemplatePhaseFailed:
+			return false, fmt.Errorf("server template %q build failed: %s", templateID, info.Status.Message)
+		}
+		return false, nil
+	})
+}
+
+// pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage.
+// Preference order: Succeeded golden -> Succeeded bench-managed -> Succeeded matching image ->
+// Pending/Building golden -> Pending/Building bench-managed -> Pending/Building matching image.
+func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage string) *opensandbox.TemplateInfo {
+	var best *opensandbox.TemplateInfo
+	bestRank := 0
+	for i := range items {
+		tpl := &items[i]
+		if tpl.TemplateID == "" || tpl.Format != opensandbox.TemplateFormatOverlayBD {
+			continue
+		}
+		if baseImage != "" && tpl.Image != baseImage {
+			continue
+		}
+		isGolden := tpl.Metadata[goldenTemplateRoleKey] == goldenTemplateRoleValue
+		isBench := tpl.Metadata[managedByLabelKey] == managedByLabelValue
+		var rank int
+		switch tpl.Status.Phase {
+		case opensandbox.TemplatePhaseSucceeded:
+			switch {
+			case isGolden:
+				rank = 6
+			case isBench:
+				rank = 5
+			default:
+				rank = 4
+			}
+		case opensandbox.TemplatePhasePending, opensandbox.TemplatePhaseBuilding:
+			switch {
+			case isGolden:
+				rank = 3
+			case isBench:
+				rank = 2
+			default:
+				rank = 1
+			}
+		default:
+			continue
+		}
+		if rank > bestRank {
+			bestRank = rank
+			best = tpl
+		}
+	}
+	return best
+}
+
+func (p *OverlayBDProvisioner) waitForSandboxTemplateReady(
+	ctx context.Context,
+	rc *resolvedClients,
+	res unstructuredClient,
+	resourceNS, templateName string,
+) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("SandboxTemplate %s/%s to succeed", resourceNS, templateName), func(ctx context.Context) (bool, error) {
+		obj, err := res.Get(ctx, templateName, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("poll SandboxTemplate %s/%s: %w", resourceNS, templateName, err)
 		}
 		phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
 		manifestRef, _, _ := unstructured.NestedString(obj.Object, "status", "manifestRef")
 		switch phase {
 		case "Succeeded":
 			if !strings.HasPrefix(manifestRef, "oci://") {
-				return fmt.Errorf("SandboxTemplate %s/%s succeeded with non-OCI manifestRef %q (expected oci:// prefix)", resourceNS, defaultTemplateName, manifestRef)
+				return false, fmt.Errorf("SandboxTemplate %s/%s succeeded with non-OCI manifestRef %q (expected oci:// prefix)", resourceNS, templateName, manifestRef)
 			}
-			rc.logger.Info("golden OverlayBD SandboxTemplate ready", "template", defaultTemplateName, "manifestRef", manifestRef)
-			return nil
+			rc.logger.Info("golden OverlayBD SandboxTemplate ready", "template", templateName, "manifestRef", manifestRef)
+			return true, nil
 		case "Failed":
-			return fmt.Errorf("SandboxTemplate %s/%s build failed", resourceNS, defaultTemplateName)
+			return false, fmt.Errorf("SandboxTemplate %s/%s build failed", resourceNS, templateName)
 		}
-
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for SandboxTemplate %s/%s to succeed: %w", resourceNS, defaultTemplateName, waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+		return false, nil
+	})
 }
 
 func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS string) *unstructured.Unstructured {
@@ -221,7 +375,8 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 				"name":      defaultTemplateName,
 				"namespace": resourceNS,
 				"labels": map[string]any{
-					managedByLabelKey: managedByLabelValue,
+					managedByLabelKey:     managedByLabelValue,
+					goldenTemplateRoleKey: goldenTemplateRoleValue,
 				},
 			},
 			"spec": spec,
@@ -229,56 +384,53 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 	}
 }
 
-func (p *OverlayBDProvisioner) ensureResourceAwarePool(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, resourceNS string) error {
+func (p *OverlayBDProvisioner) ensureResourceAwarePool(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, resourceNS string, extraPullSecrets []string) error {
 	if rc.dyn == nil {
 		return fmt.Errorf("dynamic client is required to manage SandboxPool CRs")
 	}
 
-	poolCR := buildResourceAwarePoolCR(prof, resourceNS)
+	poolCR := buildResourceAwarePoolCRWithPullSecrets(prof, resourceNS, extraPullSecrets)
 	res := rc.dyn.Resource(sandboxPoolGVR).Namespace(resourceNS)
 	if err := upsertUnstructured(ctx, res, poolCR); err != nil {
 		return fmt.Errorf("apply SandboxPool %s/%s: %w", resourceNS, defaultPoolName, err)
 	}
 
-	minFastlets := prof.Stack.FastSandbox.Pool.MinFastlets
-	egressEnabled := prof.Stack.FastSandbox.Pool.EgressEnabled
+	return p.waitForSandboxPoolReady(ctx, rc, resourceNS, prof.Stack.FastSandbox.Pool.MinFastlets, prof.Stack.FastSandbox.Pool.EgressEnabled)
+}
 
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
-	for {
-		pods, err := rc.kube.CoreV1().Pods(resourceNS).List(waitCtx, metav1.ListOptions{
-			LabelSelector: "app=sandbox-fastlet",
+func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
+	ctx context.Context,
+	rc *resolvedClients,
+	resourceNS string,
+	minFastlets int,
+	egressEnabled bool,
+) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("%d Ready fastlet pods (egress=%v) in %q", minFastlets, egressEnabled, resourceNS), func(ctx context.Context) (bool, error) {
+		pods, err := rc.kube.CoreV1().Pods(resourceNS).List(ctx, metav1.ListOptions{
+			LabelSelector: fastletPodSelector,
 		})
 		if err != nil {
-			return fmt.Errorf("list fastlet pods in %q: %w", resourceNS, err)
+			return false, fmt.Errorf("list fastlet pods in %q: %w", resourceNS, err)
 		}
 		readyFastlets := 0
-		for _, pod := range pods.Items {
-			if pod.Status.Phase != corev1.PodRunning || !isPodReady(&pod) {
-				continue
+		for i := range pods.Items {
+			if isFastletReady(&pods.Items[i], egressEnabled) {
+				readyFastlets++
 			}
-			if egressEnabled && !isContainerReady(&pod, "egress") {
-				continue
-			}
-			readyFastlets++
 		}
 		if readyFastlets >= minFastlets {
 			rc.logger.Info("ResourceAware SandboxPool ready", "pool", defaultPoolName, "readyFastlets", readyFastlets, "egressEnabled", egressEnabled)
-			return nil
+			return true, nil
 		}
-
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for %d Ready fastlet pods (egress=%v) in %q: %w", minFastlets, egressEnabled, resourceNS, waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+		return false, nil
+	})
 }
 
 func buildResourceAwarePoolCR(prof *profile.BenchmarkProfile, resourceNS string) *unstructured.Unstructured {
+	return buildResourceAwarePoolCRWithPullSecrets(prof, resourceNS, nil)
+}
+
+func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, resourceNS string, extraPullSecrets []string) *unstructured.Unstructured {
 	pool := prof.Stack.FastSandbox.Pool
 	tpl := prof.Stack.Template
 
@@ -389,7 +541,7 @@ func buildResourceAwarePoolCR(prof *profile.BenchmarkProfile, resourceNS string)
 
 	maxSandboxesPerPod := pool.MaxSandboxesPerPod
 	if maxSandboxesPerPod <= 0 {
-		maxSandboxesPerPod = 500
+		maxSandboxesPerPod = profile.DefaultMaxSandboxesPerPod
 	}
 
 	spec := map[string]any{
@@ -433,7 +585,7 @@ func buildResourceAwarePoolCR(prof *profile.BenchmarkProfile, resourceNS string)
 					"add": []any{"NET_ADMIN", "NET_RAW"},
 				},
 			},
-			"resources": buildContainerResources(pool.EgressResources, "2", "4Gi", "4", "16Gi"),
+			"resources": buildContainerResources(pool.EgressResources, "2", "4Gi", "8", "16Gi"),
 		})
 		volumes = append(volumes, map[string]any{
 			"name":     "egress-vault",
@@ -486,16 +638,24 @@ func buildResourceAwarePoolCR(prof *profile.BenchmarkProfile, resourceNS string)
 			},
 		}
 	}
-	if len(pool.ImagePullSecrets) > 0 {
-		pullSecrets := make([]any, 0, len(pool.ImagePullSecrets))
-		for _, s := range pool.ImagePullSecrets {
-			if name := strings.TrimSpace(s); name != "" {
-				pullSecrets = append(pullSecrets, map[string]any{"name": name})
-			}
+	mergedPullSecrets := make([]string, 0, len(pool.ImagePullSecrets)+len(extraPullSecrets))
+	for _, s := range pool.ImagePullSecrets {
+		if name := strings.TrimSpace(s); name != "" {
+			mergedPullSecrets = append(mergedPullSecrets, name)
 		}
-		if len(pullSecrets) > 0 {
-			fastletTemplateSpec["imagePullSecrets"] = pullSecrets
+	}
+	for _, s := range extraPullSecrets {
+		if name := strings.TrimSpace(s); name != "" {
+			mergedPullSecrets = append(mergedPullSecrets, name)
 		}
+	}
+	mergedPullSecrets = uniqueStrings(mergedPullSecrets...)
+	if len(mergedPullSecrets) > 0 {
+		pullSecrets := make([]any, 0, len(mergedPullSecrets))
+		for _, name := range mergedPullSecrets {
+			pullSecrets = append(pullSecrets, map[string]any{"name": name})
+		}
+		fastletTemplateSpec["imagePullSecrets"] = pullSecrets
 	}
 
 	spec["fastletTemplate"] = map[string]any{
@@ -560,46 +720,6 @@ func upsertUnstructured(ctx context.Context, res unstructuredClient, obj *unstru
 	return err
 }
 
-// Down deletes benchmark CRs (Sandbox, SandboxSnapshot, SandboxPool, SandboxTemplate),
-// uninstalls the Helm release, removes ephemeral registry/Redis/bench resources,
-// and runs a post-teardown leak audit returning *report.LeakAudit.
-func (p *OverlayBDProvisioner) Down(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.LeakAudit, error) {
-	if prof == nil {
-		return nil, fmt.Errorf("benchmark profile must not be nil")
-	}
-
-	rc, err := p.resolveClients(opts)
-	if err != nil {
-		return nil, err
-	}
-
-	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
-
-	// 1. Delete benchmark CRs in reverse dependency order.
-	if rc.dyn != nil {
-		for _, gvr := range []schema.GroupVersionResource{sandboxGVR, sandboxSnapshotGVR, sandboxPoolGVR, sandboxTemplateGVR} {
-			if err := deleteAllCRs(ctx, rc, gvr, resourceNS); err != nil {
-				rc.logger.Warn("failed deleting CRs during teardown", "resource", gvr.Resource, "namespace", resourceNS, "error", err)
-			}
-		}
-	}
-
-	// 2. Uninstall Helm release.
-	if err := p.uninstallHelmStack(ctx, rc, opts, systemNS); err != nil {
-		return nil, err
-	}
-
-	// 3. Delete ephemeral registry, Redis, Runner RBAC, and bench secrets/PVCs.
-	p.deleteBenchResources(ctx, rc, systemNS, resourceNS, benchNS)
-
-	// 4. Run post-teardown leak audit.
-	audit, err := p.runPostTeardownLeakAudit(ctx, rc, prof, resourceNS, benchNS)
-	if err != nil {
-		return audit, err
-	}
-	return audit, nil
-}
-
 func deleteAllCRs(ctx context.Context, rc *resolvedClients, gvr schema.GroupVersionResource, namespace string) error {
 	res := rc.dyn.Resource(gvr).Namespace(namespace)
 	list, err := res.List(ctx, metav1.ListOptions{})
@@ -617,10 +737,10 @@ func deleteAllCRs(ctx context.Context, rc *resolvedClients, gvr schema.GroupVers
 	return nil
 }
 
-func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *resolvedClients, systemNS, resourceNS, benchNS string) {
+func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string, warn warningSink) {
 	ignoreNotFound := func(err error, what string) {
 		if err != nil && !apierrors.IsNotFound(err) {
-			rc.logger.Warn("teardown resource deletion warning", "resource", what, "error", err)
+			warn("deleting %s: %v", what, err)
 		}
 	}
 
@@ -652,14 +772,40 @@ func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *res
 		ignoreNotFound(rc.kube.CoreV1().Secrets(ns).Delete(ctx, ephemeralRegistryCASecret, metav1.DeleteOptions{}), "secret/"+ns+"/"+ephemeralRegistryCASecret)
 	}
 	ignoreNotFound(rc.kube.CoreV1().Secrets(systemNS).Delete(ctx, agentRegistrySecretName, metav1.DeleteOptions{}), "secret/"+systemNS+"/"+agentRegistrySecretName)
+	publishSecret := resolvedPublishSecretName(prof)
+	regHost := ephemeralRegistryHost(benchNS)
 	for _, ns := range uniqueStrings(resourceNS, systemNS) {
-		ignoreNotFound(rc.kube.CoreV1().Secrets(ns).Delete(ctx, ociPublishSecretName, metav1.DeleteOptions{}), "secret/"+ns+"/"+ociPublishSecretName)
+		for _, secName := range uniqueStrings(publishSecret, ociPublishSecretName) {
+			p.cleanupEphemeralPublishSecret(ctx, rc, ns, secName, regHost)
+		}
 	}
 
 	// Runner RBAC & ServiceAccount.
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoleBindings().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrolebinding/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoles().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrole/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.CoreV1().ServiceAccounts(benchNS).Delete(ctx, runnerServiceAccountName, metav1.DeleteOptions{}), "serviceaccount/"+runnerServiceAccountName)
+}
+
+func (p *OverlayBDProvisioner) cleanupEphemeralPublishSecret(ctx context.Context, rc *resolvedClients, namespace, secretName, regHost string) {
+	sec, err := rc.kube.CoreV1().Secrets(namespace).Get(ctx, secretName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			rc.logger.Warn("teardown secret lookup warning", "resource", "secret/"+namespace+"/"+secretName, "error", err)
+		}
+		return
+	}
+	updatedCfg, hasRemaining, stripErr := stripRegistryFromDockerConfigJSON(sec.Data[corev1.DockerConfigJsonKey], regHost)
+	if stripErr == nil && hasRemaining {
+		updated := sec.DeepCopy()
+		updated.Data[corev1.DockerConfigJsonKey] = updatedCfg
+		if _, err := rc.kube.CoreV1().Secrets(namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+			rc.logger.Warn("teardown secret update warning", "resource", "secret/"+namespace+"/"+secretName, "error", err)
+		}
+		return
+	}
+	if err := rc.kube.CoreV1().Secrets(namespace).Delete(ctx, secretName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		rc.logger.Warn("teardown resource deletion warning", "resource", "secret/"+namespace+"/"+secretName, "error", err)
+	}
 }
 
 func (p *OverlayBDProvisioner) runPostTeardownLeakAudit(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, resourceNS, benchNS string) (*report.LeakAudit, error) {
@@ -743,7 +889,7 @@ func (p *OverlayBDProvisioner) runNodeLeakAuditProbe(
 		_ = rc.kube.CoreV1().Pods(namespace).Delete(cleanCtx, podName, metav1.DeleteOptions{GracePeriodSeconds: int64Ptr(0)})
 	}()
 
-	if err := p.waitForPodTerminal(ctx, rc.kube, namespace, podName); err != nil {
+	if err := p.waitForPodTerminal(ctx, rc, namespace, podName); err != nil {
 		return nil, err
 	}
 	logs, err := rc.logs.ReadLogs(ctx, rc.kube, namespace, podName, leakAuditContainerName)

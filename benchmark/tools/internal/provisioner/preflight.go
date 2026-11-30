@@ -16,15 +16,16 @@ package provisioner
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
@@ -35,7 +36,7 @@ const preflightProbeContainerName = "probe"
 // Preflight inspects cluster nodes via the K8s API and launches short-lived
 // node probe pods to verify KVM, cgroup v2, ublk_drv, StateRoot reflink,
 // spill directory availability, and CPU family/model/stepping homogeneity.
-func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*report.EnvironmentFingerprint, error) {
+func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*PreflightResult, error) {
 	if prof == nil {
 		return nil, fmt.Errorf("benchmark profile must not be nil")
 	}
@@ -53,18 +54,21 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		return nil, err
 	}
 
-	fp := &report.EnvironmentFingerprint{
-		PoolMode: prof.Stack.FastSandbox.Pool.Mode,
-		OverlayBD: map[string]any{
-			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
-			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
-			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
-			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
-			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
-			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
-			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
+	res := &PreflightResult{
+		Environment: &report.EnvironmentFingerprint{
+			PoolMode: prof.Stack.FastSandbox.Pool.Mode,
+			OverlayBD: map[string]any{
+				"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
+				"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
+				"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
+				"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
+				"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+				"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
+				"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
+			},
 		},
 	}
+	fp := res.Environment
 	if prof.Suites.ScheduleBurst != nil && prof.Suites.ScheduleBurst.ReadinessPollMs > 0 {
 		fp.ReadinessPollMs = prof.Suites.ScheduleBurst.ReadinessPollMs
 	}
@@ -73,22 +77,23 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		fp.KubernetesVersion = ver.GitVersion
 	}
 
+	res.Warnings = append(res.Warnings, p.checkUnavailableAPIServices(ctx, rc, opts)...)
+
 	nodeList, err := rc.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list cluster nodes: %w", err)
 	}
 	candidates := selectCandidateNodes(nodeList.Items)
 	if len(candidates) == 0 {
-		return fp, fmt.Errorf("preflight failed: no Ready candidate nodes found in cluster")
+		res.Fatal = append(res.Fatal, "no Ready candidate nodes found in cluster")
+		return res, preflightError(res)
 	}
 
 	fp.ClusterArch = normalizeArch(candidates[0].Status.NodeInfo.Architecture)
 	spillDir := prof.Stack.FastSandbox.Pool.SpillDir
 	probeImage := resolveProbeImage(prof)
 
-	var fatalErrs []error
 	cpuIdentities := make(map[string][]string)
-
 	for _, node := range candidates {
 		info := report.NodeInfo{
 			Name:             node.Name,
@@ -101,7 +106,7 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 
 		probeOut, probeErr := p.runNodePreflightProbe(ctx, rc, benchNS, node.Name, probeImage, defaultStateRoot, spillDir)
 		if probeErr != nil {
-			fatalErrs = append(fatalErrs, fmt.Errorf("node %q preflight probe failed: %w", node.Name, probeErr))
+			res.Fatal = append(res.Fatal, fmt.Sprintf("node %q preflight probe failed: %v", node.Name, probeErr))
 			fp.Nodes = append(fp.Nodes, info)
 			continue
 		}
@@ -118,34 +123,40 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		fp.Nodes = append(fp.Nodes, info)
 
 		if !probeOut.kvmReady {
-			fatalErrs = append(fatalErrs, fmt.Errorf("node %q missing /dev/kvm (KVM is required for fast-sandbox Firecracker)", node.Name))
+			res.Fatal = append(res.Fatal, fmt.Sprintf("node %q missing /dev/kvm (KVM is required for fast-sandbox Firecracker)", node.Name))
 		}
 		if !probeOut.ublkReady {
-			fatalErrs = append(fatalErrs, fmt.Errorf("node %q missing ublk_drv kernel module or /dev/ublk-control (required for OverlayBD OCI; run with --prepare-nodes or modprobe ublk_drv)", node.Name))
+			res.Fatal = append(res.Fatal, fmt.Sprintf("node %q missing ublk_drv kernel module or /dev/ublk-control (required for OverlayBD OCI; run with --prepare-nodes or modprobe ublk_drv)", node.Name))
 		}
 		if !probeOut.cgroupV2 {
-			rc.logger.Warn("node does not report cgroup v2 (/sys/fs/cgroup/cgroup.controllers missing); ResourceAware cgroup enforcement and PSI metrics may be degraded", "node", node.Name)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("node %q does not report cgroup v2 (/sys/fs/cgroup/cgroup.controllers missing); ResourceAware cgroup enforcement and PSI metrics may be degraded", node.Name))
 		}
 		if (prof.Stack.FastSandbox.Pool.Mode == "" || prof.Stack.FastSandbox.Pool.Mode == profile.PoolModeResourceAware) && !probeOut.psiReady {
-			rc.logger.Warn("node kernel does not expose /proc/pressure/memory (PSI disabled); ResourceAware fastlets will reject placement (boot kernel with psi=1 or set stack.fastSandbox.pool.mode=LegacySlot)", "node", node.Name)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("node %q kernel does not expose /proc/pressure/memory (PSI disabled); ResourceAware fastlets will reject placement (boot kernel with psi=1 or set stack.fastSandbox.pool.mode=LegacySlot)", node.Name))
 		}
 		if !probeOut.reflinkSupported {
-			rc.logger.Warn("node StateRoot does not support cp --reflink=always; captureOCIUpper will degrade from O(1) reflink copy", "node", node.Name, "stateroot_fs", probeOut.stateRootFS)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("node %q StateRoot does not support cp --reflink=always; captureOCIUpper will degrade from O(1) reflink copy", node.Name))
 		}
 		if spillDir != "" && !probeOut.spillDirAvailable {
-			rc.logger.Warn("configured FAST_SANDBOX_SNAPSHOT_SPILL_DIR is unavailable on node", "node", node.Name, "spill_dir", spillDir)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("configured FAST_SANDBOX_SNAPSHOT_SPILL_DIR is unavailable on node %q", node.Name))
 		}
 	}
 
 	if len(cpuIdentities) > 1 {
-		rc.logger.Warn("heterogeneous host CPU identities detected across candidate nodes; cross-node Firecracker Full snapshot resume may fail",
-			"identities", cpuIdentities)
+		res.Warnings = append(res.Warnings, "heterogeneous host CPU identities detected across candidate nodes; cross-node Firecracker Full snapshot resume may fail")
 	}
 
-	if len(fatalErrs) > 0 {
-		return fp, fmt.Errorf("preflight failed:\n%w", errors.Join(fatalErrs...))
+	res.Passed = len(res.Fatal) == 0
+	return res, preflightError(res)
+}
+
+// preflightError converts a failed check into an error so callers that only inspect the
+// error still stop; the result stays available for reporting.
+func preflightError(res *PreflightResult) error {
+	if res.Passed {
+		return nil
 	}
-	return fp, nil
+	return fmt.Errorf("preflight failed:\n%s", strings.Join(res.Fatal, "\n"))
 }
 
 type nodeProbeResult struct {
@@ -181,7 +192,7 @@ func (p *OverlayBDProvisioner) runNodePreflightProbe(
 		}
 	}()
 
-	if err := p.waitForPodTerminal(ctx, rc.kube, namespace, podName); err != nil {
+	if err := p.waitForPodTerminal(ctx, rc, namespace, podName); err != nil {
 		return nil, err
 	}
 
@@ -328,30 +339,127 @@ func parseNodeProbeOutput(raw string) *nodeProbeResult {
 	return res
 }
 
-func (p *OverlayBDProvisioner) waitForPodTerminal(ctx context.Context, client kubernetes.Interface, namespace, podName string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
+type unavailableAPIService struct {
+	Name    string
+	Reason  string
+	Message string
+}
 
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
+// checkUnavailableAPIServices warns about aggregated APIServices whose backing service is
+// gone (they make Helm discovery hang) and returns one warning line per broken APIService.
+func (p *OverlayBDProvisioner) checkUnavailableAPIServices(ctx context.Context, rc *resolvedClients, opts Options) []string {
+	broken, err := listUnavailableAPIServices(ctx, rc)
+	if err != nil {
+		rc.logger.Debug("skipping APIService health preflight check", "error", err)
+		return nil
+	}
+	if len(broken) == 0 {
+		return nil
+	}
 
-	for {
-		pod, err := client.CoreV1().Pods(namespace).Get(waitCtx, podName, metav1.GetOptions{})
+	names := make([]string, 0, len(broken))
+	details := make([]string, 0, len(broken))
+	for _, svc := range broken {
+		names = append(names, svc.Name)
+		detail := svc.Name
+		if svc.Reason != "" {
+			detail += " (" + svc.Reason + ")"
+		}
+		if svc.Message != "" {
+			detail += ": " + svc.Message
+		}
+		details = append(details, detail)
+	}
+
+	cleanupCmd := "kubectl delete apiservice " + strings.Join(names, " ")
+	if strings.TrimSpace(opts.KubeContext) != "" {
+		cleanupCmd = fmt.Sprintf("kubectl --context %s delete apiservice %s", strings.TrimSpace(opts.KubeContext), strings.Join(names, " "))
+	}
+
+	rc.logger.Warn(
+		"unavailable APIService(s) detected (Available=False); broken aggregated APIServices cause Helm discovery hangs and timeouts during env up — remove stale APIService(s) before installing",
+		"apiservices", names,
+		"details", details,
+		"cleanup_command", cleanupCmd,
+	)
+
+	warnings := make([]string, 0, len(details))
+	for _, detail := range details {
+		warnings = append(warnings, fmt.Sprintf("unavailable APIService %s; broken aggregated APIServices hang Helm discovery during env up (cleanup: %s)", detail, cleanupCmd))
+	}
+	return warnings
+}
+
+func listUnavailableAPIServices(ctx context.Context, rc *resolvedClients) ([]unavailableAPIService, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	var items []unstructured.Unstructured
+	if rc.dyn != nil {
+		list, err := rc.dyn.Resource(apiServiceGVR).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("poll pod %s/%s: %w", namespace, podName, err)
+			return nil, err
+		}
+		items = list.Items
+	} else if rc.kube != nil && rc.kube.Discovery() != nil && rc.kube.Discovery().RESTClient() != nil {
+		raw, err := rc.kube.Discovery().RESTClient().Get().
+			AbsPath("/apis/apiregistration.k8s.io/v1/apiservices").
+			DoRaw(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var list unstructured.UnstructuredList
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		items = list.Items
+	} else {
+		return nil, nil
+	}
+
+	var broken []unavailableAPIService
+	for _, item := range items {
+		conds, found, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+		if !found {
+			continue
+		}
+		for _, c := range conds {
+			m, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			cType, _ := m["type"].(string)
+			cStatus, _ := m["status"].(string)
+			if cType == "Available" && strings.EqualFold(cStatus, "False") {
+				reason, _ := m["reason"].(string)
+				msg, _ := m["message"].(string)
+				broken = append(broken, unavailableAPIService{
+					Name:    item.GetName(),
+					Reason:  reason,
+					Message: msg,
+				})
+				break
+			}
+		}
+	}
+	sort.Slice(broken, func(i, j int) bool { return broken[i].Name < broken[j].Name })
+	return broken, nil
+}
+
+func (p *OverlayBDProvisioner) waitForPodTerminal(ctx context.Context, rc *resolvedClients, namespace, podName string) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("pod %s/%s to complete", namespace, podName), func(ctx context.Context) (bool, error) {
+		pod, err := rc.kube.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("poll pod %s/%s: %w", namespace, podName, err)
 		}
 		switch pod.Status.Phase {
 		case corev1.PodSucceeded:
-			return nil
+			return true, nil
 		case corev1.PodFailed:
-			return fmt.Errorf("pod %s/%s failed", namespace, podName)
+			return false, fmt.Errorf("pod %s/%s failed", namespace, podName)
 		}
-		select {
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for pod %s/%s to complete: %w", namespace, podName, waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+		return false, nil
+	})
 }
 
 func sanitizeDNSLabel(s string, maxLen int) string {

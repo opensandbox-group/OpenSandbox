@@ -163,7 +163,10 @@ type Clients struct {
 	DynamicClient dynamic.Interface
 	Execer        runner.PodExecer
 	HTTPClient    HTTPDoer
-	Logger        *slog.Logger
+	// PodProxyGet optionally overrides Kubernetes API server pod proxy GET requests
+	// (/api/v1/namespaces/<ns>/pods/http:<pod>:<port>/proxy<path>) for unit tests.
+	PodProxyGet func(ctx context.Context, namespace, podName string, port int, path string) ([]byte, error)
+	Logger      *slog.Logger
 }
 
 // NewClientsFromConfig builds production Clients from a Kubernetes rest.Config.
@@ -171,11 +174,18 @@ func NewClientsFromConfig(restCfg *rest.Config, log *slog.Logger) (*Clients, err
 	if restCfg == nil {
 		return nil, fmt.Errorf("rest.Config must be non-nil")
 	}
-	cs, err := kubernetes.NewForConfig(restCfg)
+	cfg := rest.CopyConfig(restCfg)
+	if cfg.QPS == 0 {
+		cfg.QPS = 50
+	}
+	if cfg.Burst == 0 {
+		cfg.Burst = 100
+	}
+	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create kubernetes clientset: %w", err)
 	}
-	dyn, err := dynamic.NewForConfig(restCfg)
+	dyn, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create dynamic client: %w", err)
 	}
@@ -186,7 +196,7 @@ func NewClientsFromConfig(restCfg *rest.Config, log *slog.Logger) (*Clients, err
 		Clientset:     cs,
 		DynamicClient: dyn,
 		Execer: &runner.SPDYPodExecer{
-			RestConfig: restCfg,
+			RestConfig: cfg,
 			Clientset:  cs,
 		},
 		HTTPClient: &http.Client{Timeout: 5 * time.Second},
