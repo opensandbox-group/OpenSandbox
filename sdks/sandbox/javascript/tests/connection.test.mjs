@@ -41,7 +41,7 @@ test("ConnectionConfig default userAgent matches package version", () => {
     domain: "https://api.opensandbox.test",
   });
 
-  assert.equal(connectionConfig.userAgent, "OpenSandbox-JS-SDK/1.2.1");
+  assert.equal(connectionConfig.userAgent, "OpenSandbox-JS-SDK/1.3.0");
 });
 
 test("ConnectionConfig.disableMetrics is preserved by withTransportIfMissing", () => {
