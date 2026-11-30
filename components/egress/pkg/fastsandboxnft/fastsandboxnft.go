@@ -261,6 +261,11 @@ func (a *Applier) applyWithMissingTableFallback(ctx context.Context, script stri
 	if _, err := a.run(ctx, script); err == nil {
 		return nil
 	} else if nftables.IsMissingTableError(err, TableName) {
+		if ctx.Err() != nil {
+			return err
+		}
+		ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+		defer finish()
 		if fallback := nftables.RemoveDeleteTableLine(script, TableName); fallback != script {
 			if _, retryErr := a.run(ctx, fallback); retryErr == nil {
 				return nil
@@ -435,8 +440,6 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 	if !ok {
 		return nil
 	}
-	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
-	defer finish()
 	var b strings.Builder
 	writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
 	if _, err := a.run(ctx, b.String()); err != nil {
@@ -462,6 +465,8 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 // in-memory state excluding s, preserving remaining subjects' policies and
 // unexpired DNS leases. Callers must hold a.mu.
 func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subject.Subject) error {
+	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	var b strings.Builder
 	if err := a.writeTableHeader(&b); err != nil {
 		return err

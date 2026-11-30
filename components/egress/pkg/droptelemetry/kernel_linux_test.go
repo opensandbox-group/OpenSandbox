@@ -212,6 +212,38 @@ func TestDropTelemetryRulesetKernel(t *testing.T) {
 	require.NoError(t, fast.ApplyPolicy(ctx, s, pol))
 	att.IP = netip.MustParseAddr("10.0.0.6")
 	require.NoError(t, fast.ApplyDenyFirst(ctx, s, att))
+	readCounts := func() map[string]uint64 {
+		data, err := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", fastsandboxnft.TableName).CombinedOutput()
+		require.NoError(t, err, "%s", data)
+		counts, err := droptelemetry.ParseCounters(data)
+		require.NoError(t, err)
+		return counts
+	}
+	out, err := exec.CommandContext(ctx, "ip", "link", "set", "lo", "up").CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	sendDrop := func() {
+		probe := "add chain inet opensandbox-fast-sandbox rb1_probe { type filter hook output priority -20; policy accept; }\nadd rule inet opensandbox-fast-sandbox rb1_probe udp dport 15432 jump subj_s_kernel\n"
+		out, err := runKernelNft(ctx, probe)
+		require.NoError(t, err, "%s", out)
+		conn, err := net.Dial("udp4", "127.0.0.1:15432")
+		require.NoError(t, err)
+		_, err = conn.Write([]byte("blocked"))
+		conn.Close()
+		require.True(t, err == nil || errors.Is(err, syscall.EPERM), "%v", err)
+		out, err = runKernelNft(ctx, "flush chain inet opensandbox-fast-sandbox rb1_probe\ndelete chain inet opensandbox-fast-sandbox rb1_probe\n")
+		require.NoError(t, err, "%s", out)
+	}
+	sendDrop()
+	before := readCounts()
+	require.EqualValues(t, 1, before["default_deny"])
+	require.NoError(t, fast.Remove(ctx, s))
+	require.Equal(t, before, readCounts(), "incremental Remove must retain counters and values")
+	require.NoError(t, fast.ApplyDenyFirst(ctx, s, att))
+	sendDrop()
+	after := readCounts()
+	require.Len(t, after, len(before))
+	require.EqualValues(t, 2, after["default_deny"], "recreated Subject continues the same shared counter")
+	t.Logf("shared counters retained after Remove and re-create: %v -> %v", before, after)
 	require.NoError(t, fast.ApplyReset(ctx))
 	t.Log(fmt.Sprint("sidecar delete-only removal and fast-sandbox policy/reload/rebind/reset passed"))
 }

@@ -63,6 +63,8 @@ Sampled audit logs use `opensandbox.event="egress.blocked_ip"`, with `sandbox_id
 
 Reasons are `deny_set`, `port_deny`, `dot`, `doh`, `default_deny`, `established_revoke`, and, for Fast Sandbox, `subject_input_deny`, `unmarked_failclosed`, `gateway_mitm_direct`, and `upstream_proxy_deny`.
 
+Fast Sandbox counters aggregate all Subjects by reason and survive incremental Subject removal or re-creation. Full table rebuilds reset them; counters are not allocated per Subject.
+
 Counters are not durable. Egress reads them before planning a table replacement, then resets its difference baseline after a successful replacement. Counter collection finishes before remaining DNS lease timeouts are calculated. Packets arriving between the last read and replacement, including the delete/add transition, can be missing from the exported total. Process restarts, polling failures, and counter resets also limit accuracy. Production kernel compatibility and sample loss under high packet rates require environment-specific validation.
 
 See [the implementation mechanism](/architecture/network/egress-drop-telemetry) for rule ordering and lifecycle details.

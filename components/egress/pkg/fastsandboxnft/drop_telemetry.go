@@ -33,7 +33,7 @@ func dropReason(line string) droptelemetry.Reason {
 		return droptelemetry.SubjectInputDeny
 	case strings.Contains(line, "meta mark &"):
 		return droptelemetry.UnmarkedFailclosed
-	case chain == inputChain && (strings.Contains(line, "ip saddr ") || strings.Contains(line, "ip6 saddr ")):
+	case chain == inputChain && (strings.Contains(line, "@mitm_gw_drop_v") || strings.Contains(line, "ip saddr ") || strings.Contains(line, "ip6 saddr ")):
 		return droptelemetry.GatewayMITMDirect
 	case strings.Contains(line, "tcp dport {") || strings.Contains(line, "proto-dst {"):
 		return droptelemetry.PortDeny
@@ -55,7 +55,7 @@ func dropReasons(script string) func(string) droptelemetry.Reason {
 	inputs := make(map[string]bool)
 	for _, line := range strings.Split(script, "\n") {
 		f := strings.Fields(line)
-		if len(f) > 5 && f[0] == "add" && f[1] == "rule" && strings.HasPrefix(f[4], "subj_") && strings.Contains(line, "ct original ") {
+		if len(f) > 5 && f[0] == "add" && f[1] == "rule" && f[2] == "inet" && f[3] == TableName && strings.HasPrefix(f[4], "subj_") && strings.Contains(line, "ct original ") {
 			inputs[f[4]] = true
 		}
 	}

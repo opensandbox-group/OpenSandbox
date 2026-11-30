@@ -62,7 +62,7 @@ func TestDropTelemetryEveryDrop(t *testing.T) {
 	for _, script := range dropFixture(t) {
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		got, err := droptelemetry.Instrument(script, cfg, dropReason)
+		got, err := droptelemetry.Instrument(script, tableName, cfg, dropReason)
 		require.NoError(t, err)
 		for _, line := range strings.Split(script, "\n") {
 			if !strings.HasPrefix(line, "add rule ") || !strings.HasSuffix(line, " drop") {
@@ -114,7 +114,7 @@ func TestDropTelemetryAlternateDropForms(t *testing.T) {
 		require.Equal(t, reason, dropReason(line))
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		out, err := droptelemetry.Instrument(line+"\n", cfg, dropReason)
+		out, err := droptelemetry.Instrument(line+"\n", tableName, cfg, dropReason)
 		require.NoError(t, err)
 		require.Contains(t, out, "counter name")
 		if reason == droptelemetry.EstablishedRevoke {

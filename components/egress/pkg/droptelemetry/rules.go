@@ -15,7 +15,6 @@
 package droptelemetry
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"strings"
 )
@@ -45,18 +44,11 @@ func ValidReason(r Reason) bool {
 	}
 	return false
 }
-func counterName(chain string, r Reason) string {
-	if strings.HasPrefix(chain, "subj_") {
-		h := sha256.Sum256([]byte(chain))
-		return fmt.Sprintf("osb_%x_%s", h[:8], r)
-	}
-	return string(r)
-}
 
 // Instrument preserves all original matching expressions and verdict order.
-// Objects are declared only alongside their owning table or subject chain.
+// Shared reason counters are declared only alongside the runtime-owned table.
 // New drop forms must update the reason mapping, TSV, and fixture tests; unmapped drops reject the apply.
-func Instrument(script string, c Config, reasonFor func(string) Reason) (string, error) {
+func Instrument(script, table string, c Config, reasonFor func(string) Reason) (string, error) {
 	if c.Mode == Off || c.Mode == "" {
 		return script, nil
 	}
@@ -64,7 +56,8 @@ func Instrument(script string, c Config, reasonFor func(string) Reason) (string,
 	for _, line := range strings.SplitAfter(script, "\n") {
 		raw := strings.TrimSuffix(line, "\n")
 		f := strings.Fields(raw)
-		if len(f) >= 5 && f[0] == "add" && f[1] == "rule" && strings.HasSuffix(raw, " drop") {
+		owned := len(f) >= 4 && f[2] == "inet" && f[3] == table
+		if owned && len(f) >= 5 && f[0] == "add" && f[1] == "rule" && strings.HasSuffix(raw, " drop") {
 			r := reasonFor(raw)
 			if !ValidReason(r) {
 				return "", fmt.Errorf("unmapped drop rule: %s", raw)
@@ -80,28 +73,20 @@ func Instrument(script string, c Config, reasonFor func(string) Reason) (string,
 					fmt.Fprintf(&b, "%s meta l4proto udp limit rate %s burst %d packets log group %d snaplen 128 prefix \"osb:%s\"\n", match, c.Rate, c.Burst, c.Group, r)
 				}
 			}
-			fmt.Fprintf(&b, "%s counter name \"%s\" drop\n", match, counterName(f[4], r))
+			fmt.Fprintf(&b, "%s counter name \"%s\" drop\n", match, r)
 			continue
 		}
 		b.WriteString(line)
-		if len(f) >= 4 && f[0] == "add" && f[1] == "table" || len(f) >= 5 && f[0] == "add" && f[1] == "chain" && strings.HasPrefix(f[4], "subj_") {
-			chain := ""
-			if f[1] == "chain" {
-				chain = f[4]
-			}
+		if owned && f[0] == "add" && f[1] == "table" {
 			// Declare every reason intentionally so policy changes can reuse a fixed object set.
 			for _, r := range reasons {
-				fmt.Fprintf(&b, "add counter inet %s %s\n", f[3], counterName(chain, r))
+				fmt.Fprintf(&b, "add counter inet %s %s\n", f[3], r)
 			}
 		}
 	}
 	return b.String(), nil
 }
 func reasonForCounter(name string) (Reason, bool) {
-	for _, r := range reasons {
-		if name == string(r) || strings.HasPrefix(name, "osb_") && strings.HasSuffix(name, "_"+string(r)) {
-			return r, true
-		}
-	}
-	return "", false
+	r := Reason(name)
+	return r, ValidReason(r)
 }
