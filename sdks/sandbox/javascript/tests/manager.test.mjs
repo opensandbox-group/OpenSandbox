@@ -16,6 +16,136 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ConnectionConfig, SandboxManager } from "../dist/index.js";
+import { createLifecycleClient, _setClientIpForTest, _resetClientIpCacheForTest } from "../dist/internal.js";
+
+test("transport retry: lifecycle GET recovers from an unmarked 503", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    requests.push([request.method, request.url, request.headers.get("open-sandbox-api-key")]);
+    return requests.length === 1
+      ? new Response(null, { status: 503, headers: { "retry-after": "0" } })
+      : Response.json({ items: [] });
+  });
+  const manager = SandboxManager.create({
+    connectionConfig: { domain: "http://example.test", apiKey: "tenant-test" },
+  });
+  try {
+    assert.deepEqual((await manager.listSandboxInfos()).items, []);
+    const expected = ["GET", "http://example.test/v1/sandboxes", "tenant-test"];
+    assert.deepEqual(requests, [expected, expected]);
+  } finally {
+    await manager.close();
+  }
+});
+
+test("transport retry: cloned manager policy requires PATCH status opt-in and replays identical JSON", async (t) => {
+  const bodies = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    assert.equal(request.method, "PATCH");
+    bodies.push(await request.text());
+    return bodies.length < 3
+      ? new Response(null, { status: 503, headers: { "retry-after": "0", "x-request-id": "attempt-id" } })
+      : Response.json({ id: "sbx", createdAt: "2026-03-14T12:00:00Z", metadata: { team: "sdk" } });
+  });
+  const defaults = SandboxManager.create({ connectionConfig: { apiKey: "tenant-test" } });
+  const events = [];
+  const optedIn = SandboxManager.create({
+    connectionConfig: new ConnectionConfig({
+      apiKey: "tenant-test",
+      retryPolicy: { maxRetries: 1, retryableStatusCodesNonIdempotent: [503], onRetry(event) {
+        events.push(event);
+        throw new Error("Callback errors must not prevent recovery");
+      } },
+    }).withCreateMetricsDisabled(),
+  });
+  try {
+    await assert.rejects(defaults.patchSandboxMetadata("sbx", { team: "sdk" }), { statusCode: 503 });
+    assert.equal(bodies.length, 1);
+    assert.equal((await optedIn.patchSandboxMetadata("sbx", { team: "sdk" })).id, "sbx");
+    assert.equal(bodies.length, 3);
+    assert.equal(bodies[2], bodies[1]);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].requestId, "attempt-id");
+    assert.equal(events[0].backoffMs, 0);
+  } finally {
+    await defaults.close();
+    await optedIn.close();
+  }
+});
+
+test("transport retry: opaque failures retry GET but not POST and can be disabled", async (t) => {
+  const { RetryPolicy, SandboxConnectionException } = await import("../dist/index.js");
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++calls % 2 === 1) throw new TypeError("Failed to fetch");
+    return new Response(null, { status: 204 });
+  });
+  const config = new ConnectionConfig({ retryPolicy: { initialBackoffMs: 0 } }).withFreshTransport();
+  const disabled = new ConnectionConfig({ retryPolicy: RetryPolicy.disabled() }).withFreshTransport();
+  try {
+    assert.equal((await config.fetch("http://example.test")).status, 204);
+    await assert.rejects(config.fetch("http://example.test", { method: "POST", body: "payload" }), SandboxConnectionException);
+    assert.equal(calls, 3);
+    calls = 0;
+    await assert.rejects(disabled.fetch("http://example.test"), SandboxConnectionException);
+    assert.equal(calls, 1);
+  } finally {
+    await config.closeTransport();
+    await disabled.closeTransport();
+  }
+});
+
+test("transport retry: generated Request body survives client-IP copying", async (t) => {
+  _setClientIpForTest("192.0.2.10");
+  const received = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    received.push([request.headers.get("open-sandbox-client-ip"), await request.json()]);
+    return received.length === 1
+      ? new Response(null, { status: 503, headers: { "retry-after": "0" } })
+      : Response.json({ id: "sbx" });
+  });
+  const config = new ConnectionConfig({ retryPolicy: { retryableStatusCodesNonIdempotent: [503] } }).withFreshTransport();
+  try {
+    const client = createLifecycleClient({ baseUrl: "http://example.test/v1", fetch: config.fetch });
+    const body = { metadata: { team: "sdk" } };
+    const result = await client.PATCH("/sandboxes/{sandboxId}/metadata", { params: { path: { sandboxId: "sbx" } }, body });
+    assert.equal(result.response.status, 200);
+    assert.deepEqual(received, [["192.0.2.10", body], ["192.0.2.10", body]]);
+  } finally {
+    await config.closeTransport();
+    _resetClientIpCacheForTest();
+  }
+});
+
+test("transport retry: deadline interrupts Retry-After and caller cancellation is terminal", async (t) => {
+  const { SandboxTimeoutException } = await import("../dist/index.js");
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return new Response(null, { status: 429, headers: { "retry-after": "3600" } });
+  });
+  const controller = new AbortController();
+  const reason = new Error("stop now");
+  let backoff;
+  const config = new ConnectionConfig({ retryPolicy: { overallDeadlineMs: 500 } }).withFreshTransport();
+  const cancelled = new ConnectionConfig({ retryPolicy: { onRetry(event) {
+    backoff = event.backoffMs;
+    controller.abort(reason);
+  } } }).withFreshTransport();
+  try {
+    await assert.rejects(config.fetch("http://example.test"), SandboxTimeoutException);
+    assert.equal(calls, 1);
+    await assert.rejects(cancelled.fetch("http://example.test", { signal: controller.signal }), (err) => err === reason);
+    assert.equal(calls, 2);
+    assert.equal(backoff, 60_000);
+  } finally {
+    await config.closeTransport();
+    await cancelled.closeTransport();
+  }
+});
 
 function createSandboxesStub() {
   const calls = [];

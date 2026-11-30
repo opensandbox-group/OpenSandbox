@@ -24,6 +24,76 @@ namespace OpenSandbox.Tests;
 
 public class RedirectCredentialTests
 {
+    private const string Unavailable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    [Fact]
+    public async Task TransportRetry_RecoversFromUnmarked503()
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1
+            ? Unavailable
+            : "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"items\":[] }", 2);
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions { ConnectionConfig = Config(server.Url) });
+
+        var result = await manager.ListSandboxInfosAsync();
+
+        Assert.Empty(result.Items);
+        Assert.All(await server.Captured, request =>
+        {
+            Assert.Equal("GET", request.Method);
+            Assert.Equal("/v1/sandboxes", request.Path);
+            Assert.Equal("tenant-test", request.Headers[Constants.ApiKeyHeader]);
+        });
+    }
+
+    [Theory]
+    [InlineData("POST", false)]
+    [InlineData("GET", true)]
+    public async Task TransportRetry_DoesNotReplayPostStatusOrSse(string method, bool sse)
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1 ? Unavailable : Ok, 2);
+        var config = Config(server.Url);
+        using var client = sse ? config.CreateSseHttpClient() : config.CreateHttpClient();
+        using var request = new HttpRequestMessage(new HttpMethod(method), server.Url);
+        if (method == "POST") request.Content = new StringContent("same body");
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task TransportRetry_OnRedirectedHopDoesNotRestoreCredentials()
+    {
+        var calls = 0;
+        await using var target = new LoopbackServer(_ => ++calls == 1 ? Unavailable : Ok, 2);
+        await using var source = new LoopbackServer(_ => Redirect(target.Url));
+        using var client = Config(source.Url).CreateHttpClient();
+        using var request = Request(source.Url);
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        AssertProtectedHeaders(Assert.Single(await source.Captured), present: true);
+        Assert.All(await target.Captured, received => AssertProtectedHeaders(received, present: false));
+    }
+
+    [Fact]
+    public async Task TransportRetry_LeavesMarked503ToWakeBudget()
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1
+            ? Unavailable.Replace("Retry-After: 0", "OpenSandbox-Wake: expired\r\nRetry-After: 0")
+            : Ok, 2);
+        var config = new ConnectionConfig(new ConnectionConfigOptions { Domain = server.Url, WakeMaxAttempts = 1 });
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions { ConnectionConfig = config });
+
+        var failure = await Assert.ThrowsAsync<SandboxWakeTimeoutException>(() => manager.ListSandboxInfosAsync());
+
+        Assert.Equal(1, failure.Attempts);
+        Assert.Equal(1, calls);
+    }
+
     private static readonly string[] ProtectedHeaders =
     [
         Constants.ApiKeyHeader, "oPeN-sAnDbOx-DeFaUlT", "oPeNsAnDbOx-DeFaUlT",

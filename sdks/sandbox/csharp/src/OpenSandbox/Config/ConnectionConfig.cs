@@ -14,6 +14,8 @@
 
 using OpenSandbox.Core;
 using OpenSandbox.Internal;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace OpenSandbox.Config;
 
@@ -65,6 +67,9 @@ public class ConnectionConfigOptions
     /// Defaults to 30 seconds.
     /// </summary>
     public int? RequestTimeoutSeconds { get; set; }
+
+    /// <summary>Gets or sets the transient HTTP retry policy.</summary>
+    public RetryOptions? RetryOptions { get; set; }
 
     /// <summary>
     /// Gets or sets whether to use server-proxied endpoint URLs.
@@ -230,6 +235,9 @@ public sealed class ConnectionConfig
     /// </summary>
     public WakeRetryOptions WakeRetry { get; }
 
+    /// <summary>Gets the transient HTTP retry policy.</summary>
+    public RetryOptions RetryOptions { get; }
+
     /// <summary>
     /// Gets the user agent string.
     /// </summary>
@@ -256,6 +264,7 @@ public sealed class ConnectionConfig
         Domain = domainBase;
         ApiKey = options.ApiKey ?? envApiKey;
         RequestTimeoutSeconds = options.RequestTimeoutSeconds ?? Constants.DefaultRequestTimeoutSeconds;
+        RetryOptions = (options.RetryOptions ?? new RetryOptions()).Snapshot();
 #pragma warning disable CS0618 // Reading the deprecated option here is intentional.
         UseServerProxy = options.UseServerProxy ?? false;
 #pragma warning restore CS0618
@@ -335,15 +344,11 @@ public sealed class ConnectionConfig
     /// Creates a new HttpClient configured for this connection.
     /// </summary>
     /// <returns>A new configured HttpClient instance.</returns>
-    public HttpClient CreateHttpClient()
-    {
-        var handler = new HttpClientHandler
-        {
-            AllowAutoRedirect = false,
-            AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
-        };
+    public HttpClient CreateHttpClient() => CreateHttpClient(NullLogger.Instance);
 
-        var client = new HttpClient(new ProtectedRedirectHandler(handler))
+    internal HttpClient CreateHttpClient(ILogger logger)
+    {
+        var client = new HttpClient(new ProtectedRedirectHandler(new RetryHandler(CreateTransport(), RetryOptions, logger)))
         {
             Timeout = TimeSpan.FromSeconds(RequestTimeoutSeconds)
         };
@@ -396,17 +401,34 @@ public sealed class ConnectionConfig
     /// <returns>A new configured HttpClient instance for file transfers.</returns>
     public HttpClient CreateTransferHttpClient()
     {
-        return CreateStreamingHttpClient();
+        return CreateTransferHttpClient(NullLogger.Instance);
     }
 
-    private HttpClient CreateStreamingHttpClient(TimeSpan? readTimeout = null)
+    internal HttpClient CreateTransferHttpClient(ILogger logger) => CreateStreamingHttpClient(transferLogger: logger);
+
+    private static HttpMessageHandler CreateTransport()
     {
-        var handler = new HttpClientHandler
+        return
+#if NET5_0_OR_GREATER
+        new SocketsHttpHandler
         {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+#else
+        new HttpClientHandler
+        {
+#endif
             AllowAutoRedirect = false,
             AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
         };
+    }
 
+    private HttpClient CreateStreamingHttpClient(TimeSpan? readTimeout = null, ILogger? transferLogger = null)
+    {
+        var handler = CreateTransport();
+        if (transferLogger != null)
+        {
+            handler = new RetryHandler(handler, RetryOptions, transferLogger, transfersOnly: true);
+        }
         HttpMessageHandler pipeline = new ProtectedRedirectHandler(handler);
         if (readTimeout is { } timeout)
         {

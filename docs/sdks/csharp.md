@@ -141,9 +141,15 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 });
 ```
 
+### Transient HTTP retry
+
+`ConnectionConfigOptions.RetryOptions` controls transport retries. By default, replayable `GET`, `HEAD`, `PUT`, `DELETE` and `OPTIONS` requests retry transient connection failures and HTTP `408`, `425`, `429`, `500`, `502`, `503` and `504` up to three times. `POST` and `PATCH` retry only when the transport can identify a pre-send failure; add statuses to `RetryableStatusCodesNonIdempotent` only for operations that can tolerate duplicate execution. Set `RetryOptions = RetryOptions.Disabled()` to opt out.
+
+Retries use decorrelated backoff starting at 500 ms and capped at 30 seconds. A valid `Retry-After` overrides the computed delay, up to 60 seconds. `PerAttemptTimeout` and `OverallDeadline` can impose shorter bounds on the wait for response headers and on the retry loop for each HTTP hop. `RequestTimeoutSeconds` still caps the ordinary HTTP call. `OnRetry` receives the failed attempt and scheduled delay. General retries do not reopen SSE streams or replay streaming uploads or downloads. On .NET 5 and later the pool retires connections after five minutes; .NET Standard uses the platform's `HttpClientHandler`.
+
 ### Wake retry
 
-A request to a paused sandbox may arrive while its restore is still in progress. The gateway answers `503` with the `OpenSandbox-Wake: expired` header; the HTTP transport recognizes it and resends the original request after the `Retry-After` delay (safe for any method — the marker proves the request was never forwarded). The wake budget defaults to 5 attempts / 60 seconds across all wake cycles; when it is exhausted the SDK throws `SandboxWakeTimeoutException` (carrying `Attempts` and `Waited`) while the server-side resume continues in the background. Bare `503` responses follow the existing rules untouched. Tune it on the connection config: `WakeRetryEnabled` (default true), `WakeMaxAttempts` (5), `WakeOverallDeadlineSeconds` (60, non-positive for unbounded). SSE and file stream transports bypass wake retry.
+A request to a paused sandbox may arrive while its restore is still in progress. The gateway answers `503` with the `OpenSandbox-Wake: expired` header; the HTTP transport recognizes it and resends the original request after the `Retry-After` delay (safe for any method — the marker proves the request was never forwarded). The wake budget defaults to 5 attempts / 60 seconds across all wake cycles; when it is exhausted the SDK throws `SandboxWakeTimeoutException` (carrying `Attempts` and `Waited`) while the server-side resume continues in the background. Bare `503` responses are handled by the separate transport retry policy. Tune wake retry on the connection config: `WakeRetryEnabled` (default true), `WakeMaxAttempts` (5), `WakeOverallDeadlineSeconds` (60, non-positive for unbounded). SSE and file stream transports bypass wake retry.
 
 ## Usage Examples
 

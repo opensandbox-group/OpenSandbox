@@ -169,6 +169,7 @@ function cloneConnectionConfig(config: ConnectionConfig): ConnectionConfig {
     apiKey: config.apiKey,
     headers: { ...config.headers },
     requestTimeoutSeconds: config.requestTimeoutSeconds,
+    retryPolicy: config.retryPolicy,
     debug: config.debug,
     useServerProxy: config.useServerProxy,
     endpointCacheTtlMs: config.endpointCacheTtlMs,
