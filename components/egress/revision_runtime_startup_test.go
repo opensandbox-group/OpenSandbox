@@ -109,6 +109,7 @@ func TestRevisionRuntimeStartupRejectsBeforeProfileOrNetwork(t *testing.T) {
 				require.Contains(t, string(output), "invalid live revision runtime configuration")
 			}
 			require.Contains(t, string(output), item.diagnostic)
+			require.NotContains(t, string(output), "fast-sandbox interception resolved:")
 		})
 	}
 }
@@ -210,7 +211,7 @@ func TestFSBInterceptionModeCombinations(t *testing.T) {
 						require.NoError(t, err)
 						install := profile == constants.ProfileFastSandbox && (public == "credential-bound" || public == "absent")
 						bound := profile == constants.ProfileFastSandbox && (public == "credential-bound" || public == "absent")
-						require.Equal(t, fastSandboxInterceptionMode{installReceiver: install, credentialBound: bound, deprecatedAlias: public == "absent" && bound && revision == "true" && admission == "true"}, mode)
+						require.Equal(t, fastSandboxInterceptionMode{explicit: public != "absent", installReceiver: install, credentialBound: bound, deprecatedAlias: public == "absent" && bound && revision == "true" && admission == "true"}, mode)
 					})
 				}
 			}
@@ -288,7 +289,7 @@ func TestFSBInterceptionDisabledStartupUnchanged(t *testing.T) {
 	before := os.Environ()
 	mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
 	require.NoError(t, err)
-	require.Equal(t, fastSandboxInterceptionMode{}, mode)
+	require.Equal(t, fastSandboxInterceptionMode{explicit: true}, mode)
 	startupFSBInterceptionMode = &mode
 	owner, err := newFastSandboxSubjectLaunchOwner(false, -1, -1)
 	require.NoError(t, err)
@@ -348,6 +349,7 @@ func TestFSBInterceptionStartupRejectsBeforeDispatch(t *testing.T) {
 				require.Error(t, err)
 				require.NoError(t, ctx.Err())
 				require.Contains(t, string(output), tc.diagnostic)
+				require.NotContains(t, string(output), "fast-sandbox interception resolved:")
 				require.NotContains(t, string(output), "private")
 				if tc.name == "deprecated" {
 					require.Equal(t, 1, strings.Count(string(output), "are deprecated"))
