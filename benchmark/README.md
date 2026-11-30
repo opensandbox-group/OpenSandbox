@@ -1,0 +1,192 @@
+# OpenSandbox Benchmark
+
+Standalone benchmark harness (`opensandbox-bench`), reference profiles, and archived performance reports for OpenSandbox runtimes.
+
+## Published Reports
+
+| Report | Scope | Highlights |
+|--------|-------|------------|
+| [`release-1.3.0-rc.4` ACK OverlayBD Baseline](./reports/release-1.3.0-rc.4-8d26739/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal ACK nodes (`report.json`, `plot.html`, `compare-rc3.html`) | `65.3 ms` P50 serial / `70.9 ms` P50 (`c=16`) create (`t_api_ack`), `800` live MicroVMs per Fastlet, `~10.2 MiB` Firecracker PSS (`~17.5 MiB` host `ΔMemAvail`) per 2 GiB sandbox |
+| [Firecracker Free-Page Reporting (FPR)](./FPR-report.md) | Native vs. OCI/OverlayBD memory reclamation (`virtio-balloon`), admission recovery, snapshots, and OOM boundaries | `93.7%–93.9%` idle PSS reduction after 3 GiB anonymous bursts; `43.5%–45.0%` after Maven heap bursts |
+| [Egress Credential-Bound Interception](./egress-credential-bound-interception-report.md) | Fast Sandbox `credential-bound` vs. `all` TLS interception mode | `54%–57%` lower egress CPU and `~75%` lower per-connection memory at 5% bound traffic |
+
+See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-commit>/` archive layout (`report.json`, `summary.md`, and sampled OTel `traces/`).
+
+## Layout
+
+- `tools/`: Go module (`cmd/opensandbox-bench`) providing the local orchestration CLI and in-cluster worker (`opensandbox-bench worker ...`).
+- `tools/profiles/`: Embedded `BenchmarkProfile` YAML definitions (such as `fast-sandbox-overlaybd-ref.yaml`).
+- `reports/`: Commit- and tag-stamped milestone and pre-release run bundles.
+
+## Benchmark Suites
+
+| Suite | What it measures |
+|-------|------------------|
+| `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
+| `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
+| `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash) |
+| `rootfs-only-restore` | RootfsOnly snapshot create/fork across source stall, warm/cold cache, fan-out, cross-node, and resource overrides |
+| `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
+| `high-density-soak` | Multi-node active sandbox capacity, memory oversubscription ratios, Firecracker PSS/RSS, and OOM behavior |
+| `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |
+| `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
+| `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
+
+## Quick Start (`opensandbox-bench`)
+
+Build locally, validate profiles, and compare or plot archived bundles:
+
+```bash
+cd benchmark/tools
+make build                  # host binary (use `make build-linux` for static Linux worker)
+./bin/opensandbox-bench profile validate
+
+# Compare two runs or render interactive HTML reports
+./bin/opensandbox-bench compare ../reports/<base>/report.json ../reports/<cand>/report.json
+./bin/opensandbox-bench plot ../reports/<run>/report.json --output report.html
+```
+
+## Building Full-Stack x86 Images In-Cluster (`opensandbox-bench build`)
+
+`opensandbox-bench build` compiles full-stack `linux/amd64` OpenSandbox and `fast-sandbox` container images inside the target Kubernetes/ACK cluster using a temporary privileged `moby/buildkit` Pod, then pushes them directly to ACR or any OCI registry authenticated by an existing cluster `kubernetes.io/dockerconfigjson` Secret. This avoids slow local ARM64-to-AMD64 QEMU builds and leverages VPC-local push/pull bandwidth.
+
+```bash
+# Preview the resolved full-stack component matrix without launching a Pod
+./bin/opensandbox-bench build --list --tag dev-rc5
+
+# Build and push all 11 Firecracker-stack components (+ shared oci-tools base)
+./bin/opensandbox-bench build \
+  --kubeconfig ~/.kube/config \
+  --opensandbox-dir /path/to/OpenSandbox \
+  --fast-sandbox-dir /path/to/fast-sandbox \
+  --components all \
+  --tag dev-rc5 \
+  --cache-host-path /var/lib/opensandbox-bench/buildkit-cache \
+  --concurrency 3 \
+  --write-manifest ./build-manifest.json \
+  --write-values ./helm-overrides.yaml \
+  --verbose
+```
+
+### Prerequisites & Operational Behavior
+
+- **RBAC & node requirements**: The `kubeconfig` user needs `namespaces` (`get`, `create`), `pods` (`get`, `create`, `delete`), `pods/exec` (`create`), and `secrets` (`get`, `create`, `delete`) in `--namespace` (default `opensandbox-bench-run`), plus `secrets` (`get`) in `--registry-secret-namespace`. At least one `kubernetes.io/arch=amd64` node must permit a privileged `moby/buildkit` Pod (soft anti-affinity prefers non-`fast-sandbox.io/firecracker-node=true` nodes when available).
+- **Registry authentication & plain-HTTP registries**: By default, `build` looks up `--registry-secret` (default `template-oci-publish-secret`) across `--namespace`, `opensandbox-system`, `opensandbox-dataplane`, and `default`, auto-detects the target registry host from `.dockerconfigjson` when `--registry` is omitted, and temporarily mirrors the secret into `--namespace` if needed (cleaned up on exit unless `--keep-builder` is set). For in-cluster plain-HTTP registries (such as `opensandbox-bench-registry.<ns>.svc:5000`), BuildKit is automatically configured with `http = true` and `registry.insecure=true` (or pass `--plain-http` explicitly).
+- **Source checkouts & `.dockerignore` filtering**: Pass `--opensandbox-dir` (auto-detected from cwd) and `--fast-sandbox-dir` (auto-detected from `.fast-sandbox/src` or `../fast-sandbox`). Each component's `<Dockerfile>.dockerignore` (or `.dockerignore`) is applied locally before archiving so ignored files (such as `.env` files or local credentials) are never uploaded to the cluster. `fast-sandbox` components only support `--platform linux/amd64`; binaries expected under `.build/linux-amd64/` are cross-compiled in a temp directory and injected into the tar stream without modifying the local checkout.
+- **Auto-tagging & Helm overrides**: When `--tag` is omitted, the generated tag embeds the short commit SHA(s) of all selected source repositories plus a `-dirty-<timestamp>` suffix when uncommitted edits exist. Passing `--write-values` emits a ready-to-apply Helm override file with `enabled: true` set for optional charts (`ingress-gateway`, `fast-sandbox`).
+
+## Running Benchmarks In-Cluster (`opensandbox-bench run`)
+
+Run a suite inside a Kubernetes cluster (`opensandbox-bench run` launches an isolated Runner Pod in `environment.benchNamespace` via `pods/exec`, runs `worker run` in-cluster, and pulls the bundle into `--output`):
+
+```bash
+./bin/opensandbox-bench run \
+  --kubeconfig ~/.kube/config \
+  --profile my-profile.yaml \
+  --suite schedule-burst \
+  --api-key "$OPEN_SANDBOX_API_KEY" \
+  --output ../reports/v1.3.0-abc1234
+```
+
+Key operational behavior:
+
+- **Runner lifecycle**: Creates `opensandbox-bench-runner-<id>` (avoiding `fast-sandbox.io/firecracker-node=true` nodes) and deletes it automatically on exit unless `--keep-runner` is set; pass `--worker-binary` to skip local cross-compilation. `--runner-pod <name>` reuses (or creates) a named Runner Pod across runs and keeps it on exit unless `--keep-runner=false` is passed explicitly.
+- **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:80` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
+- **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources.
+
+## CLI Contract for Automation
+
+Every command is designed to be composed by an agent or script: each one does a single thing, speaks JSON, and reports its outcome through the exit code.
+
+- **Machine-readable output**: every command accepts `--json` and then prints exactly one JSON document on stdout; logs stay on stderr. A command that fails before producing its document prints `{"error": …, "exit_code": …}` instead, so stdout is never silently empty. `run --json` prints JSON Lines instead, one object per line in execution order; dispatch on `type`: `preflight` and `env_up` (with `--provision`), `runner`, `worker_run` (the worker's summary, which carries `status` and, on failure, `error`), then `env_down` (with `--teardown`). `env plan`, `env status`, `env audit`, and the `worker` subcommands other than `run` are JSON-only and reject `--json=false`.
+- **Exit codes**: `0` success, `1` usage or infrastructure error, `2` a check ran and failed (`preflight`, `env status`, a benchmark suite, a leak audit), `3` `compare --fail-on-regression` detected a regression, `130` interrupted. `run` propagates the in-cluster worker's exit code.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Success (all checks that ran passed) |
+| `1` | Usage, input, or infrastructure error |
+| `2` | Verification failed: preflight, stack readiness, suite, or leak audit |
+| `3` | Regression detected by `compare --fail-on-regression` |
+| `130` | Interrupted (SIGINT/SIGTERM) |
+
+### Environment primitives
+
+`env up` runs a fixed pipeline of idempotent steps, in this order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes`, `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. `prepare-nodes` is opt-in (`--prepare-nodes`); `redis` and `otel` follow the profile.
+
+```bash
+# What would run for this profile, and the exact Helm values? (no cluster access)
+opensandbox-bench env plan --profile my-profile.yaml
+opensandbox-bench env up --dry-run --skip otel            # same plan as text
+
+# Provision or repair one stage at a time; extra Helm values close the `build --write-values` seam
+opensandbox-bench env up --values build/helm-overrides.yaml --json
+opensandbox-bench env up --only template,pool --json      # steps: [{name, status, duration_ms, error, warnings}]
+
+# Inspect what is actually running (image digests, template phase, pool fastlets, leaked isolation taints)
+opensandbox-bench env status --json                       # exits 2 when not ready
+opensandbox-bench env status --wait --timeout 15m         # poll until ready; a timeout is still exit 2 with the last status document
+
+# Separate teardown from verification
+opensandbox-bench env down --skip-audit --json
+opensandbox-bench env audit --json                        # post-teardown audit: exits 2 on any leak gate
+opensandbox-bench env audit --baseline baseline.json --json   # while the stack is running (see below)
+```
+
+A step that fails stops the pipeline; the `--json` result lists every later step as `skipped` so the next invocation can resume with `--only`. `--only` selects exactly the named steps and never opts into a gated one: `--only prepare-nodes` is rejected unless `--prepare-nodes` is passed as well, and `redis` / `otel` must be enabled by the profile. A step re-derives whatever an earlier step would have produced (the `pool` step resolves the dataplane pull secrets itself when `pull-secrets` did not run), so any `--only` combination applies the same objects as the full pipeline.
+
+`env plan` prints the full resolved Helm values, including everything passed with `--values`, with credential-like values redacted: keys ending in `password`, `token`, `api_key`, `secret`, `credentials`, or `dsn` (case and punctuation ignored), the `value` of a `{name, value}` pair whose `name` looks like a credential, and `key = value` / `key: value` assignments with such keys inside multi-line strings such as `opensandbox-server.configToml`. Pass `--show-secrets` to print them verbatim. Redaction goes by key name only, so review plan output before pasting it anywhere. `env down` runs every step before the Helm uninstall best-effort: problems are logged and listed under `warnings` in the `--json` result instead of failing the teardown, and leftover isolation taints are cleared before the uninstall so they cannot be skipped by a failed uninstall.
+
+### Run primitives
+
+`run` (and the in-cluster `worker run` it drives) hides three side effects by default; each has an opt-out so the step can be done explicitly instead:
+
+- `--template-id <id>` uses that server-catalog template as-is, after checking that it exists and is `Succeeded` (skipped only when the server does not expose the catalog API); without it the worker lists, adopts, or creates the golden OverlayBD template.
+- `--no-leak-audit` skips the post-run leak audit; audit several runs together with `worker leak-audit baseline` before and `worker leak-audit check --baseline` after.
+- `--warmup <n>` controls the unmeasured warm-up sandbox creations per suite (default `2`, `0` disables).
+
+`env audit` has two modes. After `env down` it is the post-teardown audit: any ublk device, Firecracker PID, or OOM kill is a leak. While the stack is still running that would miscount the warm ublk pool and pre-run OOM kills, so it then behaves like `worker leak-audit check`: with `--baseline <file>` (counters captured by `worker leak-audit baseline` before the runs) it reports true deltas; without one it captures the counters immediately before measuring, so the OOM-kill, ublk-device, and clean-slot gates compare the cluster with itself and are reported as `checks.*: "not_evaluated"` with `incomplete: true` and a warning, while residual CRs, deleting slots, Firecracker PIDs, and StateRoot headroom are still judged. When the fastlet image exports no per-state admission slot series, the slot-leak gate cannot be evaluated: the audit then reports `checks.admission_slots: "unknown"` and `incomplete: true` with a warning instead of passing silently.
+
+Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
+
+## Reference ACK Environment
+
+Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`):
+
+```mermaid
+flowchart TB
+    CLI["Local CLI: opensandbox-bench"] -->|"kubeconfig + pods/exec"| APIServer["Kubernetes API Server"]
+
+    subgraph BenchNS["Namespace: opensandbox-bench-run"]
+        Runner["Runner Pod (opensandbox-bench worker)"]
+        Reg["Local OCI Registry (registry:2 :5000)"]
+    end
+
+    subgraph SysNS["Namespace: opensandbox-system"]
+        Server["opensandbox-server"]
+        Ingress["opensandbox-ingress-gateway (x2)"]
+        FSBCtrl["fast-sandbox-controller (/20 guest CIDR)"]
+    end
+
+    subgraph DataPlane["2x Bare-Metal ACK Nodes (192 vCPU / 755 GiB RAM each)"]
+        subgraph RuntimeDS["firecracker-runtime DaemonSet"]
+            FCAgent["firecracker-agent + overlaybd-ublkd + janitor"]
+        end
+        subgraph PoolPod["SandboxPool Fastlet Pod (1 per node)"]
+            Fastlet["fastlet + fastlet-proxy + egress (dns+nft)"]
+            MicroVMs["fsb0 Bridge -> Firecracker MicroVMs (OverlayBD)"]
+        end
+    end
+
+    APIServer --> Runner
+    Runner -->|"POST /v1/sandboxes"| Server
+    Runner -->|"Health & Exec Probes"| Ingress
+    Runner -->|"Host Telemetry"| FCAgent
+    Server -->|"FastPath gRPC"| FSBCtrl
+    Ingress -->|"Proxy"| Fastlet
+    FSBCtrl -->|"Placement & CIDR"| Fastlet
+    Fastlet --> MicroVMs
+    Fastlet --> FCAgent -->|"Plain HTTP OCI"| Reg
+```
+
+- **Guest network CIDR**: `FAST_SANDBOX_NETWORK_CIDR` uses a `/20` block (4,094 IPs) propagated by `fast-sandbox-controller` to remove the default `/24` ceiling; each Fastlet `fsb0` bridge remains bounded by Linux `BR_MAX_PORTS=1024` (max 1,023 sandboxes/pod).
+- **Local registry & warm caches**: In-cluster `registry:2` (`plainHTTP: true`) keeps template/snapshot pulls on the cluster network, paired with pre-warmed `overlaybd-ublkd` device pools, OCI blob caches, and `WarmupRuns=2` before timed measurements. See each report's methodology card and [`tools/Makefile`](./tools/Makefile) for exact parameters and build targets.

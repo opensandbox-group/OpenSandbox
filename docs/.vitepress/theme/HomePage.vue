@@ -547,7 +547,9 @@ onUnmounted(() => {
           ><span class="os-flow-ready">Ready</span>
         </div>
         <a
-          :href="withBase('/architecture/fast-sandbox/performance')"
+          href="https://github.com/opensandbox-group/OpenSandbox/tree/main/benchmark"
+          target="_blank"
+          rel="noopener"
           class="os-text-link"
           >Read the benchmark & conditions <span aria-hidden="true">↗</span></a
         >
@@ -568,7 +570,7 @@ onUnmounted(() => {
         </p>
       </div>
       <div class="os-control-grid">
-        <a :href="withBase('/guides/network-isolation')" class="os-control-item"
+        <a :href="withBase('/guides/network-security')" class="os-control-item"
           ><svg
             viewBox="0 0 40 40"
             fill="none"

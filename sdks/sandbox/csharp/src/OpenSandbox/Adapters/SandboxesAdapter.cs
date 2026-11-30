@@ -54,6 +54,32 @@ internal sealed class SandboxesAdapter : ISandboxes
         return string.Join("&", metadata.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
     }
 
+    /// <summary>
+    /// Appends the 1-based list pagination parameters, leaving out unset values so
+    /// the server defaults apply. Non-positive values are rejected before any request
+    /// is sent; the server still enforces its own page size limit.
+    /// </summary>
+    private static void AddPagination(List<string> queryParts, int? page, int? pageSize)
+    {
+        AddPositiveQueryParam(queryParts, "page", page);
+        AddPositiveQueryParam(queryParts, "pageSize", pageSize);
+    }
+
+    private static void AddPositiveQueryParam(List<string> queryParts, string name, int? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        if (value <= 0)
+        {
+            throw new InvalidArgumentException($"{name} must be a positive integer, got {value}");
+        }
+
+        queryParts.Add($"{name}={value}");
+    }
+
     public async Task<CreateSandboxResponse> CreateSandboxAsync(
         CreateSandboxRequest request,
         CancellationToken cancellationToken = default)
@@ -87,15 +113,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.Add($"metadata={Uri.EscapeDataString(EncodeMetadataFilter(@params.Metadata))}");
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/sandboxes?{string.Join("&", queryParts)}"
@@ -198,15 +216,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.AddRange(@params.States.Select(state => $"state={Uri.EscapeDataString(state)}"));
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/snapshots?{string.Join("&", queryParts)}"
@@ -250,15 +260,7 @@ internal sealed class SandboxesAdapter : ISandboxes
             queryParts.Add($"metadata={Uri.EscapeDataString(EncodeMetadataFilter(@params.Metadata))}");
         }
 
-        if (@params?.Page.HasValue == true)
-        {
-            queryParts.Add($"page={@params.Page.Value}");
-        }
-
-        if (@params?.PageSize.HasValue == true)
-        {
-            queryParts.Add($"pageSize={@params.PageSize.Value}");
-        }
+        AddPagination(queryParts, @params?.Page, @params?.PageSize);
 
         var path = queryParts.Count > 0
             ? $"/templates?{string.Join("&", queryParts)}"
@@ -492,6 +494,10 @@ internal sealed class SandboxesAdapter : ISandboxes
             Name = element.TryGetProperty("name", out var name) && name.ValueKind != JsonValueKind.Null
                 ? name.GetString()
                 : null,
+            // Responses that predate the mode field read back as "full".
+            Mode = element.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String
+                ? mode.GetString() ?? SnapshotModes.Full
+                : SnapshotModes.Full,
             Status = new SnapshotStatus
             {
                 State = status.GetProperty("state").GetString() ?? throw new SandboxApiException("Missing status.state in response"),

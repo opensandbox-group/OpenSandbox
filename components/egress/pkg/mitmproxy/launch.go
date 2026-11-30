@@ -139,7 +139,7 @@ const SubjectRevisionScriptPath = "/var/egress/mitmscripts/subject_runtime.py"
 const subjectRevisionEnvPrefix = "OPENSANDBOX_EGRESS_SUBJECT_REVISION_"
 
 // SubjectRevisionIPCConfig is an internal handoff, never an operator setting.
-// It deliberately has no single SubjectGeneration or live admission fields.
+// It deliberately has no single SubjectGeneration.
 type SubjectRevisionIPCConfig struct {
 	SocketPath            string
 	SessionToken          string
@@ -147,6 +147,12 @@ type SubjectRevisionIPCConfig struct {
 	MaxSubjects           int
 	MaxSnapshotBytes      int
 	RetainedPayloadBudget int64
+	TLSAdmission          bool
+	TLSCapacity           int
+	ProcessTLSCapacity    int
+	// DrainTimeoutSeconds bounds subject transport retirement after a binding
+	// transition. It is shipped and validated only when TLSAdmission is set.
+	DrainTimeoutSeconds int
 }
 
 func validateSubjectRevisionIPCConfig(cfg Config) error {
@@ -160,6 +166,11 @@ func validateSubjectRevisionIPCConfig(cfg Config) error {
 		subject.MaxSubjects <= 0 || subject.MaxSnapshotBytes <= 0 ||
 		int64(subject.MaxSubjects) > math.MaxInt64/2/int64(subject.MaxSnapshotBytes) ||
 		subject.RetainedPayloadBudget < 2*int64(subject.MaxSubjects)*int64(subject.MaxSnapshotBytes) {
+		return errInvalidRevisionIPCConfig
+	}
+	if subject.TLSAdmission && (subject.TLSCapacity < 1 || subject.TLSCapacity > 1<<20 ||
+		subject.ProcessTLSCapacity < 1 || subject.ProcessTLSCapacity > 1<<20 ||
+		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300) {
 		return errInvalidRevisionIPCConfig
 	}
 	count := 0
@@ -196,7 +207,7 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		// intentionally: the disabled path has no reader for this prefix.
 		return env
 	}
-	clean := make([]string, 0, len(env)+7)
+	clean := make([]string, 0, len(env)+12)
 	for _, value := range env {
 		name, _, _ := strings.Cut(value, "=")
 		if !strings.HasPrefix(name, subjectRevisionEnvPrefix) {
@@ -204,7 +215,7 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		}
 	}
 	s := cfg.SubjectRevisionIPC
-	return append(clean,
+	clean = append(clean,
 		subjectRevisionEnvPrefix+"MODE=subject-v2",
 		subjectRevisionEnvPrefix+"SOCKET="+s.SocketPath,
 		subjectRevisionEnvPrefix+"TOKEN="+s.SessionToken,
@@ -213,6 +224,19 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		subjectRevisionEnvPrefix+"MAX_SNAPSHOT_BYTES="+strconv.Itoa(s.MaxSnapshotBytes),
 		subjectRevisionEnvPrefix+"RETAINED_PAYLOAD_BUDGET="+strconv.FormatInt(s.RetainedPayloadBudget, 10),
 	)
+	if s.TLSAdmission {
+		clean = append(clean, subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
+			subjectRevisionEnvPrefix+"TLS_CAPACITY="+strconv.Itoa(s.TLSCapacity),
+			subjectRevisionEnvPrefix+"PROCESS_TLS_CAPACITY="+strconv.Itoa(s.ProcessTLSCapacity),
+			subjectRevisionEnvPrefix+"DRAIN_TIMEOUT_SECONDS="+strconv.Itoa(s.DrainTimeoutSeconds),
+			// The child reads its static passthrough policy only from this
+			// handoff: inheritance is stripped above and main.go rejects an
+			// operator-set value for fast-sandbox, so the policy is empty.
+			// parse_handoff treats a missing value as an error, including for
+			// an empty policy, so admission must ship it explicitly.
+			constants.EnvMitmproxyPassthroughHosts+"=[]")
+	}
+	return clean
 }
 
 // Running: child mitmdump; use GracefulShutdown to SIGTERM+reap before process exit.
@@ -358,6 +382,10 @@ func buildMitmdumpArgs(cfg Config) []string {
 		args = append(args, "--set", "ssl_insecure=true")
 	}
 
+	if cfg.SubjectRevisionIPC != nil && cfg.SubjectRevisionIPC.TLSAdmission {
+		args = append(args, "--set", "http2=false")
+	}
+
 	args = append(args, "-s", systemScriptPath)
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" {
 		args = append(args, "-s", upstreamProxyScriptPath)
@@ -450,9 +478,10 @@ func validRevisionIPCGeneration(value string) bool {
 }
 
 // forwardMitmdumpOutput relays credential proxy log lines from mitmdump
-// stdout/stderr into the egress zap logger at warn level, so they land in the
-// same sink as egress logs (OPENSANDBOX_LOG_OUTPUT) and stand out from
-// mitmproxy's own high-volume flow logs, which are dropped.
+// stdout/stderr into the egress zap logger (info for binding-applied /
+// substitution audit lines, warn for rejections, failures, and diagnostics),
+// so they land in the same sink as egress logs (OPENSANDBOX_LOG_OUTPUT) while
+// mitmproxy's own high-volume flow logs are dropped.
 func forwardMitmdumpOutput(r io.ReadCloser) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -460,6 +489,13 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 		line := strings.TrimRight(scanner.Text(), " \t\r")
 		msg, ok := credentialProxyMessage(line)
 		if !ok {
+			continue
+		}
+		if strings.HasPrefix(msg, "credential proxy: tls-budget-v1 ") {
+			scope, occupied, budget, ok := tlsBudgetEvent(msg)
+			if ok {
+				telemetry.RecordTLSBudget(scope, occupied, budget)
+			}
 			continue
 		}
 		if strings.HasPrefix(msg, "credential proxy: tls-admission-") {
@@ -473,6 +509,10 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 			telemetry.RecordTLSShadow(strings.TrimPrefix(msg, "credential proxy: tls-shadow "))
 			continue
 		}
+		if isCredentialProxyInfoMessage(msg) {
+			log.Infof("[mitmproxy] %s", msg)
+			continue
+		}
 		log.Warnf("[mitmproxy] %s", msg)
 	}
 	// On ErrTooLong (a newline-free line over the buffer limit) Scan stops
@@ -481,7 +521,27 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 	_ = r.Close()
 }
 
+func isCredentialProxyInfoMessage(msg string) bool {
+	return strings.HasPrefix(msg, "credential proxy: applied binding=") ||
+		strings.HasPrefix(msg, "credential proxy: applied body substitutions ") ||
+		strings.HasPrefix(msg, "credential proxy: substitution miss ") ||
+		strings.HasPrefix(msg, "credential proxy: subject request reason=binding_processed") ||
+		strings.HasPrefix(msg, "credential proxy: subject request reason=body_processed")
+}
+
 const tlsAdmissionPrefix = "credential proxy: tls-admission-v1"
+
+func tlsBudgetEvent(msg string) (scope string, occupied, budget int64, ok bool) {
+	payload, found := strings.CutPrefix(msg, "credential proxy: tls-budget-v1 ")
+	parts := strings.Split(payload, " ")
+	if !found || len(parts) != 3 || (parts[0] != "process" && parts[0] != "subject") {
+		return "", 0, 0, false
+	}
+	occupied, first := strconv.ParseInt(parts[1], 10, 64)
+	budget, second := strconv.ParseInt(parts[2], 10, 64)
+	return parts[0], occupied, budget, first == nil && second == nil &&
+		occupied >= 0 && budget >= 1 && budget <= 1<<20 && occupied <= budget
+}
 
 // tlsAdmissionEvent validates framing only. The recorder validates the closed
 // decision/reason pairs before creating attributes.
@@ -513,6 +573,11 @@ func credentialProxyMessage(line string) (string, bool) {
 	}
 	if !strings.HasPrefix(line, "credential proxy:") {
 		return "", false
+	}
+	if strings.HasPrefix(line, "credential proxy: tls-budget-") {
+		if _, _, _, ok := tlsBudgetEvent(line); !ok {
+			return "", false
+		}
 	}
 	return line, true
 }

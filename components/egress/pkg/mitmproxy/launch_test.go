@@ -15,11 +15,17 @@
 package mitmproxy
 
 import (
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -281,6 +287,67 @@ func TestCredentialProxyMessageRejectsNonProxyLines(t *testing.T) {
 	require.False(t, ok)
 	_, ok = credentialProxyMessage("")
 	require.False(t, ok)
+}
+
+func TestForwardMitmdumpOutputKeepsSafeUpstreamTLSFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.log")
+	previous := log.Logger
+	log.Logger = slogger.MustNew(slogger.Config{Level: "warn", OutputPaths: []string{path}})
+	t.Cleanup(func() { log.Logger = previous })
+
+	const event = `{"level":"warn","component":"egress","event":"upstream_tls_failure","reason":"self_signed","connection_id":"97de1c95-1bd9-49bc-bc0f-ec8f9cb3acbd"}`
+	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
+		"[12:34:56.789] Server TLS handshake failed. raw-peer-detail\n" +
+			"[12:34:56.790] credential proxy: upstream-tls-failure " + event + "\n",
+	)))
+	require.NoError(t, log.Logger.Sync())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var entry struct {
+		Level string `json:"level"`
+		Msg   string `json:"msg"`
+	}
+	require.NoError(t, json.Unmarshal(data, &entry))
+	require.Equal(t, "warn", entry.Level)
+	require.Equal(t, "[mitmproxy] credential proxy: upstream-tls-failure "+event, entry.Msg)
+}
+
+func TestForwardMitmdumpOutputRoutesInfoAndWarnLevels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.log")
+	previous := log.Logger
+	log.Logger = slogger.MustNew(slogger.Config{Level: "info", OutputPaths: []string{path}})
+	t.Cleanup(func() { log.Logger = previous })
+
+	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
+		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n" +
+			"[12:34:56.002] credential proxy: applied binding=app-cred,ait-exchange revision=2 host=api.example.com method=GET headers=Private-Token,X-Workload-Id exchange=1 subject=s-uid1 client_ip=10.0.0.2\n" +
+			"[12:34:56.003] credential proxy: applied body substitutions binding=body-sub host=api.example.com method=POST subject=s-uid1 client_ip=10.0.0.2\n" +
+			"[12:34:56.004] credential proxy: substitution miss binding=sub-b revision=2 host=api.example.com method=GET subject=s-uid1 client_ip=10.0.0.2\n" +
+			"[12:34:56.005] credential proxy: subject request reason=binding_processed\n" +
+			"[12:34:56.006] credential proxy: ambiguous binding match for GET api.example.com/v1 subject=s-uid1 client_ip=10.0.0.2\n" +
+			"[12:34:56.007] credential proxy: exchange resolve failed binding=ait-exchange reason=http_504 subject=s-uid1 client_ip=10.0.0.2\n",
+	)))
+	require.NoError(t, log.Logger.Sync())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 6)
+
+	type logEntry struct {
+		Level string `json:"level"`
+		Msg   string `json:"msg"`
+	}
+	wantLevels := []string{"info", "info", "info", "info", "warn", "warn"}
+	for i, line := range lines {
+		var entry logEntry
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		require.Equal(t, wantLevels[i], entry.Level, "line %d: %s", i, entry.Msg)
+		if i != 3 {
+			require.Contains(t, entry.Msg, "subject=s-uid1 client_ip=10.0.0.2")
+		} else {
+			require.Equal(t, "[mitmproxy] credential proxy: subject request reason=binding_processed", entry.Msg)
+		}
+	}
 }
 
 func TestBuildMitmdumpArgsTrustDirAndExtraCABothSet(t *testing.T) {
