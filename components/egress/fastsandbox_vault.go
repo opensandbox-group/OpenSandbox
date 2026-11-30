@@ -44,6 +44,8 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
+const vaultProxyInstallationNotConfirmed = "Vault write: proxy installation not confirmed"
+
 // validVaultSubjectID keeps the path-derived UID opaque: bounded, no
 // separators, dot-segments, or control characters — it names the subject's
 // vault file once persistence lands.
@@ -220,6 +222,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			created = candidate.Created()
 		case http.MethodDelete:
 			candidate, err = store.PrepareDelete()
+			if errors.Is(err, credentialvault.ErrNotFound) {
+				return s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
+			}
 		}
 		if err != nil {
 			return func() { writeVaultRelayError(w, err) }
@@ -310,8 +315,19 @@ func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter
 			success()
 			return
 		}
-		http.Error(w, "Vault write: proxy installation not confirmed", http.StatusServiceUnavailable)
+		http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable)
 	}
+}
+
+// A local tombstone is not proof of proxy cutover. Under the commit locks,
+// require the ACK for this empty snapshot, not an older empty snapshot with
+// the same digest: another install may have run in between.
+func (s *fastSandboxPolicyServer) vaultDeleteNotFoundResponseLocked(w http.ResponseWriter, subj subject.Subject, fence subject.Fencing) func() {
+	d := s.subjectDrain
+	if d != nil && d.tlsAdmission && (!s.subjectSnapshotAcknowledgedLocked(subj, fence) || d.acked[subj].emptySnapshot != d.snapshots[subj]) {
+		return func() { http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable) }
+	}
+	return func() { http.Error(w, credentialvault.ErrNotFound.Error(), http.StatusNotFound) }
 }
 
 // writeVaultRelayWriteResponse maps the committed mutation onto the relay

@@ -365,6 +365,9 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
 			return func() { http.Error(w, "private state precondition mismatch", 412) }
 		}
+		if r.Method == http.MethodDelete && vf.State != credentialvault.FileStateActive {
+			return s.vaultDeleteNotFoundResponseLocked(w, subj, entry.fence)
+		}
 		if vf.StateRevision == math.MaxUint64 || r.Method == http.MethodPut && vf.Revision == math.MaxInt64 {
 			return func() { http.Error(w, "Vault sequence exhausted", 409) }
 		}

@@ -448,7 +448,7 @@ def relay_patch(
 def relay_delete(service, sandbox_id: str) -> None:
     state = _read_writer_state(service, sandbox_id)
     if state is not None:
-        _require_active(state)
+        # A local tombstone cannot confirm cutover; the writer owns that check.
         _writer_mutation(service, sandbox_id, "DELETE", state, {})
     else:
         _relay(service, sandbox_id, method="DELETE")

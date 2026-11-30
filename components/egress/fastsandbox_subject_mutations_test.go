@@ -115,6 +115,53 @@ func TestFastSandboxSubjectSnapshotMutationLegacyVault(t *testing.T) {
 	}
 }
 
+func TestFastSandboxAbsentVaultDeleteRequiresCurrentEmptyACK(t *testing.T) {
+	for _, version := range []string{"v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			var srv *fastSandboxPolicyServer
+			var uid string
+			var remove func() int
+			if version == "v1" {
+				srv, _, _ = fastSandboxTestServer(t)
+				uid = testUID
+				require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, uid, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+				remove = func() int { return doVault(t, srv, http.MethodDelete, uid, "", "").Code }
+			} else {
+				var owner actionhandler.Owner
+				srv, owner = writerTestServer(t)
+				uid = owner.SandboxUID
+				require.Equal(t, http.StatusOK, writerInit(t, srv, owner, true))
+				state := writerState(t, srv, owner)
+				remove = func() int { return writerMutation(t, srv, owner, http.MethodDelete, state, "") }
+			}
+			require.Equal(t, http.StatusNotFound, remove(), "without credential-bound admission")
+
+			// Model only the ACK state of an already absent Vault; no receiver
+			// process, IPC, or credentials are needed for this HTTP test.
+			subj := subject.FromSandboxUID(uid)
+			fence := srv.subjFence[subj]
+			current := &fastSandboxSubjectSnapshot{}
+			prior := &fastSandboxSubjectSnapshot{}
+			const epoch = "current-child"
+			ack := fastSandboxSubjectACK{fence: fence, controlEpoch: epoch, registration: 1, emptySnapshot: prior}
+			drain := &fastSandboxSubjectDrain{
+				tlsAdmission:  true,
+				current:       &fastSandboxSubjectEpoch{handoff: mitmproxy.SubjectRevisionIPCConfig{ControlGeneration: epoch}},
+				snapshots:     map[subject.Subject]*fastSandboxSubjectSnapshot{subj: current},
+				registrations: map[subject.Subject]uint64{subj: 1},
+				acked:         make(map[subject.Subject]fastSandboxSubjectACK),
+			}
+			srv.subjectDrain = drain
+			require.Equal(t, http.StatusServiceUnavailable, remove(), "missing ACK")
+			drain.acked[subj] = ack
+			require.Equal(t, http.StatusServiceUnavailable, remove(), "an identical predecessor is insufficient")
+			ack.emptySnapshot = current
+			drain.acked[subj] = ack
+			require.Equal(t, http.StatusNotFound, remove(), "current empty snapshot acknowledged")
+		})
+	}
+}
+
 func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

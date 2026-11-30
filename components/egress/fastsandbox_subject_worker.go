@@ -107,6 +107,7 @@ type fastSandboxSubjectACK struct {
 	fence               subject.Fencing
 	controlEpoch        string
 	digest              [sha256.Size]byte
+	emptySnapshot       *fastSandboxSubjectSnapshot // exact empty install; never retains a snapshot with credentials
 	registration        uint64
 	authorityGeneration uint64
 }
@@ -968,7 +969,11 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				// coordinator-local one returned by Apply after a rebind.
 				wire := candidate
 				wire.DecisionEpoch += installer.transport.base
-				d.acked[intent.subj] = fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				ack := fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				if intent.snapshot.vaultRevision == 0 {
+					ack.emptySnapshot = intent.snapshot
+				}
+				d.acked[intent.subj] = ack
 				d.wakeACKWaitersLocked(intent.subj)
 				acknowledged = true
 			}
