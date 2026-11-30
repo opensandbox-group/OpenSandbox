@@ -55,9 +55,22 @@ type Controller struct {
 
 type jupyterKernel struct {
 	mu       sync.Mutex
+	closeMu  sync.Mutex
+	inUse    bool
+	deleted  bool
 	kernelID string
 	client   *jupyter.Client
 	language Language
+}
+
+func (k *jupyterKernel) markDeletedAndDisconnect() {
+	k.closeMu.Lock()
+	k.deleted = true
+	busy := k.inUse
+	k.closeMu.Unlock()
+	if !busy && k.client != nil {
+		k.client.DisconnectFromKernel()
+	}
 }
 
 type commandKernel struct {
