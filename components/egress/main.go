@@ -100,7 +100,7 @@ func main() {
 	// Sandbox Actions Handler protocol. Sidecar stays the default; the two
 	// profiles are mutually exclusive deployment forms.
 	if profile == constants.ProfileFastSandbox {
-		runFastSandboxProfile(ctx, upstreamSpec)
+		runFastSandboxProfile(ctx, upstreamSpec, fsbMode)
 		return
 	}
 

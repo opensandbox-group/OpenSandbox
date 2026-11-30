@@ -43,7 +43,7 @@ func TestFSBDefaultRejectsDisabledLegacyGates(t *testing.T) {
 	}
 }
 
-// This same test also runs unchanged against the pre-default-change source.
+// Legacy control flags and child environment remain unchanged.
 func TestFSBAllAndSidecarStartupDifferential(t *testing.T) {
 	for _, profile := range []string{constants.ProfileFastSandbox, constants.ProfileSidecar, ""} {
 		t.Run(profile, func(t *testing.T) {
@@ -64,7 +64,7 @@ func TestFSBAllAndSidecarStartupDifferential(t *testing.T) {
 			before := os.Environ()
 			mode, err := revisionRuntimeStartup(profile)
 			require.NoError(t, err)
-			require.Equal(t, fastSandboxInterceptionMode{}, mode)
+			require.Equal(t, fastSandboxInterceptionMode{explicit: profile == constants.ProfileFastSandbox}, mode)
 			require.Equal(t, before, os.Environ())
 			if profile == constants.ProfileFastSandbox {
 				startupFSBInterceptionMode = &mode
