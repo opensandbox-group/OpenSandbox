@@ -930,7 +930,7 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 				return
 			}
 		}
-		if isTarget && failOperation == "suspend-ack" && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		if (isTarget && failOperation == "suspend-ack" && !firstPrepare || failOperation == "reuse-ack" && event.Target.SubjectKey == "s-successor") && event.Path == "/v2/revisions/prepare" {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
@@ -966,7 +966,7 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 		if err != nil {
 			return
 		}
-		if failOperation == "suspend-ack" && isTarget && event.Path == "/v2/revisions/commit" && !duplicateCommit {
+		if (failOperation == "suspend-ack" || failOperation == "reuse-ack") && isTarget && event.Path == "/v2/revisions/commit" && !duplicateCommit {
 			fault.once.Do(func() { close(fault.reached) })
 			select {
 			case <-fault.release:
