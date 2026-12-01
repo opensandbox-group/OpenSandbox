@@ -15,6 +15,7 @@
 import { SandboxApiException } from "../core/exceptions.js";
 import { willInjectClientIp } from "./clientIp.js";
 import { SUPPRESS_CLIENT_IP } from "./connection.js";
+import { createWakeRetryFetch, unwrapWakeRetryFetch } from "./wakeRetry.js";
 
 /**
  * Cross-origin redirect protection for protected OpenSandbox headers.
@@ -216,6 +217,15 @@ export function createRedirectSafeFetch(
     // the transport untouched rather than guessing.
     return baseFetch;
   }
+  // Keep wake retries outside the redirect guard so each wake attempt gets a
+  // fresh per-attempt deadline while the wake budget spans across attempts.
+  const wakeMeta = unwrapWakeRetryFetch(baseFetch);
+  if (wakeMeta) {
+    return createWakeRetryFetch({
+      baseFetch: createRedirectSafeFetch(baseUrl, wakeMeta.baseFetch, opts),
+      wakeRetry: wakeMeta.wakeRetry,
+    });
+  }
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   // Like requestTimeoutSeconds, a non-positive or non-finite value means no
   // deadline. setTimeout would otherwise fire almost at once for either.
@@ -304,50 +314,51 @@ export function createRedirectSafeFetch(
           overallTimeoutMs,
         )
       : undefined;
-    const hopSignal = combineSignals(signal, chainController?.signal);
 
-    // Materialized lazily: until a redirect is actually followed the caller's
-    // original header object is passed through unchanged.
-    let headers: Headers | undefined;
-    let suppressClientIp = false;
+    try {
+      const hopSignal = combineSignals(signal, chainController?.signal);
 
-    const buildHopInit = (
-      includeHeaders: boolean,
-      nextBody: BodyInit | null | undefined,
-    ): RequestInit => {
-      const hopInit: RequestInit = includeHeaders
+      // Materialized lazily: until a redirect is actually followed the caller's
+      // original header object is passed through unchanged.
+      let headers: Headers | undefined;
+      let suppressClientIp = false;
+
+      const buildHopInit = (
+        includeHeaders: boolean,
+        nextBody: BodyInit | null | undefined,
+      ): RequestInit => {
+        const hopInit: RequestInit = includeHeaders
+          ? {
+              ...baseInit,
+              method,
+              headers,
+              body: nextBody ?? undefined,
+              signal: hopSignal,
+              redirect: "manual",
+            }
+          : { ...baseInit, signal: hopSignal, redirect: "manual" };
+        if (nextBody == null) {
+          // `duplex` is body-coupled; some runtimes reject it on a body-less hop.
+          delete (hopInit as Record<string, unknown>).duplex;
+        }
+        if (suppressClientIp) {
+          (hopInit as Record<PropertyKey, unknown>)[SUPPRESS_CLIENT_IP] = true;
+        }
+        return hopInit;
+      };
+
+      let hopInit: RequestInit = request
         ? {
             ...baseInit,
             method,
-            headers,
-            body: nextBody ?? undefined,
+            headers: initialHeaders,
+            body: body ?? undefined,
             signal: hopSignal,
             redirect: "manual",
           }
-        : { ...baseInit, signal: hopSignal, redirect: "manual" };
-      if (nextBody == null) {
-        // `duplex` is body-coupled; some runtimes reject it on a body-less hop.
-        delete (hopInit as Record<string, unknown>).duplex;
-      }
-      if (suppressClientIp) {
-        (hopInit as Record<PropertyKey, unknown>)[SUPPRESS_CLIENT_IP] = true;
-      }
-      return hopInit;
-    };
+        : buildHopInit(false, body);
+      if (body == null) delete (hopInit as Record<string, unknown>).duplex;
 
-    let hopInit: RequestInit = request
-      ? {
-          ...baseInit,
-          method,
-          headers: initialHeaders,
-          body: body ?? undefined,
-          signal: hopSignal,
-          redirect: "manual",
-        }
-      : buildHopInit(false, body);
-    if (body == null) delete (hopInit as Record<string, unknown>).duplex;
-
-    try {
       for (let hop = 0; ; hop++) {
         const response = await baseFetch(currentUrl, hopInit);
 

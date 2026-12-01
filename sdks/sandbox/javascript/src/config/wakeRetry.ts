@@ -209,6 +209,24 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+interface WakeRetryWrapperMetadata {
+  readonly baseFetch: typeof fetch;
+  readonly wakeRetry: WakeRetryOptions;
+}
+
+const WAKE_WRAPPED = new WeakMap<typeof fetch, WakeRetryWrapperMetadata>();
+
+/**
+ * Return the underlying transport and wake policy when `fn` was wrapped by
+ * `createWakeRetryFetch` with wake retries enabled, allowing outer guards
+ * (such as `createRedirectSafeFetch`) to sit inside the wake retry loop.
+ */
+export function unwrapWakeRetryFetch(
+  fn: typeof fetch,
+): WakeRetryWrapperMetadata | undefined {
+  return WAKE_WRAPPED.get(fn);
+}
+
 /**
  * Wrap a fetch with the OSEP-0024 wake retry contract.
  *
@@ -229,7 +247,7 @@ export function createWakeRetryFetch(opts: {
   const baseFetch = opts.baseFetch;
   const policy = opts.wakeRetry;
 
-  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const wrapped: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     if (!policy.enabled) {
       return baseFetch(input, init);
     }
@@ -323,4 +341,9 @@ export function createWakeRetryFetch(opts: {
       await sleepWithAbort(retryAfterMs, signal);
     }
   };
+
+  if (policy.enabled) {
+    WAKE_WRAPPED.set(wrapped, { baseFetch, wakeRetry: policy });
+  }
+  return wrapped;
 }

@@ -13,10 +13,14 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import {
   ConnectionConfig,
+  DefaultAdapterFactory,
   SandboxApiException,
   SandboxWakeTimeoutException,
   SandboxError,
@@ -30,6 +34,8 @@ import {
   WAKE_MARKER_VALUE,
   WAKE_DEFAULT_RETRY_AFTER_MS,
   RETRY_AFTER_CAP_MS,
+  _resetClientIpCacheForTest,
+  _setClientIpForTest,
 } from "../dist/internal.js";
 
 const POLICY = { enabled: true, maxAttempts: 5, overallDeadlineSeconds: 60 };
@@ -465,3 +471,172 @@ function makeCountingStub(countNext) {
     return new Response(null, { status: 200 });
   };
 }
+
+async function startWakeServer(t, handler) {
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test("redirect-guarded fetch and sseFetch keep wake retries outside per-attempt requestTimeoutSeconds", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let pingAttempts = 0;
+  let cmdAttempts = 0;
+  let createAttempts = 0;
+  const receivedCreateBodies = [];
+
+  const url = await startWakeServer(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+
+    // Each attempt takes 110ms (< 250ms requestTimeoutSeconds), while 3 attempts
+    // take ~330ms (> 250ms). An outer redirect deadline would falsely abort here.
+    await sleep(110);
+
+    if (req.url === "/ping") {
+      pingAttempts += 1;
+      if (pingAttempts < 3) {
+        res.writeHead(503, {
+          [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+          "Retry-After": "0",
+        });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+
+    if (req.url === "/command") {
+      cmdAttempts += 1;
+      if (cmdAttempts < 3) {
+        res.writeHead(503, {
+          [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+          "Retry-After": "0",
+        });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        'data: {"type":"stdout","text":"awake","timestamp":1}\n\n' +
+        'data: {"type":"execution_complete","timestamp":2,"execution_time":1,"exit_code":0}\n\n',
+      );
+      return;
+    }
+
+    if (req.url === "/v1/sandboxes" && req.method === "POST") {
+      createAttempts += 1;
+      receivedCreateBodies.push(rawBody);
+      if (createAttempts < 3) {
+        res.writeHead(503, {
+          [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+          "Retry-After": "0",
+        });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "sbx-awake",
+        status: { state: "Pending" },
+        createdAt: "2026-01-01T00:00:00Z",
+        expiresAt: "2026-01-01T01:00:00Z",
+        entrypoint: ["sleep", "infinity"],
+      }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    apiKey: "tenant-secret",
+    requestTimeoutSeconds: 0.25,
+    wakeMaxAttempts: 5,
+    wakeOverallDeadlineSeconds: 5,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const factory = new DefaultAdapterFactory();
+  const execd = factory.createExecdStack({
+    connectionConfig,
+    execdBaseUrl: url,
+    endpointHeaders: { "X-EXECD-ACCESS-TOKEN": "execd-token" },
+  });
+  const lifecycle = factory.createLifecycleStack({
+    connectionConfig,
+    lifecycleBaseUrl: `${url}/v1`,
+  });
+
+  assert.equal(await execd.health.ping(), true);
+  assert.equal(pingAttempts, 3);
+
+  const execution = await execd.commands.run("echo awake");
+  assert.equal(execution.logs.stdout[0]?.text, "awake");
+  assert.equal(execution.exitCode, 0);
+  assert.equal(cmdAttempts, 3);
+
+  // openapi-fetch sends Request objects with JSON bodies; verify body replay survives all retries.
+  const created = await lifecycle.sandboxes.createSandbox({
+    image: { uri: "python:3.12" },
+    entrypoint: ["sleep", "infinity"],
+    timeout: 60,
+    resourceLimits: { cpu: "1", memory: "1Gi" },
+  });
+  assert.equal(created.id, "sbx-awake");
+  assert.equal(createAttempts, 3);
+  assert.equal(receivedCreateBodies[0], receivedCreateBodies[2]);
+});
+
+test("redirect-guarded sseFetch throws SandboxWakeTimeoutException when wake budget exhausts past requestTimeoutSeconds", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let attempts = 0;
+  const url = await startWakeServer(t, async (req, res) => {
+    attempts += 1;
+    req.resume();
+    await sleep(110);
+    res.writeHead(503, {
+      [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+      "Retry-After": "0",
+    });
+    res.end(JSON.stringify({ error: { code: "sandbox_wake_timeout" } }));
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    requestTimeoutSeconds: 0.25,
+    wakeMaxAttempts: 3,
+    wakeOverallDeadlineSeconds: 5,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const execd = new DefaultAdapterFactory().createExecdStack({
+    connectionConfig,
+    execdBaseUrl: url,
+    endpointHeaders: { "X-EXECD-ACCESS-TOKEN": "execd-token" },
+  });
+
+  await assert.rejects(
+    () => execd.commands.run("echo never"),
+    (err) => {
+      assert.ok(err instanceof SandboxWakeTimeoutException);
+      assert.equal(err.attempts, 3);
+      return true;
+    },
+  );
+  assert.equal(attempts, 3);
+});
