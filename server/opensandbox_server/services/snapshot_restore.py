@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from typing import NoReturn, cast
 
 from fastapi import HTTPException, status
+from fastapi.exceptions import RequestValidationError
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
 from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
@@ -283,8 +284,10 @@ def _ensure_vm_restore_resources(
     if frozen_memory is not None and caller_memory is None:
         limits["memory"] = _format_memory(frozen_memory)
     if limits:
-        # Snapshot requests require resourceLimits in schema validation.
-        cast(ResourceLimits, request.resource_limits).root = limits
+        if request.resource_limits is None:
+            request.resource_limits = ResourceLimits(root=limits)
+        else:
+            request.resource_limits.root = limits
 
 
 def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
@@ -450,6 +453,16 @@ def resolve_sandbox_image_from_request(
                 "message": f"Snapshot {snapshot_id} not found",
             },
         )
+
+    if snapshot.snapshot_type is not SnapshotType.VM_SNAPSHOT and request.resource_limits is None:
+        # Rootfs keeps the request-validation response before readiness checks.
+        raise RequestValidationError([{
+            "type": "value_error",
+            "loc": ("body",),
+            "msg": "Value error, resourceLimits is required when poolRef is not provided.",
+            "input": request.model_dump(mode="json", by_alias=True, exclude_unset=True),
+            "ctx": {"error": {}},
+        }])
 
     if snapshot.status.state != SnapshotState.READY:
         raise HTTPException(

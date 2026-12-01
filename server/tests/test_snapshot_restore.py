@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
@@ -19,7 +20,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from opensandbox_server.api.schema import CreateSandboxRequest, ResourceLimits
+from opensandbox_server.api import lifecycle
+from opensandbox_server.api.schema import CreateSandboxRequest, CreateSandboxResponse, ResourceLimits, SandboxStatus
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
@@ -185,6 +187,57 @@ def _patch_repo(monkeypatch, repo):
         "opensandbox_server.services.snapshot_restore.create_snapshot_runtime",
         lambda: SimpleNamespace(inspect_snapshot=lambda snapshot_id: status_from_record(repo.get(snapshot_id))),
     )
+
+
+def test_create_from_vm_snapshot_without_resource_limits_uses_cr_values(
+    client, auth_headers, monkeypatch, tmp_path,
+):
+    repo = _vm_snapshot_repo(tmp_path, resources={"cpu": 1000, "memory": 1024})
+    _patch_repo(monkeypatch, repo)
+    live = replace(status_from_record(repo.get("snap-vm-001")), resources={"cpu": 2000, "memory": 4096})
+    resolved_limits = []
+
+    async def create_sandbox(request):
+        resolved = resolve_sandbox_image_from_request(
+            request, runtime_type="kubernetes", vm_snapshot_restore_enabled=True,
+            snapshot_runtime=SimpleNamespace(inspect_snapshot=lambda _: live),
+        )
+        resolved_limits.append(resolved.resource_limits.root)
+        return CreateSandboxResponse(
+            id="restored-sandbox", status=SandboxStatus(state="Creating"),
+            createdAt=datetime.now(timezone.utc),
+        )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", SimpleNamespace(create_sandbox=create_sandbox))
+    response = client.post("/v1/sandboxes", headers=auth_headers, json={"snapshotId": "snap-vm-001"})
+
+    assert response.status_code == 202, response.text
+    assert resolved_limits == [{"cpu": "2", "memory": "4Gi"}]
+
+
+@pytest.mark.parametrize("state", [SnapshotState.READY, SnapshotState.CREATING])
+def test_rootfs_snapshot_without_resource_limits_still_returns_validation_error(
+    client, auth_headers, monkeypatch, tmp_path, state,
+):
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    repo.create(SnapshotRecord(
+        id="snap-rootfs", source_sandbox_id="src",
+        restore_config=SnapshotRestoreConfig(image="registry.example.com/snapshot:latest"),
+        status=SnapshotStatusRecord(state=state),
+    ))
+    _patch_repo(monkeypatch, repo)
+
+    async def create_sandbox(request):
+        resolve_sandbox_image_from_request(request)
+        pytest.fail("Rootfs without limits reached provisioning")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", SimpleNamespace(create_sandbox=create_sandbox))
+    response = client.post("/v1/sandboxes", headers=auth_headers, json={
+        "snapshotId": "snap-rootfs", "extensions": {"snapshotType": "VMSnapshot"},
+    })
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body"]
 
 
 def test_vm_restore_inherits_runtime_class(monkeypatch, tmp_path):
