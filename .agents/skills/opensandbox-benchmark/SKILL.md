@@ -120,7 +120,7 @@ Between every two suites (not only between `schedule-burst` concurrency tiers), 
 
 ### Key Suite Semantics (6-Suite Baseline)
 
-1. **`schedule-burst`**: Runs stepped concurrency waves `[1, 4, 8, 16, 32, 64, 128, 256, 512]` with `max(128, c)` attempts per tier (`attemptsPerLevel: 128`, `readinessPollMs: 10`) on `2 Fastlets × 1,000` slots. Automatically runs `WaitForPoolReplenished` + a 3-second settle between tiers after full Sandbox drain so each tier starts from a clean warm pool.
+1. **`schedule-burst`**: Runs stepped concurrency waves `[4, 8, 16, 32, 64, 128, 256, 512]` (starting at `c=4` to avoid idle bare-metal C-state cold-wake skew at `c=1`) with `max(128, c)` attempts per tier (`attemptsPerLevel: 128`, `readinessPollMs: 10`) on `2 Fastlets × 1,000` slots. Automatically runs `WaitForPoolReplenished` + a 3-second settle between tiers after full Sandbox drain so each tier starts from a clean warm pool.
 2. **`steady-churn`**: Sustained fixed-RPS create-exec-delete loop (`targetRps`, `durationSeconds`, `readinessPollMs`) measuring tail latency, host CPU, and slot conservation.
 3. **`high-density-soak`**: Multi-node active sandbox capacity (`oversellTiers`, `durationSecondsPerTier`, `measureRecovery`, `minStateRootFreeGiB`, `samplerIntervalSeconds`) measuring admission denials, Firecracker PSS/RSS, exec P99, OOM kills, and drain recovery.
 4. **`density-ramp`** *(single-Fastlet)*: Scale `SandboxPool` to 1 Fastlet (for example `minFastlets: 1`, `maxFastlets: 1`, `maxSandboxesPerPod: 900`) and wait until the Fastlet is Ready and `overlaybd-ublkd` has prewarmed to `POOL_LOW` before running. Retains all live sandboxes across `steps` (e.g. `[50, 100, 150, 200, 230, 400, 600, 800]`), sampling `/ping` P99 and host memory deltas at each step.
