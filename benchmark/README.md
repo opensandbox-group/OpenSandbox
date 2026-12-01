@@ -32,7 +32,7 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |
 | `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
 | `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
-| `rollout-disruption` | Upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
+| `rollout-disruption` | **Opt-in** (excluded from `--suite all`; run via `--suite rollout-disruption`): upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
 
 ## Quick Start (`opensandbox-bench`)
 

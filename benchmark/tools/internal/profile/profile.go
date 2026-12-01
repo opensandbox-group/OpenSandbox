@@ -476,9 +476,6 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		if rd.SurvivorProbeIntervalMs == 0 {
 			rd.SurvivorProbeIntervalMs = 500
 		}
-		if strings.TrimSpace(rd.PoolName) == "" {
-			rd.PoolName = "opensandbox-bench-pool"
-		}
 		if strings.TrimSpace(rd.DaemonSetName) == "" {
 			rd.DaemonSetName = "firecracker-runtime"
 		}
@@ -663,6 +660,9 @@ func (p *BenchmarkProfile) Validate() error {
 		}
 		if rd.SurvivorProbeIntervalMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorProbeIntervalMs must be >= 0, got %d", rd.SurvivorProbeIntervalMs))
+		}
+		if rd.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.readinessPollMs must be >= 0, got %d", rd.ReadinessPollMs))
 		}
 		for _, sc := range rd.Scenarios {
 			switch sc {

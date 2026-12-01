@@ -32,7 +32,7 @@ import (
 const (
 	rolloutMarkerPath          = "/var/tmp/bench-rollout-marker"
 	maxRolloutErrorSamples     = 20
-	defaultRolloutCreateTimout = 30 * time.Second
+	defaultRolloutCreateTimeout = 30 * time.Second
 )
 
 // RolloutPhaseResult captures black-box availability, outage duration, latency, and
@@ -102,6 +102,10 @@ func (s *rolloutDisruptionSuite) SupportedRuntimes() []string {
 	return []string{profile.RuntimeFastSandboxOverlayBD}
 }
 
+// OptIn excludes rollout-disruption from `--suite all` because it mutates cluster
+// SandboxPools and restarts the firecracker-runtime DaemonSet.
+func (s *rolloutDisruptionSuite) OptIn() bool { return true }
+
 func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
 	log := loggerFromRunContext(rc)
 	hooks := resolveHooks(ctx, s.cfg)
@@ -158,7 +162,7 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 			Image:                 baseImage,
 			ResourceLimits:        limits,
 			ReadinessPollInterval: pollInterval,
-			ReadyTimeout:          defaultRolloutCreateTimout,
+			ReadyTimeout:          defaultRolloutCreateTimeout,
 			SkipFirstExec:         true,
 			Metadata: map[string]string{
 				"bench-suite":  s.Name(),
@@ -344,13 +348,13 @@ func (s *rolloutDisruptionSuite) Run(ctx context.Context, rc RunContext) (*repor
 						return
 					}
 					opStart := time.Now()
-					createCtx, createCancel := context.WithTimeout(ctx, defaultRolloutCreateTimout)
+					createCtx, createCancel := context.WithTimeout(ctx, defaultRolloutCreateTimeout)
 					cRes, cErr := client.CreateSandbox(createCtx, CreateOptions{
 						TemplateID:            templateID,
 						Image:                 baseImage,
 						ResourceLimits:        limits,
 						ReadinessPollInterval: pollInterval,
-						ReadyTimeout:          defaultRolloutCreateTimout,
+						ReadyTimeout:          defaultRolloutCreateTimeout,
 						SkipFirstExec:         true,
 						Metadata: map[string]string{
 							"bench-suite":  s.Name(),
@@ -894,7 +898,6 @@ func defaultRolloutDisruptionSpec() *profile.RolloutDisruptionSuiteSpec {
 		ColocationHoldSeconds:   10,
 		SurvivorCount:           4,
 		SurvivorProbeIntervalMs: 500,
-		PoolName:                "opensandbox-bench-pool",
 		DaemonSetName:           "firecracker-runtime",
 		ReadinessPollMs:         10,
 	}

@@ -19,8 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -41,9 +44,16 @@ const (
 	rolloutTriggerAnnotationKey = "bench.opensandbox.io/rollout-trigger"
 	rolloutTriggerEnvName       = "BENCH_ROLLOUT_TRIGGER"
 	colocationTempLabelKey      = "bench.opensandbox.io/colocation-temp"
+	preferredBenchmarkPoolName  = "opensandbox-bench-pool"
 )
 
-var errPendingSurgeStorm = errors.New("runaway pending surge-pod storm")
+var (
+	// ErrRolloutVerification marks rollout stalls, timeouts, and surge-pod storm aborts
+	// so CLI callers can map them to exit code 2 (verification failure) rather than
+	// exit code 1 (RBAC, usage, or infrastructure error).
+	ErrRolloutVerification = errors.New("rollout verification failed")
+	errPendingSurgeStorm   = errors.New("runaway pending surge-pod storm")
+)
 
 // RolloutTriggerOptions configures cluster rollout disruption operations.
 type RolloutTriggerOptions struct {
@@ -172,7 +182,10 @@ func (c *ClusterOps) TriggerFastletPoolRollout(ctx context.Context, opts Rollout
 	pollErr := wait.PollUntilContextTimeout(ctx, opts.PollInterval, opts.Timeout, true, func(pollCtx context.Context) (bool, error) {
 		curPods, listErr := c.listPoolFastletPods(pollCtx, ns, poolName)
 		if listErr != nil {
-			return false, nil
+			if isTransientRolloutPollError(listErr) {
+				return false, nil
+			}
+			return false, listErr
 		}
 		oldRemaining := 0
 		newReady := 0
@@ -213,13 +226,18 @@ func (c *ClusterOps) TriggerFastletPoolRollout(ctx context.Context, opts Rollout
 	res.DurationSeconds = time.Since(start).Seconds()
 	if errors.Is(pollErr, errPendingSurgeStorm) {
 		res.Detail = rollbackAndDiagnose(fmt.Sprintf("aborted pool %s/%s rollout after %.1fs due to runaway pending surge-pod storm", ns, poolName, res.DurationSeconds))
-		return res, fmt.Errorf("pool rollout pod storm (%s/%s): %s", ns, poolName, res.Detail)
+		return res, fmt.Errorf("%w: pool rollout pod storm (%s/%s): %s", ErrRolloutVerification, ns, poolName, res.Detail)
 	}
-	res.Detail = rollbackAndDiagnose(fmt.Sprintf("timed out after %.1fs waiting for pool %s/%s rollout", res.DurationSeconds, ns, poolName))
 	if errors.Is(pollErr, context.Canceled) {
+		res.Detail = rollbackAndDiagnose(fmt.Sprintf("cancelled after %.1fs waiting for pool %s/%s rollout", res.DurationSeconds, ns, poolName))
 		return res, fmt.Errorf("pool rollout cancelled (%s/%s: %s): %w", ns, poolName, res.Detail, pollErr)
 	}
-	return res, fmt.Errorf("pool rollout timeout (%s/%s: %s): %w", ns, poolName, res.Detail, pollErr)
+	if errors.Is(pollErr, context.DeadlineExceeded) || wait.Interrupted(pollErr) {
+		res.Detail = rollbackAndDiagnose(fmt.Sprintf("timed out after %.1fs waiting for pool %s/%s rollout", res.DurationSeconds, ns, poolName))
+		return res, fmt.Errorf("%w: pool rollout timeout (%s/%s: %s): %w", ErrRolloutVerification, ns, poolName, res.Detail, pollErr)
+	}
+	res.Detail = rollbackAndDiagnose(fmt.Sprintf("failed after %.1fs polling pool %s/%s rollout: %v", res.DurationSeconds, ns, poolName, pollErr))
+	return res, fmt.Errorf("poll pool %s/%s rollout (%s): %w", ns, poolName, res.Detail, pollErr)
 }
 
 func (c *ClusterOps) deletePendingSurgePods(ns, poolName string, oldUIDs map[types.UID]string) int {
@@ -351,11 +369,12 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 		return res, fmt.Errorf("create temporary co-located SandboxPool %s/%s: %w", ns, colocName, err)
 	}
 
-	cleanedUp := false
+	cleanupAttempted := false
 	cleanup := func() error {
-		if cleanedUp {
+		if cleanupAttempted {
 			return nil
 		}
+		cleanupAttempted = true
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cleanCancel()
 
@@ -364,13 +383,15 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 		}
 		pollErr := wait.PollUntilContextTimeout(cleanCtx, minDuration(opts.PollInterval, 500*time.Millisecond), 45*time.Second, true, func(pollCtx context.Context) (bool, error) {
 			pods, lErr := c.listPoolFastletPods(pollCtx, ns, colocName)
-			return lErr == nil && len(pods) == 0, nil
+			if lErr != nil {
+				if isTransientRolloutPollError(lErr) {
+					return false, nil
+				}
+				return false, lErr
+			}
+			return len(pods) == 0, nil
 		})
-		if pollErr != nil {
-			return pollErr
-		}
-		cleanedUp = true
-		return nil
+		return pollErr
 	}
 	defer func() {
 		_ = cleanup()
@@ -380,7 +401,10 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 	pollErr := wait.PollUntilContextTimeout(ctx, opts.PollInterval, opts.Timeout, true, func(pollCtx context.Context) (bool, error) {
 		pods, listErr := c.listPoolFastletPods(pollCtx, ns, colocName)
 		if listErr != nil {
-			return false, nil
+			if isTransientRolloutPollError(listErr) {
+				return false, nil
+			}
+			return false, listErr
 		}
 		for i := range pods {
 			p := &pods[i]
@@ -398,8 +422,16 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 	if pollErr != nil {
 		res.DurationSeconds = time.Since(start).Seconds()
 		diag := c.diagnosePoolRolloutStall(ns, colocName, nil)
-		res.Detail = fmt.Sprintf("timed out waiting for co-located fastlet pod for %s/%s on node %s (%s)", ns, colocName, targetNode, diag)
-		return res, fmt.Errorf("co-located fastlet readiness timeout (%s/%s on %s: %s): %w", ns, colocName, targetNode, diag, pollErr)
+		if errors.Is(pollErr, context.Canceled) {
+			res.Detail = fmt.Sprintf("cancelled waiting for co-located fastlet pod for %s/%s on node %s (%s)", ns, colocName, targetNode, diag)
+			return res, fmt.Errorf("co-located fastlet rollout cancelled (%s/%s on %s: %s): %w", ns, colocName, targetNode, diag, pollErr)
+		}
+		if errors.Is(pollErr, context.DeadlineExceeded) || wait.Interrupted(pollErr) {
+			res.Detail = fmt.Sprintf("timed out waiting for co-located fastlet pod for %s/%s on node %s (%s)", ns, colocName, targetNode, diag)
+			return res, fmt.Errorf("%w: co-located fastlet readiness timeout (%s/%s on %s: %s): %w", ErrRolloutVerification, ns, colocName, targetNode, diag, pollErr)
+		}
+		res.Detail = fmt.Sprintf("failed polling co-located fastlet pod for %s/%s on node %s: %v (%s)", ns, colocName, targetNode, pollErr, diag)
+		return res, fmt.Errorf("poll co-located fastlet pods (%s/%s on %s): %w", ns, colocName, targetNode, pollErr)
 	}
 
 	// Hold the co-located Fastlet briefly while background traffic exercises the primary pool.
@@ -446,11 +478,21 @@ func (c *ClusterOps) TriggerRuntimeDaemonSetRollout(ctx context.Context, opts Ro
 		Target:   fmt.Sprintf("%s/%s", ns, dsName),
 	}
 
-	oldPods, _ := listFirecrackerRuntimePods(ctx, c.clients.Clientset, ns, c.cfg.ResourceNamespace)
-	for _, p := range oldPods {
-		res.AffectedPods = append(res.AffectedPods, p.Name)
+	ds, err := c.clients.Clientset.AppsV1().DaemonSets(ns).Get(ctx, dsName, metav1.GetOptions{})
+	if err != nil {
+		res.DurationSeconds = time.Since(start).Seconds()
+		return res, fmt.Errorf("get DaemonSet %s/%s: %w", ns, dsName, err)
 	}
-	sort.Strings(res.AffectedPods)
+	if ds.Spec.Selector != nil {
+		if sel, selErr := metav1.LabelSelectorAsSelector(ds.Spec.Selector); selErr == nil {
+			if podList, listErr := c.clients.Clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: sel.String()}); listErr == nil {
+				for _, p := range podList.Items {
+					res.AffectedPods = append(res.AffectedPods, p.Name)
+				}
+				sort.Strings(res.AffectedPods)
+			}
+		}
+	}
 
 	token := fmt.Sprintf("bench-%d", time.Now().UTC().UnixNano())
 	patchObj := map[string]any{
@@ -479,7 +521,13 @@ func (c *ClusterOps) TriggerRuntimeDaemonSetRollout(ctx context.Context, opts Ro
 	var readyDetail string
 	pollErr := wait.PollUntilContextTimeout(ctx, opts.PollInterval, opts.Timeout, true, func(pollCtx context.Context) (bool, error) {
 		cur, getErr := c.clients.Clientset.AppsV1().DaemonSets(ns).Get(pollCtx, dsName, metav1.GetOptions{})
-		if getErr != nil || cur == nil {
+		if getErr != nil {
+			if isTransientRolloutPollError(getErr) {
+				return false, nil
+			}
+			return false, getErr
+		}
+		if cur == nil {
 			return false, nil
 		}
 		st := cur.Status
@@ -495,8 +543,16 @@ func (c *ClusterOps) TriggerRuntimeDaemonSetRollout(ctx context.Context, opts Ro
 	})
 	if pollErr != nil {
 		res.DurationSeconds = time.Since(start).Seconds()
-		res.Detail = fmt.Sprintf("timed out after %.1fs waiting for DaemonSet %s/%s rollout", res.DurationSeconds, ns, dsName)
-		return res, fmt.Errorf("daemonset rollout timeout (%s/%s): %w", ns, dsName, pollErr)
+		if errors.Is(pollErr, context.Canceled) {
+			res.Detail = fmt.Sprintf("cancelled after %.1fs waiting for DaemonSet %s/%s rollout", res.DurationSeconds, ns, dsName)
+			return res, fmt.Errorf("daemonset rollout cancelled (%s/%s): %w", ns, dsName, pollErr)
+		}
+		if errors.Is(pollErr, context.DeadlineExceeded) || wait.Interrupted(pollErr) {
+			res.Detail = fmt.Sprintf("timed out after %.1fs waiting for DaemonSet %s/%s rollout", res.DurationSeconds, ns, dsName)
+			return res, fmt.Errorf("%w: daemonset rollout timeout (%s/%s): %w", ErrRolloutVerification, ns, dsName, pollErr)
+		}
+		res.Detail = fmt.Sprintf("failed after %.1fs polling DaemonSet %s/%s rollout: %v", res.DurationSeconds, ns, dsName, pollErr)
+		return res, fmt.Errorf("poll DaemonSet %s/%s rollout: %w", ns, dsName, pollErr)
 	}
 	res.RolloutCompleted = true
 	res.DurationSeconds = time.Since(start).Seconds()
@@ -524,11 +580,20 @@ func (c *ClusterOps) resolveSandboxPool(ctx context.Context, poolName string) (*
 		}
 		list, err := c.clients.DynamicClient.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if err == nil && len(list.Items) > 0 {
+			var firstNonTemp *unstructured.Unstructured
 			for i := range list.Items {
 				if list.Items[i].GetLabels()[colocationTempLabelKey] == "true" {
 					continue
 				}
-				return list.Items[i].DeepCopy(), gvr, nil
+				if list.Items[i].GetName() == preferredBenchmarkPoolName {
+					return list.Items[i].DeepCopy(), gvr, nil
+				}
+				if firstNonTemp == nil {
+					firstNonTemp = list.Items[i].DeepCopy()
+				}
+			}
+			if firstNonTemp != nil {
+				return firstNonTemp, gvr, nil
 			}
 			return list.Items[0].DeepCopy(), gvr, nil
 		}
@@ -709,4 +774,67 @@ func minDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+// isTransientRolloutPollError reports whether err is a transient transport or
+// Kubernetes API server error that should be retried during rollout polling,
+// while allowing permanent errors (401/403/404/400/422) and context termination
+// to fail fast.
+func isTransientRolloutPollError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) ||
+		apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		apierrors.IsNotFound(err) {
+		return false
+	}
+	if apierrors.IsTimeout(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsInternalError(err) {
+		return true
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, substr := range []string{
+		"connection reset by peer",
+		"broken pipe",
+		"unexpected eof",
+		"http2: client connection lost",
+		"http2: server sent goaway",
+		"client.timeout exceeded",
+		"i/o timeout",
+		"tls handshake timeout",
+		"connection refused",
+		"use of closed network connection",
+		"server closed idle connection",
+		"stream error:",
+		"no such host",
+		"temporary failure in name resolution",
+	} {
+		if strings.Contains(lower, substr) {
+			return true
+		}
+	}
+	trimmed := strings.TrimSpace(lower)
+	return trimmed == "eof" || strings.HasSuffix(trimmed, ": eof") || strings.HasSuffix(trimmed, " eof")
 }

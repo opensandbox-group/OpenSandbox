@@ -426,6 +426,15 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 	}
 
 	execRollout := func(cmd *cobra.Command, profilePath, scenario string, opts collector.RolloutTriggerOptions) error {
+		if opts.Timeout <= 0 {
+			return fmt.Errorf("--timeout must be > 0, got %s", opts.Timeout)
+		}
+		if opts.PollInterval <= 0 {
+			return fmt.Errorf("--poll-interval must be > 0, got %s", opts.PollInterval)
+		}
+		if scenario == collector.RolloutScenarioMultiFastlet && opts.ColocationHold <= 0 {
+			return fmt.Errorf("--hold must be > 0, got %s", opts.ColocationHold)
+		}
 		prof, err := profile.Load(profilePath)
 		if err != nil {
 			return err
@@ -456,7 +465,7 @@ Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circu
 			if errors.Is(trigErr, context.Canceled) {
 				return trigErr
 			}
-			if res != nil {
+			if errors.Is(trigErr, collector.ErrRolloutVerification) {
 				return VerificationError(trigErr)
 			}
 			return trigErr
