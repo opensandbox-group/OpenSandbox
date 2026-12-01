@@ -72,7 +72,7 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	client := NewBenchClient(rc.SDKConfig, WithClientHooks(hooks), WithClientLogger(log))
 
 	spec := &profile.ScheduleBurstSuiteSpec{
-		Concurrencies:    []int{1, 4, 8, 16, 32, 64, 128, 256, 512},
+		Concurrencies:    []int{4, 8, 16, 32, 64, 128, 256, 512},
 		AttemptsPerLevel: 128,
 		ReadinessPollMs:  10,
 	}

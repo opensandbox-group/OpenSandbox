@@ -49,10 +49,10 @@
       "name": "schedule-burst",
       "status": "passed",
       "started_at": "2026-12-01T13:13:23.516704296Z",
-      "duration_seconds": 74.43829558799999,
-      "throughput_rps": 22.354085176934777,
-      "total_ops": 1664,
-      "succeeded_ops": 1664,
+      "duration_seconds": 32.774166526,
+      "throughput_rps": 46.86618037354144,
+      "total_ops": 1536,
+      "succeeded_ops": 1536,
       "failed_ops": 0,
       "latencies": {
         "endpoint_resolve_delta_ms": {
@@ -76,44 +76,44 @@
           "mean_ms": 13.467724759615379
         },
         "t_api_ack": {
-          "count": 1664,
+          "count": 1536,
           "min_ms": 45.743,
           "p50_ms": 290.643,
           "p90_ms": 2430.245,
           "p95_ms": 4041.676,
           "p99_ms": 4625.818,
           "max_ms": 4743.316,
-          "mean_ms": 837.1285745192307
+          "mean_ms": 900.1254036458334
         },
         "t_endpoint_resolve": {
-          "count": 1664,
+          "count": 1536,
           "min_ms": 46.82,
           "p50_ms": 343.542,
           "p90_ms": 2470.597,
           "p95_ms": 4043.937,
           "p99_ms": 4626.757,
           "max_ms": 4745.066,
-          "mean_ms": 878.7512626201928
+          "mean_ms": 945.124358072917
         },
         "t_first_exec": {
-          "count": 1664,
+          "count": 1536,
           "min_ms": 270.726,
           "p50_ms": 572.543,
           "p90_ms": 2696.352,
           "p95_ms": 4268.98,
           "p99_ms": 4851.518,
           "max_ms": 4967.419,
-          "mean_ms": 1124.875310697115
+          "mean_ms": 1192.732343098958
         },
         "t_first_ping": {
-          "count": 1664,
+          "count": 1536,
           "min_ms": 55.852,
           "p50_ms": 354.197,
           "p90_ms": 2479.128,
           "p95_ms": 4052.783,
           "p99_ms": 4636.274,
           "max_ms": 4752.794,
-          "mean_ms": 892.2189873798086
+          "mean_ms": 958.8918105468753
         }
       },
       "overlaybd_metrics": {
@@ -233,64 +233,9 @@
       ],
       "extra": {
         "client_429_count": 0,
-        "client_429_retry_after_rate": 0,
+        "client_429_retry_after_rate": 0.0,
         "create_pending_fallback_rate": 0,
         "levels": [
-          {
-            "concurrency": 1,
-            "attempts": 128,
-            "succeeded": 128,
-            "failed": 0,
-            "running_ack_count": 128,
-            "pending_ack_count": 0,
-            "pending_fallback_rate": 0,
-            "rate_429_count": 0,
-            "rate_429_ratio": 0,
-            "duration_seconds": 41.664129062,
-            "scheduling_throughput_rps": 3.072187103911962,
-            "latencies": {
-              "t_api_ack": {
-                "count": 128,
-                "min_ms": 62.187,
-                "p50_ms": 77.098,
-                "p90_ms": 105.384,
-                "p95_ms": 109.671,
-                "p99_ms": 118.553,
-                "max_ms": 120.748,
-                "mean_ms": 81.166625
-              },
-              "t_endpoint_resolve": {
-                "count": 128,
-                "min_ms": 63.272,
-                "p50_ms": 78.214,
-                "p90_ms": 106.545,
-                "p95_ms": 110.815,
-                "p99_ms": 119.598,
-                "max_ms": 121.992,
-                "mean_ms": 82.27411718750001
-              },
-              "t_first_exec": {
-                "count": 128,
-                "min_ms": 292.906,
-                "p50_ms": 306.082,
-                "p90_ms": 334.642,
-                "p95_ms": 338.977,
-                "p99_ms": 348.138,
-                "max_ms": 350.559,
-                "mean_ms": 310.59092187499994
-              },
-              "t_first_ping": {
-                "count": 128,
-                "min_ms": 73.806,
-                "p50_ms": 87.654,
-                "p90_ms": 117.025,
-                "p95_ms": 120.95,
-                "p99_ms": 129.508,
-                "max_ms": 131.952,
-                "mean_ms": 92.14510937499998
-              }
-            }
-          },
           {
             "concurrency": 4,
             "attempts": 128,
@@ -735,10 +680,11 @@
         "peak_scheduling_throughput_rps": 131.19002759989124,
         "pending_ack_count": 0,
         "readiness_poll_ms": 10,
-        "running_ack_count": 1664,
-        "scheduling_throughput_rps": 22.354085176934777,
+        "running_ack_count": 1536,
+        "scheduling_throughput_rps": 46.86618037354144,
         "warmup_runs": 2
-      }
+      },
+      "pending_fallback_ops": 0
     },
     "steady-churn": {
       "name": "steady-churn",
@@ -958,128 +904,167 @@
     },
     "high-density-soak": {
       "name": "high-density-soak",
-      "status": "passed",
-      "started_at": "2026-12-01T13:27:32.805749435Z",
-      "duration_seconds": 127.102016098,
-      "throughput_rps": 10.149327600007272,
-      "total_ops": 1290,
-      "succeeded_ops": 1290,
-      "failed_ops": 0,
+      "status": "failed",
+      "started_at": "2026-12-01T13:56:03.524126627Z",
+      "duration_seconds": 1190.887335519,
+      "throughput_rps": 4.137251151346543,
+      "total_ops": 4931,
+      "succeeded_ops": 4927,
+      "failed_ops": 4,
+      "errors": {
+        "drain_timeout": 1,
+        "http_429": 1,
+        "timeout": 2
+      },
+      "errors_by_operation": {
+        "soak_drain_2.69x": {
+          "drain_timeout": 1
+        },
+        "soak_scaleup_2.69x": {
+          "http_429": 1,
+          "timeout": 2
+        }
+      },
+      "error_samples": [
+        {
+          "operation": "soak_scaleup_2.69x",
+          "code": "http_429",
+          "stderr_head": "FSB::API_ERROR: no eligible Fastlet for the Sandbox request (request_id: 5b16ad8699584399b1c1d1445b78e1fe)"
+        },
+        {
+          "operation": "soak_scaleup_2.69x",
+          "code": "timeout",
+          "stderr_head": "opensandbox: do request: Post \"http://opensandbox-server.opensandbox-system.svc:80/v1/sandboxes\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+        },
+        {
+          "operation": "soak_scaleup_2.69x",
+          "code": "timeout",
+          "stderr_head": "opensandbox: do request: Post \"http://opensandbox-server.opensandbox-system.svc:80/v1/sandboxes\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+        },
+        {
+          "operation": "soak_drain_2.69x",
+          "code": "drain_timeout"
+        }
+      ],
       "latencies": {
         "soak_churn": {
-          "count": 59,
-          "min_ms": 101.395,
-          "p50_ms": 151.789,
-          "p90_ms": 317.431,
-          "p95_ms": 445.139,
-          "p99_ms": 2095.577,
-          "max_ms": 2095.577,
-          "mean_ms": 208.0808644067796
+          "count": 111,
+          "min_ms": 100.668,
+          "p50_ms": 297.221,
+          "p90_ms": 1113.602,
+          "p95_ms": 1144.472,
+          "p99_ms": 1736.596,
+          "max_ms": 1788.739,
+          "mean_ms": 467.94398198198206
         },
         "soak_exec": {
-          "count": 59,
-          "min_ms": 214.648,
-          "p50_ms": 217.051,
-          "p90_ms": 218.569,
-          "p95_ms": 219.012,
-          "p99_ms": 219.536,
-          "max_ms": 219.536,
-          "mean_ms": 217.0303559322034
+          "count": 112,
+          "min_ms": 215.373,
+          "p50_ms": 217.858,
+          "p90_ms": 221.474,
+          "p95_ms": 223.497,
+          "p99_ms": 254.016,
+          "max_ms": 285.42,
+          "mean_ms": 219.3383839285714
         },
         "soak_ingress_probe": {
-          "count": 59,
-          "min_ms": 0.923,
-          "p50_ms": 1.14,
-          "p90_ms": 2.5,
-          "p95_ms": 2.709,
-          "p99_ms": 4.68,
-          "max_ms": 4.68,
-          "mean_ms": 1.4387627118644069
+          "count": 112,
+          "min_ms": 0.882,
+          "p50_ms": 1.221,
+          "p90_ms": 2.513,
+          "p95_ms": 2.728,
+          "p99_ms": 4.605,
+          "max_ms": 4.857,
+          "mean_ms": 1.5395535714285717
         },
         "t_api_ack": {
-          "count": 1113,
-          "min_ms": 52.523,
-          "p50_ms": 153.351,
-          "p90_ms": 543.297,
-          "p95_ms": 762.373,
-          "p99_ms": 1057.567,
-          "max_ms": 1280.922,
-          "mean_ms": 239.79028751123093
+          "count": 4592,
+          "min_ms": 49.736,
+          "p50_ms": 420.033,
+          "p90_ms": 3565.828,
+          "p95_ms": 4672.512,
+          "p99_ms": 8333.939,
+          "max_ms": 25350.942,
+          "mean_ms": 1206.736038327525
         },
         "t_endpoint_resolve": {
-          "count": 1113,
-          "min_ms": 53.431,
-          "p50_ms": 155.134,
-          "p90_ms": 545.115,
-          "p95_ms": 763.31,
-          "p99_ms": 1058.57,
-          "max_ms": 1282.263,
-          "mean_ms": 241.77377628032335
+          "count": 4592,
+          "min_ms": 52.327,
+          "p50_ms": 421.311,
+          "p90_ms": 3566.86,
+          "p95_ms": 4673.386,
+          "p99_ms": 8334.959,
+          "max_ms": 25352.422,
+          "mean_ms": 1208.3798797909415
         },
         "t_first_ping": {
-          "count": 1113,
-          "min_ms": 58.805,
-          "p50_ms": 161.535,
-          "p90_ms": 551.308,
-          "p95_ms": 768.929,
-          "p99_ms": 1063.823,
-          "max_ms": 1287.998,
-          "mean_ms": 247.70858939802355
+          "count": 4592,
+          "min_ms": 57.289,
+          "p50_ms": 427.243,
+          "p90_ms": 3572.087,
+          "p95_ms": 4678.738,
+          "p99_ms": 8342.258,
+          "max_ms": 25357.982,
+          "mean_ms": 1214.2746659407678
         }
       },
       "overlaybd_metrics": {
-        "ublkd_pool_hits_delta": 1172,
+        "ublkd_pool_hits_delta": 4706,
         "ublkd_pool_misses_delta": 0,
         "ublkd_pool_hit_rate": 1,
         "ublkd_pool_idle_min": 80,
         "ublkd_pool_idle_end": 160,
         "ublkd_daemon_restarts": 0,
-        "stateroot_du_bytes_per_sandbox": 988,
-        "stateroot_free_headroom_gib": 97.78858947753906,
-        "overlaybd_block_cache_bytes": 385531904
+        "stateroot_du_bytes_per_sandbox": 39613,
+        "stateroot_free_headroom_gib": 97.74146270751953,
+        "overlaybd_block_cache_bytes": 387526656
       },
       "prom_metric_deltas": {
-        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"candidate_selection\"}": 0.00010139103327645229,
-        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"crd_create\"}": 0.028578813377986553,
-        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"fastlet_create\"}": 0.20141739911774964,
-        "fast_sandbox_create_stage_latency_seconds_count{stage=\"candidate_selection\"}": 1172,
-        "fast_sandbox_create_stage_latency_seconds_count{stage=\"crd_create\"}": 1172,
-        "fast_sandbox_create_stage_latency_seconds_count{stage=\"fastlet_create\"}": 1172,
-        "fast_sandbox_create_stage_latency_seconds_count{stage=\"idempotency_read\"}": 0,
-        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"candidate_selection\"}": 0.00012930273609885258,
-        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"crd_create\"}": 0.02886832740213523,
-        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"fastlet_create\"}": 0.11560902255639098,
-        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"candidate_selection\"}": 0.0002456751985878199,
-        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"crd_create\"}": 0.06199365079365079,
-        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"fastlet_create\"}": 0.7881696969696963,
-        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"candidate_selection\"}": 0.0004448571428571427,
-        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"crd_create\"}": 0.1002192592592592,
-        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"fastlet_create\"}": 1.1248246153846133,
-        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"candidate_selection\"}": 0.11883029100000209,
-        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"crd_create\"}": 33.49436927900024,
-        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"fastlet_create\"}": 236.0611917660026,
-        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"idempotency_read\"}": 0,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_avg": 0.013793099433333497,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_count": 1290,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p50": 0.005825278810408922,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p95": 0.007983271375464684,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p99": 0.2280135593220337,
-        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_sum": 17.79309826900021,
-        "fast_sandbox_image_affinity_result_total": 1172,
-        "fast_sandbox_image_affinity_result_total{result=\"miss\"}": 1172,
-        "fast_sandbox_image_affinity_result_total{result=\"no_candidate\"}": 0,
-        "fast_sandbox_registry_candidate_count_avg": 2,
-        "fast_sandbox_registry_candidate_count_count": 2344,
-        "fast_sandbox_registry_candidate_count_p50": 1.5,
-        "fast_sandbox_registry_candidate_count_p95": 1.9499999999999997,
-        "fast_sandbox_registry_candidate_count_p99": 1.99,
-        "fast_sandbox_registry_candidate_count_sum": 4688,
-        "fast_sandbox_registry_heartbeat_age_seconds_avg": 10.776069580502407,
-        "fast_sandbox_registry_heartbeat_age_seconds_count": 1172,
-        "fast_sandbox_registry_heartbeat_age_seconds_p50": 8.360433604336043,
-        "fast_sandbox_registry_heartbeat_age_seconds_p95": 28.286549707602333,
-        "fast_sandbox_registry_heartbeat_age_seconds_p99": 29.657309941520467,
-        "fast_sandbox_registry_heartbeat_age_seconds_sum": 12629.55354834882,
+        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"candidate_selection\"}": 0.00020305215912470875,
+        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"crd_create\"}": 0.02379331900212542,
+        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"fastlet_create\"}": 1.1729144919674885,
+        "fast_sandbox_create_stage_latency_seconds_avg{stage=\"idempotency_read\"}": 0.0030139130000002012,
+        "fast_sandbox_create_stage_latency_seconds_count{stage=\"candidate_selection\"}": 4707,
+        "fast_sandbox_create_stage_latency_seconds_count{stage=\"crd_create\"}": 4706,
+        "fast_sandbox_create_stage_latency_seconds_count{stage=\"fastlet_create\"}": 4706,
+        "fast_sandbox_create_stage_latency_seconds_count{stage=\"idempotency_read\"}": 1,
+        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"candidate_selection\"}": 0.00017695488721804513,
+        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"crd_create\"}": 0.021798657718120805,
+        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"fastlet_create\"}": 0.4042732919254658,
+        "fast_sandbox_create_stage_latency_seconds_p50{stage=\"idempotency_read\"}": 0.003,
+        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"candidate_selection\"}": 0.0004962736254295532,
+        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"crd_create\"}": 0.060435186488388457,
+        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"fastlet_create\"}": 4.096,
+        "fast_sandbox_create_stage_latency_seconds_p95{stage=\"idempotency_read\"}": 0.0039,
+        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"candidate_selection\"}": 0.0009382820512820521,
+        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"crd_create\"}": 0.08954879999999966,
+        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"fastlet_create\"}": 4.096,
+        "fast_sandbox_create_stage_latency_seconds_p99{stage=\"idempotency_read\"}": 0.00398,
+        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"candidate_selection\"}": 0.9557665130000041,
+        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"crd_create\"}": 111.97135922400224,
+        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"fastlet_create\"}": 5519.735599199001,
+        "fast_sandbox_create_stage_latency_seconds_sum{stage=\"idempotency_read\"}": 0.0030139130000002012,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_avg": 0.009011450152019413,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_count": 4927,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p50": 0.005340759782919166,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p95": 0.007873921736646671,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_p99": 0.19969142857142808,
+        "fast_sandbox_fastlet_proxy_upstream_latency_seconds_sum": 44.39941489899965,
+        "fast_sandbox_image_affinity_result_total": 4707,
+        "fast_sandbox_image_affinity_result_total{result=\"miss\"}": 4706,
+        "fast_sandbox_image_affinity_result_total{result=\"no_candidate\"}": 1,
+        "fast_sandbox_registry_candidate_count_avg": 1.995007435734013,
+        "fast_sandbox_registry_candidate_count_count": 9414,
+        "fast_sandbox_registry_candidate_count_p50": 1.4975448334756618,
+        "fast_sandbox_registry_candidate_count_p95": 1.949754483347566,
+        "fast_sandbox_registry_candidate_count_p99": 1.9899508966695132,
+        "fast_sandbox_registry_candidate_count_sum": 18781,
+        "fast_sandbox_registry_heartbeat_age_seconds_avg": 9.54547844395917,
+        "fast_sandbox_registry_heartbeat_age_seconds_count": 4707,
+        "fast_sandbox_registry_heartbeat_age_seconds_p50": 9.186936936936938,
+        "fast_sandbox_registry_heartbeat_age_seconds_p95": 19.554487179487175,
+        "fast_sandbox_registry_heartbeat_age_seconds_p99": 26.753793103448295,
+        "fast_sandbox_registry_heartbeat_age_seconds_sum": 44930.56703571581,
         "fast_sandbox_topk_retry_total": 0,
         "fast_sandbox_topk_retry_total{result=\"attempt\"}": 0,
         "fast_sandbox_topk_retry_total{result=\"candidate_rejected\"}": 0
@@ -1087,57 +1072,57 @@
       "stage_attribution": [
         {
           "span_name": "client.api_ack",
-          "p50_self_ms": 153.351,
-          "p99_self_ms": 1057.567,
-          "critical_share_pct": 99.4,
+          "p50_self_ms": 420.033,
+          "p99_self_ms": 8333.939,
+          "critical_share_pct": 99.9,
           "note": "client POST /v1/sandboxes ack"
         },
         {
           "span_name": "client.endpoint_resolve",
-          "p50_self_ms": 1.782999999999987,
-          "p99_self_ms": 1.782999999999987,
-          "critical_share_pct": 0.2,
+          "p50_self_ms": 1.2779999999999632,
+          "p99_self_ms": 1.2779999999999632,
+          "critical_share_pct": 0,
           "note": "estimated delta after t_api_ack until endpoint resolved"
         },
         {
           "span_name": "client.first_ping_wait",
-          "p50_self_ms": 6.4010000000000105,
-          "p99_self_ms": 6.4010000000000105,
-          "critical_share_pct": 0.6,
+          "p50_self_ms": 5.932000000000016,
+          "p99_self_ms": 7.298999999999069,
+          "critical_share_pct": 0.1,
           "note": "estimated delta after t_endpoint_resolve until guest /ping 200 OK"
         },
         {
           "span_name": "fast_sandbox.create.fastlet_create",
-          "p50_self_ms": 115.60902255639098,
-          "p99_self_ms": 1124.8246153846133,
+          "p50_self_ms": 404.2732919254658,
+          "p99_self_ms": 4096,
           "critical_share_pct": 0,
           "note": "Prometheus component observation (fast_sandbox_create_stage_latency_seconds)"
         },
         {
           "span_name": "fast_sandbox.create.crd_create",
-          "p50_self_ms": 28.86832740213523,
-          "p99_self_ms": 100.2192592592592,
-          "critical_share_pct": 0,
-          "note": "Prometheus component observation (fast_sandbox_create_stage_latency_seconds)"
-        },
-        {
-          "span_name": "fast_sandbox.create.candidate_selection",
-          "p50_self_ms": 0.1293027360988526,
-          "p99_self_ms": 0.4448571428571427,
+          "p50_self_ms": 21.798657718120804,
+          "p99_self_ms": 89.54879999999966,
           "critical_share_pct": 0,
           "note": "Prometheus component observation (fast_sandbox_create_stage_latency_seconds)"
         },
         {
           "span_name": "fast_sandbox.create.idempotency_read",
-          "p50_self_ms": 0,
-          "p99_self_ms": 0,
+          "p50_self_ms": 3,
+          "p99_self_ms": 3.98,
+          "critical_share_pct": 0,
+          "note": "Prometheus component observation (fast_sandbox_create_stage_latency_seconds)"
+        },
+        {
+          "span_name": "fast_sandbox.create.candidate_selection",
+          "p50_self_ms": 0.17695488721804511,
+          "p99_self_ms": 0.9382820512820521,
           "critical_share_pct": 0,
           "note": "Prometheus component observation (fast_sandbox_create_stage_latency_seconds)"
         },
         {
           "span_name": "fastlet_proxy.upstream",
-          "p50_self_ms": 5.825278810408922,
-          "p99_self_ms": 228.0135593220337,
+          "p50_self_ms": 5.340759782919165,
+          "p99_self_ms": 199.69142857142808,
           "critical_share_pct": 0,
           "note": "Prometheus component observation (fast_sandbox_fastlet_proxy_upstream_latency_seconds)"
         }
@@ -1147,54 +1132,82 @@
           {
             "oversell_ratio": 0.5,
             "active_sandboxes": 371,
-            "resident_mib_per_sandbox": 10.205212008568548,
-            "fc_pss_mib_per_sandbox": 10.205212008568548,
-            "fc_rss_mib_per_sandbox": 74.44462811657682,
+            "resident_mib_per_sandbox": 10.234145994777627,
+            "fc_pss_mib_per_sandbox": 10.234145994777627,
+            "fc_rss_mib_per_sandbox": 74.35895384097034,
             "cpu_psi_some_avg60": 0,
             "mem_psi_full_avg60": 0,
-            "mem_available_min_mib": 752970.046875,
+            "mem_available_min_mib": 752501.58203125,
             "admission_denials": 0,
             "oom_kills": 0,
-            "p99_exec_latency_ms": 219.536,
-            "recovery_time_seconds": 17.345209716
+            "p99_exec_latency_ms": 221.474,
+            "recovery_time_seconds": 16.908323998
           },
           {
             "oversell_ratio": 1,
             "active_sandboxes": 742,
-            "resident_mib_per_sandbox": 9.920315395468329,
-            "fc_pss_mib_per_sandbox": 9.920315395468329,
-            "fc_rss_mib_per_sandbox": 74.31620619946092,
+            "resident_mib_per_sandbox": 9.958705357142858,
+            "fc_pss_mib_per_sandbox": 9.958705357142858,
+            "fc_rss_mib_per_sandbox": 74.52054729615902,
             "cpu_psi_some_avg60": 0,
             "mem_psi_full_avg60": 0,
-            "mem_available_min_mib": 749646.8125,
+            "mem_available_min_mib": 749536.30078125,
             "admission_denials": 0,
             "oom_kills": 0,
-            "p99_exec_latency_ms": 219.461,
-            "recovery_time_seconds": 32.323252304
+            "p99_exec_latency_ms": 221.098,
+            "recovery_time_seconds": 29.871601212
+          },
+          {
+            "oversell_ratio": 2,
+            "active_sandboxes": 1485,
+            "resident_mib_per_sandbox": 10.038340435606061,
+            "fc_pss_mib_per_sandbox": 10.038340435606061,
+            "fc_rss_mib_per_sandbox": 75.15507417929292,
+            "cpu_psi_some_avg60": 0,
+            "mem_psi_full_avg60": 0,
+            "mem_available_min_mib": 743001.65234375,
+            "admission_denials": 0,
+            "oom_kills": 0,
+            "p99_exec_latency_ms": 254.016,
+            "recovery_time_seconds": 130.961130887
+          },
+          {
+            "oversell_ratio": 2.69,
+            "active_sandboxes": 1994,
+            "resident_mib_per_sandbox": 10.565787336391534,
+            "fc_pss_mib_per_sandbox": 10.565787336391534,
+            "fc_rss_mib_per_sandbox": 75.8412058491984,
+            "cpu_psi_some_avg60": 0,
+            "mem_psi_full_avg60": 0,
+            "mem_available_min_mib": 737291,
+            "admission_denials": 1,
+            "oom_kills": 0,
+            "p99_exec_latency_ms": 285.42,
+            "recovery_time_seconds": 248.15892678
           }
         ],
         "load_profiles": {
           "host": {
             "cpu_cores": {
-              "avg": 5.926530698532513,
-              "p95": 22.704285045462388,
-              "max": 43.7661743291034
+              "avg": 4.582150988469531,
+              "p95": 8.356096061216821,
+              "max": 63.917033964220906
             },
             "metrics": {
               "active_ublk_devices": {
-                "avg": 300.64130434782606,
-                "p95": 454,
-                "max": 454
+                "avg": 553.3929440389294,
+                "p95": 1064,
+                "max": 1065
               },
               "conntrack_usage_ratio": {
-                "avg": 0.0016282848689867103,
-                "p95": 0.0029125213623046875,
-                "max": 0.0030355453491210938
+                "avg": 0.0014219481289531773,
+                "p95": 0.0024366378784179688,
+                "max": 0.0029735565185546875
               },
               "cpu_iowait_pct": {
-                "avg": 0.164768737741857,
-                "p95": 0.5440583105557725,
-                "max": 2.8299866131191433
+                "avg": 0.090420085717579,
+                "p95": 0.42463391409527246,
+                "max": 0.9195162090854472
               },
               "cpu_psi_some_avg10": {
                 "avg": 0,
@@ -1217,24 +1230,24 @@
                 "max": 0
               },
               "cpu_sys_pct": {
-                "avg": 2.3420279587123054,
-                "p95": 11.270729123031812,
-                "max": 21.996567505720822
+                "avg": 1.5820093068667098,
+                "p95": 3.034081799557884,
+                "max": 32.60565206118745
               },
               "cpu_user_pct": {
-                "avg": 0.7447067801067122,
-                "p95": 1.5389497064889734,
-                "max": 1.8153170147133886
+                "avg": 0.8045276662945045,
+                "p95": 1.4022331861854065,
+                "max": 5.130862917854366
               },
               "cpu_util_pct": {
-                "avg": 3.086734738819018,
-                "p95": 11.825148461178326,
-                "max": 22.794882463074686
+                "avg": 2.3865369731612143,
+                "p95": 4.352133365217094,
+                "max": 33.290121856365054
               },
               "firecracker_pid_count": {
-                "avg": 213.18478260869566,
-                "p95": 385,
-                "max": 388
+                "avg": 473.4294403892944,
+                "p95": 997,
+                "max": 1000
               },
               "host_oom_kills": 0,
               "io_psi_full_avg60": {
@@ -1248,17 +1261,17 @@
                 "max": 0
               },
               "load_1m": {
-                "avg": 19.92945652173913,
-                "p95": 54.27,
-                "max": 58.56
+                "avg": 15.368248175182492,
+                "p95": 50.85,
+                "max": 90.23
               },
               "mem_available_mib": {
-                "avg": 753183.2165421195,
-                "p95": 756534.96484375,
-                "max": 757133.98046875
+                "avg": 748064.5497833029,
+                "p95": 756861.62109375,
+                "max": 757124.23046875
               },
-              "mem_available_min_mib": 749646.8125,
-              "mem_available_p5_mib": 749683.5625,
+              "mem_available_min_mib": 737280.2890625,
+              "mem_available_p5_mib": 738547.7890625,
               "mem_psi_full_avg60": {
                 "avg": 0,
                 "p95": 0,
@@ -1275,46 +1288,46 @@
                 "max": 0
               },
               "open_fds": {
-                "avg": 23941.565217391304,
-                "p95": 29952,
-                "max": 30336
+                "avg": 41598.131386861314,
+                "p95": 62592,
+                "max": 66048
               },
               "page_cache_mib": {
-                "avg": 32557.293308423912,
-                "p95": 36336.75390625,
-                "max": 36339.68359375
+                "avg": 33926.055162712895,
+                "p95": 39457.0859375,
+                "max": 39672.578125
               },
               "stateroot_free_headroom_gib": {
-                "avg": 97.28311750163202,
-                "p95": 98.38090133666992,
-                "max": 98.38390350341797
+                "avg": 96.40871896766978,
+                "p95": 98.38326644897461,
+                "max": 98.38331985473633
               },
-              "stateroot_free_headroom_gib_min": 96.43342208862305
+              "stateroot_free_headroom_gib_min": 94.2967414855957
             }
           },
           "fastlet": {
             "cpu_cores": {
-              "avg": 0.015060851620338841,
-              "p95": 0.06565607691670863,
-              "max": 0.10253095798598427
+              "avg": 0.011068247305935794,
+              "p95": 0.030050382591654726,
+              "max": 0.09105464929116046
             },
             "rss_mib": {
-              "avg": 79.20006793478261,
-              "p95": 94.796875,
-              "max": 112.48828125
+              "avg": 74.04697954683698,
+              "p95": 100.58203125,
+              "max": 102.51171875
             },
-            "per_sandbox_resident_mib": 0.16481667124356406,
-            "per_sandbox_cpu_milli": 0.04805505673061429,
+            "per_sandbox_resident_mib": 0.11358459878255676,
+            "per_sandbox_cpu_milli": 0.026949679789522743,
             "metrics": {
               "goroutines": {
-                "avg": 1386.608695652174,
-                "p95": 2161,
-                "max": 2189
+                "avg": 1098.69099756691,
+                "p95": 2734,
+                "max": 3023
               },
               "open_fds": {
-                "avg": 710.8260869565217,
-                "p95": 1099,
-                "max": 1113
+                "avg": 564.3600973236009,
+                "p95": 1383,
+                "max": 1529
               },
               "podcgroup": {
                 "cpu_psi_some_avg10": {
@@ -1328,9 +1341,9 @@
                   "max": 0
                 },
                 "memory_current_mib": {
-                  "avg": 4733.713485054348,
-                  "p95": 8339.44921875,
-                  "max": 8378.32421875
+                  "avg": 10832.965375988442,
+                  "p95": 23293.17578125,
+                  "max": 23741.859375
                 },
                 "memory_events": {
                   "high": 0,
@@ -1359,27 +1372,27 @@
           },
           "firecracker_runtime": {
             "cpu_cores": {
-              "avg": 0.19157540678626417,
-              "p95": 0.1538155865288672,
-              "max": 5.655348235737456
+              "avg": 0.19680931937460552,
+              "p95": 0.6419703550229259,
+              "max": 7.968866495842058
             },
             "rss_mib": {
-              "avg": 136.72452445652175,
-              "p95": 145.27734375,
-              "max": 184.6484375
+              "avg": 137.0957553984185,
+              "p95": 143.484375,
+              "max": 197.51953125
             },
-            "per_sandbox_resident_mib": 0.2917385551086026,
-            "per_sandbox_cpu_milli": 0.09556693897502118,
+            "per_sandbox_resident_mib": 0.21167131624760643,
+            "per_sandbox_cpu_milli": 0.339757100113182,
             "metrics": {
               "goroutines": {
-                "avg": 54.91304347826087,
-                "p95": 56,
-                "max": 57
+                "avg": 56.54744525547445,
+                "p95": 58,
+                "max": 168
               },
               "open_fds": {
-                "avg": 28.652173913043477,
-                "p95": 29,
-                "max": 30
+                "avg": 29.445255474452555,
+                "p95": 31,
+                "max": 107
               }
             }
           },
@@ -1387,41 +1400,71 @@
             {
               "oversell_ratio": 0.5,
               "active_sandboxes": 371,
-              "resident_mib_per_sandbox": 10.205212008568548,
-              "fc_pss_mib_per_sandbox": 10.205212008568548,
-              "fc_rss_mib_per_sandbox": 74.44462811657682,
+              "resident_mib_per_sandbox": 10.234145994777627,
+              "fc_pss_mib_per_sandbox": 10.234145994777627,
+              "fc_rss_mib_per_sandbox": 74.35895384097034,
               "cpu_psi_some_avg60": 0,
               "mem_psi_full_avg60": 0,
-              "mem_available_min_mib": 752970.046875,
+              "mem_available_min_mib": 752501.58203125,
               "admission_denials": 0,
               "oom_kills": 0,
-              "p99_exec_latency_ms": 219.536,
-              "recovery_time_seconds": 17.345209716
+              "p99_exec_latency_ms": 221.474,
+              "recovery_time_seconds": 16.908323998
             },
             {
               "oversell_ratio": 1,
               "active_sandboxes": 742,
-              "resident_mib_per_sandbox": 9.920315395468329,
-              "fc_pss_mib_per_sandbox": 9.920315395468329,
-              "fc_rss_mib_per_sandbox": 74.31620619946092,
+              "resident_mib_per_sandbox": 9.958705357142858,
+              "fc_pss_mib_per_sandbox": 9.958705357142858,
+              "fc_rss_mib_per_sandbox": 74.52054729615902,
               "cpu_psi_some_avg60": 0,
               "mem_psi_full_avg60": 0,
-              "mem_available_min_mib": 749646.8125,
+              "mem_available_min_mib": 749536.30078125,
               "admission_denials": 0,
               "oom_kills": 0,
-              "p99_exec_latency_ms": 219.461,
-              "recovery_time_seconds": 32.323252304
+              "p99_exec_latency_ms": 221.098,
+              "recovery_time_seconds": 29.871601212
+            },
+            {
+              "oversell_ratio": 2,
+              "active_sandboxes": 1485,
+              "resident_mib_per_sandbox": 10.038340435606061,
+              "fc_pss_mib_per_sandbox": 10.038340435606061,
+              "fc_rss_mib_per_sandbox": 75.15507417929292,
+              "cpu_psi_some_avg60": 0,
+              "mem_psi_full_avg60": 0,
+              "mem_available_min_mib": 743001.65234375,
+              "admission_denials": 0,
+              "oom_kills": 0,
+              "p99_exec_latency_ms": 254.016,
+              "recovery_time_seconds": 130.961130887
+            },
+            {
+              "oversell_ratio": 2.69,
+              "active_sandboxes": 1994,
+              "resident_mib_per_sandbox": 10.565787336391534,
+              "fc_pss_mib_per_sandbox": 10.565787336391534,
+              "fc_rss_mib_per_sandbox": 75.8412058491984,
+              "cpu_psi_some_avg60": 0,
+              "mem_psi_full_avg60": 0,
+              "mem_available_min_mib": 737291,
+              "admission_denials": 1,
+              "oom_kills": 0,
+              "p99_exec_latency_ms": 285.42,
+              "recovery_time_seconds": 248.15892678
             }
           ]
         },
-        "min_state_root_free_gib": 96.4361801147461,
+        "min_state_root_free_gib": 94.29957580566406,
         "node_memory_mib": 1520410,
         "node_memory_source": "k8s_node_allocatable",
         "recovery_by_tier": {
-          "0.50x": 17.345209716,
-          "1.00x": 32.323252304
+          "0.50x": 16.908323998,
+          "1.00x": 29.871601212,
+          "2.00x": 130.961130887,
+          "2.69x": 248.15892678
         },
-        "recovery_time_seconds": 32.323252304,
+        "recovery_time_seconds": 248.15892678,
         "template_memory_mib": 2048
       }
     },

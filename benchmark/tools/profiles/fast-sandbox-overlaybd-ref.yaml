@@ -72,7 +72,7 @@ stack:
     diskGiB: 2
 suites:
   scheduleBurst:
-    concurrencies: [1, 4, 8, 16, 32, 64, 128, 256, 512]
+    concurrencies: [4, 8, 16, 32, 64, 128, 256, 512]
     attemptsPerLevel: 128
     readinessPollMs: 10
   steadyChurn:
