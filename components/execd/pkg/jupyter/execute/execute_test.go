@@ -906,3 +906,9 @@ func TestExecuteCodeStreamWriteErrorClearsConnection(t *testing.T) {
 	client.mu.Unlock()
 	require.Nil(t, active)
 }
+
+func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, resultChan chan *ExecutionResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.registerExecuteCodeStreamHandlersLocked(state, c.conn, resultChan)
+}

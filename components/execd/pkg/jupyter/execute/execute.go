@@ -341,12 +341,6 @@ func (c *Client) buildExecuteMessage(code string) (*Message, error) {
 	return msg, nil
 }
 
-func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, resultChan chan *ExecutionResult) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.registerExecuteCodeStreamHandlersLocked(state, c.conn, resultChan)
-}
-
 func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionState, conn *websocket.Conn, resultChan chan *ExecutionResult) {
 	c.handlers = make(map[MessageType]func(*Message))
 	c.registerDefaultHandlers()
