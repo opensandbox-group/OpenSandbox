@@ -61,12 +61,12 @@ stack:
       podAntiAffinity: true
       spillDir: /dev/shm/fsb-spill
       blobCacheMaxBytes: 68719476736
-      fastletImage: opensandbox/fsb-fastlet:586ca2d62d7ffae0c806433b695f0f9b6b23fc70
-      egressImage: opensandbox/egress:release-1.3.0-rc.3
+      fastletImage: docker.io/opensandbox/fsb-fastlet:release-1.3.0
+      egressImage: docker.io/opensandbox/egress:release-1.3.0
       networkCIDR: "172.16.0.0/20"
   template:
     baseImage: python:3.12-bookworm
-    execdImage: opensandbox/execd:release-1.3.0-rc.3
+    execdImage: docker.io/opensandbox/execd:release-1.3.0
     vcpus: 2
     memoryMiB: 4096
     diskGiB: 2
