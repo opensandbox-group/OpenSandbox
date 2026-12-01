@@ -15,7 +15,9 @@
 package mitmproxy
 
 import (
-	"errors"
+	"bytes"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,41 +49,6 @@ func candidateCACertPaths(confDirEnv, home string) []string {
 	return out
 }
 
-// Share one startup deadline across discovery, resolution and projected-volume churn.
-func readPrivateCACert(candidates []string, exportRoot string, deadline time.Time, readFile func(string) ([]byte, error)) ([]byte, error) {
-	lastErr := os.ErrNotExist
-	for time.Now().Before(deadline) {
-		for _, candidate := range candidates {
-			info, err := os.Stat(candidate)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					lastErr = err
-					continue
-				}
-				return nil, fmt.Errorf("stat mitm CA source: %w", err)
-			}
-			if info.IsDir() || info.Size() == 0 {
-				continue
-			}
-			resolved, err := resolvePrivateCAPath(candidate, exportRoot)
-			if err == nil {
-				cert, readErr := readFile(resolved)
-				if readErr == nil {
-					return cert, nil
-				}
-				err = fmt.Errorf("read mitm CA source: %w", readErr)
-			}
-			if !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-			lastErr = err
-			break
-		}
-		time.Sleep(min(pollInterval, time.Until(deadline)))
-	}
-	return nil, fmt.Errorf("mitmproxy CA not readable before startup deadline (tried: %v): %w", candidates, lastErr)
-}
-
 // PurgeStaleExportedCA must run before sidecar bootstrap can install a previous generation's CA; Fast Sandbox uses a pinned template CA instead.
 func PurgeStaleExportedCA() {
 	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
@@ -103,14 +70,18 @@ func purgeStaleExportedCAFrom(rootDir string) {
 	}
 }
 
-func SyncRootCA(confDirEnv, home string) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, installMitmCAInSystemTrust)
+func SyncRootCA(confDirEnv, home string, signerCA []byte) error {
+	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, signerCA, installMitmCAInSystemTrust)
 }
 
 // exportRootCA is the sidecar-only CA export path. Upstream TLS trust must
 // consume the private source, never the workload-facing export.
-func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
+func exportRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTrust func([]byte) error) error {
 	deadline := time.Now().Add(waitCACert)
+	signer, err := parseSignerCertificate(signerCA)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", rootDir, err)
 	}
@@ -122,10 +93,17 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 	if err != nil {
 		return fmt.Errorf("resolve shared CA export directory: %w", err)
 	}
-	// A successful read captures one snapshot for export and upstream trust.
-	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, os.ReadFile)
+	// Read one verified private descriptor; never reopen its pathname.
+	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, (*os.Root).Open)
 	if err != nil {
 		return err
+	}
+	privateCA, _, err := parsePublicCertificateBundle(cert)
+	if err != nil {
+		return fmt.Errorf("parse private CA public certificate: %w", err)
+	}
+	if !bytes.Equal(privateCA.Raw, signer.Raw) {
+		return fmt.Errorf("private CA does not match running mitmproxy signer")
 	}
 	dst := filepath.Join(rootDir, mitmCACertName)
 	if err := writeCAFile(dst, cert); err != nil {
@@ -139,71 +117,45 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 	return nil
 }
 
-// Resolve in filesystem order, retaining the unvisited suffix across each link.
-func resolvePrivateCAPath(path, exportRoot string) (string, error) {
-	path, err := filepath.Abs(path)
+func parseSignerCertificate(certPEM []byte) (*x509.Certificate, error) {
+	cert, count, err := parsePublicCertificateBundle(certPEM)
 	if err != nil {
-		return "", fmt.Errorf("resolve mitm CA source path: %w", err)
+		return nil, err
 	}
-	rootEnd := len(filepath.VolumeName(path)) + 1
-	resolved, remaining := path[:rootEnd], path[rootEnd:]
-	links := 0
-	for {
-		for len(remaining) > 0 && os.IsPathSeparator(remaining[0]) {
-			remaining = remaining[1:]
-		}
-		if remaining == "" {
-			return resolved, nil
-		}
-		end := 0
-		for end < len(remaining) && !os.IsPathSeparator(remaining[end]) {
-			end++
-		}
-		component := remaining[:end]
-		remaining = remaining[end:]
-		switch component {
-		case ".":
-			continue
-		case "..":
-			resolved = filepath.Dir(resolved)
-			continue
-		}
-		next := filepath.Join(resolved, component)
-		rel, err := filepath.Rel(exportRoot, next)
-		if err != nil {
-			return "", fmt.Errorf("compare mitm CA source with shared export directory: %w", err)
-		}
-		if filepath.IsLocal(rel) {
-			return "", fmt.Errorf("refusing to install shared CA source into system trust")
-		}
-		info, err := os.Lstat(next)
-		if err != nil {
-			return "", fmt.Errorf("inspect mitm CA source path: %w", err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			links++
-			if links > 255 {
-				return "", fmt.Errorf("too many mitm CA source symlinks")
-			}
-			target, err := os.Readlink(next)
-			if err != nil {
-				return "", fmt.Errorf("read mitm CA source symlink: %w", err)
-			}
-			if filepath.IsAbs(target) {
-				rootEnd = len(filepath.VolumeName(target)) + 1
-				resolved = target[:rootEnd]
-				target = target[rootEnd:]
-			} else if filepath.VolumeName(target) != "" {
-				return "", fmt.Errorf("drive-relative mitm CA source symlink is unsupported")
-			}
-			remaining = target + remaining
-			continue
-		}
-		if remaining != "" && !info.IsDir() {
-			return "", fmt.Errorf("mitm CA source component is not a directory: %s", next)
-		}
-		resolved = next
+	if count != 1 {
+		return nil, fmt.Errorf("mitmproxy signer CA report must contain exactly one certificate")
 	}
+	if err := validateCACertificate(cert); err != nil {
+		return nil, err
+	}
+	return cert, nil
+}
+
+func parsePublicCertificateBundle(certPEM []byte) (*x509.Certificate, int, error) {
+	var first *x509.Certificate
+	count := 0
+	for remaining := bytes.TrimSpace(certPEM); len(remaining) > 0; {
+		if !bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, 0, fmt.Errorf("CA bundle must contain only public certificates")
+		}
+		block, rest := pem.Decode(remaining)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, 0, fmt.Errorf("invalid public CA certificate bundle")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, 0, fmt.Errorf("parse public CA certificate: %w", err)
+		}
+		if first == nil {
+			first = cert
+		}
+		count++
+		remaining = bytes.TrimSpace(rest)
+	}
+	if first == nil {
+		return nil, 0, fmt.Errorf("public CA certificate bundle is empty")
+	}
+	return first, count, nil
 }
 
 func installMitmCAInSystemTrust(cert []byte) error {

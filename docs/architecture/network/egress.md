@@ -66,6 +66,8 @@ Fast Sandbox now defaults to credential-bound when the profile mode is absent; e
 
 Layers 1 and 2 decide *whether* a connection may happen; the transparent MITM layer adds control and visibility over *what goes through it*. When enabled, outbound HTTP and HTTPS is redirected into a mitmproxy listener inside the sidecar, which recovers the true destination from connection state and terminates TLS on the sandbox's behalf.
 
+Classic sidecar CA readiness is bound to the exact mitmdump child and its default signing CA. The bundled addon reports the public CA already held by that signer over a private inherited descriptor. Go opens the private certificate through directory handles, verifies the opened file identities, and requires it to match the loaded signer before exporting the public CA or installing upstream trust. Public CA bundles are limited to 64 KiB and must not contain private keys. A mismatched startup fails without becoming ready; a restarted child with a different CA also stays unready, requiring sandbox recreation rather than silently changing client trust. This is not a live CA rotation protocol. Fast Sandbox retains its separate pinned-CA flow.
+
 **Status: experimental but production-usable.** Interception, credential injection, and CA delivery are complete and run in production settings; the configuration surface — extra ports and diagnostic switches — may still change between releases.
 
 ::: warning Internal OSEP-0023 revision runtime

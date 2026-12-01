@@ -1,6 +1,6 @@
 # Unreleased
 
-- Keep the sidecar's upstream TLS trust input separate from the CA export used by sandbox clients. Resolve every directory alias with its remaining path before accepting a private source, use one certificate snapshot for export and system trust, and reselect disappearing projected-CA versions only within the existing startup deadline.
+- Bind sidecar CA delivery to the public signing certificate reported by the exact mitmdump child over a private inherited descriptor. Open private CA sources through verified directory and file descriptors, require them to match the loaded signer before exporting or installing trust, and refuse readiness if a restarted child changes the CA. Fast Sandbox pinned-CA behavior is unchanged; this does not introduce live CA rotation.
 - Fast Sandbox: an absent `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` now enables credential-bound receiver/admission and fail-closed startup validation. Use explicit `all` and remove legacy gates to retain intercept-all; removing the mode no longer rolls back. Sidecar defaults are unchanged. See the [operator migration guide](../../docs/guides/credential-vault.md#enabling-and-rolling-back-credential-bound-operators) for audit visibility, rolling upgrades, HTTP/1.1 and Actions v1 recovery limits.
 
 **Fast Sandbox upgrade impact:** Pools with the public mode unset now fail startup under any of the following settings:

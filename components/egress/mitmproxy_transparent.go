@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +50,8 @@ type mitmTransparent struct {
 	uid             uint32
 	dports          string           // iptables --dports list (e.g. "80,443" or "80,443,8080")
 	cfg             mitmproxy.Config // OnExit must NOT be set here; built per-Launch
+	caHome          string
+	signerCA        []byte
 	subjectOwner    *fastSandboxSubjectLaunchOwner
 	revisionOwner   *revisionLaunchOwner
 	nextGen         uint64 // owned by mu; monotonic gen counter handed to each Launch
@@ -69,6 +72,7 @@ func (m *mitmTransparent) publishRunning(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.stopping || (m.revisionOwner != nil && m.revisionOwner.server != nil) ||
+		(m.cfg.RequireSignerCA && (m.launchExited || m.launchGen != gen)) ||
 		(m.subjectOwner != nil && (m.launchExited || m.launchGen != gen)) {
 		return false
 	}
@@ -202,10 +206,33 @@ type mitmLaunchDependencies struct {
 	launch func(mitmproxy.Config) (*mitmproxy.Running, error)
 	listen func(context.Context, string, time.Duration) error
 	retry  func(context.Context, <-chan struct{}, time.Duration) bool
+	ca     func(context.Context, *mitmproxy.Running, string, []byte) ([]byte, error)
 }
 
 func defaultMitmLaunchDependencies() mitmLaunchDependencies {
-	return mitmLaunchDependencies{launch: mitmproxy.Launch, listen: mitmproxy.WaitListenPortContext, retry: waitMitmRetry}
+	return mitmLaunchDependencies{
+		launch: mitmproxy.Launch,
+		listen: mitmproxy.WaitListenPortContext,
+		retry:  waitMitmRetry,
+		ca:     syncSidecarCA,
+	}
+}
+
+func syncSidecarCA(ctx context.Context, running *mitmproxy.Running, home string, expected []byte) ([]byte, error) {
+	cert, err := running.SignerCA(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(expected) != 0 {
+		if !bytes.Equal(cert, expected) {
+			return nil, fmt.Errorf("mitmproxy signing CA changed; recreate the sandbox to update trust")
+		}
+		return expected, nil
+	}
+	if err := mitmproxy.SyncRootCA("", home, cert); err != nil {
+		return nil, err
+	}
+	return cert, nil
 }
 
 func waitMitmRetry(ctx context.Context, shutdown <-chan struct{}, delay time.Duration) bool {
@@ -335,6 +362,33 @@ func (m *mitmTransparent) launchAndListen(ctx context.Context, deps mitmLaunchDe
 		m.cleanupLaunch(result)
 		return nil, fmt.Errorf("wait listen %s: %w", waitAddr, err)
 	}
+	if m.cfg.RequireSignerCA {
+		m.mu.RLock()
+		expected, home := m.signerCA, m.caHome
+		m.mu.RUnlock()
+		if deps.ca == nil {
+			m.cleanupLaunch(result)
+			return nil, fmt.Errorf("mitmproxy signer CA verifier is unavailable")
+		}
+		cert, err := deps.ca(launchCtx, result.running, home, expected)
+		if err != nil || len(cert) == 0 {
+			m.cleanupLaunch(result)
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("mitmproxy signer CA is empty")
+		}
+		m.mu.Lock()
+		if m.stopping || m.launchExited || m.launchGen != result.generation {
+			m.mu.Unlock()
+			m.cleanupLaunch(result)
+			return nil, revision.ErrClosed
+		}
+		if len(m.signerCA) == 0 {
+			m.signerCA = cert
+		}
+		m.mu.Unlock()
+	}
 	return result, nil
 }
 
@@ -377,7 +431,7 @@ func (m *mitmTransparent) startInitial(ctx context.Context, deps mitmLaunchDepen
 	}
 }
 
-// startMitmproxyTransparentIfEnabled starts mitmdump in transparent mode, waits for the listener, and installs OUTPUT REDIRECT, then syncs the CA.
+// startMitmproxyTransparentIfEnabled validates the child's signing CA and installs OUTPUT REDIRECT before publishing readiness.
 func startMitmproxyTransparentIfEnabled(
 	ctx context.Context,
 	policyServer *policyServer,
@@ -398,9 +452,10 @@ func startMitmproxyTransparentIfEnabled(
 	}
 
 	cfg := mitmproxy.Config{
-		ListenPort:  mpPort,
-		UserName:    mitmproxy.RunAsUser,
-		ScriptPaths: parseScriptPaths(os.Getenv(constants.EnvMitmproxyScript)),
+		ListenPort:      mpPort,
+		UserName:        mitmproxy.RunAsUser,
+		RequireSignerCA: true,
+		ScriptPaths:     parseScriptPaths(os.Getenv(constants.EnvMitmproxyScript)),
 	}
 	revisionOwner, err := newSidecarRevisionLaunchOwner(policyServer)
 	if err != nil {
@@ -408,6 +463,7 @@ func startMitmproxyTransparentIfEnabled(
 	}
 	m := &mitmTransparent{
 		port: mpPort, uid: mpUID, dports: dports, cfg: cfg, revisionOwner: revisionOwner,
+		caHome:    mpHome,
 		restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}), watchDone: make(chan struct{}),
 	}
 	err = m.startInitial(ctx, defaultMitmLaunchDependencies(), func() error {
@@ -415,9 +471,6 @@ func startMitmproxyTransparentIfEnabled(
 			return fmt.Errorf("iptables transparent: %w", err)
 		}
 		log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
-		if err := mitmproxy.SyncRootCA("", mpHome); err != nil {
-			return fmt.Errorf("mitm CA export: %w", err)
-		}
 		return nil
 	})
 	if err != nil {

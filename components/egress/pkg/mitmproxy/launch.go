@@ -106,6 +106,8 @@ type Config struct {
 	ScriptPaths []string
 	// OnExit is called (if non-nil) when mitmdump exits. Called from a background goroutine.
 	OnExit func(error)
+	// RequireSignerCA enables the private, per-child report of the loaded CA.
+	RequireSignerCA bool
 	// RevisionIPC is an internal, per-process receiver session. Callers own the
 	// private socket parent and must not reuse this configuration after the
 	// child exits. Nil keeps the receiver disabled and removes inherited values.
@@ -241,8 +243,9 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 
 // Running: child mitmdump; use GracefulShutdown to SIGTERM+reap before process exit.
 type Running struct {
-	Cmd  *exec.Cmd
-	done chan error
+	Cmd      *exec.Cmd
+	done     chan error
+	signerCA *signerCAReport
 }
 
 func LookupUser(userName string) (uid, gid uint32, home string, err error) {
@@ -298,6 +301,15 @@ func Launch(cfg Config) (*Running, error) {
 	}
 
 	cmd := exec.Command("mitmdump", args...)
+	var signerReport *signerCAReport
+	var signerWriter *os.File
+	if cfg.RequireSignerCA {
+		signerReport, signerWriter, err = newSignerCAReport()
+		if err != nil {
+			return nil, fmt.Errorf("mitmproxy: create signer CA handoff: %w", err)
+		}
+		cmd.ExtraFiles = []*os.File{signerWriter}
+	}
 	mitmOut, mitmIn := io.Pipe()
 	cmd.Stdout = mitmIn
 	cmd.Stderr = mitmIn
@@ -307,16 +319,29 @@ func Launch(cfg Config) (*Running, error) {
 	// HOME determines mitm's confdir (~/.mitmproxy) which holds both the CA
 	// and the baked-in config.yaml.
 	cmd.Env = buildMitmdumpChildEnv(os.Environ(), home, cfg)
+	if signerWriter != nil {
+		cmd.Env = append(cmd.Env, signerCAFDEnv+"=3")
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = mitmIn.Close()
+		signerReport.close()
+		if signerWriter != nil {
+			_ = signerWriter.Close()
+		}
+		_ = mitmOut.Close()
 		return nil, fmt.Errorf("mitmproxy: start mitmdump: %w", err)
+	}
+	if signerWriter != nil {
+		_ = signerWriter.Close()
+		signerReport.start()
 	}
 	safego.Go(func() { forwardMitmdumpOutput(mitmOut) })
 	done := make(chan error, 1)
 	onExit := cfg.OnExit
 	safego.Go(func() {
 		err := cmd.Wait()
+		signerReport.close()
 		// cmd.Wait waits for the internal copy from the child to complete, so
 		// closing the write end here EOFs the reader only after the remaining
 		// mitmdump output has been drained.
@@ -334,7 +359,7 @@ func Launch(cfg Config) (*Running, error) {
 		hosts += " + " + listenHostLoopbackV6
 	}
 	log.Infof("[mitmproxy] mitmdump started (pid %d, transparent on %s:%d)", cmd.Process.Pid, hosts, cfg.ListenPort)
-	return &Running{Cmd: cmd, done: done}, nil
+	return &Running{Cmd: cmd, done: done, signerCA: signerReport}, nil
 }
 
 // loopbackV6Available reports whether ::1 can be bound (false with ipv6.disable=1 or no v6 stack).
@@ -399,7 +424,8 @@ func buildMitmdumpArgs(cfg Config) []string {
 }
 
 func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig) []string {
-	blocked := make(map[string]struct{}, len(revisionIPCEnvNames))
+	blocked := make(map[string]struct{}, len(revisionIPCEnvNames)+1)
+	blocked[signerCAFDEnv] = struct{}{}
 	for _, name := range revisionIPCEnvNames {
 		blocked[name] = struct{}{}
 	}
