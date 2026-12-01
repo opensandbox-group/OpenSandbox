@@ -17,6 +17,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,6 +107,7 @@ JSON on stdout) so callers can sequence them explicitly.`,
 		a.newWorkerTemplateCmd(),
 		a.newWorkerCacheCmd(),
 		a.newWorkerNodeCmd(),
+		a.newWorkerRolloutCmd(),
 		a.newWorkerRegistryGCCmd(),
 		a.newWorkerLeakAuditCmd(),
 	)
@@ -403,6 +405,130 @@ func (a *App) newWorkerNodeCmd() *cobra.Command {
 	}
 
 	cmd.AddCommand(isolateCmd, restoreCmd)
+	return cmd
+}
+
+type workerRolloutResult struct {
+	*collector.RolloutTriggerResult
+	Error string `json:"error,omitempty"`
+}
+
+func (a *App) newWorkerRolloutCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "rollout",
+		Short: "Trigger a single cluster upgrade/co-location disruption primitive with safety guards (JSON)",
+		Long: `Trigger a single cluster upgrade or co-location disruption primitive (JSON on stdout).
+
+Each subcommand exposes one of the cluster mutations composed by the rollout-disruption
+suite so agents or scripts can invoke them independently, inspect structured stall
+diagnostics, and compose custom upgrade tests alongside steady-churn or leak-audit.
+Exits 2 when the rollout stalls, times out, or trips the pending-pod storm circuit breaker.`,
+	}
+
+	execRollout := func(cmd *cobra.Command, profilePath, scenario string, opts collector.RolloutTriggerOptions) error {
+		prof, err := profile.Load(profilePath)
+		if err != nil {
+			return err
+		}
+		if prof.Suites.RolloutDisruption != nil {
+			if opts.PoolName == "" {
+				opts.PoolName = prof.Suites.RolloutDisruption.PoolName
+			}
+			if opts.DaemonSetName == "" {
+				opts.DaemonSetName = prof.Suites.RolloutDisruption.DaemonSetName
+			}
+		}
+		clients, cfg, err := a.workerClients(prof)
+		if err != nil {
+			return err
+		}
+		res, trigErr := collector.NewClusterOps(cfg, clients).TriggerRollout(cmd.Context(), scenario, opts)
+		if res != nil {
+			out := workerRolloutResult{RolloutTriggerResult: res}
+			if trigErr != nil {
+				out.Error = trigErr.Error()
+			}
+			if writeErr := writeJSON(cmd.OutOrStdout(), out); writeErr != nil {
+				return writeErr
+			}
+		}
+		if trigErr != nil {
+			if errors.Is(trigErr, context.Canceled) {
+				return trigErr
+			}
+			if res != nil {
+				return VerificationError(trigErr)
+			}
+			return trigErr
+		}
+		return nil
+	}
+
+	// pool subcommand
+	poolCmd := &cobra.Command{
+		Use:   "pool",
+		Short: "Trigger a SandboxPool fastletTemplate rollout with surge-pod storm abort and automatic rollback (JSON)",
+	}
+	var poolProfile, poolName string
+	var poolTimeout, poolPoll time.Duration
+	poolCmd.Flags().StringVar(&poolProfile, "profile", "", defaultProfileUsage)
+	poolCmd.Flags().StringVar(&poolName, "pool", "", "Target SandboxPool name (defaults to profile or first non-temp pool)")
+	poolCmd.Flags().DurationVar(&poolTimeout, "timeout", 3*time.Minute, "Max wait for replacement Fastlet Pods to become Ready")
+	poolCmd.Flags().DurationVar(&poolPoll, "poll-interval", time.Second, "Poll cadence while waiting for rollout completion")
+	addJSONOnlyFlag(poolCmd)
+	poolCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, poolProfile, collector.RolloutScenarioPool, collector.RolloutTriggerOptions{
+			PoolName:     poolName,
+			Timeout:      poolTimeout,
+			PollInterval: poolPoll,
+		})
+	}
+
+	// daemonset subcommand
+	dsCmd := &cobra.Command{
+		Use:   "daemonset",
+		Short: "Trigger a RollingUpdate on the firecracker-runtime DaemonSet and wait for all pods Ready (JSON)",
+	}
+	var dsProfile, dsName string
+	var dsTimeout, dsPoll time.Duration
+	dsCmd.Flags().StringVar(&dsProfile, "profile", "", defaultProfileUsage)
+	dsCmd.Flags().StringVar(&dsName, "daemonset", "", "Target runtime DaemonSet name (defaults to profile or firecracker-runtime)")
+	dsCmd.Flags().DurationVar(&dsTimeout, "timeout", 3*time.Minute, "Max wait for DaemonSet RollingUpdate completion")
+	dsCmd.Flags().DurationVar(&dsPoll, "poll-interval", time.Second, "Poll cadence while waiting for DaemonSet rollout")
+	addJSONOnlyFlag(dsCmd)
+	dsCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, dsProfile, collector.RolloutScenarioDaemonSet, collector.RolloutTriggerOptions{
+			DaemonSetName: dsName,
+			Timeout:       dsTimeout,
+			PollInterval:  dsPoll,
+		})
+	}
+
+	// colocation subcommand
+	colocCmd := &cobra.Command{
+		Use:   "colocation",
+		Short: "Temporarily deploy a co-located sibling SandboxPool on an active node, hold, and clean up (JSON)",
+	}
+	var colocProfile, colocPool, colocNode string
+	var colocHold, colocTimeout, colocPoll time.Duration
+	colocCmd.Flags().StringVar(&colocProfile, "profile", "", defaultProfileUsage)
+	colocCmd.Flags().StringVar(&colocPool, "pool", "", "Primary SandboxPool to clone (defaults to profile or first non-temp pool)")
+	colocCmd.Flags().StringVar(&colocNode, "node", "", "Explicit node to co-locate on (defaults to first Ready Fastlet node)")
+	colocCmd.Flags().DurationVar(&colocHold, "hold", 10*time.Second, "Duration to keep the co-located Fastlet Pod running before cleanup")
+	colocCmd.Flags().DurationVar(&colocTimeout, "timeout", 3*time.Minute, "Max wait for the co-located Fastlet Pod to become Ready")
+	colocCmd.Flags().DurationVar(&colocPoll, "poll-interval", time.Second, "Poll cadence while waiting for readiness and cleanup")
+	addJSONOnlyFlag(colocCmd)
+	colocCmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		return execRollout(cmd, colocProfile, collector.RolloutScenarioMultiFastlet, collector.RolloutTriggerOptions{
+			PoolName:       colocPool,
+			NodeName:       colocNode,
+			ColocationHold: colocHold,
+			Timeout:        colocTimeout,
+			PollInterval:   colocPoll,
+		})
+	}
+
+	cmd.AddCommand(poolCmd, dsCmd, colocCmd)
 	return cmd
 }
 
