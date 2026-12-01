@@ -213,29 +213,32 @@ class RenewIntentRedisConfig(BaseModel):
 
 
 class OtelConfig(BaseModel):
-    """Optional OpenTelemetry export for Server and ingested SDK metrics."""
+    """Optional OpenTelemetry export for Server metrics and distributed traces."""
 
     enabled: bool = Field(
         default=False,
         description=(
-            "Enable OTLP metrics export. When false, Server and SDK metrics are noops."
+            "Master switch for OpenTelemetry OTLP export (metrics and traces). "
+            "When false, metrics and trace export are noops."
         ),
     )
     endpoint: Optional[str] = Field(
         default=None,
         description=(
-            "OTLP HTTP metrics endpoint. When omitted, OpenTelemetry uses "
-            "OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT."
+            "OTLP HTTP collector endpoint (e.g. http://otel-collector:4318; "
+            "/v1/metrics and /v1/traces are appended automatically when omitted). "
+            "When omitted, OpenTelemetry uses OTEL_EXPORTER_OTLP_ENDPOINT / "
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT."
         ),
     )
     service_name: str = Field(
         default="opensandbox-server",
-        description="service.name resource attribute for exported metrics.",
+        description="service.name resource attribute for exported metrics and traces.",
     )
     export_interval_millis: int = Field(
         default=60000,
         ge=1000,
-        description="Periodic export interval in milliseconds.",
+        description="Periodic metrics export interval in milliseconds.",
     )
 
 

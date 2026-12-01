@@ -27,5 +27,6 @@ func Init(ctx context.Context) (shutdown func(context.Context) error, err error)
 	return inttelemetry.Init(ctx, inttelemetry.Config{
 		ServiceName:     serviceName + "-" + version.Version,
 		RegisterMetrics: registerIngressMetrics,
+		EnableTracing:   true,
 	})
 }

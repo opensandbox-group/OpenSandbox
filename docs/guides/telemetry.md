@@ -34,7 +34,7 @@ export OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector.observability:4317
 ```
 
-Protocol selection applies to metrics from these Go components. It does not enable OTLP trace or log export.
+Protocol selection applies to metrics from these Go components, and also to traces for components that opt in to trace export (currently `egress` and `ingress` via `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`; traces never use node-IP or DNS fallback and can be disabled with `OTEL_TRACES_EXPORTER=none` or `OTEL_SDK_DISABLED=true`). It does not enable OTLP log export.
 
 ### Disabling metrics
 
@@ -71,10 +71,12 @@ Configuration keys under `[otel]` (see the [server configuration reference](http
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable OTLP metrics export. |
-| `endpoint` | string \| omitted | `null` | OTLP HTTP metrics endpoint. When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. |
-| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute. |
-| `export_interval_millis` | integer | `60000` | Periodic export interval (≥ 1000). |
+| `enabled` | boolean | `false` | Master switch for OTLP metrics and traces export. |
+| `endpoint` | string \| omitted | `null` | Shared OTLP HTTP collector endpoint (e.g. `http://otel-collector:4318`; `/v1/metrics` and `/v1/traces` are appended automatically, and a `/v1/metrics` URL also derives `/v1/traces`). When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. |
+| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute (`OTEL_SERVICE_NAME` overrides it for traces when set). |
+| `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
+
+For distributed tracing, the server extracts inbound W3C `traceparent`/`tracestate` headers (or starts a new root SERVER span when absent, skipping `/health`), attaches `X-Request-ID` independently as `opensandbox.request_id`, and injects lowercase W3C metadata on outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) as well as background `idle_pause.pause` and `renew_intent.renew` operations. Even when trace export is disabled, inbound `traceparent`/`tracestate` headers pass through transparently to FastPath.
 
 Exported metrics:
 
@@ -266,6 +268,10 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 
 The drop instruments are registered with egress metrics initialization. When metrics export is enabled, `egress.drop_telemetry.sampler_up` reports `0` with `cause=disabled` even when [kernel drop telemetry](/guides/egress-drop-telemetry) is off; the counters export observations only when drops or samples are recorded. All three retain the shared `sandbox_id` and configured extra metric attributes. Unknown reasons or causes become `unknown`; sampler causes are `bind`, `ruleset`, `receive`, `disabled`, or empty when healthy. A successful sample clears a transient receive failure.
 
+### Fast Sandbox Action Handler tracing
+
+In the `fast-sandbox` profile, egress opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`) and extracts W3C `traceparent`/`tracestate` injected by Fastlet's `action.handler.{relay,invoke}` client spans. Each Action Handler dispatch (`/_fastlet/v{1,2}/actions`), policy relay (`/policy/{uid}`, `/_fastlet/v2/relay/policy/{uid}`), and vault relay (`/vault/{uid}`, `/_fastlet/v2/relay/vault/{uid}`) records an HTTP SERVER span with `http.request.method`, `http.route`, `http.response.status_code`, and `fast_sandbox.sandbox_uid`, while skipping `/healthz` and untraced status probes.
+
 ### Experimental TLS admission decisions
 
 `egress.mitm.tls.connections_total` is emitted only by the experimental credential-bound sidecar runtime. `mode` is always `credential-bound`; no new configuration or public interception mode is enabled. The existing request-weighted shadow metric remains separate.
@@ -381,6 +387,8 @@ Egress structured logs are emitted by zap (typically to stdout). OTLP log export
 ## Ingress gateway
 
 Meter: `opensandbox/ingress` · Service name: `opensandbox-ingress-<version>`.
+
+For distributed tracing, `ingress` opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`), extracts inbound W3C `traceparent`/`tracestate` headers into an `ingress.proxy` SERVER span, propagates lowercase W3C metadata on outgoing FastPath gRPC calls (`ResolveEndpoint`, `GetSandbox`, `ResumeSandbox` — including wake-on-access `ingress.wake.flight` background restores while detaching caller cancellation), and injects `traceparent`/`tracestate` into upstream HTTP/WebSocket proxy requests toward `fast-sandbox-proxy`.
 
 ### HTTP requests & routing
 

@@ -49,13 +49,20 @@ import (
 // when metrics are enabled; nil otherwise.
 var meterProvider atomic.Pointer[sdkmetric.MeterProvider]
 
-// Flush before os.Exit, which skips deferred shutdown; disabled metrics make this a no-op.
+// ForceFlush flushes pending metrics and traces before os.Exit, which skips deferred shutdown.
 func ForceFlush(ctx context.Context) error {
-	mp := meterProvider.Load()
-	if mp == nil {
-		return nil
+	var errs []error
+	if mp := meterProvider.Load(); mp != nil {
+		if err := mp.ForceFlush(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return mp.ForceFlush(ctx)
+	if tp := tracerProvider.Load(); tp != nil {
+		if err := tp.ForceFlush(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Config controls OTLP metrics export. Endpoints follow standard OTEL env vars; see metricsEnabled.
@@ -73,6 +80,11 @@ type Config struct {
 	// serves sandbox.host.local locally from HOST_IP and therefore should not
 	// probe sandbox.host.local as its own fallback target.
 	DisableDNSFallback bool
+	// EnableTracing installs an OTLP TracerProvider and W3C TraceContext
+	// propagator when OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or
+	// OTEL_EXPORTER_OTLP_ENDPOINT is configured (and tracing is not disabled).
+	// When false, TracerProvider stays noop to preserve historical behavior.
+	EnableTracing bool
 	// DialControl, when non-nil, is applied to net.Dialer.Control for OTLP
 	// exporter connections (e.g. setting SO_MARK in egress forward mode so
 	// sidecar telemetry bypasses sandbox capture while staying endpoint-scoped).
@@ -126,9 +138,22 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 		shutdownFuncs []func(context.Context) error
 	)
 
+	traceShutdown, err := initTracing(ctx, cfg, res)
+	if err != nil {
+		return nil, err
+	}
+	if traceShutdown != nil {
+		shutdownFuncs = append(shutdownFuncs, traceShutdown)
+	}
+
 	if enabled, fallbackHost, fallbackPort := resolveMetricsTarget(ctx, cfg); enabled {
 		mexp, err := newMetricsExporter(ctx, fallbackHost, fallbackPort, cfg.DialControl)
 		if err != nil {
+			if traceShutdown != nil {
+				_ = traceShutdown(ctx)
+				otel.SetTracerProvider(tracenoop.NewTracerProvider())
+				tracerProvider.Store(nil)
+			}
 			return nil, err
 		}
 		reader := sdkmetric.NewPeriodicReader(mexp)
@@ -144,6 +169,11 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 				_ = mp.Shutdown(ctx)
 				otel.SetMeterProvider(noop.NewMeterProvider())
 				meterProvider.Store(nil)
+				if traceShutdown != nil {
+					_ = traceShutdown(ctx)
+					otel.SetTracerProvider(tracenoop.NewTracerProvider())
+					tracerProvider.Store(nil)
+				}
 				return nil, err
 			}
 		}
