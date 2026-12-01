@@ -68,6 +68,7 @@ type suiteInfo struct {
 	Name              string   `json:"name"`
 	Description       string   `json:"description"`
 	SupportedRuntimes []string `json:"supported_runtimes"`
+	OptIn             bool     `json:"opt_in,omitempty"`
 }
 
 func (a *App) newSuitesCmd() *cobra.Command {
@@ -80,13 +81,22 @@ func (a *App) newSuitesCmd() *cobra.Command {
 		var infos []suiteInfo
 		for _, name := range a.Suites.Names() {
 			s, _ := a.Suites.Get(name)
-			infos = append(infos, suiteInfo{Name: s.Name(), Description: s.Description(), SupportedRuntimes: suiteRuntimes(s)})
+			infos = append(infos, suiteInfo{
+				Name:              s.Name(),
+				Description:       s.Description(),
+				SupportedRuntimes: suiteRuntimes(s),
+				OptIn:             suite.IsOptIn(s),
+			})
 		}
 		if *asJSON {
 			return writeJSON(cmd.OutOrStdout(), infos)
 		}
 		for _, info := range infos {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-22s [%s]  %s\n", info.Name, strings.Join(info.SupportedRuntimes, ","), info.Description)
+			optTag := ""
+			if info.OptIn {
+				optTag = " (opt-in)"
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-22s [%s]%s  %s\n", info.Name, strings.Join(info.SupportedRuntimes, ","), optTag, info.Description)
 		}
 		return nil
 	}

@@ -32,6 +32,7 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |
 | `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
 | `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
+| `rollout-disruption` | **Opt-in** (excluded from `--suite all`; run via `--suite rollout-disruption`): upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
 
 ## Quick Start (`opensandbox-bench`)
 
@@ -93,7 +94,7 @@ Key operational behavior:
 
 - **Runner lifecycle**: Creates `opensandbox-bench-runner-<id>` (avoiding `fast-sandbox.io/firecracker-node=true` nodes) and deletes it automatically on exit unless `--keep-runner` is set; pass `--worker-binary` to skip local cross-compilation. `--runner-pod <name>` reuses (or creates) a named Runner Pod across runs and keeps it on exit unless `--keep-runner=false` is passed explicitly.
 - **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:80` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
-- **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources.
+- **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources (and `rollout-disruption` / `worker rollout` additionally require `daemonsets` `patch`, `sandboxpools` `create`/`update`/`patch`/`delete`, and `pods` `delete`).
 
 ## CLI Contract for Automation
 
@@ -147,7 +148,7 @@ A step that fails stops the pipeline; the `--json` result lists every later step
 
 `env audit` has two modes. After `env down` it is the post-teardown audit: any ublk device, Firecracker PID, or OOM kill is a leak. While the stack is still running that would miscount the warm ublk pool and pre-run OOM kills, so it then behaves like `worker leak-audit check`: with `--baseline <file>` (counters captured by `worker leak-audit baseline` before the runs) it reports true deltas; without one it captures the counters immediately before measuring, so the OOM-kill, ublk-device, and clean-slot gates compare the cluster with itself and are reported as `checks.*: "not_evaluated"` with `incomplete: true` and a warning, while residual CRs, deleting slots, Firecracker PIDs, and StateRoot headroom are still judged. When the fastlet image exports no per-state admission slot series, the slot-leak gate cannot be evaluated: the audit then reports `checks.admission_slots: "unknown"` and `incomplete: true` with a warning instead of passing silently.
 
-Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
+Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `rollout pool|daemonset|colocation` (atomic upgrade/co-location disruption triggers with pending surge-pod storm abort, template rollback, and structured stall diagnostics; exits `2` on stall/timeout/storm), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
 
 ## Reference ACK Environment
 
