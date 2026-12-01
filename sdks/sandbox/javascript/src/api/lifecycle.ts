@@ -1959,6 +1959,12 @@ export interface components {
             /** @description Optional context returned by the sidecar. */
             reason?: string;
             policy?: components["schemas"]["NetworkPolicy"];
+            /**
+             * @description Present when the request set `dropEstablished=true` on a sidecar
+             *     backend. Best-effort count of TCP conntrack flows whose original
+             *     destination the new policy no longer allows.
+             */
+            droppedEstablished?: number;
         };
         /**
          * @description Egress network policy matching the sidecar `/policy` request body.
@@ -2554,6 +2560,18 @@ export interface components {
         };
     };
     parameters: {
+        /**
+         * @description When true, established and related flows to destinations that this
+         *     change removes from the policy are dropped instead of being allowed to
+         *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+         *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+         *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+         *     honor it return `501` without changing the policy: `dns`-only
+         *     enforcement, the experimental revision runtime, and an upstream proxy
+         *     combined with transparent MITM. Fsb sandboxes do not support it and
+         *     ignore the parameter. Omitted means `false`.
+         */
+        DropEstablished: boolean;
         /** @description Unique sandbox identifier */
         SandboxId: string;
         /** @description Unique snapshot identifier */
@@ -2663,7 +2681,20 @@ export interface operations {
     };
     deleteSandboxNetworkPolicyRules: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description When true, established and related flows to destinations that this
+                 *     change removes from the policy are dropped instead of being allowed to
+                 *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+                 *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+                 *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+                 *     honor it return `501` without changing the policy: `dns`-only
+                 *     enforcement, the experimental revision runtime, and an upstream proxy
+                 *     combined with transparent MITM. Fsb sandboxes do not support it and
+                 *     ignore the parameter. Omitted means `false`.
+                 */
+                dropEstablished?: components["parameters"]["DropEstablished"];
+            };
             header?: never;
             path: {
                 /** @description Unique sandbox identifier */
@@ -2693,6 +2724,18 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            /**
+             * @description `dropEstablished=true` was requested but the egress sidecar cannot
+             *     honor it. The policy was not changed.
+             */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
@@ -2706,7 +2749,20 @@ export interface operations {
     };
     patchSandboxNetworkPolicy: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description When true, established and related flows to destinations that this
+                 *     change removes from the policy are dropped instead of being allowed to
+                 *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+                 *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+                 *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+                 *     honor it return `501` without changing the policy: `dns`-only
+                 *     enforcement, the experimental revision runtime, and an upstream proxy
+                 *     combined with transparent MITM. Fsb sandboxes do not support it and
+                 *     ignore the parameter. Omitted means `false`.
+                 */
+                dropEstablished?: components["parameters"]["DropEstablished"];
+            };
             header?: never;
             path: {
                 /** @description Unique sandbox identifier */
@@ -2736,6 +2792,18 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            /**
+             * @description `dropEstablished=true` was requested but the egress sidecar cannot
+             *     honor it. The policy was not changed.
+             */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
