@@ -524,7 +524,7 @@ export class ConnectionConfig {
     });
     const timedSseFetch = createTimedFetch({
       baseFetch,
-      timeoutSeconds: 0,
+      timeoutSeconds: this.requestTimeoutSeconds,
       debug: this.debug,
       defaultHeaders: this.headers,
       label: "sse",

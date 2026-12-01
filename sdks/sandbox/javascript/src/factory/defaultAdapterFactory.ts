@@ -151,7 +151,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
     const execdSseFetch = withRedirectGuard(
       opts.connectionConfig.sseFetch,
       opts.execdBaseUrl,
-      undefined,
+      opts.connectionConfig.requestTimeoutSeconds,
     );
     // Uploads use a dedicated transport without an overall timeout; uploads
     // never follow redirects, so no chain deadline applies.
