@@ -171,7 +171,7 @@ func (t *connectionTracker) previouslyCredited(addr netip.Addr, grace time.Time)
 func (t *connectionTracker) clearPreviousActiveIPs(manager *Manager) {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	if manager.quiesced.Load() {
+	if manager.quiesced.Load() || manager.staticStateUncertain {
 		return
 	}
 	t.clearPreviousActiveIPsLocked()

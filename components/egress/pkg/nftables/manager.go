@@ -96,7 +96,7 @@ type Manager struct {
 	domainPolicy *policy.NetworkPolicy
 	domains      map[string]*resolvedDomain
 
-	staticStateUncertain bool                 // Protected by mu; cleared only by a successful apply.
+	staticStateUncertain bool                 // Protected by mu; cleared only by a successful static apply.
 	wholeDNSReadmission  *wholeDNSReadmission // Indexes for the installed guarded generation, protected by mu.
 
 	// lastDrops is the teardown set currently installed. A plain ApplyStatic
@@ -305,8 +305,8 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	m.domainPolicy = p
 	m.domains = plan.domains
-	m.staticStateUncertain = false
 	m.setLastDropsLocked(plan.drops, committedAt)
+	m.staticStateUncertain = false
 	telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
 	telemetry.RecordNftablesUpdate()
 	matched := countMatchingConntrackFlowsData(flows, plan.drops)
@@ -513,12 +513,12 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 		writeWholeDNSKeepUpdates(&b, readmitted.added)
 	}
 	script := b.String()
-	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
+	log.Debugf("nftables: adding resolved IPs (addresses=%d, history_delta_hosts=%d, planned_history_entries=%d, script_bytes=%d)", len(deadlines), len(readmitted.added), readmitted.spans, len(script))
 	_, err := m.run(ctx, script)
 	if err != nil {
 		if len(readmitted.added) != 0 && ApplyEffectOf(err) != ApplyUnchanged {
-			// Unlike a timed-only write, this may have installed persistent
-			// history. Rebuild from confirmed state before admitting updates.
+			// The batch may have added persistent history. Fence until
+			// a confirmed static apply rebuilds from acknowledged state.
 			m.staticStateUncertain = true
 		}
 		// The policy allows these destinations but the kernel does not know it yet, so
@@ -798,20 +798,21 @@ func writeWholeDNSKeepElements(b *strings.Builder, set string, addrs []netip.Add
 	// netlink attribute size limit, including IPv6 range endpoints.
 	const batch = 256
 	n := 0
-	add := func(first, last netip.Addr, span policy.PortRange) {
+	header := "add element inet " + tableName + " " + set + " { "
+	var decimal [20]byte
+	add := func(address string, span policy.PortRange) {
 		if n%batch == 0 {
-			fmt.Fprintf(b, "add element inet %s %s { ", tableName, set)
+			b.WriteString(header)
 		} else {
 			b.WriteString(", ")
 		}
-		fmt.Fprint(b, first)
-		if first != last {
-			fmt.Fprintf(b, "-%s", last)
-		}
+		b.WriteString(address)
 		if tcp {
-			fmt.Fprintf(b, " . %d", span.Lo)
+			b.WriteString(" . ")
+			b.Write(strconv.AppendInt(decimal[:0], int64(span.Lo), 10))
 			if span.Hi != span.Lo {
-				fmt.Fprintf(b, "-%d", span.Hi)
+				b.WriteByte('-')
+				b.Write(strconv.AppendInt(decimal[:0], int64(span.Hi), 10))
 			}
 		}
 		n++
@@ -836,12 +837,16 @@ func writeWholeDNSKeepElements(b *strings.Builder, set string, addrs []netip.Add
 			last = addrs[i]
 			i++
 		}
+		address := first.String()
+		if first != last {
+			address += "-" + last.String()
+		}
 		if !tcp {
-			add(first, last, policy.PortRange{})
+			add(address, policy.PortRange{})
 			continue
 		}
 		for _, span := range keep.ports {
-			add(first, last, span)
+			add(address, span)
 		}
 	}
 	if n%batch != 0 {

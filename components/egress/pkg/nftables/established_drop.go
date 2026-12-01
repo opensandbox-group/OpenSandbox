@@ -17,6 +17,7 @@ package nftables
 import (
 	"maps"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -492,6 +493,8 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		}
 	}
 	if out.hasLegacyLateDrop() {
+		// Borrow the confirmed history. The ordinary rebuild prunes it
+		// against the resulting late drops and durable keeps before writing.
 		out.wholeDNSKeeps = d.wholeDNSKeeps
 	}
 	return out
@@ -500,11 +503,12 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 // A plain apply must keep flows genuinely admitted by a live DNS lease under
 // either policy, but must not replace port-specific admission with a host keep.
 func (m *Manager) keepOrdinaryWholeDNSLocked(plan *staticApplyPlan, p *policy.NetworkPolicy, now time.Time) error {
-	if len(m.domains)+len(plan.domains) == 0 {
+	drops := &plan.drops
+	if len(drops.wholeDNSKeeps) == 0 && len(m.domains)+len(plan.domains) == 0 {
 		return nil
 	}
-	drops := &plan.drops
-	current := newWholeDNSReadmission(p, *drops, m.opts)
+	var current wholeDNSReadmission
+	current.index(p, *drops, m.opts)
 	// Deduplicate owners before computing port windows. Collect only deadlines
 	// here; stage one host at a time so the span budget also bounds pending history.
 	const oldView, newView = 0, 1
@@ -528,44 +532,104 @@ func (m *Manager) keepOrdinaryWholeDNSLocked(plan *staticApplyPlan, p *policy.Ne
 		}
 	}
 	var previous wholeDNSReadmission
+	sameAdmission := false
 	if m.domainPolicy != nil && len(m.domains) != 0 {
-		previous.compileDenies(m.domainPolicy, m.lastDrops, m.opts)
+		// Both views include the same operator floor. Reuse the current deny
+		// view only when the policy and all explicit teardown denies coincide.
+		sameAdmission = m.domainPolicy == p &&
+			slices.Equal(m.lastDrops.DenyAddrs, drops.DenyAddrs) &&
+			slices.Equal(m.lastDrops.DenyPrefixes, drops.DenyPrefixes) &&
+			slices.EqualFunc(m.lastDrops.DenyPortDrops, drops.DenyPortDrops, samePortDrop)
+		if !sameAdmission {
+			previous.compileDenies(m.domainPolicy, m.lastDrops, m.opts)
+			// Reloads can decode identical rules into separate policies. The
+			// indexed scopes and normalized spans determine the deny view.
+			sameAdmission = maps.EqualFunc(previous.denyWhole.scopes, current.denyWhole.scopes, slices.Equal[tcpSpans]) &&
+				maps.EqualFunc(previous.denyTCP.scopes, current.denyTCP.scopes, slices.Equal[tcpSpans])
+		}
 		collect(oldView, m.domainPolicy, m.domains, m.tracker.dynamicIPs)
 	}
 	collect(newView, p, plan.domains, plan.leases)
-	views := [2]*wholeDNSReadmission{&previous, current}
-	readmitted := wholeDNSReadmissionPlan{hosts: len(drops.wholeDNSKeeps), spans: current.spans}
-	for addr, deadlines := range live {
-		window := current.uncovered(*drops, addr)
-		var admitted wholeDNSEstablishedKeep
+	views := [2]*wholeDNSReadmission{&previous, &current}
+	var staged map[netip.Addr]wholeDNSEstablishedKeep
+	hosts, spans := 0, 0
+	finalize := func(addr netip.Addr, prior wholeDNSEstablishedKeep, deadlines [2]time.Time) error {
+		if sameAdmission && !deadlines[oldView].IsZero() {
+			// Identical admissions need one sweep; retain the earliest live
+			// witness so the rebuild refreshes expiry at the same boundary.
+			if deadlines[newView].IsZero() || deadlines[oldView].Before(deadlines[newView]) {
+				deadlines[newView] = deadlines[oldView]
+			}
+			deadlines[oldView] = time.Time{}
+		}
+		window := current.lateWindow(*drops, addr)
+		// Confirmed history depends on the remaining late drops and durable
+		// keeps, not on a transient DNS permit or the replacement's denies.
+		next := wholeDNSEstablishedKeep{ports: prior.ports.intersect(window.ports), other: prior.other && window.other}
+		var kept tcpSpans
+		if len(window.ports) != 0 && (len(next.ports) != 0 || !deadlines[oldView].IsZero() || !deadlines[newView].IsZero()) {
+			kept = current.keepTCP.spansAt(addr)
+			next.ports = next.ports.subtract(kept)
+		}
 		for view, expiry := range deadlines {
 			if expiry.IsZero() {
 				continue
 			}
-			next := views[view].admitted(addr, window)
-			if next.size() == 0 {
+			admitted := views[view].admitted(addr, window, prior, kept)
+			if admitted.size() == 0 {
 				continue
 			}
 			if plan.nextExpiry.IsZero() || expiry.Before(plan.nextExpiry) {
 				plan.nextExpiry = expiry
 			}
-			admitted.ports = admitted.ports.union(next.ports)
-			admitted.other = admitted.other || next.other
+			next.ports = next.ports.union(admitted.ports)
+			next.other = next.other || admitted.other
 		}
-		if err := readmitted.stage(*drops, addr, admitted); err != nil {
+		// Coalescing live admissions can undo fragmentation from projection.
+		// Charge only the finalized host, once, so the count is monotone.
+		size := next.size()
+		if size != 0 {
+			hosts++
+			if err := checkWholeDNSHostCount(hosts); err != nil {
+				return err
+			}
+			spans += size
+			if err := checkWholeDNSSpanCount(spans); err != nil {
+				return err
+			}
+		}
+		if next.other == prior.other && slices.Equal(next.ports, prior.ports) {
+			return nil
+		}
+		if staged == nil {
+			staged = maps.Clone(drops.wholeDNSKeeps)
+			if staged == nil {
+				staged = make(map[netip.Addr]wholeDNSEstablishedKeep)
+			}
+		}
+		if size == 0 {
+			delete(staged, addr)
+		} else {
+			staged[addr] = next
+		}
+		return nil
+	}
+	for addr, prior := range drops.wholeDNSKeeps {
+		if err := finalize(addr, prior, live[addr]); err != nil {
+			return err
+		}
+		delete(live, addr)
+	}
+	for addr, deadlines := range live {
+		if err := finalize(addr, wholeDNSEstablishedKeep{}, deadlines); err != nil {
 			return err
 		}
 	}
-	if err := checkWholeDNSSpanCount(readmitted.spans); err != nil {
-		return err
-	}
-	if len(readmitted.keeps) != 0 {
-		if drops.wholeDNSKeeps == nil {
-			drops.wholeDNSKeeps = readmitted.keeps
-		} else {
-			drops.wholeDNSKeeps = maps.Clone(drops.wholeDNSKeeps)
-			maps.Copy(drops.wholeDNSKeeps, readmitted.keeps)
+	if staged != nil {
+		if len(staged) == 0 {
+			staged = nil
 		}
+		drops.wholeDNSKeeps = staged
 	}
 	return nil
 }

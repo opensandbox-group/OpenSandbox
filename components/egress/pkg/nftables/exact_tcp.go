@@ -55,10 +55,21 @@ func (a tcpSpans) union(b tcpSpans) tcpSpans {
 	case len(b) == 0 || a.coversBounds(b) || slices.Equal(a, b):
 		return a
 	}
-	out := make(tcpSpans, len(a)+len(b))
-	copy(out, a)
-	copy(out[len(a):], b)
-	return mergeTCP(out)
+	out := make(tcpSpans, 0, len(a)+len(b))
+	for len(a)+len(b) != 0 {
+		var span policy.PortRange
+		if len(b) == 0 || len(a) != 0 && a[0].Lo <= b[0].Lo {
+			span, a = a[0], a[1:]
+		} else {
+			span, b = b[0], b[1:]
+		}
+		if n := len(out); n != 0 && span.Lo <= out[n-1].Hi+1 {
+			out[n-1].Hi = max(out[n-1].Hi, span.Hi)
+		} else {
+			out = append(out, span)
+		}
+	}
+	return out
 }
 
 func (a tcpSpans) coversBounds(b tcpSpans) bool {
@@ -145,6 +156,127 @@ func (a tcpSpans) subtract(b tcpSpans) tcpSpans {
 		return a
 	}
 	return out
+}
+
+// subtractCoverage removes three independent, sorted sets without merging
+// them or allocating intermediate gaps another set would cover.
+func (a tcpSpans) subtractCoverage(prior, kept, denied tcpSpans) tcpSpans {
+	if len(a) == 0 {
+		return a
+	}
+	var streams [3]tcpSpans
+	count := 0
+	for _, covered := range [...]tcpSpans{prior, kept, denied} {
+		covered = covered.from(a[0].Lo)
+		if len(covered) == 0 || covered[0].Lo > a[len(a)-1].Hi {
+			continue
+		}
+		if covered.coversBounds(a) {
+			return nil
+		}
+		streams[count] = covered
+		count++
+	}
+	switch count {
+	case 0:
+		return a
+	case 1:
+		return a.subtract(streams[0])
+	case 2:
+		if len(a) == 1 {
+			return subtractTCPWindow(a[0], streams[0], streams[1])
+		}
+	}
+
+	first, second, third := streams[0], streams[1], streams[2]
+	var out tcpSpans
+	changed := false
+	for i, window := range a {
+		for window.Lo <= window.Hi {
+			// Find the first blocker that intersects the remaining window.
+			hit := policy.PortRange{Lo: window.Hi + 1}
+			for len(first) != 0 && first[0].Hi < window.Lo {
+				first = first[1:]
+			}
+			if len(first) != 0 && first[0].Lo < hit.Lo {
+				hit = first[0]
+			}
+			for len(second) != 0 && second[0].Hi < window.Lo {
+				second = second[1:]
+			}
+			if len(second) != 0 && second[0].Lo < hit.Lo {
+				hit = second[0]
+			}
+			for len(third) != 0 && third[0].Hi < window.Lo {
+				third = third[1:]
+			}
+			if len(third) != 0 && third[0].Lo < hit.Lo {
+				hit = third[0]
+			}
+			if hit.Lo > window.Hi {
+				break
+			}
+			if !changed {
+				out, changed = append(out, a[:i]...), true
+			}
+			if window.Lo < hit.Lo {
+				out = append(out, policy.PortRange{Lo: window.Lo, Hi: hit.Lo - 1})
+			}
+			window.Lo = hit.Hi + 1
+		}
+		if changed && window.Lo <= window.Hi {
+			out = append(out, window)
+		}
+	}
+	if !changed {
+		return a
+	}
+	return out
+}
+
+// Walk the gaps between the first stream's intervals, consuming only the
+// second stream's blockers that can affect those gaps.
+func subtractTCPWindow(window policy.PortRange, first, second tcpSpans) tcpSpans {
+	if len(first) > len(second) {
+		first, second = second, first
+	}
+	var out tcpSpans
+	lo := window.Lo
+	for {
+		hi := window.Hi
+		if len(first) != 0 && first[0].Lo <= hi {
+			hi = first[0].Lo - 1
+		} else {
+			first = nil
+		}
+		if lo <= hi {
+			for len(second) != 0 && second[0].Hi < lo {
+				second = second[1:]
+			}
+			for len(second) != 0 && second[0].Lo <= hi {
+				span := second[0]
+				if lo < span.Lo {
+					out = append(out, policy.PortRange{Lo: lo, Hi: span.Lo - 1})
+				}
+				lo = span.Hi + 1
+				if lo > hi {
+					break
+				}
+				second = second[1:]
+			}
+			if lo <= hi {
+				out = append(out, policy.PortRange{Lo: lo, Hi: hi})
+			}
+		}
+		if len(first) == 0 {
+			return out
+		}
+		lo = max(lo, first[0].Hi+1)
+		if lo > window.Hi {
+			return out
+		}
+		first = first[1:]
+	}
 }
 
 func (a tcpSpans) contains(port int) bool {

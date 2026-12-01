@@ -102,6 +102,14 @@ func newWholeDNSReadmission(p *policy.NetworkPolicy, d EstablishedDrops, opts Op
 		return nil
 	}
 	r := &wholeDNSReadmission{}
+	r.index(p, d, opts)
+	for _, keep := range d.wholeDNSKeeps {
+		r.spans += keep.size()
+	}
+	return r
+}
+
+func (r *wholeDNSReadmission) index(p *policy.NetworkPolicy, d EstablishedDrops, opts Options) {
 	r.compileDenies(p, d, opts)
 	r.keepWhole.compile(EstablishedDrops{KeepAddrs: d.KeepAddrs, KeepPrefixes: d.KeepPrefixes})
 	r.keepTCP.compile(EstablishedDrops{KeepPorts: d.KeepPorts})
@@ -109,10 +117,6 @@ func newWholeDNSReadmission(p *policy.NetworkPolicy, d EstablishedDrops, opts Op
 		r.lateWhole.compile(EstablishedDrops{KeepAddrs: d.Addrs, KeepPrefixes: d.Prefixes})
 		r.lateTCP.compile(EstablishedDrops{KeepPorts: d.PortDrops})
 	}
-	for _, keep := range d.wholeDNSKeeps {
-		r.spans += keep.size()
-	}
-	return r
 }
 
 func (r *wholeDNSReadmission) compileDenies(p *policy.NetworkPolicy, d EstablishedDrops, opts Options) {
@@ -162,9 +166,9 @@ func (r *wholeDNSReadmission) compileDenies(p *policy.NetworkPolicy, d Establish
 	r.denyTCP.compile(EstablishedDrops{KeepPorts: denied})
 }
 
-// Only ports subject to a late drop and not already kept can need new history.
-// Find that window before subtracting policy denies, which can be highly fragmented.
-func (r *wholeDNSReadmission) uncovered(d EstablishedDrops, addr netip.Addr) wholeDNSEstablishedKeep {
+// lateWindow excludes durable whole-address keeps. TCP-only keeps are
+// subtracted from the relevant port window by the caller.
+func (r *wholeDNSReadmission) lateWindow(d EstablishedDrops, addr netip.Addr) wholeDNSEstablishedKeep {
 	if addr.IsLoopback() || len(r.keepWhole.spansAt(addr)) != 0 {
 		return wholeDNSEstablishedKeep{}
 	}
@@ -173,20 +177,28 @@ func (r *wholeDNSReadmission) uncovered(d EstablishedDrops, addr netip.Addr) who
 	if !whole {
 		ports = r.lateTCP.spansAt(addr)
 	}
-	prior := d.wholeDNSKeeps[addr]
-	ports = ports.subtract(prior.ports)
-	if len(ports) != 0 {
-		ports = ports.subtract(r.keepTCP.spansAt(addr))
-	}
-	return wholeDNSEstablishedKeep{ports: ports, other: whole && !prior.other}
+	return wholeDNSEstablishedKeep{ports: ports, other: whole}
 }
 
-func (r *wholeDNSReadmission) admitted(addr netip.Addr, window wholeDNSEstablishedKeep) wholeDNSEstablishedKeep {
+func (r *wholeDNSReadmission) newAdmission(d EstablishedDrops, addr netip.Addr) wholeDNSEstablishedKeep {
+	window := r.lateWindow(d, addr)
+	var kept tcpSpans
+	if len(window.ports) != 0 {
+		kept = r.keepTCP.spansAt(addr)
+	}
+	return r.admitted(addr, window, d.wholeDNSKeeps[addr], kept)
+}
+
+func (r *wholeDNSReadmission) admitted(addr netip.Addr, window, prior wholeDNSEstablishedKeep, kept tcpSpans) wholeDNSEstablishedKeep {
+	window.other = window.other && !prior.other
+	if prior.ports.coversBounds(window.ports) {
+		window.ports = nil
+	}
 	if window.size() == 0 || len(r.denyWhole.spansAt(addr)) != 0 {
 		return wholeDNSEstablishedKeep{}
 	}
 	if len(window.ports) != 0 {
-		window.ports = window.ports.subtract(r.denyTCP.spansAt(addr))
+		window.ports = window.ports.subtractCoverage(prior.ports, kept, r.denyTCP.spansAt(addr))
 	}
 	return window
 }
@@ -196,6 +208,13 @@ const maxWholeDNSHistoryEntries = maxResolvedDomains * maxDomainAddresses * 256
 func checkWholeDNSSpanCount(spans int) error {
 	if spans > maxWholeDNSHistoryEntries {
 		return fmt.Errorf("too many whole DNS established exceptions (limit %d)", maxWholeDNSHistoryEntries)
+	}
+	return nil
+}
+
+func checkWholeDNSHostCount(hosts int) error {
+	if hosts > maxResolvedDomains*maxDomainAddresses {
+		return fmt.Errorf("too many whole DNS hosts with established exceptions (limit %d)", maxResolvedDomains*maxDomainAddresses)
 	}
 	return nil
 }
@@ -215,7 +234,7 @@ func (r *wholeDNSReadmission) plan(d EstablishedDrops, deadlines map[netip.Addr]
 	}
 	for addr, deadline := range deadlines {
 		if deadline.After(now) {
-			added := r.admitted(addr, r.uncovered(d, addr))
+			added := r.newAdmission(d, addr)
 			if err := plan.stage(d, addr, added); err != nil {
 				return wholeDNSReadmissionPlan{}, err
 			}
@@ -235,8 +254,8 @@ func (plan *wholeDNSReadmissionPlan) stage(d EstablishedDrops, addr netip.Addr, 
 	prior, tracked := d.wholeDNSKeeps[addr]
 	if !tracked {
 		plan.hosts++
-		if plan.hosts > maxResolvedDomains*maxDomainAddresses {
-			return fmt.Errorf("too many whole DNS hosts with established exceptions (limit %d)", maxResolvedDomains*maxDomainAddresses)
+		if err := checkWholeDNSHostCount(plan.hosts); err != nil {
+			return err
 		}
 	}
 	next := wholeDNSEstablishedKeep{ports: prior.ports.union(added.ports), other: prior.other || added.other}
