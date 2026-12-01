@@ -116,10 +116,11 @@ type ResolveDestination struct {
 
 // ResolveRequestFrame describes the outbound request.
 type ResolveRequestFrame struct {
-	Method  string
-	Host    string
-	Path    string // starts with "/"
-	Headers map[string]string
+	Method     string
+	Host       string
+	Path       string // starts with "/"
+	Headers    map[string]string
+	BodySHA256 string // Optional lowercase hexadecimal digest of forwarded bytes.
 }
 
 // ResolverDecision is the validated outcome: headers to inject, names to
@@ -377,6 +378,8 @@ func marshalResolveInput(input ResolveInput) ([]byte, error) {
 		return nil, resolverErrorf(ResolverInvalidRequest, "request_method_host_required")
 	case !strings.HasPrefix(input.Request.Path, "/"):
 		return nil, resolverErrorf(ResolverInvalidRequest, "request_path_must_start_with_slash")
+	case input.Request.BodySHA256 != "" && !validBodySHA256(input.Request.BodySHA256):
+		return nil, resolverErrorf(ResolverInvalidRequest, "request_body_sha256_invalid")
 	}
 	for name, value := range input.Request.Headers {
 		if !nonEmpty(name) || !nonEmpty(value) {
@@ -399,10 +402,11 @@ func marshalResolveInput(input ResolveInput) ([]byte, error) {
 			SNI:       input.Destination.SNI,
 		},
 		Request: resolveRequestFrameDocument{
-			Method:  input.Request.Method,
-			Host:    input.Request.Host,
-			Path:    input.Request.Path,
-			Headers: requestHeaders,
+			Method:     input.Request.Method,
+			Host:       input.Request.Host,
+			Path:       input.Request.Path,
+			Headers:    requestHeaders,
+			BodySHA256: input.Request.BodySHA256,
 		},
 	}
 	encoded, err := json.Marshal(document)
@@ -430,10 +434,23 @@ type resolveDestinationDocument struct {
 }
 
 type resolveRequestFrameDocument struct {
-	Method  string            `json:"method"`
-	Host    string            `json:"host"`
-	Path    string            `json:"path"`
-	Headers map[string]string `json:"headers"`
+	Method     string            `json:"method"`
+	Host       string            `json:"host"`
+	Path       string            `json:"path"`
+	Headers    map[string]string `json:"headers"`
+	BodySHA256 string            `json:"bodySha256,omitempty"`
+}
+
+func validBodySHA256(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for _, char := range digest {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // decodeResolveResponse strictly decodes the envelope: exact fields only,

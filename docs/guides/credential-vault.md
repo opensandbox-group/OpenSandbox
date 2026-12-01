@@ -395,6 +395,18 @@ Hard requirements on a resolver endpoint:
 - **Bounded responses.** The egress enforces an envelope — 64KiB total, at most 16 headers, 8KiB per value, 64 redaction entries — and denies the request when exceeded.
 - **Per-request semantics.** Input includes request context; caching and rotation are resolver-internal and invisible to the contract.
 
+#### Sign a request body
+
+Set `auth.bodyDigest` to `sha256` on a typeless exchange binding to opt in. Its resolver receives `request.bodySha256`, the lowercase hexadecimal SHA-256 of the exact buffered body bytes, including the digest of an empty body. Other resolvers in the same match group receive their usual frame. Only the digest is sent to the resolver.
+
+```yaml
+auth:
+  credential: spi-signer
+  bodyDigest: sha256
+```
+
+The body must fit within 1 MiB and the proxy's configured buffering threshold. Provide `Content-Length` for non-empty HTTP/1 requests and for all HTTP/2 digest requests. Chunked or streamed bodies, request trailers, and matching static bindings with body substitutions are denied before forwarding. A denial returns 407 when the proxy can send a local response, or closes the stream or connection otherwise. Hashing counts against the resolver deadline after buffering. Digest bindings require an upgraded egress image and only work with the built-in mitmproxy scripts. Existing bindings without `bodyDigest` still resolve at request headers.
+
 A runnable reference resolver (with deterministic signatures and fault injection) ships at `components/egress/tests/resolver/resolver.py` in the repository.
 
 ### Quick-Start: a Runnable Resolver
