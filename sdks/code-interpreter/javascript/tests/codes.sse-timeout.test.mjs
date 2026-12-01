@@ -70,14 +70,14 @@ test("code-interpreter codes.run keeps an open SSE stream alive past requestTime
     const timer = setTimeout(() => {
       if (!res.writableEnded) {
         res.write('data: {"type":"stdout","text":"ok","timestamp":2}\n\n');
-        res.end('data: {"type":"execution_complete","timestamp":3,"execution_time":180,"exit_code":0}\n\n');
+        res.end('data: {"type":"execution_complete","timestamp":3,"execution_time":400,"exit_code":0}\n\n');
       }
-    }, 180);
+    }, 400);
     res.on("close", () => clearTimeout(timer));
   });
   const connectionConfig = new ConnectionConfig({
     domain: url.replace(/^http:\/\//, ""),
-    requestTimeoutSeconds: 0.08,
+    requestTimeoutSeconds: 0.25,
     wakeRetryEnabled: false,
   }).withTransportIfMissing();
   t.after(() => connectionConfig.closeTransport());

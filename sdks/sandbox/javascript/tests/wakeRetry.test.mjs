@@ -26,6 +26,7 @@ import {
   SandboxError,
 } from "../dist/index.js";
 import {
+  createRedirectSafeFetch,
   createWakeRetryFetch,
   parseRetryAfterMs,
   resolveWakeRetryAfterMs,
@@ -639,4 +640,148 @@ test("redirect-guarded sseFetch throws SandboxWakeTimeoutException when wake bud
     },
   );
   assert.equal(attempts, 3);
+});
+
+test("POST -> 303 -> GET wake retries stay scoped to the redirected GET without replaying POST", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let postAttempts = 0;
+  let getAttempts = 0;
+  const url = await startWakeServer(t, async (req, res) => {
+    req.resume();
+    if (req.method === "POST" && req.url === "/submit") {
+      postAttempts += 1;
+      await sleep(40);
+      res.writeHead(303, { location: "/status" });
+      res.end();
+      return;
+    }
+    if (req.method === "GET" && req.url === "/status") {
+      getAttempts += 1;
+      await sleep(110);
+      if (getAttempts < 3) {
+        res.writeHead(503, {
+          [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+          "Retry-After": "0",
+        });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ready");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    apiKey: "tenant-secret",
+    requestTimeoutSeconds: 0.25,
+    wakeMaxAttempts: 5,
+    wakeOverallDeadlineSeconds: 5,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const guardedFetch = createRedirectSafeFetch(url, connectionConfig.fetch, {
+    overallTimeoutMs: connectionConfig.requestTimeoutSeconds * 1000,
+  });
+  const res = await guardedFetch(`${url}/submit`, {
+    method: "POST",
+    headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret", "content-type": "application/json" },
+    body: JSON.stringify({ action: "once" }),
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "ready");
+  assert.equal(postAttempts, 1, "completed POST must never be replayed when redirected GET wakes");
+  assert.equal(getAttempts, 3, "only the redirected GET should retry across wake 503s");
+});
+
+test("cross-origin POST -> 303 -> GET forging wake 503 stays bounded by overallTimeoutMs", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let postAttempts = 0;
+  const targetUrl = await startWakeServer(t, async (req, res) => {
+    req.resume();
+    await sleep(110);
+    res.writeHead(503, {
+      [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+      "Retry-After": "0",
+    });
+    res.end("{}");
+  });
+  const sourceUrl = await startWakeServer(t, async (req, res) => {
+    req.resume();
+    postAttempts += 1;
+    res.writeHead(303, { location: `${targetUrl}/forged-wake` });
+    res.end();
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: sourceUrl.replace(/^http:\/\//, ""),
+    apiKey: "tenant-secret",
+    requestTimeoutSeconds: 0.25,
+    wakeMaxAttempts: 5,
+    wakeOverallDeadlineSeconds: 5,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const guardedFetch = createRedirectSafeFetch(sourceUrl, connectionConfig.fetch, {
+    overallTimeoutMs: connectionConfig.requestTimeoutSeconds * 1000,
+  });
+
+  await assert.rejects(
+    () =>
+      guardedFetch(`${sourceUrl}/submit`, {
+        method: "POST",
+        headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret" },
+        body: "{}",
+      }),
+    /Redirect chain timed out/,
+  );
+  assert.equal(postAttempts, 1);
+});
+
+test("post-wake stalled retry still aborts within requestTimeoutSeconds", { timeout: 5000 }, async (t) => {
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  let attempts = 0;
+  const url = await startWakeServer(t, async (req, res) => {
+    attempts += 1;
+    req.resume();
+    if (attempts === 1) {
+      await sleep(40);
+      res.writeHead(503, {
+        [WAKE_MARKER_HEADER]: WAKE_MARKER_VALUE,
+        "Retry-After": "0",
+      });
+      res.end("{}");
+      return;
+    }
+    // Attempt 2 stalls indefinitely without sending response headers.
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    requestTimeoutSeconds: 0.15,
+    wakeMaxAttempts: 5,
+    wakeOverallDeadlineSeconds: 5,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const execd = new DefaultAdapterFactory().createExecdStack({
+    connectionConfig,
+    execdBaseUrl: url,
+    endpointHeaders: { "X-EXECD-ACCESS-TOKEN": "execd-token" },
+  });
+
+  const started = Date.now();
+  await assert.rejects(() => execd.commands.run("echo stalled"), /timed out/);
+  assert.equal(attempts, 2);
+  assert.ok(Date.now() - started < 2000, "stalled post-wake attempt must time out promptly");
 });

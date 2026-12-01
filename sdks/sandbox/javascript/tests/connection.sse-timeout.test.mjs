@@ -69,12 +69,12 @@ test("sseFetch keeps an open SSE stream alive past requestTimeoutSeconds and hon
       if (!res.writableEnded) {
         res.write('data: {"type":"stdout","text":"second"}\n\n');
       }
-    }, 180);
+    }, 400);
     res.on("close", () => clearTimeout(second));
   });
   const config = new ConnectionConfig({
     domain: url.replace(/^http:\/\//, ""),
-    requestTimeoutSeconds: 0.08,
+    requestTimeoutSeconds: 0.25,
     wakeRetryEnabled: false,
   }).withTransportIfMissing();
   t.after(() => config.closeTransport());
@@ -93,7 +93,7 @@ test("sseFetch keeps an open SSE stream alive past requestTimeoutSeconds and hon
   assert.equal(chunk1.done, false);
   assert.match(decoder.decode(chunk1.value), /first/);
 
-  // Second chunk arrives well past requestTimeoutSeconds (180ms > 80ms).
+  // Second chunk arrives well past requestTimeoutSeconds (400ms > 250ms).
   const chunk2 = await reader.read();
   assert.equal(chunk2.done, false);
   assert.match(decoder.decode(chunk2.value), /second/);
@@ -184,15 +184,15 @@ test("DefaultAdapterFactory keeps SSE streams open past requestTimeoutSeconds on
     const timer = setTimeout(() => {
       if (!res.writableEnded) {
         res.write('data: {"type":"stdout","text":"done","timestamp":2}\n\n');
-        res.end('data: {"type":"execution_complete","timestamp":3,"execution_time":180,"exit_code":0}\n\n');
+        res.end('data: {"type":"execution_complete","timestamp":3,"execution_time":400,"exit_code":0}\n\n');
       }
-    }, 180);
+    }, 400);
     res.on("close", () => clearTimeout(timer));
   });
 
   const connectionConfig = new ConnectionConfig({
     domain: url.replace(/^http:\/\//, ""),
-    requestTimeoutSeconds: 0.08,
+    requestTimeoutSeconds: 0.25,
     wakeRetryEnabled: false,
   }).withTransportIfMissing();
   t.after(() => connectionConfig.closeTransport());

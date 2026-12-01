@@ -15,7 +15,7 @@
 import { SandboxApiException } from "../core/exceptions.js";
 import { willInjectClientIp } from "./clientIp.js";
 import { SUPPRESS_CLIENT_IP } from "./connection.js";
-import { createWakeRetryFetch, unwrapWakeRetryFetch } from "./wakeRetry.js";
+import { WAKE_BUDGET_HOOKS, type WakeRetryBudgetHooks } from "./wakeRetry.js";
 
 /**
  * Cross-origin redirect protection for protected OpenSandbox headers.
@@ -217,15 +217,6 @@ export function createRedirectSafeFetch(
     // the transport untouched rather than guessing.
     return baseFetch;
   }
-  // Keep wake retries outside the redirect guard so each wake attempt gets a
-  // fresh per-attempt deadline while the wake budget spans across attempts.
-  const wakeMeta = unwrapWakeRetryFetch(baseFetch);
-  if (wakeMeta) {
-    return createWakeRetryFetch({
-      baseFetch: createRedirectSafeFetch(baseUrl, wakeMeta.baseFetch, opts),
-      wakeRetry: wakeMeta.wakeRetry,
-    });
-  }
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   // Like requestTimeoutSeconds, a non-positive or non-finite value means no
   // deadline. setTimeout would otherwise fire almost at once for either.
@@ -305,17 +296,30 @@ export function createRedirectSafeFetch(
     // A single deadline for the whole chain: native follow uses one budget,
     // while each hop here re-enters the transport and re-arms its timeout.
     const chainController = overallTimeoutMs ? new AbortController() : undefined;
-    const chainTimer = chainController
-      ? setTimeout(
-          () =>
-            chainController.abort(
-              new Error(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
-            ),
-          overallTimeoutMs,
-        )
+    let chainTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearChainTimer = (): void => {
+      if (chainTimer !== undefined) {
+        clearTimeout(chainTimer);
+        chainTimer = undefined;
+      }
+    };
+    const armChainTimer = (): void => {
+      clearChainTimer();
+      if (!chainController || chainController.signal.aborted || !overallTimeoutMs) return;
+      chainTimer = setTimeout(
+        () =>
+          chainController.abort(
+            new Error(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
+          ),
+        overallTimeoutMs,
+      );
+    };
+    const wakeBudgetHooks: WakeRetryBudgetHooks | undefined = chainController
+      ? { pause: clearChainTimer, resume: armChainTimer }
       : undefined;
 
     try {
+      armChainTimer();
       const hopSignal = combineSignals(signal, chainController?.signal);
 
       // Materialized lazily: until a redirect is actually followed the caller's
@@ -343,6 +347,8 @@ export function createRedirectSafeFetch(
         }
         if (suppressClientIp) {
           (hopInit as Record<PropertyKey, unknown>)[SUPPRESS_CLIENT_IP] = true;
+        } else if (wakeBudgetHooks) {
+          (hopInit as Record<PropertyKey, unknown>)[WAKE_BUDGET_HOOKS] = wakeBudgetHooks;
         }
         return hopInit;
       };
@@ -358,6 +364,9 @@ export function createRedirectSafeFetch(
           }
         : buildHopInit(false, body);
       if (body == null) delete (hopInit as Record<string, unknown>).duplex;
+      if (request && wakeBudgetHooks) {
+        (hopInit as Record<PropertyKey, unknown>)[WAKE_BUDGET_HOOKS] = wakeBudgetHooks;
+      }
 
       for (let hop = 0; ; hop++) {
         const response = await baseFetch(currentUrl, hopInit);
@@ -457,7 +466,7 @@ export function createRedirectSafeFetch(
         hopInit = buildHopInit(true, nextBody);
       }
     } finally {
-      if (chainTimer) clearTimeout(chainTimer);
+      clearChainTimer();
     }
   };
 }
