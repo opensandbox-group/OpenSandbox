@@ -123,8 +123,9 @@ type BenchHooks struct {
 	SoakNodeMemoryMiB     int
 	SoakNodeMemorySource  string
 	RequireNodeMemory     bool
-	WakeResumeCounter     func(ctx context.Context) (int64, error)
-	TemplateID            string
+	WakeResumeCounter      func(ctx context.Context) (int64, error)
+	WaitForPoolReplenished func(ctx context.Context) error
+	TemplateID             string
 }
 
 type benchHooksContextKey struct{}

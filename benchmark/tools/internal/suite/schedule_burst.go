@@ -72,8 +72,8 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 	client := NewBenchClient(rc.SDKConfig, WithClientHooks(hooks), WithClientLogger(log))
 
 	spec := &profile.ScheduleBurstSuiteSpec{
-		Concurrencies:    []int{1, 4, 8},
-		AttemptsPerLevel: 10,
+		Concurrencies:    []int{1, 4, 8, 16, 32, 64, 128, 256, 512},
+		AttemptsPerLevel: 128,
 		ReadinessPollMs:  10,
 	}
 	if rc.Profile != nil && rc.Profile.Suites.ScheduleBurst != nil {
@@ -130,6 +130,34 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		}
 	}
 
+	waitPoolClean := func(phase string, nextConc int) error {
+		waitStart := time.Now()
+		if hooks.WaitForPoolReplenished != nil {
+			log.Info("waiting for pool drain and slot replenishment", "phase", phase, "nextConcurrency", nextConc)
+			if err := hooks.WaitForPoolReplenished(ctx); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				log.Warn("pool replenishment wait did not fully converge; proceeding", "phase", phase, "nextConcurrency", nextConc, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()), "error", err)
+			} else {
+				log.Info("pool replenished and ready for concurrency wave", "phase", phase, "nextConcurrency", nextConc, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()))
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	}
+
+	if rc.WarmupRuns > 0 {
+		if err := waitPoolClean("post-warmup", spec.Concurrencies[0]); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	suiteStart := time.Now().UTC()
 
 	var (
@@ -140,17 +168,19 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		allFirstPingMs            []float64
 		allFirstPingWaitDeltaMs   []float64
 		allFirstExecMs            []float64
-		totalOps            int
-		succeededOps        int
-		failedOps           int
-		runningAckTotal     int
-		pendingAckTotal     int
-		count429Total       int
-		peakLevelRPS        float64
-		allErrors           = make(map[string]int)
-		levelResults        = make([]ScheduleBurstLevelResult, 0, len(spec.Concurrencies))
+		totalOps                  int
+		succeededOps              int
+		failedOps                 int
+		runningAckTotal           int
+		pendingAckTotal           int
+		count429Total             int
+		peakLevelRPS              float64
+		activeWaveDurationSec     float64
+		allErrors                 = make(map[string]int)
+		levelResults              = make([]ScheduleBurstLevelResult, 0, len(spec.Concurrencies))
 	)
 
+	waveIdx := 0
 	for _, conc := range spec.Concurrencies {
 		if ctx.Err() != nil {
 			return nil, allSamples, ctx.Err()
@@ -158,12 +188,24 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		if conc <= 0 {
 			continue
 		}
+		if waveIdx > 0 {
+			if err := waitPoolClean("inter-tier", conc); err != nil {
+				return nil, allSamples, err
+			}
+		}
+		waveIdx++
+
+		attempts := spec.AttemptsPerLevel
+		if attempts < conc {
+			attempts = conc
+		}
 
 		levelRes, levelSamples, acks, resolves, resolveDeltas, pings, pingWaitDeltas, execs := s.runWave(
-			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, spec.AttemptsPerLevel,
+			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts,
 		)
 
 		levelResults = append(levelResults, levelRes)
+		activeWaveDurationSec += levelRes.DurationSeconds
 		allSamples = append(allSamples, levelSamples...)
 		allAPIAckMs = append(allAPIAckMs, acks...)
 		allEndpointResolveMs = append(allEndpointResolveMs, resolves...)
@@ -186,7 +228,10 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		}
 	}
 
-	durationSec := time.Since(suiteStart).Seconds()
+	durationSec := activeWaveDurationSec
+	if durationSec <= 0 {
+		durationSec = time.Since(suiteStart).Seconds()
+	}
 	var overallRPS float64
 	if durationSec > 0 {
 		overallRPS = float64(succeededOps) / durationSec
