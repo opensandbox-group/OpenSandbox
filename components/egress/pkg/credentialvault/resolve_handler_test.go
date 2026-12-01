@@ -114,6 +114,63 @@ func validResolveBody() string {
 		`"request":{"scheme":"https","host":"api.internal.example.com","port":443,"method":"GET","path":"/v1/foo"}}`
 }
 
+func TestResolveGroupSendsBodyDigestOnlyToOptedInBindings(t *testing.T) {
+	store := testResolverReadyStore()
+	create := testExchangeVaultRequest()
+	legacy := create.Bindings[0]
+	legacy.Name = "legacy"
+	create.Bindings[0].Auth.BodyDigest = "sha256"
+	create.Bindings = append(create.Bindings, legacy)
+	state, err := store.Create(create, testExchangePolicy(t))
+	require.NoError(t, err)
+	require.Equal(t, "sha256", state.Bindings[0].Auth.BodyDigest)
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer", BodyDigest: "sha256"}, snapshot.Bindings[0].Exchange)
+
+	handler := NewResolveHandler(func(*http.Request) (ResolveAccess, *ResolveAccessError) {
+		return ResolveAccess{SandboxID: "sbx_digest", Store: store}, nil
+	})
+	handler.audit = func(ResolveAuditEvent) {}
+	frames := map[string]ResolveInput{}
+	var framesMu sync.Mutex
+	handler.newClient = func(string) (ResolverClient, error) {
+		return testResolverClientFunc(func(_ context.Context, input ResolveInput) (*ResolverDecision, error) {
+			framesMu.Lock()
+			frames[input.Binding] = input
+			framesMu.Unlock()
+			header := "x-" + input.Binding
+			return &ResolverDecision{
+				Headers:  map[string]string{header: "signed"},
+				Suppress: map[string]struct{}{header: {}},
+			}, nil
+		}), nil
+	}
+	body := strings.Replace(validResolveBody(), `"binding":"internal-api"`, `"bindings":["legacy","internal-api"]`, 1)
+	post := func(body string) *httptest.ResponseRecorder {
+		return (&resolveHarness{handler: handler}).postResolve(body)
+	}
+	require.Equal(t, http.StatusBadRequest, post(body).Code)
+	require.Empty(t, frames)
+
+	digest := strings.Repeat("12ab", 16)
+	withDigest := func(value string) string {
+		return strings.Replace(body, `"request":{`, `"request":{"bodySha256":"`+value+`",`, 1)
+	}
+	require.Equal(t, http.StatusBadRequest, post(withDigest(strings.ToUpper(digest))).Code)
+	require.Empty(t, frames)
+
+	response := post(withDigest(digest))
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Len(t, frames, 2)
+	optedIn, err := marshalResolveInput(frames["internal-api"])
+	require.NoError(t, err)
+	require.Contains(t, string(optedIn), `"bodySha256":"`+digest+`"`)
+	unchanged, err := marshalResolveInput(frames["legacy"])
+	require.NoError(t, err)
+	require.NotContains(t, string(unchanged), "bodySha256")
+}
+
 func TestResolveHandlerHappyPath(t *testing.T) {
 	h := newResolveHarness(t)
 	h.client.decision = &ResolverDecision{

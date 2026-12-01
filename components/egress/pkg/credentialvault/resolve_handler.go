@@ -196,6 +196,11 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event.Credential = capture.Credential
+	frame, err = capture.requestFrame(frame)
+	if err != nil {
+		writeResolveError(w, http.StatusBadRequest, "request body digest required")
+		return
+	}
 
 	client, err := h.clientFor(capture.Endpoint)
 	if err != nil {
@@ -312,8 +317,14 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		return
 	}
 	clients := make([]ResolverClient, len(group.Exchanges))
+	frames := make([]ResolveRequestFrame, len(group.Exchanges))
 	for i, capture := range group.Exchanges {
 		events[i].Credential = capture.Credential
+		frames[i], err = capture.requestFrame(frame)
+		if err != nil {
+			writeResolveError(w, http.StatusBadRequest, "request body digest required")
+			return
+		}
 		client, clientErr := h.clientFor(capture.Endpoint)
 		if clientErr != nil {
 			log.Warnf("credential resolver client unavailable: %v", clientErr)
@@ -356,7 +367,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 				Credential:  capItem.Credential,
 				Binding:     bindingName,
 				Destination: destination,
-				Request:     frame,
+				Request:     frames[idx],
 			})
 			durations[idx] = time.Since(itemStart)
 			if resolveErr != nil || decision == nil {
@@ -482,7 +493,8 @@ type resolveEndpointHTTPRequest struct {
 	Path        string
 	// Headers carries the forwarded request headers, lowercased and
 	// deduplicated at decode; nil (omitted) lands as an empty object.
-	Headers map[string]string
+	Headers    map[string]string
+	BodySHA256 string
 }
 
 // decodeResolveRequest strictly decodes the addon request: exact field sets,
@@ -544,7 +556,7 @@ func decodeResolveRequest(data []byte) (resolveEndpointRequest, error) {
 		return resolveEndpointRequest{}, err
 	}
 	for name := range requestFields {
-		if name != "scheme" && name != "host" && name != "port" && name != "method" && name != "path" && name != "headers" {
+		if name != "scheme" && name != "host" && name != "port" && name != "method" && name != "path" && name != "headers" && name != "bodySha256" {
 			return resolveEndpointRequest{}, errors.New("request carries an unknown field")
 		}
 	}
@@ -578,6 +590,13 @@ func decodeResolveRequest(data []byte) (resolveEndpointRequest, error) {
 		if document.Request.Headers, err = decodeResolveRequestHeaders(headersRaw); err != nil {
 			return resolveEndpointRequest{}, err
 		}
+	}
+	if _, ok := requestFields["bodySha256"]; ok {
+		digest, err := decodeStrictStringField(requestFields, "bodySha256")
+		if err != nil || !validBodySHA256(digest) {
+			return resolveEndpointRequest{}, errors.New("bodySha256 must be a lowercase SHA-256 hex digest")
+		}
+		document.Request.BodySHA256 = digest
 	}
 	return document, nil
 }
@@ -726,15 +745,16 @@ func buildResolveTarget(document resolveEndpointRequest) (ResolveDestination, Re
 		headers = map[string]string{}
 	}
 	return ResolveDestination{
-			Scheme:    scheme,
-			Authority: host + ":" + strconv.Itoa(port),
-			SNI:       sni,
-		}, ResolveRequestFrame{
-			Method:  method,
-			Host:    host,
-			Path:    path,
-			Headers: headers,
-		}, nil
+		Scheme:    scheme,
+		Authority: host + ":" + strconv.Itoa(port),
+		SNI:       sni,
+	}, ResolveRequestFrame{
+		Method:     method,
+		Host:       host,
+		Path:       path,
+		Headers:    headers,
+		BodySHA256: document.Request.BodySHA256,
+	}, nil
 }
 
 // resolveRequestError is a fixed-vocabulary request-shape failure.
@@ -835,6 +855,18 @@ type ResolveCapture struct {
 	Endpoint    string
 	Revision    int64
 	Fingerprint [sha256.Size]byte
+	BodyDigest  string
+}
+
+func (capture ResolveCapture) requestFrame(frame ResolveRequestFrame) (ResolveRequestFrame, error) {
+	if capture.BodyDigest == "sha256" {
+		if frame.BodySHA256 == "" {
+			return ResolveRequestFrame{}, errors.New("request body digest required")
+		}
+	} else {
+		frame.BodySHA256 = ""
+	}
+	return frame, nil
 }
 
 // CaptureResolve captures an exchange binding's resolve inputs; static
@@ -862,6 +894,7 @@ func (v *Store) CaptureResolve(bindingName string) (ResolveCapture, error) {
 		Endpoint:    exchange.endpoint,
 		Revision:    v.revision,
 		Fingerprint: resolveFingerprint(binding, credential.raw),
+		BodyDigest:  binding.Auth.BodyDigest,
 	}, nil
 }
 
@@ -918,6 +951,7 @@ func (v *Store) CaptureResolveGroup(exchangeBindings, siblingBindings []string) 
 			Endpoint:    exchange.endpoint,
 			Revision:    v.revision,
 			Fingerprint: resolveFingerprint(binding, credential.raw),
+			BodyDigest:  binding.Auth.BodyDigest,
 		})
 	}
 	siblings := make([][sha256.Size]byte, 0, len(siblingBindings))

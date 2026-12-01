@@ -2087,11 +2087,16 @@ export interface components {
             match?: components["schemas"]["CredentialMatch"];
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
-        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form. */
+        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form. */
         CredentialAuthMetadata: {
             type?: string;
             name?: string;
             credential?: string;
+            /**
+             * @description Configured digest mode for typeless exchange auth.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
         };
         Credential: {
             name: string;
@@ -2169,7 +2174,7 @@ export interface components {
          *     - `apiKey`: `type: apiKey` plus `name` and `credential`.
          *     - `customHeaders`: `type: customHeaders` plus `headers`.
          *     - `passthrough`: `type: passthrough`, no credential reference.
-         *     - typeless exchange: `type` omitted with only `credential` set. The
+         *     - typeless exchange: `type` omitted with `credential` set. The
          *       referenced credential must be exchange-sourced; egress resolves the
          *       header set per request from the credential's endpoint.
          *
@@ -2196,6 +2201,11 @@ export interface components {
             name?: string;
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
+            /**
+             * @description Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
             /**
              * @description Optional placeholder replacement set. Accepted for the five static
              *     kinds; must be absent for the typeless exchange form.
