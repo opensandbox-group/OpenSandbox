@@ -308,30 +308,17 @@ trust_mitm_ca() {
 	return 0
 }
 
-# A workload may drop privileges after bootstrap. Use the configured account for
-# NSS operations so bootstrap does not create root-owned files in its home.
-_mitm_ca_nss_run() {
-	if [ -n "${OPENSANDBOX_MITM_CA_NSS_USER:-}" ]; then
-		runuser -u "$OPENSANDBOX_MITM_CA_NSS_USER" -- "$@"
-	else
-		"$@"
-	fi
-}
-
 _mitm_ca_nss_directory() {
-	# Resolve HOME after switching users. Chromium 146+ prefers an existing legacy
-	# directory over XDG. Only create a legacy directory in a fresh home, where it
-	# also works with older Chromium versions.
-	_mitm_ca_nss_run sh -c '
-		[ -n "${HOME:-}" ] && [ -d "$HOME" ] || exit 1
-		legacy="$HOME/.pki/nssdb"
-		xdg="${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb"
-		if [ ! -d "$legacy" ] && [ -d "$xdg" ]; then
-			printf "%s\n" "$xdg"
-		else
-			printf "%s\n" "$legacy"
-		fi
-	'
+	# Chromium 146+ prefers an existing legacy directory. Creating one beside an
+	# existing XDG database would hide that database from the browser. Keep legacy
+	# initialization when neither exists so older Chromium can still load the CA.
+	_legacy_nss="$HOME/.pki/nssdb"
+	_xdg_nss="${XDG_DATA_HOME:-$HOME/.local/share}/pki/nssdb"
+	if [ ! -d "$_legacy_nss" ] && [ -d "$_xdg_nss" ]; then
+		printf '%s\n' "$_xdg_nss"
+	else
+		printf '%s\n' "$_legacy_nss"
+	fi
 }
 
 # Import the same mitm CA into Chromium's per-user NSS database.
@@ -344,16 +331,9 @@ trust_mitm_ca_nss() {
 		echo "warning: certutil not found; Chromium/Chrome may not trust the mitm CA in NSS (install nss-tools on Alpine or libnss3-tools on Debian/Ubuntu)" >&2
 		return 0
 	fi
-	# Keep missing HOME best-effort for the default account. An explicitly
-	# configured account that cannot be used should invalidate the trust marker.
-	if ! pki="$(_mitm_ca_nss_directory 2>/dev/null)"; then
-		if [ -n "${OPENSANDBOX_MITM_CA_NSS_USER:-}" ]; then
-			echo "warning: could not resolve NSS directory for OPENSANDBOX_MITM_CA_NSS_USER (check the account, home and runuser)" >&2
-			_MITM_CA_NSS_FAILED=1
-		fi
-		return 0
-	fi
-	if ! _mitm_ca_nss_run mkdir -p "$pki" 2>/dev/null; then
+	[ -n "${HOME:-}" ] && [ -d "$HOME" ] || return 0
+	pki="$(_mitm_ca_nss_directory)"
+	if ! mkdir -p "$pki" 2>/dev/null; then
 		_MITM_CA_NSS_FAILED=1
 		return 0
 	fi
@@ -363,7 +343,7 @@ trust_mitm_ca_nss() {
 		nssdb="dbm:$pki"
 	else
 		nssdb="sql:$pki"
-		if ! _mitm_ca_nss_run certutil -N -d "$nssdb" --empty-password 2>/dev/null; then
+		if ! certutil -N -d "$nssdb" --empty-password 2>/dev/null; then
 			if [ ! -f "$pki/cert9.db" ]; then
 				_MITM_CA_NSS_FAILED=1
 				return 0
@@ -371,9 +351,8 @@ trust_mitm_ca_nss() {
 		fi
 	fi
 	nick="opensandbox-mitmproxy"
-	# Run certutil as the browser account for initialization, replacement and rotation.
-	_mitm_ca_nss_run certutil -D -d "$nssdb" -n "$nick" 2>/dev/null || true
-	if ! _mitm_ca_nss_run certutil -A -d "$nssdb" -n "$nick" -t "C,," -i "$cert"; then
+	certutil -D -d "$nssdb" -n "$nick" 2>/dev/null || true
+	if ! certutil -A -d "$nssdb" -n "$nick" -t "C,," -i "$cert"; then
 		echo "warning: failed to import mitm CA into NSS at $pki (Chrome may still distrust); need certutil" >&2
 		_MITM_CA_NSS_FAILED=1
 		return 0
@@ -601,16 +580,12 @@ _mitm_ca_nss_state() {
 		printf 'none\n'
 		return 0
 	fi
-	# Check the same account and database the installer selects before accepting
-	# an existing trust marker, including after browser or image changes.
-	if ! _pki="$(_mitm_ca_nss_directory 2>/dev/null)"; then
-		if [ -n "${OPENSANDBOX_MITM_CA_NSS_USER:-}" ]; then
-			printf 'missing:home\n'
-		else
-			printf 'nohome\n'
-		fi
+	if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+		printf 'nohome\n'
 		return 0
 	fi
+	# Check the same database as the installer before reusing a trust marker.
+	_pki="$(_mitm_ca_nss_directory)"
 	if [ -f "$_pki/cert9.db" ]; then
 		_nssdb="sql:$_pki"
 	elif [ -f "$_pki/cert8.db" ]; then
@@ -619,7 +594,7 @@ _mitm_ca_nss_state() {
 		printf 'missing:%s\n' "$_pki"
 		return 0
 	fi
-	_exported="$(_mitm_ca_nss_run certutil -L -d "$_nssdb" -n "opensandbox-mitmproxy" -a 2>/dev/null || true)"
+	_exported="$(certutil -L -d "$_nssdb" -n "opensandbox-mitmproxy" -a 2>/dev/null || true)"
 	_exported_pem="$(printf '%s\n' "$_exported" | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' | tr -d '[:space:]')"
 	_incoming_pem="$(sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$_cert" 2>/dev/null | tr -d '[:space:]')"
 	if [ -n "$_incoming_pem" ] && [ "$_exported_pem" = "$_incoming_pem" ]; then
