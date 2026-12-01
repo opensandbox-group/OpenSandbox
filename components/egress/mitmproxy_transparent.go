@@ -380,9 +380,13 @@ func (m *mitmTransparent) launchAndListen(ctx context.Context, deps mitmLaunchDe
 		}
 		m.mu.Lock()
 		if m.stopping || m.launchExited || m.launchGen != result.generation {
+			stopping := m.stopping
 			m.mu.Unlock()
 			m.cleanupLaunch(result)
-			return nil, revision.ErrClosed
+			if stopping {
+				return nil, revision.ErrClosed
+			}
+			return nil, revision.ErrTransportUnavailable
 		}
 		if len(m.signerCA) == 0 {
 			m.signerCA = cert

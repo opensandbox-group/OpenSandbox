@@ -147,6 +147,10 @@ func parseCertificatePEM(certPEM []byte) (*x509.Certificate, error) {
 
 // Keypair and fingerprint consistency alone do not establish a valid interception trust anchor.
 func validateCACertificate(cert *x509.Certificate) error {
+	return validateCACertificateAt(cert, time.Now())
+}
+
+func validateCACertificateAt(cert *x509.Certificate, now time.Time) error {
 	name := cert.Subject.CommonName
 	if !cert.IsCA {
 		return fmt.Errorf("pinned CA certificate %q is not a CA (basicConstraints IsCA=false)", name)
@@ -154,7 +158,6 @@ func validateCACertificate(cert *x509.Certificate) error {
 	if cert.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return fmt.Errorf("pinned CA certificate %q lacks the keyCertSign key usage", name)
 	}
-	now := time.Now()
 	if now.Before(cert.NotBefore) {
 		return fmt.Errorf("pinned CA certificate %q is not valid until %s", name, cert.NotBefore.UTC().Format(time.RFC3339))
 	}

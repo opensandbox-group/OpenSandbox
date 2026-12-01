@@ -16,8 +16,11 @@ package mitmproxy
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,83 +101,191 @@ func exportRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTrus
 	if err != nil {
 		return err
 	}
-	privateCA, _, err := parsePublicCertificateBundle(cert)
+	certificates, err := parsePublicCertificateBundle(cert)
 	if err != nil {
 		return fmt.Errorf("parse private CA public certificate: %w", err)
 	}
-	if !bytes.Equal(privateCA.Raw, signer.Raw) {
+	if !bytes.Equal(certificates[0].Raw, signer.Raw) {
 		return fmt.Errorf("private CA does not match running mitmproxy signer")
 	}
+	canonical, err := canonicalCertificateBundle(certificates)
+	if err != nil {
+		return err
+	}
 	dst := filepath.Join(rootDir, mitmCACertName)
-	if err := writeCAFile(dst, cert); err != nil {
+	if err := writeCAFile(dst, canonical); err != nil {
 		return fmt.Errorf("copy mitm CA to %s: %w", dst, err)
 	}
 	log.Infof("[mitmproxy] copied root CA to %s", dst)
 
-	if err := installTrust(cert); err != nil {
+	if err := installTrust(canonical); err != nil {
 		return fmt.Errorf("install mitm CA into system trust store: %w", err)
 	}
 	return nil
 }
 
 func parseSignerCertificate(certPEM []byte) (*x509.Certificate, error) {
-	cert, count, err := parsePublicCertificateBundle(certPEM)
+	return parseSignerCertificateAt(certPEM, time.Now())
+}
+
+func parseSignerCertificateAt(certPEM []byte, now time.Time) (*x509.Certificate, error) {
+	certificates, err := parsePublicCertificateBundle(certPEM)
 	if err != nil {
 		return nil, err
 	}
-	if count != 1 {
+	if len(certificates) != 1 {
 		return nil, fmt.Errorf("mitmproxy signer CA report must contain exactly one certificate")
 	}
-	if err := validateCACertificate(cert); err != nil {
+	cert := certificates[0]
+	if err := validateCACertificateAt(cert, now); err != nil {
 		return nil, err
 	}
 	return cert, nil
 }
 
-func parsePublicCertificateBundle(certPEM []byte) (*x509.Certificate, int, error) {
-	var first *x509.Certificate
-	count := 0
+func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
+	const begin = "-----BEGIN CERTIFICATE-----"
+	const end = "-----END CERTIFICATE-----"
+	certificates := make([]*x509.Certificate, 0, 1)
 	for remaining := bytes.TrimSpace(certPEM); len(remaining) > 0; {
-		if !bytes.HasPrefix(remaining, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, 0, fmt.Errorf("CA bundle must contain only public certificates")
+		if !bytes.HasPrefix(remaining, []byte(begin)) {
+			return nil, fmt.Errorf("CA bundle must contain only public certificates")
 		}
-		block, rest := pem.Decode(remaining)
-		if block == nil || block.Type != "CERTIFICATE" {
-			return nil, 0, fmt.Errorf("invalid public CA certificate bundle")
+		last := bytes.Index(remaining, []byte(end))
+		if last < 0 {
+			return nil, fmt.Errorf("unterminated public CA certificate")
+		}
+		blockEnd := last + len(end)
+		encoded := remaining[:blockEnd]
+		// pem.Decode searches ahead on malformed input. Do not let it skip a
+		// broken first block and accept a later certificate instead.
+		if bytes.Contains(encoded[len(begin):], []byte("-----BEGIN")) {
+			return nil, fmt.Errorf("nested or skipped public CA certificate content")
+		}
+		block, rest := pem.Decode(encoded)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+			return nil, fmt.Errorf("invalid public CA certificate block or PEM headers")
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, 0, fmt.Errorf("parse public CA certificate: %w", err)
+			return nil, fmt.Errorf("parse public CA certificate: %w", err)
 		}
-		if first == nil {
-			first = cert
+		certificates = append(certificates, cert)
+		remaining = bytes.TrimSpace(remaining[blockEnd:])
+	}
+	if len(certificates) == 0 {
+		return nil, fmt.Errorf("public CA certificate bundle is empty")
+	}
+	return certificates, nil
+}
+
+func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error) {
+	size := 0
+	for _, cert := range certificates {
+		encoded := base64.StdEncoding.EncodedLen(len(cert.Raw))
+		size += len("-----BEGIN CERTIFICATE-----\n") + encoded + (encoded+63)/64 + len("-----END CERTIFICATE-----\n")
+	}
+	if size > maxSignerCABytes {
+		return nil, fmt.Errorf("canonical public CA bundle exceeds %d bytes", maxSignerCABytes)
+	}
+	var output bytes.Buffer
+	output.Grow(size)
+	for _, cert := range certificates {
+		if err := pem.Encode(&output, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}); err != nil {
+			return nil, err
 		}
-		count++
-		remaining = bytes.TrimSpace(rest)
 	}
-	if first == nil {
-		return nil, 0, fmt.Errorf("public CA certificate bundle is empty")
-	}
-	return first, count, nil
+	return output.Bytes(), nil
 }
 
 func installMitmCAInSystemTrust(cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
 		return fmt.Errorf("update-ca-certificates not found (install ca-certificates in the egress image): %w", err)
 	}
-	dir := "/usr/local/share/ca-certificates"
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
-	}
-	systemDst := filepath.Join(dir, "opensandbox-mitmproxy-ca.crt")
-	if err := writeCAFile(systemDst, cert); err != nil {
-		return fmt.Errorf("copy CA to %s: %w", systemDst, err)
+	if err := installMitmCAFiles(cert, "/usr/local/share/ca-certificates"); err != nil {
+		return err
 	}
 	out, err := exec.Command("update-ca-certificates").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("update-ca-certificates: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
+	return nil
+}
+
+// canonical contains only PEM emitted from validated certificate DER above.
+// Separate .crt files are required for OpenSSL's default CApath hash index.
+func installMitmCAFiles(canonical []byte, localTrustDir string) error {
+	const begin = "-----BEGIN CERTIFICATE-----\n"
+	const end = "-----END CERTIFICATE-----\n"
+	const prefix = "opensandbox-mitmproxy-ca-"
+	var storage [1][]byte
+	certificates := storage[:0]
+	for remaining := canonical; len(remaining) > 0; {
+		if !bytes.HasPrefix(remaining, []byte(begin)) {
+			return fmt.Errorf("system trust input is not a canonical certificate bundle")
+		}
+		last := bytes.Index(remaining, []byte(end))
+		if last < 0 {
+			return fmt.Errorf("system trust certificate is unterminated")
+		}
+		blockEnd := last + len(end)
+		certificates = append(certificates, remaining[:blockEnd])
+		remaining = remaining[blockEnd:]
+	}
+	if len(certificates) == 0 {
+		return fmt.Errorf("system trust certificate bundle is empty")
+	}
+	ownedDir := filepath.Join(localTrustDir, "opensandbox-mitmproxy")
+	if err := os.MkdirAll(ownedDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", ownedDir, err)
+	}
+	wanted := make(map[string]struct{}, len(certificates))
+	for _, cert := range certificates {
+		digest := sha256.Sum256(cert)
+		name := fmt.Sprintf("%s%x.crt", prefix, digest)
+		if _, exists := wanted[name]; exists {
+			continue
+		}
+		if err := writeCAFile(filepath.Join(ownedDir, name), cert); err != nil {
+			return fmt.Errorf("write system trust certificate: %w", err)
+		}
+		wanted[name] = struct{}{}
+	}
+	entries, err := os.ReadDir(ownedDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".crt") {
+			continue
+		}
+		digest := name[len(prefix) : len(name)-len(".crt")]
+		if len(digest) != sha256.Size*2 {
+			continue
+		}
+		owned := true
+		for _, digit := range digest {
+			if !('0' <= digit && digit <= '9') && !('a' <= digit && digit <= 'f') {
+				owned = false
+				break
+			}
+		}
+		if !owned {
+			continue
+		}
+		if _, keep := wanted[name]; !keep {
+			if err := os.Remove(filepath.Join(ownedDir, name)); err != nil {
+				return fmt.Errorf("remove obsolete owned CA certificate: %w", err)
+			}
+		}
+	}
+	// Remove the previous single-file representation, not unrelated CA files.
+	legacy := filepath.Join(localTrustDir, "opensandbox-mitmproxy-ca.crt")
+	if err := os.Remove(legacy); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove legacy owned CA certificate: %w", err)
+	}
 	return nil
 }
 

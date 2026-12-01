@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/alibaba/opensandbox/internal/safego"
 )
@@ -79,6 +80,10 @@ func (report *signerCAReport) close() {
 // SignerCA returns the public CA held by this exact child, never a disk reread.
 // The returned snapshot is owned by Running and must not be modified.
 func (r *Running) SignerCA(ctx context.Context) ([]byte, error) {
+	return r.signerCAAt(ctx, time.Now)
+}
+
+func (r *Running) signerCAAt(ctx context.Context, now func() time.Time) ([]byte, error) {
 	if r == nil || r.signerCA == nil {
 		return nil, fmt.Errorf("mitmproxy signer CA handoff is unavailable")
 	}
@@ -97,6 +102,9 @@ func (r *Running) SignerCA(ctx context.Context) ([]byte, error) {
 		}
 		if report.err != nil {
 			return nil, fmt.Errorf("mitmproxy signer CA handoff failed: %w", report.err)
+		}
+		if _, err := parseSignerCertificateAt(report.cert, now()); err != nil {
+			return nil, err
 		}
 		return report.cert, nil
 	}

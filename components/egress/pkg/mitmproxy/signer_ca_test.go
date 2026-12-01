@@ -16,6 +16,7 @@ package mitmproxy
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -103,4 +104,39 @@ func TestLoadedSignerReportCannotAuthorizeRotatedDiskCA(t *testing.T) {
 	require.ErrorContains(t, err, "does not match running mitmproxy signer")
 	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSignerCAReportIsRevalidatedAfterExpiry(t *testing.T) {
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	ca := generateTestCAWith(t, "expiring-report", func(cert *x509.Certificate) {
+		cert.NotBefore = start
+		cert.NotAfter = start.Add(time.Hour)
+	})
+	report, writer, err := newSignerCAReport()
+	require.NoError(t, err)
+	t.Cleanup(report.close)
+	t.Cleanup(func() { _ = writer.Close() })
+	report.start()
+	var header [4]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(ca.certPEM)))
+	_, err = writer.Write(header[:])
+	require.NoError(t, err)
+	_, err = writer.Write(ca.certPEM)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	running := &Running{signerCA: report}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	checkTime := start.Add(time.Minute)
+	clock := func() time.Time { return checkTime }
+	current, err := running.signerCAAt(ctx, clock)
+	require.NoError(t, err)
+	cert, err := parseCertificatePEM(current)
+	require.NoError(t, err)
+	require.Equal(t, "expiring-report", cert.Subject.CommonName)
+
+	checkTime = start.Add(time.Hour + time.Second)
+	current, err = running.signerCAAt(ctx, clock)
+	require.ErrorContains(t, err, "expired")
+	require.Nil(t, current, "identical cached bytes must not bypass current validity checks")
 }
