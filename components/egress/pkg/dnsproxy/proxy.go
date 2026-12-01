@@ -43,7 +43,7 @@ const (
 	defaultListenAddr      = "127.0.0.1:15353"
 	sandboxHostLocalDomain = "sandbox.host.local"
 	envHostIP              = "HOST_IP"
-	sandboxHostLocalTTL    = 60
+	sandboxHostLocalTTL    = 300
 )
 
 type Proxy struct {
