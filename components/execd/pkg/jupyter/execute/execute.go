@@ -36,7 +36,9 @@ import (
 // calls flag.InitFlags).
 const defaultExecuteAcknowledgmentTimeout = 5 * time.Second
 
-var errNotConnected = errors.New("not connected to kernel, please call Connect method")
+// ErrNotConnected indicates that no kernel websocket is currently open, so no
+// execution request was sent.
+var ErrNotConnected = errors.New("not connected to kernel, please call Connect method")
 
 // acknowledgmentTimeout returns the configured deadline for the kernel's first
 // message matching an execute_request.
@@ -231,9 +233,10 @@ func (state *streamExecutionState) sendOutput(resultChan chan *ExecutionResult, 
 	state.outputInFlight.Add(-1)
 }
 
-// closeResultChan waits for in-flight sends, sends an optional terminal result last, and closes
-// resultChan. The exclusive lock prevents a straggling sender from following the terminal result.
-func (state *streamExecutionState) closeResultChan(resultChan chan *ExecutionResult, terminal *ExecutionResult) {
+// closeResultChan waits for in-flight sends, sends an optional terminal result last, runs
+// beforeClose (if any) before closing resultChan, and marks the execution cancelled.
+// The exclusive lock prevents a straggling sender from following the terminal result.
+func (state *streamExecutionState) closeResultChan(resultChan chan *ExecutionResult, terminal *ExecutionResult, beforeClose func()) {
 	state.chanMutex.Lock()
 	defer state.chanMutex.Unlock()
 	state.closed = true
@@ -247,6 +250,9 @@ func (state *streamExecutionState) closeResultChan(resultChan chan *ExecutionRes
 		case resultChan <- terminal:
 		case <-state.cancelled:
 		}
+	}
+	if beforeClose != nil {
+		beforeClose()
 	}
 	close(resultChan)
 	state.cancel()
@@ -264,15 +270,18 @@ func (c *Client) ExecuteCodeStream(code string, resultChan chan *ExecutionResult
 	// Register handlers and write atomically under c.mu so an idle socket drop
 	// observed by receiveMessages cannot close resultChan before WriteJSON fails.
 	c.mu.Lock()
-	if c.conn == nil {
+	conn := c.conn
+	if conn == nil {
 		c.mu.Unlock()
-		return errNotConnected
+		return ErrNotConnected
 	}
-	c.registerExecuteCodeStreamHandlersLocked(state, resultChan)
-	err = c.conn.WriteJSON(msg)
+	c.registerExecuteCodeStreamHandlersLocked(state, conn, resultChan)
+	err = conn.WriteJSON(msg)
 	if err != nil {
 		c.clearExecutionLocked(state)
+		c.conn = nil
 		c.mu.Unlock()
+		_ = conn.Close()
 		return fmt.Errorf("failed to send execution request: %w", err)
 	}
 	c.mu.Unlock()
@@ -287,7 +296,7 @@ func (c *Client) ExecuteCodeStream(code string, resultChan chan *ExecutionResult
 			expired := false
 			state.acknowledgmentOnce.Do(func() { expired = true })
 			if expired {
-				c.failExecution(state, resultChan, ErrorOutput{
+				c.failExecution(state, conn, resultChan, ErrorOutput{
 					EName:  "KernelAcknowledgmentTimeout",
 					EValue: "the kernel did not acknowledge the execution request within " + acknowledgmentTimeout().String(),
 				})
@@ -335,10 +344,10 @@ func (c *Client) buildExecuteMessage(code string) (*Message, error) {
 func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, resultChan chan *ExecutionResult) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.registerExecuteCodeStreamHandlersLocked(state, resultChan)
+	c.registerExecuteCodeStreamHandlersLocked(state, c.conn, resultChan)
 }
 
-func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionState, resultChan chan *ExecutionResult) {
+func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionState, conn *websocket.Conn, resultChan chan *ExecutionResult) {
 	c.handlers = make(map[MessageType]func(*Message))
 	c.registerDefaultHandlers()
 	c.activeState = state
@@ -366,10 +375,10 @@ func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionS
 		c.handleExecutionError(msg, state)
 	})
 	register(MsgStatus, func(msg *Message) {
-		c.handleExecutionStatus(msg, state, resultChan)
+		c.handleExecutionStatus(msg, state, conn, resultChan)
 	})
 	c.onConnectionLost = func(err error) {
-		c.failExecution(state, resultChan, ErrorOutput{
+		c.failExecution(state, conn, resultChan, ErrorOutput{
 			EName:  "KernelConnectionLost",
 			EValue: err.Error(),
 		})
@@ -507,7 +516,7 @@ func (c *Client) handleExecutionError(msg *Message, state *streamExecutionState)
 	state.resultMutex.Unlock()
 }
 
-func (c *Client) handleExecutionStatus(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {
+func (c *Client) handleExecutionStatus(msg *Message, state *streamExecutionState, conn *websocket.Conn, resultChan chan *ExecutionResult) {
 	var status StatusUpdate
 	if err := json.Unmarshal(msg.Content, &status); err != nil {
 		return
@@ -521,7 +530,7 @@ func (c *Client) handleExecutionStatus(msg *Message, state *streamExecutionState
 		}
 	case StateRestarting, StateDead:
 		// The kernel died, so this execution will never get a reply.
-		c.failExecution(state, resultChan, ErrorOutput{
+		c.failExecution(state, conn, resultChan, ErrorOutput{
 			EName:  "KernelDied",
 			EValue: "the kernel died while executing the code (kernel state: " + string(status.ExecutionState) + ")",
 		})
@@ -540,10 +549,10 @@ func (c *Client) handleExecutionStatus(msg *Message, state *streamExecutionState
 }
 
 // failExecution preserves an outcome already received and releases finalization
-// without waiting for missing protocol messages. It also closes the underlying
-// websocket so the next execution dials a fresh connection instead of reusing a
-// wedged or broken channel.
-func (c *Client) failExecution(state *streamExecutionState, resultChan chan *ExecutionResult, errOutput ErrorOutput) {
+// without waiting for missing protocol messages. It also closes the originating
+// websocket (if still active) so the next execution dials a fresh connection
+// instead of reusing a wedged or broken channel.
+func (c *Client) failExecution(state *streamExecutionState, conn *websocket.Conn, resultChan chan *ExecutionResult, errOutput ErrorOutput) {
 	state.resultMutex.Lock()
 	if !state.replyReceived && state.result.Error == nil {
 		state.result.Error = &errOutput
@@ -551,7 +560,7 @@ func (c *Client) failExecution(state *streamExecutionState, resultChan chan *Exe
 	state.terminated = true
 	state.resultMutex.Unlock()
 	state.acknowledge()
-	c.closeConnectionForState(state)
+	c.closeConnectionForState(state, conn)
 
 	state.executeMutex.Lock()
 	finalizing := state.executeDone
@@ -578,8 +587,7 @@ func (c *Client) finalizeExecution(state *streamExecutionState, resultChan chan 
 		}
 		select {
 		case <-state.cancelled:
-			state.closeResultChan(resultChan, nil)
-			c.detachExecution(state)
+			state.closeResultChan(resultChan, nil, func() { c.detachExecution(state) })
 			return
 		case <-time.After(pollInterval):
 		}
@@ -601,14 +609,15 @@ func (c *Client) finalizeExecution(state *streamExecutionState, resultChan chan 
 		terminal = &ExecutionResult{Error: errOutput, Status: "error"}
 	}
 
-	// closeResultChan waits for in-flight output before the terminal result and drops later output.
-	state.closeResultChan(resultChan, terminal)
-	c.detachExecution(state)
+	// closeResultChan waits for in-flight output, delivers the terminal result,
+	// and detaches activeState before closing resultChan so a fast next
+	// execution cannot observe stale state.
+	state.closeResultChan(resultChan, terminal, func() { c.detachExecution(state) })
 }
 
 func (c *Client) ExecuteCodeWithCallback(code string, handler CallbackHandler) error {
 	if !c.IsConnected() {
-		return errNotConnected
+		return ErrNotConnected
 	}
 
 	msgID := c.nextMessageID()
@@ -694,7 +703,7 @@ func (c *Client) ExecuteCodeWithCallback(code string, handler CallbackHandler) e
 	c.mu.Lock()
 	if c.conn == nil {
 		c.mu.Unlock()
-		return errNotConnected
+		return ErrNotConnected
 	}
 	err = c.conn.WriteJSON(msg)
 	c.mu.Unlock()
@@ -730,19 +739,19 @@ func (c *Client) detachExecution(state *streamExecutionState) {
 	c.mu.Unlock()
 }
 
-func (c *Client) closeConnectionForState(state *streamExecutionState) {
+func (c *Client) closeConnectionForState(state *streamExecutionState, conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
 	c.mu.Lock()
-	if c.activeState != state {
+	if c.activeState != state || c.conn != conn {
 		c.mu.Unlock()
 		return
 	}
-	conn := c.conn
 	c.conn = nil
 	c.onConnectionLost = nil
 	c.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
+	_ = conn.Close()
 }
 
 func (c *Client) receiveMessages(conn *websocket.Conn) {

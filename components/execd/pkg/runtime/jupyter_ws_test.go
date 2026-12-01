@@ -17,6 +17,8 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -498,4 +500,269 @@ func TestRunJupyterResetClosesPersistentWebSocket(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Reset did not close the persistent kernel websocket")
 	}
+}
+
+type interceptingJupyterClient struct {
+	jupyterKernelClient
+	onExecute func(kernelID, code string, resultChan chan *execute.ExecutionResult) error
+}
+
+func (c *interceptingJupyterClient) ExecuteCodeStream(kernelID, code string, resultChan chan *execute.ExecutionResult) error {
+	if c.onExecute != nil {
+		return c.onExecute(kernelID, code, resultChan)
+	}
+	return c.jupyterKernelClient.ExecuteCodeStream(kernelID, code, resultChan)
+}
+
+func TestRunJupyterReconnectsOnceOnPreSendDisconnect(t *testing.T) {
+	var mu sync.Mutex
+	var querySessionIDs []string
+	var headerSessionIDs []string
+	var receivedCodes []string
+
+	server, wsConns := newMockJupyterServer(t, func(conn *websocket.Conn, r *http.Request, connNum int) {
+		mu.Lock()
+		querySessionIDs = append(querySessionIDs, r.URL.Query().Get("session_id"))
+		mu.Unlock()
+
+		for {
+			var msg execute.Message
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			var req execute.ExecuteRequest
+			if err := json.Unmarshal(msg.Content, &req); err != nil {
+				return
+			}
+			mu.Lock()
+			headerSessionIDs = append(headerSessionIDs, msg.Header.Session)
+			receivedCodes = append(receivedCodes, req.Code)
+			mu.Unlock()
+			if !writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateBusy}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStream, msg.Header, execute.StreamOutput{Name: execute.StreamStdout, Text: req.Code + "\n"}) ||
+				!writeJupyterMsg(t, conn, execute.MsgExecuteReply, msg.Header, execute.ExecuteReply{Status: "ok", ExecutionCount: connNum}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateIdle}) {
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+	defer func() { _ = ctrl.DeleteContext(sessionID) }()
+
+	var out1 string
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "first",
+		Hooks:    ExecuteResultHook{OnExecuteStdout: func(s string) { out1 += s }},
+	}))
+	require.Equal(t, "first\n", out1)
+	require.Equal(t, int32(1), wsConns.Load())
+
+	kernel := ctrl.getJupyterKernel(sessionID)
+	require.NotNil(t, kernel)
+	require.True(t, kernel.client.IsConnected())
+
+	// Simulate an idle disconnect observed between IsConnected() and WriteJSON so
+	// ExecuteCodeStream returns execute.ErrNotConnected without sending anything.
+	realClient := kernel.client
+	var execAttempts atomic.Int32
+	kernel.client = &interceptingJupyterClient{
+		jupyterKernelClient: realClient,
+		onExecute: func(kernelID, code string, resultChan chan *execute.ExecutionResult) error {
+			if execAttempts.Add(1) == 1 {
+				realClient.DisconnectFromKernel()
+			}
+			return realClient.ExecuteCodeStream(kernelID, code, resultChan)
+		},
+	}
+
+	var out2 string
+	var completed bool
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "second",
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout:   func(s string) { out2 += s },
+			OnExecuteComplete: func(time.Duration) { completed = true },
+		},
+	}))
+	require.Equal(t, "second\n", out2)
+	require.True(t, completed)
+	require.Equal(t, int32(2), execAttempts.Load(), "pre-send disconnect must retry once")
+	require.Equal(t, int32(2), wsConns.Load(), "pre-send disconnect must dial exactly one replacement websocket")
+
+	mu.Lock()
+	require.Equal(t, []string{"first", "second"}, receivedCodes)
+	require.Len(t, querySessionIDs, 2)
+	require.NotEmpty(t, querySessionIDs[0])
+	require.Equal(t, querySessionIDs[0], querySessionIDs[1], "reconnected websocket must keep the same session_id")
+	for _, hdrSession := range headerSessionIDs {
+		require.Equal(t, querySessionIDs[0], hdrSession)
+	}
+	mu.Unlock()
+}
+
+func TestRunJupyterPropagatesSecondFailureOnPreSendReconnect(t *testing.T) {
+	server, wsConns := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, connNum int) {
+		for {
+			var msg execute.Message
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			if !writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateBusy}) ||
+				!writeJupyterMsg(t, conn, execute.MsgExecuteReply, msg.Header, execute.ExecuteReply{Status: "ok", ExecutionCount: connNum}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateIdle}) {
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+	defer func() { _ = ctrl.DeleteContext(sessionID) }()
+
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "first",
+	}))
+	require.Equal(t, int32(1), wsConns.Load())
+
+	kernel := ctrl.getJupyterKernel(sessionID)
+	require.NotNil(t, kernel)
+	require.True(t, kernel.client.IsConnected())
+
+	realClient := kernel.client
+	var execAttempts atomic.Int32
+	kernel.client = &interceptingJupyterClient{
+		jupyterKernelClient: realClient,
+		onExecute: func(kernelID, code string, resultChan chan *execute.ExecutionResult) error {
+			execAttempts.Add(1)
+			realClient.DisconnectFromKernel()
+			return realClient.ExecuteCodeStream(kernelID, code, resultChan)
+		},
+	}
+
+	err = ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "second",
+	})
+	require.ErrorIs(t, err, execute.ErrNotConnected)
+	require.Equal(t, int32(2), execAttempts.Load(), "must stop after a single reconnect retry")
+	require.Equal(t, int32(2), wsConns.Load(), "must not dial more than one replacement websocket")
+	require.False(t, kernel.client.IsConnected())
+}
+
+func TestRunJupyterDoesNotReplayOnAmbiguousWriteFailureAndRecyclesSocket(t *testing.T) {
+	conn1Closed := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var querySessionIDs []string
+	var receivedCodes []string
+
+	server, wsConns := newMockJupyterServer(t, func(conn *websocket.Conn, r *http.Request, connNum int) {
+		if connNum == 1 {
+			defer func() { conn1Closed <- struct{}{} }()
+		}
+		mu.Lock()
+		querySessionIDs = append(querySessionIDs, r.URL.Query().Get("session_id"))
+		mu.Unlock()
+
+		for {
+			var msg execute.Message
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			var req execute.ExecuteRequest
+			if err := json.Unmarshal(msg.Content, &req); err != nil {
+				return
+			}
+			mu.Lock()
+			receivedCodes = append(receivedCodes, req.Code)
+			mu.Unlock()
+			if !writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateBusy}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStream, msg.Header, execute.StreamOutput{Name: execute.StreamStdout, Text: req.Code + "\n"}) ||
+				!writeJupyterMsg(t, conn, execute.MsgExecuteReply, msg.Header, execute.ExecuteReply{Status: "ok", ExecutionCount: connNum}) ||
+				!writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateIdle}) {
+				return
+			}
+		}
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+	defer func() { _ = ctrl.DeleteContext(sessionID) }()
+
+	var out1 string
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "first",
+		Hooks:    ExecuteResultHook{OnExecuteStdout: func(s string) { out1 += s }},
+	}))
+	require.Equal(t, "first\n", out1)
+	require.Equal(t, int32(1), wsConns.Load())
+
+	kernel := ctrl.getJupyterKernel(sessionID)
+	require.NotNil(t, kernel)
+	require.True(t, kernel.client.IsConnected())
+
+	// Simulate an ambiguous WriteJSON transport error while the socket is still
+	// reported as connected. The request must not be replayed, and the socket must
+	// be recycled so the next execution dials a clean connection.
+	realClient := kernel.client
+	var writeErrCalls atomic.Int32
+	writeErr := fmt.Errorf("failed to send execution request: %w", errors.New("write tcp: broken pipe"))
+	kernel.client = &interceptingJupyterClient{
+		jupyterKernelClient: realClient,
+		onExecute: func(kernelID, code string, resultChan chan *execute.ExecutionResult) error {
+			if code == "side_effect()" {
+				writeErrCalls.Add(1)
+				return writeErr
+			}
+			return realClient.ExecuteCodeStream(kernelID, code, resultChan)
+		},
+	}
+
+	err = ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "side_effect()",
+	})
+	require.ErrorIs(t, err, writeErr)
+	require.Equal(t, int32(1), writeErrCalls.Load(), "ambiguous write failure must not replay the request")
+	require.Equal(t, int32(1), wsConns.Load(), "ambiguous write failure must not reconnect and replay during the same call")
+	require.False(t, kernel.client.IsConnected(), "ambiguous write failure must recycle the broken websocket")
+
+	select {
+	case <-conn1Closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("broken websocket was not closed after ambiguous write failure")
+	}
+
+	var out3 string
+	require.NoError(t, ctrl.Execute(&ExecuteCodeRequest{
+		Language: Python,
+		Context:  sessionID,
+		Code:     "third",
+		Hooks:    ExecuteResultHook{OnExecuteStdout: func(s string) { out3 += s }},
+	}))
+	require.Equal(t, "third\n", out3)
+	require.Equal(t, int32(2), wsConns.Load(), "subsequent call must dial a fresh websocket")
+
+	mu.Lock()
+	require.Equal(t, []string{"first", "third"}, receivedCodes)
+	require.Len(t, querySessionIDs, 2)
+	require.Equal(t, querySessionIDs[0], querySessionIDs[1], "fresh websocket must preserve the context session_id")
+	mu.Unlock()
 }

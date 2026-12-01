@@ -137,8 +137,9 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 }
 
 // startJupyterExecution reuses the context's persistent websocket when open,
-// dialing on first use or reconnecting once if a previously idle socket fails
-// on write.
+// dialing on first use or reconnecting once if an idle socket dropped before
+// the request was sent. Ambiguous write failures are returned without replaying
+// the code; runJupyterCode disconnects so the next call dials a fresh socket.
 func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (chan *execute.ExecutionResult, error) {
 	reused := kernel.client.IsConnected()
 	if !reused {
@@ -152,7 +153,7 @@ func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (
 	if err == nil {
 		return results, nil
 	}
-	if !reused {
+	if !reused || !errors.Is(err, execute.ErrNotConnected) {
 		return nil, err
 	}
 
