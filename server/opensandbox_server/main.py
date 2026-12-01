@@ -162,7 +162,9 @@ async def lifespan(app: FastAPI):
 
     current_default_thread_limiter().total_tokens = app_config.server.thread_pool_size
 
-    app.state.http_client = httpx.AsyncClient(timeout=180.0)
+    # Bound TCP connect separately so unreachable/evicted backends fail fast
+    # instead of stalling ~127s on kernel SYN retries and holding pool slots.
+    app.state.http_client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0))
 
     try:
         docker_client = None
