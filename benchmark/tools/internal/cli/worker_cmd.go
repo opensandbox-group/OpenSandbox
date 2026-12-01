@@ -120,6 +120,7 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	}
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		opts.LeakAuditGraceSet = cmd.Flags().Changed("leak-audit-grace")
+		opts.InterSuiteCooldownSet = cmd.Flags().Changed("inter-suite-cooldown")
 		summary, err := a.runWorker(cmd.Context(), opts)
 		if summary != nil && err != nil {
 			summary.Status = "failed"
@@ -144,6 +145,7 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.TemplateID, "template-id", "", "Use this server-catalog template ID as-is; the worker will not create templates")
 	cmd.Flags().BoolVar(&opts.NoLeakAudit, "no-leak-audit", false, "Skip the post-run leak audit (run 'worker leak-audit' around several runs instead)")
 	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit")
+	cmd.Flags().DurationVar(&opts.InterSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (0 disables cooldown)")
 	cmd.Flags().BoolVar(&opts.AllowDegradedTelemetry, "allow-degraded-telemetry", false, "Allow degraded telemetry when RBAC or runtime pod probes are unavailable")
 	cmd.Flags().StringVar(&opts.OpenSandboxCommit, "opensandbox-commit", "", "OpenSandbox git commit SHA stamped into report provenance")
 	cmd.Flags().StringVar(&opts.OpenSandboxTag, "opensandbox-tag", "", "OpenSandbox git tag stamped into report provenance")

@@ -40,6 +40,8 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/suite"
 )
 
+const defaultInterSuiteCooldown = 15 * time.Second
+
 type workerRunOptions struct {
 	ProfilePath            string
 	SuitesFlag             string
@@ -54,6 +56,8 @@ type workerRunOptions struct {
 	NoLeakAudit            bool
 	LeakAuditGrace         time.Duration
 	LeakAuditGraceSet      bool
+	InterSuiteCooldown     time.Duration
+	InterSuiteCooldownSet  bool
 	AllowDegradedTelemetry bool
 	AsJSON                 bool
 	OpenSandboxCommit      string
@@ -301,6 +305,32 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		)
 		for idx, s := range selected {
 			suiteName := s.Name()
+			if idx > 0 {
+				if clusterOps != nil {
+					waitStart := time.Now()
+					a.Logger.Info("waiting for pool drain and slot replenishment before next suite", "nextSuite", suiteName)
+					if wErr := clusterOps.WaitForPoolReplenished(ctx, 120*time.Second); wErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						a.Logger.Warn("inter-suite pool replenishment did not fully converge; proceeding", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()), "error", wErr)
+					} else {
+						a.Logger.Info("pool replenished before next suite", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()))
+					}
+				}
+				cooldown := defaultInterSuiteCooldown
+				if opts.InterSuiteCooldownSet {
+					cooldown = opts.InterSuiteCooldown
+				}
+				if cooldown > 0 {
+					a.Logger.Info("waiting inter-suite cooldown", "nextSuite", suiteName, "cooldown", cooldown.String())
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(cooldown):
+					}
+				}
+			}
 			suiteStart := time.Now().UTC()
 			a.Logger.Info("starting benchmark suite", "suite", suiteName, "index", idx+1, "total", len(selected))
 
