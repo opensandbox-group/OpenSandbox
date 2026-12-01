@@ -105,10 +105,12 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
 ) -> Response[Any | ErrorResponse]:
-    """Resume a paused sandbox
+    """Resume a sandbox
 
-     Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition
-    through Resuming and eventually Running.
+     Resume execution of a paused sandbox. An explicit retry is also accepted
+    for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+    is True. Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
 
     Args:
         sandbox_id (str):
@@ -137,10 +139,12 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
 ) -> Any | ErrorResponse | None:
-    """Resume a paused sandbox
+    """Resume a sandbox
 
-     Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition
-    through Resuming and eventually Running.
+     Resume execution of a paused sandbox. An explicit retry is also accepted
+    for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+    is True. Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
 
     Args:
         sandbox_id (str):
@@ -164,10 +168,12 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
 ) -> Response[Any | ErrorResponse]:
-    """Resume a paused sandbox
+    """Resume a sandbox
 
-     Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition
-    through Resuming and eventually Running.
+     Resume execution of a paused sandbox. An explicit retry is also accepted
+    for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+    is True. Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
 
     Args:
         sandbox_id (str):
@@ -194,10 +200,12 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
 ) -> Any | ErrorResponse | None:
-    """Resume a paused sandbox
+    """Resume a sandbox
 
-     Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition
-    through Resuming and eventually Running.
+     Resume execution of a paused sandbox. An explicit retry is also accepted
+    for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+    is True. Other Failed sandboxes return 409 Conflict.
+    Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
 
     Args:
         sandbox_id (str):
