@@ -35,6 +35,7 @@ func TestExportRootCARejectsSkippedOrHeaderContent(t *testing.T) {
 		{name: "unclosed-prefix", data: append([]byte("-----BEGIN CERTIFICATE-----\nDO-NOT-EXPORT\n"), ca.certPEM...)},
 		{name: "invalid-first-block", data: append([]byte("-----BEGIN CERTIFICATE-----\nDO-NOT-EXPORT\n-----END CERTIFICATE-----\n"), ca.certPEM...)},
 		{name: "PEM-headers", data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Comment": "DO-NOT-EXPORT"}, Bytes: certificate.Raw})},
+		{name: "same-line-boundaries", data: append(append([]byte(nil), bytes.TrimSpace(ca.certPEM)...), ca.certPEM...)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			confDir := t.TempDir()

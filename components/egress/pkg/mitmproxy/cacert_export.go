@@ -156,6 +156,15 @@ func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
 			return nil, fmt.Errorf("unterminated public CA certificate")
 		}
 		blockEnd := last + len(end)
+		// Preserve the original footer line boundary before pem.Decode sees
+		// the isolated block as EOF.
+		trailer := remaining[blockEnd:]
+		if newline := bytes.IndexByte(trailer, '\n'); newline >= 0 {
+			trailer = trailer[:newline]
+		}
+		if len(bytes.Trim(trailer, " \t\r")) != 0 {
+			return nil, fmt.Errorf("public CA certificate footer must end its line")
+		}
 		encoded := remaining[:blockEnd]
 		// pem.Decode searches ahead on malformed input. Do not let it skip a
 		// broken first block and accept a later certificate instead.
@@ -205,11 +214,22 @@ func installMitmCAInSystemTrust(cert []byte) error {
 	if err := installMitmCAFiles(cert, "/usr/local/share/ca-certificates"); err != nil {
 		return err
 	}
-	out, err := exec.Command("update-ca-certificates").CombinedOutput()
+	if err := runCAUpdater("update-ca-certificates"); err != nil {
+		return err
+	}
+	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
+	return nil
+}
+
+// --fresh rebuilds the derived index even for deletion-only local updates.
+// Extra arguments let isolated integration tests redirect every store directory.
+func runCAUpdater(tool string, args ...string) error {
+	cmd := exec.Command(tool, "--fresh")
+	cmd.Args = append(cmd.Args, args...)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("update-ca-certificates: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
 	return nil
 }
 
