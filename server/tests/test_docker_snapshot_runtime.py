@@ -512,15 +512,18 @@ def test_snapshot_worker_serializes_with_lifecycle_lock(monkeypatch):
 
     competitor = threading.Thread(target=competitor_body)
 
+    # The worker side effect signals from inside the lock and starts the
+    # competitor; the TEST thread (not the worker) then asserts the competitor
+    # has launched but cannot acquire while the worker still holds the lock.
     def worker_side_effect(self, rec):
         # The service wraps this call in `with lock_factory(...)`, so being
-        # here means the lifecycle lock is held.
-        lifecycle_held.set()
-        lifecycle_held.wait(timeout=5)   # hold while assertions run
-        competitor.start()               # competitor tries while held
-        blocked = not acquired_other.wait(timeout=2)  # it must be blocked
-        release.set()                    # let the worker finish; competitor
-        return blocked                   # proceeds after the lock is released
+        # here means the lifecycle lock is held. Wait until the test thread
+        # has finished asserting, then exit so the lock is released.
+        competitor.start()
+        worker_inside_lock.set()
+        release.wait(timeout=5)  # hold until the test thread says we're done
+
+    worker_inside_lock = threading.Event()
 
     with patch.object(
         ss.PersistedSnapshotService,
@@ -529,7 +532,15 @@ def test_snapshot_worker_serializes_with_lifecycle_lock(monkeypatch):
         side_effect=worker_side_effect,
     ):
         service._submit_snapshot_worker(record)
-        assert lifecycle_held.wait(timeout=5), "worker never took the lifecycle lock"
+        # From the TEST thread: the worker is inside the lock, and the
+        # competitor has had time to run but cannot acquire.
+        assert worker_inside_lock.wait(timeout=5), "worker never entered"
+        assert competitor.is_alive(), "competitor never started"
+        assert not acquired_other.wait(timeout=1), (
+            "competitor acquired the lock while the worker still held it — "
+            "the lifecycle lock is not serializing the commit"
+        )
+        release.set()  # let the worker exit and release the lock
 
     service_worker = next(
         (t for t in threading.enumerate() if t.name.startswith("snapshot-create")), None
