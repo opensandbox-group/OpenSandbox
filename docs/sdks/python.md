@@ -466,9 +466,10 @@ for permission and workspace provisioning details.
 
 Use `SandboxManager` for administrative tasks and finding existing sandboxes.
 
-`SandboxFilter` and `SnapshotFilter` use 1-based page numbers and page sizes from
-1 to 200. Omit these fields to use the server defaults. Use `page=1` for the first
-page; zero page numbers and page sizes outside this range fail local validation.
+`SandboxFilter`, `SnapshotFilter`, and `TemplateFilter` use 1-based page numbers
+and page sizes from 1 to 200. Omit these fields to use the server defaults. Use
+`page=1` for the first page. Zero page numbers and page sizes outside this range
+fail local validation.
 
 ```python
 from opensandbox.manager import SandboxManager
