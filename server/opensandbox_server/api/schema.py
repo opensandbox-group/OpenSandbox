@@ -1207,8 +1207,13 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     resource_limits: Optional[ResourceLimits] = Field(
-        default=None,
-        description="Runtime resource constraints (hard caps) for the sandbox instance. Optional when poolRef is provided.",
+        None,
+        alias="resourceLimits",
+        description=(
+            "Runtime resource constraints (hard caps) for the sandbox instance. "
+            "Optional in pool mode or when restoring a VM snapshot; omitted CPU and memory "
+            "are inherited from the VM snapshot."
+        ),
     )
     resource_requests: Optional[ResourceRequests] = Field(
         default=None,
@@ -1374,7 +1379,8 @@ class CreateSandboxRequest(BaseModel):
         if self.snapshot_id is not None and not has_snapshot:
             self.snapshot_id = None
 
-        if self.resource_limits is None and not has_snapshot:
+        # Snapshot restore checks required limits after resolving the actual snapshot type.
+        if has_image and self.resource_limits is None:
             raise ValueError("resourceLimits is required when poolRef is not provided.")
 
         return self

@@ -35,9 +35,27 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import NoReturn, cast
 
-from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
-from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
-from opensandbox_server.services.snapshot_models import SnapshotState
+from fastapi import HTTPException, status
+from fastapi.exceptions import RequestValidationError
+
+from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
+from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
+from opensandbox_server.services.constants import SnapshotErrorCodes
+from opensandbox_server.services.helpers import parse_memory_limit, parse_nano_cpus
+from opensandbox_server.services.snapshot_models import (
+    SnapshotRecord,
+    SnapshotRestoreReference,
+    SnapshotRestoreConfig,
+    SnapshotState,
+    SnapshotType,
+)
+from opensandbox_server.services.constants import (
+    SNAPSHOT_RESTORE_RUNTIME_GENERATION_EXTENSION,
+    SNAPSHOT_RESTORE_RUNTIME_UID_EXTENSION,
+)
+from opensandbox_server.services.snapshot_runtime_factory import create_snapshot_runtime
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 DEFAULT_VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
@@ -266,8 +284,10 @@ def _ensure_vm_restore_resources(
     if frozen_memory is not None and caller_memory is None:
         limits["memory"] = _format_memory(frozen_memory)
     if limits:
-        # Snapshot requests require resourceLimits in schema validation.
-        cast(ResourceLimits, request.resource_limits).root = limits
+        if request.resource_limits is None:
+            request.resource_limits = ResourceLimits(root=limits)
+        else:
+            request.resource_limits.root = limits
 
 
 def _caller_runtime_fingerprint(request: CreateSandboxRequest) -> dict | None:
@@ -435,24 +455,15 @@ def resolve_sandbox_image_from_request(
             },
         )
 
-    snapshot_repository = get_snapshot_repository()
-    snapshot = snapshot_repository.get(snapshot_id)
-    if snapshot is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "code": "SNAPSHOT::NOT_FOUND",
-                "message": f"Snapshot {snapshot_id} not found",
-            },
-        )
-
-    if (
-        snapshot.status.state == SnapshotState.READY
-        and snapshot.status.reason == SNAPSHOT_PUBLISHING_REASON
-    ):
-        revalidator = revalidate_snapshot or get_snapshot_revalidator(snapshot_repository)
-        if revalidator is not None:
-            snapshot = await run_in_threadpool(revalidator, snapshot)
+    if snapshot.snapshot_type is not SnapshotType.VM_SNAPSHOT and request.resource_limits is None:
+        # Rootfs keeps the request-validation response before readiness checks.
+        raise RequestValidationError([{
+            "type": "value_error",
+            "loc": ("body",),
+            "msg": "Value error, resourceLimits is required when poolRef is not provided.",
+            "input": request.model_dump(mode="json", by_alias=True, exclude_unset=True),
+            "ctx": {"error": {}},
+        }])
 
     if snapshot.status.state != SnapshotState.READY:
         raise HTTPException(
