@@ -1,4 +1,4 @@
-# OpenSandbox `release-1.3.0` ACK OverlayBD Benchmark Report
+# OpenSandbox `release-1.3.0` Benchmark Report — Firecracker + OverlayBD on Bare-Metal Kubernetes
 
 This report summarizes the 6-suite Firecracker + OverlayBD performance baseline for OpenSandbox `release-1.3.0` (`d3791ea15`) on a two-node Alibaba Cloud ACK bare-metal cluster (`2 × 192 vCPU / 742.4 GiB RAM`). Interactive MATLAB-style charts and raw data are available in [`plot.html`](./plot.html) and [`report.json`](./report.json).
 
