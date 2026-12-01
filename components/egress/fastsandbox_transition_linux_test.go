@@ -65,19 +65,21 @@ func TestTransitionRealNftChangedIPKernelRules(t *testing.T) {
 	require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, testUID, "10.0.0.6", "B", "B-att", 2, vaultAllowPolicy())).Code)
 	require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, "successor", testIP, "C", "C-att", 1, vaultAllowPolicy())).Code)
 	require.Equal(t, subject.StateActive, mustState(reg.Get(unrelated)))
-	for _, chain := range []string{"dispatch", "marking", "input"} {
-		out, err := exec.CommandContext(ctx, "nft", "list", "chain", "inet", fastsandboxnft.TableName, chain).CombinedOutput()
+	for _, mapName := range []string{"dispatch_v4", "marking_v4", "mitm_input_v4"} {
+		out, err := exec.CommandContext(ctx, "nft", "list", "map", "inet", fastsandboxnft.TableName, mapName).CombinedOutput()
 		require.NoError(t, err, "%s", out)
 		var reused []string
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "ip saddr "+testIP+" ") && strings.Contains(line, " jump ") {
-				reused = append(reused, line)
+		for _, entry := range strings.FieldsFunc(string(out), func(r rune) bool { return r == ',' || r == '\n' || r == '{' || r == '}' }) {
+			trimmed := strings.TrimSpace(entry)
+			if strings.HasPrefix(trimmed, testIP+" : jump ") {
+				reused = append(reused, trimmed)
 			}
 		}
-		require.Len(t, reused, 1, "actual kernel %s chain must have exactly one reused-IP owner: %s", chain, out)
+		require.Len(t, reused, 1, "actual kernel %s map must have exactly one reused-IP owner: %s", mapName, out)
 		require.Contains(t, reused[0], "s_successor")
-		require.Contains(t, string(out), "ip saddr 10.0.0.6")
-		require.Contains(t, string(out), "ip saddr 10.0.0.9")
+		require.NotContains(t, reused[0], "s_u_1")
+		require.Contains(t, string(out), "10.0.0.6 : jump")
+		require.Contains(t, string(out), "10.0.0.9 : jump")
 	}
 	out, err := exec.CommandContext(ctx, "nft", "list", "chain", "inet", fastsandboxnft.TableName, "mark_s_unrelated").CombinedOutput()
 	require.NoError(t, err, "%s", out)
