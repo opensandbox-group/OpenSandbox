@@ -1560,6 +1560,45 @@ def test_proxy_websocket_forwards_encoded_path_unchanged(
     assert connector.calls[0]["uri"] == f"ws://10.57.1.91:40109/{suffix}"
 
 
+@pytest.mark.asyncio
+async def test_lifespan_configures_shared_http_client_connect_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    import opensandbox_server.api.templates as templates_api
+    import opensandbox_server.main as main_module
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(main_module, "tenant_provider", None)
+    monkeypatch.setattr(main_module, "api_key_confirm", lambda **_kwargs: None)
+    monkeypatch.setattr(main_module, "validate_secure_runtime_on_startup", _noop_async)
+    monkeypatch.setattr(main_module, "require_extension_service", lambda _service: None)
+    monkeypatch.setattr(main_module, "start_renew_intent_consumer", _noop_async)
+    monkeypatch.setattr(main_module, "start_idle_pause_sweeper", _noop_async)
+    monkeypatch.setattr(main_module, "setup_otel_metrics", lambda _cfg: None)
+    monkeypatch.setattr(main_module, "shutdown_otel_metrics", lambda: None)
+    monkeypatch.setattr(main_module, "sandbox_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "snapshot_service", SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main_module, "close_snapshot_repository", lambda: None)
+    monkeypatch.setattr(templates_api, "close_template_service", lambda: None)
+
+    test_app = FastAPI()
+    async with main_module.lifespan(test_app):
+        http_client = test_app.state.http_client
+        assert isinstance(http_client, httpx.AsyncClient)
+        assert http_client.timeout == httpx.Timeout(180.0, connect=10.0)
+        assert http_client.timeout.connect == 10.0
+        assert http_client.timeout.read == 180.0
+        assert http_client.timeout.write == 180.0
+        assert http_client.timeout.pool == 180.0
+        assert not http_client.is_closed
+
+    assert http_client.is_closed
+
+
 @pytest.mark.parametrize(
     "connection_error",
     [httpx.ConnectError("connection refused"), httpx.ConnectTimeout("connection timed out")],
