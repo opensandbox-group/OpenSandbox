@@ -4,28 +4,31 @@ This report summarizes the 6-suite Firecracker + OverlayBD performance baseline 
 
 ## Executive Summary
 
-- **Fast, predictable startup**: Serial sandbox creation completes in **63.2 ms** P50 (Create API response) and becomes reachable for its first health ping in **74.5 ms** P50. Under sustained `10 RPS` create/delete churn, all **1,200 / 1,200** operations succeeded (`9.98 RPS`) with **45.6 ms** P50 / **87.3 ms** P99 Create API latency and zero errors.
+- **Fast, predictable startup up to 512 concurrent creates**: Serial sandbox creation completes in **77.1 ms** P50 (Create API response) and becomes reachable for its first health ping in **87.7 ms** P50. Across stepped concurrency bursts from `c=1` through `c=512`, all **1,664 / 1,664** operations succeeded (`100%`, zero HTTP `429` errors), peaking at **131.2 RPS** at `c=128` and sustaining **102.7 RPS** at `c=512`. Under sustained `10 RPS` create/delete churn, all **1,200 / 1,200** operations succeeded (`9.98 RPS`) with **45.6 ms** P50 / **87.3 ms** P99 Create API latency and zero errors.
 - **High multi-node capacity**: In the high-density soak test (`2 Fastlets × 400` slots), the cluster sustained **371** (`0.50x`) and **742** (`1.00x`) concurrent live sandboxes with **100% pass rate (`1,290 / 1,290`), zero admission denials, and zero OOM kills**, draining cleanly in `21.9 s`.
 - **Low per-sandbox memory overhead**: Each 2 GiB Firecracker MicroVM consumes **~10 MiB** of Firecracker PSS (**~18 MiB** net host memory delta) at scale, with clean `fastlet` / `fastlet-proxy` memory separation and steady sub-12 ms health-ping P99 even near 800 live sandboxes on a single Fastlet.
-- **Clean resource reclamation**: All 6 suites finished with zero host or cgroup OOM kills, zero residual Sandbox or Snapshot resources, zero leaked Firecracker processes, and zero orphaned `ublk` devices.
+- **Clean resource reclamation**: All 6 suites passed (`6 / 6`) with zero host or cgroup OOM kills, zero residual Sandbox or Snapshot resources, zero leaked Firecracker processes, and zero orphaned `ublk` devices.
 - **Single-Fastlet density boundary**: Steps `50` through `600` completed with `100%` success (`600 / 600`); rapid single-Fastlet scale-up to `800` reached **794** concurrent live sandboxes (`194 / 200`, `6` create timeouts, `81.3 s` step duration).
 
 ## 1. Lifecycle Performance (`schedule-burst` & `steady-churn`)
 
-This bundle measures cold-to-ready creation latency and sustained create/delete churn on a two-node pool (`2 Fastlets × 120` slots).
+This section measures cold-to-ready creation latency across isolated concurrency bursts (`2 Fastlets × 1,000` slots) and sustained create/delete churn (`2 Fastlets × 120` slots).
 
 ### Burst Concurrency (`schedule-burst`)
 
-Creation scales cleanly from `c=1` through `c=16` with zero errors and reaches **46.1 RPS** at `c=32` (`92.2%` success, `107.1 ms` P50 Create API latency). At `c=64`, concurrent demand exceeds the 240-slot pool replenishment rate and triggers fast HTTP `429` admission backpressure rather than hanging. Overall Create API latency is **66.4 / 139.9 / 159.5 ms** (P50 / P95 / P99), and end-to-end ready-to-ping latency is **77.4 / 152.7 / 172.3 ms**.
+Every concurrency tier from `c=1` through `c=512` runs in clean isolation after full Sandbox drain and slot replenishment, exercising at least `max(128, c)` requests per tier. All **1,664 / 1,664** requests passed (`100.0%`, zero HTTP `429` rejections), reaching **96.5 RPS** at `c=64`, **131.2 RPS** peak at `c=128`, and **102.7 RPS** across 512 concurrent creates at `c=512`.
 
 | Concurrency | OK / Fail | Success % | HTTP 429 | Throughput (RPS) | Create API P50 / P95 / P99 (ms) | Ready-to-Ping P50 / P95 / P99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 128 / 0 | 100.0% | 0 | 2.86 | 63.2 / 72.3 / 91.3 | 74.5 / 84.0 / 131.5 |
-| 4 | 128 / 0 | 100.0% | 0 | 12.90 | 56.8 / 91.8 / 120.6 | 69.0 / 105.0 / 133.7 |
-| 8 | 128 / 0 | 100.0% | 0 | 23.71 | 58.1 / 102.5 / 122.6 | 69.2 / 114.0 / 132.4 |
-| 16 | 128 / 0 | 100.0% | 0 | 22.07 | 91.3 / 140.7 / 146.6 | 103.6 / 151.8 / 160.5 |
-| 32 | 118 / 10 | 92.2% | 10 | 46.05 | 107.1 / 159.5 / 163.3 | 121.9 / 172.1 / 227.8 |
-| 64 | 0 / 128 | 0.0% | 128 | 0.00 | — | — |
+| 1 | 128 / 0 | 100.0% | 0 | 3.07 | 77.1 / 109.7 / 118.6 | 87.7 / 121.0 / 129.5 |
+| 4 | 128 / 0 | 100.0% | 0 | 12.33 | 65.8 / 119.5 / 174.5 | 78.1 / 130.4 / 184.6 |
+| 8 | 128 / 0 | 100.0% | 0 | 21.57 | 96.6 / 210.4 / 474.6 | 107.4 / 281.1 / 486.3 |
+| 16 | 128 / 0 | 100.0% | 0 | 32.67 | 140.3 / 731.4 / 908.8 | 158.5 / 738.2 / 920.5 |
+| 32 | 128 / 0 | 100.0% | 0 | 54.07 | 184.7 / 355.7 / 461.3 | 230.0 / 375.2 / 493.5 |
+| 64 | 128 / 0 | 100.0% | 0 | 96.54 | 196.5 / 269.6 / 292.1 | 216.8 / 282.4 / 302.3 |
+| 128 | 128 / 0 | 100.0% | 0 | 131.19 | 370.0 / 662.7 / 668.7 | 407.7 / 726.1 / 729.3 |
+| 256 | 256 / 0 | 100.0% | 0 | 88.81 | 797.0 / 1770.5 / 1808.5 | 954.1 / 1782.8 / 1822.6 |
+| 512 | 512 / 0 | 100.0% | 0 | 102.71 | 1391.9 / 4587.7 / 4667.8 | 1457.8 / 4598.4 / 4675.5 |
 
 ### Sustained Churn (`steady-churn`)
 

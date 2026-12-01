@@ -365,3 +365,105 @@ func (c *ClusterOps) TriggerRegistryGC(ctx context.Context, benchNamespace strin
 	}
 	return nil
 }
+
+// WaitForPoolReplenished waits until all Sandbox CRs in ResourceNamespace have
+// converged to 0, SandboxPool committed resources return to 0 with all desired
+// Fastlets ready/idle, and every firecracker-runtime OverlayBD warm pool has
+// replenished to PoolLow, followed by a brief settle window for async cleanSlot
+// recycling. Returns an error only if timeout expires or ctx is cancelled.
+func (c *ClusterOps) WaitForPoolReplenished(ctx context.Context, timeout time.Duration) error {
+	if c.clients == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	const (
+		pollInterval = 1 * time.Second
+		settleWindow = 3 * time.Second
+	)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastReason string
+	for {
+		ready, reason := c.checkPoolReplenished(waitCtx)
+		if ready {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(settleWindow):
+				return nil
+			}
+		}
+		lastReason = reason
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out waiting for pool replenishment (%s): %w", lastReason, waitCtx.Err())
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (c *ClusterOps) checkPoolReplenished(ctx context.Context) (bool, string) {
+	// 1. Ensure 0 residual Sandbox CRs in resourceNamespace.
+	if c.clients.DynamicClient != nil {
+		sbxList, err := c.clients.DynamicClient.Resource(SandboxGVRV1Alpha2).Namespace(c.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{})
+		if err != nil && apierrors.IsNotFound(err) {
+			sbxList, err = c.clients.DynamicClient.Resource(SandboxGVRV1Alpha1).Namespace(c.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{})
+		}
+		if err != nil {
+			return false, fmt.Sprintf("list Sandbox CRs: %v", err)
+		}
+		if len(sbxList.Items) > 0 {
+			return false, fmt.Sprintf("%d residual Sandbox CR(s) still draining", len(sbxList.Items))
+		}
+
+		// 2. Check SandboxPool committed resources and idle fastlets when accessible.
+		poolList, pErr := c.clients.DynamicClient.Resource(SandboxPoolGVRV1Alpha2).Namespace(c.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{})
+		if pErr == nil {
+			for i := range poolList.Items {
+				status, _ := poolList.Items[i].Object["status"].(map[string]any)
+				if status == nil {
+					continue
+				}
+				if resources, ok := status["resources"].(map[string]any); ok {
+					if committed, ok := resources["committed"].(map[string]any); ok {
+						if cpu, _ := committed["cpu"].(string); cpu != "" && cpu != "0" {
+							return false, fmt.Sprintf("SandboxPool %s still has committed cpu=%s", poolList.Items[i].GetName(), cpu)
+						}
+						if mem, _ := committed["memory"].(string); mem != "" && mem != "0" {
+							return false, fmt.Sprintf("SandboxPool %s still has committed memory=%s", poolList.Items[i].GetName(), mem)
+						}
+					}
+				}
+				if fastlets, ok := status["fastlets"].(map[string]any); ok {
+					desired, _ := fastlets["desired"].(int64)
+					ready, _ := fastlets["ready"].(int64)
+					idle, _ := fastlets["idle"].(int64)
+					if desired > 0 && (ready < desired || idle < desired) {
+						return false, fmt.Sprintf("SandboxPool %s fastlets desired=%d ready=%d idle=%d", poolList.Items[i].GetName(), desired, ready, idle)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Ensure OverlayBD /v1/pool warm pool is replenished on all runtime pods.
+	if c.cfg.PoolLow > 0 && c.clients.Clientset != nil && c.clients.Execer != nil {
+		pods, err := listFirecrackerRuntimePods(ctx, c.clients.Clientset, c.cfg.SystemNamespace, c.cfg.ResourceNamespace)
+		if err == nil {
+			for i := range pods {
+				st, qErr := c.obd.QueryPoolStatus(ctx, &pods[i])
+				if qErr != nil || st == nil {
+					continue
+				}
+				if st.Idle < c.cfg.PoolLow {
+					return false, fmt.Sprintf("node %s overlaybd pool idle=%d < poolLow=%d", pods[i].Spec.NodeName, st.Idle, c.cfg.PoolLow)
+				}
+			}
+		}
+	}
+
+	return true, ""
+}

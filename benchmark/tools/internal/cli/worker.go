@@ -692,6 +692,9 @@ func buildClusterBenchHooks(
 		SoakNodeMemoryMiB:    detectSoakNodeMemoryMiB(ctx, clients),
 		SoakNodeMemorySource: "k8s_node_allocatable",
 		RequireNodeMemory:    true,
+		WaitForPoolReplenished: func(rCtx context.Context) error {
+			return ops.WaitForPoolReplenished(rCtx, 120*time.Second)
+		},
 	}
 	return hooks
 }

@@ -27,7 +27,7 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	reg := NewRegistry()
 
 	var lifecycleOpts []SuiteOption
-	if hooks.CacheEvictor != nil || hooks.NodeIsolator != nil || hooks.NodeResolver != nil || hooks.MetricsSnapshotter != nil || hooks.TemplateID != "" {
+	if hooks.CacheEvictor != nil || hooks.NodeIsolator != nil || hooks.NodeResolver != nil || hooks.MetricsSnapshotter != nil || hooks.WaitForPoolReplenished != nil || hooks.TemplateID != "" {
 		lifecycleOpts = append(lifecycleOpts, WithSuiteHooks(hooks))
 	}
 	reg.MustRegister(NewScheduleBurstSuite(lifecycleOpts...))
