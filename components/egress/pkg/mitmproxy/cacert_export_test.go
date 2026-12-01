@@ -84,7 +84,7 @@ func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, cert, 0o600))
 
 	var installedCA []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(path string) error {
+	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
 		exported, err := os.ReadFile(dst)
 		if err != nil {
 			return err
@@ -93,8 +93,8 @@ func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
 		if err := os.WriteFile(dst, []byte("workload replacement CA"), 0o644); err != nil {
 			return err
 		}
-		installedCA, err = os.ReadFile(path)
-		return err
+		installedCA = snapshot
+		return nil
 	}))
 	require.Equal(t, cert, installedCA, "shared export changes must not affect upstream trust")
 }
@@ -113,7 +113,7 @@ func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
 				require.NoError(t, os.Symlink(exportDir, confDir))
 			}
 			var installed bool
-			err := exportRootCA(confDir, "", exportDir, func(string) error {
+			err := exportRootCA(confDir, "", exportDir, func([]byte) error {
 				installed = true
 				return nil
 			})
@@ -121,4 +121,99 @@ func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
 			require.False(t, installed, "an invalid source must not reach the trust installer")
 		})
 	}
+}
+
+func TestExportRootCARejectsSharedSelectionOfPrivateSource(t *testing.T) {
+	for _, alias := range []string{"shared-file", "shared-directory-alias", "shared-parent-escape", "shared-directory-chain"} {
+		t.Run(alias, func(t *testing.T) {
+			root := t.TempDir()
+			privateDir := filepath.Join(root, "private")
+			exportDir := filepath.Join(root, "shared")
+			require.NoError(t, os.Mkdir(privateDir, 0o700))
+			require.NoError(t, os.Mkdir(exportDir, 0o755))
+			privateSource := filepath.Join(privateDir, mitmCACertName)
+			require.NoError(t, os.WriteFile(privateSource, []byte("private CA fixture"), 0o600))
+
+			confDir := filepath.Join(exportDir, "source")
+			if alias == "shared-parent-escape" || alias == "shared-directory-chain" {
+				require.NoError(t, os.Symlink(privateDir, confDir))
+				if alias == "shared-directory-chain" {
+					configured := filepath.Join(root, "configured")
+					require.NoError(t, os.Symlink(confDir, configured))
+					confDir = configured
+				}
+			} else {
+				require.NoError(t, os.Mkdir(confDir, 0o755))
+				require.NoError(t, os.Symlink(privateSource, filepath.Join(confDir, mitmCACertName)))
+				if alias == "shared-directory-alias" {
+					configured := filepath.Join(root, "configured")
+					require.NoError(t, os.Symlink(confDir, configured))
+					confDir = configured
+				}
+			}
+
+			var installed bool
+			err := exportRootCA(confDir, "", exportDir, func([]byte) error {
+				installed = true
+				return nil
+			})
+			require.ErrorContains(t, err, "shared CA source")
+			require.False(t, installed, "a shared selector must not reach the trust installer")
+			_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
+			require.ErrorIs(t, err, os.ErrNotExist, "a rejected source must not be exported")
+		})
+	}
+}
+
+func TestExportRootCASnapshotSurvivesPrivateRotation(t *testing.T) {
+	root := t.TempDir()
+	confDir := filepath.Join(root, "private")
+	exportDir := filepath.Join(root, "shared")
+	require.NoError(t, os.Mkdir(confDir, 0o700))
+	src := filepath.Join(confDir, mitmCACertName)
+	before := []byte("original private CA fixture")
+	after := []byte("rotated private CA fixture")
+	require.NoError(t, os.WriteFile(src, before, 0o600))
+
+	var installedCA []byte
+	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+		next := filepath.Join(confDir, "next-ca.pem")
+		if err := os.WriteFile(next, after, 0o600); err != nil {
+			return err
+		}
+		if err := os.Rename(next, src); err != nil {
+			return err
+		}
+		installedCA = snapshot
+		return nil
+	}))
+	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
+	require.NoError(t, err)
+	require.Equal(t, before, exported)
+	require.Equal(t, before, installedCA, "rotation must not change the captured trust input")
+	current, err := os.ReadFile(src)
+	require.NoError(t, err)
+	require.Equal(t, after, current, "the private CA was atomically rotated during installation")
+}
+
+func TestExportRootCAAllowsPrivateProjectedCertificate(t *testing.T) {
+	root := t.TempDir()
+	confDir := filepath.Join(root, "private")
+	exportDir := filepath.Join(root, "shared")
+	versionDir := filepath.Join(confDir, "..20261201")
+	require.NoError(t, os.MkdirAll(versionDir, 0o700))
+	cert := []byte("private projected CA fixture")
+	require.NoError(t, os.WriteFile(filepath.Join(versionDir, mitmCACertName), cert, 0o600))
+	require.NoError(t, os.Symlink(filepath.Base(versionDir), filepath.Join(confDir, "..data")))
+	require.NoError(t, os.Symlink(filepath.Join("..data", mitmCACertName), filepath.Join(confDir, mitmCACertName)))
+
+	var installedCA []byte
+	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+		installedCA = snapshot
+		return nil
+	}))
+	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
+	require.NoError(t, err)
+	require.Equal(t, cert, exported)
+	require.Equal(t, cert, installedCA)
 }
