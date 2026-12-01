@@ -143,19 +143,26 @@ func TestInitFallbackSandboxHostLocal(t *testing.T) {
 
 	t.Run("disable flag and env switches skip probe", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			disableFallback bool
-			sdkDisabled     string
-			metricsExporter string
-			endpoint        string
+			name               string
+			disableFallback    bool
+			disableDNSFallback bool
+			hostIP             string
+			sdkDisabled        string
+			metricsExporter    string
+			endpoint           string
+			wantEnabled        bool
+			wantFallbackHost   string
 		}{
 			{name: "DisableEndpointFallback", disableFallback: true},
+			{name: "DisableDNSFallback without HOST_IP", disableDNSFallback: true},
+			{name: "DisableDNSFallback keeps HOST_IP", disableDNSFallback: true, hostIP: "192.0.2.10", wantEnabled: true, wantFallbackHost: "192.0.2.10"},
 			{name: "OTEL_SDK_DISABLED", sdkDisabled: "true"},
 			{name: "OTEL_METRICS_EXPORTER=none", metricsExporter: "none"},
-			{name: "explicit endpoint", endpoint: "http://127.0.0.1:4318"},
+			{name: "explicit endpoint", endpoint: "http://127.0.0.1:4318", wantEnabled: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				clearEnv(t)
+				t.Setenv(envHostIP, tc.hostIP)
 				t.Setenv(envSDKDisabled, tc.sdkDisabled)
 				t.Setenv(envMetricsExporter, tc.metricsExporter)
 				t.Setenv(envOTLPEndpoint, tc.endpoint)
@@ -167,16 +174,13 @@ func TestInitFallbackSandboxHostLocal(t *testing.T) {
 
 				enabled, fallbackHost, _ := resolveMetricsTarget(context.Background(), Config{
 					DisableEndpointFallback: tc.disableFallback,
+					DisableDNSFallback:      tc.disableDNSFallback,
 				})
 				if probeCalls.Load() != 0 {
 					t.Fatalf("expected 0 probe calls, got %d", probeCalls.Load())
 				}
-				if tc.endpoint != "" {
-					if !enabled || fallbackHost != "" {
-						t.Fatalf("explicit endpoint resolved to (%v, %q), want (true, \"\")", enabled, fallbackHost)
-					}
-				} else if enabled {
-					t.Fatal("expected metrics to stay disabled")
+				if enabled != tc.wantEnabled || fallbackHost != tc.wantFallbackHost {
+					t.Fatalf("resolveMetricsTarget = (%v, %q), want (%v, %q)", enabled, fallbackHost, tc.wantEnabled, tc.wantFallbackHost)
 				}
 			})
 		}

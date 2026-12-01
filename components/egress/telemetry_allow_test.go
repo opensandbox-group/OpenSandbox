@@ -69,17 +69,11 @@ func TestTelemetryAllowRulesFallbackNodeIP(t *testing.T) {
 	require.Equal(t, policy.ActionAllow, merged.Evaluate("sandbox.host.local."), "HOST_IP fallback must also allow sandbox.host.local DNS lookups")
 }
 
-func TestTelemetryAllowRulesFallbackSandboxHostLocal(t *testing.T) {
-	prev := otlpFallbackHostPort
-	otlpFallbackHostPort = func() (string, string, bool) {
-		return "sandbox.host.local", "4318", true
-	}
-	t.Cleanup(func() { otlpFallbackHostPort = prev })
-
+func TestTelemetryAllowRulesExplicitSandboxHostLocal(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "")
 	t.Setenv("OTEL_METRICS_EXPORTER", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
-	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
 	t.Setenv("HOST_IP", "")
 
 	rules := telemetryAllowRules()
@@ -94,12 +88,16 @@ func TestTelemetryAllowRulesFallbackSandboxHostLocal(t *testing.T) {
 	require.Empty(t, allowV4)
 	require.Empty(t, allowV6)
 
+	// Without HOST_IP and without an explicit endpoint, egress does not auto-allow sandbox.host.local.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	require.Nil(t, telemetryAllowRules())
+
 	// Configured-but-invalid endpoint must still skip fallback.
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://")
 	require.Nil(t, telemetryAllowRules())
 
-	// Standard disable switches must suppress fallback auto-allow.
-	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	// Standard disable switches must suppress explicit sandbox.host.local auto-allow.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
 	t.Setenv("OTEL_SDK_DISABLED", "true")
 	require.Nil(t, telemetryAllowRules())
 }

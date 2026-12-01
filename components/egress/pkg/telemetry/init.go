@@ -42,6 +42,7 @@ func InitWithDialControl(ctx context.Context, dialControl func(network, address 
 		ServiceName:        serviceName + "-" + version.Version,
 		ResourceAttributes: attrs,
 		RegisterMetrics:    registerEgressMetrics,
+		DisableDNSFallback: true,
 		DialControl:        dialControl,
 	})
 }
