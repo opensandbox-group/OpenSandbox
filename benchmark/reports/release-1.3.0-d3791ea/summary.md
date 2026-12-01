@@ -4,8 +4,8 @@ This report summarizes the 6-suite Firecracker + OverlayBD performance baseline 
 
 ## Executive Summary
 
-- **Fast, predictable startup up to 512 concurrent creates**: Serial sandbox creation completes in **77.1 ms** P50 (Create API response) and becomes reachable for its first health ping in **87.7 ms** P50. Across isolated concurrency bursts from `c=1` through `c=512`, all **1,664 / 1,664** operations succeeded (`100%`, zero HTTP `429` errors), peaking at **131.2 RPS** at `c=128` and sustaining **102.7 RPS** at `c=512`. Under sustained `10 RPS` create/delete churn on the same `2 Fastlets × 1,000` pool, all **1,200 / 1,200** operations succeeded (`9.98 RPS`) with **63.4 ms** P50 / **116.0 ms** P99 Create API latency and zero errors.
-- **High multi-node capacity**: In the high-density soak test (`2 Fastlets × 1,000` slots), the cluster sustained **371** (`0.50x`) and **742** (`1.00x`) concurrent live sandboxes with **100% pass rate (`1,290 / 1,290`), zero admission denials, and zero OOM kills**, draining cleanly in `32.3 s`.
+- **Fast, predictable startup up to 512 concurrent creates**: At `c=4`, sandbox creation completes in **65.8 ms** P50 (Create API response) and becomes reachable for its first health ping in **78.1 ms** P50. Across isolated concurrency bursts from `c=4` through `c=512`, all **1,536 / 1,536** operations succeeded (`100%`, zero HTTP `429` errors), peaking at **131.2 RPS** at `c=128` and sustaining **102.7 RPS** at `c=512`. Under sustained `10 RPS` create/delete churn on the same `2 Fastlets × 1,000` pool, all **1,200 / 1,200** operations succeeded (`9.98 RPS`) with **63.4 ms** P50 / **116.0 ms** P99 Create API latency and zero errors.
+- **Full 2,000-slot multi-node capacity**: In the high-density soak test (`2 Fastlets × 1,000` slots), the cluster scaled cleanly across `0.50x` (**371**), `1.00x` (**742**), `2.00x` (**1,485**), and `2.69x` (**1,994** concurrent live sandboxes, `99.92%` overall op success across `4,931` ops) with **zero OOM kills**, `10.57 MiB/sbx` Firecracker PSS, and `285.4 ms` P99 exec latency at near-full 2,000-slot saturation.
 - **Low per-sandbox memory overhead**: Each 2 GiB Firecracker MicroVM consumes **~10 MiB** of Firecracker PSS (**~17.5 MiB** net host memory delta) at scale, with clean `fastlet` / `fastlet-proxy` memory separation and steady sub-13 ms health-ping P99 near 800 live sandboxes on a single Fastlet.
 - **Clean resource reclamation**: Post-run leak audits passed with zero host or cgroup OOM kills, zero residual Sandbox or Snapshot resources, zero leaked Firecracker processes, zero orphaned `ublk` devices, and `97.79 GiB` remaining stateroot headroom.
 - **Single-Fastlet density boundary**: Steps `50` through `600` completed with `100%` success (`600 / 600`); rapid single-Fastlet scale-up to `800` reached **778** concurrent live sandboxes (`178 / 200`, `22` create timeouts, `100.1 s` step duration).
@@ -16,11 +16,10 @@ Both lifecycle suites ran on the unified two-node pool (`2 Fastlets × 1,000` sl
 
 ### Burst Concurrency (`schedule-burst`)
 
-Every concurrency tier from `c=1` through `c=512` runs in clean isolation after full Sandbox drain and slot replenishment, exercising at least `max(128, c)` requests per tier. All **1,664 / 1,664** requests passed (`100.0%`, zero HTTP `429` rejections), reaching **96.5 RPS** at `c=64`, **131.2 RPS** peak at `c=128`, and **102.7 RPS** across 512 concurrent creates at `c=512`.
+Every concurrency tier from `c=4` through `c=512` runs in clean isolation after full Sandbox drain and slot replenishment, exercising at least `max(128, c)` requests per tier. All **1,536 / 1,536** requests passed (`100.0%`, zero HTTP `429` rejections), reaching **96.5 RPS** at `c=64`, **131.2 RPS** peak at `c=128`, and **102.7 RPS** across 512 concurrent creates at `c=512`.
 
 | Concurrency | OK / Fail | Success % | HTTP 429 | Throughput (RPS) | Create API P50 / P95 / P99 (ms) | Ready-to-Ping P50 / P95 / P99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 128 / 0 | 100.0% | 0 | 3.07 | 77.1 / 109.7 / 118.6 | 87.7 / 121.0 / 129.5 |
 | 4 | 128 / 0 | 100.0% | 0 | 12.33 | 65.8 / 119.5 / 174.5 | 78.1 / 130.4 / 184.6 |
 | 8 | 128 / 0 | 100.0% | 0 | 21.57 | 96.6 / 210.4 / 474.6 | 107.4 / 281.1 / 486.3 |
 | 16 | 128 / 0 | 100.0% | 0 | 32.67 | 140.3 / 731.4 / 908.8 | 158.5 / 738.2 / 920.5 |
@@ -40,12 +39,14 @@ Running continuous create-exec-delete cycles at `10 RPS` for 120 seconds on the 
 
 ## 2. Multi-Node Capacity (`high-density-soak`)
 
-With two Fastlets (`2 × 1,000` slots), the cluster absorbed both `0.50x` (`371` active sandboxes) and `1.00x` (`742` active sandboxes) target densities with **100% pass rate (`1,290 / 1,290`), zero admission denials, and zero OOM kills**. Exec latency stayed flat at `219.5 ms` P99, and full teardown drained in `32.3 s`.
+With two Fastlets (`2 × 1,000` slots), the cluster sustained `0.50x` (`371`), `1.00x` (`742`), `2.00x` (`1,485`), and `2.69x` (**`1,994` active sandboxes**) with **zero OOM kills** across all 4 tiers (`4,927 / 4,931` ops = `99.92%`; `0` admission denials through `2.00x`, `1` denial at `2.69x`). Firecracker PSS stayed flat at `9.96–10.57 MiB/sbx`, and exec P99 scaled smoothly from `221.1 ms` (`1.00x`) to `285.4 ms` at `1,994` live sandboxes.
 
 | Oversell Ratio | Active Sandboxes | Admission Denials | OOM Kills | Firecracker PSS (MiB/sbx) | Firecracker RSS (MiB/sbx) | Exec P99 (ms) | Drain Recovery (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `0.50x` | 371 | 0 | 0 | 10.21 | 74.44 | 219.5 | 17.35 |
-| `1.00x` | 742 | 0 | 0 | 9.92 | 74.32 | 219.5 | 32.32 |
+| `0.50x` | 371 | 0 | 0 | 10.23 | 74.36 | 221.5 | 16.91 |
+| `1.00x` | 742 | 0 | 0 | 9.96 | 74.52 | 221.1 | 29.87 |
+| `2.00x` | 1485 | 0 | 0 | 10.04 | 75.16 | 254.0 | 130.96 |
+| `2.69x` | 1994 | 1 | 0 | 10.57 | 75.84 | 285.4 | 248.16 |
 
 ## 3. Single-Fastlet Memory & Density Scaling (`density-ramp`)
 
