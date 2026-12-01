@@ -32,20 +32,23 @@ docker login "${REGISTRY}"
 
 ### Base image `--build-arg`
 
-Defaults: `python:3.12-slim`, `node:22-alpine`, `nginx:1.27-alpine`. Mirror to private registry if needed:
+Defaults: `python:3.12-slim`, `node:22-slim`, `nginxinc/nginx-unprivileged:1.27` (glibc Debian bases). Mirror to private registry if needed:
 
 ```bash
 export BASE=YOUR_REGISTRY.example.com/mirror
 export PYTHON_IMAGE="${BASE}/python:3.12-slim"
-export NODE_IMAGE="${BASE}/node:22-alpine"
-export NGINX_IMAGE="${BASE}/nginx:1.27-alpine"
+export NODE_IMAGE="${BASE}/node:22-slim"
+export NGINX_IMAGE="${BASE}/nginx-unprivileged:1.27"
 ```
+
+The BFF image also accepts `--build-arg APT_MIRROR=<host>` (e.g. `mirrors.aliyun.com`) to switch its apt step to a Debian mirror; empty keeps `deb.debian.org`.
 
 **BFF**
 
 ```bash
 docker buildx build --platform "${PLATFORM}" \
   --build-arg PYTHON_IMAGE="${PYTHON_IMAGE:-python:3.12-slim}" \
+  --build-arg APT_MIRROR="${APT_MIRROR:-}" \
   -t "${REGISTRY}/opensandbox-console-bff:${TAG}" \
   -f console/bff/Dockerfile \
   --push \
@@ -56,8 +59,8 @@ docker buildx build --platform "${PLATFORM}" \
 
 ```bash
 docker buildx build --platform "${PLATFORM}" \
-  --build-arg NODE_IMAGE="${NODE_IMAGE:-node:22-alpine}" \
-  --build-arg NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}" \
+  --build-arg NODE_IMAGE="${NODE_IMAGE:-node:22-slim}" \
+  --build-arg NGINX_IMAGE="${NGINX_IMAGE:-nginxinc/nginx-unprivileged:1.27}" \
   -t "${REGISTRY}/opensandbox-console-web:${TAG}" \
   -f console/web/Dockerfile \
   --push \
