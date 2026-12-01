@@ -72,3 +72,53 @@ func TestPurgeStaleExportedCAFrom_LeavesUnrelatedFiles(t *testing.T) {
 	_, err = os.Stat(other)
 	require.NoError(t, err)
 }
+
+func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
+	root := t.TempDir()
+	confDir := filepath.Join(root, "private")
+	exportDir := filepath.Join(root, "shared")
+	src := filepath.Join(confDir, mitmCACertName)
+	dst := filepath.Join(exportDir, mitmCACertName)
+	cert := []byte("sidecar CA fixture")
+	require.NoError(t, os.Mkdir(confDir, 0o700))
+	require.NoError(t, os.WriteFile(src, cert, 0o600))
+
+	var installedCA []byte
+	require.NoError(t, exportRootCA(confDir, "", exportDir, func(path string) error {
+		exported, err := os.ReadFile(dst)
+		if err != nil {
+			return err
+		}
+		require.Equal(t, cert, exported, "the workload still receives the public CA")
+		if err := os.WriteFile(dst, []byte("workload replacement CA"), 0o644); err != nil {
+			return err
+		}
+		installedCA, err = os.ReadFile(path)
+		return err
+	}))
+	require.Equal(t, cert, installedCA, "shared export changes must not affect upstream trust")
+}
+
+func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
+	for _, alias := range []string{"direct", "symlink"} {
+		t.Run(alias, func(t *testing.T) {
+			root := t.TempDir()
+			exportDir := filepath.Join(root, "shared")
+			require.NoError(t, os.Mkdir(exportDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(exportDir, mitmCACertName), []byte("CA fixture"), 0o644))
+
+			confDir := exportDir
+			if alias == "symlink" {
+				confDir = filepath.Join(root, "configured")
+				require.NoError(t, os.Symlink(exportDir, confDir))
+			}
+			var installed bool
+			err := exportRootCA(confDir, "", exportDir, func(string) error {
+				installed = true
+				return nil
+			})
+			require.ErrorContains(t, err, "shared CA source")
+			require.False(t, installed, "an invalid source must not reach the trust installer")
+		})
+	}
+}

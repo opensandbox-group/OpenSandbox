@@ -84,11 +84,12 @@ func purgeStaleExportedCAFrom(rootDir string) {
 }
 
 func SyncRootCA(confDirEnv, home string) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir)
+	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, installMitmCAInSystemTrust)
 }
 
-// Sidecar-only: also install the exported CA in egress system trust for upstream validation.
-func exportRootCA(confDirEnv, home, rootDir string) error {
+// exportRootCA is the sidecar-only CA export path. Upstream TLS trust must
+// consume the private source, never the workload-facing export.
+func exportRootCA(confDirEnv, home, rootDir string, installTrust func(string) error) error {
 	src, err := waitMitmCACertPath(confDirEnv, home)
 	if err != nil {
 		return err
@@ -96,16 +97,40 @@ func exportRootCA(confDirEnv, home, rootDir string) error {
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", rootDir, err)
 	}
+	src, err = resolveCAPath(src)
+	if err != nil {
+		return fmt.Errorf("resolve mitm CA source: %w", err)
+	}
+	exportRoot, err := resolveCAPath(rootDir)
+	if err != nil {
+		return fmt.Errorf("resolve shared CA export directory: %w", err)
+	}
+	rel, err := filepath.Rel(exportRoot, src)
+	if err != nil {
+		return fmt.Errorf("compare mitm CA source with shared export directory: %w", err)
+	}
+	if filepath.IsLocal(rel) {
+		return fmt.Errorf("refusing to install shared CA source into system trust")
+	}
+
 	dst := filepath.Join(rootDir, mitmCACertName)
 	if err := copyFile(src, dst, 0o644); err != nil {
 		return fmt.Errorf("copy mitm CA to %s: %w", dst, err)
 	}
 	log.Infof("[mitmproxy] copied root CA to %s", dst)
 
-	if err := installMitmCAInSystemTrust(dst); err != nil {
+	if err := installTrust(src); err != nil {
 		return fmt.Errorf("install mitm CA into system trust store: %w", err)
 	}
 	return nil
+}
+
+func resolveCAPath(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(absolute)
 }
 
 func installMitmCAInSystemTrust(pemPath string) error {
