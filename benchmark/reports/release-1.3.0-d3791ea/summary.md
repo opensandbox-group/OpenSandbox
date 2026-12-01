@@ -4,23 +4,11 @@ This report summarizes the 6-suite Firecracker + OverlayBD performance baseline 
 
 ## Executive Summary
 
-- **Fast, predictable startup**: Serial sandbox creation completes in **63.2 ms** P50 (`t_api_ack`) and reaches first `/ping` in **74.5 ms** P50. Under sustained `10 RPS` create/delete churn (`steady-churn`), all **1,200 / 1,200** operations succeeded with **45.6 ms** P50 / **87.3 ms** P99 `t_api_ack` and zero errors.
-- **Major reliability jump over `rc.4`**: Resolving the network slot replenishment race (`fast-sandbox#289`) lifted `steady-churn` from `35.6%` (`2.58 RPS`) to **100% (`9.98 RPS`)** and pushed multi-node `high-density-soak` at `1.00x` oversubscription from `413` to **742 concurrent sandboxes with zero admission denials and zero OOMs** (`1,290 / 1,290` PASS).
+- **Fast, predictable startup**: Serial sandbox creation completes in **63.2 ms** P50 (`t_api_ack`) and reaches first `/ping` in **74.5 ms** P50. Under sustained `10 RPS` create/delete churn (`steady-churn`), all **1,200 / 1,200** operations succeeded (`9.98 RPS`) with **45.6 ms** P50 / **87.3 ms** P99 `t_api_ack` and zero errors.
+- **High multi-node capacity**: In `high-density-soak` (`2 Fastlets × 400` slots), the cluster sustained **371** (`0.50x`) and **742** (`1.00x`) concurrent live sandboxes with **100% pass rate (`1,290 / 1,290`), zero admission denials, and zero OOM kills**, draining cleanly in `21.9 s`.
 - **Low per-sandbox memory overhead**: Each 2 GiB Firecracker MicroVM consumes **~10 MiB** of Firecracker PSS (**~18 MiB** net host `MemAvailable` delta) at scale, with clean `fastlet` / `fastlet-proxy` memory separation and steady sub-12 ms `/ping` P99 even near 800 live sandboxes on a single Fastlet.
 - **Clean resource reclamation**: All 6 suites finished with zero host or cgroup OOM kills, zero residual Sandbox/Snapshot CRs, zero leaked Firecracker processes, and zero orphaned `ublk` devices (`leak_audit: PASS`).
-- **Known trade-off to watch**: Single-worker network slot replenishment eliminates burst-churn races, but slows rapid single-Fastlet scale-up above 600 live sandboxes (`density-ramp` step `800` took `81.3 s` with `6 / 200` create timeouts, peaking at `794` live sandboxes).
-
-## Comparison with `release-1.3.0-rc.4`
-
-Compared against the [`release-1.3.0-rc.4` baseline](../release-1.3.0-rc.4-8d26739/summary.md) on the same cluster and OverlayBD configuration, `release-1.3.0` delivers substantially higher sustained throughput, tighter burst tail latency, and much cleaner teardown recovery.
-
-| Suite / Metric | `release-1.3.0-rc.4` (`8d26739`) | `release-1.3.0` (`d3791ea`) | Change |
-|---|---:|---:|---|
-| `steady-churn` (`10 RPS × 120 s`) | `427 / 1200` (`35.6%`, `2.58 RPS`) | **`1200 / 1200` (`100%`, `9.98 RPS`)** | **+287.7% throughput** (`#289` resolved) |
-| `high-density-soak` (`0.50x` / `1.00x` live) | `371 / 413` (`329` denials, `61.0 s` drain) | **`371 / 742` (`0` denials, `0` OOM, `21.9 s` drain)** | **+79.7% peak live, -64.0% drain time** |
-| `schedule-burst` `t_api_ack` P50 / P95 / P99 | `74.4 / 278.0 / 370.3 ms` (`c=32`: `59.4%`) | **`66.4 / 139.9 / 159.5 ms`** (`c=1..16`: `100%`, `c=32`: `92.2%`) | **-49.7% P95, -56.9% P99** |
-| Single-Fastlet `density-ramp` (`50 → 800`) | `800` live (`960 / 960`, `/ping` P99 `4.24 ms`) | **`794` live (`954 / 960` PASS, `/ping` P99 `11.65 ms`)** | `50..600` 100% PASS; `800` step slower (`81.3 s`, 6 timeouts) |
-| `noisy-neighbor` P99 degradation ratio | `0.908×` (`9` co-located victims, `0%` fail) | **`0.923×`** (`9` co-located victims, `0%` fail) | Stable isolation |
+- **Single-Fastlet density boundary**: Steps `50` through `600` completed with `100%` success (`600 / 600`); rapid single-Fastlet scale-up to `800` reached **794** concurrent live sandboxes (`194 / 200`, `6` create timeouts, `81.3 s` step duration).
 
 ## 1. Lifecycle Performance (`schedule-burst` & `steady-churn`)
 
