@@ -14,7 +14,30 @@
 
 package telemetry
 
-import "testing"
+import (
+	"context"
+	"net"
+	"sync/atomic"
+	"syscall"
+	"testing"
+)
+
+func stubFallbackProbe(t *testing.T, fn func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool) {
+	t.Helper()
+	prev := probeFallbackEndpoint
+	resetFallbackProbeCache()
+	probeFallbackEndpoint = fn
+	t.Cleanup(func() {
+		probeFallbackEndpoint = prev
+		resetFallbackProbeCache()
+	})
+}
+
+func resetFallbackProbeCache() {
+	fallbackProbeMu.Lock()
+	clear(fallbackProbeCache)
+	fallbackProbeMu.Unlock()
+}
 
 func TestParseOTLPEndpoint(t *testing.T) {
 	cases := []struct {
@@ -106,16 +129,108 @@ func TestOTLPEndpointEnvSet(t *testing.T) {
 func TestOTLPEndpointFallbackHostPort(t *testing.T) {
 	t.Setenv(envOTLPMetricsProtocol, "")
 	t.Setenv(envOTLPProtocol, "")
+
+	var probeCalls atomic.Int32
+	stubFallbackProbe(t, func(_ context.Context, host, port string, _ func(string, string, syscall.RawConn) error) bool {
+		probeCalls.Add(1)
+		return host == defaultFallbackHost && port == otlpHTTPPort
+	})
+
 	t.Setenv(envHostIP, "10.0.0.9")
 	host, port, ok := OTLPEndpointFallbackHostPort()
 	if !ok || host != "10.0.0.9" || port != otlpHTTPPort {
 		t.Fatalf("fallback from HOST_IP parsed as (%q, %q, %v)", host, port, ok)
 	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("HOST_IP fallback must not probe %s (got %d probes)", defaultFallbackHost, probeCalls.Load())
+	}
 
 	t.Setenv(envHostIP, "   ")
-	host, _, ok = OTLPEndpointFallbackHostPort()
-	if ok {
-		t.Fatalf("expected no fallback without a resolvable node IP, got %q", host)
+	host, port, ok = OTLPEndpointFallbackHostPort()
+	if !ok || host != defaultFallbackHost || port != otlpHTTPPort {
+		t.Fatalf("reachable DNS fallback = (%q, %q, %v), want (%q, %q, true)", host, port, ok, defaultFallbackHost, otlpHTTPPort)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 probe call, got %d", probeCalls.Load())
+	}
+
+	// Second call reuses the cached probe result for the same host:port.
+	host, port, ok = OTLPEndpointFallbackHostPort()
+	if !ok || host != defaultFallbackHost || port != otlpHTTPPort {
+		t.Fatalf("cached DNS fallback = (%q, %q, %v), want (%q, %q, true)", host, port, ok, defaultFallbackHost, otlpHTTPPort)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected cached probe result without extra dial, got %d probes", probeCalls.Load())
+	}
+
+	// gRPC uses port 4317 and probes independently of 4318; probe returns false here.
+	t.Setenv(envOTLPProtocol, otlpGRPCProtocol)
+	host, port, ok = OTLPEndpointFallbackHostPort()
+	if ok || host != "" || port != "" {
+		t.Fatalf("unreachable gRPC DNS fallback = (%q, %q, %v), want empty/false", host, port, ok)
+	}
+	if probeCalls.Load() != 2 {
+		t.Fatalf("expected separate probe for gRPC port, got %d probes", probeCalls.Load())
+	}
+}
+
+func TestOTLPEndpointFallbackProbeCanceledDoesNotCache(t *testing.T) {
+	t.Setenv(envOTLPMetricsProtocol, "")
+	t.Setenv(envOTLPProtocol, "")
+	t.Setenv(envHostIP, "")
+
+	var probeCalls atomic.Int32
+	stubFallbackProbe(t, func(_ context.Context, host, port string, _ func(string, string, syscall.RawConn) error) bool {
+		probeCalls.Add(1)
+		return host == defaultFallbackHost && port == otlpHTTPPort
+	})
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, ok := resolveFallbackHostPort(canceledCtx, nil); ok {
+		t.Fatal("expected canceled context to fail fallback probe")
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("pre-canceled context should not invoke probe, got %d", probeCalls.Load())
+	}
+
+	host, port, ok := resolveFallbackHostPort(context.Background(), nil)
+	if !ok || host != defaultFallbackHost || port != otlpHTTPPort {
+		t.Fatalf("subsequent live probe = (%q, %q, %v), want (%q, %q, true)", host, port, ok, defaultFallbackHost, otlpHTTPPort)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 live probe call, got %d", probeCalls.Load())
+	}
+}
+
+func TestDefaultProbeFallbackEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var controlled atomic.Int32
+	if !defaultProbeFallbackEndpoint(context.Background(), host, port, func(string, string, syscall.RawConn) error {
+		controlled.Add(1)
+		return nil
+	}) {
+		t.Fatal("expected listening local TCP endpoint to pass probe")
+	}
+	if controlled.Load() == 0 {
+		t.Fatal("expected dialControl to be invoked during probe")
+	}
+
+	_ = ln.Close()
+	if defaultProbeFallbackEndpoint(context.Background(), host, port, nil) {
+		t.Fatal("expected closed TCP port to fail probe")
+	}
+
+	if defaultProbeFallbackEndpoint(context.Background(), "nonexistent.sandbox.invalid", otlpHTTPPort, nil) {
+		t.Fatal("expected unresolvable DNS name to fail probe")
 	}
 }
 

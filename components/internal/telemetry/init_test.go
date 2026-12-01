@@ -60,6 +60,129 @@ func TestMetricsEnabledCanDisableEndpointFallback(t *testing.T) {
 	}
 }
 
+func TestInitFallbackSandboxHostLocal(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		for _, k := range []string{
+			envSDKDisabled, envMetricsExporter,
+			envOTLPMetricsEndpoint, envOTLPEndpoint,
+			envOTLPMetricsProtocol, envOTLPProtocol,
+			envHostIP,
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	t.Run("unreachable degrades to noop", func(t *testing.T) {
+		preserveTelemetryGlobals(t)
+		clearEnv(t)
+		var probeCalls atomic.Int32
+		stubFallbackProbe(t, func(_ context.Context, host, port string, _ func(string, string, syscall.RawConn) error) bool {
+			probeCalls.Add(1)
+			if host != defaultFallbackHost || port != otlpHTTPPort {
+				t.Errorf("probed (%q, %q), want (%q, %q)", host, port, defaultFallbackHost, otlpHTTPPort)
+			}
+			return false
+		})
+
+		shutdown, err := Init(context.Background(), Config{
+			ServiceName: "fallback-unreachable-test",
+			RegisterMetrics: func() error {
+				t.Error("unreachable fallback must not register metrics")
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Init returned error on unreachable fallback: %v", err)
+		}
+		defer func() { _ = shutdown(context.Background()) }()
+
+		if _, ok := otel.GetMeterProvider().(noop.MeterProvider); !ok || meterProvider.Load() != nil {
+			t.Fatal("unreachable fallback should keep noop MeterProvider")
+		}
+		if probeCalls.Load() != 1 {
+			t.Fatalf("expected 1 probe call, got %d", probeCalls.Load())
+		}
+	})
+
+	t.Run("reachable enables provider with single probe and dial control", func(t *testing.T) {
+		preserveTelemetryGlobals(t)
+		clearEnv(t)
+		t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "3600000")
+		var probeCalls atomic.Int32
+		var sawDialControl atomic.Bool
+		stubFallbackProbe(t, func(_ context.Context, host, port string, dialControl func(string, string, syscall.RawConn) error) bool {
+			probeCalls.Add(1)
+			sawDialControl.Store(dialControl != nil)
+			return host == defaultFallbackHost && port == otlpHTTPPort
+		})
+
+		shutdown, err := Init(context.Background(), Config{
+			ServiceName: "fallback-reachable-test",
+			DialControl: func(string, string, syscall.RawConn) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("Init returned error on reachable fallback: %v", err)
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = shutdown(ctx)
+		}()
+
+		if meterProvider.Load() == nil {
+			t.Fatal("reachable fallback should install active MeterProvider")
+		}
+		if probeCalls.Load() != 1 {
+			t.Fatalf("expected Init to probe once, got %d", probeCalls.Load())
+		}
+		if !sawDialControl.Load() {
+			t.Fatal("expected Init to pass DialControl into fallback probe")
+		}
+	})
+
+	t.Run("disable flag and env switches skip probe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			disableFallback bool
+			sdkDisabled     string
+			metricsExporter string
+			endpoint        string
+		}{
+			{name: "DisableEndpointFallback", disableFallback: true},
+			{name: "OTEL_SDK_DISABLED", sdkDisabled: "true"},
+			{name: "OTEL_METRICS_EXPORTER=none", metricsExporter: "none"},
+			{name: "explicit endpoint", endpoint: "http://127.0.0.1:4318"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv(envSDKDisabled, tc.sdkDisabled)
+				t.Setenv(envMetricsExporter, tc.metricsExporter)
+				t.Setenv(envOTLPEndpoint, tc.endpoint)
+				var probeCalls atomic.Int32
+				stubFallbackProbe(t, func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool {
+					probeCalls.Add(1)
+					return true
+				})
+
+				enabled, fallbackHost, _ := resolveMetricsTarget(context.Background(), Config{
+					DisableEndpointFallback: tc.disableFallback,
+				})
+				if probeCalls.Load() != 0 {
+					t.Fatalf("expected 0 probe calls, got %d", probeCalls.Load())
+				}
+				if tc.endpoint != "" {
+					if !enabled || fallbackHost != "" {
+						t.Fatalf("explicit endpoint resolved to (%v, %q), want (true, \"\")", enabled, fallbackHost)
+					}
+				} else if enabled {
+					t.Fatal("expected metrics to stay disabled")
+				}
+			})
+		}
+	})
+}
+
 func TestExplicitEndpointWinsWhenFallbackDisabled(t *testing.T) {
 	t.Setenv(envSDKDisabled, "")
 	t.Setenv(envMetricsExporter, "")
