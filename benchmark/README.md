@@ -6,7 +6,8 @@ Standalone benchmark harness (`opensandbox-bench`), reference profiles, and arch
 
 | Report | Scope | Highlights |
 |--------|-------|------------|
-| [`release-1.3.0-rc.4` ACK OverlayBD Baseline](./reports/release-1.3.0-rc.4-8d26739/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal ACK nodes (`report.json`, `plot.html`, `compare-rc3.html`) | `65.3 ms` P50 serial / `70.9 ms` P50 (`c=16`) create (`t_api_ack`), `800` live MicroVMs per Fastlet, `~10.2 MiB` Firecracker PSS (`~17.5 MiB` host `ΔMemAvail`) per 2 GiB sandbox |
+| [`release-1.3.0` ACK OverlayBD Baseline](./reports/release-1.3.0-d3791ea/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal ACK nodes (`report.json`, `plot.html`) | `63.2 ms` P50 serial / `114.8 ms` P50 (`c=32`, 100%) create (`t_api_ack`), `100%` `steady-churn` (`9.98 RPS`, `44.7 ms` P50), `626` live soak sandboxes (`9.93 MiB` FC PSS) |
+| [`release-1.3.0-rc.4` ACK OverlayBD Baseline](./reports/release-1.3.0-rc.4-8d26739/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal ACK nodes (`report.json`, `plot.html`) | `65.3 ms` P50 serial / `70.9 ms` P50 (`c=16`) create (`t_api_ack`), `800` live MicroVMs per Fastlet, `~10.2 MiB` Firecracker PSS (`~17.5 MiB` host `ΔMemAvail`) per 2 GiB sandbox |
 | [Firecracker Free-Page Reporting (FPR)](./FPR-report.md) | Native vs. OCI/OverlayBD memory reclamation (`virtio-balloon`), admission recovery, snapshots, and OOM boundaries | `93.7%–93.9%` idle PSS reduction after 3 GiB anonymous bursts; `43.5%–45.0%` after Maven heap bursts |
 | [Egress Credential-Bound Interception](./egress-credential-bound-interception-report.md) | Fast Sandbox `credential-bound` vs. `all` TLS interception mode | `54%–57%` lower egress CPU and `~75%` lower per-connection memory at 5% bound traffic |
 
