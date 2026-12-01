@@ -17,18 +17,22 @@ package telemetry
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func stubFallbackProbe(t *testing.T, fn func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool) {
 	t.Helper()
-	prev := probeFallbackEndpoint
+	prevProbe := probeFallbackEndpoint
+	prevNow := fallbackProbeNow
 	resetFallbackProbeCache()
 	probeFallbackEndpoint = fn
 	t.Cleanup(func() {
-		probeFallbackEndpoint = prev
+		probeFallbackEndpoint = prevProbe
+		fallbackProbeNow = prevNow
 		resetFallbackProbeCache()
 	})
 }
@@ -36,6 +40,7 @@ func stubFallbackProbe(t *testing.T, fn func(context.Context, string, string, fu
 func resetFallbackProbeCache() {
 	fallbackProbeMu.Lock()
 	clear(fallbackProbeCache)
+	clear(fallbackProbeInflight)
 	fallbackProbeMu.Unlock()
 }
 
@@ -187,19 +192,148 @@ func TestOTLPEndpointFallbackProbeCanceledDoesNotCache(t *testing.T) {
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, ok := resolveFallbackHostPort(canceledCtx, nil); ok {
+	if _, _, ok := resolveFallbackHostPort(canceledCtx, false, nil); ok {
 		t.Fatal("expected canceled context to fail fallback probe")
 	}
 	if probeCalls.Load() != 0 {
 		t.Fatalf("pre-canceled context should not invoke probe, got %d", probeCalls.Load())
 	}
 
-	host, port, ok := resolveFallbackHostPort(context.Background(), nil)
+	host, port, ok := resolveFallbackHostPort(context.Background(), false, nil)
 	if !ok || host != defaultFallbackHost || port != otlpHTTPPort {
 		t.Fatalf("subsequent live probe = (%q, %q, %v), want (%q, %q, true)", host, port, ok, defaultFallbackHost, otlpHTTPPort)
 	}
 	if probeCalls.Load() != 1 {
 		t.Fatalf("expected 1 live probe call, got %d", probeCalls.Load())
+	}
+}
+
+func TestOTLPEndpointNodeFallbackSkipsDNSProbe(t *testing.T) {
+	t.Setenv(envOTLPMetricsProtocol, "")
+	t.Setenv(envOTLPProtocol, "")
+
+	var probeCalls atomic.Int32
+	stubFallbackProbe(t, func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool {
+		probeCalls.Add(1)
+		return true
+	})
+
+	t.Setenv(envHostIP, "")
+	if host, port, ok := OTLPEndpointNodeFallbackHostPort(); ok || host != "" || port != "" {
+		t.Fatalf("node fallback without HOST_IP = (%q, %q, %v), want empty/false", host, port, ok)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("OTLPEndpointNodeFallbackHostPort must not probe DNS, got %d calls", probeCalls.Load())
+	}
+
+	t.Setenv(envHostIP, "10.0.0.12")
+	host, port, ok := OTLPEndpointNodeFallbackHostPort()
+	if !ok || host != "10.0.0.12" || port != otlpHTTPPort {
+		t.Fatalf("node fallback with HOST_IP = (%q, %q, %v), want (10.0.0.12, %s, true)", host, port, ok, otlpHTTPPort)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("OTLPEndpointNodeFallbackHostPort must not probe DNS, got %d calls", probeCalls.Load())
+	}
+}
+
+func TestOTLPEndpointFallbackSingleflight(t *testing.T) {
+	t.Setenv(envOTLPMetricsProtocol, "")
+	t.Setenv(envOTLPProtocol, "")
+	t.Setenv(envHostIP, "")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var probeCalls atomic.Int32
+	stubFallbackProbe(t, func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool {
+		if probeCalls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return true
+	})
+
+	const callers = 16
+	var wg sync.WaitGroup
+	results := make([]bool, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _, ok := resolveFallbackHostPort(context.Background(), false, nil)
+			results[idx] = ok
+		}(i)
+	}
+	<-started
+
+	// A waiter whose context cancels must unblock without poisoning the leader.
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	cancelWaiter()
+	if _, _, ok := resolveFallbackHostPort(waiterCtx, false, nil); ok {
+		t.Fatal("expected canceled waiter to return false")
+	}
+
+	close(release)
+	wg.Wait()
+
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 deduplicated probe call across %d concurrent callers, got %d", callers, probeCalls.Load())
+	}
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("caller %d got ok=false, want true", i)
+		}
+	}
+}
+
+func TestOTLPEndpointFallbackNegativeCacheExpires(t *testing.T) {
+	t.Setenv(envOTLPMetricsProtocol, "")
+	t.Setenv(envOTLPProtocol, "")
+	t.Setenv(envHostIP, "")
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var reachable atomic.Bool
+	var probeCalls atomic.Int32
+	stubFallbackProbe(t, func(context.Context, string, string, func(string, string, syscall.RawConn) error) bool {
+		probeCalls.Add(1)
+		return reachable.Load()
+	})
+	fallbackProbeNow = func() time.Time { return now }
+
+	// First probe fails and caches the negative result for fallbackNegativeCacheTTL.
+	if _, _, ok := OTLPEndpointFallbackHostPort(); ok {
+		t.Fatal("expected initial unreachable probe to return false")
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 probe call, got %d", probeCalls.Load())
+	}
+
+	// Within the negative TTL, the cached failure is returned without re-probing.
+	reachable.Store(true)
+	now = now.Add(fallbackNegativeCacheTTL - time.Second)
+	if _, _, ok := OTLPEndpointFallbackHostPort(); ok {
+		t.Fatal("expected cached negative result before TTL expiry")
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected cached negative result without extra probe, got %d", probeCalls.Load())
+	}
+
+	// Once the negative TTL expires, the next lookup re-probes and caches the success.
+	now = now.Add(2 * time.Second)
+	host, port, ok := OTLPEndpointFallbackHostPort()
+	if !ok || host != defaultFallbackHost || port != otlpHTTPPort {
+		t.Fatalf("re-probe after negative TTL = (%q, %q, %v), want (%q, %q, true)", host, port, ok, defaultFallbackHost, otlpHTTPPort)
+	}
+	if probeCalls.Load() != 2 {
+		t.Fatalf("expected 2 probe calls after negative TTL expiry, got %d", probeCalls.Load())
+	}
+
+	// Positive cache persists past fallbackNegativeCacheTTL.
+	now = now.Add(10 * fallbackNegativeCacheTTL)
+	if _, _, ok := OTLPEndpointFallbackHostPort(); !ok {
+		t.Fatal("expected positive fallback cache to persist")
+	}
+	if probeCalls.Load() != 2 {
+		t.Fatalf("expected positive cache hit without re-probe, got %d", probeCalls.Load())
 	}
 }
 

@@ -136,7 +136,7 @@ func forwardTelemetryEndpoint() (*nftables.UpstreamProxyEndpoint, string) {
 			log.Warnf("forward mode: configured OTLP endpoint is not a valid URL; skipping telemetry nft allow")
 			return nil, ""
 		}
-		host, portStr, ok = otlpFallbackHostPort()
+		host, portStr, ok = inttelemetry.OTLPEndpointNodeFallbackHostPort()
 	}
 	if !ok {
 		return nil, ""

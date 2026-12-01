@@ -68,6 +68,11 @@ type Config struct {
 	// endpoint is configured. Components keep the historical fallback behavior
 	// unless they opt in to this flag.
 	DisableEndpointFallback bool
+	// DisableDNSFallback prevents the sandbox.host.local DNS+TCP fallback while
+	// keeping HOST_IP and /etc/hostinfo fallback enabled. Used by egress, which
+	// serves sandbox.host.local locally from HOST_IP and therefore should not
+	// probe sandbox.host.local as its own fallback target.
+	DisableDNSFallback bool
 	// DialControl, when non-nil, is applied to net.Dialer.Control for OTLP
 	// exporter connections (e.g. setting SO_MARK in egress forward mode so
 	// sidecar telemetry bypasses sandbox capture while staying endpoint-scoped).
@@ -99,6 +104,7 @@ const (
 	hostInfoPath                = "/etc/hostinfo"
 	defaultFallbackHost         = "sandbox.host.local"
 	defaultFallbackProbeTimeout = time.Second
+	fallbackNegativeCacheTTL    = 30 * time.Second
 )
 
 // Init sets a noop TracerProvider, optionally MeterProvider with an OTLP exporter.
@@ -179,7 +185,7 @@ func resolveMetricsTarget(ctx context.Context, cfg Config) (enabled bool, fallba
 	if cfg.DisableEndpointFallback {
 		return false, "", ""
 	}
-	host, port, ok := resolveFallbackHostPort(ctx, cfg.DialControl)
+	host, port, ok := resolveFallbackHostPort(ctx, cfg.DisableDNSFallback, cfg.DialControl)
 	return ok, host, port
 }
 

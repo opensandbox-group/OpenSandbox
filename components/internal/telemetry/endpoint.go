@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // OTLPEndpointHostPort returns the host and port of the configured OTLP
@@ -58,28 +59,56 @@ func OTLPEndpointEnvSet() bool {
 	return otlpEndpointFromEnv() != ""
 }
 
+// OTLPEndpointNodeFallbackHostPort returns the node-IP fallback destination used
+// only when no OTEL endpoint env var is set: HOST_IP, then /etc/hostinfo, on
+// port 4317 for gRPC or 4318 for HTTP. Unlike OTLPEndpointFallbackHostPort, it
+// never probes sandbox.host.local (matching Config.DisableDNSFallback).
+func OTLPEndpointNodeFallbackHostPort() (host, port string, ok bool) {
+	ip, ok := resolveNodeIP()
+	if !ok {
+		return "", "", false
+	}
+	return ip, fallbackPort(), true
+}
+
 // OTLPEndpointFallbackHostPort returns the exporter fallback destination used
 // only when no OTEL endpoint env var is set: the resolved node IP
 // (HOST_IP, then /etc/hostinfo), or otherwise sandbox.host.local when it
 // resolves via DNS and accepts a TCP connection on the fallback port (4317 for
 // gRPC or 4318 for HTTP). ok is false when no fallback target is available.
 func OTLPEndpointFallbackHostPort() (host, port string, ok bool) {
-	return resolveFallbackHostPort(context.Background(), nil)
+	return resolveFallbackHostPort(context.Background(), false, nil)
+}
+
+type fallbackProbeEntry struct {
+	reachable bool
+	expiresAt time.Time // zero means positive cache entry (no expiration)
+}
+
+type fallbackProbeCall struct {
+	done      chan struct{}
+	reachable bool
+	cacheable bool
 }
 
 var (
-	fallbackProbeMu    sync.Mutex
-	fallbackProbeCache = map[string]bool{}
+	fallbackProbeMu       sync.Mutex
+	fallbackProbeCache    = map[string]fallbackProbeEntry{}
+	fallbackProbeInflight = map[string]*fallbackProbeCall{}
+	fallbackProbeNow      = time.Now
 	// probeFallbackEndpoint verifies that host:port resolves via DNS and accepts
 	// a TCP connection within defaultFallbackProbeTimeout. Overridden in tests.
 	probeFallbackEndpoint = defaultProbeFallbackEndpoint
 )
 
-func resolveFallbackHostPort(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (host, port string, ok bool) {
-	port = fallbackPort()
-	if ip, ok := resolveNodeIP(); ok {
-		return ip, port, true
+func resolveFallbackHostPort(ctx context.Context, disableDNSFallback bool, dialControl func(network, address string, c syscall.RawConn) error) (host, port string, ok bool) {
+	if host, port, ok := OTLPEndpointNodeFallbackHostPort(); ok {
+		return host, port, true
 	}
+	if disableDNSFallback {
+		return "", "", false
+	}
+	port = fallbackPort()
 	if probeCachedFallbackEndpoint(ctx, defaultFallbackHost, port, dialControl) {
 		return defaultFallbackHost, port, true
 	}
@@ -94,24 +123,52 @@ func fallbackPort() string {
 }
 
 func probeCachedFallbackEndpoint(ctx context.Context, host, port string, dialControl func(network, address string, c syscall.RawConn) error) bool {
-	key := net.JoinHostPort(host, port)
-	fallbackProbeMu.Lock()
-	if reachable, ok := fallbackProbeCache[key]; ok {
-		fallbackProbeMu.Unlock()
-		return reachable
-	}
-	fallbackProbeMu.Unlock()
-
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	reachable := probeFallbackEndpoint(ctx, host, port, dialControl)
-	if ctx == nil || ctx.Err() == nil {
-		fallbackProbeMu.Lock()
-		fallbackProbeCache[key] = reachable
-		fallbackProbeMu.Unlock()
+	key := net.JoinHostPort(host, port)
+	fallbackProbeMu.Lock()
+	if entry, ok := fallbackProbeCache[key]; ok {
+		if entry.expiresAt.IsZero() || fallbackProbeNow().Before(entry.expiresAt) {
+			fallbackProbeMu.Unlock()
+			return entry.reachable
+		}
+		delete(fallbackProbeCache, key)
 	}
-	return reachable
+	if call, ok := fallbackProbeInflight[key]; ok {
+		fallbackProbeMu.Unlock()
+		if ctx == nil {
+			<-call.done
+			return call.reachable
+		}
+		select {
+		case <-call.done:
+			return call.reachable
+		case <-ctx.Done():
+			return false
+		}
+	}
+	call := &fallbackProbeCall{done: make(chan struct{})}
+	fallbackProbeInflight[key] = call
+	fallbackProbeMu.Unlock()
+
+	defer func() {
+		fallbackProbeMu.Lock()
+		delete(fallbackProbeInflight, key)
+		if call.cacheable {
+			entry := fallbackProbeEntry{reachable: call.reachable}
+			if !call.reachable {
+				entry.expiresAt = fallbackProbeNow().Add(fallbackNegativeCacheTTL)
+			}
+			fallbackProbeCache[key] = entry
+		}
+		close(call.done)
+		fallbackProbeMu.Unlock()
+	}()
+
+	call.reachable = probeFallbackEndpoint(ctx, host, port, dialControl)
+	call.cacheable = ctx == nil || ctx.Err() == nil
+	return call.reachable
 }
 
 func defaultProbeFallbackEndpoint(ctx context.Context, host, port string, dialControl func(network, address string, c syscall.RawConn) error) bool {

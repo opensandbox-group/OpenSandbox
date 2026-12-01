@@ -244,3 +244,49 @@ func TestResolveDomainAndInfraSandboxHostLocal(t *testing.T) {
 	require.Nil(t, infraIPs)
 	require.Zero(t, upstreamHits.Load())
 }
+
+func TestServeDNSSandboxHostLocalInfraDomain(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := startSentinelUpstream(t, &upstreamHits)
+	sandboxResolved := false
+	proxy := &Proxy{
+		upstreams:               []string{upstream},
+		activeUpstreams:         []string{upstream},
+		upstreamExchangeTimeout: time.Second,
+		effectivePolicy:         policy.DefaultDenyPolicy(),
+		userPolicy:              policy.DefaultDenyPolicy(),
+		onResolved: func(string, []nftables.ResolvedIP) error {
+			sandboxResolved = true
+			return nil
+		},
+	}
+
+	var infraIPs []nftables.ResolvedIP
+	proxy.SetInfraDomain("sandbox.host.local", func(_ string, ips []nftables.ResolvedIP) {
+		infraIPs = append(infraIPs, ips...)
+	})
+
+	// With HOST_IP set, infra registration receives the local IP without touching upstream or sandbox policy.
+	t.Setenv(envHostIP, "10.20.30.40")
+	w := &fakeRespWriter{remote: addrFromIP("127.0.0.1")}
+	q := new(dns.Msg)
+	q.SetQuestion("sandbox.host.local.", dns.TypeA)
+	proxy.serveDNS(w, q)
+
+	require.Len(t, w.msgs, 1)
+	require.Equal(t, dns.RcodeSuccess, w.msgs[0].Rcode)
+	require.Len(t, infraIPs, 1)
+	require.Equal(t, "10.20.30.40", infraIPs[0].Addr.String())
+	require.False(t, sandboxResolved)
+
+	// Without HOST_IP, local NXDOMAIN leaves the infra callback untouched.
+	infraIPs = nil
+	t.Setenv(envHostIP, "")
+	wMissing := &fakeRespWriter{remote: addrFromIP("127.0.0.1")}
+	proxy.serveDNS(wMissing, q)
+
+	require.Len(t, wMissing.msgs, 1)
+	require.Equal(t, dns.RcodeNameError, wMissing.msgs[0].Rcode)
+	require.Empty(t, infraIPs)
+	require.Zero(t, upstreamHits.Load())
+}

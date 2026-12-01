@@ -198,14 +198,16 @@ func TestForwardTelemetryEndpoint(t *testing.T) {
 		require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.5")}, ep.IPs)
 	})
 
-	t.Run("sandbox.host.local dns fallback", func(t *testing.T) {
+	t.Run("unconfigured skips sandbox.host.local fallback", func(t *testing.T) {
 		clearOTLPEnv(t)
-		prev := otlpFallbackHostPort
-		otlpFallbackHostPort = func() (string, string, bool) {
-			return "sandbox.host.local", "4318", true
-		}
-		t.Cleanup(func() { otlpFallbackHostPort = prev })
+		ep, host := forwardTelemetryEndpoint()
+		require.Nil(t, ep)
+		require.Empty(t, host)
+	})
 
+	t.Run("explicit sandbox.host.local endpoint uses infra domain", func(t *testing.T) {
+		clearOTLPEnv(t)
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
 		ep, host := forwardTelemetryEndpoint()
 		require.NotNil(t, ep)
 		require.Equal(t, "sandbox.host.local", host)
