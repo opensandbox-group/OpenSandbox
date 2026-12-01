@@ -15,6 +15,7 @@
 package mitmproxy
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -46,19 +47,39 @@ func candidateCACertPaths(confDirEnv, home string) []string {
 	return out
 }
 
-func waitMitmCACertPath(confDirEnv, home string) (string, error) {
-	cands := candidateCACertPaths(confDirEnv, home)
-	deadline := time.Now().Add(waitCACert)
+// Share one startup deadline across discovery, resolution and projected-volume churn.
+func readPrivateCACert(candidates []string, exportRoot string, deadline time.Time, readFile func(string) ([]byte, error)) ([]byte, error) {
+	lastErr := os.ErrNotExist
 	for time.Now().Before(deadline) {
-		for _, p := range cands {
-			st, err := os.Stat(p)
-			if err == nil && !st.IsDir() && st.Size() > 0 {
-				return p, nil
+		for _, candidate := range candidates {
+			info, err := os.Stat(candidate)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					lastErr = err
+					continue
+				}
+				return nil, fmt.Errorf("stat mitm CA source: %w", err)
 			}
+			if info.IsDir() || info.Size() == 0 {
+				continue
+			}
+			resolved, err := resolvePrivateCAPath(candidate, exportRoot)
+			if err == nil {
+				cert, readErr := readFile(resolved)
+				if readErr == nil {
+					return cert, nil
+				}
+				err = fmt.Errorf("read mitm CA source: %w", readErr)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			lastErr = err
+			break
 		}
-		time.Sleep(pollInterval)
+		time.Sleep(min(pollInterval, time.Until(deadline)))
 	}
-	return "", fmt.Errorf("mitmproxy CA not found after %v (tried: %v)", waitCACert, cands)
+	return nil, fmt.Errorf("mitmproxy CA not readable before startup deadline (tried: %v): %w", candidates, lastErr)
 }
 
 // PurgeStaleExportedCA must run before sidecar bootstrap can install a previous generation's CA; Fast Sandbox uses a pinned template CA instead.
@@ -89,16 +110,9 @@ func SyncRootCA(confDirEnv, home string) error {
 // exportRootCA is the sidecar-only CA export path. Upstream TLS trust must
 // consume the private source, never the workload-facing export.
 func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
-	src, err := waitMitmCACertPath(confDirEnv, home)
-	if err != nil {
-		return err
-	}
+	deadline := time.Now().Add(waitCACert)
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", rootDir, err)
-	}
-	sourcePath, err := filepath.Abs(src)
-	if err != nil {
-		return fmt.Errorf("resolve mitm CA source path: %w", err)
 	}
 	exportPath, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -108,25 +122,10 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 	if err != nil {
 		return fmt.Errorf("resolve shared CA export directory: %w", err)
 	}
-	if err := rejectSharedCAPath(sourcePath, exportRoot, 0); err != nil {
+	// A successful read captures one snapshot for export and upstream trust.
+	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, os.ReadFile)
+	if err != nil {
 		return err
-	}
-	src, err = filepath.EvalSymlinks(sourcePath)
-	if err != nil {
-		return fmt.Errorf("resolve mitm CA source: %w", err)
-	}
-	rel, err := filepath.Rel(exportRoot, src)
-	if err != nil {
-		return fmt.Errorf("compare mitm CA source with shared export directory: %w", err)
-	}
-	if filepath.IsLocal(rel) {
-		return fmt.Errorf("refusing to install shared CA source into system trust")
-	}
-
-	// Capture once so rotation cannot split the client export and upstream trust.
-	cert, err := os.ReadFile(src)
-	if err != nil {
-		return fmt.Errorf("read mitm CA source: %w", err)
 	}
 	dst := filepath.Join(rootDir, mitmCACertName)
 	if err := writeCAFile(dst, cert); err != nil {
@@ -140,46 +139,70 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 	return nil
 }
 
-// Check every selecting directory and symlink hop before resolving the final file.
-// EvalSymlinks alone loses shared selectors that point back to a private target.
-func rejectSharedCAPath(path, exportRoot string, links int) error {
-	if links > 255 {
-		return fmt.Errorf("too many mitm CA source symlinks")
+// Resolve in filesystem order, retaining the unvisited suffix across each link.
+func resolvePrivateCAPath(path, exportRoot string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve mitm CA source path: %w", err)
 	}
+	rootEnd := len(filepath.VolumeName(path)) + 1
+	resolved, remaining := path[:rootEnd], path[rootEnd:]
+	links := 0
 	for {
-		rel, err := filepath.Rel(exportRoot, path)
+		for len(remaining) > 0 && os.IsPathSeparator(remaining[0]) {
+			remaining = remaining[1:]
+		}
+		if remaining == "" {
+			return resolved, nil
+		}
+		end := 0
+		for end < len(remaining) && !os.IsPathSeparator(remaining[end]) {
+			end++
+		}
+		component := remaining[:end]
+		remaining = remaining[end:]
+		switch component {
+		case ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, component)
+		rel, err := filepath.Rel(exportRoot, next)
 		if err != nil {
-			return fmt.Errorf("compare mitm CA source with shared export directory: %w", err)
+			return "", fmt.Errorf("compare mitm CA source with shared export directory: %w", err)
 		}
 		if filepath.IsLocal(rel) {
-			return fmt.Errorf("refusing to install shared CA source into system trust")
+			return "", fmt.Errorf("refusing to install shared CA source into system trust")
 		}
-		info, err := os.Lstat(path)
+		info, err := os.Lstat(next)
 		if err != nil {
-			return fmt.Errorf("inspect mitm CA source path: %w", err)
+			return "", fmt.Errorf("inspect mitm CA source path: %w", err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(path)
+			links++
+			if links > 255 {
+				return "", fmt.Errorf("too many mitm CA source symlinks")
+			}
+			target, err := os.Readlink(next)
 			if err != nil {
-				return fmt.Errorf("read mitm CA source symlink: %w", err)
+				return "", fmt.Errorf("read mitm CA source symlink: %w", err)
 			}
-			if !filepath.IsAbs(target) {
-				parent, _ := filepath.Split(path)
-				target = parent + target
+			if filepath.IsAbs(target) {
+				rootEnd = len(filepath.VolumeName(target)) + 1
+				resolved = target[:rootEnd]
+				target = target[rootEnd:]
+			} else if filepath.VolumeName(target) != "" {
+				return "", fmt.Errorf("drive-relative mitm CA source symlink is unsupported")
 			}
-			if err := rejectSharedCAPath(target, exportRoot, links+1); err != nil {
-				return err
-			}
+			remaining = target + remaining
+			continue
 		}
-		// Split, unlike Dir, preserves ".." until each selecting prefix is checked.
-		parent, _ := filepath.Split(path)
-		if len(parent) > len(filepath.VolumeName(parent))+1 {
-			parent = parent[:len(parent)-1]
+		if remaining != "" && !info.IsDir() {
+			return "", fmt.Errorf("mitm CA source component is not a directory: %s", next)
 		}
-		if parent == path {
-			return nil
-		}
-		path = parent
+		resolved = next
 	}
 }
 

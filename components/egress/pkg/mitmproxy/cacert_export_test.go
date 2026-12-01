@@ -15,9 +15,11 @@
 package mitmproxy
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -216,4 +218,135 @@ func TestExportRootCAAllowsPrivateProjectedCertificate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cert, exported)
 	require.Equal(t, cert, installedCA)
+}
+
+func TestExportRootCAHandlesAncestorDirectoryAliases(t *testing.T) {
+	for _, aliasKind := range []string{"absolute", "relative", "chained"} {
+		for _, selection := range []string{"private", "shared"} {
+			t.Run(aliasKind+"/"+selection, func(t *testing.T) {
+				root := t.TempDir()
+				privateDir := filepath.Join(root, "private")
+				exportDir := filepath.Join(root, "shared")
+				require.NoError(t, os.Mkdir(privateDir, 0o700))
+				require.NoError(t, os.Mkdir(exportDir, 0o755))
+				cert := []byte("private ancestor-alias CA fixture")
+				privateSource := filepath.Join(privateDir, mitmCACertName)
+				require.NoError(t, os.WriteFile(privateSource, cert, 0o600))
+				alias := filepath.Join(root, "alias")
+				target := root
+				switch aliasKind {
+				case "relative":
+					target = "."
+				case "chained":
+					target = filepath.Join(root, "alias-next")
+					require.NoError(t, os.Symlink(root, target))
+				}
+				require.NoError(t, os.Symlink(target, alias))
+				confDir := filepath.Join(alias, "private")
+				if selection == "shared" {
+					selector := filepath.Join(exportDir, "source")
+					require.NoError(t, os.Mkdir(selector, 0o755))
+					require.NoError(t, os.Symlink(privateSource, filepath.Join(selector, mitmCACertName)))
+					confDir = filepath.Join(alias, "shared", "source")
+				}
+
+				var installedCA []byte
+				err := exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+					installedCA = snapshot
+					return nil
+				})
+				dst := filepath.Join(exportDir, mitmCACertName)
+				if selection == "shared" {
+					require.ErrorContains(t, err, "shared CA source")
+					require.Nil(t, installedCA, "a shared selector must not install trust")
+					_, err := os.Lstat(dst)
+					require.ErrorIs(t, err, os.ErrNotExist, "a rejected source must not be exported")
+					return
+				}
+				require.NoError(t, err)
+				exported, err := os.ReadFile(dst)
+				require.NoError(t, err)
+				require.Equal(t, cert, exported)
+				require.Equal(t, cert, installedCA)
+			})
+		}
+	}
+}
+
+func TestReadPrivateCACertHandlesProjectedVersionRemoval(t *testing.T) {
+	for _, destination := range []string{"private", "shared"} {
+		t.Run(destination, func(t *testing.T) {
+			root := t.TempDir()
+			confDir := filepath.Join(root, "private")
+			exportDir := filepath.Join(root, "shared")
+			oldDir := filepath.Join(confDir, "..old")
+			nextDir := filepath.Join(confDir, "..new")
+			if destination == "shared" {
+				nextDir = filepath.Join(exportDir, "next")
+			}
+			require.NoError(t, os.MkdirAll(oldDir, 0o700))
+			require.NoError(t, os.MkdirAll(nextDir, 0o700))
+			require.NoError(t, os.MkdirAll(exportDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(oldDir, mitmCACertName), []byte("old CA fixture"), 0o600))
+			nextCA := []byte("new projected CA fixture")
+			require.NoError(t, os.WriteFile(filepath.Join(nextDir, mitmCACertName), nextCA, 0o600))
+			dataLink := filepath.Join(confDir, "..data")
+			require.NoError(t, os.Symlink(filepath.Base(oldDir), dataLink))
+			source := filepath.Join(confDir, mitmCACertName)
+			require.NoError(t, os.Symlink(filepath.Join("..data", mitmCACertName), source))
+
+			reads := 0
+			sawMissingVersion := false
+			cert, err := readPrivateCACert([]string{source}, exportDir, time.Now().Add(2*time.Second), func(path string) ([]byte, error) {
+				reads++
+				if reads == 1 {
+					nextLink := filepath.Join(confDir, "..data-next")
+					require.NoError(t, os.Symlink(nextDir, nextLink))
+					require.NoError(t, os.Rename(nextLink, dataLink))
+					require.NoError(t, os.RemoveAll(oldDir))
+				}
+				cert, err := os.ReadFile(path)
+				sawMissingVersion = sawMissingVersion || errors.Is(err, os.ErrNotExist)
+				return cert, err
+			})
+			require.True(t, sawMissingVersion, "the resolved old version must disappear before it can be opened")
+			if destination == "shared" {
+				require.ErrorContains(t, err, "shared CA source")
+				require.Nil(t, cert)
+				require.Equal(t, 1, reads, "the replacement selector must be checked before another read")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, nextCA, cert)
+			stable, err := os.ReadFile(source)
+			require.NoError(t, err)
+			require.Equal(t, nextCA, stable)
+		})
+	}
+}
+
+func TestReadPrivateCACertDoesNotRetryPermanentReadError(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, mitmCACertName)
+	require.NoError(t, os.WriteFile(source, []byte("private CA fixture"), 0o600))
+	reads := 0
+	cert, err := readPrivateCACert([]string{source}, filepath.Join(root, "shared"), time.Now().Add(time.Second), func(string) ([]byte, error) {
+		reads++
+		return nil, os.ErrPermission
+	})
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, cert)
+	require.Equal(t, 1, reads)
+}
+
+func TestReadPrivateCACertPreservesExpiredDeadline(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, mitmCACertName)
+	require.NoError(t, os.WriteFile(source, []byte("private CA fixture"), 0o600))
+	cert, err := readPrivateCACert([]string{source}, filepath.Join(root, "shared"), time.Now().Add(-time.Second), func(string) ([]byte, error) {
+		t.Fatal("an expired startup budget must not be restarted")
+		return nil, os.ErrPermission
+	})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Nil(t, cert)
 }
