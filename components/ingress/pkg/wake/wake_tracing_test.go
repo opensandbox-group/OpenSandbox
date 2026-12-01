@@ -30,46 +30,32 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 )
 
-type traceRecordingLifecycle struct {
-	mu              sync.Mutex
-	probeCount      int
-	resumeTraceIDs  []string
-	probeTraceIDs   []string
-	resumeStartedCh chan struct{}
-	allowReadyCh    chan struct{}
+type traceLifecycle struct {
+	mu           sync.Mutex
+	probes       int
+	traceIDs     []string
+	resumedCh    chan struct{}
+	allowReadyCh chan struct{}
 }
 
-func (l *traceRecordingLifecycle) ProbeSandbox(ctx context.Context, _ sandbox.EndpointTarget) (sandbox.SandboxProbe, error) {
+func (l *traceLifecycle) ProbeSandbox(ctx context.Context, _ sandbox.EndpointTarget) (sandbox.SandboxProbe, error) {
 	l.mu.Lock()
-	l.probeCount++
-	count := l.probeCount
-	l.probeTraceIDs = append(l.probeTraceIDs, oteltrace.SpanContextFromContext(ctx).TraceID().String())
+	l.probes++
+	n := l.probes
+	l.traceIDs = append(l.traceIDs, oteltrace.SpanContextFromContext(ctx).TraceID().String())
 	l.mu.Unlock()
-
-	if count == 1 {
-		return sandbox.SandboxProbe{
-			Phase:        sandbox.SandboxPhaseWakeable,
-			RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED,
-			CheckpointID: "cp-1",
-		}, nil
+	if n == 1 {
+		return sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseWakeable, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, CheckpointID: "cp-1"}, nil
 	}
 	<-l.allowReadyCh
-	return sandbox.SandboxProbe{
-		Phase:          sandbox.SandboxPhaseReady,
-		RuntimeState:   fastpathv2.RuntimeState_RUNTIME_STATE_READY,
-		DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY,
-	}, nil
+	return sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseReady, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_READY, DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY}, nil
 }
 
-func (l *traceRecordingLifecycle) ResumeSandbox(ctx context.Context, _ sandbox.EndpointTarget, _, _ string) (sandbox.ResumeOutcome, error) {
+func (l *traceLifecycle) ResumeSandbox(ctx context.Context, _ sandbox.EndpointTarget, _, _ string) (sandbox.ResumeOutcome, error) {
 	l.mu.Lock()
-	l.resumeTraceIDs = append(l.resumeTraceIDs, oteltrace.SpanContextFromContext(ctx).TraceID().String())
+	l.traceIDs = append(l.traceIDs, oteltrace.SpanContextFromContext(ctx).TraceID().String())
 	l.mu.Unlock()
-	select {
-	case <-l.resumeStartedCh:
-	default:
-		close(l.resumeStartedCh)
-	}
+	close(l.resumedCh)
 	return sandbox.ResumeAccepted, nil
 }
 
@@ -83,58 +69,40 @@ func TestWakeFlightInheritsTraceWhileDetachingCancellation(t *testing.T) {
 		otel.SetTracerProvider(prevTP)
 	})
 
-	lifecycle := &traceRecordingLifecycle{
-		resumeStartedCh: make(chan struct{}),
-		allowReadyCh:    make(chan struct{}),
-	}
-	waker, err := NewWaker(Config{
-		ParkBudget:        2 * time.Second,
-		MaxFlightLifetime: 10 * time.Second,
-		RetryInterval:     10 * time.Millisecond,
-	}, lifecycle, nil, AllowAll())
+	lc := &traceLifecycle{resumedCh: make(chan struct{}), allowReadyCh: make(chan struct{})}
+	waker, err := NewWaker(Config{ParkBudget: 2 * time.Second, MaxFlightLifetime: 10 * time.Second, RetryInterval: 10 * time.Millisecond}, lc, nil, AllowAll())
 	require.NoError(t, err)
 
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	reqCtx, rootSpan := otel.Tracer("test").Start(reqCtx, "ingress.proxy")
-	expectedTraceID := rootSpan.SpanContext().TraceID().String()
+	reqCtx, cancel := context.WithCancel(context.Background())
+	reqCtx, root := otel.Tracer("test").Start(reqCtx, "ingress.proxy")
+	tid := root.SpanContext().TraceID().String()
 
-	target := sandbox.EndpointTarget{RouteKind: sandbox.RouteKindFastSandbox, Namespace: "ns-wake", SandboxID: "sbx-wake", Port: 44772}
-	wakeErrCh := make(chan error, 1)
+	errCh := make(chan error, 1)
 	go func() {
-		wakeErrCh <- waker.Wake(reqCtx, target)
+		errCh <- waker.Wake(reqCtx, sandbox.EndpointTarget{RouteKind: sandbox.RouteKindFastSandbox, Namespace: "ns-1", SandboxID: "sbx-1", Port: 44772})
 	}()
 
-	// Cancel the triggering HTTP request after ResumeSandbox runs; flight must continue to completion.
-	<-lifecycle.resumeStartedCh
-	cancelReq()
-	require.ErrorIs(t, <-wakeErrCh, context.Canceled)
-	rootSpan.End()
+	<-lc.resumedCh
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+	root.End()
 
-	close(lifecycle.allowReadyCh)
+	close(lc.allowReadyCh)
 	require.Eventually(t, func() bool {
 		for _, s := range exp.GetSpans() {
 			if s.Name == "ingress.wake.flight" {
+				require.Equal(t, tid, s.SpanContext.TraceID().String())
+				require.Equal(t, root.SpanContext().SpanID(), s.Parent.SpanID())
 				return true
 			}
 		}
 		return false
 	}, 2*time.Second, 10*time.Millisecond)
 
-	lifecycle.mu.Lock()
-	defer lifecycle.mu.Unlock()
-	require.Equal(t, []string{expectedTraceID}, lifecycle.resumeTraceIDs)
-	require.GreaterOrEqual(t, len(lifecycle.probeTraceIDs), 2)
-	for _, tid := range lifecycle.probeTraceIDs {
-		require.Equal(t, expectedTraceID, tid)
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	require.GreaterOrEqual(t, len(lc.traceIDs), 3)
+	for _, got := range lc.traceIDs {
+		require.Equal(t, tid, got)
 	}
-
-	var foundFlight bool
-	for _, sp := range exp.GetSpans() {
-		if sp.Name == "ingress.wake.flight" {
-			foundFlight = true
-			require.Equal(t, expectedTraceID, sp.SpanContext.TraceID().String())
-			require.Equal(t, rootSpan.SpanContext().SpanID(), sp.Parent.SpanID())
-		}
-	}
-	require.True(t, foundFlight)
 }

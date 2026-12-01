@@ -34,214 +34,140 @@ import (
 func clearTraceEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		envSDKDisabled,
-		envMetricsExporter,
-		envTracesExporter,
-		envOTLPEndpoint,
-		envOTLPMetricsEndpoint,
-		envOTLPTracesEndpoint,
-		envOTLPProtocol,
-		envOTLPMetricsProtocol,
-		envOTLPTracesProtocol,
-		envHostIP,
+		envSDKDisabled, envMetricsExporter, envTracesExporter,
+		envOTLPEndpoint, envOTLPMetricsEndpoint, envOTLPTracesEndpoint,
+		envOTLPProtocol, envOTLPMetricsProtocol, envOTLPTracesProtocol, envHostIP,
 	} {
 		t.Setenv(k, "")
 	}
 }
 
-func TestInitTracingDisabledByDefaultOrEnv(t *testing.T) {
-	t.Run("opt-in false keeps noop even with endpoint", func(t *testing.T) {
-		preserveTelemetryGlobals(t)
-		clearTraceEnv(t)
-		t.Setenv(envMetricsExporter, "none")
-		t.Setenv(envOTLPTracesEndpoint, "http://127.0.0.1:4318/v1/traces")
-
-		shutdown, err := Init(context.Background(), Config{
-			ServiceName:             "trace-optout-test",
-			DisableEndpointFallback: true,
-		})
-		if err != nil {
-			t.Fatalf("Init: %v", err)
-		}
-		defer func() { _ = shutdown(context.Background()) }()
-
-		if _, ok := otel.GetTracerProvider().(tracenoop.TracerProvider); !ok || tracerProvider.Load() != nil {
-			t.Fatal("expected noop TracerProvider when EnableTracing is false")
-		}
-	})
-
-	t.Run("enabled without endpoint keeps noop and installs W3C propagator", func(t *testing.T) {
-		preserveTelemetryGlobals(t)
-		clearTraceEnv(t)
-		t.Setenv(envMetricsExporter, "none")
-
-		shutdown, err := Init(context.Background(), Config{
-			ServiceName:             "trace-no-endpoint-test",
-			DisableEndpointFallback: true,
-			EnableTracing:           true,
-		})
-		if err != nil {
-			t.Fatalf("Init: %v", err)
-		}
-		defer func() { _ = shutdown(context.Background()) }()
-
-		if _, ok := otel.GetTracerProvider().(tracenoop.TracerProvider); !ok || tracerProvider.Load() != nil {
-			t.Fatal("expected noop TracerProvider without OTLP traces endpoint")
-		}
-		if _, ok := otel.GetTextMapPropagator().(propagation.TraceContext); !ok {
-			t.Fatalf("expected W3C TraceContext propagator, got %T", otel.GetTextMapPropagator())
-		}
-	})
-
+func TestInitTracingDisabledCases(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		envK string
-		envV string
+		name   string
+		enable bool
+		envs   map[string]string
 	}{
-		{name: "OTEL_SDK_DISABLED=true", envK: envSDKDisabled, envV: "true"},
-		{name: "OTEL_TRACES_EXPORTER=none", envK: envTracesExporter, envV: "none"},
+		{name: "opt-in false", enable: false, envs: map[string]string{envOTLPTracesEndpoint: "http://127.0.0.1:4318/v1/traces"}},
+		{name: "no endpoint", enable: true},
+		{name: "OTEL_SDK_DISABLED", enable: true, envs: map[string]string{envOTLPTracesEndpoint: "http://127.0.0.1:4318/v1/traces", envSDKDisabled: "true"}},
+		{name: "OTEL_TRACES_EXPORTER=none", enable: true, envs: map[string]string{envOTLPTracesEndpoint: "http://127.0.0.1:4318/v1/traces", envTracesExporter: "none"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			preserveTelemetryGlobals(t)
 			clearTraceEnv(t)
 			t.Setenv(envMetricsExporter, "none")
-			t.Setenv(envOTLPTracesEndpoint, "http://127.0.0.1:4318/v1/traces")
-			t.Setenv(tc.envK, tc.envV)
-
-			shutdown, err := Init(context.Background(), Config{
-				ServiceName:             "trace-disabled-test",
-				DisableEndpointFallback: true,
-				EnableTracing:           true,
-			})
+			for k, v := range tc.envs {
+				t.Setenv(k, v)
+			}
+			shutdown, err := Init(context.Background(), Config{ServiceName: "trace-test", DisableEndpointFallback: true, EnableTracing: tc.enable})
 			if err != nil {
 				t.Fatalf("Init: %v", err)
 			}
 			defer func() { _ = shutdown(context.Background()) }()
-
 			if _, ok := otel.GetTracerProvider().(tracenoop.TracerProvider); !ok || tracerProvider.Load() != nil {
-				t.Fatalf("expected noop TracerProvider when %s=%s", tc.envK, tc.envV)
+				t.Fatal("expected noop TracerProvider")
+			}
+			if tc.enable {
+				if _, ok := otel.GetTextMapPropagator().(propagation.TraceContext); !ok {
+					t.Fatalf("expected W3C TraceContext propagator, got %T", otel.GetTextMapPropagator())
+				}
 			}
 		})
 	}
 }
 
-func TestInitTracingExportsOverHTTP(t *testing.T) {
-	preserveTelemetryGlobals(t)
-	clearTraceEnv(t)
-	t.Setenv(envMetricsExporter, "none")
-
-	exported := make(chan *tracecollector.ExportTraceServiceRequest, 4)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		req := &tracecollector.ExportTraceServiceRequest{}
-		if err := proto.Unmarshal(data, req); err != nil {
-			t.Error(err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		exported <- req
-		w.Header().Set("Content-Type", "application/x-protobuf")
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-
-	t.Setenv(envOTLPTracesEndpoint, srv.URL+"/v1/traces")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	shutdown, err := Init(ctx, Config{
-		ServiceName:             "egress-http-trace-test",
-		DisableEndpointFallback: true,
-		EnableTracing:           true,
-	})
-	if err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	defer func() { _ = shutdown(context.Background()) }()
-
-	_, span := otel.Tracer("test").Start(ctx, "egress.relay.policy")
-	span.End()
-
-	if err := ForceFlush(ctx); err != nil {
-		t.Fatalf("ForceFlush: %v", err)
-	}
-
-	select {
-	case req := <-exported:
-		if len(req.ResourceSpans) == 0 || len(req.ResourceSpans[0].ScopeSpans) == 0 {
-			t.Fatalf("expected exported span payload, got %+v", req)
-		}
-		gotName := req.ResourceSpans[0].ScopeSpans[0].Spans[0].Name
-		if gotName != "egress.relay.policy" {
-			t.Fatalf("exported span name = %q, want %q", gotName, "egress.relay.policy")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for HTTP OTLP trace export")
-	}
-}
-
 type fakeGRPCTraceService struct {
 	tracecollector.UnimplementedTraceServiceServer
-	exported chan *tracecollector.ExportTraceServiceRequest
+	exported chan string
 }
 
 func (s *fakeGRPCTraceService) Export(_ context.Context, req *tracecollector.ExportTraceServiceRequest) (*tracecollector.ExportTraceServiceResponse, error) {
-	s.exported <- req
+	if len(req.ResourceSpans) > 0 && len(req.ResourceSpans[0].ScopeSpans) > 0 {
+		s.exported <- req.ResourceSpans[0].ScopeSpans[0].Spans[0].Name
+	}
 	return &tracecollector.ExportTraceServiceResponse{}, nil
 }
 
-func TestInitTracingExportsOverGRPC(t *testing.T) {
-	preserveTelemetryGlobals(t)
-	clearTraceEnv(t)
-	t.Setenv(envMetricsExporter, "none")
+func TestInitTracingExportsHTTPAndGRPC(t *testing.T) {
+	t.Run("http/protobuf", func(t *testing.T) {
+		preserveTelemetryGlobals(t)
+		clearTraceEnv(t)
+		t.Setenv(envMetricsExporter, "none")
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	svc := &fakeGRPCTraceService{exported: make(chan *tracecollector.ExportTraceServiceRequest, 4)}
-	tracecollector.RegisterTraceServiceServer(grpcSrv, svc)
-	go func() { _ = grpcSrv.Serve(lis) }()
-	t.Cleanup(grpcSrv.Stop)
+		exported := make(chan string, 2)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, _ := io.ReadAll(r.Body)
+			req := &tracecollector.ExportTraceServiceRequest{}
+			if proto.Unmarshal(data, req) == nil && len(req.ResourceSpans) > 0 && len(req.ResourceSpans[0].ScopeSpans) > 0 {
+				exported <- req.ResourceSpans[0].ScopeSpans[0].Spans[0].Name
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv(envOTLPTracesEndpoint, srv.URL+"/v1/traces")
 
-	t.Setenv(envOTLPTracesEndpoint, "http://"+lis.Addr().String())
-	t.Setenv(envOTLPTracesProtocol, "grpc")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdown, err := Init(ctx, Config{ServiceName: "http-trace-test", DisableEndpointFallback: true, EnableTracing: true})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		defer func() { _ = shutdown(context.Background()) }()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	shutdown, err := Init(ctx, Config{
-		ServiceName:             "egress-grpc-trace-test",
-		DisableEndpointFallback: true,
-		EnableTracing:           true,
+		_, span := otel.Tracer("test").Start(ctx, "egress.relay.policy")
+		span.End()
+		if err := ForceFlush(ctx); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+		select {
+		case got := <-exported:
+			if got != "egress.relay.policy" {
+				t.Fatalf("got span %q, want egress.relay.policy", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for HTTP trace export")
+		}
 	})
-	if err != nil {
-		t.Fatalf("Init: %v", err)
-	}
-	defer func() { _ = shutdown(context.Background()) }()
 
-	_, span := otel.Tracer("test").Start(ctx, "egress.relay.vault")
-	span.End()
+	t.Run("grpc", func(t *testing.T) {
+		preserveTelemetryGlobals(t)
+		clearTraceEnv(t)
+		t.Setenv(envMetricsExporter, "none")
 
-	if err := ForceFlush(ctx); err != nil {
-		t.Fatalf("ForceFlush: %v", err)
-	}
-
-	select {
-	case req := <-svc.exported:
-		if len(req.ResourceSpans) == 0 || len(req.ResourceSpans[0].ScopeSpans) == 0 {
-			t.Fatalf("expected exported gRPC span payload, got %+v", req)
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
 		}
-		gotName := req.ResourceSpans[0].ScopeSpans[0].Spans[0].Name
-		if gotName != "egress.relay.vault" {
-			t.Fatalf("exported span name = %q, want %q", gotName, "egress.relay.vault")
+		grpcSrv := grpc.NewServer()
+		svc := &fakeGRPCTraceService{exported: make(chan string, 2)}
+		tracecollector.RegisterTraceServiceServer(grpcSrv, svc)
+		go func() { _ = grpcSrv.Serve(lis) }()
+		t.Cleanup(grpcSrv.Stop)
+
+		t.Setenv(envOTLPTracesEndpoint, "http://"+lis.Addr().String())
+		t.Setenv(envOTLPTracesProtocol, "grpc")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdown, err := Init(ctx, Config{ServiceName: "grpc-trace-test", DisableEndpointFallback: true, EnableTracing: true})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for gRPC OTLP trace export")
-	}
+		defer func() { _ = shutdown(context.Background()) }()
+
+		_, span := otel.Tracer("test").Start(ctx, "egress.relay.vault")
+		span.End()
+		if err := ForceFlush(ctx); err != nil {
+			t.Fatalf("ForceFlush: %v", err)
+		}
+		select {
+		case got := <-svc.exported:
+			if got != "egress.relay.vault" {
+				t.Fatalf("got span %q, want egress.relay.vault", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for gRPC trace export")
+		}
+	})
 }

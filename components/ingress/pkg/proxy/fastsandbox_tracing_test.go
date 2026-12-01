@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 	"time"
 
@@ -37,19 +36,14 @@ import (
 
 type proxyTraceFastPathServer struct {
 	fastpathv2.UnimplementedFastPathServiceServer
-
 	upstreamURL string
-	mu          sync.Mutex
 	traceparent string
 }
 
 func (s *proxyTraceFastPathServer) ResolveEndpoint(ctx context.Context, _ *fastpathv2.ResolveEndpointRequest) (*fastpathv2.ResolveEndpointResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	s.mu.Lock()
-	if vals := md.Get("traceparent"); len(vals) > 0 {
-		s.traceparent = vals[0]
+	if md, ok := metadata.FromIncomingContext(ctx); ok && len(md.Get("traceparent")) > 0 {
+		s.traceparent = md.Get("traceparent")[0]
 	}
-	s.mu.Unlock()
 	return &fastpathv2.ResolveEndpointResponse{
 		ProxyEndpoint:        s.upstreamURL,
 		RequiredHeaders:      map[string]string{sandbox.FastSandboxCredential: "cred-1"},
@@ -57,7 +51,7 @@ func (s *proxyTraceFastPathServer) ResolveEndpoint(ctx context.Context, _ *fastp
 	}, nil
 }
 
-func TestIngressProxyPropagatesW3CTraceToFastPathAndUpstreamProxy(t *testing.T) {
+func TestIngressProxyPropagatesW3CTraceToFastPathAndUpstream(t *testing.T) {
 	prevTP := otel.GetTracerProvider()
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
@@ -67,11 +61,10 @@ func TestIngressProxyPropagatesW3CTraceToFastPathAndUpstreamProxy(t *testing.T) 
 		otel.SetTracerProvider(prevTP)
 	})
 
-	var upstreamTraceparent string
+	var upstreamTP string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamTraceparent = r.Header.Get("Traceparent")
+		upstreamTP = r.Header.Get("Traceparent")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
 	}))
 	t.Cleanup(upstream.Close)
 
@@ -87,43 +80,27 @@ func TestIngressProxyPropagatesW3CTraceToFastPathAndUpstreamProxy(t *testing.T) 
 	require.NoError(t, err)
 
 	p := NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("ns-1"))
-
-	const (
-		callerTraceID  = "4bf92f3577b34da6a3ce929d0e0e4736"
-		callerParentID = "00f067aa0ba902b7"
-	)
+	const tid, pid = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
 	req := httptest.NewRequest(http.MethodGet, "http://fsb-1-44772.example.com/ping", nil)
-	req.Header.Set("Traceparent", "00-"+callerTraceID+"-"+callerParentID+"-01")
-
+	req.Header.Set("Traceparent", "00-"+tid+"-"+pid+"-01")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	spans := exp.GetSpans()
-	var serverSpan, rpcSpan *tracetest.SpanStub
+	var srvSpan, rpcSpan *tracetest.SpanStub
 	for i := range spans {
-		switch spans[i].SpanKind {
-		case oteltrace.SpanKindServer:
-			serverSpan = &spans[i]
-		case oteltrace.SpanKindClient:
+		if spans[i].SpanKind == oteltrace.SpanKindServer {
+			srvSpan = &spans[i]
+		} else if spans[i].SpanKind == oteltrace.SpanKindClient {
 			rpcSpan = &spans[i]
 		}
 	}
-	require.NotNil(t, serverSpan)
+	require.NotNil(t, srvSpan)
 	require.NotNil(t, rpcSpan)
-
-	require.Equal(t, callerTraceID, serverSpan.SpanContext.TraceID().String())
-	require.Equal(t, callerParentID, serverSpan.Parent.SpanID().String())
-
-	require.Equal(t, callerTraceID, rpcSpan.SpanContext.TraceID().String())
-	require.Equal(t, serverSpan.SpanContext.SpanID(), rpcSpan.Parent.SpanID())
-
-	// FastPath ResolveEndpoint received CLIENT span's traceparent.
-	fpSrv.mu.Lock()
-	gotFPTraceparent := fpSrv.traceparent
-	fpSrv.mu.Unlock()
-	require.Contains(t, gotFPTraceparent, "00-"+callerTraceID+"-"+rpcSpan.SpanContext.SpanID().String()+"-")
-
-	// Upstream Sandbox Proxy received ingress SERVER span's traceparent.
-	require.Contains(t, upstreamTraceparent, "00-"+callerTraceID+"-"+serverSpan.SpanContext.SpanID().String()+"-")
+	require.Equal(t, tid, srvSpan.SpanContext.TraceID().String())
+	require.Equal(t, pid, srvSpan.Parent.SpanID().String())
+	require.Equal(t, srvSpan.SpanContext.SpanID(), rpcSpan.Parent.SpanID())
+	require.Contains(t, fpSrv.traceparent, "00-"+tid+"-"+rpcSpan.SpanContext.SpanID().String()+"-")
+	require.Contains(t, upstreamTP, "00-"+tid+"-"+srvSpan.SpanContext.SpanID().String()+"-")
 }
