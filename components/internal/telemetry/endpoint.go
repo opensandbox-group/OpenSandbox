@@ -15,9 +15,13 @@
 package telemetry
 
 import (
+	"context"
+	"net"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 // OTLPEndpointHostPort returns the host and port of the configured OTLP
@@ -48,26 +52,84 @@ func OTLPEndpointHostPort() (host, port string, ok bool) {
 // OTLPEndpointEnvSet reports whether any OTEL endpoint env var is non-blank,
 // regardless of whether it parses. Callers that also use
 // OTLPEndpointFallbackHostPort need this to distinguish "unset" from
-// "configured but invalid": the exporter never falls back to the node IP once
-// an endpoint env var is set, so neither should the auto-allow logic.
+// "configured but invalid": the exporter never falls back once an endpoint
+// env var is set, so neither should the auto-allow logic.
 func OTLPEndpointEnvSet() bool {
 	return otlpEndpointFromEnv() != ""
 }
 
 // OTLPEndpointFallbackHostPort returns the exporter fallback destination used
 // only when no OTEL endpoint env var is set: the resolved node IP
-// (HOST_IP, then /etc/hostinfo) on port 4317 for gRPC or 4318 for HTTP. ok is
-// false when no node IP can be resolved.
+// (HOST_IP, then /etc/hostinfo), or otherwise sandbox.host.local when it
+// resolves via DNS and accepts a TCP connection on the fallback port (4317 for
+// gRPC or 4318 for HTTP). ok is false when no fallback target is available.
 func OTLPEndpointFallbackHostPort() (host, port string, ok bool) {
-	ip, ok := resolveNodeIP()
-	if !ok {
-		return "", "", false
+	return resolveFallbackHostPort(context.Background(), nil)
+}
+
+var (
+	fallbackProbeMu    sync.Mutex
+	fallbackProbeCache = map[string]bool{}
+	// probeFallbackEndpoint verifies that host:port resolves via DNS and accepts
+	// a TCP connection within defaultFallbackProbeTimeout. Overridden in tests.
+	probeFallbackEndpoint = defaultProbeFallbackEndpoint
+)
+
+func resolveFallbackHostPort(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (host, port string, ok bool) {
+	port = fallbackPort()
+	if ip, ok := resolveNodeIP(); ok {
+		return ip, port, true
 	}
-	port = otlpHTTPPort
+	if probeCachedFallbackEndpoint(ctx, defaultFallbackHost, port, dialControl) {
+		return defaultFallbackHost, port, true
+	}
+	return "", "", false
+}
+
+func fallbackPort() string {
 	if otlpMetricsProtocol() == otlpGRPCProtocol {
-		port = otlpGRPCPort
+		return otlpGRPCPort
 	}
-	return ip, port, true
+	return otlpHTTPPort
+}
+
+func probeCachedFallbackEndpoint(ctx context.Context, host, port string, dialControl func(network, address string, c syscall.RawConn) error) bool {
+	key := net.JoinHostPort(host, port)
+	fallbackProbeMu.Lock()
+	if reachable, ok := fallbackProbeCache[key]; ok {
+		fallbackProbeMu.Unlock()
+		return reachable
+	}
+	fallbackProbeMu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	reachable := probeFallbackEndpoint(ctx, host, port, dialControl)
+	if ctx == nil || ctx.Err() == nil {
+		fallbackProbeMu.Lock()
+		fallbackProbeCache[key] = reachable
+		fallbackProbeMu.Unlock()
+	}
+	return reachable
+}
+
+func defaultProbeFallbackEndpoint(ctx context.Context, host, port string, dialControl func(network, address string, c syscall.RawConn) error) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultFallbackProbeTimeout)
+	defer cancel()
+	dialer := &net.Dialer{
+		Timeout: defaultFallbackProbeTimeout,
+		Control: dialControl,
+	}
+	conn, err := dialer.DialContext(probeCtx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // otlpMetricsProtocol applies signal-specific precedence before normalization.
