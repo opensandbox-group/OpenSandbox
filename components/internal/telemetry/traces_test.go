@@ -37,7 +37,9 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
@@ -50,6 +52,7 @@ func clearTraceEnv(t *testing.T) {
 		envSDKDisabled, envMetricsExporter, envTracesExporter,
 		envOTLPEndpoint, envOTLPMetricsEndpoint, envOTLPTracesEndpoint,
 		envOTLPProtocol, envOTLPMetricsProtocol, envOTLPTracesProtocol, envHostIP,
+		envTracesSampler, envTracesSamplerArg,
 	} {
 		t.Setenv(k, "")
 	}
@@ -353,5 +356,42 @@ func TestInitTracingAppliesDialControlWithMTLS(t *testing.T) {
 	}
 	if dialed.Load() == 0 {
 		t.Fatal("expected DialControl to be called for mTLS trace export")
+	}
+}
+
+func TestResolveTracesSampler(t *testing.T) {
+	sampledParent := oteltrace.ContextWithRemoteSpanContext(context.Background(), oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{1},
+		SpanID:     oteltrace.SpanID{1},
+		TraceFlags: oteltrace.FlagsSampled,
+		Remote:     true,
+	}))
+	for _, tc := range []struct {
+		name           string
+		sampler        string
+		arg            string
+		parent         context.Context
+		wantRecordSpan bool
+	}{
+		{"default root", "", "", context.Background(), true},
+		{"ratio 0 drops root", "parentbased_traceidratio", "0", context.Background(), false},
+		{"ratio 0 honors sampled parent", "parentbased_traceidratio", "0", sampledParent, true},
+		{"always_off drops sampled parent", "always_off", "", sampledParent, false},
+		{"traceidratio 0 drops sampled parent", "traceidratio", "0", sampledParent, false},
+		{"invalid ratio falls back to 1.0", "parentbased_traceidratio", "not-a-float", context.Background(), true},
+		{"unknown sampler falls back", "bogus", "", context.Background(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envTracesSampler, tc.sampler)
+			t.Setenv(envTracesSamplerArg, tc.arg)
+			res := resolveTracesSampler().ShouldSample(sdktrace.SamplingParameters{
+				ParentContext: tc.parent,
+				TraceID:       oteltrace.TraceID{2},
+			})
+			got := res.Decision == sdktrace.RecordAndSample
+			if got != tc.wantRecordSpan {
+				t.Fatalf("decision=%v, want sampled=%v", res.Decision, tc.wantRecordSpan)
+			}
+		})
 	}
 }

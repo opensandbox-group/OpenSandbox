@@ -383,6 +383,18 @@ def test_polling_routes_conditional_sampling(
     assert len(spans) == 1
     assert spans[0].attributes["opensandbox.polling_sampled_reason"] == "slow"
 
+    # Explicit unsampled (-00) traceparent preserves caller trace_id and tracestate verbatim.
+    span_exporter.clear()
+    unsampled_tp = f"00-{_CALLER_TRACE_ID}-{_CALLER_PARENT_ID}-00"
+    assert http.get(
+        "/v1/sandboxes/sbx-unsampled",
+        headers={"traceparent": unsampled_tp, "tracestate": "vendor=keep"},
+    ).status_code == 200
+    assert span_exporter.get_finished_spans() == ()
+    assert svc.metadata[-1]["traceparent"].startswith(f"00-{_CALLER_TRACE_ID}-")
+    assert svc.metadata[-1]["traceparent"].endswith("-00")
+    assert svc.metadata[-1]["tracestate"] == "vendor=keep"
+
     # Explicit sampled traceparent always traces full SERVER + downstream FastPath CLIENT chain.
     span_exporter.clear()
     tp = f"00-{_CALLER_TRACE_ID}-{_CALLER_PARENT_ID}-01"

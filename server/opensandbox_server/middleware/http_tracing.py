@@ -123,7 +123,7 @@ class HttpTracingMiddleware:
         method = str(scope.get("method") or "UNKNOWN").upper()
         path = str(scope.get("path") or "")
         if _is_polling_request(method, path) and not _has_sampled_parent(parent_ctx):
-            await self._handle_untraced_polling(scope, receive, send, method)
+            await self._handle_untraced_polling(scope, receive, send, method, parent_ctx)
             return
 
         attrs: dict[str, Any] = {
@@ -161,7 +161,12 @@ class HttpTracingMiddleware:
                     logger.exception("Failed to finalize HTTP tracing span")
 
     async def _handle_untraced_polling(
-        self, scope: Scope, receive: Receive, send: Send, method: str
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        method: str,
+        parent_ctx: otel_context.Context,
     ) -> None:
         started_ns = time.time_ns()
         status_code = 500
@@ -173,9 +178,14 @@ class HttpTracingMiddleware:
                 status_code = int(message["status"])
             await send(message)
 
-        # Attach an unsampled SpanContext so ParentBased samplers in downstream
-        # FastPathClient and fast-sandbox also drop child spans for quiet polls.
-        token = otel_context.attach(_unsampled_polling_context())
+        # If the caller already supplied a valid unsampled (-00) W3C traceparent,
+        # retain that context (and tracestate) verbatim and honor its unsampled
+        # decision. Otherwise synthesize an unsampled SpanContext so downstream
+        # ParentBased samplers also drop child spans for quiet polls.
+        has_valid_parent = trace.get_current_span(parent_ctx).get_span_context().is_valid
+        active_ctx = parent_ctx if has_valid_parent else _unsampled_polling_context()
+
+        token = otel_context.attach(active_ctx)
         try:
             await self.app(scope, receive, send_wrapper)
         except Exception as exc:
@@ -184,35 +194,36 @@ class HttpTracingMiddleware:
             raise
         finally:
             otel_context.detach(token)
-            ended_ns = time.time_ns()
-            reason = ""
-            if raised_exc is not None:
-                reason = "error"
-            elif status_code < 200 or status_code >= 300:
-                reason = "non_2xx"
-            elif ended_ns - started_ns >= _POLLING_SLOW_THRESHOLD_NS:
-                reason = "slow"
+            if not has_valid_parent:
+                ended_ns = time.time_ns()
+                reason = ""
+                if raised_exc is not None:
+                    reason = "error"
+                elif status_code < 200 or status_code >= 300:
+                    reason = "non_2xx"
+                elif ended_ns - started_ns >= _POLLING_SLOW_THRESHOLD_NS:
+                    reason = "slow"
 
-            if reason:
-                try:
-                    attrs: dict[str, Any] = {
-                        "http.request.method": method,
-                        "opensandbox.polling_sampled_reason": reason,
-                    }
-                    request_id = get_request_id()
-                    if request_id:
-                        attrs["opensandbox.request_id"] = request_id
-                    span = get_tracer().start_span(
-                        method,
-                        context=otel_context.Context(),
-                        kind=SpanKind.SERVER,
-                        attributes=attrs,
-                        start_time=started_ns,
-                    )
-                    if raised_exc is not None:
-                        span.record_exception(raised_exc)
-                        span.set_status(Status(StatusCode.ERROR, str(raised_exc)))
-                    _finalize_http_span(span, scope, method, status_code)
-                    span.end(end_time=ended_ns)
-                except Exception:  # pragma: no cover - defensive; never fail request
-                    logger.exception("Failed to emit conditional polling span")
+                if reason:
+                    try:
+                        attrs: dict[str, Any] = {
+                            "http.request.method": method,
+                            "opensandbox.polling_sampled_reason": reason,
+                        }
+                        request_id = get_request_id()
+                        if request_id:
+                            attrs["opensandbox.request_id"] = request_id
+                        span = get_tracer().start_span(
+                            method,
+                            context=otel_context.Context(),
+                            kind=SpanKind.SERVER,
+                            attributes=attrs,
+                            start_time=started_ns,
+                        )
+                        if raised_exc is not None:
+                            span.record_exception(raised_exc)
+                            span.set_status(Status(StatusCode.ERROR, str(raised_exc)))
+                        _finalize_http_span(span, scope, method, status_code)
+                        span.end(end_time=ended_ns)
+                    except Exception:  # pragma: no cover - defensive; never fail request
+                        logger.exception("Failed to emit conditional polling span")

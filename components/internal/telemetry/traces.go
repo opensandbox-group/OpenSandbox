@@ -17,9 +17,11 @@ package telemetry
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -43,6 +45,8 @@ const (
 	envOTLPTracesClientKey   = "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY"
 	envOTLPTracesTimeout     = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"
 	envTracesExporter        = "OTEL_TRACES_EXPORTER"
+	envTracesSampler         = "OTEL_TRACES_SAMPLER"
+	envTracesSamplerArg      = "OTEL_TRACES_SAMPLER_ARG"
 )
 
 // tracerProvider holds the provider Init installed when tracing is enabled.
@@ -88,6 +92,7 @@ func initTracing(ctx context.Context, cfg Config, res *resource.Resource) (func(
 	}
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
+		sdktrace.WithSampler(resolveTracesSampler()),
 		sdktrace.WithBatcher(exp),
 	)
 	otel.SetTracerProvider(tp)
@@ -144,4 +149,41 @@ func newTracesExporter(ctx context.Context, dialControl func(network, address st
 		opts = append(opts, otlptracehttp.WithHTTPClient(httpClient))
 	}
 	return otlptracehttp.New(ctx, opts...)
+}
+
+// resolveTracesSampler parses standard OTEL_TRACES_SAMPLER and
+// OTEL_TRACES_SAMPLER_ARG environment variables (Go's sdktrace does not read
+// them automatically). Defaults to ParentBased(AlwaysSample).
+func resolveTracesSampler() sdktrace.Sampler {
+	name := strings.ToLower(strings.TrimSpace(os.Getenv(envTracesSampler)))
+	switch name {
+	case "", "parentbased_always_on":
+		return sdktrace.ParentBased(sdktrace.AlwaysSample())
+	case "always_on":
+		return sdktrace.AlwaysSample()
+	case "always_off":
+		return sdktrace.NeverSample()
+	case "parentbased_always_off":
+		return sdktrace.ParentBased(sdktrace.NeverSample())
+	case "traceidratio":
+		return sdktrace.TraceIDRatioBased(parseTracesSamplerRatio())
+	case "parentbased_traceidratio":
+		return sdktrace.ParentBased(sdktrace.TraceIDRatioBased(parseTracesSamplerRatio()))
+	default:
+		slog.Warn("telemetry: unsupported OTEL_TRACES_SAMPLER; using parentbased_always_on", "sampler", name)
+		return sdktrace.ParentBased(sdktrace.AlwaysSample())
+	}
+}
+
+func parseTracesSamplerRatio() float64 {
+	raw := strings.TrimSpace(os.Getenv(envTracesSamplerArg))
+	if raw == "" {
+		return 1.0
+	}
+	ratio, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0.0 || ratio > 1.0 {
+		slog.Warn("telemetry: invalid OTEL_TRACES_SAMPLER_ARG; using 1.0", "arg", raw)
+		return 1.0
+	}
+	return ratio
 }
