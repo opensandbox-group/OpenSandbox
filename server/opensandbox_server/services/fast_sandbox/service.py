@@ -440,6 +440,8 @@ class FastSandboxService(SandboxService, ExtensionService):
             request.timeout,
             self._app_config.server.max_sandbox_timeout_seconds,
         )
+        if self._app_config.egress and self._app_config.egress.scan_detection.mode != "off":
+            raise HTTPException(status_code=400, detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "sidecar scan detection is not yet supported for fast sandboxes"})
         if is_egress_forward_mode(self._app_config.egress):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
