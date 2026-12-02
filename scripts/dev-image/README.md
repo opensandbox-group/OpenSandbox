@@ -22,11 +22,11 @@ All-in-one Ubuntu 24.04 development and testing container image for the OpenSand
 ## Build
 
 ```bash
-# Default build (opensandbox/dev:ubuntu24.04)
+# Default build (opensandbox/dev:ubuntu24.04, linux/amd64 only, local only — does not push)
 ./scripts/dev-image/build.sh
 
-# Custom tag and platform
-./scripts/dev-image/build.sh -t opensandbox/dev:latest --platform linux/amd64
+# Build and push to a target registry
+./scripts/dev-image/build.sh -t registry.example.com/opensandbox/dev:ubuntu24.04 --push
 
 # Skip pre-downloading project dependencies (faster build, toolchain + source only)
 ./scripts/dev-image/build.sh --no-prewarm

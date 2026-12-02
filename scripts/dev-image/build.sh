@@ -23,7 +23,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 IMAGE_NAME="${IMAGE_NAME:-opensandbox/dev}"
 IMAGE_TAG="${IMAGE_TAG:-ubuntu24.04}"
 FULL_IMAGE=""
-PLATFORM="${PLATFORM:-}"
+PLATFORM="${PLATFORM:-linux/amd64}"
 PUSH=0
 NO_CACHE=0
 PREWARM_DEPS="${PREWARM_DEPS:-1}"
@@ -43,8 +43,8 @@ OpenSandbox (including fast-sandbox) with built-in Docker-in-Docker support.
 
 Options:
   -t, --tag <image[:tag]>      Target image reference (default: opensandbox/dev:ubuntu24.04)
-  --platform <platform>        Target platform(s), e.g. linux/amd64 or linux/arm64
-  --push                       Push image after building (uses docker buildx if multi-platform)
+  --platform <platform>        Target platform(s) (default: linux/amd64)
+  --push                       Push image to the registry in --tag after building (off by default)
   --no-cache                   Disable Docker build cache
   --no-prewarm                 Skip pre-downloading project dependencies (toolchain + source only)
   --apt-mirror <host>          Ubuntu APT mirror host (e.g. mirrors.aliyun.com)
