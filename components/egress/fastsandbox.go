@@ -245,8 +245,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if eff == nil {
 			return nil, "no effective policy for subject " + string(s)
 		}
+		var origins *dnsproxy.HTTPOrigins
+		if interceptionMode.credentialBound {
+			origins = fastSandboxSrv.httpOriginsForDNS(s, remote, eff)
+		}
 		return &dnsproxy.QueryPolicy{
-			Policy: eff,
+			HTTPOrigins: origins,
+			Policy:      eff,
 			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
 				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()

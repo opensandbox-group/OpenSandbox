@@ -20,11 +20,13 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
@@ -65,6 +67,7 @@ type fastSandboxSubjectDrain struct {
 	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
 	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
 	nextRegistration     uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
+	httpOrigins          map[subject.Subject]*dnsproxy.HTTPOrigins       // scopes minted only for current HTTP-capable installs
 	ackWaiters           map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
 	readyWait            time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
 
@@ -97,6 +100,7 @@ type fastSandboxSubjectIntent struct {
 }
 
 type fastSandboxSubjectSnapshot struct {
+	hasHTTPBinding             bool
 	payload                    []byte
 	digest                     [sha256.Size]byte
 	vaultRevision, policyEpoch int64
@@ -136,7 +140,7 @@ func (s *fastSandboxPolicyServer) setSubjectVaultEntryLocked(subj subject.Subjec
 	target := mustSubjectTarget(subj, fence)
 	d.dropInstallsLocked(target)   // never coalesce a recovery install ahead of suspend
 	d.authorityGenerations[subj]++ // also invalidate an install already outside s.mu
-	delete(d.acked, subj)
+	d.discardACKLocked(subj)
 	d.queue.push(fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
 	d.signal()
 }
@@ -245,6 +249,7 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 		d.tlsAdmission = true
 	}
 	d.current = &fastSandboxSubjectEpoch{client: client, handoff: handoff, ctx: ctx, cancel: cancel}
+	d.revokeAllHTTPOriginsLocked()
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
 	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
@@ -273,6 +278,7 @@ func (s *fastSandboxPolicyServer) detachSubjectClient(client *revision.SubjectLi
 	if d != nil && d.current != nil && d.current.client == client {
 		d.current.cancel()
 		d.current = nil
+		d.revokeAllHTTPOriginsLocked()
 		d.acked = nil
 		d.queue = subjectIntentQueue{}
 		d.signal()
@@ -294,6 +300,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 		log.Warnf("subject %s: lifecycle target encoding failed", subj)
 		return
 	} // invalid/failed registrations have no IPC target
+	d.revokeHTTPOriginsLocked(subj)
 	registration := d.registrations[subj]
 	if unload {
 		d.dropInstallsLocked(target)
@@ -302,7 +309,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.registrations, subj)
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
-			delete(d.acked, subj)
+			d.discardACKLocked(subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -313,7 +320,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			d.dropInstallsLocked(mustSubjectTarget(subj, old))
 			delete(d.authorityGenerations, subj)
 			delete(d.snapshots, subj)
-			delete(d.acked, subj)
+			d.discardACKLocked(subj)
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
@@ -396,6 +403,7 @@ func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subj
 	if !s.subjectVaultAuthoritativeLocked(subj) {
 		return fastSandboxSubjectIntent{} // retain the last payload; unrestored state is not committed empty
 	}
+	d.revokeHTTPOriginsLocked(subj)
 	// The registry itself has no capacity cap. Bound the observation mirror
 	// independently to the receiver's subject budget without failing SET.
 	if d.snapshots[subj] == nil && len(d.snapshots) >= fastSandboxRevisionMaxSubjects {
@@ -425,6 +433,12 @@ func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subj
 		return fastSandboxSubjectIntent{}
 	}
 	frozen := &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), vaultRevision: snapshot.Revision, policyEpoch: policyEpoch}
+	for _, binding := range snapshot.Bindings {
+		if slices.Contains(binding.Match.Schemes, "http") {
+			frozen.hasHTTPBinding = true
+			break
+		}
+	}
 	d.snapshots[subj] = frozen
 	delete(d.snapshotFailures, subj)
 	delete(d.unknownVaults, subj)
@@ -961,6 +975,13 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				if intent.snapshot.vaultRevision == 0 {
 					ack.emptySnapshot = intent.snapshot
 				}
+				d.revokeHTTPOriginsLocked(intent.subj)
+				if d.tlsAdmission && intent.snapshot.hasHTTPBinding && d.snapshots[intent.subj] == intent.snapshot {
+					if d.httpOrigins == nil {
+						d.httpOrigins = make(map[subject.Subject]*dnsproxy.HTTPOrigins)
+					}
+					d.httpOrigins[intent.subj] = dnsproxy.NewHTTPOrigins()
+				}
 				d.acked[intent.subj] = ack
 				d.wakeACKWaitersLocked(intent.subj)
 				acknowledged = true
@@ -976,7 +997,7 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				// even when the rejected payload has the same digest. A late result
 				// from a retired registration must not revoke its successor's ACK.
 				if d.acked[intent.subj].registration == intent.registration {
-					delete(d.acked, intent.subj)
+					d.discardACKLocked(intent.subj)
 				}
 				d.dropInstallsLocked(intent.target)
 			}
