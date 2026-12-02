@@ -38,6 +38,10 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 		return nil
 	}
 
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
@@ -50,7 +54,7 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	if pol := s.policies[subj]; pol != nil && pol.degraded != "" {
 		return nil
 	}
-	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, d.acked[subj].fence) {
+	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 		return nil
 	}
 	return d.httpOrigins[subj]
