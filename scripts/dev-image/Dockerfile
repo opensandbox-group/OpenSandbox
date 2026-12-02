@@ -71,6 +71,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_CACHE_DIR=/opt/cache/uv \
     UV_LINK_MODE=copy \
     PNPM_STORE_DIR=/opt/cache/pnpm-store \
+    NPM_CONFIG_CACHE=/opt/cache/npm \
     KUBEBUILDER_ASSETS_DIR=/opt/cache/envtest \
     DOCKER_BUILDKIT=1
 
@@ -391,13 +392,24 @@ RUN if [ "${PREWARM_DEPS}" = "1" ]; then \
     fi
 
 RUN if [ "${PREWARM_DEPS}" = "1" ]; then \
-        mkdir -p "${PNPM_STORE_DIR}" \
-        && if [ -n "${NPM_REGISTRY}" ]; then pnpm config set registry "${NPM_REGISTRY}"; fi \
+        mkdir -p "${PNPM_STORE_DIR}" "${NPM_CONFIG_CACHE}" \
+        && if [ -n "${NPM_REGISTRY}" ]; then \
+            pnpm config set registry "${NPM_REGISTRY}" \
+            && npm config set registry "${NPM_REGISTRY}"; \
+        fi \
         && pnpm config set store-dir "${PNPM_STORE_DIR}" \
         && for js_dir in sdks console/web docs tests/javascript; do \
             if [ -f "/workspace/${js_dir}/package.json" ]; then \
-                echo "==> pnpm install: ${js_dir}"; \
-                (cd "/workspace/${js_dir}" && pnpm install --frozen-lockfile); \
+                if [ -f "/workspace/${js_dir}/pnpm-lock.yaml" ]; then \
+                    echo "==> pnpm install: ${js_dir}"; \
+                    (cd "/workspace/${js_dir}" && pnpm install --frozen-lockfile); \
+                elif [ -f "/workspace/${js_dir}/package-lock.json" ]; then \
+                    echo "==> npm ci: ${js_dir}"; \
+                    (cd "/workspace/${js_dir}" && npm ci); \
+                else \
+                    echo "==> pnpm install (no lockfile): ${js_dir}"; \
+                    (cd "/workspace/${js_dir}" && pnpm install); \
+                fi; \
             fi; \
         done; \
     fi
