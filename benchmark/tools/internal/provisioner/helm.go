@@ -54,7 +54,8 @@ const (
 // BuildHelmValues constructs the profile-pinned Helm values map matching the
 // exact value keys of manifests/charts/opensandbox and its subcharts
 // (base, fast-sandbox, opensandbox-server, ingress-gateway).
-// Tracing is explicitly kept disabled in Phase 1 unless overridden via prof.Stack.HelmValues.
+// When environment.tracing.inCluster (or endpoint) is configured, OTel tracing
+// and cumulative OTLP metrics are wired automatically across components.
 func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
 	oci := prof.Stack.FastSandbox.Runtime.OCI
@@ -79,7 +80,10 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		publishSecret = ociPublishSecretName
 	}
 
-	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN)
+	otelEnabled := tracingEnabled(prof)
+	otelHTTPEndpoint := otelEffectiveHTTPEndpoint(prof)
+	serverOTelEnabled := otelEnabled && otelHTTPEndpoint != ""
+	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN, serverOTelEnabled, otelHTTPEndpoint)
 
 	gatewayValues := map[string]any{
 		"image": map[string]any{
@@ -116,8 +120,10 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			"maxIdleConnsPerHost": 512,
 		},
 	}
-	if prof.Environment.Tracing.InCluster {
-		gatewayValues["env"] = otelMetricsEnvMaps()
+	if otelEnabled {
+		if env := otelGoComponentEnvMaps(prof); len(env) > 0 {
+			gatewayValues["env"] = env
+		}
 	}
 
 	ociValues := map[string]any{
@@ -209,8 +215,8 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			"value": "YES",
 		},
 	}
-	if prof.Environment.Tracing.InCluster {
-		serverEnv = append(serverEnv, otelMetricsEnvMaps()...)
+	if serverOTelEnabled {
+		serverEnv = append(serverEnv, otelServerEnvMaps(prof)...)
 	}
 
 	values := map[string]any{
@@ -226,7 +232,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			},
 		},
 		"tracing": map[string]any{
-			"enabled": false,
+			"enabled": otelEnabled,
 		},
 		"fast-sandbox": fastSandboxValues,
 		"ingress-gateway": map[string]any{
@@ -307,7 +313,7 @@ environments:
 `
 }
 
-func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret string, redisEnabled bool, redisDSN string) string {
+func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret string, redisEnabled bool, redisDSN string, otelEnabled bool, otelHTTPEndpoint string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `[server]
 host = "0.0.0.0"
@@ -341,6 +347,15 @@ enabled = true
 [automation.idle_pause.redis]
 dsn = %q
 `, redisDSN)
+	}
+	if otelEnabled {
+		fmt.Fprintf(&b, `
+[otel]
+enabled = true
+endpoint = %q
+service_name = "opensandbox-server"
+export_interval_millis = 5000
+`, otelHTTPEndpoint)
 	}
 	return b.String()
 }

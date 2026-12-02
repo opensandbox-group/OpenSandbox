@@ -58,9 +58,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 
 	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, actionsAPIVersion, log.Infof)
 
-	otelShutdown, err := telemetry.Init(ctx)
+	otelShutdown, err := telemetry.InitWithTracing(ctx)
 	if err != nil {
-		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
+		log.Warnf("OpenTelemetry telemetry disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
 	}
 	if otelShutdown != nil {

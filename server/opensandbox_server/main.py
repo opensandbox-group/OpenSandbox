@@ -104,11 +104,17 @@ from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
 from opensandbox_server.api.templates import router as templates_router  # noqa: E402
-from opensandbox_server.integrations.otel import setup_otel_metrics, shutdown_otel_metrics  # noqa: E402
+from opensandbox_server.integrations.otel import (  # noqa: E402
+    setup_otel_metrics,
+    setup_otel_tracing,
+    shutdown_otel_metrics,
+    shutdown_otel_tracing,
+)
 from opensandbox_server.integrations.renew_intent.proxy_renew import ProxyRenewCoordinator  # noqa: E402
 from opensandbox_server.middleware.auth import AuthMiddleware  # noqa: E402
 from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # noqa: E402
 from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
+from opensandbox_server.middleware.http_tracing import HttpTracingMiddleware  # noqa: E402
 from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
 from opensandbox_server.services.constants import OPEN_SANDBOX_ORIGIN_HEADER  # noqa: E402
@@ -215,6 +221,7 @@ async def lifespan(app: FastAPI):
         app.state.idle_pause_sweeper = None
 
     setup_otel_metrics(app_config.otel)
+    setup_otel_tracing(app_config.otel)
 
     yield
 
@@ -224,6 +231,7 @@ async def lifespan(app: FastAPI):
     consumer = getattr(app.state, "renew_intent_consumer", None)
     if consumer is not None:
         await consumer.stop()
+    shutdown_otel_tracing()
     shutdown_otel_metrics()
     aclose = getattr(sandbox_service, "aclose", None)
     if inspect.iscoroutinefunction(aclose):
@@ -265,8 +273,12 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=[OPEN_SANDBOX_ORIGIN_HEADER],
 )
-# RequestIdMiddleware wraps auth and CORS so every response (including 401 from
-# AuthMiddleware) gets X-Request-ID and logs have request_id in context.
+# HttpTracingMiddleware runs inside RequestIdMiddleware (so request_id is
+# available as a span attribute) and outside CORS/AuthMiddleware (so auth
+# rejections are traced and inbound traceparent is attached for all routes).
+app.add_middleware(HttpTracingMiddleware)
+# RequestIdMiddleware wraps auth, CORS, and tracing so every response (including
+# 401 from AuthMiddleware) gets X-Request-ID and logs have request_id in context.
 app.add_middleware(RequestIdMiddleware)
 # HttpMetricsMiddleware is the outermost user middleware so auth failures and
 # other early responses are included. Unmatched routes use the bounded "unknown" label.
