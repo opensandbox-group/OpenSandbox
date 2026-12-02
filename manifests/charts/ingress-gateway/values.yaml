@@ -125,7 +125,8 @@ gateway:
 
   # -- Additional environment variables for the gateway container
   # (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics and traces;
-  # set OTEL_TRACES_EXPORTER=none for metrics-only or OTEL_TRACES_SAMPLER for ratio sampling).
+  # set OTEL_TRACES_EXPORTER=none for metrics-only, OTEL_TRACES_SAMPLER for ratio sampling,
+  # and OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative when exporting to Prometheus / OTel Collector prometheusexporter).
   env: []
 
   # -- Resource requests and limits for the gateway.
