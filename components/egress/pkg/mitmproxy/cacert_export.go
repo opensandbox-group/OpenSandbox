@@ -73,12 +73,12 @@ func purgeStaleExportedCAFrom(rootDir string) {
 	}
 }
 
-// PreparedRootCA owns a validated public bundle whose system trust is installed.
-// Publishing its shared file is a separate readiness commit by the caller.
+// PreparedRootCA owns an unpublished staged public bundle with installed trust.
+// The caller must Close it after either publication or abandonment.
 type PreparedRootCA struct {
-	canonical []byte
-	signer    *x509.Certificate
-	dst       string
+	tmpPath string
+	signer  *x509.Certificate
+	dst     string
 }
 
 // PrepareRootCA validates the running signer's private source and installs trust
@@ -122,21 +122,39 @@ func prepareRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTru
 	if err := installTrust(canonical); err != nil {
 		return nil, fmt.Errorf("install mitm CA into system trust store: %w", err)
 	}
-	return &PreparedRootCA{canonical: canonical, signer: signer, dst: filepath.Join(rootDir, mitmCACertName)}, nil
+	dst := filepath.Join(rootDir, mitmCACertName)
+	tmpPath, err := stageCAFile(dst, canonical)
+	if err != nil {
+		return nil, fmt.Errorf("stage mitm CA for %s: %w", dst, err)
+	}
+	return &PreparedRootCA{tmpPath: tmpPath, signer: signer, dst: dst}, nil
 }
 
-// Publish atomically releases the prepared CA only while its signer is valid.
+// Publish commits only the final rename, so the caller can serialize it with
+// child registration and exit recording. Certificate validity is rechecked.
 func (prepared *PreparedRootCA) Publish() error {
-	if prepared == nil || prepared.signer == nil || prepared.dst == "" || len(prepared.canonical) == 0 {
+	if prepared == nil || prepared.signer == nil || prepared.dst == "" || prepared.tmpPath == "" {
 		return fmt.Errorf("mitm CA publication was not prepared")
 	}
 	if err := validateCACertificate(prepared.signer); err != nil {
 		return err
 	}
-	if err := writeCAFile(prepared.dst, prepared.canonical); err != nil {
+	if err := os.Rename(prepared.tmpPath, prepared.dst); err != nil {
 		return fmt.Errorf("publish mitm CA to %s: %w", prepared.dst, err)
 	}
-	log.Infof("[mitmproxy] published root CA to %s", prepared.dst)
+	prepared.tmpPath = ""
+	return nil
+}
+
+// Close removes an abandoned staged file. It is a no-op after publication.
+func (prepared *PreparedRootCA) Close() error {
+	if prepared == nil || prepared.tmpPath == "" {
+		return nil
+	}
+	if err := os.Remove(prepared.tmpPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	prepared.tmpPath = ""
 	return nil
 }
 
@@ -326,23 +344,38 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) error {
 }
 
 func writeCAFile(dst string, cert []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+mitmCACertName+".tmp-*")
+	tmpPath, err := stageCAFile(dst, cert)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
+	return os.Rename(tmpPath, dst)
+}
+
+func stageCAFile(dst string, cert []byte) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+mitmCACertName+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	staged := false
+	defer func() {
+		if !staged {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	if _, err := tmp.Write(cert); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(tmpPath, dst)
+	staged = true
+	return tmpPath, nil
 }

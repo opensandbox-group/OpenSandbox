@@ -31,6 +31,7 @@ func exportRootCA(confDir, home, rootDir string, signer []byte, install func([]b
 	if err != nil {
 		return err
 	}
+	defer func() { _ = prepared.Close() }()
 	return prepared.Publish()
 }
 
@@ -493,6 +494,7 @@ func TestPrepareRootCARequiresExplicitPublication(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prepared.Close()) })
 	require.True(t, trusted)
 	_, err = os.Lstat(dst)
 	require.ErrorIs(t, err, os.ErrNotExist, "successful private preparation must not release bootstrap")
@@ -514,4 +516,22 @@ func TestPrepareRootCATrustFailureLeavesCAInvisible(t *testing.T) {
 	require.Nil(t, prepared)
 	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestPreparedRootCAAbandonRemovesStagedFile(t *testing.T) {
+	confDir, exportDir := t.TempDir(), t.TempDir()
+	signer := generateTestCA(t, "abandoned-ca")
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), signer.certPEM, 0o600))
+	prepared, err := prepareRootCA(confDir, "", exportDir, signer.certPEM, func([]byte) error { return nil })
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prepared.Close()) })
+	staged, err := os.ReadDir(exportDir)
+	require.NoError(t, err)
+	require.Len(t, staged, 1)
+	require.NotEqual(t, mitmCACertName, staged[0].Name())
+	require.NoError(t, prepared.Close())
+	require.NoError(t, prepared.Close(), "abandonment cleanup must be idempotent")
+	remaining, err := os.ReadDir(exportDir)
+	require.NoError(t, err)
+	require.Empty(t, remaining, "abandonment must neither publish nor leave a staged CA")
 }

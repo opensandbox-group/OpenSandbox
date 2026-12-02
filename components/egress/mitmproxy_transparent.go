@@ -55,6 +55,7 @@ type mitmTransparent struct {
 	caHome          string
 	signerCA        []byte
 	caPublish       func() error // initial shared-file commit, after redirect preparation
+	caDiscard       func() error // removes an abandoned staged CA file
 	subjectOwner    *fastSandboxSubjectLaunchOwner
 	revisionOwner   *revisionLaunchOwner
 	nextGen         uint64 // owned by mu; monotonic gen counter handed to each Launch
@@ -68,23 +69,57 @@ type mitmTransparent struct {
 }
 
 func (m *mitmTransparent) publishRunning(
+	ctx context.Context,
 	r *mitmproxy.Running,
 	session revisionProcessSession,
 	gen uint64,
-) bool {
+) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.stopping || (m.revisionOwner != nil && m.revisionOwner.server != nil) ||
-		(m.cfg.RequireSignerCA && (m.launchExited || m.launchGen != gen)) ||
-		(m.subjectOwner != nil && (m.launchExited || m.launchGen != gen)) {
-		return false
+	if m.stopping {
+		return revision.ErrClosed
+	}
+	if m.revisionOwner != nil && m.revisionOwner.server != nil {
+		return errInvalidRevisionBootstrap
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.launchExited || m.launchGen != gen {
+		return revision.ErrTransportUnavailable
+	}
+	if err := m.publishCALocked(); err != nil {
+		return err
 	}
 	m.running = r
 	m.revisionSession = session
 	m.currentGen = gen
 	m.launchGen, m.pending = 0, nil
 	m.subjectOwner.published(r)
-	return true
+	return nil
+}
+
+// The caller holds m.mu through both the final rename and child registration.
+func (m *mitmTransparent) publishCALocked() error {
+	if m.caPublish != nil {
+		if err := m.caPublish(); err != nil {
+			return err
+		}
+		m.caPublish = nil
+	}
+	return nil
+}
+
+func (m *mitmTransparent) discardPreparedCA() {
+	m.mu.Lock()
+	discard := m.caDiscard
+	m.caPublish, m.caDiscard = nil, nil
+	m.mu.Unlock()
+	if discard != nil {
+		if err := discard(); err != nil {
+			log.Errorf("[mitmproxy] staged CA cleanup failed: %v", err)
+		}
+	}
 }
 
 func (m *mitmTransparent) claimForShutdown() (*mitmproxy.Running, revisionProcessSession) {
@@ -206,6 +241,7 @@ func launchTagged(cfg mitmproxy.Config, restartCh chan<- exitEvent, shutdownCh <
 type mitmCAPreparation struct {
 	signer  []byte
 	publish func() error
+	discard func() error
 }
 
 // mitmLaunchDependencies are the process and listener boundaries used by both
@@ -241,7 +277,7 @@ func prepareSidecarCA(ctx context.Context, running *mitmproxy.Running, home stri
 	if err != nil {
 		return mitmCAPreparation{}, err
 	}
-	return mitmCAPreparation{signer: cert, publish: prepared.Publish}, nil
+	return mitmCAPreparation{signer: cert, publish: prepared.Publish, discard: prepared.Close}, nil
 }
 
 func waitMitmRetry(ctx context.Context, shutdown <-chan struct{}, delay time.Duration) bool {
@@ -384,6 +420,14 @@ func (m *mitmTransparent) launchAndListen(ctx context.Context, deps mitmLaunchDe
 			return nil, fmt.Errorf("mitmproxy signer CA verifier is unavailable")
 		}
 		prepared, err := deps.ca(launchCtx, result.running, home, expected)
+		retained := false
+		defer func() {
+			if !retained && prepared.discard != nil {
+				if err := prepared.discard(); err != nil {
+					log.Errorf("[mitmproxy] staged CA cleanup failed: %v", err)
+				}
+			}
+		}()
 		cert := prepared.signer
 		if err != nil || len(cert) == 0 {
 			m.cleanupLaunch(result)
@@ -410,6 +454,8 @@ func (m *mitmTransparent) launchAndListen(ctx context.Context, deps mitmLaunchDe
 			}
 			m.signerCA = cert
 			m.caPublish = prepared.publish
+			m.caDiscard = prepared.discard
+			retained = true
 		}
 		m.mu.Unlock()
 	}
@@ -420,6 +466,7 @@ func (m *mitmTransparent) launchAndListen(ctx context.Context, deps mitmLaunchDe
 // checkpoint used by restart. Publication uses the live caller context, not the
 // now-cancelled launch/listen timeout context.
 func (m *mitmTransparent) startInitial(ctx context.Context, deps mitmLaunchDependencies, prepare func() error) error {
+	defer m.discardPreparedCA()
 	// Always-rule reload can invalidate a clean capture. Bound only policy
 	// recaptures here; unpublished child exits are not queued to the watcher.
 	const maxAttempts = 3
@@ -434,40 +481,13 @@ func (m *mitmTransparent) startInitial(ctx context.Context, deps mitmLaunchDepen
 				m.cleanupLaunch(result)
 				return err
 			}
-			if m.cfg.RequireSignerCA {
-				m.mu.RLock()
-				publish, stopping := m.caPublish, m.stopping
-				active := !m.launchExited && m.launchGen == result.generation
-				m.mu.RUnlock()
-				if stopping || ctx.Err() != nil || !active {
-					m.cleanupLaunch(result)
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if stopping {
-						return revision.ErrClosed
-					}
-					return revision.ErrTransportUnavailable
-				}
-				if publish == nil {
-					m.cleanupLaunch(result)
-					return fmt.Errorf("mitmproxy CA publication is unavailable")
-				}
-				if err := publish(); err != nil {
-					m.cleanupLaunch(result)
-					return err
-				}
-				m.mu.Lock()
-				m.caPublish = nil
-				m.mu.Unlock()
-			}
 			// Redirect installation appends rules; never repeat its side effects.
 			prepared = true
 		}
 		if m.revisionOwner != nil && m.revisionOwner.server != nil {
 			err = publishRevisionReady(ctx, m, result)
-		} else if !m.publishRunning(result.running, result.session, result.generation) {
-			err = revision.ErrClosed
+		} else {
+			err = m.publishRunning(ctx, result.running, result.session, result.generation)
 		}
 		if err == nil {
 			return nil
@@ -597,17 +617,11 @@ func (m *mitmTransparent) restartWithBackoffUsing(ctx context.Context, gate *mit
 		if err == nil {
 			if m.revisionOwner != nil && m.revisionOwner.server != nil {
 				err = publishRevisionReady(ctx, m, result)
-			} else if !m.publishRunning(result.running, result.session, result.generation) {
-				// A subject child can exit after readiness but before publication.
-				// Retry that attempt; only shutdown makes rejection terminal.
-				err = revision.ErrTransportUnavailable
-				m.mu.RLock()
-				if m.stopping {
-					err = revision.ErrClosed
-				}
-				m.mu.RUnlock()
 			} else {
-				gate.SetReady(true)
+				err = m.publishRunning(ctx, result.running, result.session, result.generation)
+				if err == nil {
+					gate.SetReady(true)
+				}
 			}
 			if err == nil {
 				log.Infof("[mitmproxy] mitmdump restarted (gen %d, attempt %d)", result.generation, attempt)

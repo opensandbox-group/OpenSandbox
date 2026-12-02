@@ -266,3 +266,64 @@ func TestClassicSignerChangeStopsAutomaticReplacement(t *testing.T) {
 	require.True(t, gate.MitmPending())
 	require.Nil(t, m.running)
 }
+
+func TestFastSandboxAllModeRejectsExitedOrSupersededReplacement(t *testing.T) {
+	for _, fault := range []string{"exit", "generation"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Setenv(constants.EnvMitmproxyTransparent, "true")
+			gate := mitmproxy.NewHealthGate()
+			gate.SetReady(false)
+			// Explicit all has neither a signer-CA requirement nor a subject owner.
+			m := &mitmTransparent{
+				cfg:       mitmproxy.Config{ListenPort: 18081},
+				restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}),
+			}
+			var onExit func(error)
+			var accepted *mitmproxy.Running
+			launches, retries := 0, 0
+			deps := mitmLaunchDependencies{
+				launch: func(cfg mitmproxy.Config) (*mitmproxy.Running, error) {
+					launches++
+					onExit = cfg.OnExit
+					child := &mitmproxy.Running{}
+					if launches == 2 {
+						accepted = child
+					}
+					return child, nil
+				},
+				listen: func(context.Context, string, time.Duration) error {
+					if launches == 1 {
+						if fault == "exit" {
+							onExit(nil)
+						} else {
+							m.mu.Lock()
+							m.launchGen++
+							m.mu.Unlock()
+						}
+					}
+					return nil
+				},
+				retry: func(context.Context, <-chan struct{}, time.Duration) bool {
+					retries++
+					require.True(t, gate.MitmPending())
+					require.Nil(t, m.running, "an exited or superseded child must never become current")
+					require.Empty(t, m.restartCh)
+					return retries == 1
+				},
+			}
+			m.restartWithBackoffUsing(context.Background(), gate, deps)
+			require.Equal(t, 2, launches)
+			require.Equal(t, 1, retries)
+			require.Same(t, accepted, m.running)
+			require.False(t, gate.MitmPending())
+			require.Empty(t, m.restartCh)
+			onExit(nil)
+			select {
+			case event := <-m.restartCh:
+				require.Equal(t, m.currentGen, event.gen)
+			default:
+				t.Fatal("the live replacement's later exit must still notify the watcher")
+			}
+		})
+	}
+}

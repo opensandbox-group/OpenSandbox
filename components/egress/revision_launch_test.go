@@ -220,7 +220,7 @@ func TestMitmTransparentShutdownFencesLaterProcessPublication(t *testing.T) {
 	require.Nil(t, m.revisionSession)
 
 	newSession := &fakeRevisionProcessSession{}
-	require.False(t, m.publishRunning(&mitmproxy.Running{}, newSession, 4))
+	require.ErrorIs(t, m.publishRunning(context.Background(), &mitmproxy.Running{}, newSession, 4), revision.ErrClosed)
 	require.Nil(t, m.running)
 	require.Nil(t, m.revisionSession)
 }
