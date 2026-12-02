@@ -169,7 +169,7 @@ opensandbox-bench trace ./traces-dump --top-slow 5
 opensandbox-bench trace ./traces-dump --trace-id <trace_id> --json
 ```
 
-`trace pull` writes normalized `<output>/traces/<trace_id>.json` files (compatible with `opensandbox-bench trace <dir>`) and emits `{output, namespace, jaeger_service, services_queried, traces_pulled, total_spans, files}` with `--json`. `trace probe` exits `2` if any probed lifecycle operation fails and emits `{template_id, passed, operations, pulled_traces}` with `--json`.
+`trace pull` writes normalized `<output>/traces/<trace_id>.json` files (compatible with `opensandbox-bench trace <dir>`) and emits `{output, namespace, jaeger_service, services_queried, traces_pulled, total_spans, files}` with `--json`. `trace probe` exits `2` (`passed: false`) if any probed lifecycle operation fails or, when `--output` is set, if pulling from Jaeger fails or any probed trace ID is missing, and emits `{template_id, passed, operations, pulled_traces}` with `--json`. Capturing end-to-end traces requires tracing-capable component images (for example candidate images built via `opensandbox-bench build --write-values` and passed to `env up --values`); older pinned baseline images (`release-1.3.0-rc.3`) safely ignore the `[otel]` config section and `OTEL_*` variables.
 
 ## Reference ACK Environment
 

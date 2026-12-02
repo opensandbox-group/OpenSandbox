@@ -222,18 +222,43 @@ pulls the probed trace IDs into <output>/traces/<trace_id>.json.`,
 			}
 			jc, err := trace.NewJaegerProxyClient(kc.RestConfig, namespace, jaegerService, port)
 			if err != nil {
-				return err
-			}
-			pulled, pullErr := jc.PullTraces(cmd.Context(), trace.PullOptions{
-				OutputDir:   outputDir,
-				TraceIDs:    res.TraceIDs,
-				WriteRaw:    writeRaw,
-				WaitTimeout: 5 * time.Second,
-			})
-			if pullErr != nil {
-				a.Logger.Warn("failed to pull probed traces from Jaeger", "error", pullErr)
+				res.Passed = false
+				msg := fmt.Sprintf("init Jaeger client for trace pull: %v", err)
+				if res.Error == "" {
+					res.Error = msg
+				}
+				if probeErr == nil {
+					probeErr = fmt.Errorf("%s", msg)
+				}
 			} else {
-				res.PulledTraces = pulled
+				pulled, pullErr := jc.PullTraces(cmd.Context(), trace.PullOptions{
+					OutputDir:   outputDir,
+					TraceIDs:    res.TraceIDs,
+					WriteRaw:    writeRaw,
+					WaitTimeout: 5 * time.Second,
+				})
+				if pullErr != nil {
+					res.Passed = false
+					msg := fmt.Sprintf("pull probed traces from Jaeger: %v", pullErr)
+					if res.Error == "" {
+						res.Error = msg
+					}
+					if probeErr == nil {
+						probeErr = fmt.Errorf("%s", msg)
+					}
+				} else {
+					res.PulledTraces = pulled
+					if len(pulled.MissingTraceIDs) > 0 {
+						res.Passed = false
+						msg := fmt.Sprintf("missing %d/%d probed trace(s) in Jaeger: %s", len(pulled.MissingTraceIDs), len(res.TraceIDs), strings.Join(pulled.MissingTraceIDs, ", "))
+						if res.Error == "" {
+							res.Error = msg
+						}
+						if probeErr == nil {
+							probeErr = fmt.Errorf("%s", msg)
+						}
+					}
+				}
 			}
 		}
 
@@ -258,6 +283,9 @@ pulls the probed trace IDs into <output>/traces/<trace_id>.json.`,
 				if res.PulledTraces != nil {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Pulled %d/%d trace(s) (%d spans) into %s\n",
 						res.PulledTraces.TracesPulled, len(res.TraceIDs), res.PulledTraces.TotalSpans, res.PulledTraces.Output)
+					if len(res.PulledTraces.MissingTraceIDs) > 0 {
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Missing trace ID(s): %s\n", strings.Join(res.PulledTraces.MissingTraceIDs, ", "))
+					}
 				}
 			}
 		}
