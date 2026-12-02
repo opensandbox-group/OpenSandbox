@@ -142,6 +142,12 @@ public class NetworkPolicy
     public NetworkRuleAction? DefaultAction { get; set; }
 
     /// <summary>
+    /// Optional DNS mode: "forward" or "closed".
+    /// </summary>
+    [JsonPropertyName("dnsMode")]
+    public string? DnsMode { get; set; }
+
+    /// <summary>
     /// Gets or sets the list of egress rules evaluated in order.
     /// </summary>
     [JsonPropertyName("egress")]

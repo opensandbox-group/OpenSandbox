@@ -63,6 +63,89 @@ func TestProxyAlwaysOverlayPrecedence(t *testing.T) {
 	require.Equal(t, policy.ActionDeny, proxy.effectivePolicy.Evaluate("nope.test."), "effective policy includes always deny")
 }
 
+func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
+	t.Setenv(constants.EnvNameserverExempt, "127.0.0.1")
+	resetNameserverExemptCache(t)
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	forwarded := make(chan string, 4)
+	upstream := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		forwarded <- r.Question[0].Name
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("203.0.113.7")}}
+		_ = w.WriteMsg(resp)
+	})}
+	started := make(chan struct{})
+	upstream.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = upstream.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstream.Shutdown() })
+	<-started
+
+	pol, err := policy.ParsePolicy(`{"dnsMode":"closed","defaultAction":"deny","egress":[
+		{"action":"deny","target":"blocked.example.com"},
+		{"action":"allow","target":"exact.example.com"},
+		{"action":"allow","target":"*.example.com"}
+	]}`)
+	require.NoError(t, err)
+	proxy := &Proxy{upstreams: []string{conn.LocalAddr().String()}, activeUpstreams: []string{conn.LocalAddr().String()}, upstreamExchangeTimeout: time.Second}
+	proxy.UpdatePolicy(pol)
+	for _, tc := range []struct {
+		host    string
+		qtype   uint16
+		rcode   int
+		address string
+	}{
+		{"free.example.com.", dns.TypeA, dns.RcodeSuccess, closedDNSIPv4},
+		{"free.example.com.", dns.TypeAAAA, dns.RcodeSuccess, closedDNSIPv6},
+		{"free.example.com.", dns.TypeTXT, dns.RcodeRefused, ""},
+		{"blocked.example.com.", dns.TypeA, dns.RcodeNameError, ""},
+		{"exact.example.com.", dns.TypeA, dns.RcodeSuccess, "203.0.113.7"},
+	} {
+		w := &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
+		q := new(dns.Msg)
+		q.SetQuestion(tc.host, tc.qtype)
+		proxy.serveDNS(w, q)
+		require.Len(t, w.msgs, 1)
+		require.Equal(t, tc.rcode, w.msgs[0].Rcode, tc.host)
+		if tc.address != "" {
+			require.Len(t, w.msgs[0].Answer, 1)
+			switch answer := w.msgs[0].Answer[0].(type) {
+			case *dns.A:
+				require.Equal(t, tc.address, answer.A.String())
+			case *dns.AAAA:
+				require.Equal(t, tc.address, answer.AAAA.String())
+			default:
+				t.Fatalf("unexpected DNS answer %T", answer)
+			}
+		}
+	}
+	require.Equal(t, "exact.example.com.", <-forwarded)
+	select {
+	case name := <-forwarded:
+		t.Fatalf("unexpected upstream query: %s", name)
+	default:
+	}
+	require.Nil(t, proxy.onResolved)
+	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com")
+	require.ErrorContains(t, err, "installer unavailable")
+	installed := false
+	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
+		require.Equal(t, "free.example.com", domain)
+		require.Len(t, ips, 1)
+		require.Equal(t, "203.0.113.7", ips[0].Addr.String())
+		installed = true
+		return nil
+	})
+	address, err := proxy.ResolveClosedDomain(context.Background(), "free.example.com")
+	require.NoError(t, err)
+	require.Equal(t, "203.0.113.7", address)
+	require.True(t, installed, "nft grant must precede the address returned to mitmproxy")
+	_, err = proxy.ResolveClosedDomain(context.Background(), "blocked.example.com")
+	require.ErrorContains(t, err, "denied")
+}
+
 func TestExtractResolvedIPs(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.Answer = []dns.RR{

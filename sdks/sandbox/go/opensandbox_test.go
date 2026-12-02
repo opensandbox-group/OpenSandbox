@@ -2912,6 +2912,7 @@ func TestCreateSandbox_WithNetworkPolicy(t *testing.T) {
 		if req.NetworkPolicy.DefaultAction != "deny" {
 			assert.Fail(t, fmt.Sprintf("DefaultAction = %q, want deny", req.NetworkPolicy.DefaultAction))
 		}
+		require.Equal(t, "closed", req.NetworkPolicy.DNSMode)
 		require.Len(t, req.NetworkPolicy.Egress, 1)
 		if req.NetworkPolicy.Egress[0].Target != "api.example.com" {
 			assert.Fail(t, fmt.Sprintf("Target = %q, want api.example.com", req.NetworkPolicy.Egress[0].Target))
@@ -2930,6 +2931,7 @@ func TestCreateSandbox_WithNetworkPolicy(t *testing.T) {
 		ResourceLimits: ResourceLimits{"cpu": "500m"},
 		NetworkPolicy: &NetworkPolicy{
 			DefaultAction: "deny",
+			DNSMode:       "closed",
 			Egress: []NetworkRule{
 				{Action: "allow", Target: "api.example.com"},
 			},

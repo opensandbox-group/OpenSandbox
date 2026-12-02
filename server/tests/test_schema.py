@@ -943,6 +943,16 @@ class TestNetworkPolicy:
         assert policy.egress == []
         assert policy.model_dump(by_alias=True, exclude_none=True) == {"egress": []}
 
+    def test_closed_dns_mode_round_trip_and_default_deny(self):
+        policy = NetworkPolicy.model_validate({"dnsMode": "closed", "egress": []})
+        assert policy.model_dump(by_alias=True, exclude_none=True) == {
+            "dnsMode": "closed", "egress": [],
+        }
+        with pytest.raises(ValueError, match="requires defaultAction=deny"):
+            NetworkPolicy.model_validate({"dnsMode": "closed", "defaultAction": "allow"})
+        with pytest.raises(ValueError):
+            NetworkPolicy.model_validate({"dnsMode": "unknown"})
+
     def test_preserves_default_action_field_name(self):
         policy = NetworkPolicy.model_validate({"default_action": "deny"})
         assert policy.model_dump(by_alias=True, exclude_none=True) == {

@@ -566,6 +566,40 @@ def ensure_credential_proxy_configured(
         )
 
 
+def ensure_closed_dns_configured(
+    network_policy: Optional["NetworkPolicy"],
+    credential_proxy: Optional["CredentialProxyConfig"],
+    egress_config: Optional["EgressConfig"],
+    env: Optional[Dict[str, Optional[str]]] = None,
+) -> None:
+    """Reject closed DNS before starting a sidecar that cannot route synthetic answers."""
+    if network_policy is None or network_policy.dns_mode != "closed":
+        return
+    if egress_config is None or egress_config.mode != "dns+nft":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": 'networkPolicy.dnsMode=closed requires server [egress].mode = "dns+nft".',
+            },
+        )
+    mitm_enabled = credential_proxy is not None and credential_proxy.enabled
+    mitm_enabled = mitm_enabled or str((env or {}).get(
+        "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", ""
+    )).strip().lower() in {"1", "true", "yes", "on"}
+    if not mitm_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    "networkPolicy.dnsMode=closed requires credentialProxy.enabled=true "
+                    "or OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true."
+                ),
+            },
+        )
+
+
 _GVISOR_NAT_INCOMPATIBLE_RUNTIMES = frozenset({"gvisor"})
 
 
@@ -682,6 +716,7 @@ __all__ = [
     "ensure_metadata_labels",
     "ensure_egress_configured",
     "ensure_credential_proxy_configured",
+    "ensure_closed_dns_configured",
     "ensure_valid_volume_name",
     "ensure_valid_mount_path",
     "ensure_valid_sub_path",

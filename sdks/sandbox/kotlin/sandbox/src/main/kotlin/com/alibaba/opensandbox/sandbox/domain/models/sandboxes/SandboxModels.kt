@@ -400,15 +400,22 @@ class NetworkRule private constructor(
  * Egress network policy matching the sidecar `/policy` request body.
  *
  * @property defaultAction Default action when no egress rule matches. Defaults to "deny".
+ * @property dnsMode Optional DNS mode. Closed requires default-deny with transparent MITM.
  * @property egress Egress rules evaluated in order
  */
 class NetworkPolicy private constructor(
     val defaultAction: DefaultAction?,
+    val dnsMode: DnsMode?,
     val egress: List<NetworkRule>?,
 ) {
     enum class DefaultAction {
         ALLOW,
         DENY,
+    }
+
+    enum class DnsMode {
+        FORWARD,
+        CLOSED,
     }
 
     companion object {
@@ -418,10 +425,16 @@ class NetworkPolicy private constructor(
 
     class Builder {
         private var defaultAction: DefaultAction = DefaultAction.DENY
+        private var dnsMode: DnsMode? = null
         private val egress = mutableListOf<NetworkRule>()
 
         fun defaultAction(action: DefaultAction): Builder {
             this.defaultAction = action
+            return this
+        }
+
+        fun dnsMode(mode: DnsMode): Builder {
+            this.dnsMode = mode
             return this
         }
 
@@ -439,6 +452,7 @@ class NetworkPolicy private constructor(
         fun build(): NetworkPolicy {
             return NetworkPolicy(
                 defaultAction = defaultAction,
+                dnsMode = dnsMode,
                 egress = egress.toList(),
             )
         }

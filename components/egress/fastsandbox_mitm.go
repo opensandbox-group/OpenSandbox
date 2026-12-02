@@ -154,6 +154,7 @@ func startFastSandboxActiveSocket(ctx context.Context, srv *fastSandboxPolicySer
 	activeSrv, cleanup, err := credentialvault.StartActiveSocketServerRequestAware(
 		srv.handleCredentialVaultActive,
 		credentialvault.NewResolveHandler(srv.resolveVaultAccess),
+		nil,
 		socketPath, int(mitmGID))
 	if err != nil {
 		log.Fatalf("credential vault active socket: %v", err)

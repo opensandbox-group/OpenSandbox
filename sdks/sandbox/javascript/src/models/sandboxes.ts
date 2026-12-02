@@ -78,6 +78,8 @@ export interface NetworkPolicy extends Record<string, unknown> {
    * Default action when no egress rule matches. Defaults to "deny".
    */
   defaultAction?: NetworkRuleAction;
+  /** Optional DNS mode; closed requires default deny and transparent MITM. */
+  dnsMode?: "forward" | "closed";
   /**
    * List of egress rules evaluated in order.
    */

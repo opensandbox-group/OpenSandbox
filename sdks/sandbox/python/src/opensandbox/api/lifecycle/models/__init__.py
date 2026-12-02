@@ -79,6 +79,7 @@ from .metrics_event import MetricsEvent
 from .metrics_event_event_type import MetricsEventEventType
 from .network_policy import NetworkPolicy
 from .network_policy_default_action import NetworkPolicyDefaultAction
+from .network_policy_dns_mode import NetworkPolicyDnsMode
 from .network_rule import NetworkRule
 from .network_rule_action import NetworkRuleAction
 from .ossfs import OSSFS
@@ -170,6 +171,7 @@ __all__ = (
     "MetricsEventEventType",
     "NetworkPolicy",
     "NetworkPolicyDefaultAction",
+    "NetworkPolicyDnsMode",
     "NetworkRule",
     "NetworkRuleAction",
     "OSSFS",

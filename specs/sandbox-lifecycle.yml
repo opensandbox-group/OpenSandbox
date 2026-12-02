@@ -2657,6 +2657,19 @@ components:
           type: string
           enum: [allow, deny]
           description: Default action when no egress rule matches. Defaults to "deny".
+        dnsMode:
+          type: string
+          enum: [forward, closed]
+          description: |
+            Optional; omitted or forward keeps existing DNS behavior. closed
+            requires defaultAction: deny, dns+nft enforcement and transparent
+            MITM in the sidecar profile. It answers wildcard-allowed A/AAAA
+            locally with synthetic addresses and refuses other query types;
+            exact-name allows still resolve upstream. The transparent proxy
+            rechecks the same name policy before resolving and connecting.
+            This prevents guest-chosen wildcard labels from leaving through
+            the DNS proxy. DNS tunneled over an allowed connection remains
+            outside this guarantee.
         egress:
           type: array
           description: List of egress rules evaluated in order.

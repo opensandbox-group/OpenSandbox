@@ -55,6 +55,7 @@ from opensandbox_server.services.helpers import (
     upstream_proxy_egress_env,
 )
 from opensandbox_server.services.validators import (
+    ensure_closed_dns_configured,
     ensure_credential_proxy_configured,
     ensure_egress_configured,
     ensure_egress_runtime_compatible,
@@ -219,6 +220,9 @@ class DockerNetworkingMixin:
         ensure_egress_configured(request.network_policy, self.app_config.egress)
         ensure_credential_proxy_configured(
             request.credential_proxy, request.network_policy, self.app_config.egress
+        )
+        ensure_closed_dns_configured(
+            request.network_policy, request.credential_proxy, self.app_config.egress, request.env
         )
         ensure_egress_runtime_compatible(request.network_policy, self.app_config.secure_runtime)
 

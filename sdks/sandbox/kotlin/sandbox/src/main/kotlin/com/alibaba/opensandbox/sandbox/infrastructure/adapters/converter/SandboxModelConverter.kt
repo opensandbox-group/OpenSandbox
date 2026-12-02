@@ -131,6 +131,12 @@ internal object SandboxModelConverter {
             }
         return ApiNetworkPolicy(
             defaultAction = apiDefaultAction,
+            dnsMode =
+                when (dnsMode) {
+                    NetworkPolicy.DnsMode.FORWARD -> ApiNetworkPolicy.DnsMode.forward
+                    NetworkPolicy.DnsMode.CLOSED -> ApiNetworkPolicy.DnsMode.closed
+                    null -> null
+                },
             egress = apiEgress,
         )
     }
@@ -171,6 +177,13 @@ internal object SandboxModelConverter {
         return NetworkPolicy
             .builder()
             .defaultAction(defaultAction)
+            .apply {
+                when (this@toDomainNetworkPolicy.dnsMode) {
+                    ApiNetworkPolicy.DnsMode.forward -> dnsMode(NetworkPolicy.DnsMode.FORWARD)
+                    ApiNetworkPolicy.DnsMode.closed -> dnsMode(NetworkPolicy.DnsMode.CLOSED)
+                    null -> Unit
+                }
+            }
             .egress(this.egress?.map { it.toDomainNetworkRule() } ?: emptyList())
             .build()
     }
@@ -212,6 +225,13 @@ internal object SandboxModelConverter {
         return NetworkPolicy
             .builder()
             .defaultAction(defaultAction)
+            .apply {
+                when (this@toDomainEgressNetworkPolicy.dnsMode) {
+                    ApiEgressNetworkPolicy.DnsMode.forward -> dnsMode(NetworkPolicy.DnsMode.FORWARD)
+                    ApiEgressNetworkPolicy.DnsMode.closed -> dnsMode(NetworkPolicy.DnsMode.CLOSED)
+                    null -> Unit
+                }
+            }
             .egress(this.egress?.map { it.toDomainEgressNetworkRule() } ?: emptyList())
             .build()
     }

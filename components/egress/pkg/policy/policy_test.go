@@ -90,6 +90,45 @@ func TestParsePolicy_InvalidDefaultAction(t *testing.T) {
 	require.Equal(t, ActionAllow, p.DefaultAction)
 }
 
+func TestClosedDNSModeRequiresDefaultDeny(t *testing.T) {
+	for _, raw := range []string{
+		`{"dnsMode":"invalid"}`,
+		`{"dnsMode":"closed","defaultAction":"allow"}`,
+	} {
+		_, err := ParsePolicy(raw)
+		require.Error(t, err)
+	}
+	forward, err := ParsePolicy(`{"defaultAction":"deny"}`)
+	require.NoError(t, err)
+	require.Empty(t, forward.DNSMode, "omitted mode keeps the old JSON shape")
+	closed, err := ParsePolicy(`{"dnsMode":"closed","defaultAction":"deny"}`)
+	require.NoError(t, err)
+	require.Equal(t, DNSModeClosed, closed.DNSMode)
+}
+
+func TestDomainDecisionPreservesFirstMatchAndWildcardKind(t *testing.T) {
+	pol, err := ParsePolicy(`{"defaultAction":"deny","dnsMode":"closed","egress":[
+		{"action":"deny","target":"blocked.example.com"},
+		{"action":"allow","target":"*.example.com"},
+		{"action":"allow","target":"exact.example.com"}
+	]}`)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		host     string
+		action   string
+		wildcard bool
+	}{
+		{"blocked.example.com.", ActionDeny, false},
+		{"free.example.com.", ActionAllow, true},
+		{"exact.example.com.", ActionAllow, true},
+		{"example.com.", ActionDeny, false},
+	} {
+		action, wildcard := pol.DomainDecision(tc.host)
+		require.Equal(t, tc.action, action, tc.host)
+		require.Equal(t, tc.wildcard, wildcard, tc.host)
+	}
+}
+
 func TestParsePolicy_EmptyTargetError(t *testing.T) {
 	_, err := ParsePolicy(`{"egress":[{"action":"allow","target":""}]}`)
 	require.Error(t, err, "expected error for empty target")

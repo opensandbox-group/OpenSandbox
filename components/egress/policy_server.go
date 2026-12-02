@@ -163,6 +163,7 @@ func startPolicyServer(
 		activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerRequestAware(
 			handler.handleCredentialVaultActive,
 			credentialvault.NewResolveHandler(handler.resolveVaultAccess),
+			http.HandlerFunc(handler.handleClosedDNSResolve),
 			socketPath, int(mitmGID))
 		if err != nil {
 			return nil, nil, fmt.Errorf("credential vault active socket: %w", err)
@@ -935,6 +936,7 @@ func (s *policyServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 	rawMerged, err := json.Marshal(policy.NetworkPolicy{
 		DefaultAction: base.DefaultAction,
+		DNSMode:       base.DNSMode,
 		Egress:        newEgress,
 	})
 	if err != nil {
@@ -995,6 +997,10 @@ func (s *policyServer) dropEstablishedSupported(w http.ResponseWriter) bool {
 }
 
 func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, pol *policy.NetworkPolicy, op string, dropEstablished bool) (ok bool, dropped *int) {
+	if err := validateClosedDNSPolicy(pol, s.enforcementMode); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false, nil
+	}
 	if dropEstablished && !s.dropEstablishedSupported(w) {
 		return false, nil
 	}

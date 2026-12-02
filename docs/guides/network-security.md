@@ -42,6 +42,25 @@ The egress control has two layers and an operator overlay stack:
 | Network | `dns+nft` | Additionally installs an nftables default-deny in the sandbox network namespace. Allowed traffic passes via static rules or DNS-learned address sets with bounded leases. |
 | Operator overlays | always on | `deny.always` / `allow.always` rule files plus the `reachable.ports.cap` TCP port floor, evaluated **ahead of every user-declared policy**. |
 
+### Optional closed DNS mode
+
+Set `networkPolicy.dnsMode` to `closed` for a default-deny sandbox whose egress sidecar runs `dns+nft` with transparent mitmproxy enabled (for example, `credentialProxy.enabled: true`). The field is optional; omitting it or setting `forward` retains the existing DNS behavior. Unsupported runtime combinations fail at creation or policy update.
+
+```json
+{
+  "networkPolicy": {
+    "defaultAction": "deny",
+    "dnsMode": "closed",
+    "egress": [{"action": "allow", "target": "*.example.com"}]
+  },
+  "credentialProxy": {"enabled": true}
+}
+```
+
+For a wildcard-allowed name, the DNS proxy answers A/AAAA locally with a short-lived synthetic address instead of sending the guest's chosen label to upstream DNS. The transparent proxy checks the actual HTTP Host or TLS SNI against the effective policy, resolves the name through the configured upstream resolver, installs the resulting address in the nft allow set, and connects. As with ordinary DNS-learned leases, that address can then be dialed directly until its lease expires. Exact-name allows retain ordinary upstream DNS resolution. Closed mode refuses other DNS query types, and wildcard connections require an HTTP Host or TLS SNI; protocols without those identities cannot use wildcard names. TLS clients must trust the configured mitmproxy CA.
+
+This protects the DNS proxy path from guest-chosen wildcard labels. In `forward` mode, wildcard rules still let the guest send arbitrary subdomain labels to upstream DNS. A guest that can send DNS data over an otherwise allowed connection (for example to an allowed HTTPS service) is outside the `closed` guarantee. The proxy's own resolution of a checked destination still uses upstream DNS.
+
 Rule evaluation is first-match-wins, in strict order:
 
 1. `deny.always` rules (operator, cannot be overridden)

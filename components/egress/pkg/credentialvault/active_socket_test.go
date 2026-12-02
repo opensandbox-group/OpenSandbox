@@ -110,7 +110,7 @@ func TestStartActiveSocketServerRequestAwareDispatch(t *testing.T) {
 	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"headers":[]}`))
-	}), socketPath, -1)
+	}), nil, socketPath, -1)
 	require.NoError(t, err)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -138,7 +138,7 @@ func TestStartActiveSocketServerResolveRoute(t *testing.T) {
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"revision":1}`))
-		}), socketPath, -1)
+		}), nil, socketPath, -1)
 	require.NoError(t, err)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -160,7 +160,7 @@ func TestStartActiveSocketServerResolveHandlerNilForbidden(t *testing.T) {
 	socketPath := shortSocketPath(t)
 	t.Cleanup(func() { _ = os.Remove(socketPath) })
 	_, cleanup, err := StartActiveSocketServerRequestAware(
-		func(http.ResponseWriter, *http.Request) {}, nil, socketPath, -1)
+		func(http.ResponseWriter, *http.Request) {}, nil, nil, socketPath, -1)
 	require.NoError(t, err)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

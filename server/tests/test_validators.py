@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from opensandbox_server.api.schema import Host, OSSFS, PVC, Volume, PlatformSpec
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.validators import (
+    ensure_closed_dns_configured,
     ensure_credential_proxy_configured,
     ensure_egress_runtime_compatible,
     ensure_metadata_labels,
@@ -744,6 +745,27 @@ class TestCredentialProxyConfiguration:
 
         ensure_credential_proxy_configured(
             CredentialProxyConfig(enabled=False), None, None
+        )
+
+
+class TestClosedDNSConfiguration:
+    def test_requires_dns_nft_and_transparent_proxy(self):
+        from opensandbox_server.api.schema import CredentialProxyConfig, NetworkPolicy
+        from opensandbox_server.config import EgressConfig
+
+        policy = NetworkPolicy(dns_mode="closed", default_action="deny")
+        with pytest.raises(HTTPException) as mode_error:
+            ensure_closed_dns_configured(policy, None, EgressConfig(mode="dns"))
+        assert "dns+nft" in mode_error.value.detail["message"]
+        with pytest.raises(HTTPException) as mitm_error:
+            ensure_closed_dns_configured(policy, None, EgressConfig(mode="dns+nft"))
+        assert "MITMPROXY_TRANSPARENT" in mitm_error.value.detail["message"]
+        ensure_closed_dns_configured(
+            policy, CredentialProxyConfig(enabled=True), EgressConfig(mode="dns+nft")
+        )
+        ensure_closed_dns_configured(
+            policy, None, EgressConfig(mode="dns+nft"),
+            {"OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "true"},
         )
 
 

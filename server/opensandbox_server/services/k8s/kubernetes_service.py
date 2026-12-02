@@ -99,6 +99,7 @@ from opensandbox_server.services.k8s.workload_access import (
 )
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.validators import (
+    ensure_closed_dns_configured,
     ensure_credential_proxy_configured,
     ensure_entrypoint,
     ensure_egress_configured,
@@ -711,6 +712,9 @@ class KubernetesSandboxService(
         ensure_egress_configured(request.network_policy, self.app_config.egress)
         ensure_credential_proxy_configured(
             request.credential_proxy, request.network_policy, self.app_config.egress
+        )
+        ensure_closed_dns_configured(
+            request.network_policy, request.credential_proxy, self.app_config.egress, request.env
         )
         ensure_egress_runtime_compatible(
             request.network_policy,

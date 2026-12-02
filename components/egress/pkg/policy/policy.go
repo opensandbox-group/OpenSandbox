@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	ActionAllow = "allow"
-	ActionDeny  = "deny"
+	ActionAllow    = "allow"
+	ActionDeny     = "deny"
+	DNSModeForward = "forward"
+	DNSModeClosed  = "closed"
 )
 
 type targetKind int
@@ -61,6 +63,7 @@ func DefaultDenyPolicy() *NetworkPolicy {
 type NetworkPolicy struct {
 	Egress        []EgressRule `json:"egress"`
 	DefaultAction string       `json:"defaultAction"`
+	DNSMode       string       `json:"dnsMode,omitempty"`
 
 	domainIndex *compiledDomainIndex
 }
@@ -105,24 +108,52 @@ func (p *NetworkPolicy) Evaluate(domain string) string {
 		return ActionDeny
 	}
 	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
-
 	if p.domainIndex != nil {
-		if action, ok := p.domainIndex.match(domain); ok {
-			if action == "" {
+		if rule, ok := p.domainIndex.match(domain); ok {
+			if rule.action == "" {
 				return ActionDeny
 			}
-			return action
+			return rule.action
 		}
-	} else {
-		// Keep compatibility for policies built manually without ParsePolicy/ensureDefaults.
-		if action, ok := p.evaluateLinear(domain); ok {
-			return action
-		}
+	} else if action, ok := p.evaluateLinear(domain); ok {
+		return action
 	}
 	if p.DefaultAction == "" {
 		return ActionDeny
 	}
 	return p.DefaultAction
+}
+
+// DomainDecision reports whether the first matching domain rule is a wildcard.
+// Closed DNS uses the same ordered decision as ordinary DNS admission.
+func (p *NetworkPolicy) DomainDecision(domain string) (action string, wildcard bool) {
+	if p == nil {
+		return ActionDeny, false
+	}
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+
+	if p.domainIndex != nil {
+		if rule, ok := p.domainIndex.match(domain); ok {
+			if rule.action == "" {
+				return ActionDeny, rule.wildcard
+			}
+			return rule.action, rule.wildcard
+		}
+	} else {
+		// Keep compatibility for policies built manually without ParsePolicy/ensureDefaults.
+		for _, rule := range p.Egress {
+			if rule.targetKind == targetDomain && rule.matchesDomain(domain) {
+				if rule.Action == "" {
+					return ActionDeny, strings.HasPrefix(rule.Target, "*.")
+				}
+				return rule.Action, strings.HasPrefix(rule.Target, "*.")
+			}
+		}
+	}
+	if p.DefaultAction == "" {
+		return ActionDeny, false
+	}
+	return p.DefaultAction, false
 }
 
 func (p *NetworkPolicy) evaluateLinear(domain string) (string, bool) {
@@ -158,6 +189,13 @@ func normalizePolicy(p *NetworkPolicy) error {
 	}
 	if p.DefaultAction != ActionAllow && p.DefaultAction != ActionDeny {
 		return fmt.Errorf("unsupported defaultAction %q", p.DefaultAction)
+	}
+	p.DNSMode = strings.ToLower(strings.TrimSpace(p.DNSMode))
+	if p.DNSMode != "" && p.DNSMode != DNSModeForward && p.DNSMode != DNSModeClosed {
+		return fmt.Errorf("unsupported dnsMode %q", p.DNSMode)
+	}
+	if p.DNSMode == DNSModeClosed && p.DefaultAction != ActionDeny {
+		return fmt.Errorf("dnsMode closed requires defaultAction deny")
 	}
 
 	for i := range p.Egress {

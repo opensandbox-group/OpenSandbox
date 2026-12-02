@@ -1,0 +1,88 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import types
+import unittest
+from unittest import mock
+
+from test_mitmscripts_system import _Flow, _load_system_module
+
+
+class ClosedDNSProxyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.system = _load_system_module()
+
+    def test_tls_synthetic_target_is_resolved_after_policy_check(self) -> None:
+        client = types.SimpleNamespace()
+        server = types.SimpleNamespace(address=("198.18.0.1", 443))
+        hello = types.SimpleNamespace(
+            context=types.SimpleNamespace(client=client, server=server),
+            client_hello=types.SimpleNamespace(sni="Free.Example.com"),
+        )
+        with mock.patch.object(self.system, "_resolve_closed_dns_host", return_value="203.0.113.7") as resolve:
+            self.system.tls_clienthello(hello)
+        resolve.assert_called_once_with("free.example.com")
+        self.assertEqual(server.address, ("203.0.113.7", 443))
+        self.assertEqual(client._opensandbox_closed_dns_tls_host, "free.example.com")
+
+    def test_tls_synthetic_target_without_sni_is_closed(self) -> None:
+        client = types.SimpleNamespace()
+        server = types.SimpleNamespace(address=("198.18.0.1", 443))
+        hello = types.SimpleNamespace(
+            context=types.SimpleNamespace(client=client, server=server),
+            client_hello=types.SimpleNamespace(sni=None),
+        )
+        closed = []
+        module = types.SimpleNamespace(terminate_handshake=lambda target: closed.append(target))
+        with mock.patch.dict("sys.modules", {"credential_bound": module}):
+            self.system.tls_clienthello(hello)
+        self.assertEqual(closed, [client])
+        self.assertEqual(server.address, ("198.18.0.1", 443))
+
+    def test_http_host_is_preserved_while_dial_target_changes(self) -> None:
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace()
+        flow.server_conn = types.SimpleNamespace(address=("198.18.0.1", 80), connected=False)
+        flow.request.port = 80
+        flow.request.scheme = "http"
+        flow.request.headers["Host"] = "free.example.com"
+        flow.request.headers.get_all = lambda name: [flow.request.headers.get(name)]
+        flow.request.data = types.SimpleNamespace(host="198.18.0.1", authority=b"")
+        with (
+            mock.patch.object(self.system, "_resolve_closed_dns_host", return_value="203.0.113.7") as resolve,
+            mock.patch.object(self.system, "_requestheaders_pull", return_value=None),
+        ):
+            self.system.requestheaders(flow)
+        resolve.assert_called_once_with("free.example.com")
+        self.assertEqual(flow.server_conn.address, ("203.0.113.7", 80))
+        self.assertEqual(flow.request.data.host, "203.0.113.7")
+        self.assertEqual(flow.request.headers.get("Host"), "free.example.com")
+
+    def test_https_host_must_match_sni(self) -> None:
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(_opensandbox_closed_dns_tls_host="free.example.com")
+        flow.server_conn = types.SimpleNamespace(address=("203.0.113.7", 443), connected=False)
+        flow.request.headers["Host"] = "other.example.com"
+        flow.request.headers.get_all = lambda name: [flow.request.headers.get(name)]
+        flow.request.data = types.SimpleNamespace(host="198.18.0.1", authority=b"")
+        with mock.patch.object(self.system, "_resolve_closed_dns_host") as resolve:
+            self.system.requestheaders(flow)
+        resolve.assert_not_called()
+        self.assertEqual(flow.response.status_code, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

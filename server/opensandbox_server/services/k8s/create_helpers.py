@@ -42,7 +42,10 @@ from opensandbox_server.services.helpers import (
 )
 from opensandbox_server.services.k8s.windows_profile import is_windows_profile
 from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
-from opensandbox_server.services.validators import calculate_expiration_or_raise
+from opensandbox_server.services.validators import (
+    calculate_expiration_or_raise,
+    ensure_closed_dns_configured,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +110,9 @@ def _build_create_workload_context(
         resource_requests = request.resource_requests.root
 
     sandbox_env, egress_env = split_egress_env(request.env)
+    ensure_closed_dns_configured(
+        request.network_policy, request.credential_proxy, app_config.egress, egress_env
+    )
     apply_execd_isolation_config(sandbox_env, app_config.runtime.execd_isolation_config)
     if request.lifecycle is not None and request.lifecycle.has_hooks:
         # Transport hooks only. idlePolicy/renewalPolicy are control-plane

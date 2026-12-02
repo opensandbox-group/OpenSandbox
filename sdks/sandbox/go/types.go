@@ -122,6 +122,7 @@ type OSSFS struct {
 
 type NetworkPolicy struct {
 	DefaultAction string        `json:"defaultAction,omitempty"`
+	DNSMode       string        `json:"dnsMode,omitempty"`
 	Egress        []NetworkRule `json:"egress,omitempty"`
 }
 

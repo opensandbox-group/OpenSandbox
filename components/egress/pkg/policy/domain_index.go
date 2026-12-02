@@ -18,8 +18,9 @@ import "strings"
 
 // compiledDomainRule records first-seen index for a pattern; match() picks lowest index on conflicts.
 type compiledDomainRule struct {
-	index  int
-	action string
+	index    int
+	action   string
+	wildcard bool
 }
 
 // compiledDomainIndex: exact map + wildcard suffix map; order in Evaluate follows merged egress order.
@@ -42,8 +43,9 @@ func compileDomainIndex(egress []EgressRule) *compiledDomainIndex {
 			continue
 		}
 		cr := compiledDomainRule{
-			index:  i,
-			action: r.Action,
+			index:    i,
+			action:   r.Action,
+			wildcard: strings.HasPrefix(pattern, "*."),
 		}
 		if strings.HasPrefix(pattern, "*.") {
 			suffix := strings.TrimPrefix(pattern, "*")
@@ -59,9 +61,9 @@ func compileDomainIndex(egress []EgressRule) *compiledDomainIndex {
 	return idx
 }
 
-func (idx *compiledDomainIndex) match(domain string) (string, bool) {
+func (idx *compiledDomainIndex) match(domain string) (compiledDomainRule, bool) {
 	if idx == nil || domain == "" {
-		return "", false
+		return compiledDomainRule{}, false
 	}
 
 	var best compiledDomainRule
@@ -69,7 +71,7 @@ func (idx *compiledDomainIndex) match(domain string) (string, bool) {
 
 	if rule, ok := idx.exact[domain]; ok {
 		if rule.index == 0 {
-			return rule.action, true
+			return rule, true
 		}
 		best = rule
 		matched = true
@@ -83,7 +85,7 @@ func (idx *compiledDomainIndex) match(domain string) (string, bool) {
 		suffix := cursor[dot:]
 		if rule, ok := idx.wildcard[suffix]; ok {
 			if rule.index == 0 {
-				return rule.action, true
+				return rule, true
 			}
 			if !matched || rule.index < best.index {
 				best = rule
@@ -94,7 +96,7 @@ func (idx *compiledDomainIndex) match(domain string) (string, bool) {
 	}
 
 	if !matched {
-		return "", false
+		return compiledDomainRule{}, false
 	}
-	return best.action, true
+	return best, true
 }

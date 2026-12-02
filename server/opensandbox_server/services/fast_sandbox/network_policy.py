@@ -12,7 +12,19 @@ from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.validators import normalize_network_policy_action
 
 
+def _reject_closed_dns() -> None:
+    raise HTTPException(
+        400,
+        detail={
+            "code": SandboxErrorCodes.INVALID_PARAMETER,
+            "message": "networkPolicy.dnsMode=closed is not supported by Fast Sandbox.",
+        },
+    )
+
+
 def normalized_policy(policy: NetworkPolicy) -> dict:
+    if policy.dns_mode == "closed":
+        _reject_closed_dns()
     default_action = normalize_network_policy_action(policy.default_action, "networkPolicy.defaultAction")
     rules = []
     for rule in policy.egress:
@@ -57,6 +69,8 @@ def merge_policy_rules(policy: dict, rules: list[NetworkRule]) -> dict:
     - Existing rules for other scopes remain untouched, duplicates included;
       the current defaultAction is preserved.
     """
+    if policy.get("dnsMode") == "closed":
+        _reject_closed_dns()
     incoming: dict[tuple[str, tuple[int, ...]], dict] = {}
     for rule in normalized_policy(NetworkPolicy(egress=rules))["egress"]:
         incoming.setdefault(_rule_key(rule), rule)
@@ -75,6 +89,8 @@ def merge_policy_rules(policy: dict, rules: list[NetworkRule]) -> dict:
 
 def delete_policy_rules(policy: dict, targets: list[str]) -> dict:
     """Drop targets case-insensitively; an empty target drops all port-only rules."""
+    if policy.get("dnsMode") == "closed":
+        _reject_closed_dns()
     removed = {t.strip().lower() for t in targets}
     kept = [
         rule for rule in policy.get("egress") or []

@@ -206,6 +206,11 @@ class NetworkPolicy(BaseModel):
         description='Default action when no rule matches. Defaults to "deny".',
         alias="defaultAction",
     )
+    dns_mode: Literal["forward", "closed"] | None = Field(
+        default=None,
+        description="Optional DNS mode; closed requires default deny and transparent MITM.",
+        alias="dnsMode",
+    )
     egress: list[NetworkRule] | None = Field(
         default=None,
         description="List of egress rules evaluated in order.",
