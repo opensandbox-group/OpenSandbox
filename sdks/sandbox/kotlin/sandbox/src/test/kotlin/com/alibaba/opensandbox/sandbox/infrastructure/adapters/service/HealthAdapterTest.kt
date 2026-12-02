@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.assertTimeoutPreemptively
 import java.time.Duration
 
@@ -74,10 +75,21 @@ class HealthAdapterTest {
     }
 
     @Test
-    fun `default ping timeout is five seconds`() {
+    fun `ping timeout defaults to five seconds`() {
         provider = provider(stagedWarmup = false)
 
-        assertEquals(Duration.ofSeconds(5), HealthAdapter.HEALTH_PING_TIMEOUT)
+        val adapter = HealthAdapter(provider, SandboxEndpoint("${server.hostName}:${server.port}"))
+
+        assertEquals(Duration.ofSeconds(5), adapter.pingTimeout)
+    }
+
+    @Test
+    fun `ping timeout must be positive`() {
+        provider = provider(stagedWarmup = false)
+
+        listOf(Duration.ZERO, Duration.ofMillis(-1)).forEach { timeout ->
+            assertThrows<IllegalArgumentException> { adapter(provider, pingTimeout = timeout) }
+        }
     }
 
     @Test

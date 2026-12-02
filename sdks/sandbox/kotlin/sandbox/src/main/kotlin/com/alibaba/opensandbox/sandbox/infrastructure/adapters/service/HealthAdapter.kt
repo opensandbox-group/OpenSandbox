@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit
 internal class HealthAdapter(
     private val httpClientProvider: HttpClientProvider,
     private val execdEndpoint: SandboxEndpoint,
-    pingTimeout: Duration = HEALTH_PING_TIMEOUT,
+    internal val pingTimeout: Duration = HEALTH_PING_TIMEOUT,
 ) : Health {
     private val logger = LoggerFactory.getLogger(HealthAdapter::class.java)
     private val client =
@@ -83,7 +83,9 @@ internal class HealthAdapter(
  * interceptor, so a longer per-attempt timeout from the retry policy is capped as well.
  */
 private class TimeoutCapInterceptor(cap: Duration) : Interceptor {
-    private val capMillis = Math.toIntExact(cap.toMillis())
+    // OkHttp reads a zero timeout as "no timeout", so a cap that rounds down to zero is rejected.
+    private val capMillis =
+        Math.toIntExact(cap.toMillis()).also { require(it > 0) { "Timeout cap must be at least 1ms, got $cap" } }
 
     override fun intercept(chain: Interceptor.Chain): Response =
         chain
