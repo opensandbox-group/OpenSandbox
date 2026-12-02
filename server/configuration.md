@@ -49,7 +49,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `[secure_runtime]` | No | gVisor / Kata / Firecracker |
 | `[renew_intent]` | No | Auto-renew on access |
 | `[automation]` | No | Lifecycle automation umbrella (idle auto-pause today) |
-| `[otel]` | No | OTLP export for Server HTTP and ingested SDK metrics |
+| `[otel]` | No | OTLP export for Server metrics and distributed traces |
 
 ---
 
@@ -361,19 +361,27 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 
 ## `[otel]`
 
-Optional OTLP metrics export for Server HTTP requests and SDK-reported create latency. Off by default; middleware and ingestion stay active but record as noops.
+Optional OTLP export for Server HTTP/SDK metrics and distributed traces. Off by default (`enabled = false`); when `[otel].enabled = true`, both metrics and traces export to the same OTLP HTTP collector (`endpoint` + `/v1/metrics` and `/v1/traces`). Standard `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` can still disable traces individually.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable OTLP metrics export. |
-| `endpoint` | string \| omitted | `null` | OTLP HTTP metrics endpoint; when omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. |
-| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute. |
-| `export_interval_millis` | integer | `60000` | Export interval (≥ 1000). |
+| `enabled` | boolean | `false` | Master switch for OTLP metrics and traces export. |
+| `endpoint` | string \| omitted | `null` | Shared OTLP HTTP collector endpoint (e.g. `http://otel-collector:4318`; `/v1/metrics` and `/v1/traces` are appended automatically, and a `/v1/metrics` URL also derives `/v1/traces`). When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. |
+| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute for exported metrics and traces (`OTEL_SERVICE_NAME` takes precedence for traces when set). |
+| `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
 
 | Metric | Type | Attributes | Description |
 |--------|------|------------|-------------|
 | `server.http.request.duration` | Histogram (`ms`) | `http_method`, `http_route`, `http_status_code` | HTTP latency. Matched route template; unmatched/auth-failed requests use `http_route=unknown`; extension methods use `http_method=OTHER`. Never includes IDs, keys, bodies, or other unbounded data. |
 | `opensandbox.sandbox.create.duration` | Histogram (`ms`) | `sdk.language`, `sdk.version`, `success` | SDK-reported create latency until ready/failure. |
+
+Distributed tracing uses **W3C Trace Context** (`traceparent` / `tracestate`) only, with OpenTelemetry's default `ParentBased(AlwaysOn)` sampler:
+
+- Incoming HTTP requests inherit `traceparent`/`tracestate` when supplied by the caller, or start a new root SERVER span otherwise (`/health` and `/version` are skipped). `X-Request-ID` stays independent and is attached as the `opensandbox.request_id` span attribute.
+- High-frequency single-resource status polling endpoints (`GET /sandboxes/{sandbox_id}`, `GET /v1/sandboxes/{sandbox_id}`, `GET /snapshots/{snapshot_id}`, `GET /v1/snapshots/{snapshot_id}`) use conditional sampling: fast 2xx polls without an explicit sampled `traceparent` emit no spans (and propagate an unsampled parent context downstream), while slow (`>= 500ms`), non-2xx, failing, or caller-sampled polls still export spans.
+- Outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) record CLIENT spans (`rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code`, and `fast_sandbox.*` identity attributes) and inject lowercase `traceparent`/`tracestate` into gRPC metadata. Even when trace export is disabled, incoming `traceparent`/`tracestate` headers are transparently forwarded to FastPath.
+- Background FastPath callers (`idle_pause.pause` and `renew_intent.renew`) start fresh root spans and propagate `traceparent` into FastPath.
+- Sampling and opt-out: existing deployments with `[otel].enabled = true` export traces alongside metrics at 100% sampling by default. Control ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`, or export metrics only with `OTEL_TRACES_EXPORTER=none`.
 
 ---
 
@@ -413,7 +421,8 @@ Key ring JSON format:
 | `OPENSANDBOX_STORE_POSTGRESQL_DSN` | `config.py` | Overrides `store.postgresql.dsn`. |
 | `OPENSANDBOX_SECURE_ACCESS_KEYS` / `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` | `config.py` | Inject `ingress.secure_access`. |
 | `DOCKER_HOST` | Docker service | Docker daemon address. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTEL exporter | Default endpoint when `[otel].endpoint` is omitted. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OTEL exporter | Default OTLP endpoints when `[otel].endpoint` is omitted (active when `[otel].enabled = true`; `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` also overrides `[otel].endpoint` for traces). |
+| `OTEL_SDK_DISABLED` / `OTEL_TRACES_EXPORTER` / `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` / `OTEL_SERVICE_NAME` | OTEL tracing | Standard OpenTelemetry switches to disable trace export (`true` / `none`), configure sampling (e.g. `parentbased_traceidratio` + `0.1`), or override `service.name`. |
 
 ---
 
