@@ -1,0 +1,26 @@
+{
+  "name": "opensandbox",
+  "description": "Agent skills marketplace for installing, operating, and extending OpenSandbox",
+  "owner": {
+    "name": "OpenSandbox",
+    "url": "https://github.com/opensandbox-group"
+  },
+  "plugins": [
+    {
+      "name": "opensandbox",
+      "displayName": "OpenSandbox",
+      "source": "./plugins/opensandbox",
+      "description": "Skills for running OpenSandbox locally or on Kubernetes, driving sandboxes via CLI/SDK/MCP, troubleshooting failures, and common maintainership workflows.",
+      "category": "development",
+      "keywords": [
+        "opensandbox",
+        "sandbox",
+        "mcp",
+        "cli",
+        "sdk",
+        "kubernetes",
+        "agent-skills"
+      ]
+    }
+  ]
+}

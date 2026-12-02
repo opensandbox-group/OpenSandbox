@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "opensandbox": {
+      "command": "opensandbox-mcp",
+      "args": [],
+      "env": {
+        "OPEN_SANDBOX_API_KEY": "${OPEN_SANDBOX_API_KEY}",
+        "OPEN_SANDBOX_DOMAIN": "${OPEN_SANDBOX_DOMAIN}"
+      }
+    }
+  }
+}

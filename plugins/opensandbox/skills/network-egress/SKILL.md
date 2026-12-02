@@ -1,0 +1,1 @@
+../../../../cli/src/opensandbox_cli/skills/opensandbox-network-egress.md

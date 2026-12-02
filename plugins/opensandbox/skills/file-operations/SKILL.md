@@ -1,0 +1,1 @@
+../../../../cli/src/opensandbox_cli/skills/opensandbox-file-operations.md
