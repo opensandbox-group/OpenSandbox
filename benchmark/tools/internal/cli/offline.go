@@ -28,7 +28,6 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/suite"
-	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/trace"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/version"
 )
 
@@ -339,59 +338,4 @@ func reportWritten(cmd *cobra.Command, mode, outputPath string, asJSON bool) err
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote HTML report to %s\n", outputPath)
 	return nil
-}
-
-func (a *App) newTraceCmd() *cobra.Command {
-	var traceID string
-	var topSlow int
-
-	cmd := &cobra.Command{
-		Use:   "trace <run-bundle-dir>",
-		Short: "Inspect saved OTel trace waterfalls offline from a run bundle",
-		Args:  cobra.ExactArgs(1),
-	}
-	cmd.Flags().StringVar(&traceID, "trace-id", "", "Specific trace ID to render")
-	cmd.Flags().IntVar(&topSlow, "top-slow", 5, "Number of slowest traces to render when --trace-id is omitted")
-	asJSON := addJSONFlag(cmd)
-	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		bundleDir := args[0]
-		if traceID != "" {
-			t, err := trace.LoadTraceFile(filepath.Join(bundleDir, "traces", traceID+".json"))
-			if err != nil {
-				return err
-			}
-			if *asJSON {
-				return writeJSON(cmd.OutOrStdout(), t)
-			}
-			_, _ = fmt.Fprint(cmd.OutOrStdout(), trace.RenderWaterfall(t))
-			return nil
-		}
-		traces, err := trace.LoadBundleTraces(bundleDir)
-		if err != nil {
-			return err
-		}
-		limit := topSlow
-		if limit <= 0 || limit > len(traces) {
-			limit = len(traces)
-		}
-		traces = traces[:limit]
-		if *asJSON {
-			if traces == nil {
-				traces = []*trace.Trace{}
-			}
-			return writeJSON(cmd.OutOrStdout(), traces)
-		}
-		if len(traces) == 0 {
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No saved traces found in bundle.")
-			return nil
-		}
-		for i := range traces {
-			if i > 0 {
-				_, _ = fmt.Fprintln(cmd.OutOrStdout())
-			}
-			_, _ = fmt.Fprint(cmd.OutOrStdout(), trace.RenderWaterfall(traces[i]))
-		}
-		return nil
-	}
-	return cmd
 }
