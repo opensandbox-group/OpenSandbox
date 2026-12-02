@@ -182,6 +182,21 @@ func (c *IsolatedSessionController) DownloadFile() {
 		return
 	}
 
+	stream, prefix, err := probeStreamDownload(f, fileInfo)
+	if err != nil {
+		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		return
+	}
+	if stream {
+		if rangeHeader != "" {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("byte range requests are not supported for non-seekable file: %s", filePath))
+			return
+		}
+		streamDownloadResponse(c.ctx.Writer, c.ctx.Header, c.ctx.Status, filepath.Base(filePath), prefix, f)
+		return
+	}
+
 	var ranges []httpRange
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())

@@ -17,6 +17,7 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,6 +102,24 @@ func (c *FilesystemController) DownloadFile() {
 		return
 	}
 
+	stream, prefix, err := probeStreamDownload(file, fileInfo)
+	if err != nil {
+		c.handleFileError(err)
+		return
+	}
+	if stream {
+		if rangeHeader != "" {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("byte range requests are not supported for non-seekable file: %s", resolvedFilePath),
+			)
+			return
+		}
+		streamDownloadResponse(c.ctx.Writer, c.ctx.Header, c.ctx.Status, filepath.Base(resolvedFilePath), prefix, file)
+		return
+	}
+
 	// Parse Range first: the 416 error body must not carry the file's headers.
 	var ranges []httpRange
 	if rangeHeader != "" {
@@ -138,6 +157,56 @@ func (c *FilesystemController) DownloadFile() {
 	}
 
 	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+}
+
+// probeStreamDownload reports whether file must be streamed directly with io.Copy
+// rather than served via http.ServeContent with a stat-derived Content-Length.
+// Non-regular files (such as FIFOs), Linux pseudo-filesystems (procfs/sysfs),
+// unseekable descriptors, and 0-size files that yield bytes on read all require
+// streaming so clients neither receive empty 200 responses nor 500 "seeker can't seek".
+func probeStreamDownload(file *os.File, fileInfo os.FileInfo) (bool, []byte, error) {
+	if !fileInfo.Mode().IsRegular() || isVirtualFS(file) {
+		return true, nil, nil
+	}
+	end, seekErr := file.Seek(0, io.SeekEnd)
+	if seekErr != nil {
+		return true, nil, nil
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return true, nil, nil
+	}
+	if fileInfo.Size() == 0 || end != fileInfo.Size() {
+		var buf [1]byte
+		n, readErr := file.Read(buf[:])
+		if n > 0 {
+			return true, buf[:n], nil
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, nil, readErr
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return true, nil, nil
+		}
+	}
+	return false, nil, nil
+}
+
+func streamDownloadResponse(
+	w io.Writer,
+	setHeader func(key, value string),
+	setStatus func(code int),
+	filename string,
+	prefix []byte,
+	file *os.File,
+) {
+	var reader io.Reader = file
+	if len(prefix) > 0 {
+		reader = io.MultiReader(bytes.NewReader(prefix), file)
+	}
+	setHeader("Content-Type", "application/octet-stream")
+	setHeader("Content-Disposition", formatContentDisposition(filename))
+	setStatus(http.StatusOK)
+	_, _ = io.Copy(w, reader)
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and
