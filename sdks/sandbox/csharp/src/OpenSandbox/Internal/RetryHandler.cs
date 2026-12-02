@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Diagnostics;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using OpenSandbox.Config;
@@ -19,7 +20,9 @@ using OpenSandbox.Core;
 
 namespace OpenSandbox.Internal;
 
-internal sealed class RetryHandler(HttpMessageHandler inner, RetryOptions policy, ILogger logger, bool transfersOnly = false)
+internal sealed class RetryHandler(
+    HttpMessageHandler inner, RetryOptions policy, ILogger logger,
+    bool transfersOnly = false, TimeSpan? requestTimeout = null)
     : DelegatingHandler(inner)
 {
     private const string BufferedDownload = "OpenSandbox.BufferedDownload";
@@ -71,6 +74,8 @@ internal sealed class RetryHandler(HttpMessageHandler inner, RetryOptions policy
         var idempotent = method is "GET" or "HEAD" or "PUT" or "DELETE" or "OPTIONS";
         var statuses = idempotent ? policy.RetryableStatusCodesIdempotent : policy.RetryableStatusCodesNonIdempotent;
 
+        var attemptTimeout = policy.PerAttemptTimeout ?? requestTimeout;
+        var overallElapsed = policy.OverallDeadline != null ? Stopwatch.StartNew() : null;
         using var deadline = CreateTimer(caller, policy.OverallDeadline);
         var token = deadline?.Token ?? caller;
         var previous = policy.InitialBackoff.TotalMilliseconds;
@@ -83,15 +88,16 @@ internal sealed class RetryHandler(HttpMessageHandler inner, RetryOptions policy
                 Exception? failure = null;
                 string cause;
                 bool retry;
-                using (var attempt = CreateTimer(token, policy.PerAttemptTimeout))
+                var attemptElapsed = requestTimeout != null ? Stopwatch.StartNew() : null;
+                using (var attempt = CreateTimer(token, attemptTimeout))
                 {
                     try
                     {
                         response = await SendAttemptAsync(request, useAsync, attempt?.Token ?? token).ConfigureAwait(false);
-                        if (token.IsCancellationRequested)
+                        if (token.IsCancellationRequested || attempt?.IsCancellationRequested == true)
                         {
                             response.Dispose();
-                            token.ThrowIfCancellationRequested();
+                            (attempt?.Token ?? token).ThrowIfCancellationRequested();
                         }
                         var status = (int)response.StatusCode;
                         retry = !response.IsSuccessStatusCode && !HttpClientWrapper.IsWakeTimeoutResponse(response) && statuses.Contains(status);
@@ -116,6 +122,14 @@ internal sealed class RetryHandler(HttpMessageHandler inner, RetryOptions policy
                 if (!replayable || !retry || used >= policy.MaxRetries)
                 {
                     if (failure != null) throw failure;
+                    // HttpClient buffers ordinary responses after the handler returns. Carry the
+                    // remaining budgets into buffering without forcing ResponseHeadersRead callers
+                    // (or the file-transfer client) to buffer a stream.
+                    if (attemptElapsed != null && attemptTimeout is { } duration)
+                    {
+                        response!.Content = new RetryResponseContent(
+                            response.Content, attemptElapsed, duration, overallElapsed, policy.OverallDeadline, caller);
+                    }
                     return response!;
                 }
 

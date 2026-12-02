@@ -63,7 +63,7 @@ public class ConnectionConfigOptions
     public Dictionary<string, string>? Headers { get; set; }
 
     /// <summary>
-    /// Gets or sets the request timeout in seconds.
+    /// Gets or sets the default timeout for each ordinary HTTP attempt, in seconds.
     /// Defaults to 30 seconds.
     /// </summary>
     public int? RequestTimeoutSeconds { get; set; }
@@ -197,7 +197,7 @@ public sealed class ConnectionConfig
     public IReadOnlyDictionary<string, string> Headers { get; }
 
     /// <summary>
-    /// Gets the request timeout in seconds.
+    /// Gets the default timeout for each ordinary HTTP attempt, in seconds.
     /// </summary>
     public int RequestTimeoutSeconds { get; }
 
@@ -348,9 +348,18 @@ public sealed class ConnectionConfig
 
     internal HttpClient CreateHttpClient(ILogger logger)
     {
-        var client = new HttpClient(new ProtectedRedirectHandler(new RetryHandler(CreateTransport(), RetryOptions, logger)))
+        var requestTimeout = TimeSpan.FromSeconds(RequestTimeoutSeconds);
+        if (requestTimeout <= TimeSpan.Zero || requestTimeout.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(RequestTimeoutSeconds));
+
+        // HttpClient's own timeout covers the entire handler pipeline, including retry waits.
+        // Keep it only for an untimed, disabled retry policy, preserving native fast-fail behavior.
+        var useRetryTimeouts = RetryOptions.MaxRetries > 0 || RetryOptions.PerAttemptTimeout != null ||
+                               RetryOptions.OverallDeadline != null;
+        var client = new HttpClient(new ProtectedRedirectHandler(
+            new RetryHandler(CreateTransport(), RetryOptions, logger, requestTimeout: useRetryTimeouts ? requestTimeout : null)))
         {
-            Timeout = TimeSpan.FromSeconds(RequestTimeoutSeconds)
+            Timeout = useRetryTimeouts ? Timeout.InfiniteTimeSpan : requestTimeout
         };
 
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);

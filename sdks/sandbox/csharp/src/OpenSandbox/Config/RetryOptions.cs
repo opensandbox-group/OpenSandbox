@@ -32,6 +32,7 @@ public sealed class RetryOptions
     public IReadOnlyCollection<int> RetryableStatusCodesIdempotent { get; init; } =
         Array.AsReadOnly(new[] { 408, 425, 429, 500, 502, 503, 504 });
     public IReadOnlyCollection<int> RetryableStatusCodesNonIdempotent { get; init; } = Array.Empty<int>();
+    /// <summary>Timeout for one attempt; null uses the connection request timeout for ordinary HTTP calls.</summary>
     public TimeSpan? PerAttemptTimeout { get; init; }
     public TimeSpan? OverallDeadline { get; init; }
     public Action<RetryEvent>? OnRetry { get; init; }
