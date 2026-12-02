@@ -22,11 +22,11 @@ All-in-one Ubuntu 24.04 development and testing container image for the OpenSand
 ## Build
 
 ```bash
-# Default build (opensandbox/dev:ubuntu24.04, linux/amd64 only, local only — does not push)
+# Default build (opensandbox/dev-studio:<git-short-sha>, linux/amd64 only, local only — does not push)
 ./scripts/dev-image/build.sh
 
 # Build and push to a target registry
-./scripts/dev-image/build.sh -t registry.example.com/opensandbox/dev:ubuntu24.04 --push
+./scripts/dev-image/build.sh -t registry.example.com/opensandbox/dev-studio:$(git rev-parse --short HEAD) --push
 
 # Skip pre-downloading project dependencies (faster build, toolchain + source only)
 ./scripts/dev-image/build.sh --no-prewarm
@@ -51,7 +51,7 @@ Use the baked-in `/workspace` source and pre-warmed dependencies directly:
 ```bash
 docker run --rm -it --privileged \
   -v opensandbox-dev-docker:/var/lib/docker \
-  opensandbox/dev:ubuntu24.04
+  opensandbox/dev-studio:<commit-id>
 ```
 
 Or bind-mount your host checkout (all dependency caches under `/opt/cache/*` remain warm):
@@ -60,7 +60,7 @@ Or bind-mount your host checkout (all dependency caches under `/opt/cache/*` rem
 docker run --rm -it --privileged \
   -v "$(pwd):/workspace" \
   -v opensandbox-dev-docker:/var/lib/docker \
-  opensandbox/dev:ubuntu24.04
+  opensandbox/dev-studio:<commit-id>
 ```
 
 To also auto-create a `kind` cluster on startup, pass `-e KIND_AUTO_CREATE=1`.
@@ -73,7 +73,7 @@ Mounting a named volume at `/var/lib/docker` avoids nested overlayfs issues (all
 docker run -d --name opensandbox-dev --privileged \
   -v "$(pwd):/workspace" \
   -v opensandbox-dev-docker:/var/lib/docker \
-  opensandbox/dev:ubuntu24.04 sleep infinity
+  opensandbox/dev-studio:<commit-id> sleep infinity
 
 docker exec -it opensandbox-dev bash
 ```
@@ -88,7 +88,7 @@ docker run --rm -it --privileged \
   -v "$(pwd):/workspace" \
   -v opensandbox-dev-docker:/var/lib/docker \
   -v /lib/modules:/lib/modules:ro \
-  opensandbox/dev:ubuntu24.04
+  opensandbox/dev-studio:<commit-id>
 ```
 
 ### Entrypoint Environment Variables

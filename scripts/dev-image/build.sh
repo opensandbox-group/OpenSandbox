@@ -20,8 +20,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-IMAGE_NAME="${IMAGE_NAME:-opensandbox/dev}"
-IMAGE_TAG="${IMAGE_TAG:-ubuntu24.04}"
+IMAGE_NAME="${IMAGE_NAME:-opensandbox/dev-studio}"
+DEFAULT_TAG="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+IMAGE_TAG="${IMAGE_TAG:-${DEFAULT_TAG}}"
 FULL_IMAGE=""
 PLATFORM="${PLATFORM:-linux/amd64}"
 PUSH=0
@@ -42,7 +43,7 @@ Build the Ubuntu 24.04 all-in-one development & testing Docker image for
 OpenSandbox (including fast-sandbox) with built-in Docker-in-Docker support.
 
 Options:
-  -t, --tag <image[:tag]>      Target image reference (default: opensandbox/dev:ubuntu24.04)
+  -t, --tag <image[:tag]>      Target image reference (default: opensandbox/dev-studio:<git-short-sha>)
   --platform <platform>        Target platform(s) (default: linux/amd64)
   --push                       Push image to the registry in --tag after building (off by default)
   --no-cache                   Disable Docker build cache
@@ -61,7 +62,7 @@ Environment variables:
 
 Examples:
   ./scripts/dev-image/build.sh
-  ./scripts/dev-image/build.sh -t opensandbox/dev:latest --platform linux/amd64
+  ./scripts/dev-image/build.sh -t registry.example.com/opensandbox/dev-studio:latest --push
   ./scripts/dev-image/build.sh \
     --apt-mirror mirrors.aliyun.com \
     --docker-apt-mirror https://mirrors.aliyun.com/docker-ce/linux/ubuntu \
