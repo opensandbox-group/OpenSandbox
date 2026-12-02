@@ -347,7 +347,7 @@ Kernel-enforced IP drops can also be counted and sampled with the opt-in [kernel
 
 - **Runtimes.** Egress enforcement works with `runc` (default) and all Kata variants (`kata-qemu`, `kata-clh`, `kata-fc`). It does **not** work with gVisor — its netstack does not implement the `nat` table. For gVisor-level isolation plus FQDN egress control, use Kata, or enforce FQDN policy at the CNI layer (for example Cilium `toFQDNs`). See the [compatibility matrix](/guides/secure-container#compatibility-matrix).
 - **Service meshes.** Transparent mesh sidecars (Istio/Envoy and similar) rewrite outbound traffic in the same namespace and conflict with egress by construction. Exclude sandbox pods from mesh injection.
-- **Established flows.** Existing connections persist through a policy tighten until they close. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` (`dns+nft`) to drop keep-alive flows to newly forbidden destinations; fast-sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately.
+- **Established flows.** Existing connections persist through a policy tighten until they close. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` (`dns+nft`) to drop keep-alive flows to newly forbidden destinations, and the lifecycle server forwards the same parameter on `PATCH`/`DELETE /sandboxes/{sandboxId}/networkpolicy` for sidecar-backed sandboxes; fast-sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately.
 - **UDP and QUIC.** Dynamic allow sets are DNS-lease based; UDP/QUIC flows rely on lease timing alone and are re-authorized on the next lookup.
 - **Encrypted DNS.** DoT (`853`) is always dropped; DoH over `443` is blockable globally.
 
