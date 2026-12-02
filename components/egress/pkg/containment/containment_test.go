@@ -83,3 +83,39 @@ func TestInvalidReadbackAndPorts(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestReadbackPreservesRuleBoundaries(t *testing.T) {
+	const rule = "tcp dport 8080 counter drop"
+	const expected = "table inet " + Table + " {\nchain forward {\ntype filter hook forward priority -150; policy drop;\n" + rule + "\n}\n}\n"
+	applyErr := errors.New("ambiguous transaction")
+	for _, tc := range []struct {
+		name     string
+		readback string
+		matches  bool
+	}{
+		{"nft formatting", strings.ReplaceAll(expected, "; policy drop;", ";\n\tpolicy drop;\n"), true},
+		{"rule split by newline", strings.Replace(expected, rule, "tcp dport 8080\ncounter drop", 1), false},
+		{"rule split by semicolon", strings.Replace(expected, rule, "tcp dport 8080; counter drop", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &Fence{text: expected, run: func(_ context.Context, input string, args ...string) ([]byte, error) {
+				if input != "" {
+					return nil, applyErr
+				}
+				if args[0] == "-j" {
+					return []byte(`{"nftables":[{"table":{"family":"inet","name":"opensandbox_containment"}}]}`), nil
+				}
+				return []byte(tc.readback), nil
+			}}
+			present, err := f.Present(context.Background())
+			require.Equal(t, tc.matches, present)
+			if tc.matches {
+				require.NoError(t, err)
+				require.NoError(t, f.Ensure(context.Background()))
+			} else {
+				require.ErrorContains(t, err, "containment readback mismatch")
+				require.ErrorIs(t, f.Ensure(context.Background()), applyErr)
+			}
+		})
+	}
+}

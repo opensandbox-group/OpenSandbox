@@ -143,7 +143,19 @@ func (f *Fence) Ensure(ctx context.Context) error {
 }
 
 func normalize(s string) string {
-	fields := strings.Fields(strings.ReplaceAll(s, ";", " "))
+	// nft terminates statements with a newline or semicolon. Keep those
+	// boundaries when comparing rules, even if their tokens are identical.
+	var statements []string
+	for statement := range strings.SplitSeq(strings.ReplaceAll(s, ";", "\n"), "\n") {
+		fields := strings.Fields(statement)
+		if len(fields) > 0 {
+			statements = append(statements, normalizeStatement(fields))
+		}
+	}
+	return strings.Join(statements, "\n")
+}
+
+func normalizeStatement(fields []string) string {
 	for i, v := range fields {
 		if i >= 2 && fields[i-2] == "ct" && fields[i-1] == "direction" {
 			switch v {
