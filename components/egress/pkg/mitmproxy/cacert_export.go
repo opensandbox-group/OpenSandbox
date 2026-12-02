@@ -183,7 +183,7 @@ func installMitmCAInSystemTrust(cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
 		return fmt.Errorf("update-ca-certificates not found (install ca-certificates in the egress image): %w", err)
 	}
-	if err := updateMitmCATrust(cert, "/usr/local/share/ca-certificates", "update-ca-certificates"); err != nil {
+	if err := updateMitmCATrust(cert, "/usr/local/share/ca-certificates", "/etc/ssl/certs/ca-certificates.crt", "update-ca-certificates"); err != nil {
 		return err
 	}
 	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
@@ -192,12 +192,12 @@ func installMitmCAInSystemTrust(cert []byte) error {
 
 // Keep every source/index update pending until the updater succeeds. A marker
 // left by an earlier attempt forces recovery; recording this attempt does not.
-func updateMitmCATrust(canonical []byte, localTrustDir, updater string, args ...string) error {
+func updateMitmCATrust(canonical []byte, localTrustDir, bundlePath, updater string, args ...string) error {
 	fresh, err := installMitmCAFiles(canonical, localTrustDir)
 	if err != nil {
 		return err
 	}
-	if err := runCAUpdater(updater, fresh, args...); err != nil {
+	if err := runCAUpdater(updater, bundlePath, fresh, args...); err != nil {
 		return err
 	}
 	marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
@@ -208,8 +208,14 @@ func updateMitmCATrust(canonical []byte, localTrustDir, updater string, args ...
 }
 
 // Ordinary updates must not clear an existing CApath while the proxy is live.
-// Extra arguments isolate the store/configuration/hooks in integration tests.
-func runCAUpdater(tool string, fresh bool, args ...string) error {
+// bundlePath must match the updater target; extra arguments isolate its
+// store/configuration/hooks in integration tests without parsing external flags.
+func runCAUpdater(tool, bundlePath string, fresh bool, args ...string) error {
+	// Bookworm appends to this fixed temporary file. SIGKILL bypasses its EXIT trap.
+	// Remove the orphan itself (including a symlink), never the published CAfile.
+	if err := os.Remove(bundlePath + ".new"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("prepare empty CA temporary bundle: %w", err)
+	}
 	if fresh {
 		freshArgs := make([]string, len(args)+1)
 		freshArgs[0] = "--fresh"
