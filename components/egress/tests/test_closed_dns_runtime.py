@@ -47,6 +47,21 @@ class _Target(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _KeepaliveTarget(_Target):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        body = self.server.marker.encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _IPv6HTTPServer(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 class _Resolver(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.send_error(404)
@@ -54,10 +69,12 @@ class _Resolver(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.hosts.append(request["host"])
-        if self.path != "/dns/_resolve" or request["host"] != "allowed.example.com":
+        addresses = getattr(self.server, "addresses", {"allowed.example.com": "127.0.0.1"})
+        address = addresses.get(request["host"])
+        if self.path != "/dns/_resolve" or address is None:
             self.send_error(403)
             return
-        body = b'{"address":"127.0.0.1"}'
+        body = json.dumps({"address": address}).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -69,6 +86,58 @@ class _Resolver(http.server.BaseHTTPRequestHandler):
 
 @unittest.skipUnless(MITMDUMP, "mitmdump is not installed")
 class ClosedDNSRuntimeTest(unittest.TestCase):
+    def test_keepalive_switches_to_second_checked_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            resolver = socketserver.UnixStreamServer(os.path.join(tmp, "resolve.sock"), _Resolver)
+            resolver.hosts = []
+            resolver.addresses = {
+                "first.example.com": "127.0.0.1",
+                "second.example.com": "::1",
+            }
+            first = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepaliveTarget)
+            first.marker = "first"
+            try:
+                second = _IPv6HTTPServer(("::1", first.server_port), _KeepaliveTarget)
+            except OSError:
+                first.server_close()
+                resolver.server_close()
+                self.skipTest("IPv6 loopback is unavailable")
+            second.marker = "second"
+            for server in (resolver, first, second):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            proxy_port = _free_port()
+            proxy, log = _start_mitmdump(
+                proxy_port,
+                {"OPENSANDBOX_CREDENTIAL_PROXY_SOCKET": resolver.server_address},
+                load_system_addon=True,
+            )
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+                url = f"http://198.18.0.1:{first.server_port}/"
+                connection.request(
+                    "GET", url, headers={"Host": f"first.example.com:{first.server_port}"},
+                )
+                response = connection.getresponse()
+                self.assertEqual(200, response.status, log)
+                self.assertEqual(b"first", response.read(), log)
+                client_socket = connection.sock
+                self.assertIsNotNone(client_socket, "the client connection must stay open")
+
+                connection.request(
+                    "GET", url, headers={"Host": f"second.example.com:{first.server_port}"},
+                )
+                response = connection.getresponse()
+                self.assertEqual(200, response.status, log)
+                self.assertEqual(b"second", response.read(), log)
+                self.assertIs(client_socket, connection.sock, "both requests must use one client connection")
+                self.assertEqual(["first.example.com", "second.example.com"], resolver.hosts)
+                connection.close()
+            finally:
+                _stop(proxy)
+                for server in (resolver, first, second):
+                    server.shutdown()
+                    server.server_close()
+
     def test_synthetic_http_address_uses_checked_host_and_real_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "resolve.sock")

@@ -2331,9 +2331,12 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
             return
         try:
             resolved = await asyncio.to_thread(_resolve_closed_dns_host, host)
-            if synthetic or not getattr(server, "connected", False):
+            if not getattr(server, "connected", False):
                 server.address = (resolved, int(flow.request.port))
-            flow.request.data.host = server.address[0]
+            # mitmproxy selects/reuses an upstream connection using request.host.
+            # A connected Server cannot have its address changed, and its old
+            # address must not become the destination of this request.
+            flow.request.data.host = resolved
             if synthetic and not tls_host:
                 client._opensandbox_closed_dns_http = True
         except Exception:  # noqa: BLE001 - no direct dial after a failed check

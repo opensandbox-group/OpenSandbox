@@ -107,6 +107,37 @@ class ClosedDNSProxyTest(unittest.TestCase):
         resolve.assert_not_called()
         self.assertEqual(flow.response.status_code, 403)
 
+    def test_keepalive_new_host_uses_its_checked_address(self) -> None:
+        class ConnectedServer:
+            def __init__(self) -> None:
+                self._address = ("203.0.113.7", 80)
+                self.connected = True
+
+            @property
+            def address(self) -> tuple[str, int]:
+                return self._address
+
+            @address.setter
+            def address(self, value: tuple[str, int]) -> None:
+                if value != self._address:
+                    raise RuntimeError("Cannot change server.address on open connection.")
+
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(_opensandbox_closed_dns_http=True)
+        flow.server_conn = ConnectedServer()
+        flow.request.port = 80
+        flow.request.scheme = "http"
+        flow.request.headers["Host"] = "second.example.com"
+        flow.request.headers.get_all = lambda name: [flow.request.headers.get(name)]
+        flow.request.data = types.SimpleNamespace(host="198.18.0.1", authority=b"")
+        with (
+            mock.patch.object(self.system, "_resolve_closed_dns_host", return_value="203.0.113.8"),
+            mock.patch.object(self.system, "_requestheaders_pull", return_value=None),
+        ):
+            self.system.requestheaders(flow)
+        self.assertEqual(flow.server_conn.address, ("203.0.113.7", 80))
+        self.assertEqual(flow.request.data.host, "203.0.113.8")
+
 
 if __name__ == "__main__":
     unittest.main()
