@@ -807,6 +807,25 @@ def test_writer_read_sanitizes_and_delete_carries_token(vault_fsb):
     assert json.loads(fake.payloads[-1])["expectedState"] == internal["token"]
 
 
+@pytest.mark.parametrize("state", ["empty", "deleted"])
+@pytest.mark.parametrize("writer_status", [503, 404])
+def test_writer_delete_uses_ack_status_for_absent_state(vault_fsb, state, writer_status):
+    client, fake, _ = vault_fsb
+    internal = _writer_state(state=state)
+
+    def writer(request):
+        if request.method == "GET":
+            return 200, json.dumps(internal).encode()
+        assert request.method == "DELETE"
+        assert json.loads(request.payload) == {"expectedState": internal["token"], "vault": {}}
+        return writer_status, b"writer result"
+
+    fake.writer = writer
+    path = f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault"
+    assert client.delete(path).status_code == writer_status
+    assert [call[0] for call in fake.calls] == ["GET", "DELETE"]
+
+
 @pytest.mark.parametrize("failure", [503, 412])
 def test_writer_uncertainty_does_not_fallback_or_retry(vault_fsb, failure):
     client, fake, _ = vault_fsb
