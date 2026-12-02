@@ -466,6 +466,64 @@ func TestRunJupyterDeleteContextDuringExecutionClosesWebSocketWhenDone(t *testin
 	}
 }
 
+// Deleting the context shuts its kernel down in Jupyter, so the running
+// cell never replies. The execution must end with an error after the grace
+// period instead of keeping the POST /code stream open forever.
+func TestRunJupyterDeleteContextEndsExecutionWhenKernelNeverReplies(t *testing.T) {
+	prev := contextDeletedGrace
+	contextDeletedGrace = 200 * time.Millisecond
+	t.Cleanup(func() { contextDeletedGrace = prev })
+
+	inFlight := make(chan struct{})
+	wsClosed := make(chan struct{}, 1)
+	server, _ := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {
+		defer func() { wsClosed <- struct{}{} }()
+		var msg execute.Message
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+		if !writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateBusy}) {
+			return
+		}
+		close(inFlight)
+		// The kernel is gone: keep the socket open, never reply.
+		_, _, _ = conn.ReadMessage()
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+
+	execDone := make(chan error, 1)
+	var errName string
+	go func() {
+		execDone <- ctrl.Execute(&ExecuteCodeRequest{
+			Language: Python,
+			Context:  sessionID,
+			Code:     "import time; time.sleep(600)",
+			Hooks:    ExecuteResultHook{OnExecuteError: func(e *execute.ErrorOutput) { errName = e.EName }},
+		})
+	}()
+
+	<-inFlight
+	require.NoError(t, ctrl.DeleteContext(sessionID))
+
+	select {
+	case err := <-execDone:
+		require.ErrorIs(t, err, ErrContextNotFound)
+	case <-time.After(5 * time.Second):
+		t.Fatal("execution kept waiting for a deleted context's kernel")
+	}
+	require.Equal(t, "ContextDeleted", errName)
+
+	select {
+	case <-wsClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("websocket of the deleted context was not closed")
+	}
+}
+
 func TestRunJupyterResetClosesPersistentWebSocket(t *testing.T) {
 	wsClosed := make(chan struct{}, 1)
 	server, _ := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {

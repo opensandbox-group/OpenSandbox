@@ -76,6 +76,12 @@ func (c *Controller) runJupyter(ctx context.Context, request *ExecuteCodeRequest
 	return c.runJupyterCode(ctx, kernel, request)
 }
 
+// contextDeletedGrace bounds how long an execution keeps waiting for its
+// kernel after the context was deleted. Jupyter has already shut the kernel
+// down by then, so this only lets messages still in flight arrive; a reply
+// that does arrive ends the execution normally, as before.
+var contextDeletedGrace = 5 * time.Second
+
 // runJupyterCode streams execution results for a single kernel, reusing the
 // context's persistent kernel websocket across requests.
 //
@@ -92,6 +98,7 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 		return ErrContextNotFound
 	}
 	kernel.inUse = true
+	deleted := kernel.deletedSignal()
 	kernel.closeMu.Unlock()
 
 	disconnect := false
@@ -111,6 +118,11 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 		return err
 	}
 
+	// Deleting the context shuts its kernel down, so no reply may ever
+	// arrive. Output that is already on its way is still delivered for a
+	// short grace period; then the execution ends with an error instead of
+	// keeping the stream open forever.
+	var deletedGrace <-chan time.Time
 	for {
 		select {
 		case result := <-results:
@@ -118,6 +130,20 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 				return nil
 			}
 			dispatchExecutionResultHooks(request, result)
+
+		case <-deleted:
+			deleted = nil
+			timer := time.NewTimer(contextDeletedGrace)
+			defer timer.Stop()
+			deletedGrace = timer.C
+
+		case <-deletedGrace:
+			disconnect = true
+			request.Hooks.OnExecuteError(&execute.ErrorOutput{
+				EName:  "ContextDeleted",
+				EValue: "the code context was deleted while this execution was running",
+			})
+			return ErrContextNotFound
 
 		case <-ctx.Done():
 			disconnect = true
