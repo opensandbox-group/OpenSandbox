@@ -1543,7 +1543,7 @@ export interface components {
              */
             group?: string;
             /**
-             * @description Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755). The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Explicit directory modes apply only to new target directories; isolated-session operations keep session ownership. Invalid digits or values outside this range return 400 INVALID_FILE_METADATA before any target changes.
+             * @description Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755). The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership. Invalid digits or values outside this range return 400 INVALID_FILE_METADATA before any target changes.
              * @default 755
              * @example 755
              */
@@ -3977,6 +3977,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -4097,6 +4098,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };

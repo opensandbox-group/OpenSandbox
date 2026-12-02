@@ -142,6 +142,8 @@ For directory and permission requests, a duplicate `mode` ending in null retains
 
 Isolated-session directory creation retains its 0755 default for omitted or null mode and its session UID/GID ownership policy. Explicit modes are applied to new targets after the view creates and assigns ownership to the directories. Isolated-session permission updates continue to ignore metadata owner/group. Windows uses the same parsing and bounds, keeps ownership as a no-op, and applies only the mode semantics supported by Windows. Filesystem failures after mode validation can still leave partial changes.
 
+In an isolated overlay, mkdir can create a directory in the writable upper layer even when the target already exists in the lower layer. The upper directory's creation permissions then determine the mode visible to the session.
+
 ## Isolated sessions
 
 An isolated session runs a shell inside a per-execution [bubblewrap](https://github.com/containers/bubblewrap) namespace — a private view of mounts and identity, created fresh for each session:
