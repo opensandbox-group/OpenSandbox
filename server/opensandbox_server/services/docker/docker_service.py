@@ -90,6 +90,8 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     SANDBOX_CREATED_AT_LABEL,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL,
+    SANDBOX_EGRESS_API_PORT_LABEL,
     SANDBOX_EMBEDDING_PROXY_PORT_LABEL,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
@@ -418,6 +420,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         try:
             state = container.attrs.get("State", {})
+            self._teardown_egress_sidecar(sandbox_id, labels)
             if state.get("Running", False):
                 container.kill()
         except DockerException as exc:
@@ -849,7 +852,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     environment.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
                 egress_token = generate_egress_token()
+                teardown_token = generate_egress_token()
                 labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_token
+                labels[SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL] = teardown_token
                 sidecar_port_bindings = allocate_port_bindings(
                     [*exposed_ports, "18080"],
                     min_port=self.app_config.docker.port_range_min,
@@ -860,6 +865,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 host_execd_port = sidecar_port_bindings["44772"][1]
                 host_http_port = sidecar_port_bindings["8080"][1]
                 egress_api_binding = sidecar_port_bindings.get("18080")
+                if egress_api_binding is not None:
+                    labels[SANDBOX_EGRESS_API_PORT_LABEL] = str(egress_api_binding[1])
                 extra_sidecar_port_bindings = {
                     port: binding
                     for port, binding in sidecar_port_bindings.items()
@@ -869,6 +876,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     sandbox_id=sandbox_id,
                     network_policy=request.network_policy,
                     egress_token=egress_token,
+                    teardown_token=teardown_token,
                     host_execd_port=host_execd_port,
                     host_http_port=host_http_port,
                     extra_port_bindings=extra_sidecar_port_bindings,
@@ -1198,6 +1206,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             managed_volumes = []
         try:
+            self._teardown_egress_sidecar(sandbox_id, labels)
             try:
                 with self._docker_operation("kill sandbox container", sandbox_id):
                     container.kill()

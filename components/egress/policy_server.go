@@ -39,6 +39,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
@@ -109,6 +110,7 @@ func startPolicyServer(
 		liveRevision:      liveRevision,
 		nft:               nft,
 		token:             token,
+		teardownToken:     strings.TrimSpace(os.Getenv(constants.EnvEgressTeardownToken)),
 		enforcementMode:   enforcementMode,
 		nameserverIPs:     nameserverIPs,
 		policyFile:        strings.TrimSpace(policyFile),
@@ -148,6 +150,7 @@ func startPolicyServer(
 	}
 
 	mux.HandleFunc("/policy", handler.handlePolicy)
+	mux.HandleFunc("/teardown", handler.handleTeardown)
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
@@ -222,11 +225,13 @@ type policyServer struct {
 	nft               nftApplier
 	server            *http.Server
 	token             string
+	teardownToken     string
 	enforcementMode   string
 	nameserverIPs     []netip.Addr
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
 	maxEgressRules    int        // 0 = unlimited; cap len(Egress) for POST/PATCH
 	mu                sync.Mutex // serializes /policy updates with effective-policy reads and Vault writes
+	teardown          bool       // guarded by mu; rejects writes after sandbox teardown begins
 
 	alwaysLoader     alwaysRulesLoader
 	stopAlwaysReload chan struct{}
@@ -256,6 +261,8 @@ type policyStatusResponse struct {
 	Policy             any    `json:"policy,omitempty"`
 	DroppedEstablished *int   `json:"droppedEstablished,omitempty"`
 }
+
+var errSandboxTeardown = errors.New("sandbox teardown in progress")
 
 func (s *policyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	// Probes must not wait for the policy/effect barrier, even when MITM is optional.
@@ -313,10 +320,122 @@ func (s *policyServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleTeardown fences later writes before revoking the vault and denying egress.
+// The lifecycle server calls it while the workload is still running.
+func (s *policyServer) handleTeardown(w http.ResponseWriter, r *http.Request) {
+	provided := r.Header.Get(constants.EgressTeardownAuthHeader)
+	if s.teardownToken == "" || len(provided) != len(s.teardownToken) || subtle.ConstantTimeCompare([]byte(provided), []byte(s.teardownToken)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teardown = true
+	result := struct {
+		VaultRevoked       bool `json:"vaultRevoked"`
+		PolicyDenied       bool `json:"policyDenied"`
+		DropEstablished    bool `json:"dropEstablished"`
+		DroppedEstablished *int `json:"droppedEstablished,omitempty"`
+	}{}
+	defer func() {
+		fields := []slogger.Field{
+			{Key: "opensandbox.event", Value: "egress.teardown"},
+			{Key: "sandbox_id", Value: os.Getenv(constants.EnvSandboxID)},
+			{Key: "vault_revoked", Value: result.VaultRevoked},
+			{Key: "policy_denied", Value: result.PolicyDenied},
+			{Key: "drop_established", Value: result.DropEstablished},
+		}
+		if result.VaultRevoked && result.PolicyDenied && result.DropEstablished {
+			log.Logger.With(fields...).Infof("sandbox egress teardown confirmed")
+		} else {
+			log.Logger.With(fields...).Warnf("sandbox egress teardown incomplete")
+		}
+	}()
+	if s.revisionRecovery != nil {
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if s.credentialVault != nil {
+		if err := s.credentialVault.Delete(); err != nil && !errors.Is(err, credentialvault.ErrNotFound) {
+			log.Warnf("sandbox teardown: vault revoke failed: %v", err)
+		}
+		_, err := s.credentialVault.Sanitized()
+		result.VaultRevoked = errors.Is(err, credentialvault.ErrNotFound)
+	}
+	matched, dropApplied, err := s.applyTeardownPolicy()
+	if err != nil {
+		log.Warnf("sandbox teardown: policy denial failed: %v", err)
+		http.Error(w, "sandbox teardown policy denial failed", http.StatusInternalServerError)
+		return
+	}
+	current := s.proxy.CurrentPolicy()
+	result.PolicyDenied = current != nil && current.DefaultAction == "deny" && len(current.Egress) == 0
+	result.DropEstablished = dropApplied
+	if dropApplied {
+		result.DroppedEstablished = &matched
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// applyTeardownPolicy removes operator allow overlays as well as user grants.
+// A normal policy POST retains those overlays and cannot provide deny-all.
+func (s *policyServer) applyTeardownPolicy() (int, bool, error) {
+	denied := policy.DefaultDenyPolicy()
+	oldDeny, oldAllow := s.currentAlwaysRules()
+	oldEffective := policy.MergeAlwaysOverlay(s.proxy.CurrentPolicy(), oldDeny, oldAllow).WithExtraAllowIPs(s.nameserverIPs)
+	restore, err := s.persistPolicyChangeLocked(denied)
+	if err != nil {
+		return 0, false, err
+	}
+	canDrop := s.nft != nil && s.dropEstablishedUnsupportedReason() == ""
+	matched := 0
+	if s.nft != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if canDrop {
+			matched, err = s.nft.ApplyStaticComputingEstablishedDrops(ctx, oldEffective, denied)
+		} else {
+			err = s.nft.ApplyStatic(ctx, denied)
+		}
+		if err != nil {
+			if restoreErr := restore(); restoreErr != nil {
+				log.Warnf("sandbox teardown: policy file restore failed: %v", restoreErr)
+			}
+			return 0, false, err
+		}
+	}
+	s.setAlwaysRules(nil, nil)
+	s.proxy.UpdateAlwaysRules(nil, nil)
+	s.nameserverIPs = nil
+	s.proxy.UpdatePolicy(denied)
+	return matched, canDrop, nil
+}
+
+func (s *policyServer) rejectTeardownLocked(w http.ResponseWriter) bool {
+	if !s.teardown {
+		return false
+	}
+	http.Error(w, "sandbox teardown in progress", http.StatusConflict)
+	return true
+}
+
 func (s *policyServer) handleCredentialVault(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
+	}
+	if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+		s.mu.Lock()
+		rejected := s.rejectTeardownLocked(w)
+		s.mu.Unlock()
+		if rejected {
+			return
+		}
 	}
 	if constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) &&
 		(r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
@@ -425,9 +544,16 @@ func (s *policyServer) handleCredentialVaultPost(w http.ResponseWriter, r *http.
 	state, err := func() (credentialvault.State, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.teardown {
+			return credentialvault.State{}, errSandboxTeardown
+		}
 		return s.credentialVault.Create(req, s.effectivePolicy())
 	}()
 	if err != nil {
+		if errors.Is(err, errSandboxTeardown) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		credentialvault.WriteError(w, err)
 		return
 	}
@@ -451,9 +577,16 @@ func (s *policyServer) handleCredentialVaultPatch(w http.ResponseWriter, r *http
 	state, err := func() (credentialvault.State, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.teardown {
+			return credentialvault.State{}, errSandboxTeardown
+		}
 		return s.credentialVault.Patch(req, s.effectivePolicy())
 	}()
 	if err != nil {
+		if errors.Is(err, errSandboxTeardown) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		credentialvault.WriteError(w, err)
 		return
 	}
@@ -472,9 +605,16 @@ func (s *policyServer) handleCredentialVaultDelete(w http.ResponseWriter, r *htt
 	err := func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.teardown {
+			return errSandboxTeardown
+		}
 		return s.credentialVault.Delete()
 	}()
 	if err != nil {
+		if errors.Is(err, errSandboxTeardown) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		credentialvault.WriteError(w, err)
 		return
 	}
@@ -598,6 +738,8 @@ func writeRevisionMutationError(w http.ResponseWriter, err error) {
 	switch {
 	case err == nil:
 		return
+	case errors.Is(err, errSandboxTeardown):
+		http.Error(w, errSandboxTeardown.Error(), http.StatusConflict)
 	case errors.Is(err, errRevisionRecoveryRequired):
 		http.Error(w, "revision recovery required", http.StatusServiceUnavailable)
 	case errors.Is(err, revision.ErrTransportUnavailable),
@@ -732,6 +874,9 @@ func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rejectTeardownLocked(w) {
+		return
+	}
 	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
 		writeRevisionPolicyError(w, err)
 		return
@@ -804,6 +949,9 @@ func (s *policyServer) handlePatch(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rejectTeardownLocked(w) {
+		return
+	}
 	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
 		writeRevisionPolicyError(w, err)
 		return
@@ -872,6 +1020,9 @@ func (s *policyServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.rejectTeardownLocked(w) {
+		return
+	}
 	if err := s.checkRevisionPolicyAvailableLocked(r.Context()); err != nil {
 		writeRevisionPolicyError(w, err)
 		return
@@ -1109,6 +1260,9 @@ func fingerprintRules(deny, allow []policy.EgressRule) uint64 {
 func (s *policyServer) reloadAlwaysRules() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.teardown {
+		return false, nil
+	}
 	if err := s.revisionRecovery.recoveryErrorLocked(); err != nil {
 		return false, err
 	}

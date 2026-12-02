@@ -124,6 +124,7 @@ const (
 	EnvEgressMode                = "OPENSANDBOX_EGRESS_MODE"
 	EnvEgressHTTPAddr            = "OPENSANDBOX_EGRESS_HTTP_ADDR"
 	EnvEgressToken               = "OPENSANDBOX_EGRESS_TOKEN"
+	EnvEgressTeardownToken       = "OPENSANDBOX_EGRESS_TEARDOWN_TOKEN"
 	EnvCredentialProxySocket     = "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"
 	EnvEgressRules               = "OPENSANDBOX_EGRESS_RULES"
 	EnvEgressPolicyFile          = "OPENSANDBOX_EGRESS_POLICY_FILE"

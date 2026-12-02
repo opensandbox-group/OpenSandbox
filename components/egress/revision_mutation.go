@@ -64,6 +64,9 @@ func (s *policyServer) mutateRevisionVault(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.teardown {
+		return empty, errSandboxTeardown
+	}
 	if err := s.revisionRecovery.recoveryErrorLocked(); err != nil {
 		return empty, err
 	}

@@ -14,6 +14,7 @@
 
 import asyncio
 import json
+import io
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -46,6 +47,10 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_EGRESS_TOKEN,
+    OPENSANDBOX_EGRESS_TEARDOWN_TOKEN,
+    OPEN_SANDBOX_EGRESS_TEARDOWN_AUTH_HEADER,
+    SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL,
+    SANDBOX_EGRESS_API_PORT_LABEL,
 )
 from opensandbox_server.services.constants import (
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
@@ -1264,7 +1269,7 @@ async def test_egress_sidecar_injection_and_capabilities(mock_docker):
     )
 
     with (
-        patch("opensandbox_server.services.docker.docker_service.generate_egress_token", return_value="egress-token"),
+        patch("opensandbox_server.services.docker.docker_service.generate_egress_token", side_effect=["egress-token", "teardown-token"]),
         patch(
             "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
             return_value={
@@ -1301,9 +1306,12 @@ async def test_egress_sidecar_injection_and_capabilities(mock_docker):
     assert labels.get("opensandbox.io/embedding-proxy-port")
     assert labels.get("opensandbox.io/http-port")
     assert labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] == "egress-token"
+    assert labels[SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL] == "teardown-token"
+    assert labels[SANDBOX_EGRESS_API_PORT_LABEL] == "18080"
 
     sidecar_env = sidecar_kwargs["environment"]
     assert f"{OPENSANDBOX_EGRESS_TOKEN}=egress-token" in sidecar_env
+    assert f"{OPENSANDBOX_EGRESS_TEARDOWN_TOKEN}=teardown-token" in sidecar_env
     assert f"{EGRESS_MODE_ENV}={EGRESS_MODE_DNS}" in sidecar_env
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" not in sidecar_env
     forwarded_env = main_kwargs["environment"]
@@ -2792,6 +2800,93 @@ def test_expire_cleans_sidecar():
     mock_cleanup.assert_called_once_with("sandbox-id")
     mock_cleanup_oem.assert_called_once_with("sandbox-id", labels)
     mock_remove.assert_called_once()
+
+
+@pytest.mark.parametrize("operation", ["delete", "expire"])
+def test_docker_teardown_precedes_workload_stop(operation, tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update({
+        SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY: "public-token",
+        SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL: "private-token",
+        SANDBOX_EGRESS_API_PORT_LABEL: "18081",
+    })
+    events = []
+    main.kill.side_effect = lambda: events.append("kill")
+    main.remove.side_effect = lambda **_: events.append("remove")
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_teardown_egress_sidecar", side_effect=lambda *_: events.append("teardown")),
+        patch.object(service, "_cleanup_egress_sidecar", side_effect=lambda *_: events.append("sidecar")),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service, "_cleanup_managed_volumes"),
+    ):
+        if operation == "delete":
+            service.delete_sandbox("sandbox-id")
+        else:
+            service._expire_sandbox("sandbox-id")
+
+    assert events == ["teardown", "kill", "remove", "sidecar"]
+
+
+def test_docker_teardown_uses_private_token_and_logs_failure():
+    service = DockerSandboxService(config=_app_config())
+    labels = {
+        SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY: "public-token",
+        SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL: "private-token",
+        SANDBOX_EGRESS_API_PORT_LABEL: "18081",
+    }
+    response = io.BytesIO(b'{"vaultRevoked":true,"policyDenied":true,"dropEstablished":true}')
+    with (
+        patch.object(service, "_resolve_proxy_host", return_value="127.0.0.1"),
+        patch("opensandbox_server.services.docker.networking.urllib.request.build_opener") as build_opener,
+    ):
+        build_opener.return_value.open.return_value = response
+        service._teardown_egress_sidecar("sandbox-id", labels)
+    assert build_opener.call_args.args[0].proxies == {}
+    request = build_opener.return_value.open.call_args.args[0]
+    assert request.full_url == "http://127.0.0.1:18081/teardown"
+    assert {
+        name.lower(): value for name, value in request.header_items()
+    }[OPEN_SANDBOX_EGRESS_TEARDOWN_AUTH_HEADER.lower()] == "private-token"
+    assert "public-token" not in str(request.headers)
+
+    with (
+        patch.object(service, "_resolve_proxy_host", return_value="127.0.0.1"),
+        patch("opensandbox_server.services.docker.networking.urllib.request.build_opener") as build_opener,
+        patch("opensandbox_server.services.docker.networking.logger.warning") as warning,
+    ):
+        build_opener.return_value.open.side_effect = OSError("offline")
+        service._teardown_egress_sidecar("sandbox-id", labels)
+    warning.assert_called_once()
+    assert warning.call_args.args[:2] == ("sandbox=%s | egress teardown failed: %s", "sandbox-id")
+    assert str(warning.call_args.args[2]) == "offline"
+
+
+def test_docker_delete_continues_when_teardown_sidecar_is_offline(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update({
+        SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY: "public-token",
+        SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL: "private-token",
+        SANDBOX_EGRESS_API_PORT_LABEL: "18081",
+    })
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_resolve_proxy_host", return_value="127.0.0.1"),
+        patch("opensandbox_server.services.docker.networking.urllib.request.build_opener") as build_opener,
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup,
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service, "_cleanup_managed_volumes"),
+    ):
+        build_opener.return_value.open.side_effect = OSError("offline")
+        service.delete_sandbox("sandbox-id")
+    main.kill.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    cleanup.assert_called_once_with("sandbox-id")
 
 def test_restore_cleans_orphan_sidecar():
     cfg = _app_config()
