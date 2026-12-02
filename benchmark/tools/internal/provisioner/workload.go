@@ -77,6 +77,98 @@ func (p *OverlayBDProvisioner) ensureControllerNetworkCIDR(ctx context.Context, 
 	return nil
 }
 
+// ensureFastSandboxOTelEnv injects OTLP tracing env vars onto fast-sandbox-controller
+// and firecracker-runtime because their Helm subchart templates do not expose arbitrary
+// container env overrides. Idempotent when env values already match.
+func (p *OverlayBDProvisioner) ensureFastSandboxOTelEnv(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS string) error {
+	if rc == nil || rc.kube == nil || !tracingEnabled(prof) {
+		return nil
+	}
+
+	if err := upsertDeploymentContainerEnv(ctx, rc, systemNS, "fast-sandbox-controller", "manager", otelFastSandboxEnvPairs(prof, "fast-sandbox-controller")); err != nil {
+		return err
+	}
+	return upsertDaemonSetContainerEnv(ctx, rc, systemNS, "firecracker-runtime", "firecracker-agent", otelFastSandboxEnvPairs(prof, "firecracker-runtime"))
+}
+
+func upsertEnvVars(env []corev1.EnvVar, updates [][2]string) ([]corev1.EnvVar, bool) {
+	changed := false
+	for _, kv := range updates {
+		found := false
+		for i := range env {
+			if env[i].Name == kv[0] {
+				found = true
+				if env[i].Value != kv[1] || env[i].ValueFrom != nil {
+					env[i].Value = kv[1]
+					env[i].ValueFrom = nil
+					changed = true
+				}
+				break
+			}
+		}
+		if !found {
+			env = append(env, corev1.EnvVar{Name: kv[0], Value: kv[1]})
+			changed = true
+		}
+	}
+	return env, changed
+}
+
+func upsertDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, depName, containerName string, updates [][2]string) error {
+	dep, err := rc.kube.AppsV1().Deployments(ns).Get(ctx, depName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get Deployment %s/%s for OTel env: %w", ns, depName, err)
+	}
+	idx := -1
+	for i := range dep.Spec.Template.Spec.Containers {
+		if dep.Spec.Template.Spec.Containers[i].Name == containerName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		if len(dep.Spec.Template.Spec.Containers) == 0 {
+			return fmt.Errorf("Deployment %s/%s has no containers", ns, depName)
+		}
+		idx = 0
+	}
+	newEnv, changed := upsertEnvVars(dep.Spec.Template.Spec.Containers[idx].Env, updates)
+	if !changed {
+		return nil
+	}
+	dep.Spec.Template.Spec.Containers[idx].Env = newEnv
+	if _, err := rc.kube.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update Deployment %s/%s with OTel env: %w", ns, depName, err)
+	}
+	return nil
+}
+
+func upsertDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns, dsName, containerName string, updates [][2]string) error {
+	ds, err := rc.kube.AppsV1().DaemonSets(ns).Get(ctx, dsName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get DaemonSet %s/%s for OTel env: %w", ns, dsName, err)
+	}
+	idx := -1
+	for i := range ds.Spec.Template.Spec.Containers {
+		if ds.Spec.Template.Spec.Containers[i].Name == containerName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("DaemonSet %s/%s has no container %q", ns, dsName, containerName)
+	}
+	newEnv, changed := upsertEnvVars(ds.Spec.Template.Spec.Containers[idx].Env, updates)
+	if !changed {
+		return nil
+	}
+	ds.Spec.Template.Spec.Containers[idx].Env = newEnv
+	if _, err := rc.kube.AppsV1().DaemonSets(ns).Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update DaemonSet %s/%s with OTel env: %w", ns, dsName, err)
+	}
+	return nil
+}
+
 func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string) error {
 	if tplClient := rc.templateCatalogClient(systemNS); tplClient != nil {
 		err := p.ensureGoldenTemplateViaServer(ctx, rc, tplClient, prof, benchNS)
@@ -467,6 +559,10 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			"value": strconv.FormatInt(pool.BlobCacheMaxBytes, 10),
 		})
 	}
+	if tracingEnabled(prof) {
+		// fastlet-proxy inherits OTEL_* (except OTEL_SERVICE_NAME) from the fastlet container.
+		fastletEnv = append(fastletEnv, otelFastSandboxEnvMaps(prof, "fast-sandbox-fastlet")...)
+	}
 
 	fastletMounts := []any{
 		map[string]any{"name": "agent-socket", "mountPath": "/run/fast-sandbox/firecracker"},
@@ -568,8 +664,8 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			map[string]any{"name": "OPENSANDBOX_EGRESS_VAULT_DIR", "value": "/var/lib/opensandbox-egress/vault"},
 			map[string]any{"name": "OPENSANDBOX_EGRESS_POLICY_DIR", "value": "/var/lib/opensandbox-egress/policy"},
 		}
-		if prof.Environment.Tracing.InCluster {
-			egressEnv = append(egressEnv, otelMetricsEnvMaps()...)
+		if tracingEnabled(prof) {
+			egressEnv = append(egressEnv, otelGoComponentEnvMaps(prof)...)
 		}
 		containers = append(containers, map[string]any{
 			"name":            "egress",

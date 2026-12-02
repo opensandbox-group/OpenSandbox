@@ -48,6 +48,7 @@ const (
 	StepKernel         = "kernel"
 	StepHelm           = "helm"
 	StepControllerCIDR = "controller-cidr"
+	StepOTelWiring     = "otel-wiring"
 	StepWaitReady      = "wait-ready"
 	StepPullSecrets    = "pull-secrets"
 	StepOverlayBDCreds = "overlaybd-creds"
@@ -136,6 +137,11 @@ var upSteps = []upStepDef{
 	}},
 	{StepControllerCIDR, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureControllerNetworkCIDR(ctx, e.rc, e.prof, e.systemNS)
+	}},
+	{StepOTelWiring, func(prof *profile.BenchmarkProfile, _ Options) bool {
+		return tracingEnabled(prof)
+	}, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+		return p.ensureFastSandboxOTelEnv(ctx, e.rc, e.prof, e.systemNS)
 	}},
 	{StepWaitReady, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.waitForStackReady(ctx, e.rc, e.prof, e.systemNS)

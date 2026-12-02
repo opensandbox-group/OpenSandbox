@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -641,21 +642,96 @@ func (p *OverlayBDProvisioner) deployRedis(ctx context.Context, rc *resolvedClie
 	return p.waitForDeploymentReady(ctx, rc, benchNS, ephemeralRedisName)
 }
 
+func tracingEnabled(prof *profile.BenchmarkProfile) bool {
+	if prof == nil {
+		return false
+	}
+	return prof.Environment.Tracing.InCluster || strings.TrimSpace(prof.Environment.Tracing.Endpoint) != ""
+}
+
 func otelCollectorOTLPEndpoint() string {
 	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPGRPCPort)
 }
 
-func otelMetricsEnvMaps() []any {
-	return []any{
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_ENDPOINT",
-			"value": otelCollectorOTLPEndpoint(),
-		},
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_PROTOCOL",
-			"value": "grpc",
-		},
+func otelCollectorOTLPHTTPEndpoint() string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPHTTPPort)
+}
+
+func otelEffectiveGRPCEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof != nil && strings.TrimSpace(prof.Environment.Tracing.Endpoint) != "" {
+		return strings.TrimSpace(prof.Environment.Tracing.Endpoint)
 	}
+	return otelCollectorOTLPEndpoint()
+}
+
+func otelEffectiveHTTPEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof != nil && strings.TrimSpace(prof.Environment.Tracing.Endpoint) != "" {
+		return strings.TrimSpace(prof.Environment.Tracing.Endpoint)
+	}
+	return otelCollectorOTLPHTTPEndpoint()
+}
+
+func otelSamplerEnvPairs(prof *profile.BenchmarkProfile) [][2]string {
+	if prof == nil {
+		return nil
+	}
+	var pairs [][2]string
+	if sampler := strings.TrimSpace(prof.Environment.Tracing.Sampler); sampler != "" {
+		pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER", sampler})
+		if strings.Contains(sampler, "ratio") {
+			pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER_ARG", strconv.FormatFloat(prof.Environment.Tracing.DefaultSamplerArg, 'f', -1, 64)})
+		}
+	}
+	return pairs
+}
+
+// otelGoComponentEnvMaps returns OTLP gRPC tracing and cumulative Prometheus-friendly
+// metrics env vars for OpenSandbox Go components (ingress-gateway, egress).
+func otelGoComponentEnvMaps(prof *profile.BenchmarkProfile) []any {
+	out := []any{
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": otelEffectiveGRPCEndpoint(prof)},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "grpc"},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_INSECURE", "value": "true"},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "cumulative"},
+		map[string]any{"name": "OTEL_METRIC_EXPORT_INTERVAL", "value": "5000"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+// otelFastSandboxEnvPairs returns OTLP gRPC tracing env vars for fast-sandbox Go components
+// (controller, firecracker-runtime, fastlet; fastlet-proxy inherits OTEL_* from fastlet).
+func otelFastSandboxEnvPairs(prof *profile.BenchmarkProfile, serviceName string) [][2]string {
+	pairs := [][2]string{
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", otelEffectiveGRPCEndpoint(prof)},
+		{"OTEL_EXPORTER_OTLP_INSECURE", "true"},
+	}
+	if strings.TrimSpace(serviceName) != "" {
+		pairs = append(pairs, [2]string{"OTEL_SERVICE_NAME", serviceName})
+	}
+	pairs = append(pairs, otelSamplerEnvPairs(prof)...)
+	return pairs
+}
+
+func otelFastSandboxEnvMaps(prof *profile.BenchmarkProfile, serviceName string) []any {
+	pairs := otelFastSandboxEnvPairs(prof, serviceName)
+	out := make([]any, 0, len(pairs))
+	for _, kv := range pairs {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+func otelServerEnvMaps(prof *profile.BenchmarkProfile) []any {
+	out := []any{
+		map[string]any{"name": "OTEL_SERVICE_NAME", "value": "opensandbox-server"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
 }
 
 func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile) error {
@@ -756,6 +832,7 @@ func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolved
     protocols:
       grpc:
         endpoint: 0.0.0.0:%d
+        max_recv_msg_size_mib: 32
       http:
         endpoint: 0.0.0.0:%d
 processors:
@@ -763,10 +840,14 @@ processors:
     check_interval: 1s
     limit_mib: 1536
     spike_limit_mib: 384
-  batch: {}
+  batch:
+    send_batch_size: 1024
+    timeout: 1s
 exporters:
   prometheus:
     endpoint: 0.0.0.0:%d
+    resource_to_telemetry_conversion:
+      enabled: true
   otlp/jaeger:
     endpoint: %s:%d
     tls:
