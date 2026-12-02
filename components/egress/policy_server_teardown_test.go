@@ -8,6 +8,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -80,6 +81,26 @@ func TestTeardownWithoutNftStillDeniesNewTraffic(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), `"policyDenied":true`)
 	require.Contains(t, response.Body.String(), `"dropEstablished":false`)
+}
+
+func TestTeardownPolicyFailureReportsVaultOutcome(t *testing.T) {
+	initial := testCredentialVaultPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	store := credentialvault.NewStore(nil, func() bool { return true })
+	_, err := store.Create(testCredentialVaultRequest(), initial)
+	require.NoError(t, err)
+	srv := &policyServer{
+		proxy:           &stubProxy{updated: initial},
+		nft:             &stubNft{err: errors.New("nft apply failed")},
+		credentialVault: store, teardownToken: "private-token",
+	}
+	request := httptest.NewRequest(http.MethodPost, "/teardown", nil)
+	request.Header.Set(constants.EgressTeardownAuthHeader, "private-token")
+	response := httptest.NewRecorder()
+	srv.handleTeardown(response, request)
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.JSONEq(t, `{"vaultRevoked":true,"policyDenied":false,"dropEstablished":false}`, response.Body.String())
+	_, err = store.Sanitized()
+	require.ErrorIs(t, err, credentialvault.ErrNotFound)
 }
 
 func TestTeardownStopsRevisionChildBeforeRevokingVault(t *testing.T) {

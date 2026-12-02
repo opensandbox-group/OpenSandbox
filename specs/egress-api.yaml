@@ -139,6 +139,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '501':
@@ -227,6 +229,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '501':
@@ -323,6 +327,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /credential-vault/credentials:
     get:
       tags: [CredentialVault]
@@ -416,7 +422,9 @@ components:
           schema:
             type: string
     Conflict:
-      description: The request conflicts with the current Credential Vault revision.
+      description: |
+        The request conflicts with the current Credential Vault revision, or
+        sandbox teardown has begun and further policy/Vault mutations are fenced.
       content:
         text/plain:
           schema:

@@ -151,19 +151,28 @@ class DockerNetworkingMixin:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=35.0) as response:  # nosec B310 - server-local sandbox endpoint
                 outcome = json.load(response)
-            if not isinstance(outcome, dict) or not all(
-                outcome.get(step) is True
-                for step in ("vaultRevoked", "policyDenied", "dropEstablished")
-            ):
-                logger.warning(
-                    "sandbox=%s | egress teardown incomplete: vaultRevoked=%s policyDenied=%s dropEstablished=%s",
-                    sandbox_id,
-                    isinstance(outcome, dict) and outcome.get("vaultRevoked") is True,
-                    isinstance(outcome, dict) and outcome.get("policyDenied") is True,
-                    isinstance(outcome, dict) and outcome.get("dropEstablished") is True,
-                )
+            http_status = 200
+        except urllib.error.HTTPError as exc:
+            try:
+                outcome = json.load(exc)
+            except (OSError, ValueError):
+                logger.warning("sandbox=%s | egress teardown failed: %s", sandbox_id, exc)
+                return
+            http_status = exc.code
         except (HTTPException, OSError, ValueError, urllib.error.URLError) as exc:
             logger.warning("sandbox=%s | egress teardown failed: %s", sandbox_id, exc)
+            return
+        if http_status != 200 or not isinstance(outcome, dict) or not all(
+            outcome.get(step) is True for step in ("vaultRevoked", "policyDenied", "dropEstablished")
+        ):
+            logger.warning(
+                "sandbox=%s | egress teardown incomplete: status=%s vaultRevoked=%s policyDenied=%s dropEstablished=%s",
+                sandbox_id,
+                http_status,
+                isinstance(outcome, dict) and outcome.get("vaultRevoked") is True,
+                isinstance(outcome, dict) and outcome.get("policyDenied") is True,
+                isinstance(outcome, dict) and outcome.get("dropEstablished") is True,
+            )
 
 
     def _is_user_defined_network(self) -> bool:

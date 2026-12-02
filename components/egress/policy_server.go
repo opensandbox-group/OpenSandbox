@@ -371,7 +371,7 @@ func (s *policyServer) handleTeardown(w http.ResponseWriter, r *http.Request) {
 	matched, dropApplied, err := s.applyTeardownPolicy()
 	if err != nil {
 		log.Warnf("sandbox teardown: policy denial failed: %v", err)
-		http.Error(w, "sandbox teardown policy denial failed", http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, result)
 		return
 	}
 	current := s.proxy.CurrentPolicy()

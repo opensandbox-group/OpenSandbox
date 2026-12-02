@@ -46,7 +46,6 @@ Issue [#2866](https://github.com/opensandbox-group/OpenSandbox/issues/2866) reco
 - Guarantee cancellation of requests already past credential injection.
 - Change Kubernetes or Fast Sandbox deletion semantics.
 - Add a public teardown API or a new server configuration flag.
-- Turn Docker's best-effort sidecar removal into a cross-host survivor audit.
 
 ## Requirements
 
@@ -61,9 +60,13 @@ For a Docker sandbox created with an egress sidecar, the server generates a sepa
 
 The same pre-stop call runs in explicit DELETE and TTL expiration. A sandbox without an egress sidecar skips it. The sidecar returns `vaultRevoked`, `policyDenied`, `dropEstablished`, and, when available, `droppedEstablished`, and logs a structured `egress.teardown` event with those outcomes. These are internal step outcomes; the public DELETE remains 204.
 
+A policy-apply failure returns HTTP 500 with the same step-outcome JSON. The lifecycle server logs those booleans before continuing cleanup, including when Vault revocation succeeded but deny could not be confirmed.
+
 ### Notes/Constraints/Caveats
 
 The `dropEstablished` count is best effort. The nft readback checks the live base-chain default and four destination allow sets; it is not a full packet-path audit of infrastructure exemptions. In-flight requests that already passed the credential proxy may finish. DNS-only mode can deny new traffic but cannot remove established nft state. In the experimental revision runtime, teardown first stops the credential-injecting child and prevents restart before revoking the Vault and applying deny. Forward mode has no local policy endpoint.
+
+Issue #2866's author also requested a post-delete survivor check for netns, nft state, Vault, and DNS leases. The current pre-stop readbacks and Docker cleanup do not prove that host-level resources are absent after container removal. That check needs a namespace ownership and host-permission model; **maintainer confirmation is required before merging** on whether it belongs in this PR. Until then, HTTP 204 is not evidence of a cross-host survivor audit.
 
 ### Risks and Mitigations
 
@@ -84,7 +87,7 @@ Policy writes and Vault writes check the latch under the existing policy mutex. 
 - Verify deny-only behavior when `dropEstablished` is unsupported.
 - Verify that the experimental revision child stops before the Vault is revoked and cannot restart.
 - Verify the kernel deny readback rejects a permissive base chain or a nonempty destination allow set, and run the real sidecar image teardown regression in CI.
-- Hold one credentialed request at a real upstream origin during teardown and record admitted/completed counts in the CI evidence artifact; this one-request sample describes the residual, not a universal bound.
+- Hold one credentialed request at a real upstream origin behind a release signal until teardown responds, then record admitted/completed counts in the CI evidence artifact; this one-request sample describes the residual, not a universal bound.
 - Verify Docker DELETE and TTL both invoke teardown before workload kill and sidecar removal, and that a failed sidecar call does not stop cleanup.
 - Run focused Go and Python tests, linters, and the relevant repository suites.
 

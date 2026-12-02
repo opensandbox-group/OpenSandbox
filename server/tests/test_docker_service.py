@@ -17,6 +17,7 @@ import json
 import io
 import os
 import threading
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -2863,6 +2864,28 @@ def test_docker_teardown_uses_private_token_and_logs_failure():
     warning.assert_called_once()
     assert warning.call_args.args[:2] == ("sandbox=%s | egress teardown failed: %s", "sandbox-id")
     assert str(warning.call_args.args[2]) == "offline"
+
+
+def test_docker_teardown_logs_completed_steps_on_http_failure():
+    service = DockerSandboxService(config=_app_config())
+    labels = {
+        SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY: "public-token",
+        SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL: "private-token",
+        SANDBOX_EGRESS_API_PORT_LABEL: "18081",
+    }
+    response = io.BytesIO(b'{"vaultRevoked":true,"policyDenied":false,"dropEstablished":false}')
+    error = urllib.error.HTTPError("http://127.0.0.1:18081/teardown", 500, "Internal Server Error", {}, response)
+    with (
+        patch.object(service, "_resolve_proxy_host", return_value="127.0.0.1"),
+        patch("opensandbox_server.services.docker.networking.urllib.request.build_opener") as build_opener,
+        patch("opensandbox_server.services.docker.networking.logger.warning") as warning,
+    ):
+        build_opener.return_value.open.side_effect = error
+        service._teardown_egress_sidecar("sandbox-id", labels)
+    warning.assert_called_once_with(
+        "sandbox=%s | egress teardown incomplete: status=%s vaultRevoked=%s policyDenied=%s dropEstablished=%s",
+        "sandbox-id", 500, True, False, False,
+    )
 
 
 def test_docker_delete_continues_when_teardown_sidecar_is_offline(tmp_path):

@@ -1087,6 +1087,9 @@ def main(argv=None):
             require(vault_state.get("status") == 200, f"cannot read teardown Vault: {vault_state}")
 
         path = "/v1/teardown-inflight"
+        ready_path = runtime.workdir / "shared" / "teardown-inflight.ready"
+        release_path = runtime.workdir / "shared" / "teardown-inflight.release"
+        timeout_path = runtime.workdir / "shared" / "teardown-inflight.timeout"
         plan = json.dumps({"requests": [{"host": BOUND, "path": path, "trust": "mitm"}]})
         in_flight = subprocess.Popen(
             ["docker", "exec", runtime.egress, "python3", "/tmp/live_vault_client.py", plan],
@@ -1096,12 +1099,14 @@ def main(argv=None):
             deadline = time.monotonic() + 10
             admitted = []
             while time.monotonic() < deadline:
-                admitted = [entry for entry in runtime.origin_log() if entry.get("path") == path]
-                if admitted:
+                if ready_path.exists():
+                    admitted = [entry for entry in runtime.origin_log() if entry.get("path") == path]
+                if ready_path.exists() and admitted:
                     break
                 time.sleep(0.1)
             require(len(admitted) == 1 and "private-token" in admitted[0]["credential_headers"],
                     f"delayed request did not reach origin with a credential: {admitted}")
+            require(in_flight.poll() is None, "delayed request completed before teardown started")
 
             script = """import json, sys, urllib.error, urllib.request
 base = 'http://127.0.0.1:18080'
@@ -1124,11 +1129,15 @@ print(json.dumps({'status': status, 'outcome': json.loads(body), 'vault': vault,
 """
             output = runtime.exec_egress("python3", "-c", script, TEARDOWN_TOKEN, TOKEN).stdout
             result = json.loads(output)
+            # The origin cannot finish the request until teardown returned.
+            release_path.write_text("released")
             client_output, client_error = in_flight.communicate(timeout=15)
             require(in_flight.returncode == 0,
                     f"delayed client did not report an outcome: {sanitize(client_error[-300:])}")
             client_outcome = json.loads(client_output)[0]
+            require(not timeout_path.exists(), "origin released the request before teardown returned")
         finally:
+            release_path.write_text("released")
             if in_flight.poll() is None:
                 in_flight.kill()
                 in_flight.communicate()
