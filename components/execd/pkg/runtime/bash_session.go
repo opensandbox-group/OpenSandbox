@@ -691,12 +691,69 @@ func unquoteShellWord(raw string) (string, bool) {
 			}
 			b.WriteByte(raw[i+1])
 			i += 2
+		case '$':
+			next, ok := decodeDollarSegment(&b, raw, i)
+			if !ok {
+				return "", false
+			}
+			i = next
 		default:
 			b.WriteByte(raw[i])
 			i++
 		}
 	}
 	return b.String(), true
+}
+
+// decodeDollarSegment decodes the word segment starting with the '$' at
+// raw[i] into b and returns the index after it. bash writes values holding
+// control characters (newline, tab, CR, ...) as ANSI-C quoted $'...'
+// segments; any other '$' is a literal character.
+func decodeDollarSegment(b *strings.Builder, raw string, i int) (int, bool) {
+	if !strings.HasPrefix(raw[i+1:], "'") {
+		b.WriteByte('$')
+		return i + 1, true
+	}
+	for j := i + 2; j < len(raw); j++ {
+		switch c := raw[j]; {
+		case c == '\'':
+			return j + 1, true
+		case c != '\\':
+			b.WriteByte(c)
+		case j+1 == len(raw):
+			return 0, false
+		default:
+			j++
+			if v, ok := ansiCEscapes[raw[j]]; ok {
+				b.WriteByte(v)
+			} else if v, n := octalEscape(raw[j:]); n > 0 {
+				b.WriteByte(v)
+				j += n - 1
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(raw[j])
+			}
+		}
+	}
+	return 0, false
+}
+
+// ansiCEscapes are bash's single-character ANSI-C escapes. Together with
+// \NNN octal they cover everything bash's export -p emits: it prints every
+// other byte that needs quoting as an octal escape.
+var ansiCEscapes = map[byte]byte{
+	'a': '\a', 'b': '\b', 'e': 0x1b, 'E': 0x1b, 'f': '\f', 'n': '\n',
+	'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?',
+}
+
+// octalEscape decodes the one to three octal digits at the start of s.
+func octalEscape(s string) (byte, int) {
+	v, n := 0, 0
+	for n < 3 && n < len(s) && s[n] >= '0' && s[n] <= '7' {
+		v = v*8 + int(s[n]-'0')
+		n++
+	}
+	return byte(v), n
 }
 
 func isValidEnvKey(key string) bool {

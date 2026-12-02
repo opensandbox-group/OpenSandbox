@@ -191,6 +191,14 @@ func TestParseExportLine_BashAndShFormats(t *testing.T) {
 		{name: "sh lone quote dash style", line: `export FOO=''"'"`, wantName: "FOO", wantValue: "'", wantOK: true},
 		{name: "empty", line: `export FOO=""`, wantName: "FOO", wantValue: "", wantOK: true},
 		{name: "lone quote", line: `export FOO='`, wantName: "FOO", wantValue: "'", wantOK: true},
+		// bash writes values holding control characters in ANSI-C quoting.
+		{name: "bash ansi-c newline", line: `declare -x FOO=$'line1\nline2'`, wantName: "FOO", wantValue: "line1\nline2", wantOK: true},
+		{name: "bash ansi-c escapes", line: `declare -x FOO=$'a\tb\rc\001d\\e\'f\E'`, wantName: "FOO", wantValue: "a\tb\rc\x01d\\e'f\x1b", wantOK: true},
+		{name: "bash ansi-c trailing newline", line: `declare -x FOO=$'end\n'`, wantName: "FOO", wantValue: "end\n", wantOK: true},
+		{name: "bash ansi-c octal and raw utf-8", line: `declare -x FOO=$'\377\0010\101é'`, wantName: "FOO", wantValue: "\xff\x010Aé", wantOK: true},
+		{name: "bash ansi-c unknown escape kept", line: `declare -x FOO=$'\q'`, wantName: "FOO", wantValue: `\q`, wantOK: true},
+		{name: "bash ansi-c unterminated", line: `declare -x FOO=$'abc`, wantName: "FOO", wantValue: "$'abc", wantOK: true},
+		{name: "dollar outside ansi-c", line: `export FOO='$'"'"'x'`, wantName: "FOO", wantValue: "$'x", wantOK: true},
 	}
 
 	for _, tt := range tests {
@@ -1096,6 +1104,42 @@ func TestBashSession_EnvValueWithCRPersists(t *testing.T) {
 		},
 	}))
 	require.Equal(t, []string{"a\r", "b"}, got, "CR inside the persisted env value was lost")
+}
+
+// bash's export -p prints values with control characters as $'...'; they
+// must reach the next run byte-exact (multi-line PEM keys, JSON, CRLF text).
+func TestBashSession_EnvValueWithControlCharsPersists(t *testing.T) {
+	requireBash(t)
+
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	values := map[string]string{
+		"ML_VALUE":    "-----BEGIN KEY-----\nAAAA\n-----END KEY-----",
+		"TAB_VALUE":   "x\ty",
+		"CRLF_VALUE":  "a\r\nb",
+		"TRAIL_VALUE": "end\n",
+		"CTL_VALUE":   "\x02z\x1b[0m",
+		"MIXED_VALUE": "it's \"q\" $HOME \\n é\n",
+	}
+	for name, value := range values {
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    fmt.Sprintf(`export %s="$(printf '%%s_' %s)"; %s="${%s%%_}"`, name, shellEscape(value), name, name),
+			Timeout: 5 * time.Second,
+		}))
+	}
+	for name, want := range values {
+		var got strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    fmt.Sprintf(`printf '%%s' "$%s"`, name),
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+			},
+		}))
+		require.Equal(t, want, got.String(), "%s changed between session runs", name)
+	}
 }
 
 func TestNewBashSessionEnvOverlaysFileAndKeepsBlacklist(t *testing.T) {
