@@ -69,6 +69,9 @@ class _Resolver(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.hosts.append(request["host"])
+        if type(request.get("port")) is not int or not 1 <= request["port"] <= 65535:
+            self.send_error(400)
+            return
         addresses = getattr(self.server, "addresses", {"allowed.example.com": "127.0.0.1"})
         address = addresses.get(request["host"])
         if self.path != "/dns/_resolve" or address is None:

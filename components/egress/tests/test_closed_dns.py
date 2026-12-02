@@ -36,7 +36,7 @@ class ClosedDNSProxyTest(unittest.TestCase):
         )
         with mock.patch.object(self.system, "_resolve_closed_dns_host", return_value="203.0.113.7") as resolve:
             self.system.tls_clienthello(hello)
-        resolve.assert_called_once_with("free.example.com")
+        resolve.assert_called_once_with("free.example.com", 443)
         self.assertEqual(server.address, ("203.0.113.7", 443))
         self.assertEqual(client._opensandbox_closed_dns_tls_host, "free.example.com")
 
@@ -62,7 +62,7 @@ class ClosedDNSProxyTest(unittest.TestCase):
             client_hello=types.SimpleNamespace(sni="free.example.com"),
         )
 
-        def slow_resolution(_host: str) -> str:
+        def slow_resolution(_host: str, _port: int) -> str:
             time.sleep(0.1)
             return "203.0.113.7"
 
@@ -90,7 +90,7 @@ class ClosedDNSProxyTest(unittest.TestCase):
             mock.patch.object(self.system, "_requestheaders_pull", return_value=None),
         ):
             self.system.requestheaders(flow)
-        resolve.assert_called_once_with("free.example.com")
+        resolve.assert_called_once_with("free.example.com", 80)
         self.assertEqual(flow.server_conn.address, ("203.0.113.7", 80))
         self.assertEqual(flow.request.data.host, "203.0.113.7")
         self.assertEqual(flow.request.headers.get("Host"), "free.example.com")

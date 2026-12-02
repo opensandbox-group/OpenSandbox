@@ -66,6 +66,16 @@ func TestProxyAlwaysOverlayPrecedence(t *testing.T) {
 func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 	t.Setenv(constants.EnvNameserverExempt, "127.0.0.1")
 	resetNameserverExemptCache(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		connection, err := listener.Accept()
+		if err == nil {
+			_ = connection.Close()
+		}
+	}()
+	port := listener.Addr().(*net.TCPAddr).Port
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -74,7 +84,13 @@ func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 		forwarded <- r.Copy()
 		resp := new(dns.Msg)
 		resp.SetReply(r)
-		resp.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("203.0.113.7")}}
+		if r.Question[0].Qtype == dns.TypeA {
+			address := "203.0.113.7"
+			if r.Question[0].Name == "free.example.com." {
+				address = "127.0.0.1"
+			}
+			resp.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP(address)}}
+		}
 		_ = w.WriteMsg(resp)
 	})}
 	started := make(chan struct{})
@@ -166,22 +182,93 @@ func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 		require.IsType(t, &dns.OPT{}, rr)
 	}
 	require.Nil(t, proxy.onResolved)
-	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com")
+	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com", port)
 	require.ErrorContains(t, err, "installer unavailable")
 	installed := false
 	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
 		require.Equal(t, "free.example.com", domain)
 		require.Len(t, ips, 1)
-		require.Equal(t, "203.0.113.7", ips[0].Addr.String())
+		require.Equal(t, "127.0.0.1", ips[0].Addr.String())
 		installed = true
 		return nil
 	})
-	address, err := proxy.ResolveClosedDomain(context.Background(), "free.example.com")
+	address, err := proxy.ResolveClosedDomain(context.Background(), "free.example.com", port)
 	require.NoError(t, err)
-	require.Equal(t, "203.0.113.7", address)
+	require.Equal(t, "127.0.0.1", address)
 	require.True(t, installed, "nft grant must precede the address returned to mitmproxy")
-	_, err = proxy.ResolveClosedDomain(context.Background(), "blocked.example.com")
+	_, err = proxy.ResolveClosedDomain(context.Background(), "blocked.example.com", port)
 	require.ErrorContains(t, err, "denied")
+}
+
+func TestClosedDNSFallsBackToReachableIPv6(t *testing.T) {
+	t.Setenv(constants.EnvUpstreamProxy, "")
+	t.Setenv(constants.EnvNameserverExempt, "127.0.0.1")
+	resetNameserverExemptCache(t)
+	t.Cleanup(func() { resetNameserverExemptCache(t) })
+
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	port := listener.Addr().(*net.TCPAddr).Port
+	go func() {
+		connection, err := listener.Accept()
+		if err == nil {
+			_ = connection.Close()
+		}
+	}()
+
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	upstream := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		response := new(dns.Msg)
+		response.SetReply(r)
+		if r.Question[0].Qtype == dns.TypeA {
+			response.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("127.0.0.2")}}
+		} else {
+			response.Answer = []dns.RR{&dns.AAAA{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("::1")}}
+		}
+		_ = w.WriteMsg(response)
+	})}
+	started := make(chan struct{})
+	upstream.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = upstream.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstream.Shutdown() })
+	<-started
+
+	pol, err := policy.ParsePolicy(`{"dnsMode":"closed","defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	proxy := &Proxy{upstreams: []string{conn.LocalAddr().String()}, activeUpstreams: []string{conn.LocalAddr().String()}, upstreamExchangeTimeout: time.Second}
+	proxy.UpdatePolicy(pol)
+	var installed []nftables.ResolvedIP
+	proxy.SetOnResolved(func(_ string, ips []nftables.ResolvedIP) error {
+		installed = append([]nftables.ResolvedIP(nil), ips...)
+		return nil
+	})
+	address, err := proxy.ResolveClosedDomain(context.Background(), "free.example.com", port)
+	require.NoError(t, err)
+	require.Equal(t, "::1", address)
+	require.Len(t, installed, 2, "both resolved families need a lease before probing")
+	require.NoError(t, listener.Close())
+	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com", port)
+	require.ErrorContains(t, err, "no reachable closed DNS address")
+}
+
+func TestClosedDNSGatewayOwnsResolution(t *testing.T) {
+	t.Setenv(constants.EnvUpstreamProxy, "http://gateway.example.com:3128")
+	pol, err := policy.ParsePolicy(`{"dnsMode":"closed","defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	proxy := &Proxy{}
+	proxy.UpdatePolicy(pol)
+	address, err := proxy.ResolveClosedDomain(context.Background(), "free.example.com", 443)
+	require.NoError(t, err)
+	require.Equal(t, "free.example.com", address)
+	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com", 0)
+	require.ErrorContains(t, err, "invalid closed DNS port")
+	_, err = proxy.ResolveClosedDomain(context.Background(), "denied.example.org", 443)
+	require.ErrorContains(t, err, "policy denied")
 }
 
 func TestExtractResolvedIPs(t *testing.T) {

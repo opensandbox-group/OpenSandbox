@@ -30,11 +30,13 @@ import (
 type closedDNSTestProxy struct {
 	stubProxy
 	resolvedHost string
+	resolvedPort int
 	err          error
 }
 
-func (p *closedDNSTestProxy) ResolveClosedDomain(_ context.Context, host string) (string, error) {
+func (p *closedDNSTestProxy) ResolveClosedDomain(_ context.Context, host string, port int) (string, error) {
 	p.resolvedHost = host
+	p.resolvedPort = port
 	if p.err != nil {
 		return "", p.err
 	}
@@ -58,7 +60,10 @@ func TestClosedDNSPrivateResolverRejectsInvalidAndDeniedRequests(t *testing.T) {
 		body   string
 		status int
 	}{
-		{`{"host":"free.example.com"}`, http.StatusOK},
+		{`{"host":"free.example.com"}`, http.StatusBadRequest},
+		{`{"host":"free.example.com","port":443}`, http.StatusOK},
+		{`{"host":"free.example.com","port":0}`, http.StatusBadRequest},
+		{`{"host":"free.example.com","port":65536}`, http.StatusBadRequest},
 		{`{"host":1}`, http.StatusBadRequest},
 		{`{"host":"free.example.com","extra":true}`, http.StatusBadRequest},
 		{`{"host":"free.example.com"}{}`, http.StatusBadRequest},
@@ -68,9 +73,10 @@ func TestClosedDNSPrivateResolverRejectsInvalidAndDeniedRequests(t *testing.T) {
 		require.Equal(t, tc.status, w.Code, tc.body)
 	}
 	require.Equal(t, "free.example.com", proxy.resolvedHost)
+	require.Equal(t, 443, proxy.resolvedPort)
 	proxy.err = errors.New("denied")
 	w := httptest.NewRecorder()
-	srv.handleClosedDNSResolve(w, httptest.NewRequest(http.MethodPost, "/dns/_resolve", strings.NewReader(`{"host":"blocked.example.com"}`)))
+	srv.handleClosedDNSResolve(w, httptest.NewRequest(http.MethodPost, "/dns/_resolve", strings.NewReader(`{"host":"blocked.example.com","port":443}`)))
 	require.Equal(t, http.StatusForbidden, w.Code)
 }
 

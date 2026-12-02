@@ -484,7 +484,7 @@ async def tls_clienthello(data: ClientHelloData) -> None:
             _deny_closed_dns_handshake(data)
             return
         try:
-            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host)
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host, address[1])
             server.address = (resolved, address[1])
             data.context.client._opensandbox_closed_dns_tls_host = host
         except Exception:  # noqa: BLE001 - any lookup failure must stop the handshake
@@ -2005,7 +2005,9 @@ def _deny_closed_dns_handshake(data: ClientHelloData) -> None:
     ctx.log.warn("closed DNS: TLS handshake denied before upstream connection")
 
 
-def _resolve_closed_dns_host(host: str) -> str:
+def _resolve_closed_dns_host(host: str, port: int) -> str:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid closed DNS port")
     socket_path = (
         os.environ.get(CREDENTIAL_PROXY_SOCKET_ENV, "").strip()
         or DEFAULT_CREDENTIAL_PROXY_SOCKET
@@ -2014,7 +2016,7 @@ def _resolve_closed_dns_host(host: str) -> str:
     try:
         connection.request(
             "POST", CLOSED_DNS_RESOLVE_PATH,
-            body=json.dumps({"host": host}).encode("ascii"),
+            body=json.dumps({"host": host, "port": port}).encode("ascii"),
             headers={"Content-Type": "application/json"},
         )
         response = connection.getresponse()
@@ -2330,7 +2332,7 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
             _reject_request(flow, b"closed DNS host mismatch")
             return
         try:
-            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host)
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host, int(flow.request.port))
             if not getattr(server, "connected", False):
                 server.address = (resolved, int(flow.request.port))
             # mitmproxy selects/reuses an upstream connection using request.host.

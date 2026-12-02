@@ -44,7 +44,7 @@ func validateClosedDNSPolicy(pol *policy.NetworkPolicy, enforcementMode string) 
 // directory permissions keep workload processes in the shared netns out.
 func (s *policyServer) handleClosedDNSResolve(w http.ResponseWriter, r *http.Request) {
 	resolver, ok := s.proxy.(interface {
-		ResolveClosedDomain(context.Context, string) (string, error)
+		ResolveClosedDomain(context.Context, string, int) (string, error)
 	})
 	if !ok {
 		http.Error(w, "closed DNS resolver unavailable", http.StatusServiceUnavailable)
@@ -54,6 +54,7 @@ func (s *policyServer) handleClosedDNSResolve(w http.ResponseWriter, r *http.Req
 	defer r.Body.Close()
 	var request struct {
 		Host string `json:"host"`
+		Port int    `json:"port"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -65,9 +66,13 @@ func (s *policyServer) handleClosedDNSResolve(w http.ResponseWriter, r *http.Req
 		http.Error(w, "invalid closed DNS request", http.StatusBadRequest)
 		return
 	}
+	if request.Port < 1 || request.Port > 65535 {
+		http.Error(w, "invalid closed DNS port", http.StatusBadRequest)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	address, err := resolver.ResolveClosedDomain(ctx, request.Host)
+	address, err := resolver.ResolveClosedDomain(ctx, request.Host, request.Port)
 	if err != nil {
 		http.Error(w, "closed DNS host denied or unavailable", http.StatusForbidden)
 		return

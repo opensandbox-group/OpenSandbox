@@ -48,6 +48,7 @@ const (
 	closedDNSAnswerTTL     = 5
 	closedDNSIPv4          = "198.18.0.1"
 	closedDNSIPv6          = "2001:db8::1"
+	closedDNSProbeTimeout  = 750 * time.Millisecond
 )
 
 type Proxy struct {
@@ -690,7 +691,12 @@ func (p *Proxy) ResolveInfra(ctx context.Context, domain string) ([]nftables.Res
 
 // ResolveClosedDomain checks the same effective policy used by serveDNS before
 // resolving a synthetic-address connection. The caller is the private MITM socket.
-func (p *Proxy) ResolveClosedDomain(ctx context.Context, host string) (string, error) {
+func (p *Proxy) ResolveClosedDomain(ctx context.Context, host string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid closed DNS port")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	host = normalizeDNSHost(host)
 	if _, err := hostselector.ParseCanonical(host); err != nil {
 		return "", fmt.Errorf("invalid closed DNS host")
@@ -714,16 +720,67 @@ func (p *Proxy) ResolveClosedDomain(ctx context.Context, host string) (string, e
 	if !allowed() || len(ips) == 0 {
 		return "", fmt.Errorf("closed DNS host unavailable or no longer allowed")
 	}
-	// The proxy's re-originated connection still traverses the nft output
-	// chain. Install the checked address before mitmproxy dials it, just as
-	// an ordinary allowed DNS answer does.
+	// The proxy's re-originated connection and reachability probes traverse
+	// the nft output chain. Grant the checked DNS candidates before probing.
 	if p.onResolved == nil {
 		return "", fmt.Errorf("closed DNS address installer unavailable")
 	}
-	if err := p.onResolved(host, ips[:1]); err != nil {
+	if err := p.onResolved(host, ips); err != nil {
 		return "", fmt.Errorf("install closed DNS address: %w", err)
 	}
-	return ips[0].Addr.String(), nil
+	address, err := probeClosedDNSAddresses(ctx, ips, port)
+	if err != nil {
+		return "", err
+	}
+	if !allowed() {
+		return "", fmt.Errorf("closed DNS policy denied host after probe")
+	}
+	return address, nil
+}
+
+func probeClosedDNSAddresses(ctx context.Context, ips []nftables.ResolvedIP, port int) (string, error) {
+	var ipv4, ipv6 []nftables.ResolvedIP
+	for _, ip := range ips {
+		if ip.Addr.Is4() {
+			ipv4 = append(ipv4, ip)
+		} else if ip.Addr.Is6() {
+			ipv6 = append(ipv6, ip)
+		}
+	}
+	// Alternate families so several dead A records cannot consume the whole
+	// request budget before a reachable AAAA record is tried.
+	ordered := make([]nftables.ResolvedIP, 0, len(ipv4)+len(ipv6))
+	for i := 0; i < max(len(ipv4), len(ipv6)); i++ {
+		if i < len(ipv4) {
+			ordered = append(ordered, ipv4[i])
+		}
+		if i < len(ipv6) {
+			ordered = append(ordered, ipv6[i])
+		}
+	}
+	dialer := &net.Dialer{}
+	service := strconv.Itoa(port)
+	for i, ip := range ordered {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		probeTimeout := closedDNSProbeTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			probeTimeout = min(probeTimeout, remaining/time.Duration(len(ordered)-i))
+		}
+		if probeTimeout <= 0 {
+			return "", fmt.Errorf("closed DNS probe budget exhausted")
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		connection, err := dialer.DialContext(probeCtx, "tcp", net.JoinHostPort(ip.Addr.String(), service))
+		cancel()
+		if err == nil {
+			_ = connection.Close()
+			return ip.Addr.String(), nil
+		}
+	}
+	return "", fmt.Errorf("no reachable closed DNS address")
 }
 
 func (p *Proxy) forwardContext(ctx context.Context, r *dns.Msg, network string) (*dns.Msg, string, error) {
