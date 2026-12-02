@@ -158,6 +158,34 @@ async def test_snapshot_restore_rejects_unready_snapshot(monkeypatch, tmp_path) 
 
 
 @pytest.mark.asyncio
+async def test_snapshot_restore_requires_resource_limits(monkeypatch, tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    repo.create(
+        SnapshotRecord(
+            id="snap-004",
+            source_sandbox_id="sbx-001",
+            restore_config=SnapshotRestoreConfig(image="registry.example.com/snapshots/snap-004:latest"),
+            status=SnapshotStatusRecord(
+                state=SnapshotState.READY,
+                last_transition_at=datetime.now(timezone.utc),
+            ),
+        )
+    )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
+        lambda: repo,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await resolve_sandbox_image_from_request(CreateSandboxRequest(snapshotId="snap-004"))
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": "resourceLimits required for this snapshot",
+    }
+
+
+@pytest.mark.asyncio
 async def test_snapshot_restore_passthrough_without_snapshot_id(monkeypatch, tmp_path) -> None:
     """Pool-only and image-backed creates pass through: no repo access, no 400."""
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
