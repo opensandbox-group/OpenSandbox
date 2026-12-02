@@ -66,12 +66,14 @@ func TestInstallMitmCAFilesUsesOneCertificatePerFile(t *testing.T) {
 		return found
 	}
 
-	require.NoError(t, installMitmCAFiles(bundle, root))
+	_, installErr := installMitmCAFiles(bundle, root)
+	require.NoError(t, installErr)
 	require.Equal(t, map[string]bool{first.fingerprint(t): true, second.fingerprint(t): true}, installed())
 	_, err := os.Lstat(legacy)
 	require.ErrorIs(t, err, os.ErrNotExist)
 
-	require.NoError(t, installMitmCAFiles(first.certPEM, root))
+	_, installErr = installMitmCAFiles(first.certPEM, root)
+	require.NoError(t, installErr)
 	require.Equal(t, map[string]bool{first.fingerprint(t): true}, installed(), "removed bundle certificates must not remain trusted")
 	contents, err := os.ReadFile(unrelated)
 	require.NoError(t, err)

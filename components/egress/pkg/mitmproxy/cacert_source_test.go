@@ -394,3 +394,15 @@ func TestExportRootCATrustFailureLeavesCAInvisible(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.NoFileExists(t, filepath.Join(exportDir, mitmCACertName))
 }
+
+func TestReadPrivateCACertRejectsSameDirectoryIdentity(t *testing.T) {
+	shared := t.TempDir()
+	exportAlias := filepath.Join(t.TempDir(), "export-alias")
+	require.NoError(t, os.Symlink(shared, exportAlias))
+	source := filepath.Join(shared, mitmCACertName)
+	cert := generateTestCA(t, "directory-identity-source").certPEM
+	require.NoError(t, os.WriteFile(source, cert, 0600))
+	// The lexical export pathname differs, but the opened directory is identical.
+	_, err := readPrivateCACert([]string{source}, exportAlias, time.Now().Add(time.Second), (*os.Root).Open)
+	require.ErrorContains(t, err, "matching directory identity")
+}

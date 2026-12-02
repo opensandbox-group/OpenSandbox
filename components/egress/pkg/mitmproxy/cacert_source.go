@@ -80,6 +80,15 @@ func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File
 	if err != nil {
 		return nil, nil, err
 	}
+	var exportInfo os.FileInfo
+	exportDir, exportErr := os.OpenRoot(exportRoot)
+	if exportErr == nil {
+		defer exportDir.Close()
+		exportInfo, exportErr = exportDir.Stat(".")
+	}
+	if exportErr != nil && !errors.Is(exportErr, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("inspect shared CA export directory: %w", exportErr)
+	}
 	rootEnd := len(filepath.VolumeName(path)) + 1
 	volumeRoot := path[:rootEnd]
 	root, err := os.OpenRoot(volumeRoot)
@@ -176,6 +185,10 @@ func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File
 					return nil, nil, err
 				}
 				return nil, nil, fmt.Errorf("mitm CA source directory changed during open")
+			}
+			if exportInfo != nil && os.SameFile(exportInfo, opened) {
+				_ = child.Close()
+				return nil, nil, fmt.Errorf("refusing to install shared CA source through matching directory identity")
 			}
 			roots = append(roots, child)
 			resolved = next

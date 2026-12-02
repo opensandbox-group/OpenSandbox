@@ -177,26 +177,48 @@ func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error
 	return output.Bytes(), nil
 }
 
+const mitmCARefreshMarker = ".refresh-required"
+
 func installMitmCAInSystemTrust(cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
 		return fmt.Errorf("update-ca-certificates not found (install ca-certificates in the egress image): %w", err)
 	}
-	if err := installMitmCAFiles(cert, "/usr/local/share/ca-certificates"); err != nil {
-		return err
-	}
-	if err := runCAUpdater("update-ca-certificates"); err != nil {
+	if err := updateMitmCATrust(cert, "/usr/local/share/ca-certificates", "update-ca-certificates"); err != nil {
 		return err
 	}
 	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
 	return nil
 }
 
-// --fresh rebuilds the derived index even for deletion-only local updates.
-// Extra arguments let isolated integration tests redirect every store directory.
-func runCAUpdater(tool string, args ...string) error {
-	cmd := exec.Command(tool, "--fresh")
-	cmd.Args = append(cmd.Args, args...)
-	out, err := cmd.CombinedOutput()
+// Deletion invalidates derived hash links. Keep recovery sticky until the updater
+// succeeds, even if the next startup no longer has any stale sources to remove.
+func updateMitmCATrust(canonical []byte, localTrustDir, updater string, args ...string) error {
+	fresh, err := installMitmCAFiles(canonical, localTrustDir)
+	if err != nil {
+		return err
+	}
+	if err := runCAUpdater(updater, fresh, args...); err != nil {
+		return err
+	}
+	if fresh {
+		marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("clear CA refresh recovery marker: %w", err)
+		}
+	}
+	return nil
+}
+
+// Ordinary updates must not clear an existing CApath while the proxy is live.
+// Extra arguments isolate the store/configuration/hooks in integration tests.
+func runCAUpdater(tool string, fresh bool, args ...string) error {
+	if fresh {
+		freshArgs := make([]string, len(args)+1)
+		freshArgs[0] = "--fresh"
+		copy(freshArgs[1:], args)
+		args = freshArgs
+	}
+	out, err := exec.Command(tool, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("update-ca-certificates: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -205,7 +227,7 @@ func runCAUpdater(tool string, args ...string) error {
 
 // canonical contains only PEM emitted from validated certificate DER above.
 // Separate .crt files are required for OpenSSL's default CApath hash index.
-func installMitmCAFiles(canonical []byte, localTrustDir string) error {
+func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 	const begin = "-----BEGIN CERTIFICATE-----\n"
 	const end = "-----END CERTIFICATE-----\n"
 	const prefix = "opensandbox-mitmproxy-ca-"
@@ -213,22 +235,37 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) error {
 	certificates := storage[:0]
 	for remaining := canonical; len(remaining) > 0; {
 		if !bytes.HasPrefix(remaining, []byte(begin)) {
-			return fmt.Errorf("system trust input is not a canonical certificate bundle")
+			return false, fmt.Errorf("system trust input is not a canonical certificate bundle")
 		}
 		last := bytes.Index(remaining, []byte(end))
 		if last < 0 {
-			return fmt.Errorf("system trust certificate is unterminated")
+			return false, fmt.Errorf("system trust certificate is unterminated")
 		}
 		blockEnd := last + len(end)
 		certificates = append(certificates, remaining[:blockEnd])
 		remaining = remaining[blockEnd:]
 	}
 	if len(certificates) == 0 {
-		return fmt.Errorf("system trust certificate bundle is empty")
+		return false, fmt.Errorf("system trust certificate bundle is empty")
 	}
 	ownedDir := filepath.Join(localTrustDir, "opensandbox-mitmproxy")
 	if err := os.MkdirAll(ownedDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", ownedDir, err)
+		return false, fmt.Errorf("mkdir %s: %w", ownedDir, err)
+	}
+	marker := filepath.Join(ownedDir, mitmCARefreshMarker)
+	_, markerErr := os.Lstat(marker)
+	fresh := markerErr == nil
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return false, markerErr
+	}
+	markRefresh := func() error {
+		if !fresh {
+			if err := os.WriteFile(marker, nil, 0644); err != nil {
+				return fmt.Errorf("record CA refresh recovery: %w", err)
+			}
+			fresh = true
+		}
+		return nil
 	}
 	wanted := make(map[string]struct{}, len(certificates))
 	for _, cert := range certificates {
@@ -238,13 +275,13 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) error {
 			continue
 		}
 		if err := writeCAFile(filepath.Join(ownedDir, name), cert); err != nil {
-			return fmt.Errorf("write system trust certificate: %w", err)
+			return false, fmt.Errorf("write system trust certificate: %w", err)
 		}
 		wanted[name] = struct{}{}
 	}
 	entries, err := os.ReadDir(ownedDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -266,17 +303,27 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) error {
 			continue
 		}
 		if _, keep := wanted[name]; !keep {
+			if err := markRefresh(); err != nil {
+				return false, err
+			}
 			if err := os.Remove(filepath.Join(ownedDir, name)); err != nil {
-				return fmt.Errorf("remove obsolete owned CA certificate: %w", err)
+				return false, fmt.Errorf("remove obsolete owned CA certificate: %w", err)
 			}
 		}
 	}
 	// Remove the previous single-file representation, not unrelated CA files.
 	legacy := filepath.Join(localTrustDir, "opensandbox-mitmproxy-ca.crt")
-	if err := os.Remove(legacy); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove legacy owned CA certificate: %w", err)
+	if _, err := os.Lstat(legacy); err == nil {
+		if err := markRefresh(); err != nil {
+			return false, err
+		}
+		if err := os.Remove(legacy); err != nil {
+			return false, fmt.Errorf("remove legacy owned CA certificate: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	return nil
+	return fresh, nil
 }
 
 func writeCAFile(dst string, cert []byte) error {
