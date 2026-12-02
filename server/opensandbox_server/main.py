@@ -111,7 +111,10 @@ from opensandbox_server.middleware.date_header import DateHeaderMiddleware  # no
 from opensandbox_server.middleware.http_metrics import HttpMetricsMiddleware  # noqa: E402
 from opensandbox_server.middleware.request_id import RequestIdMiddleware  # noqa: E402
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
-from opensandbox_server.services.constants import OPEN_SANDBOX_ORIGIN_HEADER  # noqa: E402
+from opensandbox_server.services.constants import (  # noqa: E402
+    OPEN_SANDBOX_ORIGIN_HEADER,
+    SandboxErrorCodes,
+)
 from opensandbox_server.services.extension_service import require_extension_service  # noqa: E402
 from opensandbox_server.services.runtime_resolver import (  # noqa: E402
     validate_secure_runtime_on_startup,
@@ -322,23 +325,80 @@ async def sandbox_http_exception_handler(request: Request, exc: StarletteHTTPExc
     )
 
 
+def _format_validation_error(error: dict[str, Any]) -> str:
+    """Render one pydantic error as ``body.items[0].name: <msg>``."""
+    loc = tuple(error.get("loc", ()))
+    if error.get("type") == "json_invalid":
+        # The trailing int is a character offset into the body, not a list index.
+        loc = loc[:1]
+    location = ""
+    for part in loc:
+        if isinstance(part, int):
+            location += f"[{part}]"
+        else:
+            location += f".{part}" if location else str(part)
+    message = error.get("msg") or "Invalid value"
+    return f"{location}: {message}" if location else message
+
+
 @app.exception_handler(RequestValidationError)
 async def request_validation_exception_handler(
     request: Request, exc: RequestValidationError
 ):
     """
-    Return validation errors without echoing the submitted input.
+    Return validation errors as the spec's 400 ErrorResponse.
 
-    pydantic v2 error entries carry ``input`` (the whole submitted object) and
-    ``ctx``; on Credential Vault bodies they would echo write-only credential
-    values back to the caller (and any intermediate logging) on a plain 422.
-    Only the location/type/message fields are returned.
+    Only each error's location and message are used: pydantic v2 error entries
+    also carry ``input`` (the whole submitted object) and ``ctx``, which on
+    Credential Vault bodies would echo write-only credential values back to the
+    caller (and any intermediate logging).
     """
-    sanitized = [
-        {key: value for key, value in error.items() if key not in ("input", "ctx")}
-        for error in exc.errors()
-    ]
-    return JSONResponse(status_code=422, content={"detail": sanitized})
+    message = "; ".join(_format_validation_error(error) for error in exc.errors())
+    return JSONResponse(
+        status_code=400,
+        content={
+            "code": SandboxErrorCodes.INVALID_PARAMETER,
+            "message": message or "The request was invalid or malformed.",
+        },
+    )
+
+
+_build_openapi = app.openapi
+
+
+def _openapi_without_validation_422() -> dict[str, Any]:
+    """
+    Document request validation failures as 400 ErrorResponse, as returned at runtime.
+
+    FastAPI adds a 422 HTTPValidationError response to every operation that has
+    parameters or a body; the handler above never sends it.
+    """
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+    schema = _build_openapi()
+    for path_item in schema.get("paths", {}).values():
+        for operation in path_item.values():
+            responses = operation.get("responses", {})
+            # Transparent proxy routes already cover every status with "default".
+            if responses.pop("422", None) is not None and "default" not in responses:
+                responses.setdefault(
+                    "400",
+                    {
+                        "description": "The request was invalid or malformed",
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+                            }
+                        },
+                    },
+                )
+    schemas = schema.get("components", {}).get("schemas", {})
+    schemas.pop("HTTPValidationError", None)
+    schemas.pop("ValidationError", None)
+    return schema
+
+
+app.openapi = _openapi_without_validation_422  # type: ignore[method-assign]
 
 
 @app.get("/health")

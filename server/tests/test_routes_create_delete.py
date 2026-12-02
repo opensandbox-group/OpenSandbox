@@ -164,17 +164,19 @@ def test_create_sandbox_rejects_invalid_request(
         json={"timeout": 10},
     )
 
-    assert response.status_code == 422
-    assert set(response.json()) == {"detail"}
-    assert all(set(error) == {"type", "loc", "msg"} for error in response.json()["detail"])
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": "body.timeout: Input should be greater than or equal to 60",
+    }
 
 
 @pytest.mark.parametrize(
     ("network_policy", "location", "error_type"),
     [
-        ({"egress": [{"action": "allow", "target": "10.0.0.0/8", "port": [443]}]}, ["egress", 0, "port"], "extra_forbidden"),
-        ({"egres": []}, ["egres"], "extra_forbidden"),
-        ({"egress": [{"action": "allow", "target": "example.com", "ports": [443]}]}, ["egress", 0], "value_error"),
+        ({"egress": [{"action": "allow", "target": "10.0.0.0/8", "port": [443]}]}, ".egress[0].port", "extra_forbidden"),
+        ({"egres": []}, ".egres", "extra_forbidden"),
+        ({"egress": [{"action": "allow", "target": "example.com", "ports": [443]}]}, ".egress[0]", "value_error"),
     ],
 )
 def test_create_sandbox_rejects_invalid_network_policy(
@@ -200,16 +202,15 @@ def test_create_sandbox_rejects_invalid_network_policy(
         json={**sample_sandbox_request, "networkPolicy": network_policy},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     messages = {
         "extra_forbidden": "Extra inputs are not permitted",
         "value_error": "Value error, NetworkRule ports are not supported for domain targets yet.",
     }
-    assert response.json() == {"detail": [{
-        "type": error_type,
-        "loc": ["body", "networkPolicy", *location],
-        "msg": messages[error_type],
-    }]}
+    assert response.json() == {
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": f"body.networkPolicy{location}: {messages[error_type]}",
+    }
     create.assert_not_called()
 
 
@@ -233,25 +234,25 @@ def pending_sandbox() -> CreateSandboxResponse:
 @pytest.mark.parametrize(
     ("patch", "location"),
     [
-        ({"image": {"uri": "python:3.11", "auht": {"username": "u", "password": "p"}}}, ["image", "auht"]),
+        ({"image": {"uri": "python:3.11", "auht": {"username": "u", "password": "p"}}}, "image.auht"),
         (
             {"image": {"uri": "python:3.11", "auth": {"username": "u", "password": "p", "token": "t"}}},
-            ["image", "auth", "token"],
+            "image.auth.token",
         ),
-        ({"platform": {"os": "linux", "arch": "arm64", "variant": "v8"}}, ["platform", "variant"]),
-        ({"credentialProxy": {"enable": True}}, ["credentialProxy", "enable"]),
-        ({"volumes": [{**PVC_VOLUME, "readonly": True}]}, ["volumes", 0, "readonly"]),
+        ({"platform": {"os": "linux", "arch": "arm64", "variant": "v8"}}, "platform.variant"),
+        ({"credentialProxy": {"enable": True}}, "credentialProxy.enable"),
+        ({"volumes": [{**PVC_VOLUME, "readonly": True}]}, "volumes[0].readonly"),
         (
             {"volumes": [{**PVC_VOLUME, "pvc": {"claimName": "data-vol", "createIfNotExist": False}}]},
-            ["volumes", 0, "pvc", "createIfNotExist"],
+            "volumes[0].pvc.createIfNotExist",
         ),
         (
             {"volumes": [{"name": "data", "host": {"path": "/srv/data", "readonly": True}, "mountPath": "/data"}]},
-            ["volumes", 0, "host", "readonly"],
+            "volumes[0].host.readonly",
         ),
         (
             {"volumes": [{"name": "data", "ossfs": {**OSSFS_BACKEND, "versoin": "1.0"}, "mountPath": "/data"}]},
-            ["volumes", 0, "ossfs", "versoin"],
+            "volumes[0].ossfs.versoin",
         ),
     ],
 )
@@ -272,12 +273,11 @@ def test_create_sandbox_rejects_unknown_fields_in_closed_request_objects(
         json={**sample_sandbox_request, **patch},
     )
 
-    assert response.status_code == 422
-    assert response.json() == {"detail": [{
-        "type": "extra_forbidden",
-        "loc": ["body", *location],
-        "msg": "Extra inputs are not permitted",
-    }]}
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": f"body.{location}: Extra inputs are not permitted",
+    }
     create.assert_not_called()
 
 
@@ -528,7 +528,7 @@ def test_create_docker_sends_normalized_network_policy_to_sidecar(
     [
         ({"readOnly": True}, 202, ["data-vol:/data:ro"]),
         ({"read_only": True}, 202, ["data-vol:/data:ro"]),
-        ({"readonly": True}, 422, None),
+        ({"readonly": True}, 400, None),
     ],
 )
 def test_create_docker_does_not_mount_a_misspelled_read_only_volume_read_write(
@@ -541,20 +541,21 @@ def test_create_docker_does_not_mount_a_misspelled_read_only_volume_read_write(
 
     assert response.status_code == status_code
     if binds is None:
+        assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
         docker_policy_runtime.api.create_container.assert_not_called()
     else:
         assert docker_policy_runtime.api.create_host_config.call_args.kwargs["binds"] == binds
 
 
 @pytest.mark.parametrize(
-    ("pvc", "status_code"),
+    ("pvc", "error_code"),
     [
-        ({"claimName": "data-vol", "createIfNotExists": False}, 400),
-        ({"claimName": "data-vol", "createIfNotExist": False}, 422),
+        ({"claimName": "data-vol", "createIfNotExists": False}, "VOLUME::PVC_NOT_FOUND"),
+        ({"claimName": "data-vol", "createIfNotExist": False}, "SANDBOX::INVALID_PARAMETER"),
     ],
 )
 def test_create_docker_does_not_create_a_volume_when_the_create_flag_is_misspelled(
-    client, auth_headers, sample_sandbox_request, docker_policy_runtime, pvc, status_code,
+    client, auth_headers, sample_sandbox_request, docker_policy_runtime, pvc, error_code,
 ):
     docker_policy_runtime.api.inspect_volume.side_effect = [
         DockerNotFound("no such volume"),
@@ -567,7 +568,8 @@ def test_create_docker_does_not_create_a_volume_when_the_create_flag_is_misspell
         json={**sample_sandbox_request, "metadata": {}, "volumes": [{**PVC_VOLUME, "pvc": pvc}]},
     )
 
-    assert response.status_code == status_code
+    assert response.status_code == 400
+    assert response.json()["code"] == error_code
     docker_policy_runtime.api.create_volume.assert_not_called()
 
 

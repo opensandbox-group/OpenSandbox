@@ -26,7 +26,7 @@ export type SandboxId = string;
 
 /**
  * Registry authentication accepts only username and password on the lifecycle API.
- * Additional properties are forwarded as supplied and rejected with HTTP 422.
+ * Additional properties are forwarded as supplied and rejected with HTTP 400.
  */
 export interface ImageAuth extends Record<string, unknown> {
   username?: string;
