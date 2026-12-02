@@ -17,10 +17,22 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from typing import Any
 
 from opentelemetry import context as otel_context
-from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry import trace
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    Span,
+    SpanContext,
+    SpanKind,
+    Status,
+    StatusCode,
+    TraceFlags,
+)
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from opensandbox_server.integrations.otel.tracing import (
@@ -33,7 +45,53 @@ from opensandbox_server.middleware.request_id import get_request_id
 
 logger = logging.getLogger(__name__)
 
-_SKIP_PATHS = frozenset({"/health"})
+_SKIP_PATHS = frozenset({"/health", "/version"})
+# High-frequency single-resource status polling endpoints (GET only). When
+# called without an explicit sampled traceparent, fast 2xx polls drop tracing
+# (and propagate an unsampled parent context so downstream FastPath/fast-sandbox
+# spans are also dropped); slow, non-2xx, or failing polls still emit a span.
+_POLLING_PATH_RE = re.compile(r"^(/v1)?/(sandboxes|snapshots)/[^/]+$")
+_POLLING_SLOW_THRESHOLD_NS = 500_000_000  # 500ms
+_ID_GENERATOR = RandomIdGenerator()
+
+
+def _is_polling_request(method: str, path: str) -> bool:
+    return method == "GET" and bool(_POLLING_PATH_RE.fullmatch(path))
+
+
+def _has_sampled_parent(parent_ctx: otel_context.Context) -> bool:
+    sc = trace.get_current_span(parent_ctx).get_span_context()
+    return sc.is_valid and bool(sc.trace_flags.sampled)
+
+
+def _unsampled_polling_context() -> otel_context.Context:
+    sc = SpanContext(
+        trace_id=_ID_GENERATOR.generate_trace_id(),
+        span_id=_ID_GENERATOR.generate_span_id(),
+        is_remote=False,
+        trace_flags=TraceFlags(0x00),
+    )
+    return trace.set_span_in_context(NonRecordingSpan(sc), otel_context.Context())
+
+
+def _finalize_http_span(span: Span, scope: Scope, method: str, status_code: int) -> None:
+    route = _matched_route_path(scope)
+    if route and route != "unknown":
+        span.update_name(f"{method} {route}")
+        span.set_attribute("http.route", route)
+    span.set_attribute("http.response.status_code", status_code)
+
+    path_params = scope.get("path_params")
+    if isinstance(path_params, dict):
+        sandbox_id = path_params.get("sandbox_id")
+        if sandbox_id:
+            span.set_attribute("opensandbox.sandbox_id", str(sandbox_id))
+        snapshot_id = path_params.get("snapshot_id")
+        if snapshot_id:
+            span.set_attribute("opensandbox.snapshot_id", str(snapshot_id))
+
+    if status_code >= 500:
+        span.set_status(Status(StatusCode.ERROR))
 
 
 class HttpTracingMiddleware:
@@ -63,6 +121,11 @@ class HttpTracingMiddleware:
             return
 
         method = str(scope.get("method") or "UNKNOWN").upper()
+        path = str(scope.get("path") or "")
+        if _is_polling_request(method, path) and not _has_sampled_parent(parent_ctx):
+            await self._handle_untraced_polling(scope, receive, send, method)
+            return
+
         attrs: dict[str, Any] = {
             "http.request.method": method,
         }
@@ -93,22 +156,63 @@ class HttpTracingMiddleware:
                 raise
             finally:
                 try:
-                    route = _matched_route_path(scope)
-                    if route and route != "unknown":
-                        span.update_name(f"{method} {route}")
-                        span.set_attribute("http.route", route)
-                    span.set_attribute("http.response.status_code", status_code)
-
-                    path_params = scope.get("path_params")
-                    if isinstance(path_params, dict):
-                        sandbox_id = path_params.get("sandbox_id")
-                        if sandbox_id:
-                            span.set_attribute("opensandbox.sandbox_id", str(sandbox_id))
-                        snapshot_id = path_params.get("snapshot_id")
-                        if snapshot_id:
-                            span.set_attribute("opensandbox.snapshot_id", str(snapshot_id))
-
-                    if status_code >= 500:
-                        span.set_status(Status(StatusCode.ERROR))
+                    _finalize_http_span(span, scope, method, status_code)
                 except Exception:  # pragma: no cover - defensive; never fail request
                     logger.exception("Failed to finalize HTTP tracing span")
+
+    async def _handle_untraced_polling(
+        self, scope: Scope, receive: Receive, send: Send, method: str
+    ) -> None:
+        started_ns = time.time_ns()
+        status_code = 500
+        raised_exc: Exception | None = None
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            await send(message)
+
+        # Attach an unsampled SpanContext so ParentBased samplers in downstream
+        # FastPathClient and fast-sandbox also drop child spans for quiet polls.
+        token = otel_context.attach(_unsampled_polling_context())
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:
+            status_code = 500
+            raised_exc = exc
+            raise
+        finally:
+            otel_context.detach(token)
+            ended_ns = time.time_ns()
+            reason = ""
+            if raised_exc is not None:
+                reason = "error"
+            elif status_code < 200 or status_code >= 300:
+                reason = "non_2xx"
+            elif ended_ns - started_ns >= _POLLING_SLOW_THRESHOLD_NS:
+                reason = "slow"
+
+            if reason:
+                try:
+                    attrs: dict[str, Any] = {
+                        "http.request.method": method,
+                        "opensandbox.polling_sampled_reason": reason,
+                    }
+                    request_id = get_request_id()
+                    if request_id:
+                        attrs["opensandbox.request_id"] = request_id
+                    span = get_tracer().start_span(
+                        method,
+                        context=otel_context.Context(),
+                        kind=SpanKind.SERVER,
+                        attributes=attrs,
+                        start_time=started_ns,
+                    )
+                    if raised_exc is not None:
+                        span.record_exception(raised_exc)
+                        span.set_status(Status(StatusCode.ERROR, str(raised_exc)))
+                    _finalize_http_span(span, scope, method, status_code)
+                    span.end(end_time=ended_ns)
+                except Exception:  # pragma: no cover - defensive; never fail request
+                    logger.exception("Failed to emit conditional polling span")

@@ -33,6 +33,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 import opensandbox_server.integrations.otel.metrics as otel_metrics
 import opensandbox_server.integrations.otel.tracing as otel_tracing
+import opensandbox_server.middleware.http_tracing as http_tracing
 from opensandbox_server.api.schema import Sandbox, SandboxStatus
 from opensandbox_server.config import OtelConfig
 from opensandbox_server.integrations.idle_pause.executor import FastPathPauseExecutor, PauseOutcome
@@ -331,3 +332,62 @@ async def test_authenticated_fastpath_channel_preserves_traceparent_and_authoriz
         assert md["authorization"] == "Bearer test-jwt-token"
         assert md["traceparent"] == _expected_tp(sp)
         assert sp.attributes["rpc.grpc.status_code"] == 0
+
+
+def test_polling_routes_conditional_sampling(
+    monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter, fastpath
+) -> None:
+    fp_client, svc = fastpath
+    app = FastAPI()
+
+    @app.get("/version")
+    def version():
+        return {"version": "1.0"}
+
+    @app.get("/v1/sandboxes/{sandbox_id}")
+    def poll_sandbox(sandbox_id: str):
+        fp_client.get_sandbox("ns-1", sandbox_id)
+        return {"id": sandbox_id}
+
+    @app.get("/v1/snapshots/{snapshot_id}")
+    def poll_snapshot(snapshot_id: str):
+        if snapshot_id == "missing":
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="not found")
+        fp_client.get_sandbox("ns-1", snapshot_id)
+        return {"id": snapshot_id}
+
+    app.add_middleware(HttpTracingMiddleware)
+    app.add_middleware(RequestIdMiddleware)
+    http = TestClient(app)
+
+    # /version and fast 200 polls without sampled traceparent emit 0 spans (and send -00 downstream).
+    assert http.get("/version").status_code == 200
+    assert http.get("/v1/sandboxes/sbx-1").status_code == 200
+    assert http.get("/v1/snapshots/snap-1").status_code == 200
+    assert span_exporter.get_finished_spans() == ()
+    assert svc.metadata[-1]["traceparent"].endswith("-00")
+
+    # Non-2xx poll emits a conditional SERVER span.
+    assert http.get("/v1/snapshots/missing").status_code == 404
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].name == "GET /v1/snapshots/{snapshot_id}"
+    assert spans[0].attributes["opensandbox.polling_sampled_reason"] == "non_2xx"
+
+    # Slow poll (>= threshold) emits a conditional SERVER span.
+    span_exporter.clear()
+    monkeypatch.setattr(http_tracing, "_POLLING_SLOW_THRESHOLD_NS", 0)
+    assert http.get("/v1/sandboxes/sbx-slow").status_code == 200
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes["opensandbox.polling_sampled_reason"] == "slow"
+
+    # Explicit sampled traceparent always traces full SERVER + downstream FastPath CLIENT chain.
+    span_exporter.clear()
+    tp = f"00-{_CALLER_TRACE_ID}-{_CALLER_PARENT_ID}-01"
+    assert http.get("/v1/sandboxes/sbx-traced", headers={"traceparent": tp}).status_code == 200
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert {s.kind for s in spans} == {SpanKind.SERVER, SpanKind.CLIENT}
+    assert all(format(s.context.trace_id, "032x") == _CALLER_TRACE_ID for s in spans)
