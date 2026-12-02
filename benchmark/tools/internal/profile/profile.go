@@ -99,6 +99,8 @@ type TracingSpec struct {
 	InCluster         bool    `yaml:"inCluster" json:"inCluster"`
 	Backend           string  `yaml:"backend" json:"backend"` // jaeger | tempo
 	Endpoint          string  `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	EndpointGRPC      string  `yaml:"endpointGrpc,omitempty" json:"endpointGrpc,omitempty"`
+	EndpointHTTP      string  `yaml:"endpointHttp,omitempty" json:"endpointHttp,omitempty"`
 	Sampler           string  `yaml:"sampler" json:"sampler"`
 	DefaultSamplerArg float64 `yaml:"defaultSamplerArg" json:"defaultSamplerArg"`
 }

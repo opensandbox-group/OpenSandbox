@@ -81,7 +81,9 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 	}
 
 	otelEnabled := tracingEnabled(prof)
-	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN, otelEnabled, otelEffectiveHTTPEndpoint(prof))
+	otelHTTPEndpoint := otelEffectiveHTTPEndpoint(prof)
+	serverOTelEnabled := otelEnabled && otelHTTPEndpoint != ""
+	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN, serverOTelEnabled, otelHTTPEndpoint)
 
 	gatewayValues := map[string]any{
 		"image": map[string]any{
@@ -119,7 +121,9 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		},
 	}
 	if otelEnabled {
-		gatewayValues["env"] = otelGoComponentEnvMaps(prof)
+		if env := otelGoComponentEnvMaps(prof); len(env) > 0 {
+			gatewayValues["env"] = env
+		}
 	}
 
 	ociValues := map[string]any{
@@ -211,7 +215,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			"value": "YES",
 		},
 	}
-	if otelEnabled {
+	if serverOTelEnabled {
 		serverEnv = append(serverEnv, otelServerEnvMaps(prof)...)
 	}
 

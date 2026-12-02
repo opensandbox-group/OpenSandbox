@@ -77,44 +77,70 @@ func (p *OverlayBDProvisioner) ensureControllerNetworkCIDR(ctx context.Context, 
 	return nil
 }
 
-// ensureFastSandboxOTelEnv injects OTLP tracing env vars onto fast-sandbox-controller
-// and firecracker-runtime because their Helm subchart templates do not expose arbitrary
-// container env overrides. Idempotent when env values already match.
+// ensureFastSandboxOTelEnv reconciles OTLP tracing env vars on fast-sandbox-controller
+// and firecracker-runtime (whose Helm subcharts do not expose arbitrary container env
+// overrides): upserts managed OTEL_* keys when tracing is enabled and strips them when
+// tracing is disabled so switching to an OTel-OFF baseline leaves zero residual exporters.
 func (p *OverlayBDProvisioner) ensureFastSandboxOTelEnv(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS string) error {
-	if rc == nil || rc.kube == nil || !tracingEnabled(prof) {
+	if rc == nil || rc.kube == nil {
 		return nil
 	}
 
-	if err := upsertDeploymentContainerEnv(ctx, rc, systemNS, "fast-sandbox-controller", "manager", otelFastSandboxEnvPairs(prof, "fast-sandbox-controller")); err != nil {
+	var ctrlUpdates, runtimeUpdates [][2]string
+	if tracingEnabled(prof) {
+		ctrlUpdates = otelFastSandboxEnvPairs(prof, "fast-sandbox-controller")
+		runtimeUpdates = otelFastSandboxEnvPairs(prof, "firecracker-runtime")
+	}
+	if err := reconcileDeploymentContainerEnv(ctx, rc, systemNS, "fast-sandbox-controller", "manager", ctrlUpdates, managedFastSandboxOTelEnvKeys); err != nil {
 		return err
 	}
-	return upsertDaemonSetContainerEnv(ctx, rc, systemNS, "firecracker-runtime", "firecracker-agent", otelFastSandboxEnvPairs(prof, "firecracker-runtime"))
+	return reconcileDaemonSetContainerEnv(ctx, rc, systemNS, "firecracker-runtime", "firecracker-agent", runtimeUpdates, managedFastSandboxOTelEnvKeys)
 }
 
-func upsertEnvVars(env []corev1.EnvVar, updates [][2]string) ([]corev1.EnvVar, bool) {
+func reconcileEnvVars(env []corev1.EnvVar, updates [][2]string, managedKeys []string) ([]corev1.EnvVar, bool) {
+	desired := make(map[string]string, len(updates))
+	for _, kv := range updates {
+		desired[kv[0]] = kv[1]
+	}
+	managed := make(map[string]struct{}, len(managedKeys))
+	for _, k := range managedKeys {
+		managed[k] = struct{}{}
+	}
+
 	changed := false
+	filtered := make([]corev1.EnvVar, 0, len(env)+len(updates))
+	for _, item := range env {
+		if _, isManaged := managed[item.Name]; isManaged {
+			if _, keep := desired[item.Name]; !keep {
+				changed = true
+				continue
+			}
+		}
+		filtered = append(filtered, item)
+	}
+
 	for _, kv := range updates {
 		found := false
-		for i := range env {
-			if env[i].Name == kv[0] {
+		for i := range filtered {
+			if filtered[i].Name == kv[0] {
 				found = true
-				if env[i].Value != kv[1] || env[i].ValueFrom != nil {
-					env[i].Value = kv[1]
-					env[i].ValueFrom = nil
+				if filtered[i].Value != kv[1] || filtered[i].ValueFrom != nil {
+					filtered[i].Value = kv[1]
+					filtered[i].ValueFrom = nil
 					changed = true
 				}
 				break
 			}
 		}
 		if !found {
-			env = append(env, corev1.EnvVar{Name: kv[0], Value: kv[1]})
+			filtered = append(filtered, corev1.EnvVar{Name: kv[0], Value: kv[1]})
 			changed = true
 		}
 	}
-	return env, changed
+	return filtered, changed
 }
 
-func upsertDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, depName, containerName string, updates [][2]string) error {
+func reconcileDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, depName, containerName string, updates [][2]string, managedKeys []string) error {
 	dep, err := rc.kube.AppsV1().Deployments(ns).Get(ctx, depName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get Deployment %s/%s for OTel env: %w", ns, depName, err)
@@ -132,7 +158,7 @@ func upsertDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, 
 		}
 		idx = 0
 	}
-	newEnv, changed := upsertEnvVars(dep.Spec.Template.Spec.Containers[idx].Env, updates)
+	newEnv, changed := reconcileEnvVars(dep.Spec.Template.Spec.Containers[idx].Env, updates, managedKeys)
 	if !changed {
 		return nil
 	}
@@ -143,7 +169,7 @@ func upsertDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, 
 	return nil
 }
 
-func upsertDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns, dsName, containerName string, updates [][2]string) error {
+func reconcileDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns, dsName, containerName string, updates [][2]string, managedKeys []string) error {
 	ds, err := rc.kube.AppsV1().DaemonSets(ns).Get(ctx, dsName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get DaemonSet %s/%s for OTel env: %w", ns, dsName, err)
@@ -158,7 +184,7 @@ func upsertDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns, d
 	if idx < 0 {
 		return fmt.Errorf("DaemonSet %s/%s has no container %q", ns, dsName, containerName)
 	}
-	newEnv, changed := upsertEnvVars(ds.Spec.Template.Spec.Containers[idx].Env, updates)
+	newEnv, changed := reconcileEnvVars(ds.Spec.Template.Spec.Containers[idx].Env, updates, managedKeys)
 	if !changed {
 		return nil
 	}

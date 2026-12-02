@@ -264,6 +264,13 @@ pulls the probed trace IDs into <output>/traces/<trace_id>.json.`,
 		if probeErr != nil {
 			return VerificationError(probeErr)
 		}
+		if res != nil && !res.Passed {
+			msg := res.Error
+			if msg == "" {
+				msg = "trace probe failed"
+			}
+			return VerificationError(fmt.Errorf("%s", msg))
+		}
 		return nil
 	}
 	return cmd

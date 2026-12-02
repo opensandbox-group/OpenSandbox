@@ -102,8 +102,8 @@ func NewProxyProbeRunner(restCfg *rest.Config, opts ProbeOptions) (*ProbeRunner,
 
 // Run exercises the critical imperative lifecycle paths with explicit W3C traceparent headers
 // (while keeping status polling unsampled to validate conditional polling).
-func (r *ProbeRunner) Run(ctx context.Context, opts ProbeOptions) (*ProbeResult, error) {
-	res := &ProbeResult{
+func (r *ProbeRunner) Run(ctx context.Context, opts ProbeOptions) (res *ProbeResult, runErr error) {
+	res = &ProbeResult{
 		Passed:     true,
 		Operations: []ProbeOp{},
 		TraceIDs:   []string{},
@@ -170,6 +170,9 @@ func (r *ProbeRunner) Run(ctx context.Context, opts ProbeOptions) (*ProbeResult,
 		}
 		delOp, _ := r.doTraced(cleanCtx, "delete_sandbox", r.serverBaseURL, http.MethodDelete, "/v1/sandboxes/"+url.PathEscape(sbxID), nil, nil)
 		recordOp(delOp)
+		if !res.Passed && runErr == nil {
+			runErr = fmt.Errorf("%s", res.Error)
+		}
 	}()
 
 	if err := r.pollSandboxState(ctx, sbxID, "Running", 60*time.Second); err != nil {
@@ -269,7 +272,7 @@ func (r *ProbeRunner) Run(ctx context.Context, opts ProbeOptions) (*ProbeResult,
 }
 
 func (r *ProbeRunner) resolveSucceededTemplate(ctx context.Context) (string, error) {
-	status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/templates?pageSize=200", nil, nil, false)
+	status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/templates?pageSize=200", nil, nil)
 	if err != nil {
 		return "", fmt.Errorf("list templates: %w", err)
 	}
@@ -299,7 +302,10 @@ func (r *ProbeRunner) resolveSucceededTemplate(ctx context.Context) (string, err
 func (r *ProbeRunner) pollSandboxState(ctx context.Context, sandboxID, targetState string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/sandboxes/"+url.PathEscape(sandboxID), nil, nil, false)
+		status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/sandboxes/"+url.PathEscape(sandboxID), nil, nil)
+		if err == nil && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+			return fmt.Errorf("poll sandbox %s failed with HTTP %d: %s", sandboxID, status, strings.TrimSpace(string(body)))
+		}
 		if err == nil && status >= 200 && status < 300 {
 			var doc struct {
 				Status struct {
@@ -328,7 +334,10 @@ func (r *ProbeRunner) pollSandboxState(ctx context.Context, sandboxID, targetSta
 func (r *ProbeRunner) pollSnapshotReady(ctx context.Context, snapshotID string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/snapshots/"+url.PathEscape(snapshotID), nil, nil, false)
+		status, body, err := r.doRaw(ctx, r.serverBaseURL, http.MethodGet, "/v1/snapshots/"+url.PathEscape(snapshotID), nil, nil)
+		if err == nil && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+			return fmt.Errorf("poll snapshot %s failed with HTTP %d: %s", snapshotID, status, strings.TrimSpace(string(body)))
+		}
 		if err == nil && status >= 200 && status < 300 {
 			var doc struct {
 				Status struct {
@@ -384,7 +393,7 @@ func (r *ProbeRunner) doTraced(ctx context.Context, opName, baseURL, method, api
 	headers["X-Request-ID"] = fmt.Sprintf("bench-probe-%s-%s", strings.ReplaceAll(opName, "_", "-"), tid[:8])
 
 	start := time.Now()
-	status, raw, err := r.doRaw(ctx, baseURL, method, apiPath, body, headers, true)
+	status, raw, err := r.doRaw(ctx, baseURL, method, apiPath, body, headers)
 	elapsedMS := float64(time.Since(start).Microseconds()) / 1000.0
 	op := ProbeOp{
 		Op:        opName,
@@ -408,7 +417,7 @@ func (r *ProbeRunner) doTraced(ctx context.Context, opName, baseURL, method, api
 	return op, parsed
 }
 
-func (r *ProbeRunner) doRaw(ctx context.Context, baseURL, method, apiPath string, body any, headers map[string]string, includeAuth bool) (int, []byte, error) {
+func (r *ProbeRunner) doRaw(ctx context.Context, baseURL, method, apiPath string, body any, headers map[string]string) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -424,7 +433,9 @@ func (r *ProbeRunner) doRaw(ctx context.Context, baseURL, method, apiPath string
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if includeAuth && r.apiKey != "" {
+	// Always send the server API key on opensandbox-server requests (including unsampled
+	// template lookup and status polling); unsampled calls simply omit traceparent.
+	if r.apiKey != "" && baseURL == r.serverBaseURL {
 		req.Header.Set("OPEN-SANDBOX-API-KEY", r.apiKey)
 	}
 	for k, v := range headers {

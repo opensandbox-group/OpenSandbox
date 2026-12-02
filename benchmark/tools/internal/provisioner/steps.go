@@ -138,9 +138,7 @@ var upSteps = []upStepDef{
 	{StepControllerCIDR, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureControllerNetworkCIDR(ctx, e.rc, e.prof, e.systemNS)
 	}},
-	{StepOTelWiring, func(prof *profile.BenchmarkProfile, _ Options) bool {
-		return tracingEnabled(prof)
-	}, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
+	{StepOTelWiring, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
 		return p.ensureFastSandboxOTelEnv(ctx, e.rc, e.prof, e.systemNS)
 	}},
 	{StepWaitReady, alwaysEnabled, func(p *OverlayBDProvisioner, ctx context.Context, e *upEnv) error {
