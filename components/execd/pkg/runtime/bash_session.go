@@ -585,7 +585,20 @@ func parseExportDump(lines []string) map[string]string {
 		return nil
 	}
 	env := make(map[string]string, len(lines))
-	for _, line := range lines {
+	join := true
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if join {
+			end, closed := exportRecordEnd(lines, i)
+			if !closed {
+				// Not a shell's output; read the rest line by line as before
+				// instead of rescanning it for every later record.
+				join = false
+			} else if end > i {
+				line = strings.Join(lines[i:end+1], "\n")
+				i = end
+			}
+		}
 		k, v, ok := parseExportLine(line)
 		if !ok || envKeysNotPersisted[k] || len(v) > maxPersistedEnvValueSize {
 			continue
@@ -593,6 +606,70 @@ func parseExportDump(lines []string) map[string]string {
 		env[k] = v
 	}
 	return env
+}
+
+// exportRecordEnd returns the index of the last line of the record that
+// starts at lines[start]. dash and BusyBox ash print a value holding a newline
+// verbatim inside single quotes, so the record continues until its quote
+// closes. It reports false when the quote never closes.
+func exportRecordEnd(lines []string, start int) (int, bool) {
+	if !strings.HasPrefix(lines[start], "export ") && !strings.HasPrefix(lines[start], "declare -x ") {
+		return start, true
+	}
+	q := scanShellQuotes(lines[start], quoteNone)
+	for end := start; end < len(lines); end++ {
+		if end > start {
+			q = scanShellQuotes(lines[end], q)
+		}
+		if q == quoteNone {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+type shellQuote int
+
+const (
+	quoteNone shellQuote = iota
+	quoteSingle
+	quoteDouble
+	quoteANSIC
+)
+
+// scanShellQuotes returns the quoting state after reading s from state q.
+func scanShellQuotes(s string, q shellQuote) shellQuote {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch q {
+		case quoteSingle:
+			if c == '\'' {
+				q = quoteNone
+			}
+		case quoteDouble, quoteANSIC:
+			switch {
+			case c == '\\':
+				i++
+			case q == quoteDouble && c == '"', q == quoteANSIC && c == '\'':
+				q = quoteNone
+			}
+		default:
+			switch c {
+			case '\\':
+				i++
+			case '\'':
+				q = quoteSingle
+			case '"':
+				q = quoteDouble
+			case '$':
+				if i+1 < len(s) && s[i+1] == '\'' {
+					q = quoteANSIC
+					i++
+				}
+			}
+		}
+	}
+	return q
 }
 
 func parseExportLine(line string) (string, string, bool) {
@@ -626,8 +703,8 @@ func parseExportLine(line string) (string, string, bool) {
 			// when it starts or ends with a quote character.
 			value = unquoted
 		} else {
-			// Preserve the previous best-effort behavior for shell-specific
-			// formats such as Bash ANSI-C quoting.
+			// Malformed word (an unterminated quote): keep the previous
+			// best-effort behavior.
 			value = strings.Trim(raw, `"`)
 		}
 	}

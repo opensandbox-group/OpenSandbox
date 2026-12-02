@@ -277,6 +277,39 @@ func TestParseExportLine_DashFormatRoundTrip(t *testing.T) {
 	}
 }
 
+// dash and BusyBox ash print a value holding a newline verbatim, so its
+// record spans several export -p lines; bash 3.2 does the same inside double
+// quotes.
+func TestParseExportDump_MultilineValues(t *testing.T) {
+	values := []string{
+		"line1\nline2",
+		"end\n",
+		"\n",
+		"\n\nmiddle\n\n",
+		"a\r\nb",
+		"it's\n'quoted'\n",
+		"x'\nexport INJECTED=1\n'",
+		"x\ndeclare -x INJECTED=1",
+	}
+	for _, v := range values {
+		t.Run(fmt.Sprintf("%q", v), func(t *testing.T) {
+			for _, record := range []string{
+				"export FOO=" + dashExportEscape(v),
+				`declare -x FOO="` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(v) + `"`,
+			} {
+				dump := "export BEFORE='b'\n" + record + "\nexport AFTER='a'"
+				env := parseExportDump(strings.Split(dump, "\n"))
+				require.Equal(t, map[string]string{"BEFORE": "b", "FOO": v, "AFTER": "a"}, env, "dump %q", dump)
+			}
+		})
+	}
+
+	// A quote that never closes is not a shell's output; read the lines one
+	// by one as before rather than swallowing the rest of the dump.
+	env := parseExportDump([]string{"export A='a", "b'", "export FOO='open", "export BAR=bar", "export BAZ=baz"})
+	require.Equal(t, map[string]string{"A": "a\nb", "FOO": "'open", "BAR": "bar", "BAZ": "baz"}, env)
+}
+
 // shellEscape → parseExportLine must round-trip so env persistence survives
 // the sh fallback path (dash / BusyBox ash echo shellEscape's output verbatim).
 func TestShellEscapeParseExportLine_RoundTrip(t *testing.T) {
@@ -1104,6 +1137,32 @@ func TestBashSession_EnvValueWithCRPersists(t *testing.T) {
 		},
 	}))
 	require.Equal(t, []string{"a\r", "b"}, got, "CR inside the persisted env value was lost")
+}
+
+// On the sh fallback (dash, BusyBox ash) a multi-line value spans several
+// export -p lines; it must still reach the next run byte-exact.
+func TestBashSession_MultilineEnvValuePersistsOnShFallback(t *testing.T) {
+	useShOnlyPath(t)
+
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	const value = "-----BEGIN KEY-----\nAAAA\n-----END KEY-----\nexport INJECTED=1\n"
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    fmt.Sprintf(`ML_VALUE=%s; export ML_VALUE`, shellEscape(value)),
+		Timeout: 5 * time.Second,
+	}))
+
+	var got strings.Builder
+	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+		Code:    `printf '%s|%s' "$ML_VALUE" "${INJECTED-unset}"`,
+		Timeout: 5 * time.Second,
+		Hooks: ExecuteResultHook{
+			OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+		},
+	}))
+	require.Equal(t, value+"|unset", got.String())
 }
 
 // bash's export -p prints values with control characters as $'...'; they
