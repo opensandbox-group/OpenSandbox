@@ -31,9 +31,16 @@ internal sealed class HealthAdapter : IExecdHealth
 
     public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
     {
+        // Cap each health ping at 5 seconds (#2945): a stalled connection is
+        // accepted but never answered fails here, and the readiness loop
+        // retries while budget remains, instead of one probe holding the
+        // whole ReadyTimeoutSeconds budget. Mirrors the Python (d8640951f),
+        // JavaScript (#3189) and Kotlin (#3254) SDKs.
+        using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        pingCts.CancelAfter(HealthPingTimeout);
         try
         {
-            await _client.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
+            await _client.GetAsync("/ping", cancellationToken: pingCts.Token).ConfigureAwait(false);
             return true;
         }
         catch
@@ -41,4 +48,6 @@ internal sealed class HealthAdapter : IExecdHealth
             return false;
         }
     }
+
+    internal static readonly TimeSpan HealthPingTimeout = TimeSpan.FromSeconds(5);
 }
