@@ -416,12 +416,14 @@ RUN if [ "${PREWARM_DEPS}" = "1" ]; then \
 
 RUN if [ "${PREWARM_DEPS}" = "1" ]; then \
         mkdir -p "${GRADLE_USER_HOME}" "${NUGET_PACKAGES}" \
-        && for gradle_dir in sdks/sandbox/kotlin tests/java; do \
-            if [ -x "/workspace/${gradle_dir}/gradlew" ]; then \
-                echo "==> gradlew testClasses: ${gradle_dir}"; \
-                (cd "/workspace/${gradle_dir}" && ./gradlew --no-daemon testClasses); \
-            fi; \
-        done \
+        && if [ -x "/workspace/sdks/sandbox/kotlin/gradlew" ]; then \
+            echo "==> gradlew dependencies: sdks/sandbox/kotlin"; \
+            (cd "/workspace/sdks/sandbox/kotlin" && ./gradlew --no-daemon \
+                :sandbox:dependencies \
+                :sandbox-api:dependencies \
+                :sandbox-pool-redis:dependencies \
+                :code-interpreter:dependencies >/dev/null); \
+        fi \
         && for cs_target in \
             sdks/sandbox/csharp/OpenSandbox.sln \
             sdks/code-interpreter/csharp/OpenSandbox.CodeInterpreter.sln \
