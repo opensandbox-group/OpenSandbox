@@ -66,6 +66,10 @@ Fast Sandbox now defaults to credential-bound when the profile mode is absent; e
 
 Layers 1 and 2 decide *whether* a connection may happen; the transparent MITM layer adds control and visibility over *what goes through it*. When enabled, outbound HTTP and HTTPS is redirected into a mitmproxy listener inside the sidecar, which recovers the true destination from connection state and terminates TLS on the sandbox's behalf.
 
+Classic sidecar upstream trust is installed from a validated private CA snapshot, never by reopening the workload-visible export. Go traverses private sources through directory handles, checks the opened directory and regular-file identities, and reads the same verified descriptor. Shared export selectors and their aliases are rejected. Projected-certificate version removal is retried within the original startup deadline. The same canonical public bytes are used for trust installation and delivery, so a workload replacement of the shared file cannot change the trust input.
+
+Public CA bundles are limited to 64 KiB and must contain complete header-free certificate blocks, with no keys or skipped content. Output is re-encoded from validated DER in the original certificate order. The workload receives the complete bundle; each system-trust `.crt` contains one certificate so OpenSSL can build its CApath index. Only OpenSandbox-owned stale certificate sources are removed. The standard updater's fresh mode rebuilds derived links from registered CA sources, including deletion-only same-subject updates, while preserving operator CA sources. Fast Sandbox retains its separate pinned-CA flow.
+
 **Status: experimental but production-usable.** Interception, credential injection, and CA delivery are complete and run in production settings; the configuration surface — extra ports and diagnostic switches — may still change between releases.
 
 ::: warning Internal OSEP-0023 revision runtime

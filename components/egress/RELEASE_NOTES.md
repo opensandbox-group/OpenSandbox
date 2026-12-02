@@ -1,5 +1,6 @@
 # Unreleased
 
+- Install sidecar upstream trust from a validated private CA descriptor snapshot rather than reopening the shared export. Reject shared selectors and aliases, preserve descriptor identity across private/projected-file changes, strictly parse public certificate bundles and re-encode validated DER. Use one owned certificate source per `.crt` and fresh CApath indexing, including deletion-only same-subject updates, without deleting operator CA sources. Process supervision and Fast Sandbox pinned-CA behavior are unchanged.
 - Fast Sandbox: an absent `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` now enables credential-bound receiver/admission and fail-closed startup validation. Use explicit `all` and remove legacy gates to retain intercept-all; removing the mode no longer rolls back. Sidecar defaults are unchanged. See the [operator migration guide](../../docs/guides/credential-vault.md#enabling-and-rolling-back-credential-bound-operators) for audit visibility, rolling upgrades, HTTP/1.1 and Actions v1 recovery limits.
 
 **Fast Sandbox upgrade impact:** Pools with the public mode unset now fail startup under any of the following settings:
