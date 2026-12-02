@@ -1268,7 +1268,7 @@ class KubernetesSandboxService(
                     expires_at=context.expires_at,
                     metadata=request.metadata,
                     extensions=extract_extensions_from_mapping(annotations),
-                    entrypoint=request.entrypoint,
+                    entrypoint=request.entrypoint or [],
                     platform=effective_platform or request.platform,
                 )
                 # Reached success — the caller now owns the sandbox lifecycle

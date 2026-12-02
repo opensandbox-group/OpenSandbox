@@ -1198,6 +1198,7 @@ def test_composite_routes_template_id_create_to_fsb(service, crs):
             id="sbx-k8s",
             status=SandboxStatus(state="Pending"),
             created_at=datetime.now(timezone.utc),
+            entrypoint=[],
         )
     )
     composite = CompositeSandboxService(kubernetes, fsb)
