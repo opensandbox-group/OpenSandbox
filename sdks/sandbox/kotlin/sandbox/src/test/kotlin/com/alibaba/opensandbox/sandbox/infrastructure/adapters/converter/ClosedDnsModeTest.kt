@@ -16,14 +16,14 @@
 
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter
 
-import com.alibaba.opensandbox.sandbox.api.models.NetworkPolicy as ApiNetworkPolicy
-import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkPolicy as ApiEgressNetworkPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter.toApiNetworkPolicy
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter.toDomainEgressNetworkPolicy
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter.toDomainNetworkPolicy
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
+import com.alibaba.opensandbox.sandbox.api.models.NetworkPolicy as ApiNetworkPolicy
+import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkPolicy as ApiEgressNetworkPolicy
 
 class ClosedDnsModeTest {
     @Test
