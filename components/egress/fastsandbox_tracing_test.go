@@ -64,24 +64,25 @@ func TestTraceFastSandboxHTTP(t *testing.T) {
 	}
 	require.Empty(t, exp.GetSpans())
 
-	// Policy relay (UID from path) + v2 vault relay (UID from header + 5xx error) + actions dispatch.
+	// Policy relay + v1 /vault-state/{uid} + v2 vault relay (header UID + 5xx error) + actions dispatch.
 	for _, tc := range []struct {
 		method, path, uidHdr string
 	}{
 		{http.MethodPut, "/policy/u1", ""},
+		{http.MethodGet, "/vault-state/u-v1", ""},
 		{http.MethodPut, "/_fastlet/v2/relay/vault/u2", "u-hdr"},
 		{http.MethodPost, constants.ActionsDispatchPath, "u-act"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Header.Set("Traceparent", traceparent)
 		if tc.uidHdr != "" {
-			req.Header.Set(fastSandboxSandboxUIDHdr, tc.uidHdr)
+			req.Header.Set(constants.EgressActionsSandboxUIDHeader, tc.uidHdr)
 		}
 		wrapped.ServeHTTP(httptest.NewRecorder(), req)
 	}
 
 	spans := exp.GetSpans()
-	require.Len(t, spans, 3)
+	require.Len(t, spans, 4)
 	for _, s := range spans {
 		require.Equal(t, oteltrace.SpanKindServer, s.SpanKind)
 		require.Equal(t, traceID, s.SpanContext.TraceID().String())
@@ -89,9 +90,11 @@ func TestTraceFastSandboxHTTP(t *testing.T) {
 	}
 	require.Equal(t, "PUT /policy/{uid}", spans[0].Name)
 	require.Contains(t, spans[0].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u1"))
-	require.Equal(t, "PUT /_fastlet/v2/relay/vault/{uid}", spans[1].Name)
-	require.Contains(t, spans[1].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u-hdr"))
-	require.Equal(t, codes.Error, spans[1].Status.Code)
-	require.Equal(t, "POST /_fastlet/v1/actions", spans[2].Name)
-	require.Contains(t, spans[2].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u-act"))
+	require.Equal(t, "GET /vault-state/{uid}", spans[1].Name)
+	require.Contains(t, spans[1].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u-v1"))
+	require.Equal(t, "PUT /_fastlet/v2/relay/vault/{uid}", spans[2].Name)
+	require.Contains(t, spans[2].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u-hdr"))
+	require.Equal(t, codes.Error, spans[2].Status.Code)
+	require.Equal(t, "POST /_fastlet/v1/actions", spans[3].Name)
+	require.Contains(t, spans[3].Attributes, attribute.String("fast_sandbox.sandbox_uid", "u-act"))
 }

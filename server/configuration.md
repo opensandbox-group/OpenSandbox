@@ -375,11 +375,12 @@ Optional OTLP export for Server HTTP/SDK metrics and distributed traces. Off by 
 | `server.http.request.duration` | Histogram (`ms`) | `http_method`, `http_route`, `http_status_code` | HTTP latency. Matched route template; unmatched/auth-failed requests use `http_route=unknown`; extension methods use `http_method=OTHER`. Never includes IDs, keys, bodies, or other unbounded data. |
 | `opensandbox.sandbox.create.duration` | Histogram (`ms`) | `sdk.language`, `sdk.version`, `success` | SDK-reported create latency until ready/failure. |
 
-Distributed tracing uses **W3C Trace Context** (`traceparent` / `tracestate`) only:
+Distributed tracing uses **W3C Trace Context** (`traceparent` / `tracestate`) only, with OpenTelemetry's default `ParentBased(AlwaysOn)` sampler:
 
 - Incoming HTTP requests inherit `traceparent`/`tracestate` when supplied by the caller, or start a new root SERVER span otherwise (`/health` is skipped). `X-Request-ID` stays independent and is attached as the `opensandbox.request_id` span attribute.
 - Outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) record CLIENT spans (`rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code`, and `fast_sandbox.*` identity attributes) and inject lowercase `traceparent`/`tracestate` into gRPC metadata. Even when trace export is disabled, incoming `traceparent`/`tracestate` headers are transparently forwarded to FastPath.
 - Background FastPath callers (`idle_pause.pause` and `renew_intent.renew`) start fresh root spans and propagate `traceparent` into FastPath.
+- Sampling and opt-out: existing deployments with `[otel].enabled = true` export traces alongside metrics at 100% sampling by default. Control ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`, or export metrics only with `OTEL_TRACES_EXPORTER=none`.
 
 ---
 
@@ -420,7 +421,7 @@ Key ring JSON format:
 | `OPENSANDBOX_SECURE_ACCESS_KEYS` / `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` | `config.py` | Inject `ingress.secure_access`. |
 | `DOCKER_HOST` | Docker service | Docker daemon address. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OTEL exporter | Default OTLP endpoints when `[otel].endpoint` is omitted (active when `[otel].enabled = true`; `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` also overrides `[otel].endpoint` for traces). |
-| `OTEL_SDK_DISABLED` / `OTEL_TRACES_EXPORTER` / `OTEL_SERVICE_NAME` | OTEL tracing | Standard OpenTelemetry switches to disable trace export (`true` / `none`) or override `service.name`. |
+| `OTEL_SDK_DISABLED` / `OTEL_TRACES_EXPORTER` / `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` / `OTEL_SERVICE_NAME` | OTEL tracing | Standard OpenTelemetry switches to disable trace export (`true` / `none`), configure sampling (e.g. `parentbased_traceidratio` + `0.1`), or override `service.name`. |
 
 ---
 

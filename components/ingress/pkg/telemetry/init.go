@@ -21,7 +21,11 @@ import (
 	"github.com/alibaba/opensandbox/internal/version"
 )
 
-const serviceName = "opensandbox-ingress"
+const (
+	serviceName = "opensandbox-ingress"
+	// TracerName is the shared OpenTelemetry instrumentation scope across ingress packages.
+	TracerName = "opensandbox.ingress"
+)
 
 func Init(ctx context.Context) (shutdown func(context.Context) error, err error) {
 	return inttelemetry.Init(ctx, inttelemetry.Config{

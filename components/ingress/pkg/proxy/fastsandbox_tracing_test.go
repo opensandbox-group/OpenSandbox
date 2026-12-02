@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -98,6 +99,8 @@ func TestIngressProxyPropagatesW3CTraceToFastPathAndUpstream(t *testing.T) {
 	}
 	require.NotNil(t, srvSpan)
 	require.NotNil(t, rpcSpan)
+	require.Equal(t, http.MethodGet, srvSpan.Name)
+	require.Contains(t, srvSpan.Attributes, attribute.String("fast_sandbox.sandbox_name", "fsb-1"))
 	require.Equal(t, tid, srvSpan.SpanContext.TraceID().String())
 	require.Equal(t, pid, srvSpan.Parent.SpanID().String())
 	require.Equal(t, srvSpan.SpanContext.SpanID(), rpcSpan.Parent.SpanID())

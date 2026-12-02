@@ -173,6 +173,8 @@ class TracingInterceptor(grpc.UnaryUnaryClientInterceptor):
             exc_fn = getattr(outcome, "exception", None)
             code = code_fn() if callable(code_fn) else None
             exc = exc_fn() if callable(exc_fn) else None
+            if code is None and exc is None:
+                code = grpc.StatusCode.OK
             _record_grpc_status(span, code, exc if isinstance(exc, BaseException) else None)
             return outcome
 

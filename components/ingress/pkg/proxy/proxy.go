@@ -46,7 +46,6 @@ import (
 const (
 	httpScheme          = "http"
 	outcomeRoutingError = "routing_error"
-	ingressTracerName   = "opensandbox.ingress"
 )
 
 var ingressTracePropagator = propagation.TraceContext{}
@@ -133,9 +132,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parentCtx := ingressTracePropagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-	ctx, span := otel.Tracer(ingressTracerName).Start(
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
 		parentCtx,
-		"ingress.proxy",
+		r.Method,
 		oteltrace.WithSpanKind(oteltrace.SpanKindServer),
 		oteltrace.WithAttributes(
 			attribute.String("http.request.method", r.Method),
@@ -216,7 +215,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	if span := oteltrace.SpanFromContext(r.Context()); span.IsRecording() {
 		span.SetAttributes(
 			attribute.String("fast_sandbox.namespace", host.namespace),
-			attribute.String("opensandbox.sandbox_id", host.ingressKey),
+			attribute.String("fast_sandbox.sandbox_name", host.ingressKey),
 			attribute.Int("fast_sandbox.target_port", host.port),
 		)
 	}

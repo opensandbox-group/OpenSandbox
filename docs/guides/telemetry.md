@@ -34,7 +34,7 @@ export OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector.observability:4317
 ```
 
-Protocol selection applies to metrics from these Go components, and also to traces for components that opt in to trace export (currently `egress` and `ingress` via `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`; traces never use node-IP or DNS fallback and can be disabled with `OTEL_TRACES_EXPORTER=none` or `OTEL_SDK_DISABLED=true`). It does not enable OTLP log export.
+Protocol selection applies to metrics from these Go components, and also to traces for components that opt in to trace export (currently `egress` in the `fast-sandbox` profile and `ingress`, via `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`; traces never use node-IP or DNS fallback). Because traces share `OTEL_EXPORTER_OTLP_ENDPOINT` and default to `ParentBased(AlwaysOn)` sampling, metrics-only deployments that set `OTEL_EXPORTER_OTLP_ENDPOINT` should either set `OTEL_TRACES_EXPORTER=none` or configure ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`. It does not enable OTLP log export.
 
 ### Disabling metrics
 
@@ -76,7 +76,7 @@ Configuration keys under `[otel]` (see the [server configuration reference](http
 | `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute (`OTEL_SERVICE_NAME` overrides it for traces when set). |
 | `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
 
-For distributed tracing, the server extracts inbound W3C `traceparent`/`tracestate` headers (or starts a new root SERVER span when absent, skipping `/health`), attaches `X-Request-ID` independently as `opensandbox.request_id`, and injects lowercase W3C metadata on outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) as well as background `idle_pause.pause` and `renew_intent.renew` operations. Even when trace export is disabled, inbound `traceparent`/`tracestate` headers pass through transparently to FastPath.
+For distributed tracing, the server extracts inbound W3C `traceparent`/`tracestate` headers (or starts a new root SERVER span when absent, skipping `/health`), attaches `X-Request-ID` independently as `opensandbox.request_id`, and injects lowercase W3C metadata on outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) as well as background `idle_pause.pause` and `renew_intent.renew` operations. Even when trace export is disabled, inbound `traceparent`/`tracestate` headers pass through transparently to FastPath. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
 
 Exported metrics:
 
@@ -270,7 +270,7 @@ The drop instruments are registered with egress metrics initialization. When met
 
 ### Fast Sandbox Action Handler tracing
 
-In the `fast-sandbox` profile, egress opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`) and extracts W3C `traceparent`/`tracestate` injected by Fastlet's `action.handler.{relay,invoke}` client spans. Each Action Handler dispatch (`/_fastlet/v{1,2}/actions`), policy relay (`/policy/{uid}`, `/_fastlet/v2/relay/policy/{uid}`), and vault relay (`/vault/{uid}`, `/_fastlet/v2/relay/vault/{uid}`) records an HTTP SERVER span with `http.request.method`, `http.route`, `http.response.status_code`, and `fast_sandbox.sandbox_uid`, while skipping `/healthz` and untraced status probes.
+In the `fast-sandbox` profile, egress opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`; sidecar profiles remain metrics-only) and extracts W3C `traceparent`/`tracestate` injected by Fastlet's `action.handler.{relay,invoke}` client spans. Each Action Handler dispatch (`/_fastlet/v{1,2}/actions`), policy relay (`/policy/{uid}`, `/_fastlet/v2/relay/policy/{uid}`), and vault relay (`/vault/{uid}`, `/vault-state/{uid}`, `/_fastlet/v2/relay/vault/{uid}`, `/_fastlet/v2/relay/vault-state/{uid}`) records an HTTP SERVER span with `http.request.method`, `http.route`, `http.response.status_code`, and `fast_sandbox.sandbox_uid` (from `X-Sandbox-Uid` or the path segment), while skipping `/healthz` and untraced status probes.
 
 ### Experimental TLS admission decisions
 
@@ -388,7 +388,7 @@ Egress structured logs are emitted by zap (typically to stdout). OTLP log export
 
 Meter: `opensandbox/ingress` · Service name: `opensandbox-ingress-<version>`.
 
-For distributed tracing, `ingress` opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`), extracts inbound W3C `traceparent`/`tracestate` headers into an `ingress.proxy` SERVER span, propagates lowercase W3C metadata on outgoing FastPath gRPC calls (`ResolveEndpoint`, `GetSandbox`, `ResumeSandbox` — including wake-on-access `ingress.wake.flight` background restores while detaching caller cancellation), and injects `traceparent`/`tracestate` into upstream HTTP/WebSocket proxy requests toward `fast-sandbox-proxy`.
+For distributed tracing, `ingress` opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`), extracts inbound W3C `traceparent`/`tracestate` headers into an HTTP SERVER span (`{method}`, carrying `fast_sandbox.sandbox_name`), propagates lowercase W3C metadata on outgoing FastPath gRPC calls (`ResolveEndpoint`, `GetSandbox`, `ResumeSandbox` — including wake-on-access `ingress.wake.flight` background restores while detaching caller cancellation), and injects `traceparent`/`tracestate` into upstream HTTP/WebSocket proxy requests toward `fast-sandbox-proxy`. For WebSocket upgrades, the ingress SERVER span stays open for the lifetime of the session and is exported when the connection closes. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
 
 ### HTTP requests & routing
 

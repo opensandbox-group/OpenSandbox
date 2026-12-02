@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -119,8 +120,8 @@ const (
 	fallbackNegativeCacheTTL    = 30 * time.Second
 )
 
-// Init sets a noop TracerProvider, optionally MeterProvider with an OTLP exporter.
-// Shutdown must be called on exit.
+// Init configures OTLP MeterProvider and (when EnableTracing is true) TracerProvider;
+// unconfigured or disabled signals stay noop. Shutdown must be called on exit.
 func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error, err error) {
 	if strings.TrimSpace(cfg.ServiceName) == "" {
 		return nil, errors.New("telemetry: ServiceName is required")
@@ -138,11 +139,13 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 		shutdownFuncs []func(context.Context) error
 	)
 
+	// Trace exporter misconfiguration must not disable metrics export.
 	traceShutdown, err := initTracing(ctx, cfg, res)
 	if err != nil {
-		return nil, err
-	}
-	if traceShutdown != nil {
+		slog.Warn("telemetry: failed to initialize OTLP traces exporter; continuing with noop tracer", "error", err)
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
+		tracerProvider.Store(nil)
+	} else if traceShutdown != nil {
 		shutdownFuncs = append(shutdownFuncs, traceShutdown)
 	}
 
@@ -195,13 +198,44 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 }
 
 func buildResource(ctx context.Context, serviceName string, extra []attribute.KeyValue) (*resource.Resource, error) {
-	opts := []resource.Option{
-		resource.WithAttributes(semconv.ServiceName(serviceName)),
+	attrs := make([]attribute.KeyValue, 0, len(extra)+2)
+	attrs = append(attrs, semconv.ServiceName(serviceName))
+	hasInstanceID := false
+	for _, kv := range extra {
+		if kv.Key == semconv.ServiceInstanceIDKey && strings.TrimSpace(kv.Value.AsString()) != "" {
+			hasInstanceID = true
+		}
+		attrs = append(attrs, kv)
 	}
-	if len(extra) > 0 {
-		opts = append(opts, resource.WithAttributes(extra...))
+	if !hasInstanceID {
+		attrs = append(attrs, semconv.ServiceInstanceID(resolveServiceInstanceID()))
 	}
-	return resource.New(ctx, opts...)
+	return resource.New(ctx, resource.WithAttributes(attrs...))
+}
+
+// resolveServiceInstanceID ensures multi-replica Go services emit a unique
+// service.instance.id so OTel Collector prometheusexporter does not drop
+// colliding cumulative histograms.
+func resolveServiceInstanceID() string {
+	if raw := strings.TrimSpace(os.Getenv("OTEL_RESOURCE_ATTRIBUTES")); raw != "" {
+		for _, pair := range strings.Split(raw, ",") {
+			k, v, ok := strings.Cut(pair, "=")
+			if ok && strings.TrimSpace(k) == string(semconv.ServiceInstanceIDKey) {
+				if val := strings.TrimSpace(v); val != "" {
+					return val
+				}
+			}
+		}
+	}
+	if pod := strings.TrimSpace(os.Getenv("POD_NAME")); pod != "" {
+		return pod
+	}
+	if host, err := os.Hostname(); err == nil {
+		if host = strings.TrimSpace(host); host != "" {
+			return host
+		}
+	}
+	return uuid.NewString()
 }
 
 // Endpoint precedence: OTEL_EXPORTER_OTLP_*_ENDPOINT -> HOST_IP -> /etc/hostinfo -> sandbox.host.local.
@@ -296,10 +330,28 @@ func grpcFallbackEndpoint(host, port string) string {
 	return addr
 }
 
-// controlledOTLPHTTPClient builds an HTTP client with a custom net.Dialer.Control
-// while preserving standard OTLP TLS certificate and timeout env vars (which
-// otlpmetrichttp.WithHTTPClient otherwise supersedes).
+type otlpHTTPClientEnv struct {
+	endpoint      string
+	certEnv       string
+	clientCertEnv string
+	clientKeyEnv  string
+	timeoutEnv    string
+}
+
 func controlledOTLPHTTPClient(dialControl func(network, address string, c syscall.RawConn) error) (*http.Client, error) {
+	return controlledOTLPHTTPClientForSignal(dialControl, otlpHTTPClientEnv{
+		endpoint:      otlpEndpointFromEnv(),
+		certEnv:       envOTLPMetricsCertificate,
+		clientCertEnv: envOTLPMetricsClientCert,
+		clientKeyEnv:  envOTLPMetricsClientKey,
+		timeoutEnv:    envOTLPMetricsTimeout,
+	})
+}
+
+// controlledOTLPHTTPClientForSignal builds an HTTP client with a custom
+// net.Dialer.Control while preserving standard OTLP TLS certificate and timeout
+// env vars (which WithHTTPClient otherwise supersedes).
+func controlledOTLPHTTPClientForSignal(dialControl func(network, address string, c syscall.RawConn) error, env otlpHTTPClientEnv) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = (&net.Dialer{
 		Timeout:   30 * time.Second,
@@ -307,10 +359,10 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 		Control:   dialControl,
 	}).DialContext
 
-	if endpoint := otlpEndpointFromEnv(); endpoint != "" {
-		if parsed, err := url.Parse(endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
+	if env.endpoint != "" {
+		if parsed, err := url.Parse(env.endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
 			var tlsCfg *tls.Config
-			if certPath := firstEndpoint(os.Getenv(envOTLPMetricsCertificate), os.Getenv(envOTLPCertificate)); certPath != "" {
+			if certPath := firstEndpoint(os.Getenv(env.certEnv), os.Getenv(envOTLPCertificate)); certPath != "" {
 				pemBytes, err := os.ReadFile(certPath)
 				if err != nil {
 					return nil, fmt.Errorf("telemetry: read OTLP certificate %q: %w", certPath, err)
@@ -321,7 +373,7 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 				}
 				tlsCfg = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 			}
-			if clientCert, clientKey := otlpClientCertPair(); clientCert != "" && clientKey != "" {
+			if clientCert, clientKey := otlpClientCertPairForSignal(env.clientCertEnv, env.clientKeyEnv); clientCert != "" && clientKey != "" {
 				pair, err := tls.LoadX509KeyPair(clientCert, clientKey)
 				if err != nil {
 					return nil, fmt.Errorf("telemetry: load OTLP client certificate/key: %w", err)
@@ -338,7 +390,7 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 	}
 
 	timeout := defaultOTLPHTTPTimeout
-	if rawTimeout := firstEndpoint(os.Getenv(envOTLPMetricsTimeout), os.Getenv(envOTLPTimeout)); rawTimeout != "" {
+	if rawTimeout := firstEndpoint(os.Getenv(env.timeoutEnv), os.Getenv(envOTLPTimeout)); rawTimeout != "" {
 		if ms, err := strconv.Atoi(rawTimeout); err == nil && ms > 0 {
 			timeout = time.Duration(ms) * time.Millisecond
 		}
@@ -346,8 +398,8 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
-func otlpClientCertPair() (certPath, keyPath string) {
-	if c, k := strings.TrimSpace(os.Getenv(envOTLPMetricsClientCert)), strings.TrimSpace(os.Getenv(envOTLPMetricsClientKey)); c != "" && k != "" {
+func otlpClientCertPairForSignal(certEnv, keyEnv string) (certPath, keyPath string) {
+	if c, k := strings.TrimSpace(os.Getenv(certEnv)), strings.TrimSpace(os.Getenv(keyEnv)); c != "" && k != "" {
 		return c, k
 	}
 	if c, k := strings.TrimSpace(os.Getenv(envOTLPClientCert)), strings.TrimSpace(os.Getenv(envOTLPClientKey)); c != "" && k != "" {

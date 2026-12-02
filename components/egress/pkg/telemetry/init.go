@@ -30,10 +30,20 @@ import (
 const serviceName = "opensandbox-egress"
 
 func Init(ctx context.Context) (shutdown func(context.Context) error, err error) {
-	return InitWithDialControl(ctx, nil)
+	return initWithOptions(ctx, nil, false)
+}
+
+// InitWithTracing enables OTLP trace export alongside metrics (used by the
+// fast-sandbox Action Handler profile; sidecar profiles have no span producers).
+func InitWithTracing(ctx context.Context) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, nil, true)
 }
 
 func InitWithDialControl(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, dialControl, false)
+}
+
+func initWithOptions(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, enableTracing bool) (shutdown func(context.Context) error, err error) {
 	var attrs []attribute.KeyValue
 	if id := strings.TrimSpace(os.Getenv(constants.EnvSandboxID)); id != "" {
 		attrs = append(attrs, attribute.String("sandbox_id", id))
@@ -43,7 +53,7 @@ func InitWithDialControl(ctx context.Context, dialControl func(network, address 
 		ResourceAttributes: attrs,
 		RegisterMetrics:    registerEgressMetrics,
 		DisableDNSFallback: true,
-		EnableTracing:      true,
+		EnableTracing:      enableTracing,
 		DialControl:        dialControl,
 	})
 }

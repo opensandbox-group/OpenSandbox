@@ -25,6 +25,7 @@ import grpc
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from opentelemetry import propagate
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -122,10 +123,17 @@ def test_setup_otel_master_switch_and_shared_endpoint(monkeypatch: pytest.Monkey
     for var in ("OTEL_SDK_DISABLED", "OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
         monkeypatch.delenv(var, raising=False)
 
-    # Master switch [otel].enabled=false keeps tracing off even with endpoint/env set.
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://env:4318/v1/traces")
-    otel_tracing.setup_otel_tracing(OtelConfig(enabled=False, endpoint="http://collector:4318"))
-    assert not otel_tracing.is_tracing_enabled()
+    # Master switch [otel].enabled=false keeps tracing off and leaves global propagator untouched.
+    sentinel_propagator = MagicMock()
+    prev_propagator = propagate.get_global_textmap()
+    propagate.set_global_textmap(sentinel_propagator)
+    try:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://env:4318/v1/traces")
+        otel_tracing.setup_otel_tracing(OtelConfig(enabled=False, endpoint="http://collector:4318"))
+        assert not otel_tracing.is_tracing_enabled()
+        assert propagate.get_global_textmap() is sentinel_propagator
+    finally:
+        propagate.set_global_textmap(prev_propagator)
 
     # Standard OTEL disable switches suppress traces even when [otel].enabled=true.
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
@@ -208,6 +216,7 @@ def test_http_to_fastpath_sync_and_async_propagation(span_exporter: InMemorySpan
     assert format(srv_span.context.trace_id, "032x") == _CALLER_TRACE_ID
     assert srv_span.attributes["opensandbox.request_id"] == "req-1"
     assert cli_span.parent is not None and cli_span.parent.span_id == srv_span.context.span_id
+    assert cli_span.attributes["rpc.grpc.status_code"] == 0
     assert cli_span.attributes["fast_sandbox.action_handler"] == "egress"
     assert svc.metadata[-1]["traceparent"] == _expected_tp(cli_span) and svc.metadata[-1]["tracestate"] == "v=1"
 
@@ -285,3 +294,40 @@ def test_background_tasks_start_root_spans_and_propagate_to_fastpath(span_export
     rpc = next(s for s in spans if s.kind == SpanKind.CLIENT)
     assert root.parent is None and rpc.context.trace_id == root.context.trace_id
     assert svc.metadata[-1]["traceparent"] == _expected_tp(rpc)
+
+
+@pytest.mark.asyncio
+async def test_authenticated_fastpath_channel_preserves_traceparent_and_authorization(
+    span_exporter: InMemorySpanExporter, fastpath_tls
+) -> None:
+    ca, key = fastpath_tls
+    svc = _FakeFastPath()
+    srv = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    pb2_grpc.add_FastPathServiceServicer_to_server(svc, srv)
+    port = srv.add_secure_port("127.0.0.1:0", grpc.ssl_server_credentials([(key.read_bytes(), ca.read_bytes())]))
+    srv.start()
+
+    token_source = MagicMock()
+    token_source.token.return_value = "test-jwt-token"
+    client = FastPathClient(
+        endpoint=f"127.0.0.1:{port}",
+        auth_enabled=True,
+        token_source=token_source,
+        tls_ca_file=str(ca),
+        tls_server_name="localhost",
+    )
+    try:
+        with otel_tracing.get_tracer().start_as_current_span("parent"):
+            client.get_sandbox("ns-1", "sbx-sync")
+            await client.get_sandbox_async("ns-1", "sbx-async")
+    finally:
+        await client.aclose()
+        client.close()
+        srv.stop(0)
+
+    client_spans = [s for s in span_exporter.get_finished_spans() if s.kind == SpanKind.CLIENT]
+    assert len(client_spans) == 2 and len(svc.metadata) == 2
+    for sp, md in zip(client_spans, svc.metadata):
+        assert md["authorization"] == "Bearer test-jwt-token"
+        assert md["traceparent"] == _expected_tp(sp)
+        assert sp.attributes["rpc.grpc.status_code"] == 0

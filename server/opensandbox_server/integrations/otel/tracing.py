@@ -103,8 +103,6 @@ def setup_otel_tracing(config: OtelConfig) -> None:
     """Configure OTLP HTTP trace export when enabled; otherwise keep tracing noop."""
     global _tracer_provider, _tracer
 
-    propagate.set_global_textmap(W3C_PROPAGATOR)
-
     enabled, endpoint = _resolve_traces_config(config)
     if not enabled:
         _tracer_provider = None
@@ -113,6 +111,8 @@ def setup_otel_tracing(config: OtelConfig) -> None:
             "OpenTelemetry trace export disabled; W3C trace context passthrough remains active"
         )
         return
+
+    propagate.set_global_textmap(W3C_PROPAGATOR)
 
     try:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import (

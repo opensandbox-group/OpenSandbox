@@ -28,8 +28,8 @@ import (
 )
 
 const (
-	fastSandboxTracerName    = "opensandbox.egress"
-	fastSandboxSandboxUIDHdr = "X-Fast-Sandbox-UID"
+	fastSandboxTracerName = "opensandbox.egress"
+	maxSandboxUIDAttrLen  = 128
 )
 
 var w3cTracePropagator = propagation.TraceContext{}
@@ -89,6 +89,7 @@ func classifyFastSandboxRoute(path string) (route string, sandboxUID string, isP
 		{constants.ActionsV2OwnerPathPrefix, constants.ActionsV2OwnerPathPrefix + "{uid}"},
 		{constants.PolicyRelayPathPrefix, constants.PolicyRelayPathPrefix + "{uid}"},
 		{constants.VaultRelayPathPrefix, constants.VaultRelayPathPrefix + "{uid}"},
+		{"/vault-state/", "/vault-state/{uid}"},
 		{vaultInitializationPrefix, vaultInitializationPrefix + "{uid}"},
 		{vaultStatePrefix, vaultStatePrefix + "{uid}"},
 	} {
@@ -101,6 +102,22 @@ func classifyFastSandboxRoute(path string) (route string, sandboxUID string, isP
 		}
 	}
 	return "unknown", "", false
+}
+
+func sanitizeSandboxUID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) > maxSandboxUIDAttrLen {
+		s = s[:maxSandboxUIDAttrLen]
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return ""
+		}
+	}
+	return s
 }
 
 // traceFastSandboxHTTP extracts W3C traceparent/tracestate injected by Fastlet's
@@ -124,9 +141,9 @@ func traceFastSandboxHTTP(next http.Handler) http.Handler {
 			attribute.String("http.request.method", r.Method),
 			attribute.String("http.route", route),
 		}
-		sandboxUID := strings.TrimSpace(r.Header.Get(fastSandboxSandboxUIDHdr))
+		sandboxUID := sanitizeSandboxUID(r.Header.Get(constants.EgressActionsSandboxUIDHeader))
 		if sandboxUID == "" {
-			sandboxUID = pathUID
+			sandboxUID = sanitizeSandboxUID(pathUID)
 		}
 		if sandboxUID != "" {
 			attrs = append(attrs, attribute.String("fast_sandbox.sandbox_uid", sandboxUID))

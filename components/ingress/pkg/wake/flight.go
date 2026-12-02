@@ -103,7 +103,7 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	ctx, span := otel.Tracer("opensandbox.ingress").Start(
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
 		parentCtx,
 		"ingress.wake.flight",
 		oteltrace.WithSpanKind(oteltrace.SpanKindInternal),

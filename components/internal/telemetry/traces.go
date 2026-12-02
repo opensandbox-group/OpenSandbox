@@ -16,15 +16,10 @@ package telemetry
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -136,68 +131,17 @@ func newTracesExporter(ctx context.Context, dialControl func(network, address st
 	}
 	var opts []otlptracehttp.Option
 	if dialControl != nil {
-		httpClient, err := controlledOTLPTracesHTTPClient(dialControl)
+		httpClient, err := controlledOTLPHTTPClientForSignal(dialControl, otlpHTTPClientEnv{
+			endpoint:      otlpTracesEndpointFromEnv(),
+			certEnv:       envOTLPTracesCertificate,
+			clientCertEnv: envOTLPTracesClientCert,
+			clientKeyEnv:  envOTLPTracesClientKey,
+			timeoutEnv:    envOTLPTracesTimeout,
+		})
 		if err != nil {
 			return nil, err
 		}
 		opts = append(opts, otlptracehttp.WithHTTPClient(httpClient))
 	}
 	return otlptracehttp.New(ctx, opts...)
-}
-
-func controlledOTLPTracesHTTPClient(dialControl func(network, address string, c syscall.RawConn) error) (*http.Client, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = (&net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   dialControl,
-	}).DialContext
-
-	if endpoint := otlpTracesEndpointFromEnv(); endpoint != "" {
-		if parsed, err := url.Parse(endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
-			var tlsCfg *tls.Config
-			if certPath := firstEndpoint(os.Getenv(envOTLPTracesCertificate), os.Getenv(envOTLPCertificate)); certPath != "" {
-				pemBytes, err := os.ReadFile(certPath)
-				if err != nil {
-					return nil, fmt.Errorf("telemetry: read OTLP traces certificate %q: %w", certPath, err)
-				}
-				pool := x509.NewCertPool()
-				if !pool.AppendCertsFromPEM(pemBytes) {
-					return nil, fmt.Errorf("telemetry: OTLP traces certificate %q contains no valid PEM certificates", certPath)
-				}
-				tlsCfg = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-			}
-			if clientCert, clientKey := otlpTracesClientCertPair(); clientCert != "" && clientKey != "" {
-				pair, err := tls.LoadX509KeyPair(clientCert, clientKey)
-				if err != nil {
-					return nil, fmt.Errorf("telemetry: load OTLP traces client certificate/key: %w", err)
-				}
-				if tlsCfg == nil {
-					tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
-				}
-				tlsCfg.Certificates = []tls.Certificate{pair}
-			}
-			if tlsCfg != nil {
-				tr.TLSClientConfig = tlsCfg
-			}
-		}
-	}
-
-	timeout := defaultOTLPHTTPTimeout
-	if rawTimeout := firstEndpoint(os.Getenv(envOTLPTracesTimeout), os.Getenv(envOTLPTimeout)); rawTimeout != "" {
-		if ms, err := strconv.Atoi(rawTimeout); err == nil && ms > 0 {
-			timeout = time.Duration(ms) * time.Millisecond
-		}
-	}
-	return &http.Client{Transport: tr, Timeout: timeout}, nil
-}
-
-func otlpTracesClientCertPair() (certPath, keyPath string) {
-	if c, k := strings.TrimSpace(os.Getenv(envOTLPTracesClientCert)), strings.TrimSpace(os.Getenv(envOTLPTracesClientKey)); c != "" && k != "" {
-		return c, k
-	}
-	if c, k := strings.TrimSpace(os.Getenv(envOTLPClientCert)), strings.TrimSpace(os.Getenv(envOTLPClientKey)); c != "" && k != "" {
-		return c, k
-	}
-	return "", ""
 }

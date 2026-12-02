@@ -16,15 +16,28 @@ package telemetry
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
@@ -170,4 +183,175 @@ func TestInitTracingExportsHTTPAndGRPC(t *testing.T) {
 			t.Fatal("timed out waiting for gRPC trace export")
 		}
 	})
+}
+
+func TestBuildResourceIncludesServiceInstanceID(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test,service.instance.id=attr-id-1")
+	t.Setenv("POD_NAME", "pod-ignored")
+	res, err := buildResource(context.Background(), "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := res.Set().Value(semconv.ServiceInstanceIDKey); !ok || v.AsString() != "attr-id-1" {
+		t.Fatalf("got service.instance.id=%q (ok=%v), want attr-id-1", v.AsString(), ok)
+	}
+
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("POD_NAME", "pod-name-2")
+	res, err = buildResource(context.Background(), "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := res.Set().Value(semconv.ServiceInstanceIDKey); !ok || v.AsString() != "pod-name-2" {
+		t.Fatalf("got service.instance.id=%q (ok=%v), want pod-name-2", v.AsString(), ok)
+	}
+
+	t.Setenv("POD_NAME", "")
+	res, err = buildResource(context.Background(), "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := res.Set().Value(semconv.ServiceInstanceIDKey); !ok || v.AsString() == "" {
+		t.Fatal("expected non-empty fallback service.instance.id")
+	}
+}
+
+func TestInitTraceFailureDegradesWithoutDisablingMetrics(t *testing.T) {
+	preserveTelemetryGlobals(t)
+	clearTraceEnv(t)
+	collectorURL, _ := newTestCollector(t)
+	t.Setenv(envOTLPMetricsEndpoint, collectorURL+"/v1/metrics")
+	t.Setenv(envOTLPTracesEndpoint, "https://127.0.0.1:4318/v1/traces")
+	t.Setenv(envOTLPTracesCertificate, filepath.Join(t.TempDir(), "missing.pem"))
+
+	shutdown, err := Init(context.Background(), Config{
+		ServiceName:             "degrade-test",
+		DisableEndpointFallback: true,
+		EnableTracing:           true,
+		DialControl:             func(string, string, syscall.RawConn) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("Init must not fail when only traces exporter fails: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	if _, ok := otel.GetTracerProvider().(tracenoop.TracerProvider); !ok || tracerProvider.Load() != nil {
+		t.Fatal("expected noop TracerProvider after traces init error")
+	}
+	if meterProvider.Load() == nil {
+		t.Fatal("expected active MeterProvider despite traces init error")
+	}
+}
+
+func TestInitTracingAppliesDialControlWithMTLS(t *testing.T) {
+	preserveTelemetryGlobals(t)
+	clearTraceEnv(t)
+	t.Setenv(envMetricsExporter, "none")
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	issue := func(serial int64, isServer bool) ([]byte, []byte) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature,
+		}
+		if isServer {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		} else {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caTmpl, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kDER, _ := x509.MarshalECPrivateKey(k)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kDER})
+	}
+
+	sCert, sKey := issue(2, true)
+	sPair, err := tls.X509KeyPair(sCert, sKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCert, cKey := issue(3, false)
+	dir := t.TempDir()
+	caFile, certFile, keyFile := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "c.pem"), filepath.Join(dir, "c.key")
+	for p, b := range map[string][]byte{caFile: caPEM, certFile: cCert, keyFile: cKey} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exported := make(chan string, 2)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		req := &tracecollector.ExportTraceServiceRequest{}
+		if proto.Unmarshal(data, req) == nil && len(req.ResourceSpans) > 0 && len(req.ResourceSpans[0].ScopeSpans) > 0 {
+			exported <- req.ResourceSpans[0].ScopeSpans[0].Spans[0].Name
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{sPair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: caPool, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	t.Setenv(envOTLPTracesEndpoint, srv.URL+"/v1/traces")
+	t.Setenv(envOTLPTracesCertificate, caFile)
+	t.Setenv(envOTLPTracesClientCert, certFile)
+	t.Setenv(envOTLPTracesClientKey, keyFile)
+	t.Setenv(envOTLPTracesTimeout, "5000")
+
+	var dialed atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx, Config{
+		ServiceName:             "mtls-trace-test",
+		DisableEndpointFallback: true,
+		EnableTracing:           true,
+		DialControl: func(string, string, syscall.RawConn) error {
+			dialed.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	_, span := otel.Tracer("test").Start(ctx, "mtls.span")
+	span.End()
+	if err := ForceFlush(ctx); err != nil {
+		t.Fatalf("ForceFlush: %v", err)
+	}
+	select {
+	case got := <-exported:
+		if got != "mtls.span" {
+			t.Fatalf("got %q, want mtls.span", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for mTLS trace export")
+	}
+	if dialed.Load() == 0 {
+		t.Fatal("expected DialControl to be called for mTLS trace export")
+	}
 }

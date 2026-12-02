@@ -28,9 +28,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
+	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
-
-const ingressTracerName = "opensandbox.ingress"
 
 var fastPathTracePropagator = propagation.TraceContext{}
 
@@ -121,7 +120,7 @@ func fastPathTracingUnaryInterceptor(
 	}
 	attrs = append(attrs, fastPathRequestAttributes(req)...)
 
-	ctx, span := otel.Tracer(ingressTracerName).Start(
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
 		ctx,
 		spanName,
 		oteltrace.WithSpanKind(oteltrace.SpanKindClient),
