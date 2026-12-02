@@ -125,6 +125,7 @@ func TestDomainDecisionPreservesFirstMatchAndWildcardKind(t *testing.T) {
 	} {
 		action, wildcard := pol.DomainDecision(tc.host)
 		require.Equal(t, tc.action, action, tc.host)
+		require.Equal(t, pol.Evaluate(tc.host), action, "DNS and proxy decisions must agree")
 		require.Equal(t, tc.wildcard, wildcard, tc.host)
 	}
 }

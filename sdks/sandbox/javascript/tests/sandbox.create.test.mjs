@@ -153,6 +153,25 @@ test("Sandbox.create forwards credentialProxy", async () => {
   assert.deepEqual(recordedRequests[0].credentialProxy, { enabled: true });
 });
 
+test("Sandbox.create forwards closed DNS mode", async () => {
+  const { adapterFactory, recordedRequests } = createAdapterFactory();
+  const networkPolicy = {
+    defaultAction: "deny",
+    dnsMode: "closed",
+    egress: [{ action: "allow", target: "*.example.com" }],
+  };
+
+  await Sandbox.create({
+    adapterFactory,
+    connectionConfig: { domain: "http://127.0.0.1:8080" },
+    image: "python:3.12",
+    networkPolicy,
+    skipHealthCheck: true,
+  });
+
+  assert.deepEqual(recordedRequests[0].networkPolicy, networkPolicy);
+});
+
 test("Sandbox.create forwards lifecycle hooks", async () => {
   const { adapterFactory, recordedRequests } = createAdapterFactory();
   const lifecycle = {

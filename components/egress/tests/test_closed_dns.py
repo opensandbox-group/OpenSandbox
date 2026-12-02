@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import types
 import unittest
 from unittest import mock
@@ -51,6 +53,28 @@ class ClosedDNSProxyTest(unittest.TestCase):
             self.system.tls_clienthello(hello)
         self.assertEqual(closed, [client])
         self.assertEqual(server.address, ("198.18.0.1", 443))
+
+    def test_slow_tls_resolution_does_not_block_event_loop(self) -> None:
+        client = types.SimpleNamespace()
+        server = types.SimpleNamespace(address=("198.18.0.1", 443))
+        hello = types.SimpleNamespace(
+            context=types.SimpleNamespace(client=client, server=server),
+            client_hello=types.SimpleNamespace(sni="free.example.com"),
+        )
+
+        def slow_resolution(_host: str) -> str:
+            time.sleep(0.1)
+            return "203.0.113.7"
+
+        async def check() -> None:
+            with mock.patch.object(self.system, "_resolve_closed_dns_host", side_effect=slow_resolution):
+                pending = asyncio.create_task(self.system.async_tls_clienthello(hello))
+                await asyncio.sleep(0.01)
+                self.assertFalse(pending.done(), "slow DNS lookup should be off the event loop")
+                await pending
+
+        asyncio.run(check())
+        self.assertEqual(server.address, ("203.0.113.7", 443))
 
     def test_http_host_is_preserved_while_dial_target_changes(self) -> None:
         flow = _Flow()

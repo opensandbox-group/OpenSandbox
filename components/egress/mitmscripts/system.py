@@ -449,7 +449,7 @@ def tls_failed_server(data: TlsData) -> None:
         ctx.log.warn("credential proxy: upstream-tls-failure " + json.dumps(record))
 
 
-def tls_clienthello(data: ClientHelloData) -> None:
+async def tls_clienthello(data: ClientHelloData) -> None:
     """Decide TLS interception for this ClientHello.
 
     Live credential-bound mode (OSEP-0023 experimental sidecar): classify
@@ -484,7 +484,7 @@ def tls_clienthello(data: ClientHelloData) -> None:
             _deny_closed_dns_handshake(data)
             return
         try:
-            resolved = _resolve_closed_dns_host(host)
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host)
             server.address = (resolved, address[1])
             data.context.client._opensandbox_closed_dns_tls_host = host
         except Exception:  # noqa: BLE001 - any lookup failure must stop the handshake

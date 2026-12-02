@@ -103,6 +103,8 @@ func ParsePolicy(raw string) (*NetworkPolicy, error) {
 }
 
 // Evaluate returns allow or deny for a query name (FQDN with or without trailing dot, lowercased).
+// Keep this action-only path for the common forward mode; DomainDecision also
+// tracks wildcard origin for closed DNS and is checked against Evaluate in tests.
 func (p *NetworkPolicy) Evaluate(domain string) string {
 	if p == nil {
 		return ActionDeny

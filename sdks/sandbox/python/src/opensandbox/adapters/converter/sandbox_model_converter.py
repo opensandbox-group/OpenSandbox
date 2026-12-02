@@ -22,7 +22,6 @@ similar to the Kotlin SDK SandboxModelConverter.
 This converter is designed to work with openapi-python-client generated models,
 which use attrs for model definitions.
 """
-
 from datetime import datetime, timedelta, timezone
 from typing import Literal, cast
 
@@ -157,9 +156,7 @@ class SandboxModelConverter:
                 access_key_id=volume.ossfs.access_key_id,
                 access_key_secret=volume.ossfs.access_key_secret,
                 version=OSSFSVersion(volume.ossfs.version),
-                options=volume.ossfs.options
-                if volume.ossfs.options is not None
-                else UNSET,
+                options=volume.ossfs.options if volume.ossfs.options is not None else UNSET,
             )
 
         api_sub_path = UNSET
@@ -228,11 +225,11 @@ class SandboxModelConverter:
         if metadata:
             api_metadata = CreateSandboxRequestMetadata.from_dict(metadata)
 
-        api_resource_limits = (
-            ResourceLimits.from_dict(resource) if resource is not None else UNSET
-        )
+        api_resource_limits = ResourceLimits.from_dict(resource) if resource is not None else UNSET
 
-        api_network_policy = SandboxModelConverter.to_api_network_policy(network_policy)
+        api_network_policy = SandboxModelConverter.to_api_network_policy(
+            network_policy
+        )
 
         api_credential_proxy = UNSET
         if credential_proxy is not None:
@@ -246,9 +243,7 @@ class SandboxModelConverter:
             )
 
         api_extensions = (
-            CreateSandboxRequestExtensions.from_dict(extensions)
-            if extensions
-            else UNSET
+            CreateSandboxRequestExtensions.from_dict(extensions) if extensions else UNSET
         )
 
         api_platform = UNSET
@@ -284,10 +279,14 @@ class SandboxModelConverter:
 
         api_volumes = UNSET
         if volumes is not None and len(volumes) > 0:
-            api_volumes = [SandboxModelConverter.to_api_volume(v) for v in volumes]
+            api_volumes = [
+                SandboxModelConverter.to_api_volume(v) for v in volumes
+            ]
 
         image = (
-            SandboxModelConverter.to_api_image_spec(spec) if spec is not None else UNSET
+            SandboxModelConverter.to_api_image_spec(spec)
+            if spec is not None
+            else UNSET
         )
         api_resource_requests = UNSET
         if resource_requests:
@@ -413,9 +412,13 @@ class SandboxModelConverter:
         request = CreateSandboxRequest(
             template_id=template_id,
             metadata=(
-                CreateSandboxRequestMetadata.from_dict(metadata) if metadata else UNSET
+                CreateSandboxRequestMetadata.from_dict(metadata)
+                if metadata
+                else UNSET
             ),
-            network_policy=SandboxModelConverter.to_api_network_policy(network_policy),
+            network_policy=SandboxModelConverter.to_api_network_policy(
+                network_policy
+            ),
             extensions=(
                 CreateSandboxRequestExtensions.from_dict(extensions)
                 if extensions
@@ -562,23 +565,11 @@ class SandboxModelConverter:
         from opensandbox.models.sandboxes import SandboxCreateResponse
 
         platform: PlatformSpec | None = None
-        if hasattr(api_response, "platform") and not isinstance(
-            api_response.platform, Unset
-        ):
+        if hasattr(api_response, "platform") and not isinstance(api_response.platform, Unset):
             platform = PlatformSpec.model_validate(
                 {
-                    "os": str(
-                        getattr(
-                            api_response.platform.os, "value", api_response.platform.os
-                        )
-                    ),
-                    "arch": str(
-                        getattr(
-                            api_response.platform.arch,
-                            "value",
-                            api_response.platform.arch,
-                        )
-                    ),
+                    "os": str(getattr(api_response.platform.os, "value", api_response.platform.os)),
+                    "arch": str(getattr(api_response.platform.arch, "value", api_response.platform.arch)),
                 }
             )
 
@@ -611,9 +602,7 @@ class SandboxModelConverter:
                 username_val = getattr(auth_obj, "username", None)
                 password_val = getattr(auth_obj, "password", None)
                 if isinstance(username_val, str) and isinstance(password_val, str):
-                    auth = SandboxImageAuth(
-                        username=username_val, password=password_val
-                    )
+                    auth = SandboxImageAuth(username=username_val, password=password_val)
             domain_image_spec = SandboxImageSpec(
                 image=api_sandbox.image.uri,
                 auth=auth,
@@ -634,23 +623,11 @@ class SandboxModelConverter:
             expires_at = None
 
         platform: PlatformSpec | None = None
-        if hasattr(api_sandbox, "platform") and not isinstance(
-            api_sandbox.platform, Unset
-        ):
+        if hasattr(api_sandbox, "platform") and not isinstance(api_sandbox.platform, Unset):
             platform = PlatformSpec.model_validate(
                 {
-                    "os": str(
-                        getattr(
-                            api_sandbox.platform.os, "value", api_sandbox.platform.os
-                        )
-                    ),
-                    "arch": str(
-                        getattr(
-                            api_sandbox.platform.arch,
-                            "value",
-                            api_sandbox.platform.arch,
-                        )
-                    ),
+                    "os": str(getattr(api_sandbox.platform.os, "value", api_sandbox.platform.os)),
+                    "arch": str(getattr(api_sandbox.platform.arch, "value", api_sandbox.platform.arch)),
                 }
             )
 

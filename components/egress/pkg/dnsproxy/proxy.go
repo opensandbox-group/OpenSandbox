@@ -247,6 +247,12 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
 		return
 	}
+	currentPolicy := p.currentPolicy()
+	closedMode := currentPolicy != nil && currentPolicy.DNSMode == policy.DNSModeClosed
+	if closedMode && !closedDNSQuestionSupported(r) {
+		p.refuseClosedDNS(w, r)
+		return
+	}
 	q := r.Question[0]
 	domain := q.Name
 	host := normalizeDNSHost(domain)
@@ -260,7 +266,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
-		})
+		}, closedMode)
 		return
 	}
 
@@ -290,6 +296,13 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			notifyResolved = p.onResolved
 		}
 	}
+	if policyToEval != nil && policyToEval.DNSMode == policy.DNSModeClosed {
+		closedMode = true
+		if !closedDNSQuestionSupported(r) {
+			p.refuseClosedDNS(w, r)
+			return
+		}
+	}
 	action, wildcard := policy.ActionAllow, false
 	if policyToEval != nil {
 		if policyToEval.DNSMode == policy.DNSModeClosed {
@@ -309,12 +322,6 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 	if policyToEval != nil && policyToEval.DNSMode == policy.DNSModeClosed {
-		if q.Qclass != dns.ClassINET || (q.Qtype != dns.TypeA && q.Qtype != dns.TypeAAAA) {
-			resp := new(dns.Msg)
-			resp.SetRcode(r, dns.RcodeRefused)
-			p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
-			return
-		}
 		if wildcard {
 			resp := closedDNSReply(r)
 			logOutboundDNS(cmp.Or(host, domain), resp, true, telemetry.DNSReplyStageAnswer, "")
@@ -323,7 +330,21 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved, closedMode)
+}
+
+func closedDNSQuestionSupported(r *dns.Msg) bool {
+	if len(r.Question) != 1 {
+		return false
+	}
+	q := r.Question[0]
+	return q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA)
+}
+
+func (p *Proxy) refuseClosedDNS(w dns.ResponseWriter, r *dns.Msg) {
+	resp := new(dns.Msg)
+	resp.SetRcode(r, dns.RcodeRefused)
+	p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
 }
 
 func closedDNSReply(r *dns.Msg) *dns.Msg {
@@ -344,7 +365,7 @@ func closedDNSReply(r *dns.Msg) *dns.Msg {
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error, closedMode bool) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -354,7 +375,15 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		start := time.Now()
 		var failure string
 		var err error
-		resp, failure, err = p.forward(r, upstreamNetwork(w))
+		query := r
+		if closedMode {
+			// Only the approved exact name may leave the proxy. Never pass a
+			// guest-supplied second question, RR, or EDNS option upstream.
+			query = new(dns.Msg)
+			query.SetQuestion(dns.Fqdn(host), r.Question[0].Qtype)
+			query.Id = r.Id
+		}
+		resp, failure, err = p.forward(query, upstreamNetwork(w))
 		elapsed := time.Since(start).Seconds()
 		if err != nil {
 			telemetry.RecordDNSForward(elapsed)
@@ -366,6 +395,9 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 			return
 		}
 		telemetry.RecordDNSForward(elapsed)
+		if closedMode {
+			resp.Question = append([]dns.Question(nil), r.Question...)
+		}
 	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
 		// The resolver succeeded: do not classify grant installation as an

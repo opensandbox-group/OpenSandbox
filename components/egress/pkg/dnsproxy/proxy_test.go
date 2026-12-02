@@ -69,9 +69,9 @@ func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	forwarded := make(chan string, 4)
+	forwarded := make(chan *dns.Msg, 8)
 	upstream := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-		forwarded <- r.Question[0].Name
+		forwarded <- r.Copy()
 		resp := new(dns.Msg)
 		resp.SetReply(r)
 		resp.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("203.0.113.7")}}
@@ -101,6 +101,7 @@ func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 		{"free.example.com.", dns.TypeAAAA, dns.RcodeSuccess, closedDNSIPv6},
 		{"free.example.com.", dns.TypeTXT, dns.RcodeRefused, ""},
 		{"blocked.example.com.", dns.TypeA, dns.RcodeNameError, ""},
+		{"blocked.example.com.", dns.TypeTXT, dns.RcodeRefused, ""},
 		{"exact.example.com.", dns.TypeA, dns.RcodeSuccess, "203.0.113.7"},
 	} {
 		w := &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
@@ -121,11 +122,48 @@ func TestClosedDNSDoesNotForwardWildcardQueries(t *testing.T) {
 			}
 		}
 	}
-	require.Equal(t, "exact.example.com.", <-forwarded)
+	require.Equal(t, "exact.example.com.", (<-forwarded).Question[0].Name)
 	select {
-	case name := <-forwarded:
-		t.Fatalf("unexpected upstream query: %s", name)
+	case query := <-forwarded:
+		t.Fatalf("unexpected upstream query: %s", query.Question[0].Name)
 	default:
+	}
+	multi := new(dns.Msg)
+	multi.SetQuestion("exact.example.com.", dns.TypeA)
+	multi.Question = append(multi.Question, dns.Question{Name: "free.example.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	w := &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
+	proxy.serveDNS(w, multi)
+	require.Equal(t, dns.RcodeRefused, w.msgs[0].Rcode)
+	select {
+	case query := <-forwarded:
+		t.Fatalf("multi-question packet reached upstream: %v", query.Question)
+	default:
+	}
+	withExtra := new(dns.Msg)
+	withExtra.SetQuestion("ExAcT.Example.Com.", dns.TypeA)
+	withExtra.Extra = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: "free.example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{"secret"}}}
+	w = &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
+	proxy.serveDNS(w, withExtra)
+	require.Equal(t, dns.RcodeSuccess, w.msgs[0].Rcode)
+	clean := <-forwarded
+	require.Equal(t, "exact.example.com.", clean.Question[0].Name)
+	require.Equal(t, "ExAcT.Example.Com.", w.msgs[0].Question[0].Name)
+	require.Empty(t, clean.Answer)
+	require.Empty(t, clean.Ns)
+	for _, rr := range clean.Extra {
+		require.IsType(t, &dns.OPT{}, rr, "only proxy-added EDNS0 may be forwarded")
+	}
+	proxy.SetInfraDomain("infra.example.com", nil)
+	infra := new(dns.Msg)
+	infra.SetQuestion("infra.example.com.", dns.TypeA)
+	infra.Extra = withExtra.Extra
+	w = &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
+	proxy.serveDNS(w, infra)
+	require.Equal(t, dns.RcodeSuccess, w.msgs[0].Rcode)
+	clean = <-forwarded
+	require.Equal(t, "infra.example.com.", clean.Question[0].Name)
+	for _, rr := range clean.Extra {
+		require.IsType(t, &dns.OPT{}, rr)
 	}
 	require.Nil(t, proxy.onResolved)
 	_, err = proxy.ResolveClosedDomain(context.Background(), "free.example.com")
