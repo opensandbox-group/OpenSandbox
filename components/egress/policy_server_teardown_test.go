@@ -17,6 +17,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -79,6 +80,43 @@ func TestTeardownWithoutNftStillDeniesNewTraffic(t *testing.T) {
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.Contains(t, response.Body.String(), `"policyDenied":true`)
 	require.Contains(t, response.Body.String(), `"dropEstablished":false`)
+}
+
+func TestTeardownStopsRevisionChildBeforeRevokingVault(t *testing.T) {
+	initial := testCredentialVaultPolicy(t, `{"defaultAction":"allow","egress":[]}`)
+	store := credentialvault.NewStore(nil, func() bool { return true })
+	_, err := store.Create(testCredentialVaultRequest(), initial)
+	require.NoError(t, err)
+	srv := &policyServer{
+		proxy: &stubProxy{updated: initial}, credentialVault: store,
+		mitmGate: mitmproxy.NewHealthGate(), teardownToken: "private-token",
+	}
+	require.NoError(t, srv.initRevisionRecoveryLocked(effectivePolicyInputs{user: initial}))
+	session := &mutationTestSession{}
+	stops := 0
+	m := &mitmTransparent{
+		running: &mitmproxy.Running{}, revisionSession: session,
+		revisionOwner: &revisionLaunchOwner{stop: func(*mitmproxy.Running) {
+			stops++
+			_, readErr := store.Sanitized()
+			require.NoError(t, readErr, "child must stop before Vault revoke")
+		}},
+		shutdownCh: make(chan struct{}),
+	}
+	srv.setRevisionMitm(m)
+	request := httptest.NewRequest(http.MethodPost, "/teardown", nil)
+	request.Header.Set(constants.EgressTeardownAuthHeader, "private-token")
+	response := httptest.NewRecorder()
+	srv.handleTeardown(response, request)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), `"vaultRevoked":true`)
+	require.Contains(t, response.Body.String(), `"policyDenied":true`)
+	require.Equal(t, 1, stops)
+	require.Equal(t, 1, session.closeCalls)
+	require.True(t, m.stopping)
+	require.True(t, srv.revisionRecoveryRequired.Load())
+	_, err = store.Sanitized()
+	require.ErrorIs(t, err, credentialvault.ErrNotFound)
 }
 
 func TestTeardownRequiresPrivateToken(t *testing.T) {

@@ -57,13 +57,13 @@ Issue [#2866](https://github.com/opensandbox-group/OpenSandbox/issues/2866) reco
 
 ## Proposal
 
-For a Docker sandbox created with an egress sidecar, the server generates a separate random teardown token and records it with the sidecar management port in server-owned Docker labels. The sidecar receives the token through its environment. The server calls an authenticated sidecar `POST /teardown` before it kills the workload. Under the sidecar's policy/Vault mutation lock, the handler sets a permanent latch, deletes the Vault, reads back that it is absent, removes operator allow overlays, applies default deny with established-flow teardown when supported, and reads back the published policy. The server records any unconfirmed step and proceeds with the existing workload, sidecar, volume, and metadata cleanup.
+For a Docker sandbox created with an egress sidecar, the server generates a separate random teardown token and records it with the sidecar management port in server-owned Docker labels. The sidecar receives the token through its environment. The server calls an authenticated sidecar `POST /teardown` before it kills the workload. Under the sidecar's policy/Vault mutation lock, the handler sets a permanent latch, deletes the Vault, reads back that it is absent, removes operator allow overlays, applies default deny with established-flow teardown when supported, and checks both the published policy and the kernel's base-chain default/drop and empty destination allow sets. The server records any unconfirmed step and proceeds with the existing workload, sidecar, volume, and metadata cleanup.
 
 The same pre-stop call runs in explicit DELETE and TTL expiration. A sandbox without an egress sidecar skips it. The sidecar returns `vaultRevoked`, `policyDenied`, `dropEstablished`, and, when available, `droppedEstablished`, and logs a structured `egress.teardown` event with those outcomes. These are internal step outcomes; the public DELETE remains 204.
 
 ### Notes/Constraints/Caveats
 
-The `dropEstablished` count is best effort. The policy readback confirms the in-process published policy after an acknowledged nft apply, not an independent kernel ruleset audit. In-flight requests that already passed the credential proxy may finish. DNS-only mode can deny new traffic but cannot remove established nft state. The experimental revision runtime cannot use the legacy synchronous Vault/Policy teardown path; it reports unconfirmed steps and the server proceeds to stop the workload. Forward mode has no local policy endpoint.
+The `dropEstablished` count is best effort. The nft readback checks the live base-chain default and four destination allow sets; it is not a full packet-path audit of infrastructure exemptions. In-flight requests that already passed the credential proxy may finish. DNS-only mode can deny new traffic but cannot remove established nft state. In the experimental revision runtime, teardown first stops the credential-injecting child and prevents restart before revoking the Vault and applying deny. Forward mode has no local policy endpoint.
 
 ### Risks and Mitigations
 
@@ -82,6 +82,9 @@ Policy writes and Vault writes check the latch under the existing policy mutex. 
 - Verify Vault revocation precedes policy apply and that late Vault/policy writes return 409.
 - Verify the private token is required and the public egress token cannot call teardown.
 - Verify deny-only behavior when `dropEstablished` is unsupported.
+- Verify that the experimental revision child stops before the Vault is revoked and cannot restart.
+- Verify the kernel deny readback rejects a permissive base chain or a nonempty destination allow set, and run the real sidecar image teardown regression in CI.
+- Hold one credentialed request at a real upstream origin during teardown and record admitted/completed counts in the CI evidence artifact; this one-request sample describes the residual, not a universal bound.
 - Verify Docker DELETE and TTL both invoke teardown before workload kill and sidecar removal, and that a failed sidecar call does not stop cleanup.
 - Run focused Go and Python tests, linters, and the relevant repository suites.
 

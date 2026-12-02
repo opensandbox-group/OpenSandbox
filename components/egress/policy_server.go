@@ -357,8 +357,9 @@ func (s *policyServer) handleTeardown(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if s.revisionRecovery != nil {
-		writeJSON(w, http.StatusOK, result)
-		return
+		// The revision child owns a copy of the live Vault snapshot. Stop it
+		// before deleting the Store so it cannot inject a stale credential.
+		s.stopRevisionForTeardown()
 	}
 	if s.credentialVault != nil {
 		if err := s.credentialVault.Delete(); err != nil && !errors.Is(err, credentialvault.ErrNotFound) {
@@ -375,11 +376,50 @@ func (s *policyServer) handleTeardown(w http.ResponseWriter, r *http.Request) {
 	}
 	current := s.proxy.CurrentPolicy()
 	result.PolicyDenied = current != nil && current.DefaultAction == "deny" && len(current.Egress) == 0
+	if result.PolicyDenied && s.nft != nil {
+		verifier, supported := s.nft.(interface{ VerifyDeny(context.Context) error })
+		if !supported {
+			result.PolicyDenied = false
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := verifier.VerifyDeny(ctx); err != nil {
+				log.Warnf("sandbox teardown: nft deny readback failed: %v", err)
+				result.PolicyDenied = false
+			}
+		}
+	}
 	result.DropEstablished = dropApplied
 	if dropApplied {
 		result.DroppedEstablished = &matched
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// stopRevisionForTeardown runs under the policy barrier. The one-way shutdown
+// prevents the restart watcher from publishing an old revision after revoke.
+func (s *policyServer) stopRevisionForTeardown() {
+	s.revisionRecoveryRequired.Store(true)
+	s.invalidateRevisionBootstrapLocked()
+	if s.mitmGate != nil {
+		s.mitmGate.SetReady(false)
+	}
+	m := s.revisionMitmLocked()
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.stopping = true
+	running, session := m.running, m.revisionSession
+	m.running, m.revisionSession = nil, nil
+	m.mu.Unlock()
+	m.signalShutdown()
+	m.stopChild(running, 5*time.Second)
+	if session != nil {
+		if err := session.Close(); err != nil {
+			log.Warnf("sandbox teardown: revision session cleanup failed")
+		}
+	}
 }
 
 // applyTeardownPolicy removes operator allow overlays as well as user grants.

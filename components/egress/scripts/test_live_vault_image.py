@@ -42,6 +42,7 @@ FIXTURES = ROOT / "components/egress/tests/fixtures"
 ENTRYPOINT = [SUPERVISOR, "--pre-start=/opt/opensandbox-egress/cleanup.sh",
               "--name=egress", "--grace-period=20s", "--", EGRESS]
 TOKEN = "live-vault-test-token"
+TEARDOWN_TOKEN = "live-vault-teardown-test-token"
 SECRET_ONE = "live-secret-one" * 2
 SECRET_TWO = "rotated-live-secret-two" * 3
 BOUND = "bound.example.com"
@@ -77,6 +78,7 @@ REQUIRED = [
     "TestPolicyThenVaultMutation",
     "TestFailureBoundaries",
     "TestAlwaysReloadRevision",
+    "TestTeardownRevokesBeforeWorkloadStop",
 ]
 
 
@@ -91,7 +93,7 @@ def require(condition, message):
 
 # Fixture credential material never reaches logs or artifacts: every command
 # record and diagnostic is filtered through this set first.
-FIXTURE_SECRETS = (TOKEN, SECRET_ONE, SECRET_TWO)
+FIXTURE_SECRETS = (TOKEN, TEARDOWN_TOKEN, SECRET_ONE, SECRET_TWO)
 
 
 def sanitize(text: str) -> str:
@@ -243,6 +245,7 @@ class LiveVaultRuntime:
                 "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "true",
                 "OPENSANDBOX_EGRESS_RULES": json.dumps(self.policy()),
                 "OPENSANDBOX_EGRESS_TOKEN": TOKEN,
+                "OPENSANDBOX_EGRESS_TEARDOWN_TOKEN": TEARDOWN_TOKEN,
                 "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA": "/run/live-origin/ca.pem",
             }
             # With 30 seconds, exercise the production default rather than
@@ -1068,6 +1071,88 @@ def main(argv=None):
             }]},
         })
 
+    def test_teardown(runtime: LiveVaultRuntime):
+        # This is last: teardown is a one-way fence. The sidecar remains alive
+        # while the workload-facing Vault, policy, and MITM child are revoked.
+        vault_state = runtime.client({"requests": [{"vault_api": {
+            "method": "GET", "path": "/credential-vault", "token": TOKEN,
+        }}]})[0]
+        if vault_state.get("status") == 404:
+            created = runtime.client({"requests": [{"vault_api": {
+                "method": "POST", "path": "/credential-vault",
+                "body": vault_body(SECRET_ONE), "token": TOKEN,
+            }}]})[0]
+            require(created.get("status") == 201, f"cannot seed teardown Vault: {created}")
+        else:
+            require(vault_state.get("status") == 200, f"cannot read teardown Vault: {vault_state}")
+
+        path = "/v1/teardown-inflight"
+        plan = json.dumps({"requests": [{"host": BOUND, "path": path, "trust": "mitm"}]})
+        in_flight = subprocess.Popen(
+            ["docker", "exec", runtime.egress, "python3", "/tmp/live_vault_client.py", plan],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            admitted = []
+            while time.monotonic() < deadline:
+                admitted = [entry for entry in runtime.origin_log() if entry.get("path") == path]
+                if admitted:
+                    break
+                time.sleep(0.1)
+            require(len(admitted) == 1 and "private-token" in admitted[0]["credential_headers"],
+                    f"delayed request did not reach origin with a credential: {admitted}")
+
+            script = """import json, sys, urllib.error, urllib.request
+base = 'http://127.0.0.1:18080'
+def call(path, method, token, body=None):
+    request = urllib.request.Request(base + path, data=body, method=method,
+        headers={token[0]: token[1]})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=35) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+status, body = call('/teardown', 'POST', ('OPENSANDBOX-EGRESS-TEARDOWN-AUTH', sys.argv[1]))
+vault, _ = call('/credential-vault', 'GET', ('OPENSANDBOX-EGRESS-AUTH', sys.argv[2]))
+late_vault, _ = call('/credential-vault', 'POST', ('OPENSANDBOX-EGRESS-AUTH', sys.argv[2]), b'{}')
+late_policy, _ = call('/policy', 'POST', ('OPENSANDBOX-EGRESS-AUTH', sys.argv[2]), b'{}')
+health, _ = call('/healthz', 'GET', ('OPENSANDBOX-EGRESS-AUTH', sys.argv[2]))
+print(json.dumps({'status': status, 'outcome': json.loads(body), 'vault': vault,
+    'late_vault': late_vault, 'late_policy': late_policy, 'health': health}))
+"""
+            output = runtime.exec_egress("python3", "-c", script, TEARDOWN_TOKEN, TOKEN).stdout
+            result = json.loads(output)
+            client_output, client_error = in_flight.communicate(timeout=15)
+            require(in_flight.returncode == 0,
+                    f"delayed client did not report an outcome: {sanitize(client_error[-300:])}")
+            client_outcome = json.loads(client_output)[0]
+        finally:
+            if in_flight.poll() is None:
+                in_flight.kill()
+                in_flight.communicate()
+        outcome = result["outcome"]
+        require(result["status"] == 200 and outcome.get("vaultRevoked") is True
+                and outcome.get("policyDenied") is True,
+                f"teardown did not confirm Vault and kernel deny: {result}")
+        require(result["vault"] == 404 and result["late_vault"] == 409
+                and result["late_policy"] == 409,
+                f"teardown left a writable or readable Vault: {result}")
+        require(result["health"] == 503, "revision child remained ready after teardown")
+        completed = int(client_outcome.get("status") == 200
+                        and bool((client_outcome.get("echo") or {}).get("private_token")))
+        (artifacts / "teardown-outcome.json").write_text(json.dumps({
+            "vaultRevoked": outcome["vaultRevoked"],
+            "policyDenied": outcome["policyDenied"],
+            "dropEstablished": outcome["dropEstablished"],
+            "droppedEstablished": outcome.get("droppedEstablished"),
+            "lateVaultStatus": result["late_vault"],
+            "latePolicyStatus": result["late_policy"],
+            "inFlightAdmitted": len(admitted),
+            "inFlightCompletedAcrossTeardown": completed,
+        }, indent=2) + "\n")
+
     try:
         run_case(REQUIRED[0], prerequisites, results, artifacts)
         managed = LiveVaultRuntime(docker, image, args.drain_seconds)
@@ -1086,6 +1171,7 @@ def main(argv=None):
             run_case(REQUIRED[11], lambda: policy_then_vault_mutation(runtime), results, artifacts)
             run_case(REQUIRED[12], lambda: test_failure_boundaries(runtime), results, artifacts)
             run_case(REQUIRED[13], lambda: always_reload(runtime), results, artifacts)
+            run_case(REQUIRED[14], lambda: test_teardown(runtime), results, artifacts)
             (artifacts / "egress-logs.txt").write_text(sanitize(runtime.egress_logs()))
             evidence["environment"]["mitmproxy"] = docker.run(
                 "exec", runtime.egress, "mitmdump", "--version", check=False

@@ -95,6 +95,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve(self) -> None:
         record(self)
+        # Teardown regression: hold one already-credentialed upstream request
+        # across revocation, so its completion can be counted separately.
+        if self.path == "/v1/teardown-inflight":
+            time.sleep(5)
         if self.headers.get("Upgrade") == "live-vault-test":
             self.close_connection = True
             # A 101 proves admission carried the expected fixture credential;
