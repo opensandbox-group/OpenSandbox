@@ -493,3 +493,7 @@ See [node agent configuration](/guides/node-agent) for the full agent setup.
 ## SDK metrics
 
 The SDKs report sandbox creation latency to the lifecycle server (`POST /v1/metrics/events`), which the server exports as `opensandbox.sandbox.create.duration` when `[otel]` is enabled, and can emit pool warmup traces through the application's own OpenTelemetry provider. Client-side enablement and disablement are covered in [SDK observability](/sdks/observability).
+
+### Scan containment
+
+Optional [scan detection and quarantine](/guides/scan-detection) emits `egress.quarantine.total{profile,trigger}` after positively confirmed containment, and `egress.quarantine.active` for current or restored isolation. Monitor `egress.drop_telemetry.sampler_up`: counter-only degradation does not provide scan detection. Audit evidence and the independent notification webhook are bounded; they do not change the DNS denied-hostname webhook.

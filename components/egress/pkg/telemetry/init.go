@@ -16,6 +16,7 @@ package telemetry
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"syscall"
@@ -39,14 +40,18 @@ func InitWithTracing(ctx context.Context) (shutdown func(context.Context) error,
 	return initWithOptions(ctx, nil, true)
 }
 
-func InitWithDialControl(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (shutdown func(context.Context) error, err error) {
-	return initWithOptions(ctx, dialControl, false)
+func InitWithDialControl(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, custom ...func(context.Context, string, string) (net.Conn, error)) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, dialControl, false, custom...)
 }
 
-func initWithOptions(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, enableTracing bool) (shutdown func(context.Context) error, err error) {
+func initWithOptions(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, enableTracing bool, custom ...func(context.Context, string, string) (net.Conn, error)) (shutdown func(context.Context) error, err error) {
 	var attrs []attribute.KeyValue
 	if id := strings.TrimSpace(os.Getenv(constants.EnvSandboxID)); id != "" {
 		attrs = append(attrs, attribute.String("sandbox_id", id))
+	}
+	var dialContext func(context.Context, string, string) (net.Conn, error)
+	if len(custom) > 0 {
+		dialContext = custom[0]
 	}
 	return inttelemetry.Init(ctx, inttelemetry.Config{
 		ServiceName:        serviceName + "-" + version.Version,
@@ -55,5 +60,6 @@ func initWithOptions(ctx context.Context, dialControl func(network, address stri
 		DisableDNSFallback: true,
 		EnableTracing:      enableTracing,
 		DialControl:        dialControl,
+		DialContext:        dialContext,
 	})
 }
