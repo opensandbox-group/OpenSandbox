@@ -24,6 +24,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Crypto/source tests compose both phases; controller tests cover when Publish
+// is allowed relative to the externally visible redirect setup.
+func exportRootCA(confDir, home, rootDir string, signer []byte, install func([]byte) error) error {
+	prepared, err := prepareRootCA(confDir, home, rootDir, signer, install)
+	if err != nil {
+		return err
+	}
+	return prepared.Publish()
+}
+
 func TestCandidateCACertPaths(t *testing.T) {
 	h := "/var/lib/mitmproxy"
 	got := candidateCACertPaths("", h)
@@ -87,11 +97,8 @@ func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
 
 	var installedCA []byte
 	require.NoError(t, exportRootCA(confDir, "", exportDir, cert, func(snapshot []byte) error {
-		exported, err := os.ReadFile(dst)
-		if err != nil {
-			return err
-		}
-		require.Equal(t, cert, exported, "the workload still receives the public CA")
+		_, err := os.Lstat(dst)
+		require.ErrorIs(t, err, os.ErrNotExist, "the legitimate CA must stay private until trust is installed")
 		if err := os.WriteFile(dst, []byte("workload replacement CA"), 0o644); err != nil {
 			return err
 		}
@@ -467,6 +474,44 @@ func TestExportRootCARejectsPrivateKeyInPublicSource(t *testing.T) {
 		return nil
 	})
 	require.ErrorContains(t, err, "only public certificates")
+	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestPrepareRootCARequiresExplicitPublication(t *testing.T) {
+	confDir := t.TempDir()
+	exportDir := filepath.Join(t.TempDir(), "shared")
+	signer := generateTestCA(t, "prepared-ca")
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), signer.certPEM, 0o600))
+	dst := filepath.Join(exportDir, mitmCACertName)
+	trusted := false
+	prepared, err := prepareRootCA(confDir, "", exportDir, signer.certPEM, func(cert []byte) error {
+		require.Equal(t, signer.certPEM, cert)
+		_, err := os.Lstat(dst)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		trusted = true
+		return nil
+	})
+	require.NoError(t, err)
+	require.True(t, trusted)
+	_, err = os.Lstat(dst)
+	require.ErrorIs(t, err, os.ErrNotExist, "successful private preparation must not release bootstrap")
+	require.NoError(t, prepared.Publish())
+	published, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, signer.certPEM, published)
+}
+
+func TestPrepareRootCATrustFailureLeavesCAInvisible(t *testing.T) {
+	confDir := t.TempDir()
+	exportDir := filepath.Join(t.TempDir(), "shared")
+	signer := generateTestCA(t, "failed-trust-ca")
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), signer.certPEM, 0o600))
+	prepared, err := prepareRootCA(confDir, "", exportDir, signer.certPEM, func([]byte) error {
+		return os.ErrPermission
+	})
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, prepared)
 	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }

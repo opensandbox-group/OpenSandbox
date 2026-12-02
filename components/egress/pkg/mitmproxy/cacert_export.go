@@ -68,59 +68,75 @@ func purgeStaleExportedCAFrom(rootDir string) {
 		log.Warnf("[mitmproxy] removed stale exported CA at %s (previous egress generation left it behind; see upstream issue #1370)", path)
 	case os.IsNotExist(err):
 	default:
-		// SyncRootCA can overwrite it, but bootstrap may read the stale copy first.
+		// A later publication can overwrite it, but bootstrap may read it first.
 		log.Warnf("[mitmproxy] failed to remove stale exported CA at %s: %v", path, err)
 	}
 }
 
-func SyncRootCA(confDirEnv, home string, signerCA []byte) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, signerCA, installMitmCAInSystemTrust)
+// PreparedRootCA owns a validated public bundle whose system trust is installed.
+// Publishing its shared file is a separate readiness commit by the caller.
+type PreparedRootCA struct {
+	canonical []byte
+	signer    *x509.Certificate
+	dst       string
 }
 
-// exportRootCA is the sidecar-only CA export path. Upstream TLS trust must
-// consume the private source, never the workload-facing export.
-func exportRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTrust func([]byte) error) error {
+// PrepareRootCA validates the running signer's private source and installs trust
+// without releasing workload bootstrap through the shared CA file.
+func PrepareRootCA(confDirEnv, home string, signerCA []byte) (*PreparedRootCA, error) {
+	return prepareRootCA(confDirEnv, home, constants.OpenSandboxRootDir, signerCA, installMitmCAInSystemTrust)
+}
+
+func prepareRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTrust func([]byte) error) (*PreparedRootCA, error) {
 	deadline := time.Now().Add(waitCACert)
 	signer, err := parseSignerCertificate(signerCA)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", rootDir, err)
+		return nil, fmt.Errorf("mkdir %s: %w", rootDir, err)
 	}
 	exportPath, err := filepath.Abs(rootDir)
 	if err != nil {
-		return fmt.Errorf("resolve shared CA export path: %w", err)
+		return nil, fmt.Errorf("resolve shared CA export path: %w", err)
 	}
 	exportRoot, err := filepath.EvalSymlinks(exportPath)
 	if err != nil {
-		return fmt.Errorf("resolve shared CA export directory: %w", err)
+		return nil, fmt.Errorf("resolve shared CA export directory: %w", err)
 	}
-	// Read one verified private descriptor; never reopen its pathname.
 	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, (*os.Root).Open)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	certificates, err := parsePublicCertificateBundle(cert)
 	if err != nil {
-		return fmt.Errorf("parse private CA public certificate: %w", err)
+		return nil, fmt.Errorf("parse private CA public certificate: %w", err)
 	}
 	if !bytes.Equal(certificates[0].Raw, signer.Raw) {
-		return fmt.Errorf("private CA does not match running mitmproxy signer")
+		return nil, fmt.Errorf("private CA does not match running mitmproxy signer")
 	}
 	canonical, err := canonicalCertificateBundle(certificates)
 	if err != nil {
+		return nil, err
+	}
+	if err := installTrust(canonical); err != nil {
+		return nil, fmt.Errorf("install mitm CA into system trust store: %w", err)
+	}
+	return &PreparedRootCA{canonical: canonical, signer: signer, dst: filepath.Join(rootDir, mitmCACertName)}, nil
+}
+
+// Publish atomically releases the prepared CA only while its signer is valid.
+func (prepared *PreparedRootCA) Publish() error {
+	if prepared == nil || prepared.signer == nil || prepared.dst == "" || len(prepared.canonical) == 0 {
+		return fmt.Errorf("mitm CA publication was not prepared")
+	}
+	if err := validateCACertificate(prepared.signer); err != nil {
 		return err
 	}
-	dst := filepath.Join(rootDir, mitmCACertName)
-	if err := writeCAFile(dst, canonical); err != nil {
-		return fmt.Errorf("copy mitm CA to %s: %w", dst, err)
+	if err := writeCAFile(prepared.dst, prepared.canonical); err != nil {
+		return fmt.Errorf("publish mitm CA to %s: %w", prepared.dst, err)
 	}
-	log.Infof("[mitmproxy] copied root CA to %s", dst)
-
-	if err := installTrust(canonical); err != nil {
-		return fmt.Errorf("install mitm CA into system trust store: %w", err)
-	}
+	log.Infof("[mitmproxy] published root CA to %s", prepared.dst)
 	return nil
 }
 

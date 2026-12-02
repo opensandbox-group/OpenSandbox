@@ -17,6 +17,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -41,12 +43,12 @@ func TestClassicSignerCAFailureNeverPublishesStartup(t *testing.T) {
 				listen: func(context.Context, string, time.Duration) error { return nil },
 			}
 			if failure != "missing-verifier" {
-				deps.ca = func(context.Context, *mitmproxy.Running, string, []byte) ([]byte, error) {
+				deps.ca = func(context.Context, *mitmproxy.Running, string, []byte) (mitmCAPreparation, error) {
 					if failure == "different-signer" {
-						return nil, fmt.Errorf("private CA does not match running mitmproxy signer")
+						return mitmCAPreparation{}, fmt.Errorf("private CA does not match running mitmproxy signer")
 					}
 					exited(nil)
-					return []byte("reported signer snapshot"), nil
+					return mitmCAPreparation{signer: []byte("reported signer snapshot")}, nil
 				}
 			}
 			prepared := false
@@ -88,7 +90,7 @@ func TestClassicSignerCAExitBeforePublicationRetryPolicy(t *testing.T) {
 					return child, nil
 				},
 				listen: func(context.Context, string, time.Duration) error { return nil },
-				ca: func(context.Context, *mitmproxy.Running, string, []byte) ([]byte, error) {
+				ca: func(context.Context, *mitmproxy.Running, string, []byte) (mitmCAPreparation, error) {
 					if launches == 1 {
 						onExit(nil)
 						if shutdown {
@@ -97,7 +99,7 @@ func TestClassicSignerCAExitBeforePublicationRetryPolicy(t *testing.T) {
 							m.mu.Unlock()
 						}
 					}
-					return sameCA, nil
+					return mitmCAPreparation{signer: sameCA}, nil
 				},
 				retry: func(context.Context, <-chan struct{}, time.Duration) bool {
 					retries++
@@ -119,4 +121,148 @@ func TestClassicSignerCAExitBeforePublicationRetryPolicy(t *testing.T) {
 			require.Equal(t, uint64(3), m.currentGen)
 		})
 	}
+}
+
+func TestClassicSharedCAIsPublishedOnlyAfterPreparation(t *testing.T) {
+	for _, failure := range []string{"trust", "redirect", "none"} {
+		t.Run(failure, func(t *testing.T) {
+			shared := filepath.Join(t.TempDir(), "mitmproxy-ca-cert.pem")
+			signer := []byte("validated public CA artifact")
+			trusted, redirected := false, false
+			m := &mitmTransparent{
+				cfg:       mitmproxy.Config{ListenPort: 18081, RequireSignerCA: true},
+				restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}),
+			}
+			deps := mitmLaunchDependencies{
+				launch: func(mitmproxy.Config) (*mitmproxy.Running, error) { return &mitmproxy.Running{}, nil },
+				listen: func(context.Context, string, time.Duration) error { return nil },
+				ca: func(context.Context, *mitmproxy.Running, string, []byte) (mitmCAPreparation, error) {
+					_, err := os.Lstat(shared)
+					require.ErrorIs(t, err, os.ErrNotExist)
+					if failure == "trust" {
+						return mitmCAPreparation{}, os.ErrPermission
+					}
+					trusted = true
+					return mitmCAPreparation{signer: signer, publish: func() error {
+						require.True(t, trusted && redirected, "bootstrap must stay blocked until both preparations succeed")
+						return os.WriteFile(shared, signer, 0o644)
+					}}, nil
+				},
+			}
+			err := m.startInitial(context.Background(), deps, func() error {
+				_, err := os.Lstat(shared)
+				require.ErrorIs(t, err, os.ErrNotExist, "redirect setup must not observe an already released CA latch")
+				require.True(t, trusted)
+				if failure == "redirect" {
+					return os.ErrPermission
+				}
+				redirected = true
+				return nil
+			})
+			if failure != "none" {
+				require.ErrorIs(t, err, os.ErrPermission)
+				_, err := os.Lstat(shared)
+				require.ErrorIs(t, err, os.ErrNotExist)
+				require.Nil(t, m.running)
+				return
+			}
+			require.NoError(t, err)
+			published, err := os.ReadFile(shared)
+			require.NoError(t, err)
+			require.Equal(t, signer, published)
+			require.NotNil(t, m.running)
+		})
+	}
+}
+
+func TestClassicUnpublishedExitsCannotFillWatcherQueue(t *testing.T) {
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	gate := mitmproxy.NewHealthGate()
+	gate.SetReady(false)
+	signer := []byte("initialized signer")
+	m := &mitmTransparent{
+		cfg:      mitmproxy.Config{ListenPort: 18081, RequireSignerCA: true},
+		signerCA: signer, nextGen: 1, currentGen: 1, running: &mitmproxy.Running{},
+		restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}),
+	}
+	t.Cleanup(m.signalShutdown)
+	failures := cap(m.restartCh) + 2
+	launches, retries := 0, 0
+	blocked := false
+	var onExit func(error)
+	completeExit := func(callback func(error)) bool {
+		done := make(chan struct{})
+		go func() { callback(nil); close(done) }()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			m.signalShutdown()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Error("exit callback did not stop after manager shutdown")
+			}
+			return false
+		}
+	}
+	deps := mitmLaunchDependencies{
+		launch: func(cfg mitmproxy.Config) (*mitmproxy.Running, error) {
+			launches++
+			onExit = cfg.OnExit
+			return &mitmproxy.Running{}, nil
+		},
+		listen: func(context.Context, string, time.Duration) error { return nil },
+		ca: func(context.Context, *mitmproxy.Running, string, []byte) (mitmCAPreparation, error) {
+			if launches <= failures && !completeExit(onExit) {
+				blocked = true
+				return mitmCAPreparation{}, fmt.Errorf("unpublished callback blocked")
+			}
+			return mitmCAPreparation{signer: signer}, nil
+		},
+		retry: func(context.Context, <-chan struct{}, time.Duration) bool {
+			retries++
+			return !blocked
+		},
+	}
+	m.restartWithBackoffUsing(context.Background(), gate, deps)
+	require.False(t, blocked)
+	require.Equal(t, failures+1, launches)
+	require.Equal(t, failures, retries)
+	require.False(t, gate.MitmPending())
+	require.Empty(t, m.restartCh, "unpublished exits have no asynchronous consumer")
+	require.True(t, completeExit(onExit))
+	select {
+	case event := <-m.restartCh:
+		require.Equal(t, m.currentGen, event.gen, "a published child must still notify the watcher")
+	default:
+		t.Fatal("published child exit was dropped")
+	}
+}
+
+func TestClassicSignerChangeStopsAutomaticReplacement(t *testing.T) {
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	gate := mitmproxy.NewHealthGate()
+	gate.SetReady(false)
+	m := &mitmTransparent{
+		cfg:       mitmproxy.Config{ListenPort: 18081, RequireSignerCA: true},
+		signerCA:  []byte("initialized signer"),
+		restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}),
+	}
+	launches, retries := 0, 0
+	deps := mitmLaunchDependencies{
+		launch: func(mitmproxy.Config) (*mitmproxy.Running, error) { launches++; return &mitmproxy.Running{}, nil },
+		listen: func(context.Context, string, time.Duration) error { return nil },
+		ca: func(context.Context, *mitmproxy.Running, string, []byte) (mitmCAPreparation, error) {
+			return mitmCAPreparation{}, fmt.Errorf("reported identity: %w", errMitmSignerChanged)
+		},
+		retry: func(context.Context, <-chan struct{}, time.Duration) bool { retries++; return false },
+	}
+	m.restartWithBackoffUsing(context.Background(), gate, deps)
+	require.Equal(t, 1, launches)
+	require.Zero(t, retries)
+	require.True(t, gate.MitmPending())
+	require.Nil(t, m.running)
 }
