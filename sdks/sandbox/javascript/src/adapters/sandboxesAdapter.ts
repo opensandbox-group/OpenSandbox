@@ -17,6 +17,7 @@ import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as LifecyclePaths } from "../api/lifecycle.js";
 import { EndpointCache } from "../core/endpointCache.js";
 import { OPEN_SANDBOX_ORIGIN_HEADER } from "../core/constants.js";
+import { InvalidArgumentException } from "../core/exceptions.js";
 import type {
   Sandboxes,
 } from "../services/sandboxes.js";
@@ -48,7 +49,9 @@ import type {
 function validatePagination({ page, pageSize }: { page?: number; pageSize?: number }): void {
   for (const [field, value] of Object.entries({ page, pageSize })) {
     if (value != null && (!Number.isInteger(value) || value < 1)) {
-      throw new RangeError(`${field} must be an integer greater than or equal to 1`);
+      throw new InvalidArgumentException({
+        message: `${field} must be a positive integer, got ${String(value)}`,
+      });
     }
   }
 }

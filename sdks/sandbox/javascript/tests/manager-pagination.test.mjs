@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { SandboxManager } from "../dist/index.js";
+import { InvalidArgumentException, SandboxException, SandboxManager } from "../dist/index.js";
 
 for (const [method, path] of [
   ["listSandboxInfos", "sandboxes"],
@@ -40,7 +40,13 @@ for (const [method, path] of [
         for (const value of [0, -1, 1.5, NaN, Infinity]) {
           await assert.rejects(
             manager[method]({ [field]: value }),
-            { name: "RangeError", message: `${field} must be an integer greater than or equal to 1` },
+            (error) => {
+              assert.ok(error instanceof InvalidArgumentException);
+              assert.ok(error instanceof SandboxException);
+              assert.equal(error.error.code, "INVALID_ARGUMENT");
+              assert.equal(error.message, `${field} must be a positive integer, got ${value}`);
+              return true;
+            },
           );
         }
       }
