@@ -47,6 +47,16 @@ warn() {
 # container's init processes out of the root cgroup, dockerd/containerd/kind
 # fail with EBUSY when writing cgroup.subtree_control.
 setup_cgroup_v2_nesting() {
+    # In VMs / microVMs without systemd, /sys/fs/cgroup may not be mounted yet.
+    if [ ! -f /sys/fs/cgroup/cgroup.controllers ] && ! mountpoint -q /sys/fs/cgroup 2>/dev/null; then
+        mkdir -p /sys/fs/cgroup
+        if mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
+            log "Mounted cgroup2 filesystem at /sys/fs/cgroup"
+        else
+            warn "Failed to mount cgroup2 at /sys/fs/cgroup"
+        fi
+    fi
+
     if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
         return 0
     fi
