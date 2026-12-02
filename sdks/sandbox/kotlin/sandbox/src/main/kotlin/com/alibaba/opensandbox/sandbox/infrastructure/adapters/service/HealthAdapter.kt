@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.Health
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
+import java.util.concurrent.TimeUnit
 import org.slf4j.LoggerFactory
 
 /**
@@ -30,6 +31,11 @@ internal class HealthAdapter(
     private val httpClientProvider: HttpClientProvider,
     private val execdEndpoint: SandboxEndpoint,
 ) : Health {
+    internal companion object {
+        /** Per-ping cap during readiness; see [ping] for the rationale. */
+        const val HEALTH_PING_TIMEOUT_SECONDS = 5L
+    }
+
     private val logger = LoggerFactory.getLogger(HealthAdapter::class.java)
     private val client =
         (
@@ -47,8 +53,16 @@ internal class HealthAdapter(
     override fun ping(sandboxId: String): Boolean {
         logger.debug("Checking health for sandbox: {}", sandboxId)
 
+        // Cap each health ping at 5s (#2945): a stalled connection fails and
+        // the readiness loop retries while budget remains, instead of one
+        // probe holding the whole readyTimeout (mirrors the Python and
+        // JavaScript SDKs' HEALTH_PING_TIMEOUT).
+        val pingClient = client.newBuilder()
+            .callTimeout(HEALTH_PING_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+
         return try {
-            RequestDeadline.execute(client) { boundedClient ->
+            RequestDeadline.execute(pingClient) { boundedClient ->
                 HealthApi("${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}", boundedClient).ping()
             }
             logger.debug("Health check successful for sandbox {}", sandboxId)
