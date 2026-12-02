@@ -1533,6 +1533,11 @@ export interface components {
         /** @description File ownership and mode settings */
         Permission: {
             /**
+             * @description Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755). The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Omitting mode skips chmod on permission updates and uses the creation default on mkdir. Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership. Invalid digits or values outside this range return 400 INVALID_FILE_METADATA before any target changes.
+             * @example 755
+             */
+            mode?: number;
+            /**
              * @description Owner name or decimal UID string on ordinary Unix filesystem routes
              * @example root
              */
@@ -1542,12 +1547,6 @@ export interface components {
              * @example root
              */
             group?: string;
-            /**
-             * @description Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755). The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership. Invalid digits or values outside this range return 400 INVALID_FILE_METADATA before any target changes.
-             * @default 755
-             * @example 755
-             */
-            mode: number;
         };
         /** @description File metadata for upload operations */
         FileMetadata: {
