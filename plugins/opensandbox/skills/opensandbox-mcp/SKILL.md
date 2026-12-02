@@ -9,9 +9,14 @@ description: Install and operate the OpenSandbox MCP server (opensandbox-mcp) fo
 
 ## Install and run
 
+Requires [uv](https://docs.astral.sh/uv/) on the host so the plugin can launch the server without a separate `pip install`.
+
 ```bash
-pip install opensandbox-mcp
-# or from this repo: cd sdks/mcp/sandbox/python && uv sync && uv run opensandbox-mcp
+# Preferred (no global install): same pattern as the bundled .mcp.json
+uvx --from opensandbox-mcp opensandbox-mcp --domain localhost:8080 --protocol http
+
+# Or from this repo: cd sdks/mcp/sandbox/python && uv sync && uv run opensandbox-mcp
+# Or: pip install opensandbox-mcp && opensandbox-mcp ...
 ```
 
 Required configuration (env or flags):
@@ -21,19 +26,13 @@ Required configuration (env or flags):
 - `--protocol http|https` when needed
 - Default transport is `stdio`; use `--transport streamable-http` for HTTP
 
-Local example:
-
-```bash
-opensandbox-mcp --domain localhost:8080 --protocol http
-```
-
-This plugin ships [`.mcp.json`](../../.mcp.json) that runs `opensandbox-mcp` and forwards `OPEN_SANDBOX_API_KEY` / `OPEN_SANDBOX_DOMAIN`.
+This plugin ships [`.mcp.json`](../../.mcp.json) that runs `uvx --from opensandbox-mcp opensandbox-mcp` and forwards `OPEN_SANDBOX_API_KEY` / `OPEN_SANDBOX_DOMAIN`.
 
 ### Claude Code
 
 ```bash
 claude mcp add opensandbox-sandbox --transport stdio -- \
-  opensandbox-mcp --api-key "$OPEN_SANDBOX_API_KEY" --domain "$OPEN_SANDBOX_DOMAIN"
+  uvx --from opensandbox-mcp opensandbox-mcp --api-key "$OPEN_SANDBOX_API_KEY" --domain "$OPEN_SANDBOX_DOMAIN"
 ```
 
 ### Generic stdio config
@@ -42,8 +41,8 @@ claude mcp add opensandbox-sandbox --transport stdio -- \
 {
   "mcpServers": {
     "opensandbox": {
-      "command": "opensandbox-mcp",
-      "args": ["--domain", "localhost:8080", "--protocol", "http"]
+      "command": "uvx",
+      "args": ["--from", "opensandbox-mcp", "opensandbox-mcp", "--domain", "localhost:8080", "--protocol", "http"]
     }
   }
 }

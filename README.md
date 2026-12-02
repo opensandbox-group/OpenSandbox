@@ -258,7 +258,7 @@ See the [MCP README](sdks/mcp/sandbox/python/README.md) for client-specific setu
 
 ## Agent skills
 
-This repository ships an agent-agnostic skills marketplace for OpenSandbox (local install, CLI/SDK/MCP workflows, troubleshooting, benchmarks, PR review, release notes). Entry point: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). Plugin and skills live under [`plugins/opensandbox/`](plugins/opensandbox/), reusing `.agents/skills/`, `skills/troubleshoot-sandbox`, and the CLI skill sources where possible. The plugin also bundles [`plugins/opensandbox/.mcp.json`](plugins/opensandbox/.mcp.json) for `opensandbox-mcp`.
+This repository ships an agent-agnostic skills marketplace for OpenSandbox (local install, CLI/SDK/MCP workflows, troubleshooting, benchmarks, PR review, release notes). Entry point: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). Plugin and skills live under [`plugins/opensandbox/`](plugins/opensandbox/), reusing `.agents/skills/` and the CLI skill sources where possible. The plugin also bundles [`plugins/opensandbox/.mcp.json`](plugins/opensandbox/.mcp.json), which launches `opensandbox-mcp` via `uvx` (requires [uv](https://docs.astral.sh/uv/) on the host).
 
 ```sh
 # Any agent that reads .agents/plugins/marketplace.json:

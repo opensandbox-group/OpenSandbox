@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "opensandbox": {
-      "command": "opensandbox-mcp",
-      "args": [],
+      "command": "uvx",
+      "args": ["--from", "opensandbox-mcp", "opensandbox-mcp"],
       "env": {
         "OPEN_SANDBOX_API_KEY": "${OPEN_SANDBOX_API_KEY}",
         "OPEN_SANDBOX_DOMAIN": "${OPEN_SANDBOX_DOMAIN}"

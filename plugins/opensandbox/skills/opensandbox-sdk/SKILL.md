@@ -74,7 +74,7 @@ uv run --with opensandbox python quickstart.py
 
 - Day-to-day terminal ops → `osb` CLI (`sandbox-lifecycle`, `command-execution`, `file-operations` skills)
 - MCP-capable agents → `opensandbox-mcp` skill (lifecycle + text files + commands; not full SDK surface)
-- Failures / OOM / pending forever → `troubleshoot-sandbox` / `sandbox-troubleshooting`
+- Failures / OOM / pending forever → `sandbox-troubleshooting`
 
 ## Pitfalls
 
