@@ -190,8 +190,8 @@ func installMitmCAInSystemTrust(cert []byte) error {
 	return nil
 }
 
-// Deletion invalidates derived hash links. Keep recovery sticky until the updater
-// succeeds, even if the next startup no longer has any stale sources to remove.
+// Keep every source/index update pending until the updater succeeds. A marker
+// left by an earlier attempt forces recovery; recording this attempt does not.
 func updateMitmCATrust(canonical []byte, localTrustDir, updater string, args ...string) error {
 	fresh, err := installMitmCAFiles(canonical, localTrustDir)
 	if err != nil {
@@ -200,11 +200,9 @@ func updateMitmCATrust(canonical []byte, localTrustDir, updater string, args ...
 	if err := runCAUpdater(updater, fresh, args...); err != nil {
 		return err
 	}
-	if fresh {
-		marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
-		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("clear CA refresh recovery marker: %w", err)
-		}
+	marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear CA update completion marker: %w", err)
 	}
 	return nil
 }
@@ -227,6 +225,8 @@ func runCAUpdater(tool string, fresh bool, args ...string) error {
 
 // canonical contains only PEM emitted from validated certificate DER above.
 // Separate .crt files are required for OpenSSL's default CApath hash index.
+// It records the current attempt before source mutation and returns whether
+// an earlier incomplete attempt or a source removal requires fresh rebuilding.
 func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 	const begin = "-----BEGIN CERTIFICATE-----\n"
 	const end = "-----END CERTIFICATE-----\n"
@@ -254,18 +254,14 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 	}
 	marker := filepath.Join(ownedDir, mitmCARefreshMarker)
 	_, markerErr := os.Lstat(marker)
-	fresh := markerErr == nil
+	needsFresh := markerErr == nil
 	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
 		return false, markerErr
 	}
-	markRefresh := func() error {
-		if !fresh {
-			if err := os.WriteFile(marker, nil, 0644); err != nil {
-				return fmt.Errorf("record CA refresh recovery: %w", err)
-			}
-			fresh = true
+	if !needsFresh {
+		if err := os.WriteFile(marker, nil, 0644); err != nil {
+			return false, fmt.Errorf("record unfinished CA update: %w", err)
 		}
-		return nil
 	}
 	wanted := make(map[string]struct{}, len(certificates))
 	for _, cert := range certificates {
@@ -303,9 +299,7 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 			continue
 		}
 		if _, keep := wanted[name]; !keep {
-			if err := markRefresh(); err != nil {
-				return false, err
-			}
+			needsFresh = true
 			if err := os.Remove(filepath.Join(ownedDir, name)); err != nil {
 				return false, fmt.Errorf("remove obsolete owned CA certificate: %w", err)
 			}
@@ -314,16 +308,14 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 	// Remove the previous single-file representation, not unrelated CA files.
 	legacy := filepath.Join(localTrustDir, "opensandbox-mitmproxy-ca.crt")
 	if _, err := os.Lstat(legacy); err == nil {
-		if err := markRefresh(); err != nil {
-			return false, err
-		}
+		needsFresh = true
 		if err := os.Remove(legacy); err != nil {
 			return false, fmt.Errorf("remove legacy owned CA certificate: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	return fresh, nil
+	return needsFresh, nil
 }
 
 func writeCAFile(dst string, cert []byte) error {

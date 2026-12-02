@@ -16,12 +16,13 @@ package mitmproxy
 
 import (
 	"bytes"
-	"github.com/stretchr/testify/require"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Opt in with a trusted Debian updater; every store/config/hook path is private.

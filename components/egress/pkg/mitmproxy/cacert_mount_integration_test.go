@@ -17,11 +17,12 @@
 package mitmproxy
 
 import (
-	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The shared privileged CI runner supplies this opt-in inside a private mount namespace.

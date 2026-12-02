@@ -21,13 +21,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"github.com/stretchr/testify/require"
 	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type caPathTestStore struct {
@@ -168,4 +169,49 @@ func TestMitmCApathRecoversInterruptedDeletionRefresh(t *testing.T) {
 	after, err := os.ReadFile(operatorPath)
 	require.NoError(t, err)
 	require.Equal(t, operator.certPEM, after)
+}
+
+func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
+	for _, stage := range []string{"first-install", "addition"} {
+		t.Run(stage, func(t *testing.T) {
+			s := newCApathTestStore(t)
+			added, operator := generateTestCA(t, "new-addition"), generateTestCA(t, "operator-addition")
+			operatorPath := filepath.Join(s.local, "operator.crt")
+			require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
+			var bundle []byte
+			var existingLeaf string
+			if stage == "addition" {
+				existing := generateTestCA(t, "existing-addition")
+				require.NoError(t, updateMitmCATrust(existing.certPEM, s.local, s.updater, s.args...))
+				bundle = append(bundle, existing.certPEM...)
+				existingLeaf = caPathTestLeaf(t, existing.certPEM, existing.keyPEM)
+			} else {
+				require.NoError(t, runCAUpdater(s.updater, false, s.args...))
+			}
+			operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
+			newLeaf := caPathTestLeaf(t, added.certPEM, added.keyPEM)
+			s.verify(t, operatorLeaf)
+			bundle = append(bundle, added.certPEM...)
+			originalPath := os.Getenv("PATH")
+			interceptCApathRehash(t, s, "  echo forced-addition-rehash-failure >&2\n  exit 19")
+			require.ErrorContains(t, updateMitmCATrust(bundle, s.local, s.updater, s.args...), "forced-addition-rehash-failure")
+			// The first attempt must remain incremental despite its new pending marker.
+			s.verify(t, operatorLeaf)
+			if existingLeaf != "" {
+				s.verify(t, existingLeaf)
+			}
+			_, err := exec.Command(s.openssl, "verify", "-no-CAfile", "-no-CAstore", "-CApath", s.certs, newLeaf).CombinedOutput()
+			require.Error(t, err, "the interruption must leave the new issuer genuinely absent from CApath")
+			t.Setenv("PATH", originalPath)
+			require.NoError(t, updateMitmCATrust(bundle, s.local, s.updater, s.args...))
+			s.verify(t, newLeaf)
+			s.verify(t, operatorLeaf)
+			if existingLeaf != "" {
+				s.verify(t, existingLeaf)
+			}
+			after, err := os.ReadFile(operatorPath)
+			require.NoError(t, err)
+			require.Equal(t, operator.certPEM, after)
+		})
+	}
 }
