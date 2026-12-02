@@ -193,3 +193,13 @@ A writer verify/state request from the current registered owner that detects a m
 ## Kernel drop telemetry
 
 Opt-in [kernel drop telemetry](/architecture/network/egress-drop-telemetry) adds named counters and protocol-specific NFLOG sampling before existing drop verdicts. It is disabled by default and preserves the original rules byte for byte when off.
+
+## Optional scan containment primitives
+
+The bounded detector consumes explicitly supplied parsed NFLOG samples and timestamps. Canary CIDR hits, distinct canary-port hosts, destination-port fanout, and destination-IP fanout share ten one-second buckets; evidence retains at most sixteen unique endpoints. This layer provides primitives only: it does not connect detection, startup recovery, DNS refusal or notifications to a running sidecar, and exposes no lifecycle-server setting.
+
+`containment.New` builds a separate `inet opensandbox_containment` table with input/output/forward hooks at priority -150 and policy drop. It has no general established-session exception. Loopback, IPv6 neighbor solicitation/advertisement with hop limit 255, trusted notification/telemetry marks, and configured inbound TCP control ports are exceptions. Inbound control replies require reply direction and the original destination port; they never match a TCP source port alone. When explicitly enabled by a trusted caller, `nftables.Options.ContainmentIngressPorts` carries the same reply exception through priority 0 before established teardown. Both control-traffic enablement and validated administrator ports are required. The table is independent of the earlier strict revision `quarantine.Fence` and cannot override its drops.
+
+`Present` verifies a persistent table without deleting it; `Ensure` confirms installation by exact readback. `dnsproxy.SetQuarantined` can refuse queries before callbacks. The independent scan event subscriber uses a caller-owned dialer and bounded retries. Sidecar quarantine metrics are not registered for Fast Sandbox. Runtime restoration and event publication require a dependent integration layer.
+
+Control-mark bypasses require a workload without NET_ADMIN and NET_RAW. Ordinary `dns+nft` detect installs no new mark exemptions; forward detection relies on forward mode's existing capability restrictions. Redirect removal enumerates the component's exact control RETURN tuples even after the mode changes; it does not flush shared chains. Fast Sandbox Subject detection and containment remain outside this layer.
