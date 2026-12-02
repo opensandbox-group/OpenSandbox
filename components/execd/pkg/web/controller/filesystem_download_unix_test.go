@@ -105,3 +105,29 @@ func TestDownloadFileFIFOLineRange(t *testing.T) {
 	require.Equal(t, "line2", rec.Body.String())
 	require.Equal(t, "text/plain; charset=utf-8", rec.Header().Get("Content-Type"))
 }
+
+func TestProbeStreamDownloadGrowingRegularFileStaysSeekable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "growing.log")
+	require.NoError(t, os.WriteFile(path, []byte("initial"), 0o600))
+
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	defer f.Close()
+
+	staleInfo, err := f.Stat()
+	require.NoError(t, err)
+	require.Equal(t, int64(7), staleInfo.Size())
+
+	// Append after Stat so Seek(0, SeekEnd) exceeds staleInfo.Size().
+	w, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	_, err = w.WriteString("-appended")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	stream, size, prefix, err := probeStreamDownload(f, staleInfo)
+	require.NoError(t, err)
+	require.False(t, stream)
+	require.Equal(t, int64(16), size)
+	require.Nil(t, prefix)
+}
