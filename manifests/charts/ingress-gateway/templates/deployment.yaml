@@ -132,6 +132,14 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if .Values.gateway.renewIntent.enabled }}
+            # OSEP-0009 renew-on-access (same Redis list as the server's [renew_intent.redis]).
+            - "--renew-intent-enabled=true"
+            - "--renew-intent-redis-dsn={{ .Values.gateway.renewIntent.redisDsn }}"
+            - "--renew-intent-queue-key={{ .Values.gateway.renewIntent.queueKey }}"
+            - "--renew-intent-queue-max-len={{ int .Values.gateway.renewIntent.queueMaxLen }}"
+            - "--renew-intent-min-interval={{ int .Values.gateway.renewIntent.minIntervalSeconds }}"
+            {{- end }}
             {{- if .Values.gateway.activity.enabled }}
             # OSEP-0024 activity tracking (same Redis as the server's [automation.idle_pause]).
             - "--activity-enabled=true"
