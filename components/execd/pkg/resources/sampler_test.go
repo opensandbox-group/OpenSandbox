@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,7 @@ func TestSamplerReadsPublishedSnapshotWhileNextRoundIsBlocked(t *testing.T) {
 	started := make(chan int32, 2)
 	releaseFirst := make(chan struct{})
 	var s sampler
-	done := s.start(ctx, func(ctx context.Context) Snapshot {
+	done := s.start(ctx, func(ctx context.Context, _ time.Duration) Snapshot {
 		round := calls.Add(1)
 		started <- round
 		if round == 1 {
@@ -101,7 +102,7 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan Snapshot)
 	ctx, cancel := context.WithCancel(t.Context())
-	done := s.start(ctx, func(ctx context.Context) Snapshot {
+	done := s.start(ctx, func(ctx context.Context, _ time.Duration) Snapshot {
 		select {
 		case started <- struct{}{}:
 		case <-ctx.Done():
@@ -168,7 +169,53 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	require.NoError(t, recovered.MemoryErr)
 	require.Equal(t, 50.0, recovered.CPUPercent)
 	require.Equal(t, int64(25), recovered.Memory.UsedBytes)
-	require.True(t, recovered.Timestamp.After(failed.Timestamp))
+	require.False(t, recovered.Timestamp.Before(failed.Timestamp))
+}
+
+func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "first"})
+	t.Cleanup(func() { binding.Apply(previous) })
+	next := &binding.RuntimeBinding{SandboxID: "next"}
+	synctest.Test(t, func(t *testing.T) {
+		var s sampler
+		windows := make(chan time.Duration, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := s.start(ctx, func(ctx context.Context, window time.Duration) Snapshot {
+			select {
+			case windows <- window:
+			case <-ctx.Done():
+				return Snapshot{}
+			}
+			timer := time.NewTimer(window)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return Snapshot{CPUCount: 99}
+			case <-timer.C:
+				return Snapshot{CPUCount: 2}
+			}
+		}, sampleInterval)
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		start := time.Now()
+		require.Equal(t, initialSampleInterval, awaitSampleEvent(t, windows))
+		require.NoError(t, s.waitForSnapshot(ctx))
+		require.Equal(t, initialSampleInterval, time.Since(start))
+		require.Equal(t, sampleInterval, awaitSampleEvent(t, windows))
+
+		binding.Apply(next)
+		start = time.Now()
+		require.NoError(t, s.waitForSnapshot(ctx))
+		require.Equal(t, initialSampleInterval, time.Since(start))
+		require.Equal(t, initialSampleInterval, awaitSampleEvent(t, windows))
+		snapshot, ok := s.latest()
+		require.True(t, ok)
+		require.Same(t, next, snapshot.Binding)
+		require.Equal(t, 2.0, snapshot.CPUCount)
+	})
 }
 
 func awaitSampleEvent[T any](t *testing.T, events <-chan T) T {

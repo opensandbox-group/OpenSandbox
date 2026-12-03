@@ -226,8 +226,11 @@ def smoke_gated():
 
 
 def smoke_legacy():
-    # Legacy fallback: ready once the template-driven startup completes.
+    # The default SDK checks /ping before its first metrics request.
     wait_ping()
+    read_metrics(LEGACY_TOKEN)
+
+    # Legacy fallback: ready once the template-driven startup completes.
     deadline = time.time() + 30
     while True:
         r = requests.get(f"{BASE_URL}/ready", timeout=5)

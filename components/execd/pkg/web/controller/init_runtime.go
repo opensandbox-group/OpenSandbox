@@ -147,10 +147,14 @@ func (m *RuntimeInitManager) MarkReady() {
 	if m == nil {
 		return
 	}
+	m.ready.Store(true)
+}
+
+func (m *RuntimeInitManager) markBindingReady() {
 	if m.cfg.WaitForResourceSnapshot != nil {
 		m.cfg.WaitForResourceSnapshot()
 	}
-	m.ready.Store(true)
+	m.MarkReady()
 }
 
 // Ready reports whether the apply sequence completed. The runtime-init gate
@@ -289,7 +293,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 			m.ready.Store(false)
 		}
 		m.applyBinding(req, tokenHash, hasToken)
-		m.MarkReady()
+		m.markBindingReady()
 		log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 		return warnings, "", http.StatusOK, nil
 	}
@@ -363,7 +367,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		warnings = append(warnings, "entrypointPolicy=keep: template entrypoint was not started")
 	}
 
-	m.MarkReady()
+	m.markBindingReady()
 	return warnings, "", http.StatusOK, nil
 }
 

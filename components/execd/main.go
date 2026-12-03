@@ -48,7 +48,7 @@ const (
 	// synchronous and may already consume its own bounded wait.
 	isolatedRunnerCloseRetryTimeout  = 5 * time.Second
 	isolatedRunnerCloseRetryInterval = 100 * time.Millisecond
-	resourceSnapshotStartupTimeout   = 4 * time.Second
+	resourceSnapshotStartupTimeout   = 250 * time.Millisecond
 	resourceSamplerShutdownTimeout   = 250 * time.Millisecond
 )
 
@@ -236,20 +236,21 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	oomWatchStop := telemetry.StartOOMWatch(context.Background())
 	defer oomWatchStop()
 
+	waitForResourceSnapshot := func() {
+		ctx, cancel := context.WithTimeout(sampleCtx, resourceSnapshotStartupTimeout)
+		defer cancel()
+		if err := resources.WaitForSnapshot(ctx); errors.Is(err, context.DeadlineExceeded) {
+			log.Warn("resources: initial snapshot unavailable at startup: %v", err)
+		}
+	}
 	initManager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{
-		Ctrl:              ctrl,
-		IsolatedResetter:  isolatedRunner,
-		LaunchEntrypoint:  entryLauncher(startInitEntrypoint),
-		EntrypointArgs:    flag.Args(),
-		TemplateLifecycle: lifecycleConfig,
-		InitialSandboxID:  os.Getenv("OPENSANDBOX_ID"),
-		WaitForResourceSnapshot: func() {
-			ctx, cancel := context.WithTimeout(sampleCtx, resourceSnapshotStartupTimeout)
-			defer cancel()
-			if err := resources.WaitForSnapshot(ctx); errors.Is(err, context.DeadlineExceeded) {
-				log.Warn("resources: initial snapshot unavailable before readiness: %v", err)
-			}
-		},
+		Ctrl:                    ctrl,
+		IsolatedResetter:        isolatedRunner,
+		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
+		EntrypointArgs:          flag.Args(),
+		TemplateLifecycle:       lifecycleConfig,
+		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
+		WaitForResourceSnapshot: waitForResourceSnapshot,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},
@@ -257,6 +258,10 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	defer initManager.StopPeriodic()
 
 	engine := web.NewRouter(flag.ServerAccessToken)
+	if !flag.RuntimeInit {
+		// The default SDK starts issuing business requests after /ping succeeds.
+		waitForResourceSnapshot()
+	}
 	if err := runHTTPServer(
 		engine,
 		startInitEntrypoint,

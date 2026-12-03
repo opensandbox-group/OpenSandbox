@@ -23,7 +23,10 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
 )
 
-const sampleInterval = time.Second
+const (
+	sampleInterval        = time.Second
+	initialSampleInterval = 20 * time.Millisecond
+)
 
 // Snapshot holds one completed CPU and memory sample and any per-resource errors.
 type Snapshot struct {
@@ -41,8 +44,11 @@ type Snapshot struct {
 
 type sampler struct {
 	published atomic.Pointer[Snapshot]
-	mu        sync.Mutex
-	updated   chan struct{}
+
+	mu            sync.Mutex
+	updated       chan struct{}
+	roundRevision *binding.Snapshot
+	cancelRound   context.CancelFunc
 }
 
 var defaultSampler sampler
@@ -51,8 +57,8 @@ var defaultSampler sampler
 // cgroup initialization. Cancel ctx and wait on the returned channel to stop it.
 func StartSampler(ctx context.Context) <-chan struct{} {
 	source := newBackend()
-	return defaultSampler.start(ctx, func(ctx context.Context) Snapshot {
-		cpuPercent, cpuErr := source.cpuPercent(ctx, sampleInterval)
+	return defaultSampler.start(ctx, func(ctx context.Context, window time.Duration) Snapshot {
+		cpuPercent, cpuErr := source.cpuPercent(ctx, window)
 		if ctx.Err() != nil {
 			return Snapshot{}
 		}
@@ -73,9 +79,9 @@ func Latest() (Snapshot, bool) {
 }
 
 func (s *sampler) latest() (Snapshot, bool) {
-	snapshot := s.published.Load()
 	revision := binding.CurrentSnapshot()
-	if snapshot == nil || !snapshot.Revision.SameAllocation(revision) {
+	snapshot := s.snapshotFor(revision)
+	if snapshot == nil {
 		return Snapshot{}, false
 	}
 	// Measurements survive a binding-only update within an allocation. Export
@@ -84,6 +90,14 @@ func (s *sampler) latest() (Snapshot, bool) {
 	latest.Binding = revision.Binding()
 	latest.Revision = revision
 	return latest, true
+}
+
+func (s *sampler) snapshotFor(revision *binding.Snapshot) *Snapshot {
+	snapshot := s.published.Load()
+	if snapshot == nil || !snapshot.Revision.SameAllocation(revision) {
+		return nil
+	}
+	return snapshot
 }
 
 // WaitForSnapshot waits for a completed sample for the active allocation.
@@ -95,9 +109,15 @@ func WaitForSnapshot(ctx context.Context) error {
 func (s *sampler) waitForSnapshot(ctx context.Context) error {
 	for {
 		s.mu.Lock()
-		if _, ok := s.latest(); ok {
+		revision := binding.CurrentSnapshot()
+		if s.snapshotFor(revision) != nil {
 			s.mu.Unlock()
 			return nil
+		}
+		// A new allocation needs a fresh baseline. Wake a sampler that is
+		// still waiting in the previous allocation's CPU window.
+		if s.cancelRound != nil && s.roundRevision != revision {
+			s.cancelRound()
 		}
 		if s.updated == nil {
 			s.updated = make(chan struct{})
@@ -122,26 +142,47 @@ func (s *sampler) publish(snapshot *Snapshot) {
 	}
 }
 
-func (s *sampler) start(ctx context.Context, sample func(context.Context) Snapshot, interval time.Duration) <-chan struct{} {
+func (s *sampler) start(ctx context.Context, sample func(context.Context, time.Duration) Snapshot, interval time.Duration) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for ctx.Err() == nil {
-			revision := binding.CurrentSnapshot()
-			snapshot := sample(ctx)
-			if ctx.Err() == nil && revision == binding.CurrentSnapshot() {
-				snapshot.Timestamp = time.Now()
-				snapshot.Revision = revision
-				s.publish(&snapshot)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
+			s.runRound(ctx, sample, interval)
 		}
 	}()
 	return done
+}
+
+func (s *sampler) runRound(ctx context.Context, sample func(context.Context, time.Duration) Snapshot, interval time.Duration) {
+	s.mu.Lock()
+	revision := binding.CurrentSnapshot()
+	roundCtx, cancel := context.WithCancel(ctx)
+	s.roundRevision, s.cancelRound = revision, cancel
+	s.mu.Unlock()
+	defer cancel()
+
+	first := s.snapshotFor(revision) == nil
+	window := interval
+	if first {
+		window = min(interval, initialSampleInterval)
+	}
+	started := time.Now()
+	snapshot := sample(roundCtx, window)
+	if roundCtx.Err() != nil || revision != binding.CurrentSnapshot() {
+		return
+	}
+	snapshot.Timestamp = time.Now()
+	snapshot.Revision = revision
+	s.publish(&snapshot)
+	if first {
+		return
+	}
+
+	// A failed CPU read can return before the measurement window elapses.
+	timer := time.NewTimer(interval - time.Since(started))
+	defer timer.Stop()
+	select {
+	case <-roundCtx.Done():
+	case <-timer.C:
+	}
 }
