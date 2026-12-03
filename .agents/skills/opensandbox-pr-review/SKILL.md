@@ -143,82 +143,115 @@ Extract from the output:
 
 Fetch GitHub's numeric `refs/pull/<N>/head` ref and the PR's actual `baseRefName` — never derive a fork URL from `<author>` (which breaks for upstream branches and org-owned forks) and never interpolate an unquoted `<head-branch>` name into shell commands (branch names are untrusted input and may contain shell metacharacters).
 
-- **In Remote Sandbox Mode**: first check whether `/workspace` already contains a pre-baked OpenSandbox git checkout (e.g. `/workspace/.git` or `/workspace/OpenSandbox/.git`, as baked in `dev-studio`). Reuse the existing repo so only an incremental `git fetch` is needed; only `git clone` into `/workspace` if no existing checkout is found. Fetch directly from `https://github.com/opensandbox-group/OpenSandbox.git` (works even if the baked checkout originated from a fork). If a full clone or a large `git fetch` may exceed 60s, run it in background with log redirection per Step 0:
+- **In Remote Sandbox Mode**: first resolve PR metadata and the host upstream remote (`$REMOTE`, falling back to `$UPSTREAM_URL`), then probe `/workspace` inside `$SBX_ID` to reuse a pre-baked OpenSandbox git checkout (`/workspace/.git` or `/workspace/OpenSandbox/.git`) and capture `REPO_DIR`, `BASE`, and `HEAD` in host shell variables:
 
 ```bash
-osb command run "$SBX_ID" -o raw -- bash -lc "
-  set -euo pipefail
-  PR_NUM='${PR_NUM}'
-  BASE_BRANCH='${BASE_BRANCH}'
-  EXPECTED_HEAD='${EXPECTED_HEAD}'
-  UPSTREAM_URL='https://github.com/opensandbox-group/OpenSandbox.git'
+PR_NUM=<number>
+UPSTREAM_URL="https://github.com/opensandbox-group/OpenSandbox.git"
+REMOTE=$(git remote -v | awk '/opensandbox-group\/OpenSandbox(\.git)?[[:space:]]+\(fetch\)/ {print $1; exit}')
+REMOTE="${REMOTE:-$UPSTREAM_URL}"
+BASE_BRANCH=$(gh pr view "$PR_NUM" --repo opensandbox-group/OpenSandbox --json baseRefName --jq .baseRefName)
+EXPECTED_HEAD=$(gh pr view "$PR_NUM" --repo opensandbox-group/OpenSandbox --json headRefOid --jq .headRefOid)
 
-  # Prefer existing checkout under /workspace (avoid re-cloning when pre-baked)
-  if [ -d /workspace/.git ]; then
-    REPO_DIR=/workspace
-  elif [ -d /workspace/OpenSandbox/.git ]; then
-    REPO_DIR=/workspace/OpenSandbox
-  else
-    REPO_DIR=/workspace/OpenSandbox
-    mkdir -p /workspace
-    git -c core.hooksPath=/dev/null clone --no-tags \"\$UPSTREAM_URL\" \"\$REPO_DIR\"
+# 1. Probe existing checkout under /workspace (fast, bounded)
+REPO_DIR=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc '
+  if [ -d /workspace/.git ]; then echo /workspace
+  elif [ -d /workspace/OpenSandbox/.git ]; then echo /workspace/OpenSandbox
+  else echo ""
   fi
-  echo \"REPO_DIR=\$REPO_DIR\"
+' | tr -d '\r\n')
 
-  git -C \"\$REPO_DIR\" -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- \"\$UPSTREAM_URL\" \
-    \"+refs/pull/\${PR_NUM}/head:refs/remotes/pr/\${PR_NUM}\" \
-    \"+refs/heads/\${BASE_BRANCH}:refs/remotes/pr-base/\${BASE_BRANCH}\"
+# 2. Fetch inside sandbox (bounded --timeout 60s for incremental fetch; --background + log file for full clone)
+FETCH_OK=0
+if [ -n "$REPO_DIR" ]; then
+  if osb command run "$SBX_ID" --timeout 60s -o raw -- bash -lc "
+    set -euo pipefail
+    git -C '${REPO_DIR}' -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- '${UPSTREAM_URL}' \
+      '+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}' \
+      '+refs/heads/${BASE_BRANCH}:refs/remotes/pr-base/${BASE_BRANCH}'
+  "; then
+    FETCH_OK=1
+  fi
+else
+  REPO_DIR="/workspace/OpenSandbox"
+  CLONE_LOG="/tmp/pr-${PR_NUM}-clone.log"
+  EXEC_ID=$(osb command run "$SBX_ID" --background -o json -- bash -lc "
+    set -euo pipefail
+    {
+      mkdir -p /workspace
+      git -c core.hooksPath=/dev/null clone --no-tags '${UPSTREAM_URL}' '${REPO_DIR}'
+      git -C '${REPO_DIR}' -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- '${UPSTREAM_URL}' \
+        '+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}' \
+        '+refs/heads/${BASE_BRANCH}:refs/remotes/pr-base/${BASE_BRANCH}'
+    } > '${CLONE_LOG}' 2>&1
+  " | jq -r '.execution_id')
+  # Poll osb command status (bounded, e.g. up to 5 min); if exit_code == 0 set FETCH_OK=1, else inspect $CLONE_LOG and fall back below
+fi
 
-  BASE=\$(git -C \"\$REPO_DIR\" merge-base \"refs/remotes/pr-base/\${BASE_BRANCH}\" \"refs/remotes/pr/\${PR_NUM}\")
-  HEAD=\$(git -C \"\$REPO_DIR\" rev-parse \"refs/remotes/pr/\${PR_NUM}\")
-  test \"\$HEAD\" = \"\$EXPECTED_HEAD\"
-  printf 'BASE=%s\nHEAD=%s\n' \"\$BASE\" \"\$HEAD\"
-  git -C \"\$REPO_DIR\" log --oneline \"\$BASE..\$HEAD\"
-  git -C \"\$REPO_DIR\" diff --stat \"\$BASE..\$HEAD\"
-"
+if [ "$FETCH_OK" = "1" ]; then
+  BASE=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc "git -C '${REPO_DIR}' merge-base 'refs/remotes/pr-base/${BASE_BRANCH}' 'refs/remotes/pr/${PR_NUM}'" | tr -d '\r\n')
+  HEAD=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc "git -C '${REPO_DIR}' rev-parse 'refs/remotes/pr/${PR_NUM}'" | tr -d '\r\n')
+  test "$HEAD" = "$EXPECTED_HEAD"
+fi
 ```
 
-  - **Network-restricted / air-gapped sandbox fallback**: not all sandboxes have outbound access to `github.com`. If `git fetch` inside `$SBX_ID` fails due to DNS/network errors, fall back to a minimal incremental `git bundle` from the host (read-only fetch on the host — which also feeds Step 4 local OCR — never touching the host working tree):
+  - **Network-restricted / air-gapped sandbox fallback** (when `FETCH_OK=0` due to DNS/network errors or timeout): run a read-only `git fetch` on the host using `$REMOTE` (never touching the host working tree — this also populates the host object store for Step 4 local OCR), build a minimal incremental `git bundle` (or full bundle if `/workspace` had no pre-baked repo), upload via `osb file upload`, and capture `BASE` / `HEAD` on the host:
 
 ```bash
-# On host: read-only fetch + minimal incremental bundle
-git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- "$REMOTE" \
-  "+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}" \
-  "+refs/heads/${BASE_BRANCH}:refs/remotes/${REMOTE}/${BASE_BRANCH}"
-BASE=$(git merge-base "refs/remotes/${REMOTE}/${BASE_BRANCH}" "refs/remotes/pr/${PR_NUM}")
-HEAD=$(git rev-parse "refs/remotes/pr/${PR_NUM}")
-test "$HEAD" = "$EXPECTED_HEAD"
+if [ "$FETCH_OK" != "1" ]; then
+  git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- "$REMOTE" \
+    "+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}" \
+    "+refs/heads/${BASE_BRANCH}:refs/remotes/pr-base/${BASE_BRANCH}"
+  BASE=$(git merge-base "refs/remotes/pr-base/${BASE_BRANCH}" "refs/remotes/pr/${PR_NUM}")
+  HEAD=$(git rev-parse "refs/remotes/pr/${PR_NUM}")
+  test "$HEAD" = "$EXPECTED_HEAD"
 
-SBX_HAS_BASE=$(osb command run "$SBX_ID" -o raw -- bash -lc "git -C '${REPO_DIR}' cat-file -e '${BASE}^{commit}' 2>/dev/null && echo yes || echo no" | tr -d '\r\n')
-BUNDLE="${TMPDIR:-/tmp}/pr-${PR_NUM}.bundle"
-rm -f "$BUNDLE"
-if [ "$SBX_HAS_BASE" = "yes" ]; then
-  git bundle create "$BUNDLE" "${BASE}..refs/remotes/pr/${PR_NUM}"
-else
-  SBX_HEAD=$(osb command run "$SBX_ID" -o raw -- bash -lc "git -C '${REPO_DIR}' rev-parse HEAD" | tr -d '\r\n')
-  git bundle create "$BUNDLE" "^${SBX_HEAD}" "refs/remotes/pr/${PR_NUM}" "refs/remotes/${REMOTE}/${BASE_BRANCH}"
+  BUNDLE="${TMPDIR:-/tmp}/pr-${PR_NUM}.bundle"
+  rm -f "$BUNDLE"
+  HAS_SBX_REPO=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc "[ -d '${REPO_DIR}/.git' ] && echo yes || echo no" | tr -d '\r\n')
+  if [ "$HAS_SBX_REPO" = "yes" ]; then
+    SBX_HAS_BASE=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc "git -C '${REPO_DIR}' cat-file -e '${BASE}^{commit}' 2>/dev/null && echo yes || echo no" | tr -d '\r\n')
+    if [ "$SBX_HAS_BASE" = "yes" ]; then
+      git bundle create "$BUNDLE" "${BASE}..refs/remotes/pr/${PR_NUM}"
+    else
+      SBX_HEAD=$(osb command run "$SBX_ID" --timeout 15s -o raw -- bash -lc "git -C '${REPO_DIR}' rev-parse HEAD" | tr -d '\r\n')
+      git bundle create "$BUNDLE" "^${SBX_HEAD}" "refs/remotes/pr/${PR_NUM}" "refs/remotes/pr-base/${BASE_BRANCH}"
+    fi
+    osb file upload "$SBX_ID" "$BUNDLE" "/tmp/pr-${PR_NUM}.bundle" -o json
+    osb command run "$SBX_ID" --timeout 60s -o raw -- bash -lc "
+      set -euo pipefail
+      git -C '${REPO_DIR}' -c core.hooksPath=/dev/null fetch --no-tags '/tmp/pr-${PR_NUM}.bundle' 'refs/remotes/pr/${PR_NUM}:refs/remotes/pr/${PR_NUM}'
+      test \"\$(git -C '${REPO_DIR}' rev-parse 'refs/remotes/pr/${PR_NUM}')\" = '${EXPECTED_HEAD}'
+    "
+  else
+    git bundle create "$BUNDLE" "refs/remotes/pr/${PR_NUM}" "refs/remotes/pr-base/${BASE_BRANCH}"
+    osb file upload "$SBX_ID" "$BUNDLE" "/tmp/pr-${PR_NUM}.bundle" -o json
+    osb command run "$SBX_ID" --timeout 60s -o raw -- bash -lc "
+      set -euo pipefail
+      mkdir -p '${REPO_DIR}' && git -C '${REPO_DIR}' init -q
+      git -C '${REPO_DIR}' -c core.hooksPath=/dev/null fetch --no-tags '/tmp/pr-${PR_NUM}.bundle' \
+        'refs/remotes/pr/${PR_NUM}:refs/remotes/pr/${PR_NUM}' \
+        'refs/remotes/pr-base/${BASE_BRANCH}:refs/remotes/pr-base/${BASE_BRANCH}'
+      test \"\$(git -C '${REPO_DIR}' rev-parse 'refs/remotes/pr/${PR_NUM}')\" = '${EXPECTED_HEAD}'
+    "
+  fi
+  rm -f "$BUNDLE"
 fi
-osb file upload "$SBX_ID" "$BUNDLE" "/tmp/pr-${PR_NUM}.bundle" -o json
-osb command run "$SBX_ID" -o raw -- bash -lc "
-  set -euo pipefail
-  git -C '${REPO_DIR}' -c core.hooksPath=/dev/null fetch --no-tags '/tmp/pr-${PR_NUM}.bundle' 'refs/remotes/pr/${PR_NUM}:refs/remotes/pr/${PR_NUM}'
-  test \"\$(git -C '${REPO_DIR}' rev-parse 'refs/remotes/pr/${PR_NUM}')\" = '${EXPECTED_HEAD}'
-"
-rm -f "$BUNDLE"
 ```
 
   When the sandbox is offline, also pass offline flags so package managers use the pre-warmed `/opt/cache/*` caches instead of stalling on network retries (e.g. `uv sync --frozen --offline` / `uv run --offline`, `pnpm install --offline --frozen-lockfile`, `GOPROXY=off`, `./gradlew --offline`).
 
-  Create the detached review and baseline worktrees from `\$REPO_DIR` inside `$SBX_ID` right away so Step 3 manual code reading and Step 5 test runs share the same isolated trees:
+  Inspect the log/diff and create the detached review and baseline worktrees inside `$SBX_ID` using the host-captured `REPO_DIR`, `BASE`, and `HEAD`:
 
 ```bash
-osb command run "$SBX_ID" -o raw -- bash -lc "
+osb command run "$SBX_ID" --timeout 60s -o raw -- bash -lc "
   set -euo pipefail
-  REPO_DIR='${REPO_DIR}'
-  TMP=\"/tmp/pr-${PR_NUM}\"
+  git -C '${REPO_DIR}' log --oneline '${BASE}..${HEAD}'
+  git -C '${REPO_DIR}' diff --stat '${BASE}..${HEAD}'
+  TMP='/tmp/pr-${PR_NUM}'
   rm -rf \"\$TMP\" && mkdir -p \"\$TMP\"
-  git -C \"\$REPO_DIR\" -c core.hooksPath=/dev/null worktree add --detach \"\$TMP/review\" '${HEAD}'
-  git -C \"\$REPO_DIR\" -c core.hooksPath=/dev/null worktree add --detach \"\$TMP/baseline\" '${BASE}'
+  git -C '${REPO_DIR}' -c core.hooksPath=/dev/null worktree add --detach \"\$TMP/review\" '${HEAD}'
+  git -C '${REPO_DIR}' -c core.hooksPath=/dev/null worktree add --detach \"\$TMP/baseline\" '${BASE}'
 "
 ```
 
@@ -262,7 +295,7 @@ Record `$BASE` and `$HEAD` (`<BASE>..<HEAD>`) — this resolved commit range fee
 
 ### Step 4: OCR tool review (always local on host)
 
-Run OCR **locally on the host** (even in Remote Sandbox Mode) over the Step 2 commit range (`$BASE` / `$HEAD`) using whichever interface is available in the current environment. In Remote Sandbox Mode, if `$BASE` or `$HEAD` is not yet in the host git object store, first run a read-only `git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- "$REMOTE" "+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}" "+refs/heads/${BASE_BRANCH}:refs/remotes/${REMOTE}/${BASE_BRANCH}"` on the host (never touching the host working tree).
+Run OCR **locally on the host** (even in Remote Sandbox Mode) over the Step 2 commit range (`$BASE` / `$HEAD`) using whichever interface is available in the current environment. In Remote Sandbox Mode, if `$BASE` or `$HEAD` is not yet in the host git object store, first run a read-only host fetch using the `$REMOTE` resolved in Step 2 (falling back to `https://github.com/opensandbox-group/OpenSandbox.git`, never touching the host working tree): `git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules -- "${REMOTE:-https://github.com/opensandbox-group/OpenSandbox.git}" "+refs/pull/${PR_NUM}/head:refs/remotes/pr/${PR_NUM}" "+refs/heads/${BASE_BRANCH}:refs/remotes/pr-base/${BASE_BRANCH}"`.
 
 1. **Runtime tool** (when `tools.ocr_review` is exposed inside `execute`):
 
