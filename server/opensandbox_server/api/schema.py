@@ -1325,7 +1325,7 @@ class CreateSandboxResponse(BaseModel):
         description="Timestamp when sandbox will auto-terminate. Null when manual cleanup is enabled.",
     )
     created_at: datetime = Field(...,  description="Sandbox creation timestamp")
-    entrypoint: Optional[List[str]] = Field(None, description="Entry process specification from creation request")
+    entrypoint: List[str] = Field(description="Sandbox entrypoint, or an empty list when the command is not reported")
 
     model_config = ConfigDict(
         alias_generator=to_camel,

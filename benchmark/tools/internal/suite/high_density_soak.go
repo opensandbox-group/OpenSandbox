@@ -386,6 +386,9 @@ func (s *HighDensitySoakSuite) Run(ctx context.Context, rc RunContext) (*report.
 			if recSec > maxRecoverySec {
 				maxRecoverySec = recSec
 			}
+			if hooks.WaitForPoolReplenished != nil {
+				_ = hooks.WaitForPoolReplenished(ctx)
+			}
 		}
 
 		densityFrontier = append(densityFrontier, row)
@@ -750,7 +753,7 @@ func (s *HighDensitySoakSuite) deleteAllBestEffort(client *scaleClient, sandboxe
 func (s *HighDensitySoakSuite) waitDrainAndRecovery(ctx context.Context, client *scaleClient, sampler SoakLoadSampler) error {
 	drainTimeout := s.drainTimeout
 	if drainTimeout <= 0 {
-		drainTimeout = 60 * time.Second
+		drainTimeout = 240 * time.Second
 	}
 	drainCtx, cancel := context.WithTimeout(ctx, drainTimeout)
 	defer cancel()

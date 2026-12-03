@@ -28,6 +28,11 @@ import (
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/activity"
 	"github.com/alibaba/opensandbox/ingress/pkg/renewintent"
@@ -42,6 +47,8 @@ const (
 	httpScheme          = "http"
 	outcomeRoutingError = "routing_error"
 )
+
+var ingressTracePropagator = propagation.TraceContext{}
 
 // Mode selects how the target sandbox is discovered from an incoming request.
 type Mode string
@@ -68,6 +75,8 @@ type Proxy struct {
 	fastPathHTTPTransport     http.RoundTripper
 	fastPathTransportOnce     sync.Once
 	websocketClient           *http.Client
+	fastPathWebSocketClient   *http.Client
+	fastPathWebSocketOnce     sync.Once
 	websocketMessageSizeLimit int64
 }
 
@@ -84,6 +93,12 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 	if transport, ok := httpTransport.(*http.Transport); ok {
 		enableFastPathDialTimeout(transport)
 	}
+	websocketClient := newObservedWebSocketHTTPClient(options.connectObserver)
+	if websocketClient != nil {
+		if transport, ok := websocketClient.Transport.(*http.Transport); ok {
+			enableFastPathDialTimeout(transport)
+		}
+	}
 	return &Proxy{
 		sandboxProvider:           sandboxProvider,
 		mode:                      mode,
@@ -94,7 +109,7 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		scope:                     scope,
 		fastSandboxNamespace:      options.fastSandboxNamespace,
 		httpTransport:             httpTransport,
-		websocketClient:           newObservedWebSocketHTTPClient(options.connectObserver),
+		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
 	}
 }
@@ -116,12 +131,32 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		proxyType = "websocket"
 	}
 
+	parentCtx := ingressTracePropagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	ctx, span := otel.Tracer(telemetry.TracerName).Start(
+		parentCtx,
+		r.Method,
+		oteltrace.WithSpanKind(oteltrace.SpanKindServer),
+		oteltrace.WithAttributes(
+			attribute.String("http.request.method", r.Method),
+			attribute.String("ingress.proxy_type", proxyType),
+		),
+	)
+	r = r.WithContext(ctx)
+
 	telemetry.RecordRequestDelta(proxyType, 1)
 	defer func() {
 		telemetry.RecordRequestDelta(proxyType, -1)
 		if r.Context().Err() != nil {
 			sw.outcome = "canceled"
 		}
+		span.SetAttributes(
+			attribute.Int("http.response.status_code", sw.statusCode),
+			attribute.String("ingress.outcome", sw.outcome),
+		)
+		if sw.statusCode >= http.StatusInternalServerError {
+			span.SetStatus(otelcodes.Error, http.StatusText(sw.statusCode))
+		}
+		span.End()
 		telemetry.RecordHTTPRequest(r.Method, sw.statusCode, proxyType, sw.outcome, float64(time.Since(start))/float64(time.Millisecond))
 	}()
 	defer func() {
@@ -177,6 +212,13 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	}
 
 	// Skipping renewal does not suppress activity.
+	if span := oteltrace.SpanFromContext(r.Context()); span.IsRecording() {
+		span.SetAttributes(
+			attribute.String("fast_sandbox.namespace", host.namespace),
+			attribute.String("fast_sandbox.sandbox_name", host.ingressKey),
+			attribute.Int("fast_sandbox.target_port", host.port),
+		)
+	}
 	if p.activity != nil && !IsSkipActivity(r.Header) {
 		p.activity.Record(host.namespace, host.ingressKey)
 	}
@@ -286,10 +328,17 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		}
 	}
 	transport := p.httpTransport
-	if target.RouteKind == sandbox.RouteKindFastSandbox && !p.isWebSocketRequest(r) {
+	websocketClient := p.websocketClient
+	if target.RouteKind == sandbox.RouteKindFastSandbox {
 		config := &fastPathDialConfig{timeout: fastPathDialTimeout, onError: errorObserver}
 		r = r.WithContext(withFastPathDialConfig(r.Context(), config))
-		if transport == nil {
+		if websocketClient == nil && p.isWebSocketRequest(r) {
+			p.fastPathWebSocketOnce.Do(func() {
+				p.fastPathWebSocketClient = &http.Client{Transport: cloneFastPathTransport(http.DefaultTransport)}
+			})
+			websocketClient = p.fastPathWebSocketClient
+		}
+		if transport == nil && !p.isWebSocketRequest(r) {
 			p.fastPathTransportOnce.Do(func() {
 				p.fastPathHTTPTransport = cloneFastPathTransport(http.DefaultTransport)
 			})
@@ -323,7 +372,7 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		})
 		websocketProxy.errorObserver = observeError
 		websocketProxy.outcomeObserver = recordOutcome
-		websocketProxy.httpClient = p.websocketClient
+		websocketProxy.httpClient = websocketClient
 		websocketProxy.messageSizeLimit = p.websocketMessageSizeLimit
 		websocketProxy.ServeHTTP(w, r)
 	} else {

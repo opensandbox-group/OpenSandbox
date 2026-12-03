@@ -16,11 +16,13 @@ package collector
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -382,6 +384,8 @@ type ScrapeTarget struct {
 	Namespace string
 	PodName   string
 	NodeName  string
+	Port      int
+	Path      string
 	URL       string
 }
 
@@ -461,6 +465,8 @@ func resolvePodScrapeTargets(pod *corev1.Pod) []ScrapeTarget {
 			Namespace: pod.Namespace,
 			PodName:   pod.Name,
 			NodeName:  pod.Spec.NodeName,
+			Port:      port,
+			Path:      path,
 			URL:       fmt.Sprintf("http://%s:%d%s", pod.Status.PodIP, port, path),
 		})
 	}
@@ -578,6 +584,90 @@ func (s *PrometheusScraper) ScrapeURL(ctx context.Context, rawURL string) (*Metr
 	return ParsePrometheusText(resp.Body)
 }
 
+// ScrapeTarget fetches metrics for tgt via direct pod HTTP first (fastest from inside
+// the cluster network), falling back to the Kubernetes API server pod proxy
+// (/api/v1/namespaces/<ns>/pods/http:<pod>:<port>/proxy<path>) when direct PodIP HTTP is
+// unreachable (e.g., out-of-cluster `env down` or NetworkPolicy isolation) — never
+// requiring `wget`/`curl` inside Fastlet or other target containers.
+func (s *PrometheusScraper) ScrapeTarget(ctx context.Context, tgt ScrapeTarget) (*MetricSet, error) {
+	var directErr error
+	if tgt.URL != "" {
+		ms, err := s.ScrapeURL(ctx, tgt.URL)
+		if err == nil {
+			return ms, nil
+		}
+		directErr = err
+	}
+
+	ms, proxyErr := s.scrapeViaPodProxy(ctx, tgt)
+	if proxyErr == nil {
+		return ms, nil
+	}
+	if directErr != nil {
+		return nil, directErr
+	}
+	return nil, proxyErr
+}
+
+func (s *PrometheusScraper) scrapeViaPodProxy(ctx context.Context, tgt ScrapeTarget) (*MetricSet, error) {
+	if s.clients == nil || tgt.Namespace == "" || tgt.PodName == "" {
+		return nil, fmt.Errorf("apiserver pod proxy unavailable for target %+v", tgt)
+	}
+	port, metricPath := resolveTargetPortPath(tgt)
+	if port <= 0 {
+		return nil, fmt.Errorf("cannot determine target port for pod proxy scrape of %s/%s", tgt.Namespace, tgt.PodName)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
+	defer cancel()
+
+	var (
+		raw []byte
+		err error
+	)
+	if s.clients.PodProxyGet != nil {
+		raw, err = s.clients.PodProxyGet(reqCtx, tgt.Namespace, tgt.PodName, port, metricPath)
+	} else if s.clients.Clientset != nil {
+		rw := s.clients.Clientset.CoreV1().Pods(tgt.Namespace).ProxyGet(
+			"http", tgt.PodName, strconv.Itoa(port), metricPath, nil,
+		)
+		if rw == nil {
+			return nil, fmt.Errorf("apiserver pod proxy not supported by clientset")
+		}
+		raw, err = rw.DoRaw(reqCtx)
+	} else {
+		return nil, fmt.Errorf("kubernetes clientset not configured for pod proxy")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pod proxy GET %s/%s:%d%s: %w", tgt.Namespace, tgt.PodName, port, metricPath, err)
+	}
+	return ParsePrometheusText(bytes.NewReader(raw))
+}
+
+func resolveTargetPortPath(tgt ScrapeTarget) (int, string) {
+	port := tgt.Port
+	metricPath := tgt.Path
+	if (port <= 0 || metricPath == "") && tgt.URL != "" {
+		if u, err := url.Parse(tgt.URL); err == nil {
+			if port <= 0 {
+				if p, pErr := strconv.Atoi(u.Port()); pErr == nil && p > 0 {
+					port = p
+				}
+			}
+			if metricPath == "" {
+				metricPath = u.Path
+			}
+		}
+	}
+	if metricPath == "" {
+		metricPath = "/metrics"
+	}
+	if !strings.HasPrefix(metricPath, "/") {
+		metricPath = "/" + metricPath
+	}
+	return port, metricPath
+}
+
 // Snapshot discovers all target pods and scrapes their /metrics endpoints with graceful degradation.
 func (s *PrometheusScraper) Snapshot(ctx context.Context) (*PromSnapshot, error) {
 	targets, warnings := s.DiscoverTargets(ctx)
@@ -614,7 +704,7 @@ func (s *PrometheusScraper) ScrapeTargets(ctx context.Context, targets []ScrapeT
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			ms, err := s.ScrapeURL(ctx, tgt.URL)
+			ms, err := s.ScrapeTarget(ctx, tgt)
 			results[idx] = scrapeResult{target: tgt, ms: ms, err: err}
 		}(i, t)
 	}

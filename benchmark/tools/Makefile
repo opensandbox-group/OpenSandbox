@@ -10,7 +10,7 @@ LDFLAGS := -s -w \
 	-X github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/version.GitCommit=$(GIT_COMMIT) \
 	-X github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/version.BuildTime=$(BUILD_TIME)
 
-.PHONY: build build-linux test tidy clean
+.PHONY: build build-linux vet tidy clean
 
 build:
 	@mkdir -p $(BIN_DIR)
@@ -20,8 +20,9 @@ build-linux:
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(LINUX_ARCH) go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY)-linux-$(LINUX_ARCH) ./cmd/opensandbox-bench
 
-test:
-	go test -v ./...
+# No `test` target: benchmark/ is verified by real-cluster runs, not unit tests (../AGENTS.md).
+vet:
+	go vet ./...
 
 tidy:
 	go mod tidy

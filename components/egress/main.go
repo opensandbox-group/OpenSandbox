@@ -51,10 +51,8 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	if strings.TrimSpace(os.Getenv(constants.EnvEgressProfile)) != constants.ProfileFastSandbox {
-		if _, err := droptelemetry.Parse(os.Getenv); err != nil {
-			log.Fatalf("drop telemetry configuration: %v", err)
-		}
+	if _, err := droptelemetry.Parse(os.Getenv); err != nil {
+		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	ctx = withLogger(ctx)
 	defer log.Logger.Sync()
@@ -100,7 +98,7 @@ func main() {
 	// Sandbox Actions Handler protocol. Sidecar stays the default; the two
 	// profiles are mutually exclusive deployment forms.
 	if profile == constants.ProfileFastSandbox {
-		runFastSandboxProfile(ctx, upstreamSpec)
+		runFastSandboxProfile(ctx, upstreamSpec, fsbMode)
 		return
 	}
 
@@ -162,7 +160,7 @@ func main() {
 	var dropRuntime *droptelemetry.Runtime
 	if constants.ModeUsesNft(mode) {
 		var closeDrop func()
-		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe)
+		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil)
 		if err != nil {
 			log.Fatalf("drop telemetry configuration: %v", err)
 		}
@@ -267,8 +265,13 @@ func validateRevisionRuntimeStartup(profile string) error {
 	return err
 }
 
-func revisionRuntimeStartup(profile string) (fastSandboxInterceptionMode, error) {
-	mode, err := resolveFastSandboxInterceptionMode(profile)
+func revisionRuntimeStartup(profile string) (mode fastSandboxInterceptionMode, err error) {
+	defer func() {
+		if err != nil && profile == constants.ProfileFastSandbox {
+			err = fmt.Errorf("%w; correct the configuration or set %s=all and remove both legacy experimental gates", err, constants.EnvFSBInterceptionMode)
+		}
+	}()
+	mode, err = resolveFastSandboxInterceptionMode(profile)
 	if err != nil {
 		return mode, err
 	}

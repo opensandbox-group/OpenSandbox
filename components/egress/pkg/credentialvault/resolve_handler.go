@@ -82,20 +82,101 @@ type ResolveHandler struct {
 	timeout   time.Duration
 	semaphore chan struct{}
 
+	sandboxLimit int
+	sandboxMu    sync.Mutex
+	sandboxSlots map[string]*sandboxResolveSlots
+
 	mu      sync.Mutex
 	clients map[string]ResolverClient
 }
 
+type sandboxResolveSlots struct {
+	semaphore chan struct{}
+	refs      int // both waiters and holders keep this entry alive
+}
+
 // NewResolveHandler builds the resolve endpoint around one access derivation.
 func NewResolveHandler(access ResolveAccessFunc) *ResolveHandler {
-	return &ResolveHandler{
+	return newResolveHandler(access, false)
+}
+
+// NewFastSandboxResolveHandler builds the shared endpoint with an optional per-sandbox limit.
+func NewFastSandboxResolveHandler(access ResolveAccessFunc) *ResolveHandler {
+	return newResolveHandler(access, true)
+}
+
+func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandler {
+	globalLimit := ResolverMaxConcurrencyFromEnv()
+	h := &ResolveHandler{
 		access:    access,
 		newClient: NewResolverClientFromEnv,
 		audit:     defaultResolveAudit,
 		timeout:   ResolverTimeoutFromEnv(),
-		semaphore: make(chan struct{}, ResolverMaxConcurrencyFromEnv()),
+		semaphore: make(chan struct{}, globalLimit),
 		clients:   make(map[string]ResolverClient),
 	}
+	if fastSandbox {
+		h.sandboxLimit = constants.EnvIntRange(constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox, 0, 1, globalLimit-1)
+		if h.sandboxLimit > 0 {
+			h.sandboxSlots = make(map[string]*sandboxResolveSlots)
+		}
+	}
+	return h
+}
+
+// acquireResolve returns a release function when admitted, or nil on cancellation.
+func (h *ResolveHandler) acquireResolve(ctx context.Context, sandboxID string) func() {
+	var releaseSandbox func()
+	if h.sandboxLimit > 0 {
+		h.sandboxMu.Lock()
+		slots := h.sandboxSlots[sandboxID]
+		if slots == nil {
+			slots = &sandboxResolveSlots{semaphore: make(chan struct{}, h.sandboxLimit)}
+			h.sandboxSlots[sandboxID] = slots
+		}
+		slots.refs++
+		h.sandboxMu.Unlock()
+
+		unref := func() {
+			h.sandboxMu.Lock()
+			defer h.sandboxMu.Unlock()
+			slots.refs--
+			if slots.refs == 0 {
+				delete(h.sandboxSlots, sandboxID)
+			}
+		}
+		select {
+		case slots.semaphore <- struct{}{}:
+			releaseSandbox = func() {
+				<-slots.semaphore
+				unref()
+			}
+		case <-ctx.Done():
+			unref()
+			return nil
+		}
+	}
+
+	// A send can win the select even when the context is already canceled.
+	if ctx.Err() == nil {
+		select {
+		case h.semaphore <- struct{}{}:
+			if ctx.Err() == nil {
+				return func() {
+					<-h.semaphore
+					if releaseSandbox != nil {
+						releaseSandbox()
+					}
+				}
+			}
+			<-h.semaphore
+		case <-ctx.Done():
+		}
+	}
+	if releaseSandbox != nil {
+		releaseSandbox()
+	}
+	return nil
 }
 
 // ResolveAuditEvent is the R10 audit record: names, decision and target host
@@ -205,14 +286,13 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
 	defer cancelResolve()
-	select {
-	case h.semaphore <- struct{}{}:
-		defer func() { <-h.semaphore }()
-	case <-resolveCtx.Done():
+	release := h.acquireResolve(resolveCtx, access.SandboxID)
+	if release == nil {
 		outcome = telemetry.ResolutionOutcomeTimeout
 		writeResolveError(w, http.StatusGatewayTimeout, "resolver timeout")
 		return
 	}
+	defer release()
 	decision, err := client.Resolve(resolveCtx, ResolveInput{
 		Subject:     access.SandboxID,
 		Credential:  capture.Credential,
@@ -339,10 +419,8 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		go func(idx int, capItem ResolveCapture, bindingName string, client ResolverClient) {
 			defer wg.Done()
 			itemStart := time.Now()
-			select {
-			case h.semaphore <- struct{}{}:
-				defer func() { <-h.semaphore }()
-			case <-resolveCtx.Done():
+			release := h.acquireResolve(resolveCtx, access.SandboxID)
+			if release == nil {
 				durations[idx] = time.Since(itemStart)
 				results[idx] = groupItemResult{
 					status:   http.StatusGatewayTimeout,
@@ -351,6 +429,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 				}
 				return
 			}
+			defer release()
 			decision, resolveErr := client.Resolve(resolveCtx, ResolveInput{
 				Subject:     access.SandboxID,
 				Credential:  capItem.Credential,

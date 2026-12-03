@@ -21,6 +21,7 @@ import (
 	"net/url"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type httpProxy struct {
@@ -47,6 +48,7 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy 
 		req.Header.Del(SandboxIngress)
 		req.Header.Del(AccessRenew)
 		req.Header.Del(SkipActivity)
+		ingressTracePropagator.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		for _, observe := range hp.responseObservers {

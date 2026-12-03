@@ -1,6 +1,6 @@
 # ingress-gateway
 
-![Version: 1.3.0-rc.4](https://img.shields.io/badge/Version-1.3.0--rc.4-informational?style=flat-square) ![AppVersion: 1.3.0-rc.4](https://img.shields.io/badge/AppVersion-1.3.0--rc.4-informational?style=flat-square)
+![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-informational?style=flat-square) ![AppVersion: 1.3.0](https://img.shields.io/badge/AppVersion-1.3.0-informational?style=flat-square)
 
 Helm chart for deploying the OpenSandbox ingress gateway (components/ingress)
 
@@ -33,7 +33,7 @@ Kubernetes: `>=1.22.0-0`
 | gateway.affinity | object | `{}` | Affinity for the gateway pod. |
 | gateway.containerSecurityContext | object | `{}` | Container-level security context for the gateway container. |
 | gateway.dataplaneNamespace | string | `"opensandbox"` | Namespace where the gateway dataplane workloads run. |
-| gateway.env | list | `[]` | Additional environment variables for the gateway container (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics). |
+| gateway.env | list | `[]` | Additional environment variables for the gateway container (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics and traces; set OTEL_TRACES_EXPORTER=none for metrics-only, OTEL_TRACES_SAMPLER for ratio sampling, and OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative when exporting to Prometheus / OTel Collector prometheusexporter). |
 | gateway.fastSandboxNamespace | string | `""` | Restricts Fast Sandbox to one namespace and enables unsigned wildcard routing. Empty requires signed scopes; unsigned access needs external protection. |
 | gateway.fastpathAuth.caConfigMap | string | `""` | Public serving CA ConfigMap (ca.crt). Empty uses system trust roots. |
 | gateway.fastpathAuth.enabled | bool | `false` | Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS). |

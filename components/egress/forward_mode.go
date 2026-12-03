@@ -136,7 +136,7 @@ func forwardTelemetryEndpoint() (*nftables.UpstreamProxyEndpoint, string) {
 			log.Warnf("forward mode: configured OTLP endpoint is not a valid URL; skipping telemetry nft allow")
 			return nil, ""
 		}
-		host, portStr, ok = inttelemetry.OTLPEndpointFallbackHostPort()
+		host, portStr, ok = inttelemetry.OTLPEndpointNodeFallbackHostPort()
 	}
 	if !ok {
 		return nil, ""
@@ -293,7 +293,7 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode) {
 	}
 
 	ep, gatewayIsLiteral := buildForwardEndpoint(fm.gateway.Host, fm.gateway.Port, constants.ForwarderMarkValue, hostsPath)
-	dropRuntime, closeDrop, err := startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe)
+	dropRuntime, closeDrop, err := startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil)
 	if err != nil {
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}

@@ -25,7 +25,7 @@ Execd, egress, ingress, and node-agent share the OTLP metrics exporter in `compo
 - `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` takes precedence over `OTEL_EXPORTER_OTLP_PROTOCOL`. Supported values are `http/protobuf` (the default) and `grpc`, case-insensitively. Unknown or unsupported values, including `http/json`, produce a warning and use the default HTTP/protobuf transport.
 - `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` takes precedence over `OTEL_EXPORTER_OTLP_ENDPOINT`. Use a URL for either transport. Explicit ports are preserved; selecting gRPC does not rewrite an endpoint's port to 4317. Without an explicit port, the Go gRPC client uses port 443, including for plaintext URLs; specify `:4317` for a typical plaintext gRPC Collector.
 - The endpoint's `http` or `https` scheme selects plaintext or TLS, respectively; it does not select the export protocol. For example, `grpc` with `http://collector:4317` uses plaintext gRPC, while `grpc` with `https://collector:443` uses gRPC over TLS. TLS certificates, headers, compression, and timeouts use the selected upstream exporter's standard OTEL environment variables.
-- Node-IP fallback: when neither endpoint is set, execd, egress, and ingress use `HOST_IP`, or the node IP read from `/etc/hostinfo`, on port 4318 for HTTP/protobuf or 4317 for gRPC. This fallback is plaintext for both protocols. If no node IP resolves, metrics are not exported. Components that set `DisableEndpointFallback` in their shared telemetry configuration (node-agent) skip this fallback. Consequently, clearing the endpoint variables alone does not always disable metrics.
+- Endpoint fallback: when neither endpoint variable is set, execd and ingress try `HOST_IP`, then the node IP read from `/etc/hostinfo`, and finally `sandbox.host.local` (only when `sandbox.host.local` resolves via DNS and accepts a TCP connection within 1 second), on port 4318 for HTTP/protobuf or 4317 for gRPC. Egress uses the node-IP fallback (`HOST_IP`, then `/etc/hostinfo`) only (`DisableDNSFallback: true`), because the egress DNS proxy itself serves `sandbox.host.local` locally from `HOST_IP` (returning `NXDOMAIN` when `HOST_IP` is unset). All fallbacks are plaintext for both protocols. If no fallback resolves or `sandbox.host.local` is unreachable, metrics stay disabled (no-op). Components that set `DisableEndpointFallback` in their shared telemetry configuration (node-agent) skip all fallbacks. Consequently, clearing the endpoint variables alone does not always disable metrics.
 
 For a gRPC-only Collector, set these variables in the component process environment:
 
@@ -34,7 +34,7 @@ export OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector.observability:4317
 ```
 
-Protocol selection applies to metrics from these Go components. It does not enable OTLP trace or log export.
+Protocol selection applies to metrics from these Go components, and also to traces for components that opt in to trace export (currently `egress` in the `fast-sandbox` profile and `ingress`, via `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`; traces never use node-IP or DNS fallback). Because traces share `OTEL_EXPORTER_OTLP_ENDPOINT` and default to `ParentBased(AlwaysOn)` sampling, metrics-only deployments that set `OTEL_EXPORTER_OTLP_ENDPOINT` should either set `OTEL_TRACES_EXPORTER=none` or configure ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`. It does not enable OTLP log export.
 
 ### Disabling metrics
 
@@ -61,7 +61,7 @@ Set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` to select the exporter's
 
 Values are case-insensitive. An invalid nonempty value uses the upstream exporter's cumulative default and produces its configuration warning. Gauges remain instantaneous measurements.
 
-Prometheus-style backends expect cumulative counters and histograms. Either set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the component environment, or configure the Collector's `deltatocumulative` processor when ingesting delta metrics. Choose the setting before component startup; these environment variables are not hot-reloaded.
+Prometheus-style backends (including OTel Collector `prometheusexporter`) expect cumulative counters and histograms — otherwise intermittent traffic gaps across export intervals can produce `Misaligned starting timestamps` warnings and reset accumulated counter series. Either set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the component environment, or configure the Collector's `deltatocumulative` processor when ingesting delta metrics. Choose the setting before component startup; these environment variables are not hot-reloaded.
 
 ## Lifecycle server
 
@@ -71,10 +71,12 @@ Configuration keys under `[otel]` (see the [server configuration reference](http
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable OTLP metrics export. |
-| `endpoint` | string \| omitted | `null` | OTLP HTTP metrics endpoint. When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. |
-| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute. |
-| `export_interval_millis` | integer | `60000` | Periodic export interval (≥ 1000). |
+| `enabled` | boolean | `false` | Master switch for OTLP metrics and traces export. |
+| `endpoint` | string \| omitted | `null` | Shared OTLP HTTP collector endpoint (e.g. `http://otel-collector:4318`; `/v1/metrics` and `/v1/traces` are appended automatically, and a `/v1/metrics` URL also derives `/v1/traces`). When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. |
+| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute (`OTEL_SERVICE_NAME` overrides it for traces when set). |
+| `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
+
+For distributed tracing, the server extracts inbound W3C `traceparent`/`tracestate` headers (or starts a new root SERVER span when absent, skipping `/health` and `/version`), attaches `X-Request-ID` independently as `opensandbox.request_id`, applies conditional sampling to high-frequency status polling routes (`GET (/v1)?/sandboxes/{sandbox_id}` and `GET (/v1)?/snapshots/{snapshot_id}` export only when slow `>= 500ms`, non-2xx, failing, or caller-sampled), and injects lowercase W3C metadata on outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) as well as background `idle_pause.pause` and `renew_intent.renew` operations. Even when trace export is disabled, inbound `traceparent`/`tracestate` headers pass through transparently to FastPath. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
 
 Exported metrics:
 
@@ -266,6 +268,10 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 
 The drop instruments are registered with egress metrics initialization. When metrics export is enabled, `egress.drop_telemetry.sampler_up` reports `0` with `cause=disabled` even when [kernel drop telemetry](/guides/egress-drop-telemetry) is off; the counters export observations only when drops or samples are recorded. All three retain the shared `sandbox_id` and configured extra metric attributes. Unknown reasons or causes become `unknown`; sampler causes are `bind`, `ruleset`, `receive`, `disabled`, or empty when healthy. A successful sample clears a transient receive failure.
 
+### Fast Sandbox Action Handler tracing
+
+In the `fast-sandbox` profile, egress opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`; sidecar profiles remain metrics-only) and extracts W3C `traceparent`/`tracestate` injected by Fastlet's `action.handler.{relay,invoke}` client spans. Each Action Handler dispatch (`/_fastlet/v{1,2}/actions`), policy relay (`/policy/{uid}`, `/_fastlet/v2/relay/policy/{uid}`), and vault relay (`/vault/{uid}`, `/vault-state/{uid}`, `/_fastlet/v2/relay/vault/{uid}`, `/_fastlet/v2/relay/vault-state/{uid}`) records an HTTP SERVER span with `http.request.method`, `http.route`, `http.response.status_code`, and `fast_sandbox.sandbox_uid` (from `X-Sandbox-Uid` or the path segment), while skipping `/healthz` and untraced status probes.
+
 ### Experimental TLS admission decisions
 
 `egress.mitm.tls.connections_total` is emitted only by the experimental credential-bound sidecar runtime. `mode` is always `credential-bound`; no new configuration or public interception mode is enabled. The existing request-weighted shadow metric remains separate.
@@ -340,9 +346,9 @@ A `static_apply` failure happens during startup, where the sidecar logs and exit
 
 ### Automatic egress allow rule
 
-When an OTLP destination is configured — the endpoint env vars, or the exporter fallback node IP (`HOST_IP` / `/etc/hostinfo`) when both are unset — egress automatically injects an always-allow egress rule for that host (domain or IP, any port), so telemetry export works under the default deny-all policy without manually managing allowlist rules. This also covers the sidecar's own metric export, which shares the sandbox network namespace and would otherwise be blocked by its own egress chain.
+When an OTLP destination is configured — the endpoint env vars, or the node-IP fallback (`HOST_IP` / `/etc/hostinfo`) when both are unset — egress automatically injects an always-allow egress rule for that host (domain or IP, any port), so telemetry export works under the default deny-all policy without manually managing allowlist rules. This also covers the sidecar's own metric export, which shares the sandbox network namespace and would otherwise be blocked by its own egress chain.
 
-- Precedence: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` wins over `OTEL_EXPORTER_OTLP_ENDPOINT`; the fallback node IP applies only when neither is set. A set-but-invalid endpoint never falls back (the exporter does not either), so no rule is injected in that case.
+- Precedence: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` wins over `OTEL_EXPORTER_OTLP_ENDPOINT`; the node-IP fallback (`HOST_IP` → `/etc/hostinfo`) applies only when neither is set. Specifically when `HOST_IP` (not `/etc/hostinfo`) provides the fallback, egress also allows `sandbox.host.local` and resolves it locally in the egress DNS proxy to `HOST_IP` (returning `NXDOMAIN` when `HOST_IP` is unset) so sandbox processes without `HOST_IP` (such as `execd`) can reach the host collector. A set-but-invalid endpoint never falls back (the exporter does not either), so no rule is injected in that case.
 - Use an endpoint URL for either protocol, such as `https://collector.example:4318/v1/metrics` for HTTP/protobuf or `http://collector.example:4317` for gRPC. Bare `host:port` or `host` values cannot produce an automatic allow rule; a trailing root dot on FQDNs is trimmed to match DNS policy normalization.
 - The rule lives in the always-allow layer: it survives user `POST`/`PATCH`/`DELETE` policy updates and always-rule file reloads. Operators can still block the target with `deny.always`, which takes precedence.
 - Rules are host-scoped (any port), matching the egress rule model; ports are not enforced per rule.
@@ -381,6 +387,8 @@ Egress structured logs are emitted by zap (typically to stdout). OTLP log export
 ## Ingress gateway
 
 Meter: `opensandbox/ingress` · Service name: `opensandbox-ingress-<version>`.
+
+For distributed tracing, `ingress` opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`), extracts inbound W3C `traceparent`/`tracestate` headers into an HTTP SERVER span (`{method}`, carrying `fast_sandbox.sandbox_name`), propagates lowercase W3C metadata on outgoing FastPath gRPC calls (`ResolveEndpoint`, `GetSandbox`, `ResumeSandbox` — including wake-on-access `ingress.wake.flight` background restores while detaching caller cancellation), and injects `traceparent`/`tracestate` into upstream HTTP/WebSocket proxy requests toward `fast-sandbox-proxy`. For WebSocket upgrades, the ingress SERVER span stays open for the lifetime of the session and is exported when the connection closes. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
 
 ### HTTP requests & routing
 

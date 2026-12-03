@@ -149,6 +149,8 @@ paths:
         → relay PUT carrying the read revision) — a concurrent writer wins
         and the stale merge is a 409. Other backends proxy the sandbox-side
         egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -179,6 +181,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -194,6 +204,8 @@ paths:
         entries. Matching is by exact target string; unknown targets are
         silently ignored (idempotent). The current defaultAction is
         preserved. Other backends proxy the sandbox-side egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -224,6 +236,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -311,6 +331,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -390,6 +412,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -425,6 +449,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -465,6 +491,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -500,6 +528,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -541,6 +571,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -1464,6 +1496,22 @@ components:
         1. HTTP Header: OPEN-SANDBOX-API-KEY: your-api-key
         2. Environment variable: OPEN_SANDBOX_API_KEY (for SDK clients)
   parameters:
+    DropEstablished:
+      name: dropEstablished
+      in: query
+      required: false
+      description: |
+        When true, established and related flows to destinations that this
+        change removes from the policy are dropped instead of being allowed to
+        continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+        /policy` endpoint and supported only by `dns+nft` enforcement; see
+        `egress-api.yaml` for teardown semantics. Configurations that cannot
+        honor it return `501` without changing the policy: `dns`-only
+        enforcement, the experimental revision runtime, and an upstream proxy
+        combined with transparent MITM. Fsb sandboxes do not support it and
+        ignore the parameter. Omitted means `false`.
+      schema:
+        type: boolean
     SandboxId:
       name: sandboxId
       in: path
@@ -1953,6 +2001,14 @@ components:
             the pod and carries the kubelet's pull error. The state stays `Pending` because a
             failed pull can recover, so this is a progress report, not a failure; it clears
             once the image is pulled.
+
+            When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+            `PodFailed` condition reason, passed through unchanged. Examples include
+            `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+            Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
+            sandbox has been running. If no active `PodFailed` condition provides a reason,
+            the API reports `FAILED`. Detect failures with `state == "Failed"` rather than
+            matching a specific reason.
 
         message:
           type: string
@@ -2626,6 +2682,13 @@ components:
           description: Optional context returned by the sidecar.
         policy:
           $ref: '#/components/schemas/NetworkPolicy'
+        droppedEstablished:
+          type: integer
+          minimum: 0
+          description: |
+            Present when the request set `dropEstablished=true` on a sidecar
+            backend. Best-effort count of TCP conntrack flows whose original
+            destination the new policy no longer allows.
       additionalProperties: false
     NetworkPolicy:
       type: object

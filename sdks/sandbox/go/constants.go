@@ -32,7 +32,7 @@ const (
 	DefaultCodeInterpreterTimeoutSeconds = 900
 
 	// Version is the SDK version reported in the User-Agent header.
-	Version = "1.2.1"
+	Version = "1.3.0"
 
 	// APIVersion is the lifecycle API version prefix.
 	APIVersion = "v1"

@@ -30,6 +30,7 @@ from pydantic import SecretStr
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.api import lifecycle
 from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
@@ -1073,12 +1074,10 @@ spec:
         provider.create_workload.assert_not_called()
         provider.delete_workload.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
-        self, k8s_service, mock_workload
+    def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
+        self, k8s_service, mock_workload, client, auth_headers, monkeypatch
     ):
         """A custom WorkloadProvider (e.g. SandboxSet-backed) validates its own pool CRD without querying OpenSandbox Pool."""
-        from opensandbox_server.api.schema import CreateSandboxRequest
         from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 
         class _SandboxSetProvider(WorkloadProvider):
@@ -1141,11 +1140,16 @@ spec:
             "metadata": {"name": "kruise-set-1"}
         }
 
-        response = await k8s_service.create_sandbox(
-            CreateSandboxRequest(extensions={"poolRef": "kruise-set-1"})
+        monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+        response = client.post(
+            "/v1/sandboxes", json={"extensions": {"poolRef": "kruise-set-1"}}, headers=auth_headers
         )
 
-        assert response.status.state == "Running"
+        assert response.status_code == 202, response.text
+        body = response.json()
+        assert body["id"]
+        assert body["status"]["state"] == "Running"
+        assert body["entrypoint"] == []
         assert provider.validated_pools == [(k8s_service.namespace, "kruise-set-1")]
         k8s_service.k8s_client.get_custom_object.assert_called_once_with(
             group="agents.kruise.io",
@@ -1998,6 +2002,48 @@ class TestKubernetesSandboxServiceRenew:
         )
 
 class TestGetSandbox:
+
+    @pytest.mark.parametrize(
+        ("pod_condition_status", "pod_reason", "expected_reason"),
+        [
+            ("True", "PodDisrupted", "PodDisrupted"),
+            ("True", "ContainerFailed", "ContainerFailed"),
+            ("True", None, "FAILED"),
+            ("False", "PodDisrupted", "FAILED"),
+        ],
+    )
+    def test_lifecycle_reports_pod_failure_reason(
+        self, client, auth_headers, monkeypatch, k8s_service, mock_workload,
+        pod_condition_status, pod_reason, expected_reason,
+    ):
+        pod_message = "Pod sandbox-0 container main exited with code 137 (Error); pod reason=Evicted"
+        if pod_reason == "PodDisrupted":
+            pod_message += "; disruption=TerminationByKubelet"
+        pod_condition = {"type": "PodFailed", "status": pod_condition_status, "message": pod_message}
+        if pod_reason is not None:
+            pod_condition["reason"] = pod_reason
+        mock_workload["status"] = {
+            "phase": "Failed",
+            "conditions": [
+                {"type": "ResumeFailed", "status": "True", "reason": "PodStartFailed", "message": "Resume failed"},
+                pod_condition,
+            ],
+        }
+        k8s_service.workload_provider = BatchSandboxProvider(k8s_service.k8s_client)
+        k8s_service.k8s_client.get_custom_object.return_value = mock_workload
+        k8s_service.k8s_client.list_custom_objects.return_value = [mock_workload]
+        monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+
+        response = client.get("/v1/sandboxes/test-sandbox-123", headers=auth_headers)
+        assert response.status_code == 200
+        sandbox_status = response.json()["status"]
+        assert sandbox_status["state"] == "Failed"
+        assert sandbox_status["reason"] == expected_reason
+        assert sandbox_status["message"] == (pod_message if pod_condition_status == "True" else "Resume failed")
+
+        response = client.get("/v1/sandboxes", headers=auth_headers)
+        assert response.status_code == 200
+        assert response.json()["items"][0]["status"] == sandbox_status
     
     def test_get_existing_sandbox_succeeds(self, k8s_service, mock_workload):
         mock_workload["spec"] = {
