@@ -51,17 +51,37 @@ type RuntimeBinding struct {
 	TelemetryAttrs map[string]string
 }
 
-var current atomic.Pointer[RuntimeBinding]
+// Snapshot identifies one publication of a runtime binding, including a
+// rollback that restores a previously used binding.
+type Snapshot struct {
+	binding *RuntimeBinding
+}
+
+var current atomic.Pointer[Snapshot]
+
+// CurrentSnapshot returns the current publication for readers that need to
+// detect a binding swap across multiple operations.
+func CurrentSnapshot() *Snapshot {
+	return current.Load()
+}
+
+// Binding returns the runtime binding for this snapshot, if any.
+func (s *Snapshot) Binding() *RuntimeBinding {
+	if s == nil {
+		return nil
+	}
+	return s.binding
+}
 
 // Current returns the active binding, or nil before the first /internal/init.
 func Current() *RuntimeBinding {
-	return current.Load()
+	return CurrentSnapshot().Binding()
 }
 
 // Apply atomically replaces the active binding and returns the previous one
 // (nil on first apply).
 func Apply(b *RuntimeBinding) *RuntimeBinding {
-	return current.Swap(b)
+	return current.Swap(&Snapshot{binding: b}).Binding()
 }
 
 // ParseAccessTokenHash decodes a "sha256:<hex>" digest into 32 bytes.

@@ -291,8 +291,11 @@ func diskUsageAttrs(base []attribute.KeyValue, usage resources.DiskUsage) []attr
 
 // RuntimeBinding attributes override static environment attributes at record time.
 func sharedAttrs() []attribute.KeyValue {
+	return sharedAttrsForBinding(binding.Current())
+}
+
+func sharedAttrsForBinding(b *binding.RuntimeBinding) []attribute.KeyValue {
 	staticAttrs := execdSharedAttrs()
-	b := binding.Current()
 	if b == nil {
 		return staticAttrs
 	}

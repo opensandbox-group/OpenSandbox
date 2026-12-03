@@ -206,18 +206,6 @@ func victimAge(bootTime, startTicks, now int64) int64 {
 	return age
 }
 
-// bindingFingerprint identifies the RuntimeBinding in effect right now, so
-// the watcher can drop counter intervals crossing a /internal/init handoff:
-// the cgroup counters are continuous across rebinds while their attribution
-// switches to the new sandbox.
-func bindingFingerprint() string {
-	b := binding.Current()
-	if b == nil {
-		return ""
-	}
-	return strconv.FormatUint(b.Generation, 10) + "/" + b.SandboxID
-}
-
 // killCgroupNames returns the child cgroups whose subtree received kills in
 // the last interval: hierarchical counts that incremented, or newly seen
 // children with a positive count. A fresh child with zero kills is not
@@ -270,17 +258,18 @@ func formatEventsDelta(prev, cur oomSample) string {
 // emitOOMKill reports one detection: metric increments plus a log line.
 // Metric attributes stay low-cardinality (level only); process attribution
 // lives in the log because pids churn and comms are user-controlled.
-func emitOOMKill(ctx context.Context, src oomEventSource, context string, delta oomDelta, exited []oomExited, bootTime, now int64) {
+func emitOOMKill(ctx context.Context, b *binding.RuntimeBinding, src oomEventSource, context string, delta oomDelta, exited []oomExited, bootTime, now int64) {
 	if oomKills != nil && delta.total > 0 {
+		attrs := sharedAttrsForBinding(b)
 		if delta.haveLocal {
 			if delta.local > 0 {
-				oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs("local")...))
+				oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs(attrs, "local")...))
 			}
 			if delta.descendant > 0 {
-				oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs("descendant")...))
+				oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs(attrs, "descendant")...))
 			}
 		} else {
-			oomKills.Add(ctx, delta.total, metric.WithAttributes(sharedAttrs()...))
+			oomKills.Add(ctx, delta.total, metric.WithAttributes(attrs...))
 		}
 	}
 
@@ -294,9 +283,8 @@ func emitOOMKill(ctx context.Context, src oomEventSource, context string, delta 
 	}
 }
 
-func oomLevelAttrs(level string) []attribute.KeyValue {
-	attrs := append([]attribute.KeyValue{}, sharedAttrs()...)
-	return append(attrs, attribute.String("level", level))
+func oomLevelAttrs(attrs []attribute.KeyValue, level string) []attribute.KeyValue {
+	return append(attrs[:len(attrs):len(attrs)], attribute.String("level", level))
 }
 
 // formatExited renders exited processes for the log line, capped at

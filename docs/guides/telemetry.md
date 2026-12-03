@@ -219,12 +219,12 @@ Every detection produces two signals:
 
 - Metric `execd.system.oom.kills` with a `level` attribute: `local` for kills of processes in the sandbox cgroup itself, `descendant` for kills in nested cgroups.
 - A structured warn log line on the container stdout (or the file configured with `EXECD_LOG_FILE`) with troubleshooting context:
-  - `memory=<used>/<limit> peak=<peak>` — where memory stood against the cgroup limit when the detection fired
+  - `memory=<used>/<limit> peak=<peak>` — memory usage at detection time, included when available. The `memory=` field is omitted when the sandbox base is a cgroup v2 root without `memory.current`. The `peak=` value is reported when available.
   - `events=[oom=N oom_kill=N oom_group_kill=N]` — deltas of the `memory.events` sub-counters (cgroup v2 only)
   - `kill_cgroups=a,b` — first-level child cgroups whose subtree received the kills
   - `exited=[pid=N comm=x ppid=N rss=N age=Ns, ...]` — processes that disappeared from `/proc` between the polls surrounding the event (candidates for victims; bounded by the kill count, capped at 5 entries)
 
-On warm sandboxes rebound by `POST /internal/init`, the counter interval that crosses a binding handoff is dropped rather than attributed to the new sandbox identity.
+On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter intervals that cross a binding handoff. The first complete sample taken under a stable new binding establishes the new baseline.
 
 ### Shared attributes
 
