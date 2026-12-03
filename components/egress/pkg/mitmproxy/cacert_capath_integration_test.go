@@ -53,14 +53,11 @@ func TestMitmCApathSurvivesDeletionOnlySameSubjectUpdate(t *testing.T) {
 	}
 	leaf := caPathTestLeaf(t, retained.certPEM, retained.keyPEM)
 	revokedLeaf := caPathTestLeaf(t, revoked.certPEM, revoked.keyPEM)
-	s.verify(t, revokedLeaf)
-	s.verify(t, leaf)
-	s.verify(t, operatorLeaf)
+	s.verify(t, revokedLeaf, leaf, operatorLeaf)
 	// Remove whichever certificate actually occupied hash.0, not an assumed order.
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.rejectLeaf(t, revokedLeaf)
-	s.verify(t, leaf)
-	s.verify(t, operatorLeaf)
+	s.verify(t, leaf, operatorLeaf)
 	after, err := os.ReadFile(operatorPath)
 	require.NoError(t, err)
 	require.Equal(t, operator.certPEM, after)

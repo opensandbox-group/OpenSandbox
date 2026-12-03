@@ -151,7 +151,7 @@ jobs:
         working-directory: components/egress
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
-          docker run --rm --network none --user 0:0 \
+          docker run --rm --network none --user 65534:65534 \
             -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
             -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
             --entrypoint /ca-tests opensandbox-egress:quarantine-ci \

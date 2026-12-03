@@ -62,29 +62,32 @@ func (s *caPathTestStore) sources() caTrustSources {
 	return caTrustSources{localDir: s.local, systemDir: s.system, configPath: s.config}
 }
 
-func (s *caPathTestStore) verify(t *testing.T, path string) {
+func (s *caPathTestStore) verify(t *testing.T, paths ...string) {
 	t.Helper()
-	s.assertLeafTrust(t, path, true)
+	for _, path := range paths {
+		s.assertLeafTrust(t, path, true, "-CApath", "-CAfile")
+	}
 }
 
 func (s *caPathTestStore) rejectLeaf(t *testing.T, path string) {
 	t.Helper()
-	s.assertLeafTrust(t, path, false)
+	s.assertLeafTrust(t, path, false, "-CApath", "-CAfile")
 }
 
-func (s *caPathTestStore) assertLeafTrust(t *testing.T, path string, trusted bool) {
+func (s *caPathTestStore) assertLeafTrust(t *testing.T, path string, trusted bool, options ...string) {
 	t.Helper()
-	stores := [...]struct{ option, path, disable string }{
-		{"-CApath", s.certs, "-no-CAfile"}, {"-CAfile", s.bundlePath, "-no-CApath"},
-	}
-	for _, store := range stores {
-		out, err := exec.Command(s.openssl, "verify", "-purpose", "sslserver", "-no-CAstore", store.disable, store.option, store.path, path).CombinedOutput()
+	for _, option := range options {
+		store, disable := s.bundlePath, "-no-CApath"
+		if option == "-CApath" {
+			store, disable = s.certs, "-no-CAfile"
+		}
+		out, err := exec.Command(s.openssl, "verify", "-purpose", "sslserver", "-no-CAstore", disable, option, store, path).CombinedOutput()
 		if trusted {
-			require.NoError(t, err, "%s: %s", store.option, out)
+			require.NoError(t, err, "%s: %s", option, out)
 		} else {
 			var verifyErr *exec.ExitError
-			require.ErrorAs(t, err, &verifyErr, "removed issuer is still trusted by %s: %s", store.option, out)
-			require.Contains(t, string(out), "unable to get local issuer certificate", "%s: %s", store.option, out)
+			require.ErrorAs(t, err, &verifyErr, "removed issuer is still trusted by %s: %s", option, out)
+			require.Contains(t, string(out), "unable to get local issuer certificate", "%s: %s", option, out)
 		}
 	}
 }
@@ -162,10 +165,11 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			case "managed-alias", "system-managed-alias":
 				if location == "system-managed-alias" {
 					dir = s.system
-					configName = "operator.crt\nmanaged-view/" + name
+					configName = "operator.crt\nmanaged-view/" + name + "\n" + name
 				}
-				name = "operator.crt"
 				require.NoError(t, os.Symlink(filepath.Join(s.local, "opensandbox-mitmproxy"), filepath.Join(dir, "managed-view")))
+				require.NoError(t, os.Symlink(filepath.Join("managed-view", name), filepath.Join(dir, name)))
+				name = "operator.crt"
 			case "symlinked-local":
 				dir = t.TempDir()
 				require.NoError(t, os.Symlink(dir, filepath.Join(s.local, "operator")))
@@ -208,9 +212,7 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			}
 			out, err := exec.Command(s.updater, s.args...).CombinedOutput()
 			require.NoError(t, err, "%s", out)
-			for _, leaf := range operatorLeaves {
-				s.verify(t, leaf)
-			}
+			s.verify(t, operatorLeaves...)
 			if location == "system-unindexed" {
 				require.NoError(t, os.Remove(filepath.Join(s.certs, strings.TrimSuffix(name, ".crt")+".pem")))
 			}
@@ -224,6 +226,12 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			}
 			leaves := append(operatorLeaves, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
 			var observed [3]string
+			if location == "system" && os.Geteuid() != 0 {
+				require.NoError(t, os.Chmod(s.system, 0))
+				err := exportRootCA(confDir, "", exportDir, install)
+				require.NoError(t, os.Chmod(s.system, 0755))
+				require.ErrorIs(t, err, os.ErrPermission)
+			}
 			for round := range observed {
 				require.NoError(t, exportRootCA(confDir, "", exportDir, install))
 				paths, err := filepath.Glob(filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt"))
@@ -233,21 +241,23 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 				published, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
 				require.NoError(t, err)
 				require.Equal(t, ca.certPEM, published)
-				for _, leaf := range leaves {
-					s.verify(t, leaf)
-				}
+				s.verify(t, leaves...)
 			}
-			require.Equal(t, observed[0], observed[1], "second update renamed the managed source")
-			require.Equal(t, observed[1], observed[2], "third update renamed the managed source")
+			require.Equal(t, [3]string{observed[0], observed[0], observed[0]}, observed, "unchanged inputs must keep one managed name")
+			if strings.HasSuffix(location, "managed-alias") {
+				target, err := filepath.EvalSymlinks(filepath.Join(dir, filepath.Base(observed[0])))
+				require.NoError(t, err)
+				require.Equal(t, observed[0], target, "file link must keep pointing to the managed entry")
+			}
 			if location == "system-literal-backslash" {
 				require.NotContains(t, []string{name, fallback}, filepath.Base(observed[0]), "reserve the source name used by either reader")
 			}
-			args, err := os.ReadFile(probe + ".args")
-			require.NoError(t, err)
-			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(args), "three real updater calls, none with --fresh")
 			contents, err := os.ReadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, operator.certPEM, contents)
+			args, err := os.ReadFile(probe + ".args")
+			require.NoError(t, err)
+			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(args), "three real updater calls, none with --fresh")
 		})
 	}
 }
@@ -308,21 +318,15 @@ func TestMitmCApathRecoversInterruptedDeletionRefresh(t *testing.T) {
 	operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 	retainedLeaf := caPathTestLeaf(t, retained.certPEM, retained.keyPEM)
 	removedLeaf := caPathTestLeaf(t, removed.certPEM, removed.keyPEM)
-	s.verify(t, removedLeaf)
-	s.verify(t, operatorLeaf)
-	s.verify(t, retainedLeaf)
+	s.verify(t, removedLeaf, operatorLeaf, retainedLeaf)
 	originalPath := os.Getenv("PATH")
 	interceptCApathRehash(t, s, "  echo forced-rehash-failure >&2\n  exit 19")
 	require.ErrorContains(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...), "forced-rehash-failure")
-	out, err := exec.Command(s.openssl, "verify", "-no-CAfile", "-no-CAstore", "-CApath", s.certs, operatorLeaf).CombinedOutput()
-	var verifyErr *exec.ExitError
-	require.ErrorAs(t, err, &verifyErr, "%s", out)
-	require.Contains(t, string(out), "unable to get local issuer certificate")
+	s.assertLeafTrust(t, operatorLeaf, false, "-CApath")
 	t.Setenv("PATH", originalPath)
 	// The desired source set is now unchanged; pending recovery must still rehash.
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
-	s.verify(t, operatorLeaf)
-	s.verify(t, retainedLeaf)
+	s.verify(t, operatorLeaf, retainedLeaf)
 	s.rejectLeaf(t, removedLeaf)
 	after, err := os.ReadFile(operatorPath)
 	require.NoError(t, err)
@@ -337,39 +341,29 @@ func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
 			operatorPath := filepath.Join(s.local, "operator.crt")
 			require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
 			var bundle []byte
-			var existingLeaf string
+			retainedLeaves := []string{caPathTestLeaf(t, operator.certPEM, operator.keyPEM)}
 			if stage == "addition" {
 				existing := generateTestCA(t, "existing-addition")
 				require.NoError(t, updateMitmCATrust(existing.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 				bundle = append(bundle, existing.certPEM...)
-				existingLeaf = caPathTestLeaf(t, existing.certPEM, existing.keyPEM)
+				retainedLeaves = append(retainedLeaves, caPathTestLeaf(t, existing.certPEM, existing.keyPEM))
 			} else {
 				out, err := exec.Command(s.updater, s.args...).CombinedOutput()
 				require.NoError(t, err, "%s", out)
 			}
-			operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			newLeaf := caPathTestLeaf(t, added.certPEM, added.keyPEM)
-			s.verify(t, operatorLeaf)
+			s.verify(t, retainedLeaves...)
 			bundle = append(bundle, added.certPEM...)
 			originalPath := os.Getenv("PATH")
 			interceptCApathRehash(t, s, "  echo forced-addition-rehash-failure >&2\n  exit 19")
 			require.ErrorContains(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...), "forced-addition-rehash-failure")
 			// The first attempt must remain incremental despite its new pending marker.
-			s.verify(t, operatorLeaf)
-			if existingLeaf != "" {
-				s.verify(t, existingLeaf)
-			}
-			out, err := exec.Command(s.openssl, "verify", "-no-CAfile", "-no-CAstore", "-CApath", s.certs, newLeaf).CombinedOutput()
-			var verifyErr *exec.ExitError
-			require.ErrorAs(t, err, &verifyErr, "%s", out)
-			require.Contains(t, string(out), "unable to get local issuer certificate")
+			s.verify(t, retainedLeaves...)
+			s.assertLeafTrust(t, newLeaf, false, "-CApath")
 			t.Setenv("PATH", originalPath)
 			require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 			s.verify(t, newLeaf)
-			s.verify(t, operatorLeaf)
-			if existingLeaf != "" {
-				s.verify(t, existingLeaf)
-			}
+			s.verify(t, retainedLeaves...)
 			after, err := os.ReadFile(operatorPath)
 			require.NoError(t, err)
 			require.Equal(t, operator.certPEM, after)
@@ -388,8 +382,7 @@ func TestMitmCApathAndBundleDiscardKilledUpdaterState(t *testing.T) {
 	removedLeaf := caPathTestLeaf(t, removed.certPEM, removed.keyPEM)
 	retainedLeaf := caPathTestLeaf(t, retained.certPEM, retained.keyPEM)
 	operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
-	s.verify(t, removedLeaf)
-	s.verify(t, operatorLeaf)
+	s.verify(t, removedLeaf, operatorLeaf)
 	originalPath := os.Getenv("PATH")
 	t.Setenv("OPENSANDBOX_CA_TEST_PYTHON", python)
 	t.Setenv("OPENSANDBOX_CA_TEST_UPDATER", s.updater)
@@ -403,8 +396,7 @@ func TestMitmCApathAndBundleDiscardKilledUpdaterState(t *testing.T) {
 	require.True(t, bytes.Contains(orphan, removed.certPEM), "the real orphan must contain the issuer removed by the next update")
 	t.Setenv("PATH", originalPath)
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
-	s.verify(t, retainedLeaf)
-	s.verify(t, operatorLeaf)
+	s.verify(t, retainedLeaf, operatorLeaf)
 	s.rejectLeaf(t, removedLeaf)
 	after, err := os.ReadFile(operatorPath)
 	require.NoError(t, err)

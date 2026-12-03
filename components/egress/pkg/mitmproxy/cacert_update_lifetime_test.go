@@ -115,8 +115,7 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
 			require.NoError(t, updateMitmCATrust(first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			firstLeaf, secondLeaf, operatorLeaf := caPathTestLeaf(t, first.certPEM, first.keyPEM), caPathTestLeaf(t, second.certPEM, second.keyPEM), caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
-			s.verify(t, firstLeaf)
-			s.verify(t, operatorLeaf)
+			s.verify(t, firstLeaf, operatorLeaf)
 			originalPath := os.Getenv("PATH")
 			gate, release, pids := filepath.Join(t.TempDir(), "gate"), filepath.Join(t.TempDir(), "release"), filepath.Join(t.TempDir(), "pids")
 			python, err := exec.LookPath("python3")
@@ -228,8 +227,7 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 				t.Fatal("next worker did not resume after the old updater subtree finished")
 			}
 			require.NoError(t, next.err)
-			s.verify(t, secondLeaf)
-			s.verify(t, operatorLeaf)
+			s.verify(t, secondLeaf, operatorLeaf)
 			s.rejectLeaf(t, firstLeaf)
 		})
 	}
