@@ -58,7 +58,15 @@ func TestSamplerReadsPublishedSnapshotWhileNextRoundIsBlocked(t *testing.T) {
 	require.Equal(t, int32(1), awaitSampleEvent(t, started))
 	_, ok := s.latest()
 	require.False(t, ok, "cold start must not look like measured zero")
+	ready := make(chan error, 1)
+	go func() { ready <- s.waitForSnapshot(ctx) }()
+	select {
+	case err := <-ready:
+		t.Fatalf("readiness returned before the first publication: %v", err)
+	default:
+	}
 	close(releaseFirst)
+	require.NoError(t, awaitSampleEvent(t, ready))
 	require.Equal(t, int32(2), awaitSampleEvent(t, started))
 
 	var readers sync.WaitGroup
@@ -118,7 +126,15 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, first, old.Binding)
 
-	binding.Apply(next)
+	renewed := &binding.RuntimeBinding{SandboxID: first.SandboxID, Generation: 2}
+	binding.ApplyPreservingRuntime(renewed)
+	sameAllocation, ok := s.latest()
+	require.True(t, ok)
+	require.Same(t, renewed, sameAllocation.Binding)
+	require.Equal(t, old.Timestamp, sameAllocation.Timestamp)
+	require.Equal(t, old.CPUCount, sameAllocation.CPUCount)
+
+	binding.ApplyPreservingRuntime(next)
 	_, ok = s.latest()
 	require.False(t, ok)
 	binding.Apply(first)

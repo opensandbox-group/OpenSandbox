@@ -46,7 +46,7 @@ func NewMetricController(ctx *gin.Context, revision *binding.Snapshot) *MetricCo
 }
 
 func (c *MetricController) GetMetrics() {
-	metrics, err := c.readMetrics(c.revision)
+	metrics, err := c.readMetrics()
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -70,12 +70,11 @@ func (c *MetricController) WatchMetrics() {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			revision := binding.CurrentSnapshot()
-			metrics, err := c.readMetrics(revision)
+			metrics, err := c.readMetrics()
 			if ctx.Err() != nil {
 				return
 			}
-			if err == errMetricsUnavailable || revision != binding.CurrentSnapshot() || !c.canWatchBinding(revision) {
+			if err == errMetricsUnavailable {
 				continue
 			}
 			var frame any = metrics
@@ -94,20 +93,24 @@ func (c *MetricController) WatchMetrics() {
 	}
 }
 
-func (c *MetricController) canWatchBinding(revision *binding.Snapshot) bool {
+func (c *MetricController) canReadBinding(revision *binding.Snapshot) bool {
 	if c.revision == revision {
 		return true
 	}
-	// A renewal can keep the stream when sandbox identity and credentials
-	// are unchanged. A stream authorized for another allocation stays idle.
+	if !c.revision.SameAllocation(revision) {
+		return false
+	}
+	// An already authorized request can continue across a renewal with the
+	// same credentials.
 	initial, current := c.revision.Binding(), revision.Binding()
-	return initial != nil && current != nil && initial.SandboxID == current.SandboxID &&
+	return initial != nil && current != nil &&
 		initial.HasAccessToken == current.HasAccessToken && initial.AccessTokenHash == current.AccessTokenHash
 }
 
-func (c *MetricController) readMetrics(revision *binding.Snapshot) (*model.Metrics, error) {
+func (c *MetricController) readMetrics() (*model.Metrics, error) {
 	sample, ok := c.readSnapshot()
-	if !ok || revision != binding.CurrentSnapshot() {
+	revision := binding.CurrentSnapshot()
+	if !ok || !sample.Revision.SameAllocation(revision) || !c.canReadBinding(revision) {
 		return nil, errMetricsUnavailable
 	}
 	if sample.CPUErr != nil {

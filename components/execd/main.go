@@ -48,6 +48,8 @@ const (
 	// synchronous and may already consume its own bounded wait.
 	isolatedRunnerCloseRetryTimeout  = 5 * time.Second
 	isolatedRunnerCloseRetryInterval = 100 * time.Millisecond
+	resourceSnapshotStartupTimeout   = 4 * time.Second
+	resourceSamplerShutdownTimeout   = 250 * time.Millisecond
 )
 
 var errStartupShutdown = errors.New("startup interrupted by shutdown")
@@ -57,7 +59,7 @@ type isolatedRunnerCloser interface {
 }
 
 func main() {
-	os.Exit(run())
+	os.Exit(run(resources.StartSampler))
 }
 
 func runInternalSubcommand(args []string) (int, bool) {
@@ -84,7 +86,7 @@ func runInternalSubcommand(args []string) (int, bool) {
 	}
 }
 
-func run() int {
+func run(startSampler func(context.Context) <-chan struct{}) int {
 	if code, handled := runInternalSubcommand(os.Args); handled {
 		return code
 	}
@@ -119,10 +121,14 @@ func run() int {
 		return 1
 	}
 	sampleCtx, stopSampling := context.WithCancel(context.Background())
-	samplingDone := resources.StartSampler(sampleCtx)
+	samplingDone := startSampler(sampleCtx)
 	stopAndWaitForSampling := func() {
 		stopSampling()
-		<-samplingDone
+		select {
+		case <-samplingDone:
+		case <-time.After(resourceSamplerShutdownTimeout):
+			log.Warn("resources: sampler did not stop before shutdown deadline")
+		}
 	}
 	defer stopAndWaitForSampling()
 	if (isoCfg.QoS.Enabled || isoCfg.QoS.Cgroup.Enabled) && !flag.InitMode {
@@ -237,6 +243,13 @@ func run() int {
 		EntrypointArgs:    flag.Args(),
 		TemplateLifecycle: lifecycleConfig,
 		InitialSandboxID:  os.Getenv("OPENSANDBOX_ID"),
+		WaitForResourceSnapshot: func() {
+			ctx, cancel := context.WithTimeout(sampleCtx, resourceSnapshotStartupTimeout)
+			defer cancel()
+			if err := resources.WaitForSnapshot(ctx); errors.Is(err, context.DeadlineExceeded) {
+				log.Warn("resources: initial snapshot unavailable before readiness: %v", err)
+			}
+		},
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},

@@ -89,6 +89,7 @@ func TestGetMetricsUnavailable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+			tc.sample.Revision = binding.CurrentSnapshot()
 			ctrl.readSnapshot = func() (resources.Snapshot, bool) { return tc.sample, tc.ok }
 			ctrl.GetMetrics()
 			require.Equal(t, http.StatusInternalServerError, w.Code)
@@ -107,7 +108,7 @@ func TestGetMetricsRejectsSnapshotForNewBinding(t *testing.T) {
 	ctrl.readSnapshot = func() (resources.Snapshot, bool) {
 		newBinding := &binding.RuntimeBinding{SandboxID: "new"}
 		binding.Apply(newBinding)
-		return resources.Snapshot{CPUCount: 4, Binding: newBinding}, true
+		return resources.Snapshot{CPUCount: 4, Revision: binding.CurrentSnapshot()}, true
 	}
 	ctrl.GetMetrics()
 	require.Equal(t, http.StatusInternalServerError, w.Code)
@@ -188,13 +189,17 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 	require.NoError(t, err)
 	defer response.Body.Close()
 	require.Equal(t, http.StatusOK, response.StatusCode)
-	frames := make(chan string, 6)
+	type receivedFrame struct {
+		body string
+		at   time.Time
+	}
+	frames := make(chan receivedFrame, 6)
 	go func() {
 		defer close(frames)
 		scanner := bufio.NewScanner(response.Body)
 		for scanner.Scan() {
 			select {
-			case frames <- scanner.Text():
+			case frames <- receivedFrame{body: scanner.Text(), at: time.Now()}:
 			case <-ctx.Done():
 				return
 			}
@@ -202,43 +207,50 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 	}()
 
 	cold := waitMetricEvent(t, checked)
-	published.Store(&resources.Snapshot{MemoryErr: errors.New("unavailable")})
+	published.Store(&resources.Snapshot{MemoryErr: errors.New("unavailable"), Revision: binding.CurrentSnapshot()})
 	failed := waitMetricEvent(t, checked)
-	require.JSONEq(t, `{"error":"failed to get memory info: unavailable"}`, waitMetricEvent(t, frames))
+	require.JSONEq(t, `{"error":"failed to get memory info: unavailable"}`, waitMetricEvent(t, frames).body)
 	assert.InDelta(t, 1, failed.Sub(cold).Seconds(), 0.4)
 
 	sample := resources.Snapshot{
 		CPUCount: 2, Memory: resources.MemoryUsage{TotalBytes: 4 << 20}, Timestamp: time.UnixMilli(12345),
+		Revision: binding.CurrentSnapshot(),
 	}
 	published.Store(&sample)
 	recovered := waitMetricEvent(t, checked)
 	frame := waitMetricEvent(t, frames)
 	assert.InDelta(t, 1, recovered.Sub(failed).Seconds(), 0.4)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345}`, frame)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345}`, frame.body)
 	ctrl, recorder := setupMetricController(http.MethodGet, "/metrics")
 	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return sample, true }
 	ctrl.GetMetrics()
 	require.Equal(t, http.StatusOK, recorder.Code)
-	require.JSONEq(t, frame, recorder.Body.String())
+	require.JSONEq(t, frame.body, recorder.Body.String())
 
-	repeated := waitMetricEvent(t, checked)
-	assert.InDelta(t, 1, repeated.Sub(recovered).Seconds(), 0.4)
-	require.Equal(t, frame, waitMetricEvent(t, frames))
 	renewed := initial
 	renewed.Generation++
-	binding.Apply(&renewed)
+	binding.ApplyPreservingRuntime(&renewed)
+	waitMetricEvent(t, checked)
+	repeated := waitMetricEvent(t, frames)
+	require.Equal(t, frame.body, repeated.body)
+	assert.InDelta(t, 1, repeated.at.Sub(frame.at).Seconds(), 0.4)
+
 	renewedSample := sample
 	renewedSample.Timestamp = time.UnixMilli(67890)
+	renewedSample.Revision = binding.CurrentSnapshot()
 	published.Store(&renewedSample)
 	waitMetricEvent(t, checked)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890}`, waitMetricEvent(t, frames))
+	newFrame := waitMetricEvent(t, frames)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890}`, newFrame.body)
+	assert.InDelta(t, 1, newFrame.at.Sub(repeated.at).Seconds(), 0.4)
 
-	binding.Apply(&binding.RuntimeBinding{SandboxID: "rebound"})
-	published.Store(&resources.Snapshot{CPUCount: 8})
+	// A full reinitialization is a separate allocation even with the same ID and credentials.
+	binding.Apply(&renewed)
+	published.Store(&resources.Snapshot{CPUCount: 8, Revision: binding.CurrentSnapshot()})
 	waitMetricEvent(t, checked)
 	select {
 	case frame, ok := <-frames:
-		t.Fatalf("stream for the old binding sent %q (open: %t)", frame, ok)
+		t.Fatalf("stream for the old binding sent %q (open: %t)", frame.body, ok)
 	case <-time.After(150 * time.Millisecond):
 	}
 	cancel()

@@ -16,6 +16,7 @@ package resources
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,13 +33,16 @@ type Snapshot struct {
 	Memory     MemoryUsage
 	MemoryErr  error
 	Timestamp  time.Time
-	Binding    *binding.RuntimeBinding
 
-	revision *binding.Snapshot
+	// Binding and Revision identify the active binding used to return the sample.
+	Binding  *binding.RuntimeBinding
+	Revision *binding.Snapshot
 }
 
 type sampler struct {
 	published atomic.Pointer[Snapshot]
+	mu        sync.Mutex
+	updated   chan struct{}
 }
 
 var defaultSampler sampler
@@ -70,10 +74,52 @@ func Latest() (Snapshot, bool) {
 
 func (s *sampler) latest() (Snapshot, bool) {
 	snapshot := s.published.Load()
-	if snapshot == nil || snapshot.revision != binding.CurrentSnapshot() {
+	revision := binding.CurrentSnapshot()
+	if snapshot == nil || !snapshot.Revision.SameAllocation(revision) {
 		return Snapshot{}, false
 	}
-	return *snapshot, true
+	// Measurements survive a binding-only update within an allocation. Export
+	// them with the active binding and keep the original collection timestamp.
+	latest := *snapshot
+	latest.Binding = revision.Binding()
+	latest.Revision = revision
+	return latest, true
+}
+
+// WaitForSnapshot waits for a completed sample for the active allocation.
+// Runtime startup uses it before publishing readiness.
+func WaitForSnapshot(ctx context.Context) error {
+	return defaultSampler.waitForSnapshot(ctx)
+}
+
+func (s *sampler) waitForSnapshot(ctx context.Context) error {
+	for {
+		s.mu.Lock()
+		if _, ok := s.latest(); ok {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.updated == nil {
+			s.updated = make(chan struct{})
+		}
+		updated := s.updated
+		s.mu.Unlock()
+		select {
+		case <-updated:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *sampler) publish(snapshot *Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.published.Store(snapshot)
+	if s.updated != nil {
+		close(s.updated)
+		s.updated = nil
+	}
 }
 
 func (s *sampler) start(ctx context.Context, sample func(context.Context) Snapshot, interval time.Duration) <-chan struct{} {
@@ -87,9 +133,8 @@ func (s *sampler) start(ctx context.Context, sample func(context.Context) Snapsh
 			snapshot := sample(ctx)
 			if ctx.Err() == nil && revision == binding.CurrentSnapshot() {
 				snapshot.Timestamp = time.Now()
-				snapshot.Binding = revision.Binding()
-				snapshot.revision = revision
-				s.published.Store(&snapshot)
+				snapshot.Revision = revision
+				s.publish(&snapshot)
 			}
 			select {
 			case <-ctx.Done():
