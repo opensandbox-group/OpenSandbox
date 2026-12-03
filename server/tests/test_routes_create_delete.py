@@ -188,12 +188,7 @@ def test_create_sandbox_rejects_invalid_network_policy(
     location,
     error_type,
 ) -> None:
-    now = datetime.now(timezone.utc)
-    create = AsyncMock(return_value=CreateSandboxResponse.model_validate({
-        "id": "sbx-001",
-        "status": {"state": "Pending"},
-        "createdAt": now,
-    }))
+    create = AsyncMock(return_value=pending_sandbox())
     monkeypatch.setattr(lifecycle.sandbox_service, "create_sandbox", create)
 
     response = client.post(
@@ -228,6 +223,7 @@ def pending_sandbox() -> CreateSandboxResponse:
         "id": "sbx-001",
         "status": {"state": "Pending"},
         "createdAt": datetime.now(timezone.utc),
+        "entrypoint": [],
     })
 
 
@@ -596,7 +592,7 @@ def test_create_sandbox_accepts_snapshot_id_without_entrypoint(
                 metadata=None,
                 expiresAt=now + timedelta(hours=1),
                 createdAt=now,
-                entrypoint=None,
+                entrypoint=[],
             )
 
     monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
@@ -704,7 +700,7 @@ def test_create_sandbox_pool_only_passes_resolution_untouched(
                 metadata=None,
                 expiresAt=now + timedelta(hours=1),
                 createdAt=now,
-                entrypoint=None,
+                entrypoint=[],
             )
 
     monkeypatch.setattr(lifecycle, "sandbox_service", StubService())

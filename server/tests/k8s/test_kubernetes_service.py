@@ -1074,12 +1074,10 @@ spec:
         provider.create_workload.assert_not_called()
         provider.delete_workload.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
-        self, k8s_service, mock_workload
+    def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
+        self, k8s_service, mock_workload, client, auth_headers, monkeypatch
     ):
         """A custom WorkloadProvider (e.g. SandboxSet-backed) validates its own pool CRD without querying OpenSandbox Pool."""
-        from opensandbox_server.api.schema import CreateSandboxRequest
         from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 
         class _SandboxSetProvider(WorkloadProvider):
@@ -1142,11 +1140,16 @@ spec:
             "metadata": {"name": "kruise-set-1"}
         }
 
-        response = await k8s_service.create_sandbox(
-            CreateSandboxRequest(extensions={"poolRef": "kruise-set-1"})
+        monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+        response = client.post(
+            "/v1/sandboxes", json={"extensions": {"poolRef": "kruise-set-1"}}, headers=auth_headers
         )
 
-        assert response.status.state == "Running"
+        assert response.status_code == 202, response.text
+        body = response.json()
+        assert body["id"]
+        assert body["status"]["state"] == "Running"
+        assert body["entrypoint"] == []
         assert provider.validated_pools == [(k8s_service.namespace, "kruise-set-1")]
         k8s_service.k8s_client.get_custom_object.assert_called_once_with(
             group="agents.kruise.io",
