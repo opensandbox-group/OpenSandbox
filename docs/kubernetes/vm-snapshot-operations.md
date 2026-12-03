@@ -427,6 +427,37 @@ which can differ from containerd's top-level root. The current deployment uses
 configured root before enabling publication; placing manifests one directory
 higher produces `artifact unavailable` even when the files exist on the node.
 
+### Optional terminal checkpoint scratch cleanup
+
+In checkpoint-agent watch mode, `--cleanup-terminal-scratch` (default `false`)
+reclaims only `<scratch-dir>/<snapshot-uid>/checkpoint` for captures created and
+registered while the flag was enabled. Existing unregistered directories remain
+untouched. Keep this directory tree writable only by the agent and trusted node
+runtime. Archives, OCI layouts, resolver artifacts, publication journals, leases,
+and Warm data remain subject to their existing lifecycle.
+
+Cleanup requires a matching, completed publication writer record. For a failed
+snapshot or an orphan, the agent checks the original CRI sandbox and workload
+on the node before and after a direct execd `/ping`. It uses the literal
+`EXECD_ACCESS_TOKEN` configured on the source workload when present; it does not
+read Secrets or follow redirects. If recovery cannot be confirmed, the agent retains
+scratch and sets `sandbox.opensandbox.io/terminal-scratch-review` on the failed
+snapshot. This does not change the snapshot phase. The agent retries temporary
+source read or health-check failures; it retains scratch if the original source
+has been removed, replaced, or terminated. Keep archive, OCI, resolver, and
+lease roots outside all `<scratch-dir>/<snapshot-uid>/checkpoint` trees.
+
+On startup, the agent checks registered scratch directories. It can identify
+an orphan only through a non-cached, all-namespace list of `sandboxsnapshots`
+in the `sandbox.opensandbox.io` API group. A namespace-scoped Role does not
+provide this permission; to enable orphan cleanup for such an installation,
+grant `list` on this resource with a ClusterRole and ClusterRoleBinding. No
+cluster-wide write permission is needed. Without that read, the startup sweep
+retains potential orphans and logs the error; watched terminal snapshots still
+reconcile normally. Orphan cleanup also requires a sealed writer record and a
+healthy original source. Disabling the flag stops new enrollment and cleanup;
+it does not restore a directory that has already been removed.
+
 After a restore deadline, the executor deletes only the Pod belonging to the
 same accepted BatchSandbox and snapshot before publishing `RESTORE_TIMEOUT`.
 It rereads the request, preserves completed or changed requests, and uses Pod

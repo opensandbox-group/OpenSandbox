@@ -43,27 +43,28 @@ type result struct {
 
 func main() {
 	var (
-		namespace           = flag.String("namespace", "k8s.io", "containerd namespace")
-		taskID              = flag.String("task-id", "", "containerd task/container ID")
-		sandboxID           = flag.String("sandbox-id", "", "CRI pod sandbox ID used to locate the runtime/v2 shim; defaults to --task-id")
-		containerdSock      = flag.String("containerd-socket", checkpointagent.DefaultContainerdSocket, "containerd socket used to derive the shim socket")
-		stateDir            = flag.String("state-dir", checkpointagent.DefaultContainerdStateDir, "containerd state directory")
-		checkpointDir       = flag.String("checkpoint-dir", "", "directory in which the shim writes checkpoint artifacts")
-		archivePath         = flag.String("archive-path", "", "optional destination tar.gz path for the checkpoint directory")
-		ociLayoutPath       = flag.String("oci-layout-path", "", "optional destination OCI layout directory for the checkpoint directory")
-		buildOCIOnly        = flag.Bool("build-oci-only", false, "build an OCI layout from --checkpoint-dir without contacting a runtime shim")
-		diagnostic          = flag.Bool("diagnostic", false, "enable the unscoped task-id diagnostic path; never use for production CRs")
-		timeout             = flag.Duration("timeout", 15*time.Minute, "checkpoint timeout")
-		watch               = flag.Bool("watch", false, "watch SandboxSnapshot VM checkpoint requests instead of running one operation")
-		nodeName            = flag.String("node-name", os.Getenv("NODE_NAME"), "node name handled by watch mode")
-		agentPodUID         = flag.String("agent-pod-uid", os.Getenv("POD_UID"), "agent Pod UID used for claim fencing")
-		scratchDir          = flag.String("scratch-dir", "/var/lib/opensandbox/checkpoint-agent", "node-local checkpoint scratch directory")
-		kubeconfig          = flag.String("agent-kubeconfig", "", "optional kubeconfig for one-shot or watch mode")
-		onceSnapshot        = flag.String("once-snapshot", "", "process one namespace/name SandboxSnapshot and exit")
-		watchNamespace      = flag.String("watch-namespace", "", "optional Kubernetes namespace handled by watch mode")
-		runtimeClasses      = flag.String("runtime-class-allow-list", "", "comma-separated explicit RuntimeClasses admitted in watch mode (required for --watch)")
-		ociLayoutRoot       = flag.String("oci-layout-root", "", "optional node-local root for containerd-importable OCI checkpoint layouts")
-		restoreArtifactRoot = flag.String("restore-artifact-root", "", "optional containerd CRI resolver root for trusted restore artifacts")
+		namespace              = flag.String("namespace", "k8s.io", "containerd namespace")
+		taskID                 = flag.String("task-id", "", "containerd task/container ID")
+		sandboxID              = flag.String("sandbox-id", "", "CRI pod sandbox ID used to locate the runtime/v2 shim; defaults to --task-id")
+		containerdSock         = flag.String("containerd-socket", checkpointagent.DefaultContainerdSocket, "containerd socket used to derive the shim socket")
+		stateDir               = flag.String("state-dir", checkpointagent.DefaultContainerdStateDir, "containerd state directory")
+		checkpointDir          = flag.String("checkpoint-dir", "", "directory in which the shim writes checkpoint artifacts")
+		archivePath            = flag.String("archive-path", "", "optional destination tar.gz path for the checkpoint directory")
+		ociLayoutPath          = flag.String("oci-layout-path", "", "optional destination OCI layout directory for the checkpoint directory")
+		buildOCIOnly           = flag.Bool("build-oci-only", false, "build an OCI layout from --checkpoint-dir without contacting a runtime shim")
+		diagnostic             = flag.Bool("diagnostic", false, "enable the unscoped task-id diagnostic path; never use for production CRs")
+		timeout                = flag.Duration("timeout", 15*time.Minute, "checkpoint timeout")
+		watch                  = flag.Bool("watch", false, "watch SandboxSnapshot VM checkpoint requests instead of running one operation")
+		nodeName               = flag.String("node-name", os.Getenv("NODE_NAME"), "node name handled by watch mode")
+		agentPodUID            = flag.String("agent-pod-uid", os.Getenv("POD_UID"), "agent Pod UID used for claim fencing")
+		scratchDir             = flag.String("scratch-dir", "/var/lib/opensandbox/checkpoint-agent", "node-local checkpoint scratch directory")
+		cleanupTerminalScratch = flag.Bool("cleanup-terminal-scratch", false, "in watch mode, reclaim registered terminal checkpoint scratch directories")
+		kubeconfig             = flag.String("agent-kubeconfig", "", "optional kubeconfig for one-shot or watch mode")
+		onceSnapshot           = flag.String("once-snapshot", "", "process one namespace/name SandboxSnapshot and exit")
+		watchNamespace         = flag.String("watch-namespace", "", "optional Kubernetes namespace handled by watch mode")
+		runtimeClasses         = flag.String("runtime-class-allow-list", "", "comma-separated explicit RuntimeClasses admitted in watch mode (required for --watch)")
+		ociLayoutRoot          = flag.String("oci-layout-root", "", "optional node-local root for containerd-importable OCI checkpoint layouts")
+		restoreArtifactRoot    = flag.String("restore-artifact-root", "", "optional containerd CRI resolver root for trusted restore artifacts")
 	)
 	flag.Parse()
 	ctrl.SetLogger(zap.New())
@@ -93,7 +94,7 @@ func main() {
 		return
 	}
 	if *watch {
-		if err := runWatcher(*nodeName, *agentPodUID, *namespace, *containerdSock, *stateDir, *scratchDir, *watchNamespace, *runtimeClasses, *ociLayoutRoot, *restoreArtifactRoot, *timeout); err != nil {
+		if err := runWatcher(*nodeName, *agentPodUID, *namespace, *containerdSock, *stateDir, *scratchDir, *watchNamespace, *runtimeClasses, *ociLayoutRoot, *restoreArtifactRoot, *timeout, *cleanupTerminalScratch); err != nil {
 			fatal(err)
 		}
 		return
@@ -208,7 +209,7 @@ func validateOnceSnapshot(snapshot *sandboxv1alpha1.SandboxSnapshot, namespace s
 	return fmt.Errorf("snapshot RuntimeClass %q is not allowlisted", snapshot.Spec.RuntimeClassName)
 }
 
-func runWatcher(nodeName, agentPodUID, containerdNamespace, containerdSock, stateDir, scratchDir, watchNamespace, allowedRuntimeClasses, ociLayoutRoot, restoreArtifactRoot string, timeout time.Duration) error {
+func runWatcher(nodeName, agentPodUID, containerdNamespace, containerdSock, stateDir, scratchDir, watchNamespace, allowedRuntimeClasses, ociLayoutRoot, restoreArtifactRoot string, timeout time.Duration, cleanupTerminalScratch bool) error {
 	if nodeName == "" {
 		return fmt.Errorf("--node-name or NODE_NAME is required in watch mode")
 	}
@@ -230,6 +231,7 @@ func runWatcher(nodeName, agentPodUID, containerdNamespace, containerdSock, stat
 	provider, trusted := restoreManifestProvider(containerdSock, containerdNamespace)
 	agent := &checkpointagent.Agent{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), NodeName: nodeName, AgentPodUID: agentPodUID, ContainerdNamespace: containerdNamespace, ContainerdSocket: containerdSock, ContainerdStateDir: stateDir, ScratchDir: scratchDir, RestoreArtifactRoot: restoreArtifactRoot, RestoreLogicalTemplate: os.Getenv("RESTORE_LOGICAL_TEMPLATE"), ArtifactStore: artifactStore(scratchDir, ociLayoutRoot), OCIImporter: ociImporter(containerdNamespace, containerdSock), OCIImageRefPrefix: "osb-vm-snap", RestoreManifestInput: provider, TrustedRestoreManifestInput: trusted, RestoreLeaseEvidence: restoreLeaseEvidenceWriter(containerdSock, stateDir, containerdNamespace), Timeout: timeout}
 	agent.Namespace = watchNamespace
+	agent.CleanupTerminalScratch = cleanupTerminalScratch
 	agent.RuntimeClassAllowList = classes
 	if err := agent.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup checkpoint-agent watcher: %w", err)
