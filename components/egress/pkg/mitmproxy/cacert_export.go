@@ -16,6 +16,7 @@ package mitmproxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -80,7 +81,14 @@ func purgeStaleExportedCAFrom(rootDir string) {
 }
 
 func SyncRootCA(confDirEnv, home string) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, installMitmCAInSystemTrust)
+	return SyncRootCAContext(context.Background(), confDirEnv, home)
+}
+
+// SyncRootCAContext lets a Classic sidecar abandon its wait for a prior trust-store writer.
+func SyncRootCAContext(ctx context.Context, confDirEnv, home string) error {
+	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, func(cert []byte) error {
+		return installMitmCAInSystemTrust(ctx, cert)
+	})
 }
 
 func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
@@ -198,21 +206,41 @@ type caTrustSources struct {
 	localDir, systemDir, configPath string
 }
 
-func installMitmCAInSystemTrust(cert []byte) error {
+func installMitmCAInSystemTrust(ctx context.Context, cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
 		return fmt.Errorf("update-ca-certificates not found (install ca-certificates in the egress image): %w", err)
 	}
 	sources := caTrustSources{localDir: "/usr/local/share/ca-certificates", systemDir: "/usr/share/ca-certificates", configPath: "/etc/ca-certificates.conf"}
-	if err := updateMitmCATrust(cert, sources, "/etc/ssl/certs/ca-certificates.crt", "update-ca-certificates"); err != nil {
+	if err := updateMitmCATrust(ctx, cert, sources, "/etc/ssl/certs/ca-certificates.crt", "update-ca-certificates"); err != nil {
 		return err
 	}
 	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
 	return nil
 }
 
+func lockCAUpdate(ctx context.Context, lock *os.File) error {
+	var retry *time.Ticker
+	for {
+		if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+			return ctx.Err() // Cancellation may have raced with acquisition; no source has changed.
+		} else if !errors.Is(err, unix.EWOULDBLOCK) {
+			return err
+		}
+		if retry == nil {
+			retry = time.NewTicker(pollInterval)
+			defer retry.Stop()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-retry.C:
+		}
+	}
+}
+
 // Keep every source/index update pending until the updater succeeds. A marker
 // left by an earlier attempt forces recovery; recording this attempt does not.
-func updateMitmCATrust(canonical []byte, sources caTrustSources, bundlePath, updater string, args ...string) error {
+func updateMitmCATrust(ctx context.Context, canonical []byte, sources caTrustSources, bundlePath, updater string, args ...string) error {
 	lockPath := filepath.Join(filepath.Dir(bundlePath), MITM_CA_UPDATE_LOCK_FILE)
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -225,7 +253,7 @@ func updateMitmCATrust(canonical []byte, sources caTrustSources, bundlePath, upd
 			log.Warnf("[mitmproxy] close CA update lock: %v", err)
 		}
 	}()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+	if err := lockCAUpdate(ctx, lock); err != nil {
 		return fmt.Errorf("acquire CA update lock: %w", err)
 	}
 	fresh, err := installMitmCAFiles(canonical, sources)

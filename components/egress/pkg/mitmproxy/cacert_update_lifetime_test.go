@@ -17,13 +17,15 @@
 package mitmproxy
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,6 +42,17 @@ type caWorkerRequest struct {
 	Args                                          []string
 }
 
+// Report when the worker subscribes to cancellation after a real lock conflict.
+type caWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (c caWaitContext) Done() <-chan struct{} {
+	c.waiting()
+	return c.Context.Done()
+}
+
 func TestCAUpdateWorkerProcess(t *testing.T) {
 	input := os.Getenv(CA_WORKER_TEST_ENV)
 	if input == "" {
@@ -47,17 +60,18 @@ func TestCAUpdateWorkerProcess(t *testing.T) {
 	}
 	var r caWorkerRequest
 	require.NoError(t, json.Unmarshal([]byte(input), &r))
-	require.NoError(t, os.WriteFile(r.Ready, nil, 0600))
-	require.NoError(t, updateMitmCATrust(r.Canonical, caTrustSources{localDir: r.Local, systemDir: r.System, configPath: r.Config}, r.Bundle, r.Updater, r.Args...))
+	ctx, stop := signal.NotifyContext(t.Context(), unix.SIGTERM)
+	defer stop()
+	wait := caWaitContext{ctx, sync.OnceFunc(func() { require.NoError(t, os.WriteFile(r.Ready, nil, 0600)) })}
+	err := updateMitmCATrust(wait, r.Canonical, caTrustSources{localDir: r.Local, systemDir: r.System, configPath: r.Config}, r.Bundle, r.Updater, r.Args...)
+	if ctx.Err() != nil {
+		require.ErrorIs(t, err, context.Canceled)
+	} else {
+		require.NoError(t, err)
+	}
 }
 
-type caTestWorker struct {
-	cmd  *exec.Cmd
-	done chan struct{}
-	err  error
-}
-
-func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, path string) *caTestWorker {
+func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, waitForContention bool) (*os.Process, <-chan error) {
 	t.Helper()
 	self, err := os.Executable()
 	require.NoError(t, err)
@@ -66,44 +80,33 @@ func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, path stri
 	require.NoError(t, err)
 	log, err := os.Create(filepath.Join(t.TempDir(), "worker.log"))
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		if t.Failed() {
-			if output, err := os.ReadFile(log.Name()); err != nil {
-				t.Logf("read CA update worker output: %v", err)
-			} else {
-				t.Logf("CA update worker output:\n%s", output)
-			}
-		}
-		if err := log.Close(); err != nil {
-			t.Errorf("close CA update worker log: %v", err)
-		}
-	})
-	cmd := exec.Command(self, "-test.run=^TestCAUpdateWorkerProcess$", "-test.count=1")
-	cmd.Env = os.Environ()
-	for i, v := range cmd.Env {
-		if strings.HasPrefix(v, "PATH=") {
-			cmd.Env[i] = "PATH=" + path
-		}
-	}
-	cmd.Env = append(cmd.Env, CA_WORKER_TEST_ENV+"="+string(data))
+	cmd := exec.CommandContext(t.Context(), self, "-test.run=^TestCAUpdateWorkerProcess$", "-test.count=1")
+	cmd.Env = append(os.Environ(), CA_WORKER_TEST_ENV+"="+string(data))
 	cmd.Stdout, cmd.Stderr = log, log
 	require.NoError(t, cmd.Start())
-	w := &caTestWorker{cmd: cmd, done: make(chan struct{})}
-	go func() { w.err = cmd.Wait(); close(w.done) }()
+	require.NoError(t, log.Close()) // The subprocess owns its copy; orphan output must not hold Wait open.
 	t.Cleanup(func() {
-		select {
-		case <-w.done:
-		default:
-			_ = w.cmd.Process.Kill()
-		}
-		select {
-		case <-w.done:
-		case <-time.After(10 * time.Second):
-			t.Error("worker did not stop")
+		if t.Failed() {
+			t.Logf("CA worker output:\n%s", readCAFixture(t, log.Name()))
 		}
 	})
-	require.Eventually(t, func() bool { _, e := os.Stat(ready); return e == nil }, 10*time.Second, 10*time.Millisecond, "worker must enter the real update call")
-	return w
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if waitForContention {
+		require.Eventually(t, func() bool { _, e := os.Stat(ready); return e == nil }, 5*time.Second, 10*time.Millisecond, "worker did not encounter the held lock")
+	}
+	return cmd.Process, done
+}
+
+func waitCAWorker(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("CA worker did not exit")
+	}
+	return nil
 }
 
 func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
@@ -113,77 +116,57 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			first, second, operator := generateTestCA(t, "orphan-first"), generateTestCA(t, "orphan-second"), generateTestCA(t, "orphan-operator")
 			operatorPath := filepath.Join(s.local, "operator.crt")
 			require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
-			require.NoError(t, updateMitmCATrust(first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(t.Context(), first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			firstLeaf, secondLeaf, operatorLeaf := caPathTestLeaf(t, first.certPEM, first.keyPEM), caPathTestLeaf(t, second.certPEM, second.keyPEM), caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			s.verify(t, firstLeaf, operatorLeaf)
 			originalPath := os.Getenv("PATH")
-			gate, release, pids := filepath.Join(t.TempDir(), "gate"), filepath.Join(t.TempDir(), "release"), filepath.Join(t.TempDir(), "pids")
-			python, err := exec.LookPath("python3")
-			require.NoError(t, err)
-			t.Setenv("OPENSANDBOX_CA_TEST_PYTHON", python)
-			t.Setenv("OPENSANDBOX_CA_TEST_UPDATER", s.updater)
-			t.Setenv("OPENSANDBOX_CA_TEST_PIDS", pids)
-			t.Setenv("OPENSANDBOX_CA_TEST_STARTED", gate)
-			t.Setenv("OPENSANDBOX_CA_TEST_RELEASE", release)
-			if crash == "updater" {
-				t.Setenv("OPENSANDBOX_CA_TEST_CLOSE_OUTPUT", "1")
-			} else {
-				t.Setenv("OPENSANDBOX_CA_TEST_CLOSE_OUTPUT", "0")
-			}
-			t.Setenv("OPENSANDBOX_CA_TEST_GATE_CODE", "import os,sys,time\nfrom pathlib import Path\np=os.getppid(); assert p>1\nassert os.get_inheritable(3)\nargv=(Path('/proc')/str(p)/'cmdline').read_bytes().split(bytes([0]))\nassert os.fsencode(os.environ['OPENSANDBOX_CA_TEST_UPDATER']) in argv\nPath(os.environ['OPENSANDBOX_CA_TEST_PIDS']).write_text(str(p)+' '+str(os.getpid()))\nif os.environ.get('OPENSANDBOX_CA_TEST_CLOSE_OUTPUT')=='1': os.close(1); os.close(2)\nPath(os.environ['OPENSANDBOX_CA_TEST_STARTED']).touch()\nrelease=Path(os.environ['OPENSANDBOX_CA_TEST_RELEASE'])\nwhile not release.exists(): time.sleep(0.01)\nreal=os.environ['OPENSANDBOX_CA_TEST_OPENSSL']; os.execv(real,[real]+sys.argv[1:])")
-			interceptCApathRehash(t, s, "  exec \"$OPENSANDBOX_CA_TEST_PYTHON\" -c \"$OPENSANDBOX_CA_TEST_GATE_CODE\" \"$@\"")
+			gate := t.TempDir()
+			pids, release := filepath.Join(gate, "pids"), filepath.Join(gate, "release")
+			t.Setenv("OPENSANDBOX_CA_TEST_GATE", gate)
+			t.Setenv("OPENSANDBOX_CA_TEST_CRASH", crash)
+			interceptCApathRehash(t, s, `  set -e
+  if [ "$OPENSANDBOX_CA_TEST_CRASH" = updater ]; then exec 1>&- 2>&-; fi
+  echo "$PPID $$" > "$OPENSANDBOX_CA_TEST_GATE/writing"
+  mv "$OPENSANDBOX_CA_TEST_GATE/writing" "$OPENSANDBOX_CA_TEST_GATE/pids"
+  while [ ! -e "$OPENSANDBOX_CA_TEST_GATE/release" ]; do sleep 0.01; done`)
 			both := append(append([]byte(nil), first.certPEM...), second.certPEM...)
-			old := startCAWorker(t, s, both, os.Getenv("PATH"))
+			old, oldDone := startCAWorker(t, s, both, false)
 			lockPath := filepath.Join(s.certs, MITM_CA_UPDATE_LOCK_FILE)
-			t.Cleanup(func() {
-				if err := os.WriteFile(release, nil, 0600); err != nil {
-					t.Errorf("release updater gate: %v", err)
+			tryLock := func() error {
+				f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+				if err != nil {
+					return err
 				}
-				require.Eventually(t, func() bool {
-					f, e := os.OpenFile(lockPath, os.O_RDWR, 0)
-					if e != nil {
-						return false
-					}
-					defer f.Close()
-					return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil
-				}, 10*time.Second, 10*time.Millisecond, "released updater subtree must eventually close its inherited lock")
+				defer f.Close()
+				return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			}
+			t.Cleanup(func() {
+				require.NoError(t, os.WriteFile(release, nil, 0600))
+				require.Eventually(t, func() bool { return tryLock() == nil }, 10*time.Second, 10*time.Millisecond, "updater subtree did not release its lock")
 			})
-			require.Eventually(t, func() bool { _, e := os.Stat(gate); return e == nil }, 10*time.Second, 10*time.Millisecond)
-			pidData, err := os.ReadFile(pids)
-			require.NoError(t, err)
-			fields := strings.Fields(string(pidData))
-			require.Len(t, fields, 2)
-			updaterPID, err := strconv.Atoi(fields[0])
-			require.NoError(t, err)
-			childPID, err := strconv.Atoi(fields[1])
+			require.Eventually(t, func() bool { _, e := os.Stat(pids); return e == nil }, 10*time.Second, 10*time.Millisecond)
+			var updaterPID, childPID int
+			_, err := fmt.Sscan(string(readCAFixture(t, pids)), &updaterPID, &childPID)
 			require.NoError(t, err)
 			require.Greater(t, updaterPID, 1)
 			require.Greater(t, childPID, 1)
-			if crash == "worker" {
-				require.NoError(t, old.cmd.Process.Kill())
-			} else {
-				argv, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(updaterPID), "cmdline"))
-				require.NoError(t, err)
-				require.Contains(t, strings.Split(string(argv), string([]byte{0})), s.updater)
-				require.NoError(t, unix.Kill(updaterPID, unix.SIGKILL))
-				// The gated child closed only stdout/stderr, not the lock descriptor.
-				// The worker returns through its ordinary error cleanup while rehash lives.
-			}
-			select {
-			case <-old.done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("old worker did not exit")
-			}
-			require.Error(t, old.err)
-			require.NoError(t, unix.Kill(childPID, 0), "the actual rehash child must outlive the crashed parent")
-			probe, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+			argv := readCAFixture(t, fmt.Sprintf("/proc/%d/cmdline", updaterPID))
+			require.Contains(t, strings.Split(string(argv), "\x00"), s.updater)
+			target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/3", childPID))
 			require.NoError(t, err)
-			lockErr := unix.Flock(int(probe.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-			require.NoError(t, probe.Close())
-			require.True(t, errors.Is(lockErr, unix.EWOULDBLOCK), "an inherited child descriptor, not the dead worker, must retain the lock: %v", lockErr)
+			require.Equal(t, lockPath, target, "rehash inherited the actual update lock")
+			if crash == "worker" {
+				require.NoError(t, old.Kill())
+			} else {
+				require.NoError(t, unix.Kill(updaterPID, unix.SIGKILL))
+			}
+			require.Error(t, waitCAWorker(t, oldDone))
+			require.NoError(t, unix.Kill(childPID, 0), "the actual rehash child must outlive the crashed parent")
+			require.ErrorIs(t, tryLock(), unix.EWOULDBLOCK)
 			paths, err := filepath.Glob(filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt"))
 			require.NoError(t, err)
-			paths = append(paths, operatorPath, s.bundlePath+".new", filepath.Join(s.local, "opensandbox-mitmproxy", MITM_CA_REFRESH_MARKER))
+			require.Len(t, paths, 2)
+			paths = append(paths, operatorPath, s.bundlePath, s.bundlePath+".new", filepath.Join(s.local, "opensandbox-mitmproxy", MITM_CA_REFRESH_MARKER))
 			type snapshot struct {
 				path string
 				info os.FileInfo
@@ -193,40 +176,25 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			for _, path := range paths {
 				info, e := os.Stat(path)
 				require.NoError(t, e)
-				data, e := os.ReadFile(path)
-				require.NoError(t, e)
-				saved = append(saved, snapshot{path, info, data})
+				saved = append(saved, snapshot{path, info, readCAFixture(t, path)})
 			}
-			next := startCAWorker(t, s, second.certPEM, originalPath)
-			timer, tick := time.NewTimer(150*time.Millisecond), time.NewTicker(10*time.Millisecond)
-			defer timer.Stop()
-			defer tick.Stop()
-		blocked:
-			for {
-				for _, before := range saved {
-					info, e := os.Stat(before.path)
-					require.NoError(t, e)
-					require.True(t, os.SameFile(before.info, info), "a waiting worker replaced %s", before.path)
-					require.Equal(t, before.info.ModTime(), info.ModTime())
-					data, e := os.ReadFile(before.path)
-					require.NoError(t, e)
-					require.Equal(t, before.data, data, "a waiting worker mutated %s", before.path)
-				}
-				select {
-				case <-next.done:
-					t.Fatalf("next worker completed while old rehash was alive: %v", next.err)
-				case <-timer.C:
-					break blocked
-				case <-tick.C:
-				}
+			t.Setenv("PATH", originalPath)
+			s.recordUpdates(t)
+			waiter, canceled := startCAWorker(t, s, second.certPEM, true)
+			require.NoError(t, waiter.Signal(unix.SIGTERM))
+			require.NoError(t, waitCAWorker(t, canceled), "worker must return context.Canceled, not die by signal")
+			require.ErrorIs(t, tryLock(), unix.EWOULDBLOCK, "cancellation must leave the old writer locked")
+			require.NoFileExists(t, s.updater+".args", "the canceled waiter must not invoke the updater")
+			_, next := startCAWorker(t, s, second.certPEM, true)
+			for _, before := range saved {
+				info, e := os.Stat(before.path)
+				require.NoError(t, e)
+				require.True(t, os.SameFile(before.info, info), "a waiting worker replaced %s", before.path)
+				require.Equal(t, before.info.ModTime(), info.ModTime())
+				require.Equal(t, before.data, readCAFixture(t, before.path), "a waiting worker mutated %s", before.path)
 			}
 			require.NoError(t, os.WriteFile(release, nil, 0600))
-			select {
-			case <-next.done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("next worker did not resume after the old updater subtree finished")
-			}
-			require.NoError(t, next.err)
+			require.NoError(t, waitCAWorker(t, next), "uncanceled worker must resume after the old writer exits")
 			s.verify(t, secondLeaf, operatorLeaf)
 			s.rejectLeaf(t, firstLeaf)
 		})

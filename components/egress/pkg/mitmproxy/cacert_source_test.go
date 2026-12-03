@@ -343,22 +343,6 @@ func TestReadPrivateCACertRetainsOpenedVersionAfterRemoval(t *testing.T) {
 	require.Equal(t, replacement, readCAFixture(t, source))
 }
 
-func TestExportRootCAPreservesPublicCertificateChain(t *testing.T) {
-	confDir := t.TempDir()
-	exportDir := filepath.Join(t.TempDir(), "shared")
-	signer := generateTestCA(t, "signing-ca")
-	chainCA := generateTestCA(t, "public-chain-ca")
-	bundle := append(append([]byte(nil), signer.certPEM...), chainCA.certPEM...)
-	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), bundle, 0o600))
-	var installed []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(cert []byte) error {
-		installed = cert
-		return nil
-	}))
-	require.Equal(t, bundle, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)), "matching signer validation must not drop public chain certificates")
-	require.Equal(t, bundle, installed)
-}
-
 func TestExportRootCARejectsPrivateKeyInPublicSource(t *testing.T) {
 	confDir := t.TempDir()
 	exportDir := filepath.Join(t.TempDir(), "shared")

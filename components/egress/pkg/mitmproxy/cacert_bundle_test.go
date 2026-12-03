@@ -58,16 +58,15 @@ func TestExportRootCAEmitsCanonicalDERBundle(t *testing.T) {
 	canonical := append(append([]byte(nil), first.certPEM...), second.certPEM...)
 	input := append([]byte("\r\n\t"), bytes.ReplaceAll(canonical, []byte("\n"), []byte("\r\n"))...)
 	input = append(input, []byte(" \t\r\n")...)
-	confDir := t.TempDir()
-	exportDir := filepath.Join(t.TempDir(), "shared")
-	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), input, 0o600))
-	var installed []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(cert []byte) error {
-		installed = cert
-		return nil
-	}))
-	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
-	require.NoError(t, err)
-	require.Equal(t, canonical, exported, "only re-encoded validated DER, in original certificate order, is public")
-	require.Equal(t, canonical, installed)
+	for _, source := range [][]byte{canonical, input} {
+		confDir, exportDir := t.TempDir(), filepath.Join(t.TempDir(), "shared")
+		require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), source, 0o600))
+		var installed []byte
+		require.NoError(t, exportRootCA(confDir, "", exportDir, func(cert []byte) error {
+			installed = cert
+			return nil
+		}))
+		require.Equal(t, canonical, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)), "export the full validated chain in its original order")
+		require.Equal(t, canonical, installed)
+	}
 }

@@ -33,7 +33,7 @@ func TestMitmCApathSurvivesDeletionOnlySameSubjectUpdate(t *testing.T) {
 	require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
 	operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 	bundle := append(append([]byte(nil), first.certPEM...), second.certPEM...)
-	require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 	hash := exec.Command(s.openssl, "x509", "-subject_hash", "-noout")
 	hash.Stdin = bytes.NewReader(first.certPEM)
 	output, err := hash.Output()
@@ -54,7 +54,7 @@ func TestMitmCApathSurvivesDeletionOnlySameSubjectUpdate(t *testing.T) {
 	revokedLeaf := caPathTestLeaf(t, revoked.certPEM, revoked.keyPEM)
 	s.verify(t, revokedLeaf, leaf, operatorLeaf)
 	// Remove whichever certificate actually occupied hash.0, not an assumed order.
-	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.rejectLeaf(t, revokedLeaf)
 	s.verify(t, leaf, operatorLeaf)
 	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))

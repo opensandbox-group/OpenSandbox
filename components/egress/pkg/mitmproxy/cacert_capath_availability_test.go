@@ -118,13 +118,20 @@ func interceptCApathRehash(t *testing.T, s *caPathTestStore, body string) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+func (s *caPathTestStore) recordUpdates(t *testing.T) {
+	t.Helper()
+	t.Setenv("OPENSANDBOX_CA_TEST_UPDATER", s.updater)
+	s.updater = filepath.Join(t.TempDir(), "updater")
+	require.NoError(t, os.WriteFile(s.updater, []byte("#!/bin/sh\nset -e\nprintf '%s\\n' \"$*\" >> \"$0.args\"\nexec \"$OPENSANDBOX_CA_TEST_UPDATER\" \"$@\"\n"), 0755))
+}
+
 func TestMitmCApathKeepsOperatorTrustDuringOrdinaryUpdates(t *testing.T) {
 	for _, change := range []string{"unchanged", "addition"} {
 		t.Run(change, func(t *testing.T) {
 			s := newCApathTestStore(t)
 			first, second, operator := generateTestCA(t, "ordinary-first"), generateTestCA(t, "ordinary-second"), generateTestCA(t, "ordinary-operator")
 			require.NoError(t, os.WriteFile(filepath.Join(s.local, "operator.crt"), operator.certPEM, 0644))
-			require.NoError(t, updateMitmCATrust(first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(t.Context(), first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			leaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			s.verify(t, leaf)
 			t.Setenv("OPENSANDBOX_CA_TEST_LEAF", leaf)
@@ -138,7 +145,7 @@ func TestMitmCApathKeepsOperatorTrustDuringOrdinaryUpdates(t *testing.T) {
 			if change == "addition" {
 				bundle = append(append([]byte(nil), bundle...), second.certPEM...)
 			}
-			require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(t.Context(), bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 			s.verify(t, leaf)
 			if change == "addition" {
 				require.FileExists(t, leaf+".rehashed", "addition must reach rehash")
@@ -218,11 +225,9 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			}
 			confDir, exportDir := t.TempDir(), t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), ca.certPEM, 0600))
-			probe := filepath.Join(t.TempDir(), "updater")
-			t.Setenv("OPENSANDBOX_CA_TEST_UPDATER", s.updater)
-			require.NoError(t, os.WriteFile(probe, []byte("#!/bin/sh\nset -e\nprintf '%s\\n' \"$*\" >> \"$0.args\"\nexec \"$OPENSANDBOX_CA_TEST_UPDATER\" \"$@\"\n"), 0755))
+			s.recordUpdates(t)
 			install := func(cert []byte) error {
-				return updateMitmCATrust(cert, s.sources(), s.bundlePath, probe, s.args...)
+				return updateMitmCATrust(t.Context(), cert, s.sources(), s.bundlePath, s.updater, s.args...)
 			}
 			leaves := append(operatorLeaves, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
 			var observed [3]string
@@ -251,7 +256,7 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 				require.NotContains(t, []string{name, fallback}, filepath.Base(observed[0]), "reserve the source name used by either reader")
 			}
 			require.Equal(t, operator.certPEM, readCAFixture(t, path))
-			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(readCAFixture(t, probe+".args")), "three real updater calls, none with --fresh")
+			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(readCAFixture(t, s.updater+".args")), "three real updater calls, none with --fresh")
 		})
 	}
 }
@@ -281,7 +286,7 @@ func TestMitmCApathAllowsSameCertificateName(t *testing.T) {
 			require.NoError(t, os.Mkdir(operatorDir, 0755))
 			operatorPath := filepath.Join(operatorDir, name)
 			require.NoError(t, os.WriteFile(operatorPath, operator, 0644))
-			require.NoError(t, updateMitmCATrust(ca.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(t.Context(), ca.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			require.NoFileExists(t, filepath.Join(s.local, "opensandbox-mitmproxy", name), "the operator already owns this basename")
 			target, err := filepath.EvalSymlinks(filepath.Join(s.certs, strings.TrimSuffix(name, ".crt")+".pem"))
 			require.NoError(t, err)
@@ -297,7 +302,7 @@ func TestMitmCApathIgnoresDisabledSystemSourceName(t *testing.T) {
 	name := fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, sha256.Sum256(ca.certPEM))
 	require.NoError(t, os.WriteFile(filepath.Join(s.system, name), disabled.certPEM, 0644))
 	require.NoError(t, os.WriteFile(s.config, []byte("!"+name+"\n"), 0600))
-	require.NoError(t, updateMitmCATrust(ca.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), ca.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.verify(t, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
 	s.rejectLeaf(t, caPathTestLeaf(t, disabled.certPEM, disabled.keyPEM))
 }
@@ -308,18 +313,18 @@ func TestMitmCApathRecoversInterruptedDeletionRefresh(t *testing.T) {
 	operatorPath := filepath.Join(s.local, "operator.crt")
 	require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
 	bundle := append(append([]byte(nil), removed.certPEM...), retained.certPEM...)
-	require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 	operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 	retainedLeaf := caPathTestLeaf(t, retained.certPEM, retained.keyPEM)
 	removedLeaf := caPathTestLeaf(t, removed.certPEM, removed.keyPEM)
 	s.verify(t, removedLeaf, operatorLeaf, retainedLeaf)
 	originalPath := os.Getenv("PATH")
 	interceptCApathRehash(t, s, "  echo forced-rehash-failure >&2\n  exit 19")
-	require.ErrorContains(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...), "forced-rehash-failure")
+	require.ErrorContains(t, updateMitmCATrust(t.Context(), retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...), "forced-rehash-failure")
 	s.assertLeafTrust(t, operatorLeaf, false, "-CApath")
 	t.Setenv("PATH", originalPath)
 	// The desired source set is now unchanged; pending recovery must still rehash.
-	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.verify(t, operatorLeaf, retainedLeaf)
 	s.rejectLeaf(t, removedLeaf)
 	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
@@ -336,7 +341,7 @@ func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
 			retainedLeaves := []string{caPathTestLeaf(t, operator.certPEM, operator.keyPEM)}
 			if stage == "addition" {
 				existing := generateTestCA(t, "existing-addition")
-				require.NoError(t, updateMitmCATrust(existing.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+				require.NoError(t, updateMitmCATrust(t.Context(), existing.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 				bundle = append(bundle, existing.certPEM...)
 				retainedLeaves = append(retainedLeaves, caPathTestLeaf(t, existing.certPEM, existing.keyPEM))
 			} else {
@@ -348,12 +353,12 @@ func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
 			bundle = append(bundle, added.certPEM...)
 			originalPath := os.Getenv("PATH")
 			interceptCApathRehash(t, s, "  echo forced-addition-rehash-failure >&2\n  exit 19")
-			require.ErrorContains(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...), "forced-addition-rehash-failure")
+			require.ErrorContains(t, updateMitmCATrust(t.Context(), bundle, s.sources(), s.bundlePath, s.updater, s.args...), "forced-addition-rehash-failure")
 			// The first attempt must remain incremental despite its new pending marker.
 			s.verify(t, retainedLeaves...)
 			s.assertLeafTrust(t, newLeaf, false, "-CApath")
 			t.Setenv("PATH", originalPath)
-			require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(t.Context(), bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 			s.verify(t, newLeaf)
 			s.verify(t, retainedLeaves...)
 			require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
@@ -368,7 +373,7 @@ func TestMitmCApathAndBundleDiscardKilledUpdaterState(t *testing.T) {
 	removed, retained, operator := generateTestCA(t, "killed-removed"), generateTestCA(t, "killed-retained"), generateTestCA(t, "killed-operator")
 	operatorPath := filepath.Join(s.local, "operator.crt")
 	require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
-	require.NoError(t, updateMitmCATrust(removed.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), removed.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	removedLeaf := caPathTestLeaf(t, removed.certPEM, removed.keyPEM)
 	retainedLeaf := caPathTestLeaf(t, retained.certPEM, retained.keyPEM)
 	operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
@@ -379,11 +384,11 @@ func TestMitmCApathAndBundleDiscardKilledUpdaterState(t *testing.T) {
 	t.Setenv("OPENSANDBOX_CA_TEST_KILL_CODE", "import os,signal; from pathlib import Path; p=os.getppid(); assert p>1; argv=(Path('/proc')/str(p)/'cmdline').read_bytes().split(bytes([0])); assert os.fsencode(os.environ['OPENSANDBOX_CA_TEST_UPDATER']) in argv; os.kill(p,signal.SIGKILL)")
 	interceptCApathRehash(t, s, "  echo forced-updater-hard-kill >&2\n  exec \"$OPENSANDBOX_CA_TEST_PYTHON\" -c \"$OPENSANDBOX_CA_TEST_KILL_CODE\"")
 	both := append(append([]byte(nil), removed.certPEM...), retained.certPEM...)
-	err = updateMitmCATrust(both, s.sources(), s.bundlePath, s.updater, s.args...)
+	err = updateMitmCATrust(t.Context(), both, s.sources(), s.bundlePath, s.updater, s.args...)
 	require.ErrorContains(t, err, "signal: killed", "the updater itself must be SIGKILLed, not normally exit through its cleanup trap")
 	require.True(t, bytes.Contains(readCAFixture(t, s.bundlePath+".new"), removed.certPEM), "the real orphan must contain the issuer removed by the next update")
 	t.Setenv("PATH", originalPath)
-	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+	require.NoError(t, updateMitmCATrust(t.Context(), retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.verify(t, retainedLeaf, operatorLeaf)
 	s.rejectLeaf(t, removedLeaf)
 	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
