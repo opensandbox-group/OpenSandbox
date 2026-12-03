@@ -1599,6 +1599,24 @@ def test_http_renew_sets_future_timestamp_without_create_limit(http_fsb, delta_s
     assert datetime.fromisoformat(cr["spec"]["expireTime"]) == new_expiration
 
 
+def test_http_renew_reports_the_saved_whole_second_expiry(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    requested = datetime.now(timezone.utc).replace(microsecond=900_000) + timedelta(hours=2)
+
+    renewed = client.post(
+        f"/v1/sandboxes/{sandbox_id}/renew-expiration",
+        json={"expiresAt": requested.isoformat()},
+    )
+    fetched = client.get(f"/v1/sandboxes/{sandbox_id}")
+
+    assert renewed.status_code == 200
+    saved = datetime.fromtimestamp(fake.last_update.expires_at_unix_seconds, tz=timezone.utc)
+    assert saved == requested.replace(microsecond=0)
+    for body in (renewed.json(), fetched.json()):
+        assert datetime.fromisoformat(body["expiresAt"].replace("Z", "+00:00")) == saved
+
+
 def test_http_renew_and_delete_use_uid_fences(http_fsb):
     client, fake, _ = http_fsb
     created = client.post(
