@@ -102,6 +102,7 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
 	}
 
+	snapshotCheckStarted := time.Now()
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
 	if err := e.readClient().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Spec.RestoreFromSnapshot}, snapshot); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -122,6 +123,7 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if err := e.verifyNodeRuntime(ctx, snapshot); err != nil {
 		return runtimeGateResult(err)
 	}
+	snapshotCheckFinished := time.Now()
 	podName := restorePodName(bs.Name)
 	pod := &corev1.Pod{}
 	getErr := e.readClient().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: podName}, pod)
@@ -177,8 +179,16 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 		if !hasRestoreSchedulingGate(pod) {
 			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: restoreSchedulingGate})
 		}
-		if err := e.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
-			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+		createStarted := time.Now()
+		if err := e.Client.Create(ctx, pod); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+			}
+		} else {
+			logRestoreStage(ctx, bs, pod, "pod_created", createStarted,
+				"snapshotCheckStartedAtUTC", snapshotCheckStarted.UTC().Format(time.RFC3339Nano),
+				"snapshotCheckFinishedAtUTC", snapshotCheckFinished.UTC().Format(time.RFC3339Nano),
+				"snapshotCheckDurationMs", snapshotCheckFinished.Sub(snapshotCheckStarted).Milliseconds())
 		}
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 	}
@@ -207,6 +217,14 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 			return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 		}
 	}
+	var readyFields []any
+	logger := logf.FromContext(ctx).V(1)
+	if wasReady {
+		readyFields = restoreReadyLogFields(pod, time.Now())
+		if logger.Enabled() {
+			logger.Info("VM restore probing Ready Pod", append(restoreLogKeys(bs, pod), readyFields...)...)
+		}
+	}
 	probe := e.HealthProbe
 	if probe == nil {
 		probe = ProbeExecdHTTP
@@ -217,6 +235,7 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 		// A speculative probe must not tie up the Ready watch behind the full HTTP timeout.
 		probeCtx, cancelProbe = context.WithTimeout(ctx, 200*time.Millisecond)
 	}
+	probeStarted := time.Now()
 	probeErr := probe(probeCtx, pod)
 	probeFinished := time.Now()
 	cancelProbe()
@@ -225,6 +244,15 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreTimeout, nil
 		}
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
+	if logger.Enabled() {
+		msg := "VM restore Ready Pod passed execd probe"
+		if !wasReady {
+			msg = "VM restore pre-Ready Pod passed execd probe"
+		}
+		logger.Info(msg, append(restoreLogKeys(bs, pod),
+			"probeFinishedAtUTC", probeFinished.UTC().Format(time.RFC3339Nano),
+			"durationMs", probeFinished.Sub(probeStarted).Milliseconds())...)
 	}
 	// Health checks can span deletion or replacement. The responding process
 	// must still belong to the same accepted Pod and snapshot when we finish.
@@ -255,9 +283,13 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if !utils.IsPodReady(currentPod) {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 	}
-	if !wasReady && runningRestoreContainerID(currentPod) != earlyContainerID {
-		// Pod UID and IP may survive a restart; the health result may not.
-		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	if !wasReady {
+		// Pod UID and IP may survive a restart. Never use a speculative
+		// response from a different container instance to publish the endpoint.
+		if runningRestoreContainerID(currentPod) != earlyContainerID {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+		}
+		readyFields = restoreReadyLogFields(currentPod, time.Now())
 	}
 	if net.ParseIP(currentPod.Status.PodIP) == nil || currentPod.Status.PodIP != pod.Status.PodIP {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
@@ -265,13 +297,16 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if err := e.verifyNodeRuntime(ctx, currentSnapshot); err != nil {
 		return runtimeGateResult(err)
 	}
-	if err := e.publishRestoreEndpoint(ctx, bs, currentPod.Status.PodIP); err != nil {
+	endpointStarted := time.Now()
+	published, err := e.publishRestoreEndpoint(ctx, bs, currentPod.Status.PodIP)
+	if err != nil {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
 	}
-	if !wasReady {
-		logf.FromContext(ctx).Info("VM restore used pre-Ready execd probe", "batchSandboxUID", bs.UID,
-			"attempt", restoreAttempt(bs), "podUID", currentPod.UID,
-			"probeFinishedAtUTC", probeFinished.UTC().Format(time.RFC3339Nano))
+	endpointFinished := time.Now()
+	if published {
+		// Emit the successful probe only for the reconcile that advances endpoint publication.
+		logRestoreStageAt(ctx, bs, pod, "execd_healthy", probeStarted, probeFinished, readyFields...)
+		logRestoreStageAt(ctx, bs, currentPod, "endpoint_published", endpointStarted, endpointFinished)
 	}
 	return sandboxv1alpha1.BatchSandboxPhaseSucceed, "", nil
 }
@@ -286,6 +321,36 @@ func runningRestoreContainerID(pod *corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+func restoreReadyLogFields(pod *corev1.Pod, observedAt time.Time) []any {
+	fields := []any{"readyObservedAtUTC", observedAt.UTC().Format(time.RFC3339Nano)}
+	if ready := utils.GetPodReadyCondition(pod.Status); ready != nil && !ready.LastTransitionTime.IsZero() {
+		fields = append(fields, "podReadyTransitionUTC", ready.LastTransitionTime.UTC().Format(time.RFC3339Nano))
+	}
+	return fields
+}
+
+func logRestoreStage(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, stage string, started time.Time, fields ...any) {
+	logRestoreStageAt(ctx, bs, pod, stage, started, time.Now(), fields...)
+}
+
+func logRestoreStageAt(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, stage string, started, finished time.Time, fields ...any) {
+	keys := append(restoreLogKeys(bs, pod), "stage", stage,
+		"startedAtUTC", started.UTC().Format(time.RFC3339Nano), "finishedAtUTC", finished.UTC().Format(time.RFC3339Nano),
+		"durationMs", finished.Sub(started).Milliseconds())
+	logf.FromContext(ctx).Info("VM restore stage completed", append(keys, fields...)...)
+}
+
+func restoreLogKeys(bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod) []any {
+	keys := []any{
+		"namespace", bs.Namespace, "batchSandbox", bs.Name, "batchSandboxUID", string(bs.UID),
+		"snapshotUID", bs.Annotations[AnnotationRestoreSnapshotUID], "attempt", restoreAttempt(bs),
+	}
+	if pod != nil {
+		keys = append(keys, "pod", pod.Name, "podUID", string(pod.UID))
+	}
+	return keys
 }
 
 func (e *KubernetesRestoreExecutor) continuationTestEnabled(bs *sandboxv1alpha1.BatchSandbox) bool {
@@ -441,31 +506,34 @@ func restoreTimedOut(bs *sandboxv1alpha1.BatchSandbox) bool {
 
 // The normal reconciliation path is bypassed by restore. Publish the existing
 // endpoint annotation contract before success, fenced to the accepted request.
-func (e *KubernetesRestoreExecutor) publishRestoreEndpoint(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, podIP string) error {
+func (e *KubernetesRestoreExecutor) publishRestoreEndpoint(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, podIP string) (bool, error) {
 	current := &sandboxv1alpha1.BatchSandbox{}
 	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
-		return err
+		return false, err
 	}
 	if !sameRestoreRequest(current, bs) {
-		return fmt.Errorf("restore request changed before endpoint publication")
+		return false, fmt.Errorf("restore request changed before endpoint publication")
 	}
 	switch current.Status.Phase {
 	case sandboxv1alpha1.BatchSandboxPhaseSucceed, sandboxv1alpha1.BatchSandboxPhaseFailed:
-		return fmt.Errorf("restore already reached a terminal phase before endpoint publication")
+		return false, fmt.Errorf("restore already reached a terminal phase before endpoint publication")
 	}
 	raw, err := json.Marshal([]string{podIP})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if current.Annotations[AnnotationSandboxEndpoints] == string(raw) {
-		return nil
+		return false, nil
 	}
 	patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if current.Annotations == nil {
 		current.Annotations = map[string]string{}
 	}
 	current.Annotations[AnnotationSandboxEndpoints] = string(raw)
-	return e.Client.Patch(ctx, current, patch)
+	if err := e.Client.Patch(ctx, current, patch); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (e *KubernetesRestoreExecutor) readClient() client.Reader {
@@ -519,7 +587,12 @@ func (e *KubernetesRestoreExecutor) activateRestorePod(ctx context.Context, bs *
 	}
 	base := pod.DeepCopy()
 	pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool { return gate.Name == restoreSchedulingGate })
-	return e.Client.Patch(ctx, pod, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	started := time.Now()
+	if err := e.Client.Patch(ctx, pod, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	logRestoreStage(ctx, bs, pod, "pod_activated", started)
+	return nil
 }
 
 // An empty phase means this snapshot is eligible for Pod restore validation.

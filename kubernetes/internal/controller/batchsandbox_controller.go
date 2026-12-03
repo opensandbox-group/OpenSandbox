@@ -96,6 +96,8 @@ type BatchSandboxReconciler struct {
 	RestoreExecutor RestoreExecutor
 	// DefaultRestoreExecutor overrides the fallback executor; test seam.
 	DefaultRestoreExecutor RestoreExecutor
+	// RestorePollInterval shortens the fallback poll for active restores only.
+	RestorePollInterval time.Duration
 }
 
 // +kubebuilder:rbac:groups=node.k8s.io,resources=runtimeclasses,verbs=get

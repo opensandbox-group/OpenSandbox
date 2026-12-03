@@ -136,8 +136,8 @@ spec:
         {{- if .Values.controller.snapshot.resumePullSecret }}
         - --resume-pull-secret={{ .Values.controller.snapshot.resumePullSecret }}
         {{- end }}
-        {{- with .Values.controller.extraArgs }}
-        {{- toYaml . | nindent 8 }}
+        {{- with .Values.controller.snapshot.restorePollInterval }}
+        - {{ printf "--restore-poll-interval=%s" . | quote }}
         {{- end }}
         ports:
         - name: health
