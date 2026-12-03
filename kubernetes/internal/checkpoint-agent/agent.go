@@ -15,8 +15,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	criapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
@@ -66,15 +68,18 @@ type RestoreManifestInputProvider func(context.Context, string, *sandboxv1alpha1
 // whose source Pod is running on NodeName; all metadata is fenced by CR UID,
 // generation, and the agent claim annotation before status publication.
 type Agent struct {
-	Client              client.Client
-	APIReader           client.Reader
-	NodeName            string
-	AgentPodUID         string
-	ContainerdSocket    string
-	ContainerdStateDir  string
-	ContainerdNamespace string
-	ScratchDir          string
-	RestoreArtifactRoot string
+	Client                 client.Client
+	APIReader              client.Reader
+	NodeName               string
+	AgentPodUID            string
+	ContainerdSocket       string
+	ContainerdStateDir     string
+	ContainerdNamespace    string
+	ScratchDir             string
+	CleanupTerminalScratch bool
+	terminalScratchProbe   func(context.Context, string, string) bool
+	terminalScratchCRI     criapi.RuntimeServiceClient
+	RestoreArtifactRoot    string
 	// RestoreLogicalTemplate is the node-owned logical restore template
 	// identifier. It is intentionally separate from the Kubernetes
 	// RuntimeClass name (for example, firecracker-x86-v1 vs
@@ -111,6 +116,11 @@ type Agent struct {
 }
 
 func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
+	if a.CleanupTerminalScratch {
+		if err := mgr.Add(manager.RunnableFunc(a.runTerminalScratchSweep)); err != nil {
+			return err
+		}
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sandboxv1alpha1.SandboxSnapshot{}).
 		Complete(a)
@@ -140,7 +150,13 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	if observed != nil && !observed.DeletionTimestamp.IsZero() && observed.Spec.Policy.Type == sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot {
 		return a.cleanupSnapshot(ctx, observed)
 	}
-	if observed == nil || !observed.DeletionTimestamp.IsZero() || observed.Spec.Policy.Type != sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot || observed.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseCommitting {
+	if observed == nil || observed.Spec.Policy.Type != sandboxv1alpha1.SnapshotPolicyTypeVMSnapshot {
+		return nil
+	}
+	if a.CleanupTerminalScratch && terminalScratchPhase(observed) {
+		return a.cleanupTerminalScratch(ctx, observed)
+	}
+	if observed.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseCommitting {
 		return nil
 	}
 	if !a.acceptsSnapshot(observed) {
@@ -224,6 +240,11 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 	if err != nil {
 		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 	}
+	for _, root := range []string{publication.Owner.ArtifactRoot, publication.Owner.ResolverRoot, publication.Owner.LeaseRoot} {
+		if err := rejectPersistentRootInScratch(publication.Owner.ScratchRoot, root); err != nil {
+			return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
+		}
+	}
 	switch store.(type) {
 	case *FileArtifactStore, *OCIFileArtifactStore:
 		if err := requireUnusedPublicationPaths(publication); err != nil {
@@ -234,7 +255,12 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 		return a.fail(ctx, snapshot, ErrorArtifactUploadFailed, err)
 	}
 	store = publicationStore(store, publication.Owner)
-	if err := os.MkdirAll(checkpointDir, 0o750); err != nil {
+	if a.CleanupTerminalScratch {
+		err = createTerminalScratch(filepath.Join(publication.Owner.ScratchRoot, string(snapshot.UID), "checkpoint"), publication.Owner, snapshot, taskID)
+	} else {
+		err = os.MkdirAll(checkpointDir, 0o750)
+	}
+	if err != nil {
 		return a.fail(ctx, snapshot, ErrorCheckpointFailed, err)
 	}
 	dial := a.DialShim
@@ -254,7 +280,10 @@ func (a *Agent) ProcessSnapshot(ctx context.Context, observed *sandboxv1alpha1.S
 			// No artifact or lease publication will run. Seal only the end of
 			// this writer so the normal, deadline-fenced deletion can reap it.
 			publication.PublisherFinished = true
-			if sealErr := journal.Save(operationCtx, publication); sealErr != nil {
+			receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			sealErr := journal.Save(receiptCtx, publication)
+			cancel()
+			if sealErr != nil {
 				err = errors.Join(err, fmt.Errorf("record end of checkpoint writer: %w", sealErr))
 			}
 		}
