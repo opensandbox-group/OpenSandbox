@@ -155,7 +155,7 @@ type sourceStallMeasurement struct {
 func (m sourceStallMeasurement) toHealthSummary() map[string]any {
 	pingDist := report.ComputeLatencyDist(m.pingSamples)
 	out := map[string]any{
-		"healthy_throughout": m.failedProbes == 0 && m.execProbe.FailedProbes == 0 && m.maxDowntimeMs == 0 && m.execProbe.MaxDowntimeMs == 0,
+		"healthy_throughout": m.probes > 0 && m.failedProbes == 0 && m.maxDowntimeMs == 0 && m.execProbe.Probes > 0 && m.execProbe.FailedProbes == 0 && m.execProbe.MaxDowntimeMs == 0,
 		"baseline_ping_ms":   m.baselinePingMs,
 		"ping_probes":        m.probes,
 		"ping_ok":            m.okProbes,
@@ -792,60 +792,66 @@ func startSourceStallProbe(
 			downFailed = 0
 		}
 
+		finishExec := func() {
+			closeWindow(time.Now())
+			if len(samples) > 0 {
+				d := report.ComputeLatencyDist(samples)
+				execMeas.P50LatencyMs = d.P50Ms
+				execMeas.P99LatencyMs = d.P99Ms
+				execMeas.MaxLatencyMs = d.MaxMs
+			}
+			if len(errCounts) > 0 {
+				execMeas.Errors = errCounts
+			}
+			execDone <- execMeas
+		}
+		runExecOnce := func() bool {
+			eCtx, eCancel := context.WithTimeout(probeCtx, rootfsSourceExecProbeTimeout)
+			reqStart := time.Now()
+			out, err := client.runCommand(eCtx, endpointURL, headers, "echo health-ok")
+			elapsedMs := scaleElapsedMs(reqStart)
+			eCancel()
+			if probeCtx.Err() != nil {
+				finishExec()
+				return false
+			}
+			execMeas.Probes++
+			if err == nil && strings.TrimSpace(out) == "health-ok" {
+				execMeas.OKProbes++
+				samples = append(samples, elapsedMs)
+				closeWindow(time.Now())
+			} else {
+				execMeas.FailedProbes++
+				if err != nil {
+					errCounts[scaleErrorCode(err)]++
+				} else {
+					errCounts["unexpected_output"]++
+				}
+				if !inDown {
+					inDown = true
+					downStart = reqStart
+				}
+				downFailed++
+			}
+			return true
+		}
+
+		// Fire an immediate /command probe before waiting for the first ticker
+		// so fast captures still observe command-path health.
+		if !runExecOnce() {
+			return
+		}
+
 		ticker := time.NewTicker(rootfsSourceExecProbeInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-probeCtx.Done():
-				closeWindow(time.Now())
-				if len(samples) > 0 {
-					d := report.ComputeLatencyDist(samples)
-					execMeas.P50LatencyMs = d.P50Ms
-					execMeas.P99LatencyMs = d.P99Ms
-					execMeas.MaxLatencyMs = d.MaxMs
-				}
-				if len(errCounts) > 0 {
-					execMeas.Errors = errCounts
-				}
-				execDone <- execMeas
+				finishExec()
 				return
 			case <-ticker.C:
-				eCtx, eCancel := context.WithTimeout(probeCtx, rootfsSourceExecProbeTimeout)
-				reqStart := time.Now()
-				out, err := client.runCommand(eCtx, endpointURL, headers, "echo health-ok")
-				elapsedMs := scaleElapsedMs(reqStart)
-				eCancel()
-				if probeCtx.Err() != nil {
-					closeWindow(time.Now())
-					if len(samples) > 0 {
-						d := report.ComputeLatencyDist(samples)
-						execMeas.P50LatencyMs = d.P50Ms
-						execMeas.P99LatencyMs = d.P99Ms
-						execMeas.MaxLatencyMs = d.MaxMs
-					}
-					if len(errCounts) > 0 {
-						execMeas.Errors = errCounts
-					}
-					execDone <- execMeas
+				if !runExecOnce() {
 					return
-				}
-				execMeas.Probes++
-				if err == nil && strings.TrimSpace(out) == "health-ok" {
-					execMeas.OKProbes++
-					samples = append(samples, elapsedMs)
-					closeWindow(time.Now())
-				} else {
-					execMeas.FailedProbes++
-					if err != nil {
-						errCounts[scaleErrorCode(err)]++
-					} else {
-						errCounts["unexpected_output"]++
-					}
-					if !inDown {
-						inDown = true
-						downStart = reqStart
-					}
-					downFailed++
 				}
 			}
 		}

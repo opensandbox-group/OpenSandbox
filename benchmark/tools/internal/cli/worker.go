@@ -208,6 +208,16 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 	baseEnv := report.EnvironmentFingerprint{
 		PoolMode:        prof.Stack.FastSandbox.Pool.Mode,
 		ReadinessPollMs: 10,
+		OverlayBD: map[string]any{
+			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
+			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
+			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
+			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
+			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+			"template_disk_gib":    prof.Stack.Template.DiskGiB,
+			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
+			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
+		},
 	}
 
 	if a.NewCollectorClients != nil {
