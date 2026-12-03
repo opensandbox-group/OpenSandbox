@@ -25,6 +25,7 @@ integration workflow.
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,8 +46,10 @@ FAKE_PY = os.path.join(HERE, "cbv_fake_backend.py")
 PROFILES = ("firecracker-egress-pool", "firecracker-egress-resource-aware-pool")
 # Pre-change baseline for the byte-for-byte golden comparisons (override with
 # CBV_GOLDEN_BASE; the golden tests skip when the commit is not available,
-# e.g. in a shallow clone).
-GOLDEN_BASE = os.environ.get("CBV_GOLDEN_BASE", "4ae99691ff0a62594614df90a86ecbee07add966")
+# e.g. in a shallow clone). Bump in lockstep with CBV_GOLDEN_BASE in
+# .github/workflows/fast-sandbox-test.yml whenever a stage-list change is
+# intentional — WorkflowBaselineTest enforces the pairing.
+GOLDEN_BASE = os.environ.get("CBV_GOLDEN_BASE", "02be68b5fde9c74d69f5ba69a2dbb97c76f23c06")
 
 
 def find_bash():
@@ -250,27 +253,44 @@ printf 'UNVERIFIED|%s\n' "${STAGE_UNVERIFIED[@]+${STAGE_UNVERIFIED[@]}}"
 
 
 class StageGateTest(ShellCase):
-    def lanes(self, mode, script=ENV_SH):
-        out = self.sourced(LANES, script=script, EGRESS_INTERCEPTION_MODE=mode, OCI_STACK="1").stdout
+    def lanes(self, mode, oci_stack="1", script=ENV_SH):
+        out = self.sourced(LANES, script=script, EGRESS_INTERCEPTION_MODE=mode, OCI_STACK=oci_stack).stdout
         script_dir = os.path.dirname(os.path.abspath(script))
         return [l.replace(script_dir, "<SCRIPT_DIR>") for l in out.splitlines()
                 if l.startswith(("RUN|", "BEGIN|", "UNVERIFIED|", "SOURCE|"))]
 
-    def test_off_and_all_keep_the_stage_list(self):
-        off = self.lanes("")
-        self.assertEqual(self.lanes("all"), off)
+    def test_default_registers_bound_and_all_keeps_control_stages(self):
+        off = self.lanes("all")
+        self.assertEqual(self.lanes(""), self.lanes("credential-bound"))
         self.assertTrue(any(l.startswith("RUN|exchange resolver verify") and "|exchange_resolver_verify|tpl-oci" in l
                             for l in off))
-        self.assertFalse(any("credential-bound" in l or l.startswith("BEGIN|") for l in off))
+        self.assertFalse(any(l.startswith("BEGIN|") for l in off))
+        self.assertFalse(any("credential-bound" in l for l in off))
         self.assertIn("UNVERIFIED|", off)
 
     @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
     def test_off_stage_list_matches_baseline(self):
         base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
-        self.assertEqual(self.lanes(""), self.lanes("", script=base_sh))
+        self.assertEqual(self.lanes("all"), self.lanes("", script=base_sh))
 
-    def test_credential_bound_registers_both_lanes_and_blocks_exchange(self):
+    def test_native_rootfs_only_stage_registers_on_the_oci_lane(self):
+        # Both lanes register the stage by default; the native lane publishes
+        # an s3:// manifest, the overlaybd lane an oci:// pair.
         off = self.lanes("")
+        self.assertIn("RUN|rootfs-only snapshot verify (native template, FSEP-0001)|rootfs_only_verify|tpl-native", off)
+        self.assertIn("RUN|rootfs-only snapshot verify (overlaybd template, FSEP-0001)|rootfs_only_verify|tpl-oci", off)
+
+    def test_native_rootfs_only_stage_skips_without_the_oci_stack(self):
+        # OCI_STACK=0 native-only stacks cannot cold-boot a rootfs-only
+        # artifact: the FSEP-0001 restore kernel is staged on the OCI lane
+        # only, so the native stage must not register — and the overlaybd
+        # lane (the other rootfs-only registration) is a no-op there too.
+        off = self.lanes("", oci_stack="0")
+        self.assertFalse(any("rootfs_only_verify" in l for l in off))
+        self.assertFalse(any("rootfs-only snapshot verify (native template" in l for l in off))
+
+    def test_credential_bound_registers_both_lanes_and_runs_exchange(self):
+        off = self.lanes("all")
         cb = self.lanes("credential-bound")
         cb_runs = [l for l in cb if "credential_bound_verify" in l]
         self.assertEqual(cb_runs, [
@@ -280,14 +300,123 @@ class StageGateTest(ShellCase):
         # the one real implementation is sourced for each lane; no placeholder
         self.assertEqual([l for l in cb if l.startswith("SOURCE|")],
                          ["SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh"] * 2)
-        self.assertEqual([l for l in cb if l.startswith(("BEGIN|", "UNVERIFIED|"))], [
-            "BEGIN|exchange resolver verify (overlaybd template, OSEP-0025)",
-            "UNVERIFIED|BLOCKED: exchange under credential-bound (see I1)",
-        ])
-        self.assertFalse(any("exchange_resolver_verify" in l or "NOT_RUN" in l for l in cb))
+        self.assertEqual([l for l in cb if l.startswith(("BEGIN|", "UNVERIFIED|"))], ["UNVERIFIED|"])
+        self.assertTrue(any("exchange_resolver_verify" in l for l in cb))
+        self.assertFalse(any("NOT_RUN" in l for l in cb))
         # every other off-mode stage is still registered, in order
         kept = [l for l in cb if l.startswith("RUN|") and "credential_bound_verify" not in l]
-        self.assertEqual(kept, [l for l in off if l.startswith("RUN|") and "exchange_resolver_verify" not in l])
+        self.assertEqual(kept, [l for l in off if l.startswith("RUN|")])
+
+    def test_verify_credential_bound_delta_requires_mode_and_covers_egress_stages(self):
+        delta_body = r'''
+require_live_stack() { :; }
+printf '%s' tpl-native > "$WORK/template-id"
+printf '%s' tpl-oci > "$WORK/overlaybd-template-id"
+run_stage() { printf 'RUN|%s|%s|%s\n' "$1" "$2" "${3:-}"; }
+stage_begin() { printf 'BEGIN|%s\n' "$1"; }
+stage_end() { :; }
+source() { printf 'SOURCE|%s\n' "$1"; }
+verify_credential_bound
+printf 'UNVERIFIED|%s\n' "${STAGE_UNVERIFIED[*]:-}"
+'''
+        wrong = self.sourced(delta_body, EGRESS_INTERCEPTION_MODE="all", check=False)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("EGRESS_INTERCEPTION_MODE=credential-bound", wrong.stderr)
+
+        out = self.sourced(delta_body, EGRESS_INTERCEPTION_MODE="credential-bound", OCI_STACK="1").stdout
+        default = self.sourced(delta_body, EGRESS_INTERCEPTION_MODE="", OCI_STACK="1").stdout
+        self.assertEqual(default.replace("interception=default", "interception=credential-bound"), out)
+        fallback = self.sourced(delta_body.replace("verify_credential_bound\n", "verify_egress_mode\n"),
+                                EGRESS_INTERCEPTION_MODE="all", OCI_STACK="1").stdout
+        self.assertIn("interception=all", fallback)
+        for stage in ("network-security-rules", "vault_lifecycle_verify", "mitm_ca_chain_verify",
+                      "exchange_resolver_verify", "snapshot_verify"):
+            self.assertIn(stage, fallback)
+        self.assertNotIn("credential_bound_verify", fallback)
+        script_dir = os.path.dirname(os.path.abspath(ENV_SH))
+        lines = [l.replace(script_dir, "<SCRIPT_DIR>") for l in out.splitlines()
+                 if l.startswith(("RUN|", "BEGIN|", "UNVERIFIED|", "SOURCE|"))]
+        self.assertEqual(lines, [
+            "RUN|SandboxPool firecracker-egress-pool switch (egress interception=credential-bound)|switch_pool_egress_mode|",
+            "RUN|egress network-security-rules verify (configmap -> kernel -> live traffic)|<SCRIPT_DIR>/verify/network-security-rules.sh|",
+            "SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh",
+            "RUN|credential-bound interception verify (native template, OSEP-0023)|credential_bound_verify|tpl-native",
+            "RUN|vault lifecycle verify (overlaybd template)|vault_lifecycle_verify|tpl-oci",
+            "RUN|MITM CA chain verify (overlaybd template)|mitm_ca_chain_verify|tpl-oci",
+            "RUN|exchange resolver verify (overlaybd template, OSEP-0025)|exchange_resolver_verify|tpl-oci",
+            "RUN|snapshot verify (overlaybd template)|snapshot_verify|tpl-oci",
+            "SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh",
+            "RUN|credential-bound interception verify (overlaybd template, OSEP-0023)|credential_bound_verify|tpl-oci",
+            "UNVERIFIED|",
+        ])
+
+    def test_verify_credential_bound_fallback_probes_ublk_before_overlaybd_build(self):
+        delta_body = r'''
+require_live_stack() { :; }
+printf '%s' tpl-native > "$WORK/template-id"
+rm -f "$WORK/overlaybd-template-id"
+run_stage() { printf 'RUN|%s|%s|%s\n' "$1" "$2" "${3:-}"; }
+stage_begin() { printf 'BEGIN|%s\n' "$1"; }
+source() { :; }
+verify_credential_bound
+'''
+        out = self.sourced(delta_body, EGRESS_INTERCEPTION_MODE="credential-bound", OCI_STACK="1").stdout
+        runs = [l for l in out.splitlines() if l.startswith("RUN|")]
+        probe_idx = runs.index("RUN|ublk add/del probe (node daemon -> kernel path)|ublk_probe_or_heal|")
+        build_idx = runs.index("RUN|SandboxTemplate build (overlaybd, oci:// publication)|template_up_overlaybd|")
+        self.assertLess(probe_idx, build_idx)
+
+    def test_drain_predicates_fail_closed_on_kubectl_error(self):
+        body = r'''
+kubectl() { return 1; }
+no_active_sandboxes && echo "FAIL:no_active_sandboxes_opened" || echo "OK:no_active_sandboxes_closed"
+pool_fastlet_pods_gone && echo "FAIL:pool_fastlet_pods_gone_opened" || echo "OK:pool_fastlet_pods_gone_closed"
+egress_interception_mode_applied && echo "FAIL:mode_opened" || echo "OK:mode_closed"
+kubectl() { echo ""; return 0; }
+no_active_sandboxes && echo "OK:no_active_sandboxes_empty" || echo "FAIL:no_active_sandboxes_empty"
+pool_fastlet_pods_gone && echo "OK:pool_fastlet_pods_gone_empty" || echo "FAIL:pool_fastlet_pods_gone_empty"
+'''
+        out = self.sourced(body, EGRESS_INTERCEPTION_MODE="credential-bound").stdout.splitlines()
+        self.assertIn("OK:no_active_sandboxes_closed", out)
+        self.assertIn("OK:pool_fastlet_pods_gone_closed", out)
+        self.assertIn("OK:mode_closed", out)
+        self.assertIn("OK:no_active_sandboxes_empty", out)
+        self.assertIn("OK:pool_fastlet_pods_gone_empty", out)
+        self.assertFalse(any(l.startswith("FAIL:") for l in out), out)
+
+    def test_switch_pool_egress_mode_scopes_namespace_and_orders_steps(self):
+        body = r'''
+require_live_stack() { :; }
+pool_up() { printf 'pool_up\n' >> "$CALLS"; }
+wait_for() {
+	printf 'wait_for %s\n' "$3" >> "$CALLS"
+	"$3" || return 1
+}
+kubectl() {
+	printf 'kubectl %s\n' "$*" >> "$CALLS"
+	case "$*" in
+		"-n opensandbox-dataplane get sandboxes -o name") echo ""; return 0 ;;
+		"-n opensandbox-dataplane get sandboxpool firecracker-egress-pool") return 0 ;;
+		"-n opensandbox-dataplane delete sandboxpool firecracker-egress-pool --wait --timeout=300s") return 0 ;;
+		"-n opensandbox-dataplane get pods -l app=sandbox-fastlet,fast-sandbox.io/pool=firecracker-egress-pool -o name") echo ""; return 0 ;;
+		*"get pods -l app=sandbox-fastlet,fast-sandbox.io/pool=firecracker-egress-pool -o json") echo '{"items":[{"spec":{"containers":[{"name":"egress","env":[{"name":"OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE","value":"credential-bound"}]}]}}]}'; return 0 ;;
+		*) return 1 ;;
+	esac
+}
+switch_pool_egress_mode
+'''
+        self.sourced(body, EGRESS_INTERCEPTION_MODE="credential-bound")
+        calls = self.calls_made().splitlines()
+        self.assertEqual(calls[:7], [
+            "wait_for no_active_sandboxes",
+            "kubectl -n opensandbox-dataplane get sandboxes -o name",
+            "kubectl -n opensandbox-dataplane get sandboxpool firecracker-egress-pool",
+            "kubectl -n opensandbox-dataplane delete sandboxpool firecracker-egress-pool --wait --timeout=300s",
+            "wait_for pool_fastlet_pods_gone",
+            "kubectl -n opensandbox-dataplane get pods -l app=sandbox-fastlet,fast-sandbox.io/pool=firecracker-egress-pool -o name",
+            "pool_up",
+        ])
+        self.assertIn("wait_for egress_interception_mode_applied", calls[7:])
 
 
 GATE = r'''
@@ -297,6 +426,37 @@ run_stage "other stage" true
 stage_summary
 printf 'ORDER|%s\n' "${STAGE_ORDER[@]}"
 '''
+
+LANE = r'''
+# Set after the source: the script's top-level OCI_TEMPLATE_ID="" init wipes
+# any ambient value (the same order verify_native itself runs under).
+OCI_TEMPLATE_ID=%(oci_template_id)s
+LANE_TEMPLATE_ID=%(template_id)s
+read -r lane scheme <<< "$(rootfs_only_lane "$LANE_TEMPLATE_ID")"
+printf '%%s|%%s\n' "$lane" "$scheme"
+'''
+
+
+@unittest.skipUnless(BASH, "bash >= 4 is required to source the env scripts")
+class RootfsOnlyLaneTest(ShellCase):
+    """rootfs_only_lane picks the durable-artifact assertion for
+    rootfs_only_verify: oci:// on the overlaybd lane, s3:// on native."""
+
+    def lane(self, template_id, oci_template_id=""):
+        body = LANE % {"oci_template_id": shlex.quote(oci_template_id),
+                       "template_id": shlex.quote(template_id)}
+        return self.sourced(body).stdout.strip()
+
+    def test_explicit_oci_template_selects_the_overlaybd_lane(self):
+        self.assertEqual(self.lane("tpl-oci", oci_template_id="tpl-oci"), "overlaybd|oci://")
+
+    def test_native_template_selects_the_native_lane(self):
+        self.assertEqual(self.lane("tpl-native", oci_template_id="tpl-oci"), "native|s3://")
+
+    def test_empty_oci_template_id_selects_the_native_lane(self):
+        # Native-only stacks leave OCI_TEMPLATE_ID empty (the script
+        # initializes it to ""), so the lane must default to native.
+        self.assertEqual(self.lane("tpl-native"), "native|s3://")
 
 
 class StageSummaryTest(ShellCase):
@@ -312,15 +472,13 @@ class StageSummaryTest(ShellCase):
             self.assertNotIn("not verified", out)
             self.assertNotIn("BLOCKED", out)
 
-    def test_credential_bound_blocks_without_ok(self):
+    def test_credential_bound_runs_exchange(self):
         for script in (ENV_SH, LIB_SH):
             out, err = self.gate("credential-bound", script)
-            self.assertNotIn("EXCHANGE-RAN", out)
-            self.assertIn("BLOCKED: exchange under credential-bound (see I1)", err)
-            head, _, tail = out.partition("== not verified (excluded from the stages above) ==")
-            self.assertIn("BLOCKED: exchange under credential-bound (see I1)", tail)
-            self.assertNotIn("ORDER|exchange", out)
-            self.assertEqual(out.count("OK in"), 1)  # only "other stage"
+            self.assertIn("EXCHANGE-RAN tpl=tpl-oci", out)
+            self.assertNotIn("BLOCKED", out + err)
+            self.assertIn("ORDER|exchange", out)
+            self.assertEqual(out.count("OK in"), 2)
 
     def test_credential_bound_item_is_a_real_stage(self):
         # Only the verifier body is replaced (after the real file is sourced);
@@ -328,7 +486,7 @@ class StageSummaryTest(ShellCase):
         body = ('source() { builtin source "$@"; credential_bound_verify() { echo "CBV-RAN tpl=$1"; }; }\n'
                 'credential_bound_stage "cb item" tpl-x\nrun_stage "other stage" true\nstage_summary\n'
                 'printf "ORDER|%s\\n" "${STAGE_ORDER[@]}"\n')
-        for mode in ("", "all"):
+        for mode in ("all",):
             out = self.sourced(body, EGRESS_INTERCEPTION_MODE=mode)
             self.assertNotIn("cb item", out.stdout + out.stderr)
             self.assertNotIn("CBV-RAN", out.stdout)
@@ -352,9 +510,57 @@ class StageSummaryTest(ShellCase):
         off = self.sourced(body, script=VAULT_SH, EGRESS_INTERCEPTION_MODE="")
         self.assertIn("EXCHANGE-RAN", off.stdout)
         cb = self.sourced(body, script=VAULT_SH, EGRESS_INTERCEPTION_MODE="credential-bound")
-        self.assertNotIn("EXCHANGE-RAN", cb.stdout)
-        self.assertNotIn("OK in", cb.stdout)
-        self.assertIn("BLOCKED: exchange under credential-bound (see I1)", cb.stderr)
+        self.assertIn("EXCHANGE-RAN", cb.stdout)
+        self.assertIn("OK in", cb.stdout)
+        self.assertNotIn("BLOCKED", cb.stdout + cb.stderr)
+
+class ExchangeOutageTest(ShellCase):
+    def test_exchange_probe_preserves_command_stderr(self):
+        stub = os.path.join(self.tmp, "curl")
+        with open(stub, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "000"\nexit 28\n')
+        os.chmod(stub, 0o755)
+        body = r'''
+VERIFY_ID=subject
+osb_api() { echo 'osb diagnostic marker' >&2; shift 4; "$@"; }
+exchange_vault_fails_closed || :
+'''
+        for script in (VAULT_SH, ENV_SH):
+            with self.subTest(script=script):
+                self.sourced(body, script=script, EGRESS_INTERCEPTION_MODE="credential-bound",
+                             PATH=self.tmp + os.pathsep + os.environ["PATH"])
+                with open(os.path.join(self.work, "logs", "exchange-guest-curl.err")) as log:
+                    self.assertIn("osb diagnostic marker", log.read())
+
+    def test_only_reply_or_reset_counts_as_subject_outage(self):
+        stub = os.path.join(self.tmp, "curl")
+        with open(stub, "w") as handle:
+            handle.write('#!/bin/sh\nprintf "%s" "$MOCK_STATUS"\nexit "$MOCK_RC"\n')
+        os.chmod(stub, 0o755)
+        body = r'''
+VERIFY_ID=subject
+osb_api() { shift 4; "$@"; }
+if exchange_vault_fails_closed; then echo DENIED; else echo NOT_DENIED; fi
+'''
+        for script in (VAULT_SH, ENV_SH):
+            for mode, cases in (
+                ("", (("000", "52", "DENIED"), ("000", "56", "DENIED"),
+                      ("000", "28", "NOT_DENIED"), ("407", "0", "NOT_DENIED"))),
+                ("credential-bound", (("000", "52", "DENIED"), ("000", "56", "DENIED"),
+                                      ("000", "28", "NOT_DENIED"), ("000", "7", "NOT_DENIED"),
+                                      ("200", "0", "NOT_DENIED"), ("407", "0", "NOT_DENIED"))),
+                ("all", (("407", "0", "DENIED"), ("000", "52", "NOT_DENIED"))),
+            ):
+                for status, rc, expected in cases:
+                    with self.subTest(script=script, mode=mode, status=status, rc=rc):
+                        result = self.sourced(body, script=script, EGRESS_INTERCEPTION_MODE=mode,
+                                              PATH=self.tmp + os.pathsep + os.environ["PATH"],
+                                              MOCK_STATUS=status, MOCK_RC=rc)
+                        self.assertEqual(result.stdout.strip(), expected)
+                        if mode == "credential-bound" and expected == "NOT_DENIED":
+                            with open(os.path.join(self.work, "logs", "exchange-guest-curl.err")) as log:
+                                self.assertIn("http_code=%s curl_rc=%s" % (status, rc), log.read())
+
 
 class ReportingTest(ShellCase):
     def test_mode_in_summary_and_failure_dump(self):
@@ -376,10 +582,8 @@ cat "$LOGS_DIR"/failure-mode-*.txt
                 script = 'source "%s"\nsaved=$(declare -f failure_dump)\n%s\neval "$saved"\n%s' % (ENV_SH, COMMON_STUBS, body)
                 out = self.bash(script, EGRESS_INTERCEPTION_MODE=mode).stdout
                 pool = next(line for line in out.splitlines() if "(runtime=firecracker" in line)
-                if mode:
-                    self.assertIn(", interception=" + mode + ", poolMin=", pool)
-                else:
-                    self.assertNotIn("interception=", pool)
+                self.assertIn(", interception=" + (mode or "default") + ", effective=" +
+                              (mode or "credential-bound") + ", poolMin=", pool)
                 self.assertIn("EGRESS_INTERCEPTION_MODE=" + mode + "\n", out)
 
     def test_standalone_failure_dump_records_mode(self):
@@ -413,6 +617,72 @@ class WorkflowBaselineTest(ShellCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("::error::golden baseline commit " + missing, proc.stdout)
 
+    def test_egress_modes_collapse_and_delta_gating(self):
+        import yaml
+        with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:
+            wf = yaml.safe_load(handle)
+        resolve = wf["jobs"]["egress-modes"]["steps"][0]["run"]
+        for event_name, requested, want_matrix, want_delta in (
+            ("pull_request", "", '[""]', "true"),
+            ("workflow_dispatch", "default,all", '[""]', "true"),
+            ("workflow_dispatch", "default,credential-bound", '[""]', "false"),
+            ("workflow_dispatch", "all", '["all"]', "false"),
+            ("workflow_dispatch", "credential-bound,all", '["credential-bound"]', "true"),
+            ("workflow_dispatch", "all,default,credential-bound,all", '[""]', "true"),
+            ("workflow_dispatch", "default", '[""]', "false"),
+            ("workflow_dispatch", "credential-bound", '["credential-bound"]', "false"),
+        ):
+            with self.subTest(event_name=event_name, requested=requested):
+                gh_out = os.path.join(self.tmp, "gh_output")
+                open(gh_out, "w").close()
+                env = dict(os.environ, EVENT_NAME=event_name, REQUESTED=requested, GITHUB_OUTPUT=gh_out)
+                proc = subprocess.run([BASH, "-c", resolve], cwd=REPO, env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                with open(gh_out) as fh:
+                    kv = dict(line.strip().split("=", 1) for line in fh if "=" in line)
+                self.assertEqual(kv["matrix"], want_matrix)
+                self.assertEqual(kv["run_all_delta"], want_delta)
+
+        caller_job = wf["jobs"]["integration"]
+        self.assertEqual(caller_job.get("uses"), "./.github/workflows/fast-sandbox-e2e.yml")
+        self.assertEqual(
+            caller_job["with"]["run_all_delta"],
+            "${{ needs.egress-modes.outputs.run_all_delta == 'true' }}",
+        )
+        self.assertEqual(
+            caller_job["with"]["egress_interception_mode"],
+            "${{ matrix.egress_interception_mode }}",
+        )
+        with open(os.path.join(REPO, ".github/workflows/fast-sandbox-e2e.yml")) as handle:
+            reusable = yaml.safe_load(handle)
+        steps = reusable["jobs"]["e2e"]["steps"]
+        delta_steps = [s for s in steps if s.get("name") in (
+            "Run all fallback egress verify (OSEP-0023)",
+            "Run all fallback SDK egress e2e (OSEP-0023)",
+        )]
+        self.assertEqual(len(delta_steps), 2)
+        for step in delta_steps:
+            self.assertEqual(
+                step.get("if"),
+                "inputs.run_all_delta && inputs.egress_interception_mode != 'all'",
+            )
+        for step in delta_steps:
+            self.assertIn("EGRESS_INTERCEPTION_MODE=all", step["run"])
+        self.assertIn("verify-egress-mode", delta_steps[0]["run"])
+        unknown = subprocess.run([BASH, "-c", resolve], cwd=REPO,
+                                 env=dict(os.environ, EVENT_NAME="workflow_dispatch", REQUESTED="unknown",
+                                          GITHUB_OUTPUT=os.path.join(self.tmp, "unknown")),
+                                 capture_output=True, text=True)
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("unknown egress mode", unknown.stdout)
+        sdk_step = next(s for s in delta_steps if "SDK egress" in s["name"])
+        for test_name in (
+            "test_02_sandbox_surface_and_egress_methods",
+            "test_02b_network_policy_port_scoped_contract",
+            "test_02c_network_policy_port_scoped_enforcement",
+        ):
+            self.assertIn(test_name, sdk_step["run"])
+
 
 class SourcingTest(ShellCase):
     def test_sourcing_keeps_monolith_state(self):
@@ -434,7 +704,7 @@ declare -F credential_bound_verify >/dev/null && echo DEFINED
         body = 'source "$SCRIPT_DIR/verify/credential-bound.sh"\nfail() { echo "FAIL:$*"; exit 7; }\ncredential_bound_verify tpl'
         proc = self.sourced(body, check=False, EGRESS_INTERCEPTION_MODE="all")
         self.assertEqual(proc.returncode, 7)
-        self.assertIn("requires EGRESS_INTERCEPTION_MODE=credential-bound", proc.stdout)
+        self.assertIn("requires default or EGRESS_INTERCEPTION_MODE=credential-bound", proc.stdout)
         proc = self.sourced("set -x\n" + body, check=False, EGRESS_INTERCEPTION_MODE="credential-bound")
         self.assertEqual(proc.returncode, 7)
         self.assertIn("refuses to run under xtrace", proc.stdout)
@@ -590,7 +860,37 @@ printf 'UNVERIFIED|%s\n' "${STAGE_UNVERIFIED[@]+"${STAGE_UNVERIFIED[@]}"}"
 # The final PASS line of each AC (intermediate wait_for lines share the prefix).
 VERDICT = {"AC2": "AC2: A (no vault yet)", "AC8": "AC8: deny blocks", "AC3": "AC3: same ",
            "AC7": "AC7: mitmdump and egress restarts", "AC4": "AC4: held socket", "AC5": "AC5: last binding removed",
-           "AC6": "AC6: guest address", "AC9": "AC9: no test credential"}
+           "AC6": "AC6: source address", "AC9": "AC9: no test credential"}
+
+
+@unittest.skipUnless(BASH and HAVE_JQ, "needs bash>=4 and jq")
+class SourceAddressTest(ShellCase):
+    def test_source_address_requires_one_installed_subject_mapping(self):
+        mapping = {"map": {"name": "dispatch_v4", "table": "opensandbox-fast-sandbox", "elem": [
+            ["10.0.0.2", {"jump": {"target": "subj_s_abc_123"}}],
+            ["10.0.0.4", {"jump": {"target": "subj_s_other"}}]]}}
+        for case in ("valid", "missing", "ambiguous", "malformed", "exec-failed"):
+            with self.subTest(case=case):
+                data = json.loads(json.dumps(mapping))
+                if case == "missing":
+                    data["map"]["elem"] = data["map"]["elem"][1:]
+                elif case == "ambiguous":
+                    data["map"]["elem"].append(["10.0.0.6", {"jump": {"target": "subj_s_abc_123"}}])
+                path = os.path.join(self.tmp, "map.json")
+                with open(path, "w") as handle:
+                    handle.write("invalid" if case == "malformed" else json.dumps({"nftables": [data]}))
+                proc = self.sourced(r'''
+source "$SCRIPT_DIR/verify/credential-bound.sh"
+cb_placement() { CB_POD_NAME=fastlet-0; }
+cb_sandbox_uid() { echo abc-123; }
+kubectl() { [[ "$CASE" != exec-failed ]] && cat "$MAP_FILE"; }
+cb_source_ip candidate
+''', check=False, MAP_FILE=path, CASE=case)
+                if case == "valid":
+                    self.assertEqual((proc.returncode, proc.stdout), (0, "10.0.0.2\n"))
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, "")
 
 
 @unittest.skipUnless(BASH and HAVE_JQ and HAVE_OPENSSL, "needs bash>=4, jq and openssl")
@@ -603,11 +903,17 @@ class StageFlowTest(ShellCase):
         for src, name in ((ca, "tls.crt"), (leaf, "echo.crt"), (key, "echo.key")):
             shutil.copy(src, os.path.join(ca_dir, name))
         state = os.path.join(self.tmp, "fake.json")
+        mode = extra.pop("mode", "credential-bound")
         with open(state, "w") as handle:
             json.dump(dict(plan=plan, **extra), handle)
-        proc = self.sourced(STAGE, check=False, EGRESS_INTERCEPTION_MODE="credential-bound", PY=sys.executable,
+        proc = self.sourced(STAGE, check=False, EGRESS_INTERCEPTION_MODE=mode, PY=sys.executable,
                             FAKE=FAKE_PY, FAKE_STATE=state, ORIGIN_LEAF=der_sha256(leaf))
         return proc, self.calls_made().splitlines()
+
+    def test_default_runs_the_real_verifier(self):
+        proc, events = self.stage(["p1", "p1", "p1@reuse"], mode="")
+        self.assert_passes(proc, *VERDICT)
+        self.assertTrue(any("create" in event for event in events))
 
     def assert_passes(self, proc, *acs):
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
@@ -654,6 +960,21 @@ class StageFlowTest(ShellCase):
                 self.assert_passes(proc, "AC3", "AC9")
                 self.assertNotIn("PASS\x1b[0m " + VERDICT["AC6"], proc.stderr)
                 self.assertIn("UNVERIFIED|NOT_RUN: AC6 source-IP reuse", proc.stdout)
+
+    def test_ac6_retains_misses_until_reuse_then_cleans_every_candidate(self):
+        proc, events = self.stage(["p1", "p1", "p2", "p1", "p1@reuse"])
+        self.assert_passes(proc, "AC6", "AC9")
+        reused = next(i for i, event in enumerate(events) if event.startswith("probe sbx-5 ac6-3"))
+        for sid in ("sbx-3", "sbx-4", "sbx-5"):
+            kills = [i for i, event in enumerate(events) if event.startswith("kill " + sid + " ")]
+            self.assertEqual(len(kills), 1, events)
+            self.assertGreater(kills[0], reused, "a miss was released before the search finished")
+
+    def test_ac6_same_baked_guest_ip_is_not_slot_reuse(self):
+        proc, _ = self.stage(["p1", "p1"] + ["p1"] * 4, guest_ip="172.30.0.3")
+        self.assert_passes(proc, "AC3", "AC9")
+        self.assertNotIn("PASS\x1b[0m " + VERDICT["AC6"], proc.stderr)
+        self.assertIn("UNVERIFIED|NOT_RUN: AC6 source-IP reuse", proc.stdout)
 
     def assert_fails_at_first_evidence(self, proc, events, tag_prefix, reason):
         self.assertEqual(proc.returncode, 1, proc.stderr[-3000:])

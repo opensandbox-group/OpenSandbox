@@ -44,7 +44,7 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 - `POST /sandboxes/{sandboxId}/renew-expiration` - Set the absolute sandbox expiration time
 - `PATCH /sandboxes/{sandboxId}/metadata` - Patch sandbox metadata (JSON Merge Patch, RFC 7396)
 - `GET /sandboxes/{sandboxId}/endpoints/{port}` - Get an access endpoint and required headers; supports the signed-endpoint `expires` parameter
-- `GET/PUT/PATCH/DELETE /sandboxes/{sandboxId}/networkpolicy` - Inspect and manage the sandbox egress network policy (Fsb persists intent on the Sandbox CR; other backends proxy the sandbox-side egress service)
+- `GET/PUT/PATCH/DELETE /sandboxes/{sandboxId}/networkpolicy` - Inspect and manage the sandbox egress network policy (Fsb persists intent on the Sandbox CR; other backends proxy the sandbox-side egress service, including the `dropEstablished` query parameter on `PATCH`/`DELETE`)
 - `POST/GET/PATCH/DELETE /sandboxes/{sandboxId}/credential-vault` (+ sanitized `credentials` / `bindings` reads) - Manage the sandbox Credential Vault (fsb relays to the egress-held vault over FastPath; other backends proxy the sandbox-side egress service; values are write-only and never returned)
 - `POST /templates` - Create a fsb template (asynchronous golden-image build)
 - `GET /templates` - List templates with metadata filters and pagination
@@ -53,11 +53,13 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 
 **Expiration updates:** `renew-expiration` sets `expiresAt` to the supplied future timestamp, which may be earlier than, equal to, or later than the current expiration. The configured `server.max_sandbox_timeout_seconds` applies only to `timeout` on creation; it does not cap expiration updates. See [Sandbox expiration](/getting-started/configuration#sandbox-expiration).
 
-**Unknown fields:** In sandbox creation requests, `image`, `image.auth`, `platform`, each `volumes[]` object and its `host`, `pvc` or `ossfs` backend, and `credentialProxy` reject unrecognized fields with HTTP 422 (`extra_forbidden`), matching their `additionalProperties: false` schemas. The `renew-expiration` and snapshot-creation bodies do the same. Correct misspellings such as `readonly` to `readOnly`.
+**Validation errors:** A request that fails schema validation (a missing or out-of-range field, a malformed query or path parameter, or a body that is not valid JSON) returns `400` with the standard error body. `code` is `SANDBOX::INVALID_PARAMETER`, and `message` lists each failure as `<location>: <reason>`, joined by `; ` (for example `body.timeout: Input should be greater than or equal to 60`). Only the location and message of each failure are returned, not the submitted body. Earlier server releases returned `422` with a FastAPI `{"detail": [...]}` body instead.
 
-Supported aliases and snake_case field names remain accepted individually; sending both for one field in these objects now returns 422. Unknown top-level fields in `CreateSandboxRequest` are still ignored. The `metadata`, `env`, `extensions` and `resourceLimits` maps remain open, subject to existing key/value validation.
+**Unknown fields:** In sandbox creation requests, `image`, `image.auth`, `platform`, each `volumes[]` object and its `host`, `pvc` or `ossfs` backend, and `credentialProxy` reject unrecognized fields with HTTP 400 (`Extra inputs are not permitted`), matching their `additionalProperties: false` schemas. The `renew-expiration` and snapshot-creation bodies do the same. Correct misspellings such as `readonly` to `readOnly`.
 
-For `image.auth`, send only `username` and `password`; `password` may contain a registry authentication token. Remove extra fields such as `token` or Docker-config metadata. The JavaScript/TypeScript SDK forwards this object as supplied, so its legacy `token` property also causes 422.
+Supported aliases and snake_case field names remain accepted individually; sending both for one field in these objects now returns 400. Unknown top-level fields in `CreateSandboxRequest` are still ignored. The `metadata`, `env`, `extensions` and `resourceLimits` maps remain open, subject to existing key/value validation.
+
+For `image.auth`, send only `username` and `password`; `password` may contain a registry authentication token. Remove extra fields such as `token` or Docker-config metadata. The JavaScript/TypeScript SDK forwards this object as supplied, so its legacy `token` property also causes 400.
 
 **Concurrent Docker lifecycle requests:** Recognized conflicts on the main container return `409 Conflict` when removal is already in progress or the container is no longer in the state required by pause or resume. A missing main container returns `404 Not Found` when reported by the operation or confirmed by the follow-up lookup. For resume, these mappings apply only after any required sidecar rollback succeeds. Pause/resume sidecar failures, failed rollbacks, and unrelated main-container or lookup failures retain their existing `500` responses.
 
@@ -158,6 +160,8 @@ On Linux, `GET /files/info`, `GET /files/search`, and `GET /directories/list` us
 
 `GET /files/download`, its `/v1/filesystem/{uid}/{gid}/files/download` variant, and `/v1/isolated/session/{sessionId}/files/download` reject an opened directory with `400 INVALID_REQUEST_BODY` and `path is a directory: <path>` before serving whole-file, byte-range, or line-based content. This also covers a symlink to a directory wherever the route's existing path resolution follows it. Use the corresponding `directories/list` route to list entries.
 
+The download routes serve a single satisfiable byte range as `206 Partial Content`. If a `Range` header contains multiple satisfiable byte ranges, the handler ignores the header and uses the whole-file response (`200 OK` for an unconditional request).
+
 A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range starting past the end of a file retains the existing plain-text `416` response.
 
 **Directory Operations:**
@@ -230,6 +234,8 @@ Code execution and command execution interfaces use SSE for real-time streaming 
 - `error` - Error information
 
 For Jupyter-backed `POST /code` executions, `execution_complete` is a success-only terminal event sent after the execution's output and result events. Failed executions report `error` without `execution_complete`. Read the stream through its terminal event; an earlier status update or the end of a connection alone does not establish success.
+
+If Jupyter sends no acknowledgment for the request within the acknowledgment deadline, execd ends the stream with `KernelAcknowledgmentTimeout`. The deadline is five seconds by default and can be raised with `--jupyter-execute-acknowledgment-timeout` or `EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT` on slower runtimes. The deadline covers the initial acknowledgment, so an acknowledged execution can run longer. The timeout leaves the cell's execution outcome unknown: the request can still reach the kernel at a later socket recycle, so a timed-out cell may still execute and callers should not retry side-effecting code blindly.
 
 ### Resource Limits
 

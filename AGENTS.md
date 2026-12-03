@@ -16,6 +16,7 @@ Use this file as the root router for the monorepo. Prefer the nearest `AGENTS.md
 - `cli/`: `osb` command-line client and bundled CLI skills
 - `console/`: developer console (React SPA + FastAPI BFF), optional K8s examples; no server/spec changes
 - `tests/`: cross-language end-to-end SDK tests
+- `benchmark/`: `opensandbox-bench` measurement harness, reference profiles, and archived baseline reports; verified by real-cluster runs, not unit tests
 - `docs/`, `examples/`, `oseps/`: documentation, samples, and proposals
 
 ## Routing
@@ -29,6 +30,7 @@ Use this file as the root router for the monorepo. Prefer the nearest `AGENTS.md
 - For CLI changes under `cli/**`, read `cli/README.md` and verify command help/output behavior alongside unit tests.
 - For console changes under `console/**`, read `console/README.md` and `console/docs/`; run `console/web` build and keep BFF env docs aligned with `console/k8s/*.example.yaml`.
 - For cross-language e2e tests under `tests/**`, read the language-local README and keep test assumptions aligned with current server and SDK behavior.
+- For `benchmark/**`, or the `opensandbox-bench` CLI, profiles, and archived reports, read `benchmark/AGENTS.md`; do not add unit tests or mocks there.
 - For areas without a local `AGENTS.md`, use the nearest `README.md`, `DEVELOPMENT.md`, and CI workflow as the next source of truth.
 
 ## Working Principles
@@ -36,7 +38,8 @@ Use this file as the root router for the monorepo. Prefer the nearest `AGENTS.md
 - Think before coding: state assumptions, surface ambiguity, and ask or push back when the request has conflicting interpretations.
 - Simplicity first: implement the smallest solution that satisfies the request; avoid speculative features, one-off abstractions, and unnecessary configurability.
 - Surgical changes: touch only files and lines needed for the task, match local style, and do not refactor or delete unrelated pre-existing code.
-- Goal-driven execution: translate non-trivial work into verifiable success criteria, add or update focused tests when behavior changes, and loop until checks pass or blockers are clear.
+- Meaningful comments only: explain why, not what — add or keep comments only for non-obvious invariants, constraints, edge cases, workarounds, or required public API docs; omit comments that merely narrate self-explanatory code or change history, avoid boilerplate and commented-out code, and update or remove touched comments when behavior changes.
+- Goal-driven execution: translate non-trivial work into verifiable success criteria, add or update focused tests when behavior changes, and loop until checks pass or blockers are clear. Under `benchmark/`, verify with real-cluster runs instead of tests (see `benchmark/AGENTS.md`).
 
 ## Guardrails
 
@@ -116,4 +119,4 @@ docs/
 
 - Prioritize breaking changes in specs, SDK interfaces, config, CLI behavior, and protocols; flag protocol changes that are unnecessary, inconsistent, or hard to implement.
 - Flag changes that break source-of-truth boundaries or intended layering.
-- Call out missing tests and compatibility risks explicitly.
+- Call out missing tests and compatibility risks explicitly (for `benchmark/`, call out missing real-cluster runs instead; see `benchmark/AGENTS.md`).

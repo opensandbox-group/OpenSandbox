@@ -58,13 +58,88 @@ func TestTelemetryAllowRulesFallbackNodeIP(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("HOST_IP", "10.0.0.9")
 	rules := telemetryAllowRules()
-	require.Len(t, rules, 1)
+	require.Len(t, rules, 2)
 	require.Equal(t, "10.0.0.9", rules[0].Target)
+	require.Equal(t, "sandbox.host.local", rules[1].Target)
 
 	merged := policy.MergeAlwaysOverlay(policy.DefaultDenyPolicy(), nil, rules)
 	allowV4, allowV6, _, _ := merged.StaticIPSets()
 	require.Equal(t, []string{"10.0.0.9"}, allowV4, "fallback node IP must land in the static allow v4 set")
 	require.Empty(t, allowV6)
+	require.Equal(t, policy.ActionAllow, merged.Evaluate("sandbox.host.local."), "HOST_IP fallback must also allow sandbox.host.local DNS lookups")
+}
+
+func TestTelemetryAllowRulesExplicitSandboxHostLocal(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "")
+	t.Setenv("OTEL_METRICS_EXPORTER", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
+	t.Setenv("HOST_IP", "")
+
+	rules := telemetryAllowRules()
+	require.Len(t, rules, 1)
+	require.Equal(t, policy.ActionAllow, rules[0].Action)
+	require.Equal(t, "sandbox.host.local", rules[0].Target)
+
+	merged := policy.MergeAlwaysOverlay(policy.DefaultDenyPolicy(), nil, rules)
+	require.Equal(t, policy.ActionAllow, merged.Evaluate("sandbox.host.local."))
+	require.Equal(t, policy.ActionDeny, merged.Evaluate("other.host.local."))
+	allowV4, allowV6, _, _ := merged.StaticIPSets()
+	require.Empty(t, allowV4)
+	require.Empty(t, allowV6)
+
+	// Without HOST_IP and without an explicit endpoint, egress does not auto-allow sandbox.host.local.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	require.Nil(t, telemetryAllowRules())
+
+	// Configured-but-invalid endpoint must still skip fallback.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://")
+	require.Nil(t, telemetryAllowRules())
+
+	// Standard disable switches must suppress explicit sandbox.host.local auto-allow.
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://sandbox.host.local:4318")
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	require.Nil(t, telemetryAllowRules())
+}
+
+func TestTelemetryAllowRulesGRPC(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, metricsEndpoint, disabled, target string
+	}{
+		{"metrics endpoint", "http://unused.example:4317", "http://collector.example:4318", "", "collector.example"},
+		{"general endpoint", "https://collector.example:443", "", "", "collector.example"},
+		{"node fallback", "", "", "", "192.0.2.10"},
+		{"invalid endpoint", "http://", "", "", ""},
+		{"disabled", "http://collector.example:4317", "", "true", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+			t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.endpoint)
+			t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", tc.metricsEndpoint)
+			t.Setenv("OTEL_SDK_DISABLED", tc.disabled)
+			t.Setenv("OTEL_METRICS_EXPORTER", "")
+			t.Setenv("HOST_IP", "192.0.2.10")
+
+			rules := telemetryAllowRules()
+			if tc.target == "" {
+				require.Empty(t, rules)
+				return
+			}
+			wantTargets := []string{tc.target}
+			if tc.name == "node fallback" {
+				wantTargets = append(wantTargets, "sandbox.host.local")
+			}
+			require.Len(t, rules, len(wantTargets))
+			for i, want := range wantTargets {
+				require.Equal(t, policy.ActionAllow, rules[i].Action)
+				require.Equal(t, want, rules[i].Target)
+				// Selecting a metrics protocol does not change the existing host-wide rule.
+				require.Empty(t, rules[i].Ports)
+				require.Empty(t, rules[i].PortRanges)
+			}
+		})
+	}
 }
 
 func TestTelemetryAllowRulesFQDNTrailingDot(t *testing.T) {
@@ -106,8 +181,9 @@ func TestTelemetryAllowRulesInvalidEndpointSkipsNodeIPFallback(t *testing.T) {
 
 	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
 	rules := telemetryAllowRules()
-	require.Len(t, rules, 1, "unset endpoint should fall back to the node IP")
+	require.Len(t, rules, 2, "unset endpoint should fall back to the node IP and sandbox.host.local")
 	require.Equal(t, "10.0.0.9", rules[0].Target)
+	require.Equal(t, "sandbox.host.local", rules[1].Target)
 }
 
 func TestWithTelemetryAllowAppends(t *testing.T) {
@@ -144,7 +220,11 @@ func TestTelemetryDisabledDoesNotAutoAllowCollector(t *testing.T) {
 					t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example:4318")
 					target = "collector.example"
 				}
-				require.Len(t, telemetryAllowRules(), 1, "enabled exporter needs the auto-allow rule")
+				if source == "node IP" {
+					require.Len(t, telemetryAllowRules(), 2, "enabled HOST_IP fallback needs auto-allow rules for HOST_IP and sandbox.host.local")
+				} else {
+					require.Len(t, telemetryAllowRules(), 1, "enabled exporter needs the auto-allow rule")
+				}
 				if key == "OTEL_SDK_DISABLED" {
 					t.Setenv(key, "TrUe")
 				} else {
@@ -161,6 +241,7 @@ func TestTelemetryDisabledDoesNotAutoAllowCollector(t *testing.T) {
 					require.Equal(t, existing, allow)
 					merged := policy.MergeAlwaysOverlay(policy.DefaultDenyPolicy(), nil, allow)
 					require.Equal(t, policy.ActionDeny, merged.Evaluate(target))
+					require.Equal(t, policy.ActionDeny, merged.Evaluate("sandbox.host.local."))
 					allowV4, allowV6, _, _ := merged.StaticIPSets()
 					require.Empty(t, allowV4)
 					require.Empty(t, allowV6)

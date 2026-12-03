@@ -35,14 +35,21 @@ import (
 const subjectLifecycleDeadline = 2 * time.Second
 const subjectLifecycleRetryDelay = 100 * time.Millisecond
 
+// subjectReadyACKWait bounds how long a v1 data-plane-ready Hook waits, outside
+// every lock, for the current subject snapshot ACK before the existing gate
+// answers. The Fastlet retries a failed Hook only on its next probe tick, so a
+// few milliseconds of IPC would otherwise cost a full retry interval.
+const subjectReadyACKWait = 50 * time.Millisecond
+
 // All fields except done and immutable configuration are guarded by s.mu.
 // Only run uses client methods, including Pending: handlers never wait on its
 // mutex. Neither registry callbacks nor the worker acquire an action gate.
 type fastSandboxSubjectDrain struct {
-	wake    chan struct{}
-	done    chan struct{}
-	cancel  context.CancelFunc
-	current *fastSandboxSubjectEpoch
+	wake         chan struct{}
+	done         chan struct{}
+	cancel       context.CancelFunc
+	current      *fastSandboxSubjectEpoch
+	tlsAdmission bool // configured credential-bound mode; immutable once enabled
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
@@ -58,6 +65,8 @@ type fastSandboxSubjectDrain struct {
 	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
 	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
 	nextRegistration     uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
+	ackWaiters           map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
+	readyWait            time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
 
 	// Optional test observer, called under s.mu after acknowledged Unload.
 	epochCountForTest func(int)
@@ -79,6 +88,7 @@ type fastSandboxSubjectIntent struct {
 	sourceAddresses     []netip.Addr // frozen attachment keys; never part of Target identity
 	epoch               *fastSandboxSubjectEpoch
 	snapshot            *fastSandboxSubjectSnapshot
+	writeACK            chan bool // optional, for this install only; never carried into replay
 	registration        uint64
 	authorityGeneration uint64
 	// Observation only: set when child publication rebuilt this intent. It is
@@ -93,9 +103,11 @@ type fastSandboxSubjectSnapshot struct {
 }
 
 type fastSandboxSubjectACK struct {
+	identity            revision.Identity
 	fence               subject.Fencing
 	controlEpoch        string
 	digest              [sha256.Size]byte
+	emptySnapshot       *fastSandboxSubjectSnapshot // exact empty install; never retains a snapshot with credentials
 	registration        uint64
 	authorityGeneration uint64
 }
@@ -144,9 +156,13 @@ func (s *fastSandboxPolicyServer) subjectSnapshotAcknowledgedLocked(subj subject
 }
 
 func (s *fastSandboxPolicyServer) startSubjectDrain() {
+	s.startSubjectDrainWithTLSAdmission(false)
+}
+
+func (s *fastSandboxPolicyServer) startSubjectDrainWithTLSAdmission(tlsAdmission bool) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
-	d := &fastSandboxSubjectDrain{wake: make(chan struct{}, 1), done: make(chan struct{}), cancel: cancel, deadline: subjectLifecycleDeadline, fences: make(map[subject.Subject]subject.Fencing), snapshots: make(map[subject.Subject]*fastSandboxSubjectSnapshot), degraded: make(map[string]bool), registrations: make(map[subject.Subject]uint64), authorityGenerations: make(map[subject.Subject]uint64)}
+	d := &fastSandboxSubjectDrain{wake: make(chan struct{}, 1), done: make(chan struct{}), cancel: cancel, tlsAdmission: tlsAdmission, deadline: subjectLifecycleDeadline, readyWait: subjectReadyACKWait, ackWaiters: make(map[subject.Subject]chan struct{}), fences: make(map[subject.Subject]subject.Fencing), snapshots: make(map[subject.Subject]*fastSandboxSubjectSnapshot), degraded: make(map[string]bool), registrations: make(map[subject.Subject]uint64), authorityGenerations: make(map[subject.Subject]uint64)}
 	for subj, fence := range s.subjFence {
 		d.fences[subj] = fence
 		d.nextRegistration++
@@ -155,6 +171,53 @@ func (s *fastSandboxPolicyServer) startSubjectDrain() {
 	s.subjectDrain = d
 	s.mu.Unlock()
 	go d.run(ctx, s)
+}
+
+// wakeACKWaitersLocked releases every waiter for subj. Call under s.mu. A
+// waiter never trusts the wake: it re-runs the full ACK check.
+func (d *fastSandboxSubjectDrain) wakeACKWaitersLocked(subj subject.Subject) {
+	if ch, ok := d.ackWaiters[subj]; ok {
+		close(ch)
+		delete(d.ackWaiters, subj)
+	}
+}
+
+// awaitSubjectReadyACK waits up to the drain's bound for the subject snapshot
+// ACK that the data-plane-ready gate requires. It holds no lock while waiting
+// and decides nothing: the Hook then runs the unchanged fence and ACK checks
+// under the action gate, so a timeout, rebind or removal keeps its existing
+// 503/409 answer. Without a subject drain (interception mode all) it returns
+// immediately. Only states an in-flight install can resolve are waited for.
+func (s *fastSandboxPolicyServer) awaitSubjectReadyACK(ctx context.Context, subj subject.Subject, fence subject.Fencing) {
+	var timer *time.Timer
+	for {
+		s.mu.Lock()
+		d := s.subjectDrain
+		if d == nil || d.readyWait <= 0 || !s.fenceMatchesLocked(subj, fence) || s.pendingPolicies[subj] == nil ||
+			!s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+			s.mu.Unlock()
+			return
+		}
+		ch, ok := d.ackWaiters[subj]
+		if !ok {
+			ch = make(chan struct{})
+			d.ackWaiters[subj] = ch
+		}
+		if timer == nil {
+			timer = time.NewTimer(d.readyWait)
+			defer timer.Stop()
+		}
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-s.ctx.Done():
+			return
+		}
+	}
 }
 
 func (d *fastSandboxSubjectDrain) signal() {
@@ -178,6 +241,9 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 		d.current.cancel()
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
+	if handoff.TLSAdmission {
+		d.tlsAdmission = true
+	}
 	d.current = &fastSandboxSubjectEpoch{client: client, handoff: handoff, ctx: ctx, cancel: cancel}
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
 	d.queue = nil // old process intents cannot apply to the new sequence owner
@@ -240,6 +306,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
+			d.wakeACKWaitersLocked(subj)
 		}
 	} else {
 		if old, exists := d.fences[subj]; exists && !old.Matches(fence) {
@@ -250,6 +317,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.unknownVaults, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
+			d.wakeACKWaitersLocked(subj)
 		}
 		d.fences[subj] = fence
 		d.nextRegistration++
@@ -290,21 +358,49 @@ func (s *fastSandboxPolicyServer) recordBindingSnapshot(subj subject.Subject, fe
 // committed snapshot and recorded policy epoch are read here. In particular,
 // never call vaultValidationPolicy here (it acquires s.mu itself).
 func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing) {
+	s.enqueueSubjectSnapshotLocked(subj, fence, nil)
+}
+
+func (s *fastSandboxPolicyServer) awaitVaultWriteACK(ctx context.Context, intent fastSandboxSubjectIntent) bool {
+	if intent.snapshot == nil || intent.epoch == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, subjectLifecycleDeadline)
+	defer cancel()
+	select {
+	case ok := <-intent.writeACK:
+		if !ok {
+			return false
+		}
+	case <-intent.epoch.ctx.Done():
+		return false
+	case <-ctx.Done():
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.subjectDrain
+	return d.current == intent.epoch && d.registrations[intent.subj] == intent.registration &&
+		d.authorityGenerations[intent.subj] == intent.authorityGeneration && d.snapshots[intent.subj] == intent.snapshot &&
+		s.subjectSnapshotAcknowledgedLocked(intent.subj, intent.fence)
+}
+
+func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing, writeACK chan bool) fastSandboxSubjectIntent {
 	d := s.subjectDrain
 	if d == nil {
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if current, ok := d.fences[subj]; !ok || !current.Matches(fence) {
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if !s.subjectVaultAuthoritativeLocked(subj) {
-		return // retain the last payload; unrestored state is not committed empty
+		return fastSandboxSubjectIntent{} // retain the last payload; unrestored state is not committed empty
 	}
 	// The registry itself has no capacity cap. Bound the observation mirror
 	// independently to the receiver's subject budget without failing SET.
 	if d.snapshots[subj] == nil && len(d.snapshots) >= fastSandboxRevisionMaxSubjects {
 		d.markSnapshotFailureLocked(subj, "subject_capacity_exhausted")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	var snapshot credentialvault.ActiveSnapshot
 	var err error
@@ -313,7 +409,7 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 	}
 	if err != nil && !errors.Is(err, credentialvault.ErrNotFound) {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	var policyEpoch int64
 	if entry := s.policies[subj]; entry != nil {
@@ -322,17 +418,17 @@ func (s *fastSandboxPolicyServer) recordSubjectSnapshotLocked(subj subject.Subje
 	payload, err := credentialvault.MarshalDecisionSnapshot(snapshot, policyEpoch)
 	if err != nil {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	if len(payload) > defaultRevisionMaxSnapshotSize {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_too_large")
-		return
+		return fastSandboxSubjectIntent{}
 	}
 	frozen := &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), vaultRevision: snapshot.Revision, policyEpoch: policyEpoch}
 	d.snapshots[subj] = frozen
 	delete(d.snapshotFailures, subj)
 	delete(d.unknownVaults, subj)
-	d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: fence, target: mustSubjectTarget(subj, fence), epoch: d.current, snapshot: frozen, registration: d.registrations[subj]})
+	return d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: fence, target: mustSubjectTarget(subj, fence), epoch: d.current, snapshot: frozen, writeACK: writeACK, registration: d.registrations[subj]})
 }
 
 // Called under s.mu. Keep the old replay payload, but never let its ACK stand
@@ -350,22 +446,25 @@ func (d *fastSandboxSubjectDrain) dropInstallsLocked(target revision.SubjectTarg
 	for _, intent := range d.queue {
 		if intent.snapshot == nil || intent.target != target {
 			kept = append(kept, intent)
+		} else {
+			intent.finishWrite(false)
 		}
 	}
 	clear(d.queue[len(kept):])
 	d.queue = kept
 }
 
-func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) {
+func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) fastSandboxSubjectIntent {
 	next.authorityGeneration = d.authorityGenerations[next.subj]
 	for i, intent := range d.queue {
 		if intent.snapshot == nil || intent.subj != next.subj {
 			continue
 		}
 		if intent.target == next.target && intent.epoch == next.epoch && intent.registration == next.registration {
+			intent.finishWrite(false)
 			d.queue[i] = next // same registration and child: preserve FIFO position
 			d.signal()
-			return
+			return next
 		}
 		// At most one generation per subject has queued installs: a
 		// generation change drops the old target first, so one drop suffices.
@@ -374,6 +473,13 @@ func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIn
 	}
 	d.queue = append(d.queue, next)
 	d.signal()
+	return next
+}
+
+func (intent fastSandboxSubjectIntent) finishWrite(confirmed bool) {
+	if intent.writeACK != nil {
+		intent.writeACK <- confirmed // buffered; never waits for the HTTP handler
+	}
 }
 
 func (d *fastSandboxSubjectDrain) degradeLocked(reason string) {
@@ -604,6 +710,7 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 			owner = epoch
 		}
 		if !valid {
+			intent.finishWrite(false)
 			continue
 		}
 		if intent.snapshot != nil {
@@ -613,6 +720,8 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 					delete(installers, intent.target)
 					retired[intent.target] = true
 				}
+			} else {
+				intent.finishWrite(false)
 			}
 			continue
 		}
@@ -851,11 +960,22 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 		aborted := errors.Is(err, revision.ErrPrepareRejected)
 		s.mu.Lock()
 		observe := d.observeTransitionLocked(ctx, epoch)
+		acknowledged := false
 		if d.current == epoch {
-			if installed && s.subjectIntentCurrentLocked(intent) && intent.authorityGeneration == d.authorityGenerations[intent.subj] {
+			if installed && s.subjectIntentCurrentLocked(intent) && intent.registration == d.registrations[intent.subj] && intent.authorityGeneration == d.authorityGenerations[intent.subj] {
 				// A newer mirror may already exist. Stamp only the acknowledged
 				// intent, so that successor remains gated until its own ACK.
-				d.acked[intent.subj] = fastSandboxSubjectACK{fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				// The addon sees the receiver's child-global epoch, not the
+				// coordinator-local one returned by Apply after a rebind.
+				wire := candidate
+				wire.DecisionEpoch += installer.transport.base
+				ack := fastSandboxSubjectACK{identity: wire, fence: intent.fence, controlEpoch: epoch.handoff.ControlGeneration, digest: intent.snapshot.digest, registration: intent.registration, authorityGeneration: intent.authorityGeneration}
+				if intent.snapshot.vaultRevision == 0 {
+					ack.emptySnapshot = intent.snapshot
+				}
+				d.acked[intent.subj] = ack
+				d.wakeACKWaitersLocked(intent.subj)
+				acknowledged = true
 			}
 			if installed || terminal {
 				delete(d.degraded, "subject_ipc_unavailable")
@@ -879,9 +999,11 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 			telemetry.RecordCredentialVaultTransition(subjectTransition(intent), subjectInstallResult(installer, err, installed), elapsed)
 		}
 		if terminal {
+			intent.finishWrite(false)
 			return false
 		}
 		if (err == nil || aborted) && !retry {
+			intent.finishWrite(acknowledged)
 			return true
 		}
 		timer := time.NewTimer(subjectLifecycleRetryDelay)
@@ -904,6 +1026,7 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 			if !current {
 				stop()
 				cancel()
+				intent.finishWrite(false)
 				return true
 			}
 			started = time.Now()

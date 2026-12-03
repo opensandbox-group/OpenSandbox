@@ -69,6 +69,7 @@ jobs:
                 path === "scripts/python-execd-hardening-e2e.sh",
               "fast-sandbox": (path) =>
                 workflowChanged(path, "fast-sandbox-test.yml") ||
+                path === ".github/workflows/fast-sandbox-e2e.yml" ||
                 path.startsWith("scripts/fast-sandbox-env/") ||
                 ((path.startsWith("manifests/charts/base/") ||
                   path.startsWith("manifests/charts/fast-sandbox/") ||
@@ -112,6 +113,10 @@ jobs:
               ingress: (path) =>
                 workflowChanged(path, "ingress-test.yaml") ||
                 path.startsWith("components/ingress/") ||
+                path.startsWith("components/internal/"),
+              "e2b-shim": (path) =>
+                workflowChanged(path, "e2b-shim-test.yml") ||
+                path.startsWith("components/e2b-shim/") ||
                 path.startsWith("components/internal/"),
               execd: (path) =>
                 workflowChanged(path, "execd-test.yml") ||

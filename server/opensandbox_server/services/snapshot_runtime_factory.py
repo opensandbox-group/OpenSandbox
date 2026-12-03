@@ -198,14 +198,28 @@ def create_snapshot_runtime(
             k8s_client,
             namespace=namespace,
             postgresql_ha_enabled=active_config.store.type == "postgresql",
+            workload_provider_type=kubernetes_config.workload_provider,
         )
         # fsb sandboxes (fsb-*) coexist with pod sandboxes under the same
         # Kubernetes-mode server; their snapshots go through FastPath. Both
         # runtimes share the client (informer keys differ by API group, and
         # stop_informers is idempotent).
+        from opensandbox_server.services.fast_sandbox.auth import TokenSource
+
         fastpath_client = FastPathClient(
             endpoint=kubernetes_config.fastpath_endpoint,
             timeout_seconds=kubernetes_config.fastpath_timeout_seconds,
+            auth_enabled=kubernetes_config.fastpath_auth_enabled,
+            token_source=(
+                TokenSource(
+                    lambda: k8s_client.get_core_v1_api(),
+                    in_cluster=not bool(kubernetes_config.kubeconfig_path),
+                )
+                if kubernetes_config.fastpath_auth_enabled
+                else None
+            ),
+            tls_ca_file=kubernetes_config.fastpath_tls_ca_file,
+            tls_server_name=kubernetes_config.fastpath_tls_server_name,
         )
         fsb_runtime: SnapshotRuntime = FastSandboxSnapshotRuntime(
             fastpath_client,

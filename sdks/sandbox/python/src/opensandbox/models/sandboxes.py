@@ -677,9 +677,6 @@ class CredentialVaultPatchRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-# ============================================================================
-# Volume Models
-# ============================================================================
 
 # Matches Unix absolute paths (/…) and Windows drive-letter paths (C:\ or C:/).
 # Aligned with server-side pattern in server/opensandbox_server/api/schema.py.
@@ -1048,7 +1045,10 @@ class CreateSnapshotRequest(BaseModel):
             "'rootfsOnly' captures only the writable filesystem; restoring "
             "boots a fresh sandbox from the disk, so the entrypoint re-runs "
             "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
-            "requires the fast-sandbox backend with OCI-backed sandboxes."
+            "requires the fast-sandbox backend; other backends reject it "
+            "before any capture starts, and an unqualified fast-sandbox "
+            "node fails the snapshot instead of silently producing a "
+            "full artifact."
         ),
     )
 
