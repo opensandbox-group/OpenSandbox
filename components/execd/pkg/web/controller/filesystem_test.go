@@ -555,12 +555,14 @@ func TestFilesystemControllerReplaceContentRejectsEmptyOldBeforeWriting(t *testi
 	request := make(map[string]model.ReplaceFileContentItem)
 	// Map order is random, so give the invalid entry plenty of valid siblings
 	// that would be rewritten if validation ran per entry.
-	for i := range 11 {
-		target := filepath.Join(tmpDir, fmt.Sprintf("file-%d.txt", i))
+	for i := range 10 {
+		target := filepath.Join(tmpDir, fmt.Sprintf("valid-%d.txt", i))
 		require.NoError(t, os.WriteFile(target, []byte("foo"), 0o644))
 		request[target] = model.ReplaceFileContentItem{Old: "foo", New: "bar"}
 	}
-	request[filepath.Join(tmpDir, "file-0.txt")] = model.ReplaceFileContentItem{Old: "", New: "x"}
+	emptyOld := filepath.Join(tmpDir, "empty-old.txt")
+	require.NoError(t, os.WriteFile(emptyOld, []byte("foo"), 0o644))
+	request[emptyOld] = model.ReplaceFileContentItem{Old: "", New: "x"}
 	body, err := json.Marshal(request)
 	require.NoError(t, err)
 
