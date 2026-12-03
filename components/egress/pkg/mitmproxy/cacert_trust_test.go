@@ -66,13 +66,13 @@ func TestInstallMitmCAFilesUsesOneCertificatePerFile(t *testing.T) {
 		return found
 	}
 
-	_, installErr := installMitmCAFiles(bundle, root)
+	_, installErr := installMitmCAFiles(bundle, caTrustSources{localDir: root})
 	require.NoError(t, installErr)
 	require.Equal(t, map[string]bool{first.fingerprint(t): true, second.fingerprint(t): true}, installed())
 	_, err := os.Lstat(legacy)
 	require.ErrorIs(t, err, os.ErrNotExist)
 
-	_, installErr = installMitmCAFiles(first.certPEM, root)
+	_, installErr = installMitmCAFiles(first.certPEM, caTrustSources{localDir: root})
 	require.NoError(t, installErr)
 	require.Equal(t, map[string]bool{first.fingerprint(t): true}, installed(), "removed bundle certificates must not remain trusted")
 	contents, err := os.ReadFile(unrelated)
@@ -81,4 +81,17 @@ func TestInstallMitmCAFilesUsesOneCertificatePerFile(t *testing.T) {
 	backupContents, err := os.ReadFile(backup)
 	require.NoError(t, err)
 	require.Equal(t, "leave this backup unchanged", string(backupContents))
+}
+
+func TestInstallMitmCAFilesRejectsSymlinkedManagedDirectory(t *testing.T) {
+	root, operator := t.TempDir(), t.TempDir()
+	cert := generateTestCA(t, "operator-ca").certPEM
+	source := filepath.Join(operator, MITM_CA_FILE_PREFIX+strings.Repeat("a", 64)+".crt")
+	require.NoError(t, os.WriteFile(source, cert, 0644))
+	require.NoError(t, os.Symlink(operator, filepath.Join(root, "opensandbox-mitmproxy")))
+	_, err := installMitmCAFiles(cert, caTrustSources{localDir: root})
+	require.ErrorContains(t, err, "must be a real directory")
+	contents, err := os.ReadFile(source)
+	require.NoError(t, err)
+	require.Equal(t, cert, contents)
 }

@@ -16,9 +16,12 @@ package mitmproxy
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -241,11 +244,11 @@ func TestReadPrivateCACertHandlesProjectedVersionRemoval(t *testing.T) {
 			source := filepath.Join(confDir, mitmCACertName)
 			require.NoError(t, os.Symlink(filepath.Join("..data", mitmCACertName), source))
 
-			reads := 0
+			openAttempts := 0
 			sawMissingVersion := false
 			cert, err := readPrivateCACert([]string{source}, exportDir, time.Now().Add(2*time.Second), func(parent *os.Root, name string) (*os.File, error) {
-				reads++
-				if reads == 1 {
+				openAttempts++
+				if openAttempts == 1 {
 					nextLink := filepath.Join(confDir, "..data-next")
 					require.NoError(t, os.Symlink(nextDir, nextLink))
 					require.NoError(t, os.Rename(nextLink, dataLink))
@@ -259,7 +262,7 @@ func TestReadPrivateCACertHandlesProjectedVersionRemoval(t *testing.T) {
 			if destination == "shared" {
 				require.ErrorContains(t, err, "shared CA source")
 				require.Nil(t, cert)
-				require.Equal(t, 1, reads, "the replacement selector must be checked before another read")
+				require.Equal(t, 1, openAttempts, "the replacement selector must be checked before another open")
 				return
 			}
 			require.NoError(t, err)
@@ -275,14 +278,14 @@ func TestReadPrivateCACertDoesNotRetryPermanentReadError(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, mitmCACertName)
 	require.NoError(t, os.WriteFile(source, []byte("private CA fixture"), 0o600))
-	reads := 0
+	openAttempts := 0
 	cert, err := readPrivateCACert([]string{source}, filepath.Join(root, "shared"), time.Now().Add(time.Second), func(*os.Root, string) (*os.File, error) {
-		reads++
+		openAttempts++
 		return nil, os.ErrPermission
 	})
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.Nil(t, cert)
-	require.Equal(t, 1, reads)
+	require.Equal(t, 1, openAttempts)
 }
 
 func TestReadPrivateCACertPreservesExpiredDeadline(t *testing.T) {
@@ -405,4 +408,34 @@ func TestReadPrivateCACertRejectsSameDirectoryIdentity(t *testing.T) {
 	// The lexical export pathname differs, but the opened directory is identical.
 	_, err := readPrivateCACert([]string{source}, exportAlias, time.Now().Add(time.Second), (*os.Root).Open)
 	require.ErrorContains(t, err, "matching directory identity")
+}
+
+func TestReadCACertSnapshotPreservesReadErrors(t *testing.T) {
+	tailErr := errors.New("tail I/O failure")
+	for _, tc := range []struct {
+		name        string
+		reader      io.Reader
+		wantErr     error
+		wantMessage string
+	}{
+		{"complete", strings.NewReader("CA"), nil, ""},
+		{"grew", strings.NewReader("CAA"), nil, "changed while reading"},
+		{"short", strings.NewReader("C"), io.ErrUnexpectedEOF, ""},
+		{"tail-error", io.MultiReader(strings.NewReader("CA"), iotest.ErrReader(tailErr)), tailErr, ""},
+		{"removed-version", io.MultiReader(strings.NewReader("CA"), iotest.ErrReader(os.ErrNotExist)), os.ErrNotExist, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, err := readCACertSnapshot(tc.reader, 2)
+			if tc.wantMessage != "" {
+				require.ErrorContains(t, err, tc.wantMessage)
+			} else if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []byte("CA"), cert)
+				return
+			}
+			require.Nil(t, cert)
+		})
+	}
 }

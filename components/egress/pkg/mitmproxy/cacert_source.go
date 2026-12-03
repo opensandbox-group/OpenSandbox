@@ -44,18 +44,12 @@ func readPrivateCACert(candidates []string, exportRoot string, deadline time.Tim
 			}
 			file, openedInfo, err := openPrivateCACert(candidate, exportRoot, openFile)
 			if err == nil {
-				if openedInfo.Size() <= 0 || openedInfo.Size() > maxCACertBytes {
+				if openedInfo.Size() <= 0 || openedInfo.Size() > MAX_CA_CERT_BYTES {
 					_ = file.Close()
-					return nil, fmt.Errorf("mitm CA certificate size is invalid")
+					return nil, fmt.Errorf("mitm CA certificate size is invalid for %s: got %d bytes, want 1..%d", candidate, openedInfo.Size(), MAX_CA_CERT_BYTES)
 				}
-				cert := make([]byte, int(openedInfo.Size()))
-				_, err = io.ReadFull(file, cert)
-				if err == nil {
-					var extra [1]byte
-					if n, endErr := file.Read(extra[:]); n != 0 || endErr != io.EOF {
-						err = fmt.Errorf("mitm CA source changed while reading")
-					}
-				}
+				var cert []byte
+				cert, err = readCACertSnapshot(file, int(openedInfo.Size()))
 				if closeErr := file.Close(); err == nil {
 					err = closeErr
 				}
@@ -75,6 +69,20 @@ func readPrivateCACert(candidates []string, exportRoot string, deadline time.Tim
 	return nil, fmt.Errorf("mitmproxy CA not readable before startup deadline (tried: %v): %w", candidates, lastErr)
 }
 
+func readCACertSnapshot(reader io.Reader, size int) ([]byte, error) {
+	cert := make([]byte, size)
+	if _, err := io.ReadFull(reader, cert); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(reader, extra[:]); n != 0 {
+		return nil, fmt.Errorf("mitm CA source changed while reading")
+	} else if err != io.EOF {
+		return nil, err
+	}
+	return cert, nil
+}
+
 func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File, os.FileInfo, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -89,9 +97,7 @@ func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File
 	if exportErr != nil && !errors.Is(exportErr, os.ErrNotExist) {
 		return nil, nil, fmt.Errorf("inspect shared CA export directory: %w", exportErr)
 	}
-	rootEnd := len(filepath.VolumeName(path)) + 1
-	volumeRoot := path[:rootEnd]
-	root, err := os.OpenRoot(volumeRoot)
+	root, err := os.OpenRoot("/")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,7 +108,7 @@ func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File
 			_ = roots[i].Close()
 		}
 	}()
-	resolved, remaining := volumeRoot, path[rootEnd:]
+	resolved, remaining := "/", path[1:]
 	links := 0
 	for {
 		for len(remaining) > 0 && os.IsPathSeparator(remaining[0]) {
@@ -151,24 +157,11 @@ func openPrivateCACert(path, exportRoot string, openFile caFileOpener) (*os.File
 				return nil, nil, err
 			}
 			if filepath.IsAbs(target) {
-				rootEnd = len(filepath.VolumeName(target)) + 1
 				for len(roots) > 1 {
 					_ = roots[len(roots)-1].Close()
 					roots = roots[:len(roots)-1]
 				}
-				if target[:rootEnd] != volumeRoot {
-					newRoot, err := os.OpenRoot(target[:rootEnd])
-					if err != nil {
-						return nil, nil, err
-					}
-					_ = roots[0].Close()
-					roots[0] = newRoot
-					volumeRoot = target[:rootEnd]
-				}
-				resolved = volumeRoot
-				target = target[rootEnd:]
-			} else if filepath.VolumeName(target) != "" {
-				return nil, nil, fmt.Errorf("drive-relative mitm CA source symlink is unsupported")
+				resolved, target = "/", target[1:]
 			}
 			remaining = target + remaining
 			continue

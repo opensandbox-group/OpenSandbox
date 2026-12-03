@@ -31,23 +31,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const caWorkerTestEnv = "OPENSANDBOX_CA_UPDATE_TEST_WORKER"
+// CA_WORKER_TEST_ENV carries the isolated subprocess update request.
+const CA_WORKER_TEST_ENV = "OPENSANDBOX_CA_UPDATE_TEST_WORKER"
 
 type caWorkerRequest struct {
-	Canonical                     []byte
-	Local, Bundle, Updater, Ready string
-	Args                          []string
+	Canonical                                     []byte
+	Local, System, Config, Bundle, Updater, Ready string
+	Args                                          []string
 }
 
 func TestCAUpdateWorkerProcess(t *testing.T) {
-	input := os.Getenv(caWorkerTestEnv)
+	input := os.Getenv(CA_WORKER_TEST_ENV)
 	if input == "" {
 		t.Skip("subprocess-only worker")
 	}
 	var r caWorkerRequest
 	require.NoError(t, json.Unmarshal([]byte(input), &r))
 	require.NoError(t, os.WriteFile(r.Ready, nil, 0600))
-	require.NoError(t, updateMitmCATrust(r.Canonical, r.Local, r.Bundle, r.Updater, r.Args...))
+	require.NoError(t, updateMitmCATrust(r.Canonical, caTrustSources{localDir: r.Local, systemDir: r.System, configPath: r.Config}, r.Bundle, r.Updater, r.Args...))
 }
 
 type caTestWorker struct {
@@ -61,10 +62,22 @@ func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, path stri
 	self, err := os.Executable()
 	require.NoError(t, err)
 	ready := filepath.Join(t.TempDir(), "ready")
-	data, err := json.Marshal(caWorkerRequest{canonical, s.local, s.bundlePath, s.updater, ready, s.args})
+	data, err := json.Marshal(caWorkerRequest{canonical, s.local, s.system, s.config, s.bundlePath, s.updater, ready, s.args})
 	require.NoError(t, err)
 	log, err := os.Create(filepath.Join(t.TempDir(), "worker.log"))
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		if t.Failed() {
+			if output, err := os.ReadFile(log.Name()); err != nil {
+				t.Logf("read CA update worker output: %v", err)
+			} else {
+				t.Logf("CA update worker output:\n%s", output)
+			}
+		}
+		if err := log.Close(); err != nil {
+			t.Errorf("close CA update worker log: %v", err)
+		}
+	})
 	cmd := exec.Command(self, "-test.run=^TestCAUpdateWorkerProcess$", "-test.count=1")
 	cmd.Env = os.Environ()
 	for i, v := range cmd.Env {
@@ -72,7 +85,7 @@ func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, path stri
 			cmd.Env[i] = "PATH=" + path
 		}
 	}
-	cmd.Env = append(cmd.Env, caWorkerTestEnv+"="+string(data))
+	cmd.Env = append(cmd.Env, CA_WORKER_TEST_ENV+"="+string(data))
 	cmd.Stdout, cmd.Stderr = log, log
 	require.NoError(t, cmd.Start())
 	w := &caTestWorker{cmd: cmd, done: make(chan struct{})}
@@ -88,7 +101,6 @@ func startCAWorker(t *testing.T, s *caPathTestStore, canonical []byte, path stri
 		case <-time.After(10 * time.Second):
 			t.Error("worker did not stop")
 		}
-		_ = log.Close()
 	})
 	require.Eventually(t, func() bool { _, e := os.Stat(ready); return e == nil }, 10*time.Second, 10*time.Millisecond, "worker must enter the real update call")
 	return w
@@ -101,7 +113,7 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			first, second, operator := generateTestCA(t, "orphan-first"), generateTestCA(t, "orphan-second"), generateTestCA(t, "orphan-operator")
 			operatorPath := filepath.Join(s.local, "operator.crt")
 			require.NoError(t, os.WriteFile(operatorPath, operator.certPEM, 0644))
-			require.NoError(t, updateMitmCATrust(first.certPEM, s.local, s.bundlePath, s.updater, s.args...))
+			require.NoError(t, updateMitmCATrust(first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			firstLeaf, secondLeaf, operatorLeaf := caPathTestLeaf(t, first.certPEM, first.keyPEM), caPathTestLeaf(t, second.certPEM, second.keyPEM), caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			s.verify(t, firstLeaf)
 			s.verify(t, operatorLeaf)
@@ -123,9 +135,11 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			interceptCApathRehash(t, s, "  exec \"$OPENSANDBOX_CA_TEST_PYTHON\" -c \"$OPENSANDBOX_CA_TEST_GATE_CODE\" \"$@\"")
 			both := append(append([]byte(nil), first.certPEM...), second.certPEM...)
 			old := startCAWorker(t, s, both, os.Getenv("PATH"))
-			lockPath := filepath.Join(s.certs, mitmCAUpdateLockFile)
+			lockPath := filepath.Join(s.certs, MITM_CA_UPDATE_LOCK_FILE)
 			t.Cleanup(func() {
-				_ = os.WriteFile(release, nil, 0600)
+				if err := os.WriteFile(release, nil, 0600); err != nil {
+					t.Errorf("release updater gate: %v", err)
+				}
 				require.Eventually(t, func() bool {
 					f, e := os.OpenFile(lockPath, os.O_RDWR, 0)
 					if e != nil {
@@ -170,7 +184,7 @@ func TestMitmCApathLockSurvivesWorkerOrUpdaterExit(t *testing.T) {
 			require.True(t, errors.Is(lockErr, unix.EWOULDBLOCK), "an inherited child descriptor, not the dead worker, must retain the lock: %v", lockErr)
 			paths, err := filepath.Glob(filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt"))
 			require.NoError(t, err)
-			paths = append(paths, operatorPath, s.bundlePath+".new", filepath.Join(s.local, "opensandbox-mitmproxy", mitmCARefreshMarker))
+			paths = append(paths, operatorPath, s.bundlePath+".new", filepath.Join(s.local, "opensandbox-mitmproxy", MITM_CA_REFRESH_MARKER))
 			type snapshot struct {
 				path string
 				info os.FileInfo

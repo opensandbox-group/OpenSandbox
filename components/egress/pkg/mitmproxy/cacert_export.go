@@ -25,6 +25,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,7 +40,8 @@ const (
 	mitmCACertName = "mitmproxy-ca-cert.pem"
 	pollInterval   = 200 * time.Millisecond
 	waitCACert     = 20 * time.Second
-	maxCACertBytes = 64 << 10
+	// MAX_CA_CERT_BYTES bounds private input and canonical public output.
+	MAX_CA_CERT_BYTES = 64 << 10
 )
 
 // candidateCACertPaths: mitm may place mitmproxy-ca-cert.pem in confdir, .mitmproxy under confdir, or home.
@@ -116,18 +119,18 @@ func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) er
 }
 
 func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
-	const begin = "-----BEGIN CERTIFICATE-----"
-	const end = "-----END CERTIFICATE-----"
+	const BEGIN = "-----BEGIN CERTIFICATE-----"
+	const END = "-----END CERTIFICATE-----"
 	certificates := make([]*x509.Certificate, 0, 1)
 	for remaining := bytes.TrimSpace(certPEM); len(remaining) > 0; {
-		if !bytes.HasPrefix(remaining, []byte(begin)) {
+		if !bytes.HasPrefix(remaining, []byte(BEGIN)) {
 			return nil, fmt.Errorf("CA bundle must contain only public certificates")
 		}
-		last := bytes.Index(remaining, []byte(end))
+		last := bytes.Index(remaining, []byte(END))
 		if last < 0 {
 			return nil, fmt.Errorf("unterminated public CA certificate")
 		}
-		blockEnd := last + len(end)
+		blockEnd := last + len(END)
 		// Preserve the original footer line boundary before pem.Decode sees
 		// the isolated block as EOF.
 		trailer := remaining[blockEnd:]
@@ -140,7 +143,7 @@ func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
 		encoded := remaining[:blockEnd]
 		// pem.Decode searches ahead on malformed input. Do not let it skip a
 		// broken first block and accept a later certificate instead.
-		if bytes.Contains(encoded[len(begin):], []byte("-----BEGIN")) {
+		if bytes.Contains(encoded[len(BEGIN):], []byte("-----BEGIN")) {
 			return nil, fmt.Errorf("nested or skipped public CA certificate content")
 		}
 		block, rest := pem.Decode(encoded)
@@ -166,8 +169,8 @@ func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error
 		encoded := base64.StdEncoding.EncodedLen(len(cert.Raw))
 		size += len("-----BEGIN CERTIFICATE-----\n") + encoded + (encoded+63)/64 + len("-----END CERTIFICATE-----\n")
 	}
-	if size > maxCACertBytes {
-		return nil, fmt.Errorf("canonical public CA bundle exceeds %d bytes", maxCACertBytes)
+	if size > MAX_CA_CERT_BYTES {
+		return nil, fmt.Errorf("canonical public CA bundle exceeds %d bytes", MAX_CA_CERT_BYTES)
 	}
 	var output bytes.Buffer
 	output.Grow(size)
@@ -179,14 +182,28 @@ func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error
 	return output.Bytes(), nil
 }
 
-const mitmCARefreshMarker = ".refresh-required"
-const mitmCAUpdateLockFile = ".opensandbox-mitmproxy-ca.lock"
+// MITM_CA_REFRESH_MARKER records an unfinished managed trust update.
+const MITM_CA_REFRESH_MARKER = ".refresh-required"
+
+// MITM_CA_UPDATE_LOCK_FILE names the persistent update coordination inode.
+const MITM_CA_UPDATE_LOCK_FILE = ".opensandbox-mitmproxy-ca.lock"
+
+// MITM_CA_FILE_PREFIX identifies content-addressed managed certificate sources.
+const MITM_CA_FILE_PREFIX = "opensandbox-mitmproxy-ca-"
+
+var managedCAStem = regexp.MustCompile(`^` + MITM_CA_FILE_PREFIX + `[0-9a-f]{64}$`)
+
+// Keep source registration identical to the updater, including recovery without an index.
+type caTrustSources struct {
+	localDir, systemDir, configPath string
+}
 
 func installMitmCAInSystemTrust(cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
 		return fmt.Errorf("update-ca-certificates not found (install ca-certificates in the egress image): %w", err)
 	}
-	if err := updateMitmCATrust(cert, "/usr/local/share/ca-certificates", "/etc/ssl/certs/ca-certificates.crt", "update-ca-certificates"); err != nil {
+	sources := caTrustSources{localDir: "/usr/local/share/ca-certificates", systemDir: "/usr/share/ca-certificates", configPath: "/etc/ca-certificates.conf"}
+	if err := updateMitmCATrust(cert, sources, "/etc/ssl/certs/ca-certificates.crt", "update-ca-certificates"); err != nil {
 		return err
 	}
 	log.Infof("[mitmproxy] egress container: mitm CA added to system trust (update-ca-certificates)")
@@ -195,26 +212,30 @@ func installMitmCAInSystemTrust(cert []byte) error {
 
 // Keep every source/index update pending until the updater succeeds. A marker
 // left by an earlier attempt forces recovery; recording this attempt does not.
-func updateMitmCATrust(canonical []byte, localTrustDir, bundlePath, updater string, args ...string) error {
-	lockPath := filepath.Join(filepath.Dir(bundlePath), mitmCAUpdateLockFile)
+func updateMitmCATrust(canonical []byte, sources caTrustSources, bundlePath, updater string, args ...string) error {
+	lockPath := filepath.Join(filepath.Dir(bundlePath), MITM_CA_UPDATE_LOCK_FILE)
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return fmt.Errorf("open CA update lock: %w", err)
 	}
 	// Close only: LOCK_UN would also unlock an orphan updater sharing this description.
 	// Never unlink the stable lock file; another worker must open the same inode.
-	defer lock.Close()
+	defer func() {
+		if err := lock.Close(); err != nil {
+			log.Warnf("[mitmproxy] close CA update lock: %v", err)
+		}
+	}()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return fmt.Errorf("acquire CA update lock: %w", err)
 	}
-	fresh, err := installMitmCAFiles(canonical, localTrustDir)
+	fresh, err := installMitmCAFiles(canonical, sources)
 	if err != nil {
 		return err
 	}
 	if err := runCAUpdater(updater, bundlePath, fresh, lock, args...); err != nil {
 		return err
 	}
-	marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
+	marker := filepath.Join(sources.localDir, "opensandbox-mitmproxy", MITM_CA_REFRESH_MARKER)
 	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("clear CA update completion marker: %w", err)
 	}
@@ -222,7 +243,7 @@ func updateMitmCATrust(canonical []byte, localTrustDir, bundlePath, updater stri
 }
 
 // Ordinary updates must not clear an existing CApath while the proxy is live.
-// bundlePath must match the updater target; extra arguments isolate its
+// sources and bundlePath must match the updater targets; extra arguments isolate
 // store/configuration/hooks in integration tests without parsing external flags.
 func runCAUpdater(tool, bundlePath string, fresh bool, lock *os.File, args ...string) error {
 	// Bookworm appends to this fixed temporary file. SIGKILL bypasses its EXIT trap.
@@ -250,32 +271,38 @@ func runCAUpdater(tool, bundlePath string, fresh bool, lock *os.File, args ...st
 // Separate .crt files are required for OpenSSL's default CApath hash index.
 // It records the current attempt before source mutation and returns whether
 // an earlier incomplete attempt or a source removal requires fresh rebuilding.
-func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
-	const begin = "-----BEGIN CERTIFICATE-----\n"
-	const end = "-----END CERTIFICATE-----\n"
-	const prefix = "opensandbox-mitmproxy-ca-"
-	var storage [1][]byte
-	certificates := storage[:0]
-	for remaining := canonical; len(remaining) > 0; {
-		if !bytes.HasPrefix(remaining, []byte(begin)) {
-			return false, fmt.Errorf("system trust input is not a canonical certificate bundle")
-		}
-		last := bytes.Index(remaining, []byte(end))
-		if last < 0 {
-			return false, fmt.Errorf("system trust certificate is unterminated")
-		}
-		blockEnd := last + len(end)
-		certificates = append(certificates, remaining[:blockEnd])
-		remaining = remaining[blockEnd:]
-	}
-	if len(certificates) == 0 {
-		return false, fmt.Errorf("system trust certificate bundle is empty")
-	}
+func installMitmCAFiles(canonical []byte, sources caTrustSources) (bool, error) {
+	localTrustDir := sources.localDir
 	ownedDir := filepath.Join(localTrustDir, "opensandbox-mitmproxy")
 	if err := os.MkdirAll(ownedDir, 0o755); err != nil {
 		return false, fmt.Errorf("mkdir %s: %w", ownedDir, err)
 	}
-	marker := filepath.Join(ownedDir, mitmCARefreshMarker)
+	if info, err := os.Lstat(ownedDir); err != nil {
+		return false, err
+	} else if !info.IsDir() {
+		return false, fmt.Errorf("managed CA source path must be a real directory: %s", ownedDir)
+	}
+	registered, err := registeredCANames(sources)
+	if err != nil {
+		return false, err
+	}
+	const END = "-----END CERTIFICATE-----\n"
+	wanted := make(map[string][]byte, 1)
+	for remaining := canonical; len(remaining) > 0; {
+		blockEnd := bytes.Index(remaining, []byte(END)) + len(END)
+		cert := remaining[:blockEnd]
+		digest := sha256.Sum256(cert)
+		for {
+			name := fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, digest)
+			if _, used := registered[strings.TrimSuffix(name, ".crt")]; !used {
+				wanted[name] = cert
+				break
+			}
+			digest = sha256.Sum256(digest[:])
+		}
+		remaining = remaining[blockEnd:]
+	}
+	marker := filepath.Join(ownedDir, MITM_CA_REFRESH_MARKER)
 	_, markerErr := os.Lstat(marker)
 	needsFresh := markerErr == nil
 	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
@@ -286,17 +313,13 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 			return false, fmt.Errorf("record unfinished CA update: %w", err)
 		}
 	}
-	wanted := make(map[string]struct{}, len(certificates))
-	for _, cert := range certificates {
-		digest := sha256.Sum256(cert)
-		name := fmt.Sprintf("%s%x.crt", prefix, digest)
-		if _, exists := wanted[name]; exists {
-			continue
-		}
+	if err := os.Chmod(ownedDir, 0755); err != nil {
+		return false, fmt.Errorf("make managed CA source directory traversable: %w", err)
+	}
+	for name, cert := range wanted {
 		if err := writeCAFile(filepath.Join(ownedDir, name), cert); err != nil {
 			return false, fmt.Errorf("write system trust certificate: %w", err)
 		}
-		wanted[name] = struct{}{}
 	}
 	entries, err := os.ReadDir(ownedDir)
 	if err != nil {
@@ -304,21 +327,8 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".crt") {
-			continue
-		}
-		digest := name[len(prefix) : len(name)-len(".crt")]
-		if len(digest) != sha256.Size*2 {
-			continue
-		}
-		owned := true
-		for _, digit := range digest {
-			if !('0' <= digit && digit <= '9') && !('a' <= digit && digit <= 'f') {
-				owned = false
-				break
-			}
-		}
-		if !owned {
+		stem, crt := strings.CutSuffix(name, ".crt")
+		if entry.IsDir() || !crt || !managedCAStem.MatchString(stem) {
 			continue
 		}
 		if _, keep := wanted[name]; !keep {
@@ -339,6 +349,70 @@ func installMitmCAFiles(canonical []byte, localTrustDir string) (bool, error) {
 		return false, err
 	}
 	return needsFresh, nil
+}
+
+// The updater flattens source basenames into CApath links, even across directories.
+func registeredCANames(sources caTrustSources) (map[string]struct{}, error) {
+	ownedDir := filepath.Join(sources.localDir, "opensandbox-mitmproxy")
+	names := make(map[string]struct{})
+	add := func(path string) {
+		name := filepath.Base(path)
+		stem, crt := strings.CutSuffix(name, ".crt")
+		if managedCAStem.MatchString(stem) && (!crt || path != filepath.Join(ownedDir, name)) {
+			names[stem] = struct{}{}
+		}
+	}
+	// Follow directory links like the updater, but do not revisit an ancestor.
+	var scan func(string, bool, []os.FileInfo) error
+	scan = func(path string, link bool, parents []os.FileInfo) error {
+		info, err := os.Stat(path)
+		switch {
+		case link && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)):
+			return nil // This link has no resolvable certificate source.
+		case err != nil:
+			return err
+		case info.Mode().IsRegular() && strings.HasSuffix(path, ".crt"):
+			add(path)
+		case info.IsDir() && !slices.ContainsFunc(parents, func(parent os.FileInfo) bool { return os.SameFile(parent, info) }):
+			entries, err := os.ReadDir(path)
+			if err != nil {
+				return err
+			}
+			parents = append(parents, info)
+			for _, entry := range entries {
+				if err := scan(filepath.Join(path, entry.Name()), entry.Type()&os.ModeSymlink != 0, parents); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := scan(sources.localDir, false, nil); err != nil {
+		return nil, fmt.Errorf("enumerate local CA sources: %w", err)
+	}
+	if sources.configPath != "" {
+		config, err := os.ReadFile(sources.configPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read CA source configuration: %w", err)
+		}
+		// Match the runtime updater's literal paths and shell-read whitespace handling.
+		cmd := exec.Command("/bin/bash", "-o", "pipefail", "-c", `sed -e '/^$/d' -e '/^#/d' -e '/^!/d' | while read -r crt; do
+  if [ -f "$1/$crt" ]; then
+    printf '%s/%s\0' "$1" "$crt"
+  fi
+done`, "ca-sources", sources.systemDir)
+		cmd.Stdin = bytes.NewReader(config)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("enumerate configured CA sources: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		for path := range bytes.SplitSeq(out, []byte{0}) {
+			add(string(path))
+		}
+	}
+	return names, nil
 }
 
 func writeCAFile(dst string, cert []byte) error {

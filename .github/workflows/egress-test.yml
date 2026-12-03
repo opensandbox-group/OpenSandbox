@@ -147,6 +147,16 @@ jobs:
           python components/egress/scripts/test_quarantine_image.py \
             --image opensandbox-egress:quarantine-ci --artifacts /tmp/quarantine-image-evidence
 
+      - name: Run production CA trust recovery regressions
+        working-directory: components/egress
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
+          docker run --rm --network none --user 0:0 \
+            -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
+            -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
+            --entrypoint /ca-tests opensandbox-egress:quarantine-ci \
+            -test.run '^TestMitmCApath' -test.v -test.count=1 -test.timeout=90s
+
       - name: Upload quarantine image evidence
         if: always()
         uses: actions/upload-artifact@v7
