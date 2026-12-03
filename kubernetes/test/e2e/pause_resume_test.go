@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -901,7 +902,7 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should set Phase=Failed+ResumeFailed when resume fails with invalid image", func() {
+		It("should retry Failed+ResumeFailed and recover when the snapshot image becomes available", func() {
 			const sandboxName = "test-resume-image-fail"
 
 			By("creating BatchSandbox with template")
@@ -931,6 +932,19 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Succeed"))
 			}, 2*time.Minute).Should(Succeed())
 
+			podSelector := "batch-sandbox.sandbox.opensandbox.io/name=" + sandboxName
+			podValue := func(path string) string {
+				value, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", pauseResumeNamespace,
+					"-l", podSelector, "-o", "jsonpath={.items[0]."+path+"}"))
+				Expect(err).NotTo(HaveOccurred())
+				return strings.TrimSpace(value)
+			}
+			podName := podValue("metadata.name")
+			Expect(podName).NotTo(BeEmpty())
+			_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", pauseResumeNamespace,
+				"-c", "sandbox-container", "--", "sh", "-c", "mkdir -p /workspace && printf resume-marker > /workspace/retry-marker"))
+			Expect(err).NotTo(HaveOccurred())
+
 			By("triggering pause")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -949,10 +963,16 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 
 			By("tampering SandboxSnapshot with invalid image URI")
 			cmd = exec.Command("kubectl", "get", "sandboxsnapshot", sandboxName+"-pause",
-				"-n", pauseResumeNamespace, "-o", "jsonpath={.status.containers[0].imageDigest}")
-			digestOutput, err := utils.Run(cmd)
+				"-n", pauseResumeNamespace, "-o", "jsonpath={.status.containers}")
+			originalOutput, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
-			imageDigest := strings.TrimSpace(digestOutput)
+			var originalContainers []interface{}
+			Expect(json.Unmarshal([]byte(originalOutput), &originalContainers)).To(Succeed())
+			Expect(originalContainers).To(HaveLen(1))
+			originalContainer, ok := originalContainers[0].(map[string]interface{})
+			Expect(ok).To(BeTrue())
+			imageDigest, ok := originalContainer["imageDigest"].(string)
+			Expect(ok).To(BeTrue())
 			Expect(imageDigest).NotTo(BeEmpty())
 			// `kubectl patch --subresource=status` requires kubectl v1.24+, so write
 			// the tampered status through the raw status subresource endpoint
@@ -1016,6 +1036,49 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			output, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Internal pause snapshot should remain after failed resume")
 			Expect(strings.TrimSpace(output)).To(Equal("sandboxsnapshot.sandbox.opensandbox.io/" + sandboxName + "-pause"))
+
+			failedPodUID := podValue("metadata.uid")
+			Expect(failedPodUID).NotTo(BeEmpty())
+			retryResume := func() int64 {
+				// Match the provider's explicit retry bridge, which changes nil back to false.
+				for _, patch := range []string{`{"spec":{"pause":null}}`, `{"spec":{"pause":false}}`} {
+					output, err = utils.Run(exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
+						"-n", pauseResumeNamespace, "--type=merge", "-p", patch, "-o", "jsonpath={.metadata.generation}"))
+					Expect(err).NotTo(HaveOccurred())
+				}
+				generation, err := strconv.ParseInt(strings.TrimSpace(output), 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				return generation
+			}
+			waitForRetry := func(generation int64, phase, resumeFailed string) {
+				Eventually(func(g Gomega) {
+					state, err := utils.Run(exec.Command("kubectl", "get", "batchsandbox", sandboxName, "-n", pauseResumeNamespace,
+						"-o", "jsonpath={.status.pauseObservedGeneration}/{.status.phase}/{.status.conditions[?(@.type=='ResumeFailed')].status}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					fields := strings.Split(strings.TrimSpace(state), "/")
+					g.Expect(fields).To(HaveLen(3))
+					observed, err := strconv.ParseInt(fields[0], 10, 64)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(observed).To(BeNumerically(">=", generation))
+					g.Expect(fields[1]).To(Equal(phase))
+					if resumeFailed != "" {
+						g.Expect(fields[2]).To(Equal(resumeFailed))
+					}
+				}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			}
+
+			By("retrying while the snapshot image is still unavailable")
+			waitForRetry(retryResume(), "Failed", "True")
+
+			By("restoring the valid snapshot image and explicitly retrying")
+			Expect(patchSandboxSnapshotStatusContainers(
+				pauseResumeNamespace, sandboxName+"-pause", originalContainers)).To(Succeed())
+			waitForRetry(retryResume(), "Succeed", "")
+			Expect(podValue("metadata.uid")).To(Equal(failedPodUID))
+			output, err = utils.Run(exec.Command("kubectl", "exec", podValue("metadata.name"), "-n", pauseResumeNamespace,
+				"-c", "sandbox-container", "--", "cat", "/workspace/retry-marker"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.TrimSpace(output)).To(Equal("resume-marker"))
 
 			By("cleaning up")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", sandboxName, "-n", pauseResumeNamespace, "--ignore-not-found=true")
