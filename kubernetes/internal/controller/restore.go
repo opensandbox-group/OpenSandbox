@@ -231,6 +231,11 @@ func (m *MockRestoreExecutor) Execute(_ context.Context, bs *sandboxv1alpha1.Bat
 	}
 }
 
+const (
+	DefaultRestorePollInterval = time.Second
+	MinRestorePollInterval     = 200 * time.Millisecond
+)
+
 // dispatchRestore routes BatchSandboxes carrying spec.restoreFromSnapshot to
 // the restore branch before any other reconciliation. It mirrors
 // dispatchPauseResume: returns (result, handled, err); handled=true means the
@@ -239,20 +244,26 @@ func (r *BatchSandboxReconciler) dispatchRestore(ctx context.Context, bs *sandbo
 	if bs.Spec.RestoreFromSnapshot == "" {
 		return ctrl.Result{}, false, nil
 	}
-	log := logf.FromContext(ctx)
-	log.Info("Dispatch: restore marker present", "restoreFromSnapshot", bs.Spec.RestoreFromSnapshot)
+	logf.FromContext(ctx).V(1).Info("Dispatch: restore marker present", "restoreFromSnapshot", bs.Spec.RestoreFromSnapshot)
 
-	if err := r.reconcileRestore(ctx, bs); err != nil {
+	activePending, err := r.reconcileRestore(ctx, bs)
+	if err != nil {
 		return ctrl.Result{}, true, err
 	}
 
-	// Terminal phases stop requeueing; in-flight ones poll.
-	switch bs.Status.Phase {
-	case sandboxv1alpha1.BatchSandboxPhaseSucceed, sandboxv1alpha1.BatchSandboxPhaseFailed:
+	if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed || bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed {
 		return ctrl.Result{}, true, nil
-	default:
-		return ctrl.Result{RequeueAfter: time.Second}, true, nil
 	}
+
+	interval := DefaultRestorePollInterval
+	if activePending && r.RestorePollInterval >= MinRestorePollInterval && r.RestorePollInterval < interval {
+		interval = r.RestorePollInterval
+		if deadline, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bs.Annotations[AnnotationRestoreDeadline])); err == nil && !deadline.IsZero() {
+			// A positive delay lets the next reconcile run the existing timeout path.
+			interval = min(interval, max(time.Millisecond, time.Until(deadline)))
+		}
+	}
+	return ctrl.Result{RequeueAfter: interval}, true, nil
 }
 
 // reconcileRestore validates the referenced SandboxSnapshot against the
@@ -263,19 +274,19 @@ func (r *BatchSandboxReconciler) dispatchRestore(ctx context.Context, bs *sandbo
 // Failed restore stays failed until an explicit retry clears the phase (the
 // server retry bridge). Without the Failed guard every watch event would
 // re-execute the executor and rewrite status, hot-looping the reconcile.
-func (r *BatchSandboxReconciler) reconcileRestore(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
+func (r *BatchSandboxReconciler) reconcileRestore(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (activePending bool, err error) {
 	// Terminal phases are observed as-is; no executor run, no status write.
 	switch bs.Status.Phase {
 	case sandboxv1alpha1.BatchSandboxPhaseSucceed:
-		return nil
+		return false, nil
 	case sandboxv1alpha1.BatchSandboxPhaseFailed:
 		// Timeout claims failure before deleting its Pod. Retry an interrupted
 		// cleanup even though the outcome is terminal; never restart restore.
 		if restoreTimedOut(bs) && r.RestoreExecutor != nil {
 			_, _, err := r.RestoreExecutor.Execute(ctx, bs)
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 
 	// The server retry bridge clears the phase before the next reconcile. Keep
@@ -283,45 +294,43 @@ func (r *BatchSandboxReconciler) reconcileRestore(ctx context.Context, bs *sandb
 	// attempt and deadline before any executor can create a replacement Pod.
 	// Returning after the re-arm gives the old cleanup path a hard identity fence
 	// and lets the following reconcile create the new Pod from fresh metadata.
-	if rearmed, err := r.rearmRestoreAttempt(ctx, bs); err != nil {
-		return err
-	} else if rearmed {
-		return nil
+	if rearmed, err := r.rearmRestoreAttempt(ctx, bs); err != nil || rearmed {
+		return false, err
 	}
 
 	log := logf.FromContext(ctx)
 
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{}
 	snapshotName := bs.Spec.RestoreFromSnapshot
-	err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: snapshotName}, snapshot)
+	err = r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: snapshotName}, snapshot)
 	switch {
 	case errors.IsNotFound(err):
 		log.Info("Restore references a missing SandboxSnapshot", "snapshot", snapshotName)
-		return r.failRestore(ctx, bs, ReasonSnapshotNotFound, "SandboxSnapshot "+snapshotName+" not found")
+		return false, r.failRestore(ctx, bs, ReasonSnapshotNotFound, "SandboxSnapshot "+snapshotName+" not found")
 	case err != nil:
-		return err
+		return false, err
 	case snapshot.DeletionTimestamp != nil:
-		return r.failRestore(ctx, bs, ReasonSnapshotNotFound, "SandboxSnapshot "+snapshotName+" is being deleted")
+		return false, r.failRestore(ctx, bs, ReasonSnapshotNotFound, "SandboxSnapshot "+snapshotName+" is being deleted")
 	case snapshot.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseFailed:
 		reason := snapshot.Status.ErrorCode
 		if reason == "" {
 			reason = ReasonSnapshotNotReady
 		}
-		return r.failRestore(ctx, bs, reason, "SandboxSnapshot "+snapshotName+" failed")
+		return false, r.failRestore(ctx, bs, reason, "SandboxSnapshot "+snapshotName+" failed")
 	case snapshot.Status.Phase != sandboxv1alpha1.SandboxSnapshotPhaseSucceed:
 		// Pending/Committing: keep the sandbox Pending and wait.
 		if bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePending {
-			return r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePending, "")
+			return false, r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePending, "")
 		}
-		return nil
+		return false, nil
 	}
 
 	if mismatch := restoreSnapshotIdentityMismatch(bs, snapshot); mismatch != "" {
-		return r.failRestore(ctx, bs, ReasonSnapshotIdentityMismatch, mismatch)
+		return false, r.failRestore(ctx, bs, ReasonSnapshotIdentityMismatch, mismatch)
 	}
 
 	if mismatch := restoreFingerprintMismatch(bs, snapshot); mismatch != "" {
-		return r.failRestore(ctx, bs, ReasonRuntimeIncompatible, mismatch)
+		return false, r.failRestore(ctx, bs, ReasonRuntimeIncompatible, mismatch)
 	}
 
 	executor := r.RestoreExecutor
@@ -330,18 +339,20 @@ func (r *BatchSandboxReconciler) reconcileRestore(ctx context.Context, bs *sandb
 	}
 	phase, reason, err := executor.Execute(ctx, bs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	switch phase {
 	case sandboxv1alpha1.BatchSandboxPhaseFailed:
-		return r.failRestore(ctx, bs, reason, "restore execution failed")
+		return false, r.failRestore(ctx, bs, reason, "restore execution failed")
 	case sandboxv1alpha1.BatchSandboxPhaseSucceed:
-		return r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseSucceed, "")
+		return false, r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseSucceed, "")
 	default:
+		// Prefer the executor's authoritative snapshot read when it disagrees with the cache.
+		activePending = phase == sandboxv1alpha1.BatchSandboxPhasePending && reason != ReasonSnapshotNotReady
 		if bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePending {
-			return r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePending, "")
+			return activePending, r.updateRestoreStatus(ctx, bs, sandboxv1alpha1.BatchSandboxPhasePending, "")
 		}
-		return nil
+		return activePending, nil
 	}
 }
 
@@ -508,6 +519,8 @@ func (r *BatchSandboxReconciler) failRestore(ctx context.Context, bs *sandboxv1a
 // updateRestoreStatus persists the restore-owned phase transition.
 func (r *BatchSandboxReconciler) updateRestoreStatus(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, phase sandboxv1alpha1.BatchSandboxPhase, reason string, messages ...string) error {
 	var latest *sandboxv1alpha1.BatchSandbox
+	started := time.Now()
+	updated := false
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest = &sandboxv1alpha1.BatchSandbox{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); err != nil {
@@ -532,12 +545,19 @@ func (r *BatchSandboxReconciler) updateRestoreStatus(ctx context.Context, bs *sa
 			}
 			setConditionInStatus(&latest.Status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, reason, message)
 		}
-		return r.Status().Update(ctx, latest)
+		if err := r.Status().Update(ctx, latest); err != nil {
+			return err
+		}
+		updated = true
+		return nil
 	}); err != nil {
 		return err
 	}
 	r.StatusRVExpectation.Expect(latest)
 	bs.Status = *latest.Status.DeepCopy()
+	if updated && phase == sandboxv1alpha1.BatchSandboxPhaseSucceed {
+		logRestoreStage(ctx, latest, nil, "succeeded", started)
+	}
 	return nil
 }
 

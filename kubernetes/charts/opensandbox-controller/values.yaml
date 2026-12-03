@@ -61,6 +61,8 @@ controller:
     snapshotPushSecret: ""
     # -- Secret name injected into resumed sandboxes for pulling snapshot images.
     resumePullSecret: ""
+    # -- Active VM restore fallback poll (200ms to 1s). Empty omits the flag; controller default is 1s.
+    restorePollInterval: ""
 
   # -- Enable leader election for controller manager
   leaderElection:

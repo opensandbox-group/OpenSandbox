@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -13,9 +15,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
@@ -70,6 +74,120 @@ func TestKubernetesRestoreExecutorCreatesDeterministicPod(t *testing.T) {
 	require.Equal(t, bs.Name, pod.Labels[LabelBatchSandboxNameKey])
 	require.Equal(t, "node-221", pod.Spec.NodeSelector["kubernetes.io/hostname"])
 	require.Len(t, pod.OwnerReferences, 1)
+}
+
+func TestDispatchRestore_LogsProgressWithoutRepeatedPendingEvents(t *testing.T) {
+	bs, snapshot, _ := restoreExecutorObjects(t, nil)
+	var stages []string
+	var events []map[string]any
+	var readyChecks, healthyChecks int
+	var endpointFinishedBefore time.Time
+	logger := funcr.NewJSON(func(line string) {
+		var event map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &event))
+		if event["msg"] == "VM restore probing Ready Pod" {
+			readyChecks++
+			require.Equal(t, "restore-pod-uid", event["podUID"])
+			require.Equal(t, string(bs.UID), event["batchSandboxUID"])
+		}
+		if event["msg"] == "VM restore Ready Pod passed execd probe" {
+			healthyChecks++
+			require.Equal(t, "restore-pod-uid", event["podUID"])
+			require.Equal(t, string(bs.UID), event["batchSandboxUID"])
+			_, err := time.Parse(time.RFC3339Nano, event["probeFinishedAtUTC"].(string))
+			require.NoError(t, err)
+		}
+		if event["msg"] == "VM restore stage completed" {
+			events = append(events, event)
+			stage := event["stage"].(string)
+			stages = append(stages, stage)
+			if stage == "execd_healthy" {
+				endpointFinishedBefore = time.Now()
+				time.Sleep(20 * time.Millisecond) // Simulate a slow log sink.
+			}
+		}
+	}, funcr.Options{Verbosity: 1})
+	ctx := logf.IntoContext(context.Background(), logger)
+	r := newTestReconciler(bs, snapshot)
+	var endpointWriteErr error
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && obj.GetAnnotations()[AnnotationSandboxEndpoints] != "" && endpointWriteErr != nil {
+				return endpointWriteErr
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok {
+				pod.UID = "restore-pod-uid"
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	probeErr := errors.New("execd not ready")
+	r.RestoreExecutor = &KubernetesRestoreExecutor{Client: r.Client, RuntimeInfoVerifier: restoreFixtureRuntimeInfo,
+		HealthProbe: func(context.Context, *corev1.Pod) error { return probeErr },
+	}
+	step := func() ctrl.Result {
+		t.Helper()
+		result, handled, err := r.dispatchRestore(ctx, getBatchSandboxForRestore(t, r, bs.Name))
+		require.NoError(t, err)
+		require.True(t, handled)
+		return result
+	}
+	step() // Create with the gate still set.
+	step() // Activate.
+	step() // Pending: no actual progression.
+	require.Equal(t, []string{"pod_created", "pod_activated"}, stages)
+
+	pod := &corev1.Pod{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: "restore-0"}, pod))
+	readyAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.250.0.42", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: readyAt}}}
+	require.NoError(t, r.Status().Update(ctx, pod))
+	step() // Ready, but the probe fails twice: don't emit nominal successes.
+	step()
+	require.Equal(t, []string{"pod_created", "pod_activated"}, stages)
+	failedProbeObservations := readyChecks
+	require.Zero(t, healthyChecks)
+	probeErr = nil
+	endpointWriteErr = errors.New("endpoint write failed")
+	result, handled, err := r.dispatchRestore(ctx, getBatchSandboxForRestore(t, r, bs.Name))
+	require.True(t, handled)
+	require.ErrorIs(t, err, endpointWriteErr)
+	require.Empty(t, result)
+	withoutEndpoint := getBatchSandboxForRestore(t, r, bs.Name)
+	require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, withoutEndpoint.Status.Phase)
+	require.Empty(t, withoutEndpoint.Annotations[AnnotationSandboxEndpoints])
+	require.Equal(t, []string{"pod_created", "pod_activated"}, stages)
+	require.Equal(t, 1, healthyChecks, "debug must retain successful probes even when endpoint publication fails")
+	endpointWriteErr = nil
+	require.Empty(t, step())
+	require.Empty(t, step()) // Terminal: no more events.
+	require.Equal(t, []string{"pod_created", "pod_activated", "execd_healthy", "endpoint_published", "succeeded"}, stages)
+	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, getBatchSandboxForRestore(t, r, bs.Name).Status.Phase)
+	for i, event := range events {
+		require.Equal(t, string(bs.UID), event["batchSandboxUID"])
+		require.Equal(t, float64(1), event["attempt"])
+		finished, err := time.Parse(time.RFC3339Nano, event["finishedAtUTC"].(string))
+		require.NoError(t, err)
+		require.False(t, finished.IsZero())
+		if i < 4 {
+			require.Equal(t, string(pod.UID), event["podUID"])
+		}
+	}
+	require.Equal(t, readyAt.Format(time.RFC3339Nano), events[2]["podReadyTransitionUTC"])
+	_, err = time.Parse(time.RFC3339Nano, events[2]["readyObservedAtUTC"].(string))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, events[2]["durationMs"].(float64), float64(0))
+	t.Run("ready observation visible before successful probe", func(t *testing.T) {
+		require.Equal(t, 2, failedProbeObservations, "verbose diagnostics must expose the Ready observations from both failed probes")
+	})
+	t.Run("endpoint timing excludes log sink", func(t *testing.T) {
+		finished, err := time.Parse(time.RFC3339Nano, events[3]["finishedAtUTC"].(string))
+		require.NoError(t, err)
+		require.False(t, finished.After(endpointFinishedBefore))
+	})
 }
 
 func TestKubernetesRestoreExecutorContinuationCreatesOrdinaryPod(t *testing.T) {
@@ -448,7 +566,7 @@ func TestRestoreEndpointPublicationRejectsChangedRequest(t *testing.T) {
 				current.Annotations[AnnotationRestoreSnapshotUID] = "replacement-snapshot"
 			}
 			store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(current).Build()
-			err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), observed, "10.250.0.42")
+			_, err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), observed, "10.250.0.42")
 			require.Error(t, err)
 			after := &sandboxv1alpha1.BatchSandbox{}
 			require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(current), after))
@@ -464,7 +582,7 @@ func TestRestoreEndpointPublicationRejectsConcurrentTerminalResult(t *testing.T)
 			current := observed.DeepCopy()
 			current.Status.Phase = terminal
 			store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(current).Build()
-			err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), observed, "10.250.0.42")
+			_, err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), observed, "10.250.0.42")
 			require.Error(t, err, "a late executor must not publish endpoints after a terminal result")
 			after := &sandboxv1alpha1.BatchSandbox{}
 			require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(current), after))
@@ -484,7 +602,7 @@ func TestRestoreEndpointPublicationUsesOptimisticLock(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	}).Build()
-	err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), bs, "10.250.0.42")
+	_, err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).publishRestoreEndpoint(context.Background(), bs, "10.250.0.42")
 	require.True(t, apierrors.IsConflict(err), "stale metadata patch must fail with conflict: %v", err)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(bs), current))
@@ -648,7 +766,7 @@ func TestRestoreRetryRearmsDeadlineAndRotatesPodAttempt(t *testing.T) {
 	require.NoError(t, store.Update(ctx, pod))
 	// The controller's explicit retry bridge clears the phase while retaining
 	// the timeout condition; reconcileRestore must re-arm before Execute.
-	reconciler := &BatchSandboxReconciler{Client: store, RestoreExecutor: executor}
+	reconciler := &BatchSandboxReconciler{Client: store, RestoreExecutor: executor, RestorePollInterval: 200 * time.Millisecond}
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(ctx, client.ObjectKeyFromObject(bs), current))
 	current.Annotations[AnnotationRestoreDeadline] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
@@ -656,7 +774,10 @@ func TestRestoreRetryRearmsDeadlineAndRotatesPodAttempt(t *testing.T) {
 	current.Status.Conditions = []sandboxv1alpha1.BatchSandboxCondition{{Type: sandboxv1alpha1.BatchSandboxConditionPodFailed, Status: sandboxv1alpha1.ConditionTrue, Reason: ReasonRestoreTimeout}}
 	require.NoError(t, store.Status().Update(ctx, current))
 	require.NoError(t, store.Get(ctx, client.ObjectKeyFromObject(bs), current))
-	require.NoError(t, reconciler.reconcileRestore(ctx, current))
+	result, handled, err := reconciler.dispatchRestore(ctx, current)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, time.Second, result.RequeueAfter, "re-arm alone must not enable fast polling")
 	updated := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(ctx, client.ObjectKeyFromObject(bs), updated))
 	require.Equal(t, "2", updated.Annotations[AnnotationRestoreAttempt])

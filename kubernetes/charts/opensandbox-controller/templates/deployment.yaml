@@ -79,6 +79,9 @@ spec:
         {{- if .Values.controller.snapshot.resumePullSecret }}
         - --resume-pull-secret={{ .Values.controller.snapshot.resumePullSecret }}
         {{- end }}
+        {{- with .Values.controller.snapshot.restorePollInterval }}
+        - {{ printf "--restore-poll-interval=%s" . | quote }}
+        {{- end }}
         ports:
         - name: health
           containerPort: 8081

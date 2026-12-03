@@ -5,6 +5,67 @@ description: Observed runtime prerequisites and controlled acceptance sequence f
 
 # VM snapshot runtime activation prerequisites
 
+## VM restore execd probe before readiness
+
+Warm prepares and verifies the snapshot artifacts. Restore still creates a Pod
+for each accepted request and removes the restore scheduling gate after checking
+its ownership. The standard scheduler does not bind a gated Pod; preassigning
+`nodeName` would bypass that scheduler and is rejected by the restore executor.
+
+The controller can start `/ping` while an already bound, non-host-network
+Running restore Pod is not yet Ready, provided the Pod has a valid IP and its
+workload container has a running container ID. The early probe has a `200ms`
+deadline and is not cached. Endpoint publication still requires an authoritative
+read confirming Ready, the same Pod UID, IP and running container instance, and
+all existing snapshot and restore request checks. Otherwise a later reconcile
+checks health again. The kubelet readiness configuration is unchanged.
+
+The D-only canary emits `VM restore used pre-Ready execd probe` when an early
+success is accepted on the endpoint publication path. Match the log by
+`batchSandboxUID`, `attempt`, and `podUID`. No such event does not imply a failed
+restore; readiness may have been observed first, or a speculative result may not
+have been reusable. A successful Guest command through the business API checks
+functionality, not latency improvement.
+
+## VM restore polling canary
+
+The controller watches restore Pods and also polls active `Pending` restores
+once per second by default. To trial a faster fallback poll, set
+`controller.snapshot.restorePollInterval: "200ms"` in Helm, or add
+`--restore-poll-interval=200ms` to the manager container args in a Kustomize
+overlay. The controller accepts Go durations from `200ms` to `1s`, inclusive.
+Use a controller image that supports the flag. Remove the setting (or set
+`1s` on the new image) to return to the default. The default chart omits the
+flag so it still renders arguments compatible with older images.
+
+The change does not affect snapshot publication waits, Pod scheduling, the
+execd health gate, or the Server's own create polling. Compare both settings
+using the same image, snapshot, and workload. Measure the business POST
+through `202 Running` separately from controller stage timings. At `200ms`,
+a continuously pending restore can schedule up to five timer-driven checks per
+second before accounting for API and probe time or additional watch events.
+Revert to `1s` if API `429` responses, restore errors, or sustained workqueue
+backlog appear; keep the default unless latency improves without added load
+problems.
+
+Join `VM restore stage completed` events by `batchSandboxUID` and `attempt`,
+and by `podUID` where present. `pod_created` also reports
+`snapshotCheckDurationMs`: the preceding authoritative snapshot read, template
+validation, and node-runtime checks, excluding Pod and consumer reads for
+creation. `execd_healthy` records the probe that led to an endpoint write.
+For earliest observed readiness and health, set `--zap-log-level=debug` in
+**both** serial canary runs. Use the first `VM restore probing Ready Pod` and
+first successful probe (`VM restore Ready Pod passed execd probe` or
+`VM restore pre-Ready Pod passed execd probe`) for the same Pod and attempt.
+An early success can precede the controller's first Ready observation. It is
+logged even if readiness or another fence prevents an endpoint write. The
+Pod's own `podReadyTransitionUTC` is distinct from the controller's
+`readyObservedAtUTC`.
+At higher concurrency, logs may be sampled; treat missing events as unmeasured.
+Use the Server's existing `Running` state log to identify when it observed the
+controller's success. Do not subtract kubelet and controller wall-clock
+timestamps without checking clock skew.
+
 ## Shared metadata schema migration
 
 An older SnapshotRecord CRD can lack the optional `activeRestoreReferences`
