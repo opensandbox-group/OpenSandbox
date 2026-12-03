@@ -15,11 +15,15 @@
 package controller
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
@@ -197,10 +201,28 @@ func TestParseRange(t *testing.T) {
 			want:   []httpRange{{start: 0, length: 2}},
 		},
 		{
-			name:      "past end empty file",
-			header:    "bytes=99-",
-			size:      0,
-			expectErr: true,
+			name:   "past end empty file",
+			header: "bytes=99-",
+			size:   0,
+			want:   []httpRange{},
+		},
+		{
+			name:   "empty file at one",
+			header: "bytes=1-",
+			size:   0,
+			want:   []httpRange{},
+		},
+		{
+			name:   "empty file start-end",
+			header: "bytes=2-5",
+			size:   0,
+			want:   []httpRange{},
+		},
+		{
+			name:   "empty file suffix",
+			header: "bytes=-5",
+			size:   0,
+			want:   []httpRange{},
 		},
 		{
 			name:   "empty file at zero",
@@ -212,6 +234,12 @@ func TestParseRange(t *testing.T) {
 			name:      "zero suffix",
 			header:    "bytes=-0",
 			size:      10,
+			expectErr: true,
+		},
+		{
+			name:      "empty file zero suffix",
+			header:    "bytes=-0",
+			size:      0,
 			expectErr: true,
 		},
 		{
@@ -257,6 +285,17 @@ func TestParseRange(t *testing.T) {
 			want:   []httpRange{{start: 1, length: 9}},
 		},
 		{
+			name:      "200 unsatisfiable ranges",
+			header:    "bytes=" + strings.Repeat("99-,", 199) + "99-",
+			size:      10,
+			expectErr: true,
+		},
+		{
+			name:   "201 ranges ignored",
+			header: "bytes=" + strings.Repeat("99-,", 200) + "99-",
+			size:   10,
+		},
+		{
 			name:      "invalid",
 			header:    "bytes=foo",
 			size:      10,
@@ -273,6 +312,32 @@ func TestParseRange(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.True(t, reflect.DeepEqual(got, tt.want), "got %+v want %+v", got, tt.want)
+		})
+	}
+}
+
+func TestRangeErrorStatusHead(t *testing.T) {
+	modtime := time.Unix(1_700_000_000, 500_000_000)
+	tests := []struct {
+		name       string
+		header     string
+		value      string
+		wantStatus int
+	}{
+		{name: "matching If-Range", header: "If-Range", value: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable},
+		{name: "future If-Range", header: "If-Range", value: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK},
+		{name: "invalid If-Range", header: "If-Range", value: "invalid", wantStatus: http.StatusOK},
+		{name: "If-None-Match wildcard", header: "If-None-Match", value: " * ", wantStatus: http.StatusNotModified},
+		{name: "old If-Unmodified-Since", header: "If-Unmodified-Since", value: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "matching If-Unmodified-Since", header: "If-Unmodified-Since", value: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable},
+		{name: "If-Modified-Since", header: "If-Modified-Since", value: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodHead, "/files/download", nil)
+			request.Header.Set("Range", "bytes=99-")
+			request.Header.Set(tt.header, tt.value)
+			require.Equal(t, tt.wantStatus, rangeErrorStatus(request, modtime, errRangeUnsatisfiable))
 		})
 	}
 }

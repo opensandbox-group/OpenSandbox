@@ -39,6 +39,10 @@ func ParseRange(s string, size int64) ([]httpRange, error) {
 		return nil, errors.New("invalid range")
 	}
 
+	if strings.Count(s[6:], ",")+1 > 200 {
+		// Like ServeContent, ignore headers with too many range specs.
+		return nil, nil
+	}
 	ranges := strings.Split(s[6:], ",")
 	result := make([]httpRange, 0, len(ranges))
 	unsatisfiable := false
@@ -93,8 +97,9 @@ func ParseRange(s string, size int64) ([]httpRange, error) {
 			}
 		}
 		if r.start >= size {
-			// Preserve ServeContent's empty-file response for ranges starting at zero.
-			if size != 0 || r.start != 0 {
+			// ServeContent ignores any no-overlap range on an empty file (200
+			// with an empty body), so do the same for every range form.
+			if size != 0 {
 				unsatisfiable = true
 			}
 			continue
@@ -117,7 +122,17 @@ func rangeErrorStatus(request *http.Request, modtime time.Time, rangeErr error) 
 		return http.StatusRequestedRangeNotSatisfiable
 	}
 
-	if ims := request.Header.Get("If-Modified-Since"); ims != "" && !modtime.IsZero() && !modtime.Equal(time.Unix(0, 0)) {
+	if ius := request.Header.Get("If-Unmodified-Since"); ius != "" && !modtime.IsZero() && !modtime.Equal(time.Unix(0, 0)) {
+		if t, err := http.ParseTime(ius); err == nil && !modtime.Before(t.Add(time.Second)) {
+			return http.StatusPreconditionFailed
+		}
+	}
+
+	if inm := request.Header.Get("If-None-Match"); inm != "" {
+		if strings.TrimSpace(inm) == "*" {
+			return http.StatusNotModified
+		}
+	} else if ims := request.Header.Get("If-Modified-Since"); ims != "" && !modtime.IsZero() && !modtime.Equal(time.Unix(0, 0)) {
 		// HTTP dates have one-second resolution.
 		if t, err := http.ParseTime(ims); err == nil && modtime.Before(t.Add(time.Second)) {
 			return http.StatusNotModified
@@ -125,10 +140,13 @@ func rangeErrorStatus(request *http.Request, modtime time.Time, rangeErr error) 
 	}
 
 	ifRange := request.Header.Get("If-Range")
+	if ifRange == "" {
+		return http.StatusRequestedRangeNotSatisfiable
+	}
 	if strings.HasPrefix(ifRange, `"`) || strings.HasPrefix(ifRange, "W/") {
 		return http.StatusOK
 	}
-	if t, err := http.ParseTime(ifRange); err == nil && (modtime.IsZero() || !modtime.Before(t.Add(time.Second))) {
+	if t, err := http.ParseTime(ifRange); err != nil || modtime.IsZero() || t.Unix() != modtime.Unix() {
 		return http.StatusOK
 	}
 	return http.StatusRequestedRangeNotSatisfiable
