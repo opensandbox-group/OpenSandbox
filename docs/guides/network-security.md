@@ -328,7 +328,7 @@ sandbox = await Sandbox.create(
 )
 ```
 
-Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `422`. Use it for user-level whitelist policies; use the operator files for the platform floor.
+Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `400` as well. Use it for user-level whitelist policies; use the operator files for the platform floor.
 
 ## Verifying the baseline
 

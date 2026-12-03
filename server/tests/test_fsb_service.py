@@ -2234,7 +2234,8 @@ def test_rootfs_http_forwards_partial_limits_to_distinct_rpc(http_fsb, monkeypat
 
     record.mode = "full"
     response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
-    assert response.status_code == 422
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overrides(
