@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 )
@@ -54,13 +55,13 @@ type RuntimeBinding struct {
 // Snapshot identifies one publication of a runtime binding, including a
 // rollback that restores a previously used binding.
 type Snapshot struct {
-	binding *RuntimeBinding
+	binding           *RuntimeBinding
+	telemetryRevision uint64
 }
 
 var current atomic.Pointer[Snapshot]
 
-// CurrentSnapshot returns the current publication for readers that need to
-// detect a binding swap across multiple operations.
+// CurrentSnapshot returns the binding and its telemetry revision from one load.
 func CurrentSnapshot() *Snapshot {
 	return current.Load()
 }
@@ -73,6 +74,14 @@ func (s *Snapshot) Binding() *RuntimeBinding {
 	return s.binding
 }
 
+// TelemetryRevision identifies an uninterrupted period of telemetry attribution.
+func (s *Snapshot) TelemetryRevision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.telemetryRevision
+}
+
 // Current returns the active binding, or nil before the first /internal/init.
 func Current() *RuntimeBinding {
 	return CurrentSnapshot().Binding()
@@ -81,7 +90,30 @@ func Current() *RuntimeBinding {
 // Apply atomically replaces the active binding and returns the previous one
 // (nil on first apply).
 func Apply(b *RuntimeBinding) *RuntimeBinding {
-	return current.Swap(&Snapshot{binding: b}).Binding()
+	return apply(b, false)
+}
+
+// ApplyPreservingTelemetry replaces the binding for a runtime-state-preserving
+// init, keeping the revision when the telemetry identity is unchanged.
+func ApplyPreservingTelemetry(b *RuntimeBinding) *RuntimeBinding {
+	return apply(b, true)
+}
+
+func apply(b *RuntimeBinding, preserveTelemetry bool) *RuntimeBinding {
+	next := &Snapshot{binding: b}
+	for {
+		previous := current.Load()
+		old := previous.Binding()
+		next.telemetryRevision = previous.TelemetryRevision() + 1
+		if preserveTelemetry && old != nil && b != nil &&
+			old.SandboxID == b.SandboxID && old.Generation == b.Generation &&
+			maps.Equal(old.TelemetryAttrs, b.TelemetryAttrs) {
+			next.telemetryRevision = previous.TelemetryRevision()
+		}
+		if current.CompareAndSwap(previous, next) {
+			return old
+		}
+	}
 }
 
 // ParseAccessTokenHash decodes a "sha256:<hex>" digest into 32 bytes.
