@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Callable, List, Union
 from unittest.mock import MagicMock
 
@@ -109,8 +110,10 @@ def test_tenants_config_accepts_configmap_provider():
 
 
 def test_tenants_config_rejects_zero_max_stale_for_configmap():
-    with pytest.raises(ValueError, match="max_stale_seconds must be greater than 0"):
-        TenantsConfig(provider="configmap", max_stale_seconds=0)
+    for value in (0, 1.5):
+        with pytest.raises(ValueError, match="max_stale_seconds must be at least 2"):
+            TenantsConfig(provider="configmap", max_stale_seconds=value)
+    assert TenantsConfig(provider="configmap", max_stale_seconds=2).max_stale_seconds == 2
     assert TenantsConfig(provider="http", endpoint="https://x", max_stale_seconds=0).max_stale_seconds == 0
 
 
@@ -121,8 +124,9 @@ def test_lookup_resolves_namespace_of_configmap_holding_key_hash():
     )
     provider = _provider(api)
     try:
-        api.list_config_map_for_all_namespaces.assert_called_with(
-            label_selector=TENANT_KEYS_LABEL_SELECTOR
+        assert (
+            api.list_config_map_for_all_namespaces.call_args.kwargs["label_selector"]
+            == TENANT_KEYS_LABEL_SELECTOR
         )
         alpha = provider.lookup("ns-alpha.key-alpha")
         assert alpha is not None
@@ -309,6 +313,72 @@ def test_run_backs_off_and_relists_after_watch_error(monkeypatch):
 
     assert waits == [1.0]
     assert api.list_config_map_for_all_namespaces.call_count == 2
+
+
+def test_backoff_keeps_growing_when_list_succeeds_but_watch_keeps_failing(monkeypatch):
+    api = _api(_cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}))
+    provider = _provider(api)
+
+    def _stop_after_resumed_watch() -> List[dict]:
+        provider._stop.set()
+        return []
+
+    _fake_watch(
+        monkeypatch,
+        [ApiException(status=403), ApiException(status=403), ApiException(status=403), _stop_after_resumed_watch],
+    )
+    waits = []
+    monkeypatch.setattr(
+        provider, "_wait_before_retry", lambda backoff: waits.append(backoff) or min(backoff * 2, 10.0)
+    )
+
+    provider._run()
+
+    # Each failed WATCH is followed by a successful LIST; that LIST must not reset the backoff.
+    assert waits == [1.0, 2.0, 4.0]
+
+
+def test_list_uses_bounded_request_timeout():
+    api = _api(_cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}))
+    provider = _provider(api)
+    try:
+        connect, read = api.list_config_map_for_all_namespaces.call_args.kwargs["_request_timeout"]
+        assert connect > 0 and read > 0
+    finally:
+        provider.close()
+
+
+def test_event_and_relist_publish_state_in_one_critical_section():
+    api = _api(_cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}))
+    provider = _provider(api)
+
+    class _CountingLock:
+        def __init__(self) -> None:
+            self.inner = threading.Lock()
+            self.acquired = 0
+
+        def __enter__(self):
+            self.inner.acquire()
+            self.acquired += 1
+            return self
+
+        def __exit__(self, *exc) -> None:
+            self.inner.release()
+
+    lock = _CountingLock()
+    provider._lock = lock  # type: ignore[assignment]
+    try:
+        # Releasing the lock between the state update and the lookup swap would let a
+        # concurrent lookup authenticate a key the event just revoked.
+        provider._apply_event(_event("DELETED", _cm("ns-alpha", {}, resource_version="2")))
+        assert lock.acquired == 1
+        assert provider.lookup("ns-alpha.key-alpha") is None
+
+        lock.acquired = 0
+        provider._list()
+        assert lock.acquired == 1
+    finally:
+        provider.close()
 
 
 def test_start_runs_watch_in_background_until_close(monkeypatch):

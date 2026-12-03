@@ -1709,12 +1709,14 @@ class TenantsConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def require_positive_max_stale_for_configmap(self) -> "TenantsConfig":
+    def require_min_max_stale_for_configmap(self) -> "TenantsConfig":
         # The configmap provider measures freshness from the last API server contact,
-        # so 0 would reject every lookup; HTTP treats 0 as "never serve stale".
-        if self.provider == "configmap" and self.max_stale_seconds <= 0:
+        # and a quiet watch only confirms it every max_stale_seconds / 2 (at least 1s),
+        # so shorter windows would reject lookups on a healthy cluster.
+        # HTTP treats 0 as "never serve stale".
+        if self.provider == "configmap" and self.max_stale_seconds < 2:
             raise ValueError(
-                "[tenants] max_stale_seconds must be greater than 0 when provider='configmap'."
+                "[tenants] max_stale_seconds must be at least 2 when provider='configmap'."
             )
         return self
 

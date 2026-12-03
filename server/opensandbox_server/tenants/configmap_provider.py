@@ -51,6 +51,7 @@ RESYNC_PERIOD_SECONDS = 300.0
 
 _WATCH_CONNECT_TIMEOUT_SECONDS = 10
 _WATCH_READ_TIMEOUT_BUFFER_SECONDS = 10
+_LIST_READ_TIMEOUT_SECONDS = 60
 _MAX_BACKOFF_SECONDS = 10.0
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
@@ -168,8 +169,10 @@ class ConfigMapTenantProvider:
         backoff = 1.0
         while not self._stop.is_set():
             try:
-                self._run_cycle()
-                backoff = 1.0
+                if self._run_cycle():
+                    # Only a completed WATCH proves the stream is healthy; a LIST
+                    # alone must not reset the backoff of a failing watch.
+                    backoff = 1.0
             except ApiException as exc:
                 self._needs_list = True
                 if exc.status == 410:
@@ -182,7 +185,8 @@ class ConfigMapTenantProvider:
                 self._needs_list = True
                 backoff = self._wait_before_retry(backoff)
 
-    def _run_cycle(self) -> None:
+    def _run_cycle(self) -> bool:
+        """Run one LIST or WATCH; return True when a WATCH completed."""
         last_list_at = self._last_list_at
         if (
             self._needs_list
@@ -190,8 +194,9 @@ class ConfigMapTenantProvider:
             or time.monotonic() - last_list_at >= self._resync_period_seconds
         ):
             self._list()
-            return
+            return False
         self._watch_once()
+        return True
 
     def _wait_before_retry(self, backoff: float) -> float:
         self._stop.wait(backoff)
@@ -200,7 +205,9 @@ class ConfigMapTenantProvider:
     def _list(self) -> None:
         assert self._core_v1_api is not None
         result = self._core_v1_api.list_config_map_for_all_namespaces(
-            label_selector=TENANT_KEYS_LABEL_SELECTOR
+            label_selector=TENANT_KEYS_LABEL_SELECTOR,
+            # Without this a half-open connection hangs startup or the watcher.
+            _request_timeout=(_WATCH_CONNECT_TIMEOUT_SECONDS, _LIST_READ_TIMEOUT_SECONDS),
         )
         config_maps: Dict[_ConfigMapKey, Dict[str, str]] = {}
         for cm in result.items or []:
@@ -214,8 +221,9 @@ class ConfigMapTenantProvider:
             self._resource_version = result.metadata.resource_version if result.metadata else None
             self._last_list_at = now
             self._last_contact_at = now
+            changed_entries = self._rebuild_locked()
         self._needs_list = False
-        self._rebuild()
+        self._notify(changed_entries)
 
     def _watch_once(self) -> None:
         assert self._core_v1_api is not None
@@ -265,16 +273,21 @@ class ConfigMapTenantProvider:
             if resource_version:
                 self._resource_version = resource_version
             self._last_contact_at = time.monotonic()
-        self._rebuild()
+            changed_entries = self._rebuild_locked()
+        self._notify(changed_entries)
 
-    def _rebuild(self) -> None:
-        with self._lock:
-            lookup = _build_lookup(self._config_maps)
-            entries = _unique_entries(lookup)
-            changed = entries != _unique_entries(self._lookup)
-            self._lookup = lookup
+    def _rebuild_locked(self) -> Optional[List[TenantEntry]]:
+        """Swap the lookup while the caller holds the lock; return entries if tenants changed."""
+        # Swapping in the same critical section as the state update keeps a
+        # concurrent lookup from authenticating a key the event just revoked.
+        lookup = _build_lookup(self._config_maps)
+        entries = _unique_entries(lookup)
+        changed = entries != _unique_entries(self._lookup)
+        self._lookup = lookup
+        return entries if changed else None
 
-        if changed:
+    def _notify(self, entries: Optional[List[TenantEntry]]) -> None:
+        if entries is not None:
             logger.info(f"Loaded {len(entries)} tenant(s) from labeled ConfigMaps")
             for cb in self._callbacks:
                 try:
