@@ -17,12 +17,15 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
 from app.k8s_resources import (
     _event_matches_sandbox,
     _event_row,
     _event_sort_key,
+    _list_events_sync,
+    _list_workloads_sync,
     _pod_names_for_sandbox,
     pod_name_candidates_for_sandbox,
 )
@@ -46,6 +49,50 @@ def _event(**overrides):
 
 
 class K8sEventFilterTests(unittest.TestCase):
+    def test_live_workloads_and_events_match_either_pod_label(self):
+        owner_label = "batch-sandbox.sandbox.opensandbox.io/name"
+        id_label = "opensandbox.io/id"
+        pod_labels = {
+            "worker-v2-ba7816bf8f01cfea-0": {owner_label: "abc"},
+            "both-labels": {owner_label: "abc", id_label: "abc"},
+            "id-only": {id_label: "abc"},
+            "unrelated": {owner_label: "other"},
+        }
+
+        def list_pods(*, namespace, label_selector, limit=None):
+            self.assertEqual(namespace, "ns")
+            key, value = label_selector.split("=")
+            pods = [
+                client.V1Pod(
+                    metadata=client.V1ObjectMeta(name=name, labels=labels),
+                    spec=client.V1PodSpec(containers=[]),
+                )
+                for name, labels in pod_labels.items()
+                if labels.get(key) == value
+            ]
+            return client.V1PodList(items=pods[:limit])
+
+        v1 = Mock()
+        v1.list_namespaced_pod.side_effect = list_pods
+        v1.read_namespaced_pod.side_effect = ApiException(status=404)
+        v1.list_namespaced_event.return_value = SimpleNamespace(
+            items=[_event(involved_object=SimpleNamespace(kind="Pod", name=name)) for name in pod_labels],
+            metadata=SimpleNamespace(_continue=None),
+        )
+        expected = ["worker-v2-ba7816bf8f01cfea-0", "both-labels", "id-only"]
+        filters = dict(tenant_filter="tenant", namespace_filter="ns", sandbox_id="abc", limit=10)
+        with (
+            patch("app.k8s_resources.load_core_v1", return_value=v1),
+            patch("app.k8s_resources._target_namespaces", return_value=[("tenant", "ns")]),
+        ):
+            with self.subTest("workloads"):
+                rows = _list_workloads_sync(Mock(), **filters)
+                self.assertCountEqual([row["name"] for row in rows], expected)
+                self.assertTrue(all(row["sandboxId"] == "abc" for row in rows))
+            with self.subTest("events"):
+                rows = _list_events_sync(Mock(), **filters)
+                self.assertCountEqual([row["involvedObject"]["name"] for row in rows], expected)
+
     def test_paused_pod_events_match_the_source_in_the_owned_snapshot(self):
         v1 = Mock()
         v1.list_namespaced_pod.return_value.items = []
