@@ -51,10 +51,14 @@ func TestClosedDNSRequiresSupportedRuntime(t *testing.T) {
 	t.Setenv(constants.EnvMitmproxyTransparent, "true")
 	require.ErrorContains(t, validateClosedDNSPolicy(pol, constants.PolicyDnsOnly), "dns+nft")
 	require.NoError(t, validateClosedDNSPolicy(pol, constants.PolicyDnsNft))
+	t.Setenv(constants.EnvNameserverExempt, "1.1.1.1")
+	require.ErrorContains(t, validateClosedDNSPolicy(pol, constants.PolicyDnsNft), constants.EnvNameserverExempt)
 }
 
 func TestClosedDNSPrivateResolverRejectsInvalidAndDeniedRequests(t *testing.T) {
-	proxy := &closedDNSTestProxy{}
+	closed, err := policy.ParsePolicy(`{"dnsMode":"closed","defaultAction":"deny"}`)
+	require.NoError(t, err)
+	proxy := &closedDNSTestProxy{stubProxy: stubProxy{updated: closed}}
 	srv := &policyServer{proxy: proxy}
 	for _, tc := range []struct {
 		body   string
@@ -78,6 +82,18 @@ func TestClosedDNSPrivateResolverRejectsInvalidAndDeniedRequests(t *testing.T) {
 	w := httptest.NewRecorder()
 	srv.handleClosedDNSResolve(w, httptest.NewRequest(http.MethodPost, "/dns/_resolve", strings.NewReader(`{"host":"blocked.example.com","port":443}`)))
 	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestClosedDNSPrivateResolverPreservesForwardMode(t *testing.T) {
+	forward, err := policy.ParsePolicy(`{"dnsMode":"forward","defaultAction":"deny"}`)
+	require.NoError(t, err)
+	proxy := &closedDNSTestProxy{stubProxy: stubProxy{updated: forward}}
+	srv := &policyServer{proxy: proxy}
+	w := httptest.NewRecorder()
+	srv.handleClosedDNSResolve(w, httptest.NewRequest(http.MethodPost, "/dns/_resolve", strings.NewReader(`{"host":"","port":443}`)))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"mode":"forward"}`, w.Body.String())
+	require.Empty(t, proxy.resolvedHost, "forward mode must not call the closed resolver")
 }
 
 func TestClosedDNSModeSurvivesPolicyPatchAndDelete(t *testing.T) {

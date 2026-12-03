@@ -480,13 +480,14 @@ async def tls_clienthello(data: ClientHelloData) -> None:
     address = getattr(server, "address", None)
     if _closed_dns_destination(address):
         host = _closed_dns_host(data.client_hello.sni)
-        if host is None:
-            _deny_closed_dns_handshake(data)
-            return
         try:
-            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host, address[1])
-            server.address = (resolved, address[1])
-            data.context.client._opensandbox_closed_dns_tls_host = host
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host or "", address[1])
+            if resolved is not None:
+                if host is None:
+                    _deny_closed_dns_handshake(data)
+                    return
+                server.address = (resolved, address[1])
+                data.context.client._opensandbox_closed_dns_tls_host = host
         except Exception:  # noqa: BLE001 - any lookup failure must stop the handshake
             _deny_closed_dns_handshake(data)
             return
@@ -2005,7 +2006,7 @@ def _deny_closed_dns_handshake(data: ClientHelloData) -> None:
     ctx.log.warn("closed DNS: TLS handshake denied before upstream connection")
 
 
-def _resolve_closed_dns_host(host: str, port: int) -> str:
+def _resolve_closed_dns_host(host: str, port: int) -> str | None:
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("invalid closed DNS port")
     socket_path = (
@@ -2023,7 +2024,10 @@ def _resolve_closed_dns_host(host: str, port: int) -> str:
         payload = response.read(513)
         if response.status != 200 or len(payload) > 512:
             raise ValueError("closed DNS resolution denied")
-        address = json.loads(payload.decode("utf-8"))["address"]
+        result = json.loads(payload.decode("utf-8"))
+        if result == {"mode": "forward"}:
+            return None
+        address = result["address"]
         if type(address) is not str:
             raise ValueError("invalid closed DNS resolution")
         if address != host:
@@ -2328,19 +2332,23 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
     )
     if tls_host or synthetic or getattr(client, "_opensandbox_closed_dns_http", False):
         host = _closed_dns_request_host(flow)
-        if host is None or (tls_host and host != tls_host):
+        if tls_host and host != tls_host:
             _reject_request(flow, b"closed DNS host mismatch")
             return
         try:
-            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host, int(flow.request.port))
-            if not getattr(server, "connected", False):
-                server.address = (resolved, int(flow.request.port))
-            # mitmproxy selects/reuses an upstream connection using request.host.
-            # A connected Server cannot have its address changed, and its old
-            # address must not become the destination of this request.
-            flow.request.data.host = resolved
-            if synthetic and not tls_host:
-                client._opensandbox_closed_dns_http = True
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host or "", int(flow.request.port))
+            if resolved is not None:
+                if host is None:
+                    _reject_request(flow, b"closed DNS host mismatch")
+                    return
+                if not getattr(server, "connected", False):
+                    server.address = (resolved, int(flow.request.port))
+                # mitmproxy selects/reuses an upstream connection using request.host.
+                # A connected Server cannot have its address changed, and its old
+                # address must not become the destination of this request.
+                flow.request.data.host = resolved
+                if synthetic and not tls_host:
+                    client._opensandbox_closed_dns_http = True
         except Exception:  # noqa: BLE001 - no direct dial after a failed check
             _reject_request(flow, b"closed DNS host denied")
             return

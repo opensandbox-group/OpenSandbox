@@ -27,6 +27,29 @@ class ClosedDNSProxyTest(unittest.TestCase):
     def setUp(self) -> None:
         self.system = _load_system_module()
 
+    def test_private_resolver_forward_reply_skips_rewrite(self) -> None:
+        class Response:
+            status = 200
+
+            def read(self, _limit: int) -> bytes:
+                return b'{"mode":"forward"}'
+
+        class Connection:
+            def __init__(self, _socket_path: str, timeout: float) -> None:
+                self.timeout = timeout
+
+            def request(self, method: str, path: str, body: bytes, headers: dict[str, str]) -> None:
+                self.request_body = body
+
+            def getresponse(self) -> Response:
+                return Response()
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(self.system, "UnixSocketHTTPConnection", Connection):
+            self.assertIsNone(self.system._resolve_closed_dns_host("", 443))
+
     def test_tls_synthetic_target_is_resolved_after_policy_check(self) -> None:
         client = types.SimpleNamespace()
         server = types.SimpleNamespace(address=("198.18.0.1", 443))
@@ -39,6 +62,40 @@ class ClosedDNSProxyTest(unittest.TestCase):
         resolve.assert_called_once_with("free.example.com", 443)
         self.assertEqual(server.address, ("203.0.113.7", 443))
         self.assertEqual(client._opensandbox_closed_dns_tls_host, "free.example.com")
+
+    def test_forward_mode_preserves_synthetic_address_without_sni(self) -> None:
+        client = types.SimpleNamespace()
+        server = types.SimpleNamespace(address=("198.18.0.1", 443))
+        hello = types.SimpleNamespace(
+            context=types.SimpleNamespace(client=client, server=server),
+            client_hello=types.SimpleNamespace(sni=None),
+        )
+        with mock.patch.object(self.system, "_resolve_closed_dns_host", return_value=None) as resolve:
+            self.system.tls_clienthello(hello)
+        resolve.assert_called_once_with("", 443)
+        self.assertEqual(server.address, ("198.18.0.1", 443))
+        self.assertFalse(hasattr(client, "_opensandbox_closed_dns_tls_host"))
+
+    def test_forward_mode_preserves_http_synthetic_ip_target(self) -> None:
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace()
+        flow.server_conn = types.SimpleNamespace(address=("198.18.0.1", 80), connected=False)
+        flow.request.port = 80
+        flow.request.scheme = "http"
+        flow.request.headers["Host"] = "service.example.com"
+        flow.request.headers.get_all = lambda name: [flow.request.headers.get(name)]
+        flow.request.data = types.SimpleNamespace(host="198.18.0.1", authority=b"")
+        original_response = flow.response
+        with (
+            mock.patch.object(self.system, "_resolve_closed_dns_host", return_value=None) as resolve,
+            mock.patch.object(self.system, "_requestheaders_pull", return_value=None),
+        ):
+            self.system.requestheaders(flow)
+        resolve.assert_called_once_with("service.example.com", 80)
+        self.assertEqual(flow.server_conn.address, ("198.18.0.1", 80))
+        self.assertEqual(flow.request.data.host, "198.18.0.1")
+        self.assertIs(flow.response, original_response)
+        self.assertFalse(flow.killed)
 
     def test_tls_synthetic_target_without_sni_is_closed(self) -> None:
         client = types.SimpleNamespace()

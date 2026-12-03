@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -37,19 +38,17 @@ func validateClosedDNSPolicy(pol *policy.NetworkPolicy, enforcementMode string) 
 	if enforcementMode != constants.PolicyDnsNft || !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return fmt.Errorf("dnsMode closed requires dns+nft and transparent mitmproxy")
 	}
+	// Destination exemptions bypass port-53 interception for all processes in
+	// the shared netns, including the workload, so they void this guarantee.
+	if strings.TrimSpace(os.Getenv(constants.EnvNameserverExempt)) != "" {
+		return fmt.Errorf("dnsMode closed does not support %s", constants.EnvNameserverExempt)
+	}
 	return nil
 }
 
 // This route is mounted only on the mitmproxy-owned Unix socket. The socket
 // directory permissions keep workload processes in the shared netns out.
 func (s *policyServer) handleClosedDNSResolve(w http.ResponseWriter, r *http.Request) {
-	resolver, ok := s.proxy.(interface {
-		ResolveClosedDomain(context.Context, string, int) (string, error)
-	})
-	if !ok {
-		http.Error(w, "closed DNS resolver unavailable", http.StatusServiceUnavailable)
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 512)
 	defer r.Body.Close()
 	var request struct {
@@ -68,6 +67,21 @@ func (s *policyServer) handleClosedDNSResolve(w http.ResponseWriter, r *http.Req
 	}
 	if request.Port < 1 || request.Port > 65535 {
 		http.Error(w, "invalid closed DNS port", http.StatusBadRequest)
+		return
+	}
+	// The reserved marker can also be a real forward-mode destination. Return
+	// the active mode so mitmproxy preserves that destination without rewriting.
+	if pol := s.proxy.CurrentPolicy(); pol == nil || pol.DNSMode != policy.DNSModeClosed {
+		writeJSON(w, http.StatusOK, struct {
+			Mode string `json:"mode"`
+		}{Mode: policy.DNSModeForward})
+		return
+	}
+	resolver, ok := s.proxy.(interface {
+		ResolveClosedDomain(context.Context, string, int) (string, error)
+	})
+	if !ok {
+		http.Error(w, "closed DNS resolver unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
