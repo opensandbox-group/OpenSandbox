@@ -41,8 +41,7 @@ func TestMitmCApathSurvivesDeletionOnlySameSubjectUpdate(t *testing.T) {
 	zero := filepath.Join(s.certs, strings.TrimSpace(string(output))+".0")
 	removedPath, err := filepath.EvalSymlinks(zero)
 	require.NoError(t, err)
-	removed, err := os.ReadFile(removedPath)
-	require.NoError(t, err)
+	removed := readCAFixture(t, removedPath)
 	retained := first
 	revoked := second
 	if bytes.Equal(removed, first.certPEM) {
@@ -58,9 +57,7 @@ func TestMitmCApathSurvivesDeletionOnlySameSubjectUpdate(t *testing.T) {
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.rejectLeaf(t, revokedLeaf)
 	s.verify(t, leaf, operatorLeaf)
-	after, err := os.ReadFile(operatorPath)
-	require.NoError(t, err)
-	require.Equal(t, operator.certPEM, after)
+	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
 	_, err = os.Stat(zero)
 	require.NoError(t, err, "retained subject hash indices must restart at zero")
 }

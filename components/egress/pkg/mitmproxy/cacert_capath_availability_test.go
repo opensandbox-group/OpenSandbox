@@ -226,10 +226,10 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			}
 			leaves := append(operatorLeaves, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
 			var observed [3]string
-			if location == "system" && os.Geteuid() != 0 {
-				require.NoError(t, os.Chmod(s.system, 0))
+			if (location == "system" || location == "nested-owned-local") && os.Geteuid() != 0 {
+				require.NoError(t, os.Chmod(dir, 0))
 				err := exportRootCA(confDir, "", exportDir, install)
-				require.NoError(t, os.Chmod(s.system, 0755))
+				require.NoError(t, os.Chmod(dir, 0755))
 				require.ErrorIs(t, err, os.ErrPermission)
 			}
 			for round := range observed {
@@ -238,9 +238,7 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, paths, 1)
 				observed[round] = paths[0]
-				published, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
-				require.NoError(t, err)
-				require.Equal(t, ca.certPEM, published)
+				require.Equal(t, ca.certPEM, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)))
 				s.verify(t, leaves...)
 			}
 			require.Equal(t, [3]string{observed[0], observed[0], observed[0]}, observed, "unchanged inputs must keep one managed name")
@@ -252,12 +250,8 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			if location == "system-literal-backslash" {
 				require.NotContains(t, []string{name, fallback}, filepath.Base(observed[0]), "reserve the source name used by either reader")
 			}
-			contents, err := os.ReadFile(path)
-			require.NoError(t, err)
-			require.Equal(t, operator.certPEM, contents)
-			args, err := os.ReadFile(probe + ".args")
-			require.NoError(t, err)
-			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(args), "three real updater calls, none with --fresh")
+			require.Equal(t, operator.certPEM, readCAFixture(t, path))
+			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(readCAFixture(t, probe+".args")), "three real updater calls, none with --fresh")
 		})
 	}
 }
@@ -328,9 +322,7 @@ func TestMitmCApathRecoversInterruptedDeletionRefresh(t *testing.T) {
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.verify(t, operatorLeaf, retainedLeaf)
 	s.rejectLeaf(t, removedLeaf)
-	after, err := os.ReadFile(operatorPath)
-	require.NoError(t, err)
-	require.Equal(t, operator.certPEM, after)
+	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
 }
 
 func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
@@ -364,9 +356,7 @@ func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
 			require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 			s.verify(t, newLeaf)
 			s.verify(t, retainedLeaves...)
-			after, err := os.ReadFile(operatorPath)
-			require.NoError(t, err)
-			require.Equal(t, operator.certPEM, after)
+			require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
 		})
 	}
 }
@@ -391,14 +381,10 @@ func TestMitmCApathAndBundleDiscardKilledUpdaterState(t *testing.T) {
 	both := append(append([]byte(nil), removed.certPEM...), retained.certPEM...)
 	err = updateMitmCATrust(both, s.sources(), s.bundlePath, s.updater, s.args...)
 	require.ErrorContains(t, err, "signal: killed", "the updater itself must be SIGKILLed, not normally exit through its cleanup trap")
-	orphan, err := os.ReadFile(s.bundlePath + ".new")
-	require.NoError(t, err, "hard termination must leave the updater's actual temporary bundle")
-	require.True(t, bytes.Contains(orphan, removed.certPEM), "the real orphan must contain the issuer removed by the next update")
+	require.True(t, bytes.Contains(readCAFixture(t, s.bundlePath+".new"), removed.certPEM), "the real orphan must contain the issuer removed by the next update")
 	t.Setenv("PATH", originalPath)
 	require.NoError(t, updateMitmCATrust(retained.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 	s.verify(t, retainedLeaf, operatorLeaf)
 	s.rejectLeaf(t, removedLeaf)
-	after, err := os.ReadFile(operatorPath)
-	require.NoError(t, err)
-	require.Equal(t, operator.certPEM, after)
+	require.Equal(t, operator.certPEM, readCAFixture(t, operatorPath))
 }

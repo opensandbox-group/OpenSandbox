@@ -284,7 +284,7 @@ func installMitmCAFiles(canonical []byte, sources caTrustSources) (bool, error) 
 	if !owned.IsDir() {
 		return false, fmt.Errorf("managed CA source path must be a real directory: %s", ownedDir)
 	}
-	registered, err := registeredCANames(sources, owned)
+	registered, err := registeredCANames(sources, owned, os.ReadDir)
 	if err != nil {
 		return false, err
 	}
@@ -354,15 +354,22 @@ func installMitmCAFiles(canonical []byte, sources caTrustSources) (bool, error) 
 }
 
 // The updater flattens source basenames into CApath links, even across directories.
-func registeredCANames(sources caTrustSources, owned os.FileInfo) (map[string]struct{}, error) {
+func registeredCANames(sources caTrustSources, owned os.FileInfo, readDir func(string) ([]os.DirEntry, error)) (map[string]struct{}, error) {
 	names := make(map[string]struct{})
+	missingEntry := func(err error) bool { return errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) }
+	var listedSourceVanished bool
 	// A nil ancestor stack inspects one configured entry; a non-nil stack walks the local tree.
 	var scan func(string, bool, []os.FileInfo) error
 	scan = func(path string, resolve bool, parents []os.FileInfo) error {
 		info, err := os.Stat(path)
 		switch {
-		case resolve && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENAMETOOLONG)):
-			return nil // Missing or unresolvable; not a certificate source.
+		case resolve && err != nil && len(parents) > 0 && missingEntry(err):
+			if entry, e := os.Lstat(path); e != nil || entry.Mode()&os.ModeSymlink != 0 {
+				return e // Skip a still-present broken link, not a missing listed entry.
+			}
+			return err // The listed link was replaced.
+		case resolve && err != nil && (missingEntry(err) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENAMETOOLONG)):
+			return nil // Unresolvable; not a certificate source.
 		case err != nil:
 			return err
 		case info.Mode().IsRegular():
@@ -394,20 +401,26 @@ func registeredCANames(sources caTrustSources, owned os.FileInfo) (map[string]st
 			}
 			names[stem] = struct{}{}
 		case parents != nil && info.IsDir() && !slices.ContainsFunc(parents, func(parent os.FileInfo) bool { return os.SameFile(parent, info) }):
-			entries, err := os.ReadDir(path)
+			entries, err := readDir(path)
 			if err != nil {
 				return err
 			}
 			parents = append(parents, info)
 			for _, entry := range entries {
 				if err := scan(filepath.Join(path, entry.Name()), entry.Type()&os.ModeSymlink != 0, parents); err != nil {
+					listedSourceVanished = missingEntry(err)
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	if err := scan(sources.localDir, false, []os.FileInfo{}); err != nil {
+	err := scan(sources.localDir, false, []os.FileInfo{})
+	if listedSourceVanished {
+		clear(names) // Discard the entire partial inventory, including earlier reservations.
+		err = scan(sources.localDir, false, []os.FileInfo{})
+	}
+	if err != nil {
 		return nil, fmt.Errorf("enumerate local CA sources: %w", err)
 	}
 	if sources.configPath != "" {

@@ -16,8 +16,6 @@ package mitmproxy
 
 import (
 	"bytes"
-	"crypto/x509"
-	"encoding/pem"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,59 +26,34 @@ import (
 )
 
 func TestInstallMitmCAFilesUsesOneCertificatePerFile(t *testing.T) {
-	first := generateTestCA(t, "same-subject-ca")
-	second := generateTestCA(t, "same-subject-ca")
-	bundle := append(append([]byte(nil), first.certPEM...), second.certPEM...)
+	first, second := generateTestCA(t, "same-subject-ca").certPEM, generateTestCA(t, "same-subject-ca").certPEM
 	root := t.TempDir()
 	unrelated := filepath.Join(root, "operator-managed.crt")
-	require.NoError(t, os.WriteFile(unrelated, []byte("leave this operator file unchanged"), 0o644))
 	backup := filepath.Join(root, "opensandbox-mitmproxy", "opensandbox-mitmproxy-ca-backup.crt")
-	require.NoError(t, os.MkdirAll(filepath.Dir(backup), 0o755))
-	require.NoError(t, os.WriteFile(backup, []byte("leave this backup unchanged"), 0o644))
 	legacy := filepath.Join(root, "opensandbox-mitmproxy-ca.crt")
-	require.NoError(t, os.WriteFile(legacy, second.certPEM, 0o644))
-
-	installed := func() map[string]bool {
+	require.NoError(t, os.MkdirAll(filepath.Dir(backup), 0755))
+	require.NoError(t, os.WriteFile(unrelated, []byte("operator source"), 0644))
+	require.NoError(t, os.WriteFile(backup, []byte("operator backup"), 0644))
+	require.NoError(t, os.WriteFile(legacy, second, 0644))
+	install := func(certs ...[]byte) {
 		t.Helper()
-		found := map[string]bool{}
-		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() || path == unrelated || path == backup || !strings.HasSuffix(path, ".crt") {
-				return nil
-			}
-			contents, err := os.ReadFile(path)
-			require.NoError(t, err)
-			block, rest := pem.Decode(contents)
-			require.NotNil(t, block)
-			require.Equal(t, "CERTIFICATE", block.Type)
-			require.Empty(t, block.Headers)
-			require.Empty(t, bytes.TrimSpace(rest), "CApath input files must each contain exactly one certificate")
-			cert, err := x509.ParseCertificate(block.Bytes)
-			require.NoError(t, err)
-			found[certFingerprint(cert)] = true
-			return nil
-		})
+		_, err := installMitmCAFiles(bytes.Join(certs, nil), caTrustSources{localDir: root})
 		require.NoError(t, err)
-		return found
+		var installed [][]byte
+		require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() && path != unrelated && path != backup && strings.HasSuffix(path, ".crt") {
+				installed = append(installed, readCAFixture(t, path))
+			}
+			return err
+		}))
+		require.ElementsMatch(t, certs, installed, "each managed file must contain exactly one canonical certificate")
 	}
-
-	_, installErr := installMitmCAFiles(bundle, caTrustSources{localDir: root})
-	require.NoError(t, installErr)
-	require.Equal(t, map[string]bool{first.fingerprint(t): true, second.fingerprint(t): true}, installed())
+	install(first, second)
 	_, err := os.Lstat(legacy)
 	require.ErrorIs(t, err, os.ErrNotExist)
-
-	_, installErr = installMitmCAFiles(first.certPEM, caTrustSources{localDir: root})
-	require.NoError(t, installErr)
-	require.Equal(t, map[string]bool{first.fingerprint(t): true}, installed(), "removed bundle certificates must not remain trusted")
-	contents, err := os.ReadFile(unrelated)
-	require.NoError(t, err)
-	require.Equal(t, "leave this operator file unchanged", string(contents))
-	backupContents, err := os.ReadFile(backup)
-	require.NoError(t, err)
-	require.Equal(t, "leave this backup unchanged", string(backupContents))
+	install(first)
+	require.Equal(t, []byte("operator source"), readCAFixture(t, unrelated))
+	require.Equal(t, []byte("operator backup"), readCAFixture(t, backup))
 }
 
 func TestInstallMitmCAFilesRejectsSymlinkedManagedDirectory(t *testing.T) {
@@ -91,7 +64,54 @@ func TestInstallMitmCAFilesRejectsSymlinkedManagedDirectory(t *testing.T) {
 	require.NoError(t, os.Symlink(operator, filepath.Join(root, "opensandbox-mitmproxy")))
 	_, err := installMitmCAFiles(cert, caTrustSources{localDir: root})
 	require.ErrorContains(t, err, "must be a real directory")
-	contents, err := os.ReadFile(source)
+	require.Equal(t, cert, readCAFixture(t, source))
+}
+
+func readCAFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Equal(t, cert, contents)
+	return data
+}
+
+func TestRegisteredCANamesRescansAfterRotation(t *testing.T) {
+	root := t.TempDir()
+	volume := filepath.Join(root, "volume")
+	old, next := filepath.Join(volume, "..old"), filepath.Join(volume, "..new")
+	stem := MITM_CA_FILE_PREFIX + strings.Repeat("a", 64)
+	stale := filepath.Join(root, MITM_CA_FILE_PREFIX+strings.Repeat("b", 64)+".crt")
+	require.NoError(t, os.MkdirAll(old, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(old, stem+".crt"), generateTestCA(t, "operator").certPEM, 0644))
+	owned, err := os.Stat(t.TempDir())
+	require.NoError(t, err)
+	for _, trigger := range []string{volume, old} { // Retire the directory or its regular child after ReadDir.
+		require.NoError(t, os.WriteFile(stale, nil, 0644)) // Sorted before volume: the partial scan already reserved this name.
+		names, err := registeredCANames(caTrustSources{localDir: root}, owned, func(path string) ([]os.DirEntry, error) {
+			entries, err := os.ReadDir(path)
+			if err == nil && path == trigger {
+				trigger = ""
+				require.NoError(t, os.Rename(old, next))
+				require.NoError(t, os.Remove(stale))
+			}
+			return entries, err
+		})
+		require.NoError(t, err)
+		require.Equal(t, map[string]struct{}{stem: {}}, names, "reserve the live name, not the retired one")
+		require.NoError(t, os.Rename(next, old))
+	}
+
+	passes := 0
+	names, err := registeredCANames(caTrustSources{localDir: root}, owned, func(path string) ([]os.DirEntry, error) {
+		entries, err := os.ReadDir(path)
+		if err == nil && path == volume {
+			passes++
+			require.LessOrEqual(t, passes, 2, "do not keep retrying a changing source tree")
+			require.NoError(t, os.Rename(old, next))
+			old, next = next, old
+		}
+		return entries, err
+	})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Nil(t, names, "never use the partial set from an unstable second scan")
+	require.Equal(t, 2, passes)
 }

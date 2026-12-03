@@ -138,13 +138,9 @@ func TestExportRootCASnapshotSurvivesPrivateRotation(t *testing.T) {
 		installedCA = snapshot
 		return nil
 	}))
-	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
-	require.NoError(t, err)
-	require.Equal(t, before, exported)
+	require.Equal(t, before, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)))
 	require.Equal(t, before, installedCA, "rotation must not change the captured trust input")
-	current, err := os.ReadFile(src)
-	require.NoError(t, err)
-	require.Equal(t, after, current, "the private CA was atomically rotated during installation")
+	require.Equal(t, after, readCAFixture(t, src), "the private CA was atomically rotated during installation")
 }
 
 func TestExportRootCAAllowsPrivateProjectedCertificate(t *testing.T) {
@@ -163,9 +159,7 @@ func TestExportRootCAAllowsPrivateProjectedCertificate(t *testing.T) {
 		installedCA = snapshot
 		return nil
 	}))
-	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
-	require.NoError(t, err)
-	require.Equal(t, cert, exported)
+	require.Equal(t, cert, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)))
 	require.Equal(t, cert, installedCA)
 }
 
@@ -213,9 +207,7 @@ func TestExportRootCAHandlesAncestorDirectoryAliases(t *testing.T) {
 					return
 				}
 				require.NoError(t, err)
-				exported, err := os.ReadFile(dst)
-				require.NoError(t, err)
-				require.Equal(t, cert, exported)
+				require.Equal(t, cert, readCAFixture(t, dst))
 				require.Equal(t, cert, installedCA)
 			})
 		}
@@ -267,9 +259,7 @@ func TestReadPrivateCACertHandlesProjectedVersionRemoval(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, nextCA, cert)
-			stable, err := os.ReadFile(source)
-			require.NoError(t, err)
-			require.Equal(t, nextCA, stable)
+			require.Equal(t, nextCA, readCAFixture(t, source))
 		})
 	}
 }
@@ -319,9 +309,7 @@ func TestReadPrivateCACertKeepsValidatedDirectoryAcrossRename(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, privateCA, cert, "read the validated directory, not its replacement pathname")
-	current, err := os.ReadFile(source)
-	require.NoError(t, err)
-	require.Equal(t, sharedCA, current, "the original pathname now selects shared storage")
+	require.Equal(t, sharedCA, readCAFixture(t, source), "the original pathname now selects shared storage")
 }
 
 func TestReadPrivateCACertRejectsLeafReplacementDuringOpen(t *testing.T) {
@@ -352,9 +340,7 @@ func TestReadPrivateCACertRetainsOpenedVersionAfterRemoval(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, original, cert)
-	current, err := os.ReadFile(source)
-	require.NoError(t, err)
-	require.Equal(t, replacement, current)
+	require.Equal(t, replacement, readCAFixture(t, source))
 }
 
 func TestExportRootCAPreservesPublicCertificateChain(t *testing.T) {
@@ -369,9 +355,7 @@ func TestExportRootCAPreservesPublicCertificateChain(t *testing.T) {
 		installed = cert
 		return nil
 	}))
-	exported, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
-	require.NoError(t, err)
-	require.Equal(t, bundle, exported, "matching signer validation must not drop public chain certificates")
+	require.Equal(t, bundle, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)), "matching signer validation must not drop public chain certificates")
 	require.Equal(t, bundle, installed)
 }
 
