@@ -60,6 +60,13 @@ gateway:
 
   # -- FastPath gRPC endpoint; required for fast-sandbox, enables mixed routing otherwise.
   fastpathEndpoint: ""
+  fastpathAuth:
+    # -- Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS).
+    enabled: false
+    # -- Public serving CA ConfigMap (ca.crt). Empty uses system trust roots.
+    caConfigMap: ""
+    # -- Expected FastPath certificate DNS name. Empty uses the endpoint hostname.
+    serverName: ""
 
   # -- Restricts Fast Sandbox to one namespace and enables unsigned wildcard routing. Empty requires signed scopes; unsigned access needs external protection.
   fastSandboxNamespace: ""
@@ -117,7 +124,9 @@ gateway:
     idleConnTimeout: "90s"
 
   # -- Additional environment variables for the gateway container
-  # (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics).
+  # (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics and traces;
+  # set OTEL_TRACES_EXPORTER=none for metrics-only, OTEL_TRACES_SAMPLER for ratio sampling,
+  # and OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative when exporting to Prometheus / OTel Collector prometheusexporter).
   env: []
 
   # -- Resource requests and limits for the gateway.

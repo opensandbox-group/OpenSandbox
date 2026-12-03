@@ -44,6 +44,8 @@ If `poolRef` is empty, the controller can still auto-select a pool using configu
 
 Status separates sandbox health from task progress: `replicas` / `allocated` / `ready` and `phase` / `conditions` describe the runtime; `taskRunning` / `taskSucceed` / `taskFailed` / `taskPending` / `taskUnknown` counters plus `taskLastErrorMessage` describe tasks.
 
+When a `BatchSandbox` fails, the lifecycle API reports the active `PodFailed` condition's reason, such as `ContainerFailed`, `InitContainerFailed`, `PodFailed`, or `PodDisrupted`. `PodDisrupted` means Kubernetes reported `DisruptionTarget=True` on the failed Pod. `Evicted` alone does not imply disruption: a Pod that exceeds its own storage limit can also report `Evicted`. The message includes available container exit details, the sample Pod's reason, and the active disruption condition's reason. Clients should use `status.state == "Failed"` to detect failures in general; `FAILED` remains the fallback when there is no active `PodFailed` reason.
+
 ## Pool
 
 `Pool` holds pre-warmed pods so that allocation becomes a claim on existing capacity instead of a scheduling round-trip.
@@ -96,6 +98,8 @@ Tasks are optional: a `BatchSandbox` without a `taskTemplate` is pure allocation
 A process task can run **Local** (inside the task-executor container, the default) or **Remote** (inside the main container via `nsenter`), selected per task with `execMode`. Process tasks also support `preStart` and `postStop` lifecycle hooks: a failed or timed-out `preStart` prevents the main process from starting, and `postStop` runs on every terminal outcome, including deletion — suitable for staging inputs and persisting outputs to mounted volumes.
 
 API deletion and TTL expiration finish task cleanup, including `postStop`, before deleting or recycling pods. Direct foreground deletion of the BatchSandbox, or deletion of its Pool or pods, can bypass this ordering.
+
+The task scheduler binds each task to a Pod instance by name, UID, and IP. Once the controller observes that the bound Pod is terminating, missing, or has a different identity or IP, the scheduler stops querying and sending tasks to that endpoint, including stop requests. It also skips terminating Pods during task assignment and recovery. A task whose binding is gone is marked failed and released locally, and a completed task keeps its recorded outcome. Requests already in flight can still reach the endpoint.
 
 ## SandboxSnapshot
 

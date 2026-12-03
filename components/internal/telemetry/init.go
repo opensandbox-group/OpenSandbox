@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -49,13 +50,20 @@ import (
 // when metrics are enabled; nil otherwise.
 var meterProvider atomic.Pointer[sdkmetric.MeterProvider]
 
-// Flush before os.Exit, which skips deferred shutdown; disabled metrics make this a no-op.
+// ForceFlush flushes pending metrics and traces before os.Exit, which skips deferred shutdown.
 func ForceFlush(ctx context.Context) error {
-	mp := meterProvider.Load()
-	if mp == nil {
-		return nil
+	var errs []error
+	if mp := meterProvider.Load(); mp != nil {
+		if err := mp.ForceFlush(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return mp.ForceFlush(ctx)
+	if tp := tracerProvider.Load(); tp != nil {
+		if err := tp.ForceFlush(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Config controls OTLP metrics export. Endpoints follow standard OTEL env vars; see metricsEnabled.
@@ -63,10 +71,21 @@ type Config struct {
 	ServiceName        string
 	ResourceAttributes []attribute.KeyValue
 	RegisterMetrics    func() error
-	// DisableEndpointFallback prevents HOST_IP and /etc/hostinfo from enabling
-	// metrics export when no standard OTLP endpoint is configured. Components
-	// keep the historical fallback behavior unless they opt in to this flag.
+	// DisableEndpointFallback prevents HOST_IP, /etc/hostinfo, and
+	// sandbox.host.local from enabling metrics export when no standard OTLP
+	// endpoint is configured. Components keep the historical fallback behavior
+	// unless they opt in to this flag.
 	DisableEndpointFallback bool
+	// DisableDNSFallback prevents the sandbox.host.local DNS+TCP fallback while
+	// keeping HOST_IP and /etc/hostinfo fallback enabled. Used by egress, which
+	// serves sandbox.host.local locally from HOST_IP and therefore should not
+	// probe sandbox.host.local as its own fallback target.
+	DisableDNSFallback bool
+	// EnableTracing installs an OTLP TracerProvider and W3C TraceContext
+	// propagator when OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or
+	// OTEL_EXPORTER_OTLP_ENDPOINT is configured (and tracing is not disabled).
+	// When false, TracerProvider stays noop to preserve historical behavior.
+	EnableTracing bool
 	// DialControl, when non-nil, is applied to net.Dialer.Control for OTLP
 	// exporter connections (e.g. setting SO_MARK in egress forward mode so
 	// sidecar telemetry bypasses sandbox capture while staying endpoint-scoped).
@@ -74,32 +93,35 @@ type Config struct {
 }
 
 const (
-	envOTLPMetricsEndpoint    = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
-	envOTLPEndpoint           = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	envOTLPMetricsProtocol    = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
-	envOTLPProtocol           = "OTEL_EXPORTER_OTLP_PROTOCOL"
-	envOTLPMetricsCertificate = "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE"
-	envOTLPCertificate        = "OTEL_EXPORTER_OTLP_CERTIFICATE"
-	envOTLPMetricsClientCert  = "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE"
-	envOTLPClientCert         = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"
-	envOTLPMetricsClientKey   = "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY"
-	envOTLPClientKey          = "OTEL_EXPORTER_OTLP_CLIENT_KEY"
-	envOTLPMetricsTimeout     = "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"
-	envOTLPTimeout            = "OTEL_EXPORTER_OTLP_TIMEOUT"
-	envHostIP                 = "HOST_IP"
-	envSDKDisabled            = "OTEL_SDK_DISABLED"
-	envMetricsExporter        = "OTEL_METRICS_EXPORTER"
-	envTemporality            = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"
-	otlpHTTPPort              = "4318"
-	otlpGRPCPort              = "4317"
-	otlpHTTPProtocol          = "http/protobuf"
-	otlpGRPCProtocol          = "grpc"
-	defaultOTLPHTTPTimeout    = 10 * time.Second
-	hostInfoPath              = "/etc/hostinfo"
+	envOTLPMetricsEndpoint      = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+	envOTLPEndpoint             = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	envOTLPMetricsProtocol      = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
+	envOTLPProtocol             = "OTEL_EXPORTER_OTLP_PROTOCOL"
+	envOTLPMetricsCertificate   = "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE"
+	envOTLPCertificate          = "OTEL_EXPORTER_OTLP_CERTIFICATE"
+	envOTLPMetricsClientCert    = "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE"
+	envOTLPClientCert           = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE"
+	envOTLPMetricsClientKey     = "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY"
+	envOTLPClientKey            = "OTEL_EXPORTER_OTLP_CLIENT_KEY"
+	envOTLPMetricsTimeout       = "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT"
+	envOTLPTimeout              = "OTEL_EXPORTER_OTLP_TIMEOUT"
+	envHostIP                   = "HOST_IP"
+	envSDKDisabled              = "OTEL_SDK_DISABLED"
+	envMetricsExporter          = "OTEL_METRICS_EXPORTER"
+	envTemporality              = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"
+	otlpHTTPPort                = "4318"
+	otlpGRPCPort                = "4317"
+	otlpHTTPProtocol            = "http/protobuf"
+	otlpGRPCProtocol            = "grpc"
+	defaultOTLPHTTPTimeout      = 10 * time.Second
+	hostInfoPath                = "/etc/hostinfo"
+	defaultFallbackHost         = "sandbox.host.local"
+	defaultFallbackProbeTimeout = time.Second
+	fallbackNegativeCacheTTL    = 30 * time.Second
 )
 
-// Init sets a noop TracerProvider, optionally MeterProvider with an OTLP exporter.
-// Shutdown must be called on exit.
+// Init configures OTLP MeterProvider and (when EnableTracing is true) TracerProvider;
+// unconfigured or disabled signals stay noop. Shutdown must be called on exit.
 func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error, err error) {
 	if strings.TrimSpace(cfg.ServiceName) == "" {
 		return nil, errors.New("telemetry: ServiceName is required")
@@ -117,9 +139,24 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 		shutdownFuncs []func(context.Context) error
 	)
 
-	if metricsEnabled(cfg.DisableEndpointFallback) {
-		mexp, err := newMetricsExporter(ctx, cfg.DisableEndpointFallback, cfg.DialControl)
+	// Trace exporter misconfiguration must not disable metrics export.
+	traceShutdown, err := initTracing(ctx, cfg, res)
+	if err != nil {
+		slog.Warn("telemetry: failed to initialize OTLP traces exporter; continuing with noop tracer", "error", err)
+		otel.SetTracerProvider(tracenoop.NewTracerProvider())
+		tracerProvider.Store(nil)
+	} else if traceShutdown != nil {
+		shutdownFuncs = append(shutdownFuncs, traceShutdown)
+	}
+
+	if enabled, fallbackHost, fallbackPort := resolveMetricsTarget(ctx, cfg); enabled {
+		mexp, err := newMetricsExporter(ctx, fallbackHost, fallbackPort, cfg.DialControl)
 		if err != nil {
+			if traceShutdown != nil {
+				_ = traceShutdown(ctx)
+				otel.SetTracerProvider(tracenoop.NewTracerProvider())
+				tracerProvider.Store(nil)
+			}
 			return nil, err
 		}
 		reader := sdkmetric.NewPeriodicReader(mexp)
@@ -135,6 +172,11 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 				_ = mp.Shutdown(ctx)
 				otel.SetMeterProvider(noop.NewMeterProvider())
 				meterProvider.Store(nil)
+				if traceShutdown != nil {
+					_ = traceShutdown(ctx)
+					otel.SetTracerProvider(tracenoop.NewTracerProvider())
+					tracerProvider.Store(nil)
+				}
 				return nil, err
 			}
 		}
@@ -156,28 +198,64 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 }
 
 func buildResource(ctx context.Context, serviceName string, extra []attribute.KeyValue) (*resource.Resource, error) {
-	opts := []resource.Option{
-		resource.WithAttributes(semconv.ServiceName(serviceName)),
+	attrs := make([]attribute.KeyValue, 0, len(extra)+2)
+	attrs = append(attrs, semconv.ServiceName(serviceName))
+	hasInstanceID := false
+	for _, kv := range extra {
+		if kv.Key == semconv.ServiceInstanceIDKey && strings.TrimSpace(kv.Value.AsString()) != "" {
+			hasInstanceID = true
+		}
+		attrs = append(attrs, kv)
 	}
-	if len(extra) > 0 {
-		opts = append(opts, resource.WithAttributes(extra...))
+	if !hasInstanceID {
+		attrs = append(attrs, semconv.ServiceInstanceID(resolveServiceInstanceID()))
 	}
-	return resource.New(ctx, opts...)
+	return resource.New(ctx, resource.WithAttributes(attrs...))
 }
 
-// Endpoint precedence: OTEL_EXPORTER_OTLP_*_ENDPOINT -> HOST_IP -> /etc/hostinfo.
-func metricsEnabled(disableEndpointFallback bool) bool {
+// resolveServiceInstanceID ensures multi-replica Go services emit a unique
+// service.instance.id so OTel Collector prometheusexporter does not drop
+// colliding cumulative histograms.
+func resolveServiceInstanceID() string {
+	if raw := strings.TrimSpace(os.Getenv("OTEL_RESOURCE_ATTRIBUTES")); raw != "" {
+		for _, pair := range strings.Split(raw, ",") {
+			k, v, ok := strings.Cut(pair, "=")
+			if ok && strings.TrimSpace(k) == string(semconv.ServiceInstanceIDKey) {
+				if val := strings.TrimSpace(v); val != "" {
+					return val
+				}
+			}
+		}
+	}
+	if pod := strings.TrimSpace(os.Getenv("POD_NAME")); pod != "" {
+		return pod
+	}
+	if host, err := os.Hostname(); err == nil {
+		if host = strings.TrimSpace(host); host != "" {
+			return host
+		}
+	}
+	return uuid.NewString()
+}
+
+// Endpoint precedence: OTEL_EXPORTER_OTLP_*_ENDPOINT -> HOST_IP -> /etc/hostinfo -> sandbox.host.local.
+func resolveMetricsTarget(ctx context.Context, cfg Config) (enabled bool, fallbackHost, fallbackPort string) {
 	if MetricsDisabled() {
-		return false
+		return false, "", ""
 	}
 	if otlpEndpointFromEnv() != "" {
-		return true
+		return true, "", ""
 	}
-	if disableEndpointFallback {
-		return false
+	if cfg.DisableEndpointFallback {
+		return false, "", ""
 	}
-	_, ok := resolveNodeIP()
-	return ok
+	host, port, ok := resolveFallbackHostPort(ctx, cfg.DisableDNSFallback, cfg.DialControl)
+	return ok, host, port
+}
+
+func metricsEnabled(disableEndpointFallback bool) bool {
+	enabled, _, _ := resolveMetricsTarget(context.Background(), Config{DisableEndpointFallback: disableEndpointFallback})
+	return enabled
 }
 
 // MetricsDisabled reports whether a standard environment switch disables metrics.
@@ -189,7 +267,7 @@ func MetricsDisabled() bool {
 }
 
 // newMetricsExporter keeps protocol selection separate from provider ownership.
-func newMetricsExporter(ctx context.Context, disableEndpointFallback bool, dialControl func(network, address string, c syscall.RawConn) error) (sdkmetric.Exporter, error) {
+func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, dialControl func(network, address string, c syscall.RawConn) error) (sdkmetric.Exporter, error) {
 	protocol := otlpMetricsProtocol()
 	if protocol == otlpGRPCProtocol {
 		var opts []otlpmetricgrpc.Option
@@ -207,10 +285,8 @@ func newMetricsExporter(ctx context.Context, disableEndpointFallback bool, dialC
 					opts = append(opts, otlpmetricgrpc.WithTLSCredentials(nil))
 				}
 			}
-		} else if !disableEndpointFallback {
-			if host, port, ok := OTLPEndpointFallbackHostPort(); ok {
-				opts = append(opts, otlpmetricgrpc.WithEndpoint(net.JoinHostPort(host, port)), otlpmetricgrpc.WithInsecure(), otlpmetricgrpc.WithTLSCredentials(nil))
-			}
+		} else if fallbackHost != "" {
+			opts = append(opts, otlpmetricgrpc.WithEndpoint(grpcFallbackEndpoint(fallbackHost, fallbackPort)), otlpmetricgrpc.WithInsecure(), otlpmetricgrpc.WithTLSCredentials(nil))
 		}
 		if dialControl != nil {
 			dialer := &net.Dialer{
@@ -230,7 +306,7 @@ func newMetricsExporter(ctx context.Context, disableEndpointFallback bool, dialC
 	if protocol != otlpHTTPProtocol {
 		slog.Warn("telemetry: unsupported OTLP metrics protocol; using http/protobuf", "protocol", protocol)
 	}
-	opts := metricsClientOptions(disableEndpointFallback)
+	opts := metricsClientOptions(fallbackHost, fallbackPort)
 	if dialControl != nil {
 		httpClient, err := controlledOTLPHTTPClient(dialControl)
 		if err != nil {
@@ -246,10 +322,36 @@ func newMetricsExporter(ctx context.Context, disableEndpointFallback bool, dialC
 	return otlpmetrichttp.New(ctx, opts...)
 }
 
-// controlledOTLPHTTPClient builds an HTTP client with a custom net.Dialer.Control
-// while preserving standard OTLP TLS certificate and timeout env vars (which
-// otlpmetrichttp.WithHTTPClient otherwise supersedes).
+func grpcFallbackEndpoint(host, port string) string {
+	addr := net.JoinHostPort(host, port)
+	if net.ParseIP(host) == nil {
+		return (&url.URL{Scheme: "dns", Path: "/" + addr}).String()
+	}
+	return addr
+}
+
+type otlpHTTPClientEnv struct {
+	endpoint      string
+	certEnv       string
+	clientCertEnv string
+	clientKeyEnv  string
+	timeoutEnv    string
+}
+
 func controlledOTLPHTTPClient(dialControl func(network, address string, c syscall.RawConn) error) (*http.Client, error) {
+	return controlledOTLPHTTPClientForSignal(dialControl, otlpHTTPClientEnv{
+		endpoint:      otlpEndpointFromEnv(),
+		certEnv:       envOTLPMetricsCertificate,
+		clientCertEnv: envOTLPMetricsClientCert,
+		clientKeyEnv:  envOTLPMetricsClientKey,
+		timeoutEnv:    envOTLPMetricsTimeout,
+	})
+}
+
+// controlledOTLPHTTPClientForSignal builds an HTTP client with a custom
+// net.Dialer.Control while preserving standard OTLP TLS certificate and timeout
+// env vars (which WithHTTPClient otherwise supersedes).
+func controlledOTLPHTTPClientForSignal(dialControl func(network, address string, c syscall.RawConn) error, env otlpHTTPClientEnv) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = (&net.Dialer{
 		Timeout:   30 * time.Second,
@@ -257,10 +359,10 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 		Control:   dialControl,
 	}).DialContext
 
-	if endpoint := otlpEndpointFromEnv(); endpoint != "" {
-		if parsed, err := url.Parse(endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
+	if env.endpoint != "" {
+		if parsed, err := url.Parse(env.endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
 			var tlsCfg *tls.Config
-			if certPath := firstEndpoint(os.Getenv(envOTLPMetricsCertificate), os.Getenv(envOTLPCertificate)); certPath != "" {
+			if certPath := firstEndpoint(os.Getenv(env.certEnv), os.Getenv(envOTLPCertificate)); certPath != "" {
 				pemBytes, err := os.ReadFile(certPath)
 				if err != nil {
 					return nil, fmt.Errorf("telemetry: read OTLP certificate %q: %w", certPath, err)
@@ -271,7 +373,7 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 				}
 				tlsCfg = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 			}
-			if clientCert, clientKey := otlpClientCertPair(); clientCert != "" && clientKey != "" {
+			if clientCert, clientKey := otlpClientCertPairForSignal(env.clientCertEnv, env.clientKeyEnv); clientCert != "" && clientKey != "" {
 				pair, err := tls.LoadX509KeyPair(clientCert, clientKey)
 				if err != nil {
 					return nil, fmt.Errorf("telemetry: load OTLP client certificate/key: %w", err)
@@ -288,7 +390,7 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 	}
 
 	timeout := defaultOTLPHTTPTimeout
-	if rawTimeout := firstEndpoint(os.Getenv(envOTLPMetricsTimeout), os.Getenv(envOTLPTimeout)); rawTimeout != "" {
+	if rawTimeout := firstEndpoint(os.Getenv(env.timeoutEnv), os.Getenv(envOTLPTimeout)); rawTimeout != "" {
 		if ms, err := strconv.Atoi(rawTimeout); err == nil && ms > 0 {
 			timeout = time.Duration(ms) * time.Millisecond
 		}
@@ -296,8 +398,8 @@ func controlledOTLPHTTPClient(dialControl func(network, address string, c syscal
 	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
-func otlpClientCertPair() (certPath, keyPath string) {
-	if c, k := strings.TrimSpace(os.Getenv(envOTLPMetricsClientCert)), strings.TrimSpace(os.Getenv(envOTLPMetricsClientKey)); c != "" && k != "" {
+func otlpClientCertPairForSignal(certEnv, keyEnv string) (certPath, keyPath string) {
+	if c, k := strings.TrimSpace(os.Getenv(certEnv)), strings.TrimSpace(os.Getenv(keyEnv)); c != "" && k != "" {
 		return c, k
 	}
 	if c, k := strings.TrimSpace(os.Getenv(envOTLPClientCert)), strings.TrimSpace(os.Getenv(envOTLPClientKey)); c != "" && k != "" {
@@ -306,19 +408,12 @@ func otlpClientCertPair() (certPath, keyPath string) {
 	return "", ""
 }
 
-func metricsClientOptions(disableEndpointFallback bool) []otlpmetrichttp.Option {
-	if otlpEndpointFromEnv() != "" {
-		return nil
-	}
-	if disableEndpointFallback {
-		return nil
-	}
-	host, port, ok := OTLPEndpointFallbackHostPort()
-	if !ok {
+func metricsClientOptions(fallbackHost, fallbackPort string) []otlpmetrichttp.Option {
+	if otlpEndpointFromEnv() != "" || fallbackHost == "" {
 		return nil
 	}
 	return []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpoint(net.JoinHostPort(host, port)),
+		otlpmetrichttp.WithEndpoint(net.JoinHostPort(fallbackHost, fallbackPort)),
 		otlpmetrichttp.WithInsecure(),
 	}
 }

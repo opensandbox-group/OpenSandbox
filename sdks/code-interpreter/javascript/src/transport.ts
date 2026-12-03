@@ -31,10 +31,12 @@ export function createRedirectSafeExecdFetch(
   });
 }
 
-/** Streaming (SSE) variant: no overall chain deadline for long-lived streams. */
+/** Streaming (SSE) variant: bounds redirect chain and headers, leaves body open. */
 export function createRedirectSafeExecdSseFetch(
   sandbox: Sandbox,
   baseUrl: string,
 ): typeof fetch {
-  return createRedirectSafeFetch(baseUrl, sandbox.connectionConfig.sseFetch);
+  return createRedirectSafeFetch(baseUrl, sandbox.connectionConfig.sseFetch, {
+    overallTimeoutMs: sandbox.connectionConfig.requestTimeoutSeconds * 1000,
+  });
 }

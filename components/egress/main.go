@@ -31,6 +31,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -50,6 +51,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	if _, err := droptelemetry.Parse(os.Getenv); err != nil {
+		log.Fatalf("drop telemetry configuration: %v", err)
+	}
 	ctx = withLogger(ctx)
 	defer log.Logger.Sync()
 
@@ -94,7 +98,7 @@ func main() {
 	// Sandbox Actions Handler protocol. Sidecar stays the default; the two
 	// profiles are mutually exclusive deployment forms.
 	if profile == constants.ProfileFastSandbox {
-		runFastSandboxProfile(ctx, upstreamSpec)
+		runFastSandboxProfile(ctx, upstreamSpec, fsbMode)
 		return
 	}
 
@@ -153,7 +157,16 @@ func main() {
 	// upstreamSpec was already validated at startup; it scopes the infra nft
 	// exception and lets DNS exempt the proxy hostname from sandbox policy
 	// without feeding the allow sets.
-	nftMgr, err := createNftManager(mode, upstreamSpec)
+	var dropRuntime *droptelemetry.Runtime
+	if constants.ModeUsesNft(mode) {
+		var closeDrop func()
+		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil)
+		if err != nil {
+			log.Fatalf("drop telemetry configuration: %v", err)
+		}
+		defer closeDrop()
+	}
+	nftMgr, err := createNftManager(mode, upstreamSpec, dropRuntime)
 	if err != nil {
 		log.Fatalf("nftables options: %v", err)
 	}
@@ -252,8 +265,13 @@ func validateRevisionRuntimeStartup(profile string) error {
 	return err
 }
 
-func revisionRuntimeStartup(profile string) (fastSandboxInterceptionMode, error) {
-	mode, err := resolveFastSandboxInterceptionMode(profile)
+func revisionRuntimeStartup(profile string) (mode fastSandboxInterceptionMode, err error) {
+	defer func() {
+		if err != nil && profile == constants.ProfileFastSandbox {
+			err = fmt.Errorf("%w; correct the configuration or set %s=all and remove both legacy experimental gates", err, constants.EnvFSBInterceptionMode)
+		}
+	}()
+	mode, err = resolveFastSandboxInterceptionMode(profile)
 	if err != nil {
 		return mode, err
 	}

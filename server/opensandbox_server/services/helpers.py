@@ -25,6 +25,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Dict, Optional
 
 from opensandbox_server.api.schema import (
@@ -63,7 +64,8 @@ logger = logging.getLogger(__name__)
 
 EXECD_ISOLATION_CONFIG_ENV = "EXECD_ISOLATION_CONFIG"
 
-MEMORY_PATTERN = re.compile(r"^\s*(\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
+# The amount may be a decimal (``1.5Gi``, ``.5Gi``), as in Kubernetes quantities.
+MEMORY_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
 MEMORY_MULTIPLIERS: Dict[str, int] = {
     "": 1,
     "b": 1,
@@ -90,7 +92,7 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
     if not match:
         logger.warning(f"Invalid memory limit format '{value}'; ignoring.")
         return None
-    amount = int(match.group(1))
+    amount_text = match.group(1)
     unit = (match.group(2) or "").lower()
     multiplier = MEMORY_MULTIPLIERS.get(unit)
     if not multiplier:
@@ -98,11 +100,15 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
         return None
     # Docker HostConfig.Memory and DiskQuota are signed int64. An unbounded
     # Python int is accepted here and then fails inside the daemon as a 500.
-    result = amount * multiplier
+    with localcontext() as ctx:
+        # Exact product: the multiplier has at most 13 digits.
+        ctx.prec = len(amount_text) + 20
+        result = Decimal(amount_text) * multiplier
     if result > (1 << 63) - 1:
         logger.warning(f"Memory limit is too large. Got '{value}'. Ignoring.")
         return None
-    return result
+    # Fractional bytes round up, as Kubernetes does.
+    return int(result.to_integral_value(rounding=ROUND_CEILING))
 
 
 def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
@@ -379,6 +385,22 @@ def forward_mode_egress_env(egress_config: Optional[EgressConfig]) -> Dict[str, 
     return {OPENSANDBOX_EGRESS_DNS_UPSTREAM: ",".join(egress_config.dns_upstreams)}
 
 
+def validate_forward_identity_value(name: str, value: Optional[str]) -> Optional[str]:
+    """Validate a forward-mode identity header value (OSEP-0030).
+
+    Values must be empty/None or printable ASCII without whitespace or control
+    characters (0x21-0x7E) so they can never inject or split CONNECT headers.
+    Mirrors components/egress/pkg/forwarder.ValidateIdentityValue.
+    """
+    if value is None or value == "":
+        return None
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in value):
+        raise ValueError(
+            f"{name} must be printable ASCII without whitespace or control characters"
+        )
+    return value
+
+
 def validate_upstream_proxy_request(
     egress_config: Optional[EgressConfig],
     *,
@@ -451,5 +473,6 @@ __all__ = [
     "upstream_proxy_egress_env",
     "is_egress_forward_mode",
     "forward_mode_egress_env",
+    "validate_forward_identity_value",
     "validate_upstream_proxy_request",
 ]

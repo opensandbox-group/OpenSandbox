@@ -267,7 +267,7 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
-Poll status and incremental logs. Command timeout is separate from sandbox TTL.
+Poll status and incremental logs. Command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```csharp
 var execution = await sandbox.Commands.RunAsync(
@@ -286,9 +286,14 @@ try
     while (true)
     {
         var status = await sandbox.Commands.GetCommandStatusAsync(commandId, budget.Token);
-        var logs = await sandbox.Commands.GetBackgroundCommandLogsAsync(commandId, cursor, budget.Token);
-        Console.Write(logs.Content);
-        cursor = logs.Cursor ?? cursor;
+        while (true)
+        {
+            var page = await sandbox.Commands.GetBackgroundCommandLogsAsync(commandId, cursor, budget.Token);
+            Console.Write(page.Content);
+            var next = page.Cursor ?? cursor;
+            if (page.Content.Length == 0 || next == cursor) break;
+            cursor = next;
+        }
         if (status.Running == false)
         {
             if (status.ExitCode != 0)
@@ -401,7 +406,7 @@ Forward `endpoint.Headers` on requests to the sandbox service, including any sec
 
 ### 6. Sandbox Management (Admin)
 
-Use `SandboxManager` for administrative tasks and finding existing sandboxes.
+Use `SandboxManager` for administrative tasks and finding existing sandboxes. When listing sandboxes, snapshots, or templates, `Page` and `PageSize` must be positive if set; leave them unset to use the server defaults. Non-positive values throw `InvalidArgumentException` before any request is sent.
 
 ```csharp
 await using var manager = SandboxManager.Create(new SandboxManagerOptions

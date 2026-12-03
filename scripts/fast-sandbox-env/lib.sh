@@ -102,6 +102,10 @@ case "$EGRESS_INTERCEPTION_MODE" in
 		printf '[fast-sandbox-env] ERROR: EGRESS_INTERCEPTION_MODE must be empty, all or credential-bound (got: %s)\n' "$EGRESS_INTERCEPTION_MODE" >&2
 		exit 1 ;;
 esac
+# Keep raw empty for rendering; the runtime default still needs bound checks.
+effective_egress_interception_mode() {
+	printf '%s' "${EGRESS_INTERCEPTION_MODE:-credential-bound}"
+}
 MAX_SANDBOXES_PER_POD="${MAX_SANDBOXES_PER_POD:-8}"
 if [[ -n "${POOL_MIN:-}" && -n "${POOL_MAX:-}" ]]; then
 	:
@@ -229,18 +233,8 @@ stage_unverified() { # <BLOCKED|NOT_RUN> <reason>
 	printf '\033[1;33m[fast-sandbox-env] %s: %s\033[0m\n' "$1" "$2" | tee -a "$WORK/run.log" >&2
 }
 
-run_blocked_stage() { # <description> <reason>
-	stage_begin "$1"
-	stage_unverified BLOCKED "$2"
-}
-
-# Exchange gate (mirrors integration-env.sh): exchange bindings are rejected
-# by decision snapshots under credential-bound (I1).
+# Both interception modes run the real per-request exchange stage.
 exchange_stage() { # <description> <template-id>
-	if [[ "$EGRESS_INTERCEPTION_MODE" == "credential-bound" ]]; then
-		run_blocked_stage "$1" "exchange under credential-bound (see I1)"
-		return 0
-	fi
 	run_stage "$1" exchange_resolver_verify "$2"
 }
 

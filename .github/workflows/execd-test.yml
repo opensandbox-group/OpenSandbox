@@ -59,6 +59,14 @@ jobs:
         run: |
           go test -v -coverpkg=./... -coverprofile=coverage.out -covermode=atomic ./pkg/...
 
+      - name: Verify process QoS and hardening with race detector
+        working-directory: components/execd/pkg/runtime
+        run: |
+          cc --version
+          go test -race -c -o "${RUNNER_TEMP}/execd-qos.test" .
+          "${RUNNER_TEMP}/execd-qos.test" -test.run '^(TestQoS|TestHardening)' -test.v -test.count=1 -test.timeout=120s
+          sudo "${RUNNER_TEMP}/execd-qos.test" -test.run '^(TestQoS|TestHardening)' -test.v -test.count=1 -test.timeout=120s
+
       - name: Verify filesystem identity permissions as root
         working-directory: components/execd
         run: |
@@ -66,6 +74,8 @@ jobs:
           sudo /tmp/execd-filesystem-identity.test -test.run "^TestFilesystemIdentity" -test.v -test.timeout 90s
           go test -c -o /tmp/execd-filesystem-runtime.test ./pkg/runtime
           sudo /tmp/execd-filesystem-runtime.test -test.run "^TestFilesystem" -test.v -test.timeout 90s
+          go test -c -o /tmp/execd-ownership.test ./pkg/web/controller
+          sudo /tmp/execd-ownership.test -test.run "^TestFileOwnershipRoundTripsUnmappedIDs$" -test.v -test.timeout 90s
 
       - name: Verify OOM watcher smoke as root
         working-directory: components/execd
@@ -150,6 +160,13 @@ jobs:
         working-directory: components/execd
         run: |
           make build
+
+      - name: Windows runtime tests
+        if: matrix.os == 'windows-latest'
+        working-directory: components/execd
+        run: |
+          # The Linux test job cannot run Windows-only command tests.
+          go test ./pkg/runtime/ -run '_Windows' -count=1 -v
 
       - name: Run smoke test
         working-directory: components/execd
