@@ -580,10 +580,10 @@ class Sandbox:
         metadata = metadata or {}
         if inherit_snapshot_resources and not snapshot_id:
             raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
-        if image is not None or snapshot_id is not None:
+        if image is not None:
             entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
-            if not inherit_snapshot_resources:
-                resource = resource or {"cpu": "1", "memory": "2Gi"}
+        if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
+            resource = resource or {"cpu": "1", "memory": "2Gi"}
 
         if isinstance(image, str):
             image = SandboxImageSpec(image=image)

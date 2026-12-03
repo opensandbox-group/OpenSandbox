@@ -355,17 +355,22 @@ type CreateSandboxRequest struct {
 	Platform         *PlatformSpec          `json:"platform,omitempty"`
 }
 
-// MarshalJSON preserves an explicitly empty limits map while omitting nil.
+// MarshalJSON preserves explicitly empty limits and snapshot entrypoints while omitting nil.
 func (r CreateSandboxRequest) MarshalJSON() ([]byte, error) {
 	type wire CreateSandboxRequest
 	var limits *ResourceLimits
 	if r.ResourceLimits != nil {
 		limits = &r.ResourceLimits
 	}
+	var entrypoint *[]string
+	if len(r.Entrypoint) > 0 || (r.SnapshotID != "" && r.Entrypoint != nil) {
+		entrypoint = &r.Entrypoint
+	}
 	return json.Marshal(struct {
 		wire
 		ResourceLimits *ResourceLimits `json:"resourceLimits,omitempty"`
-	}{wire(r), limits})
+		Entrypoint     *[]string       `json:"entrypoint,omitempty"`
+	}{wire(r), limits, entrypoint})
 }
 
 type AllocationMode string
