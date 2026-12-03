@@ -110,6 +110,12 @@ def _assert_invalid_parameter(response, message: str) -> None:
             "query.scope: Field required",
         ),
         (
+            "post",
+            "/v1/metrics/events",
+            {"json": {"eventType": "sandbox.create"}},
+            "body.createDurationMs: Field required",
+        ),
+        (
             "put",
             "/v1/sandboxes/sbx-001/networkpolicy",
             {"json": {"defaultAction": "deny", "egres": []}},
@@ -224,13 +230,26 @@ def test_header_validation_errors_use_error_response() -> None:
 def test_openapi_documents_validation_errors_as_400() -> None:
     app.openapi_schema = None
     schema = app.openapi()
+    error_response = {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}
 
     for path, path_item in schema["paths"].items():
         for method, operation in path_item.items():
-            assert "422" not in operation["responses"], f"{method.upper()} {path}"
-    create_responses = schema["paths"]["/v1/sandboxes"]["post"]["responses"]
-    assert create_responses["400"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}
+            responses = operation["responses"]
+            label = f"{method.upper()} {path}"
+            assert "422" not in responses, label
+            if (operation.get("parameters") or "requestBody" in operation) and "default" not in responses:
+                assert "400" in responses, label
+            if "400" in responses:
+                assert responses["400"].get("content") == error_response, label
+    networkpolicy_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/networkpolicy"]["put"]["responses"]["400"]
+    assert networkpolicy_400 == {"description": "The request was invalid or malformed", "content": error_response}
+    # Routes that declare their own 400 keep its description and gain the schema.
+    logs_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/diagnostics/logs"]["get"]["responses"]["400"]
+    assert logs_400 == {
+        "description": "Invalid request parameters or unsupported diagnostics scope",
+        "content": error_response,
     }
+    metrics_400 = schema["paths"]["/v1/metrics/events"]["post"]["responses"]["400"]
+    assert metrics_400["content"] == error_response
     assert "HTTPValidationError" not in schema["components"]["schemas"]
     assert "ValidationError" not in schema["components"]["schemas"]

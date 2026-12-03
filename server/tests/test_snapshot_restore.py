@@ -177,7 +177,9 @@ async def test_snapshot_restore_requires_resource_limits(monkeypatch, tmp_path) 
     )
 
     with pytest.raises(HTTPException) as exc_info:
-        await resolve_sandbox_image_from_request(CreateSandboxRequest(snapshotId="snap-004"))
+        await resolve_sandbox_image_from_request(
+            CreateSandboxRequest.model_validate({"snapshotId": "snap-004"})
+        )
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == {
         "code": "SANDBOX::INVALID_PARAMETER",

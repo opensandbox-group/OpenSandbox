@@ -381,16 +381,13 @@ def _openapi_without_validation_422() -> dict[str, Any]:
             responses = operation.get("responses", {})
             # Transparent proxy routes already cover every status with "default".
             if responses.pop("422", None) is not None and "default" not in responses:
-                responses.setdefault(
-                    "400",
-                    {
-                        "description": "The request was invalid or malformed",
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/ErrorResponse"}
-                            }
-                        },
-                    },
+                # Routes that declare their own 400 usually give only a description.
+                bad_request = responses.setdefault(
+                    "400", {"description": "The request was invalid or malformed"}
+                )
+                bad_request.setdefault(
+                    "content",
+                    {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}},
                 )
     schemas = schema.get("components", {}).get("schemas", {})
     schemas.pop("HTTPValidationError", None)
