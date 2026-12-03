@@ -1,0 +1,34 @@
+# Ignore build artifacts, local caches, and ephemeral runtime state when
+# copying the OpenSandbox repository into the dev image. Keep .git/ so git
+# operations work inside the container.
+
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+**/node_modules
+**/.pnpm-store
+**/dist
+**/build
+**/bin
+**/.build
+**/.tools
+**/TestResults
+**/obj
+**/reports
+**/coverage.out
+**/cover.out
+
+# Local fast-sandbox / env runtime state (fast-sandbox source is cloned cleanly
+# from manifests/third-party/fast-sandbox.commit during docker build)
+.fast-sandbox/
+.fast-sandbox-env/
+bench-reports/
+
+# IDE / OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
