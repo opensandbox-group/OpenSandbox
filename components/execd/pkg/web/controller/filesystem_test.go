@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
@@ -844,6 +845,38 @@ func TestDownloadFileRangeHeader(t *testing.T) {
 			require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
 			var resp model.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		})
+	}
+}
+
+func TestDownloadFileConditionalRange(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(target, []byte("0123456789"), 0o644))
+	modified := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(target, modified, modified))
+	for _, tt := range []struct {
+		name, header, value string
+		status              int
+		body, contentRange  string
+	}{
+		{name: "ordinary range", status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "stale if-range tag", header: "If-Range", value: `"old"`, status: 200, body: "0123456789"},
+		{name: "stale if-range date", header: "If-Range", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 200, body: "0123456789"},
+		{name: "matching if-range date", header: "If-Range", value: modified.Format(http.TimeFormat), status: 206, body: "2345", contentRange: "bytes 2-5/10"},
+		{name: "not modified", header: "If-Modified-Since", value: modified.Format(http.TimeFormat), status: 304},
+		{name: "failed precondition", header: "If-Unmodified-Since", value: modified.Add(-time.Hour).Format(http.TimeFormat), status: 412},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/files/download?path="+url.QueryEscape(target), nil)
+			ctx.Request.Header.Set("Range", "bytes=2-5")
+			if tt.header != "" {
+				ctx.Request.Header.Set(tt.header, tt.value)
+			}
+			NewFilesystemController(ctx).DownloadFile()
+			ctx.Writer.WriteHeaderNow()
+			require.Equal(t, tt.status, rec.Code)
+			require.Equal(t, tt.body, rec.Body.String())
+			require.Equal(t, tt.contentRange, rec.Header().Get("Content-Range"))
 		})
 	}
 }
