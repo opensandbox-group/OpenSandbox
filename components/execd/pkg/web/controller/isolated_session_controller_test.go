@@ -577,30 +577,42 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 
 	tests := []struct {
-		name            string
-		path            string
-		rangeHeader     string
-		ifRange         string
-		ifModifiedSince string
-		wantStatus      int
-		wantLength      string
-		wantType        string
-		wantBody        string
-		wantRange       string
+		name              string
+		path              string
+		rangeHeader       string
+		ifRange           string
+		ifModifiedSince   string
+		ifNoneMatch       string
+		ifUnmodifiedSince string
+		wantStatus        int
+		wantLength        string
+		wantType          string
+		wantBody          string
+		wantRange         string
 	}{
 		{path: "empty.bin", rangeHeader: "bytes=0-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
-		{path: "empty.bin", rangeHeader: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */0"},
+		{path: "empty.bin", rangeHeader: "bytes=1-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=99-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=2-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */0"},
+		{name: "201 ranges ignored", rangeHeader: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream", wantBody: "2345", wantRange: "bytes 2-5/10"},
 		{rangeHeader: "bytes=0-1,5-6", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{rangeHeader: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-None-Match wildcard", rangeHeader: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
+		{name: "past end old If-Unmodified-Since", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Unmodified-Since before If-None-Match", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-None-Match before stale If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: "*", ifModifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end If-None-Match suppresses If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: `"etag"`, ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
 		{name: "past end stale If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{name: "past end If-Modified-Since", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
 		{name: "past end matching If-Range", rangeHeader: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
-		{name: "past end future If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end future If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{name: "past end If-Modified-Since before If-Range", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
 		{name: "past end strong If-Range", rangeHeader: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{name: "past end weak If-Range", rangeHeader: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
-		{name: "past end invalid If-Range", rangeHeader: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end invalid If-Range", rangeHeader: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
 		{rangeHeader: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantLength: "2", wantType: "application/octet-stream", wantBody: "01", wantRange: "bytes 0-1/10"},
 		// A malformed Range gets a JSON 416 without the file's Content-Length.
@@ -628,6 +640,12 @@ func TestIsolatedDownloadFile(t *testing.T) {
 			if tt.ifModifiedSince != "" {
 				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
 			}
+			if tt.ifNoneMatch != "" {
+				ctx.Request.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+			if tt.ifUnmodifiedSince != "" {
+				ctx.Request.Header.Set("If-Unmodified-Since", tt.ifUnmodifiedSince)
+			}
 			NewIsolatedSessionController(ctx).DownloadFile()
 
 			if rec.Code != tt.wantStatus {
@@ -646,6 +664,7 @@ func TestIsolatedDownloadFile(t *testing.T) {
 				t.Errorf("request Range = %q, want %q", got, tt.rangeHeader)
 			}
 			if tt.wantStatus == http.StatusNotModified {
+				require.Equal(t, modtime.UTC().Format(http.TimeFormat), rec.Header().Get("Last-Modified"))
 				if got := rec.Header().Get("Content-Disposition"); got != "" {
 					t.Errorf("Content-Disposition = %q, want empty", got)
 				}

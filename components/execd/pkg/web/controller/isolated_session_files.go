@@ -189,7 +189,14 @@ func (c *IsolatedSessionController) DownloadFile() {
 		if err != nil {
 			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
 			case http.StatusNotModified:
+				if modtime := fileInfo.ModTime(); !modtime.IsZero() {
+					c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
+				}
 				c.ctx.Status(http.StatusNotModified)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusPreconditionFailed:
+				c.ctx.Status(http.StatusPreconditionFailed)
 				c.ctx.Writer.WriteHeaderNow()
 				return
 			case http.StatusOK:
@@ -199,6 +206,10 @@ func (c *IsolatedSessionController) DownloadFile() {
 				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
 				return
 			}
+		} else if len(ranges) == 0 {
+			// Let ServeContent serve the full body when the range is ignored.
+			request = request.Clone(request.Context())
+			request.Header.Del("Range")
 		}
 	}
 

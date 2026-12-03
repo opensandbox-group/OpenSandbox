@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1042,14 +1043,16 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 	symlinked := os.Symlink(target, link) == nil
 
 	tests := []struct {
-		name            string
-		path            string
-		rng             string
-		ifRange         string
-		ifModifiedSince string
-		wantStatus      int
-		wantBody        string
-		wantRange       string
+		name              string
+		path              string
+		rng               string
+		ifRange           string
+		ifModifiedSince   string
+		ifNoneMatch       string
+		ifUnmodifiedSince string
+		wantStatus        int
+		wantBody          string
+		wantRange         string
 	}{
 		{name: "whole file", path: target, wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "empty file", path: empty, wantStatus: http.StatusOK},
@@ -1058,15 +1061,27 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 		{name: "open ended", path: target, rng: "bytes=8-", wantStatus: http.StatusPartialContent, wantBody: "89", wantRange: "bytes 8-9/10"},
 		{name: "past end with neighbour", path: target, rng: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantBody: "01", wantRange: "bytes 0-1/10"},
 		{name: "empty file open range", path: empty, rng: "bytes=0-", wantStatus: http.StatusOK},
+		{name: "empty file at one", path: empty, rng: "bytes=1-", wantStatus: http.StatusOK},
+		{name: "empty file past end", path: empty, rng: "bytes=99-", wantStatus: http.StatusOK},
+		{name: "empty file start-end", path: empty, rng: "bytes=2-5", wantStatus: http.StatusOK},
+		{name: "empty file suffix", path: empty, rng: "bytes=-5", wantStatus: http.StatusOK},
+		{name: "empty file zero suffix", path: empty, rng: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */0"},
+		{name: "zero suffix", path: target, rng: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "201 ranges ignored", path: target, rng: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "start past end", path: target, rng: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end If-None-Match wildcard", path: target, rng: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
+		{name: "past end old If-Unmodified-Since", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Unmodified-Since before If-None-Match", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-None-Match before stale If-Modified-Since", path: target, rng: "bytes=99-", ifNoneMatch: "*", ifModifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end If-None-Match suppresses If-Modified-Since", path: target, rng: "bytes=99-", ifNoneMatch: `"etag"`, ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
 		{name: "past end stale If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "past end If-Modified-Since", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
 		{name: "past end matching If-Range", path: target, rng: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
-		{name: "past end future If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end future If-Range", path: target, rng: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "past end If-Modified-Since before If-Range", path: target, rng: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
 		{name: "past end strong If-Range", path: target, rng: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "past end weak If-Range", path: target, rng: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantBody: "0123456789"},
-		{name: "past end invalid If-Range", path: target, rng: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end invalid If-Range", path: target, rng: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "symlink to file", path: link, wantStatus: http.StatusOK, wantBody: "0123456789"},
 	}
 	for _, tt := range tests {
@@ -1085,6 +1100,12 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 			if tt.ifModifiedSince != "" {
 				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
 			}
+			if tt.ifNoneMatch != "" {
+				ctx.Request.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+			if tt.ifUnmodifiedSince != "" {
+				ctx.Request.Header.Set("If-Unmodified-Since", tt.ifUnmodifiedSince)
+			}
 			NewFilesystemController(ctx).DownloadFile()
 
 			require.Equal(t, tt.wantStatus, rec.Code)
@@ -1100,6 +1121,7 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 				require.Equal(t, tt.wantBody, rec.Body.String())
 			}
 			if tt.wantStatus == http.StatusNotModified {
+				require.Equal(t, modtime.UTC().Format(http.TimeFormat), rec.Header().Get("Last-Modified"))
 				require.NotContains(t, rec.Header(), "Content-Type")
 				require.NotContains(t, rec.Header(), "Content-Disposition")
 				require.NotContains(t, rec.Header(), "Content-Length")
