@@ -151,13 +151,35 @@ type sseEvent struct {
 
 	// Nested error object (spec: {"type":"error","error":{...}})
 	Error *sseErrorPayload `json:"error,omitempty"`
-	// Nested results object (spec: {"type":"result","results":{"text/plain":"..."}})
-	Results map[string]string `json:"results,omitempty"`
+	// Nested results object (spec: {"type":"result","results":{"text/plain":"..."}}).
+	// Values stay raw because rich MIME outputs such as application/json are objects.
+	Results map[string]json.RawMessage `json:"results,omitempty"`
 
 	// Flat error fields kept for backward compatibility with older servers
 	EName     string   `json:"ename,omitempty"`
 	EValue    string   `json:"evalue,omitempty"`
 	Traceback []string `json:"traceback,omitempty"`
+}
+
+// decodeResults converts a result event's MIME map into ExecutionResult.Results.
+// String values are unquoted and other JSON values keep their encoded form.
+// execd sends Jupyter's "text/plain" output under "text", so that key is
+// stored as "text/plain" to keep Results keyed by MIME type, unless the event
+// already carries a "text/plain" value.
+func decodeResults(raw map[string]json.RawMessage) map[string]string {
+	_, hasPlain := raw["text/plain"]
+	results := make(map[string]string, len(raw))
+	for key, value := range raw {
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil {
+			text = string(value)
+		}
+		if key == "text" && !hasPlain {
+			key = "text/plain"
+		}
+		results[key] = text
+	}
+	return results
 }
 
 // processStreamEvent parses a raw StreamEvent into the Execution accumulator
@@ -211,7 +233,7 @@ func processStreamEvent(exec *Execution, event StreamEvent, handlers *ExecutionH
 		res := ExecutionResult{Timestamp: ev.Timestamp}
 		if ev.Results != nil {
 			// Spec format: MIME-keyed map under "results"
-			res.Results = ev.Results
+			res.Results = decodeResults(ev.Results)
 		} else if ev.Text != "" {
 			// Legacy flat format: bare "text" field
 			res.Results = map[string]string{"text/plain": ev.Text}
