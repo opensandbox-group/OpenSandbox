@@ -372,17 +372,6 @@ func desiredTemplateDiskGiB(prof *profile.BenchmarkProfile) int {
 	return prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
 }
 
-func templateDiskMatches(limits opensandbox.ResourceLimits, wantDiskGiB int) bool {
-	if wantDiskGiB <= 0 {
-		return true
-	}
-	got := strings.TrimSpace(limits["disk"])
-	if got == "" {
-		return false
-	}
-	return got == fmt.Sprintf("%dGi", wantDiskGiB)
-}
-
 // pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage
 // (and diskGiB when wantDiskGiB > 0).
 // Preference order: Succeeded golden -> Succeeded bench-managed -> Succeeded matching image ->
@@ -398,7 +387,7 @@ func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage str
 		if baseImage != "" && tpl.Image != baseImage {
 			continue
 		}
-		if !templateDiskMatches(tpl.ResourceLimits, wantDiskGiB) {
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		isGolden := tpl.Metadata[goldenTemplateRoleKey] == goldenTemplateRoleValue

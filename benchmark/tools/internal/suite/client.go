@@ -387,17 +387,6 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 	return PickBestSucceededTemplate(resp.Items, wantImage, wantDiskGiB), nil
 }
 
-func templateDiskMatches(limits opensandbox.ResourceLimits, wantDiskGiB int) bool {
-	if wantDiskGiB <= 0 {
-		return true
-	}
-	got := strings.TrimSpace(limits["disk"])
-	if got == "" {
-		return false
-	}
-	return got == fmt.Sprintf("%dGi", wantDiskGiB)
-}
-
 // PickBestSucceededTemplate selects the highest-priority Succeeded template from items.
 // It prioritizes OverlayBD templates matching preferredImage (and wantDiskGiB when > 0)
 // that were tagged as the golden benchmark template by `opensandbox-bench env up`, then
@@ -409,7 +398,7 @@ func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage 
 		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || strings.TrimSpace(tpl.TemplateID) == "" {
 			continue
 		}
-		if !templateDiskMatches(tpl.ResourceLimits, wantDiskGiB) {
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		score := scoreTemplateCandidate(tpl, preferredImage)
@@ -434,7 +423,7 @@ func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredIma
 		if tpl.Status.Phase != opensandbox.TemplatePhasePending && tpl.Status.Phase != opensandbox.TemplatePhaseBuilding {
 			continue
 		}
-		if !templateDiskMatches(tpl.ResourceLimits, wantDiskGiB) {
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		if preferredImage != "" && !templateImageMatches(tpl.Image, preferredImage) && !isGoldenBenchTemplate(tpl) {

@@ -276,9 +276,7 @@ func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*repor
 		if dirtyMiB >= 1024 {
 			writeTimeout = 5 * time.Minute
 		}
-		writeCtx, writeCancel := context.WithTimeout(ctx, writeTimeout)
-		_, writeErr := client.runCommand(writeCtx, baseEP, baseHeaders, writeCmd)
-		writeCancel()
+		_, writeErr := client.runCommandWithTimeout(ctx, baseEP, baseHeaders, writeCmd, writeTimeout)
 		if writeErr != nil {
 			deleteBase()
 			rec.recordOp(OperationSample{
