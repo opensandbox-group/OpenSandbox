@@ -16,7 +16,7 @@ A template exists in two places, on purpose:
 
 Builds are asynchronous by design: the API returns an accepted state immediately, and the template becomes usable when the build reports readiness.
 
-If template creation returns HTTP 503 with a template ID, the server could not confirm whether Kubernetes accepted the build. Use `osb template get <template-id>` to track that submission. If Kubernetes never receives the request, the retained entry can stay `Pending` until removed. A new create request allocates a new ID and can start a second build.
+When the server cannot confirm whether Kubernetes accepted a build, it retains the catalog entry under the original template ID. A later watch event for the matching `SandboxTemplate` can update that entry. See [Track a build after a 503 response](/guides/oci-templates#track-a-build-after-a-503-response).
 
 ## What a build produces
 
