@@ -28,6 +28,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
@@ -178,6 +180,7 @@ func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error
 }
 
 const mitmCARefreshMarker = ".refresh-required"
+const mitmCAUpdateLockFile = ".opensandbox-mitmproxy-ca.lock"
 
 func installMitmCAInSystemTrust(cert []byte) error {
 	if _, err := exec.LookPath("update-ca-certificates"); err != nil {
@@ -193,11 +196,22 @@ func installMitmCAInSystemTrust(cert []byte) error {
 // Keep every source/index update pending until the updater succeeds. A marker
 // left by an earlier attempt forces recovery; recording this attempt does not.
 func updateMitmCATrust(canonical []byte, localTrustDir, bundlePath, updater string, args ...string) error {
+	lockPath := filepath.Join(filepath.Dir(bundlePath), mitmCAUpdateLockFile)
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open CA update lock: %w", err)
+	}
+	// Close only: LOCK_UN would also unlock an orphan updater sharing this description.
+	// Never unlink the stable lock file; another worker must open the same inode.
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return fmt.Errorf("acquire CA update lock: %w", err)
+	}
 	fresh, err := installMitmCAFiles(canonical, localTrustDir)
 	if err != nil {
 		return err
 	}
-	if err := runCAUpdater(updater, bundlePath, fresh, args...); err != nil {
+	if err := runCAUpdater(updater, bundlePath, fresh, lock, args...); err != nil {
 		return err
 	}
 	marker := filepath.Join(localTrustDir, "opensandbox-mitmproxy", mitmCARefreshMarker)
@@ -210,7 +224,7 @@ func updateMitmCATrust(canonical []byte, localTrustDir, bundlePath, updater stri
 // Ordinary updates must not clear an existing CApath while the proxy is live.
 // bundlePath must match the updater target; extra arguments isolate its
 // store/configuration/hooks in integration tests without parsing external flags.
-func runCAUpdater(tool, bundlePath string, fresh bool, args ...string) error {
+func runCAUpdater(tool, bundlePath string, fresh bool, lock *os.File, args ...string) error {
 	// Bookworm appends to this fixed temporary file. SIGKILL bypasses its EXIT trap.
 	// Remove the orphan itself (including a symlink), never the published CAfile.
 	if err := os.Remove(bundlePath + ".new"); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -222,7 +236,10 @@ func runCAUpdater(tool, bundlePath string, fresh bool, args ...string) error {
 		copy(freshArgs[1:], args)
 		args = freshArgs
 	}
-	out, err := exec.Command(tool, args...).CombinedOutput()
+	cmd := exec.Command(tool, args...)
+	// FD 3 retains the lock through worker death and any still-running updater children.
+	cmd.ExtraFiles = []*os.File{lock}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("update-ca-certificates: %w: %s", err, strings.TrimSpace(string(out)))
 	}

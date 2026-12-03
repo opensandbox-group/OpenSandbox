@@ -212,7 +212,8 @@ func TestMitmCApathRecoversInterruptedAddition(t *testing.T) {
 				bundle = append(bundle, existing.certPEM...)
 				existingLeaf = caPathTestLeaf(t, existing.certPEM, existing.keyPEM)
 			} else {
-				require.NoError(t, runCAUpdater(s.updater, s.bundlePath, false, s.args...))
+				out, err := exec.Command(s.updater, s.args...).CombinedOutput()
+				require.NoError(t, err, "%s", out)
 			}
 			operatorLeaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			newLeaf := caPathTestLeaf(t, added.certPEM, added.keyPEM)
