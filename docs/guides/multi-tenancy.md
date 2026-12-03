@@ -176,12 +176,12 @@ Rules:
 - Values must be lowercase SHA-256 hex digests; other values are skipped with a warning. Only digests are stored, so ConfigMap read access never reveals a usable key.
 - Digests are unsalted. Use high-entropy secrets as above; a short or guessable secret can be recovered from its digest by anyone who can read ConfigMaps.
 - A namespace may hold several values (or several labeled ConfigMaps) for key rotation.
-- The server lists labeled ConfigMaps across all namespaces once, then watches them; changes apply as soon as the API server reports them. It re-lists every 300 seconds as a safety resync and after a watch error (retrying with backoff up to 10 seconds). If the API server has not confirmed the view for longer than `max_stale_seconds`, requests fail with 503 instead of using outdated keys. `max_stale_seconds` must be greater than 0 for this provider (startup error otherwise). If the first list at startup fails, the server exits.
+- The server lists labeled ConfigMaps across all namespaces once, then watches them; changes apply as soon as the API server reports them. It re-lists every 300 seconds as a safety resync and after a watch error (retrying with backoff up to 10 seconds). If the API server has not confirmed the view for longer than `max_stale_seconds`, requests fail with 503 instead of using outdated keys. `max_stale_seconds` must be at least 2 for this provider (startup error otherwise). If the first list at startup fails, the server exits.
 - Startup namespace validation runs as with the file provider.
 - RBAC: the default Helm ClusterRole already grants `list`/`watch` on `configmaps` cluster-wide; Secrets access is not required.
 
 ::: warning Sandbox placement
-Sandboxes are created in the namespace that holds the ConfigMap. If that namespace also runs application workloads, harden it before registering keys: by default, sandboxes can reach same-namespace pods by IP and can mount same-namespace PVCs by name. Disable token automount on the namespace's default ServiceAccount and grant it no RoleBindings, add NetworkPolicies between sandbox and application pods, and see [Network Security](./network-security.md) for cluster-network isolation.
+Sandboxes are created in the namespace that holds the ConfigMap. If that namespace also runs application workloads, harden it before registering keys: by default, sandboxes can reach same-namespace pods by IP and can mount same-namespace PVCs by name. Disable token automount on the namespace's default ServiceAccount and grant it no RoleBindings, add NetworkPolicies between sandbox and application pods, and see [Network Security](/guides/network-security) for cluster-network isolation.
 :::
 
 ::: warning Trust model

@@ -232,7 +232,7 @@ Watcher monitors parent directory for ConfigMap atomic symlink swap.
 ```toml
 [tenants]
 provider = "configmap"
-max_stale_seconds = 300.0   # shared with the HTTP provider; must be > 0 here
+max_stale_seconds = 300.0   # shared with the HTTP provider; must be >= 2 here
 ```
 
 **Tenant object (one or more per tenant namespace):**
