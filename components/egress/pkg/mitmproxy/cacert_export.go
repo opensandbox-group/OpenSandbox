@@ -193,7 +193,7 @@ const MITM_CA_FILE_PREFIX = "opensandbox-mitmproxy-ca-"
 
 var managedCAStem = regexp.MustCompile(`^` + MITM_CA_FILE_PREFIX + `[0-9a-f]{64}$`)
 
-// Keep source registration identical to the updater, including recovery without an index.
+// Source locations used to reserve names even when the CApath index is missing.
 type caTrustSources struct {
 	localDir, systemDir, configPath string
 }
@@ -277,12 +277,14 @@ func installMitmCAFiles(canonical []byte, sources caTrustSources) (bool, error) 
 	if err := os.MkdirAll(ownedDir, 0o755); err != nil {
 		return false, fmt.Errorf("mkdir %s: %w", ownedDir, err)
 	}
-	if info, err := os.Lstat(ownedDir); err != nil {
+	owned, err := os.Lstat(ownedDir)
+	if err != nil {
 		return false, err
-	} else if !info.IsDir() {
+	}
+	if !owned.IsDir() {
 		return false, fmt.Errorf("managed CA source path must be a real directory: %s", ownedDir)
 	}
-	registered, err := registeredCANames(sources)
+	registered, err := registeredCANames(sources, owned)
 	if err != nil {
 		return false, err
 	}
@@ -352,13 +354,12 @@ func installMitmCAFiles(canonical []byte, sources caTrustSources) (bool, error) 
 }
 
 // The updater flattens source basenames into CApath links, even across directories.
-func registeredCANames(sources caTrustSources) (map[string]struct{}, error) {
-	ownedDir := filepath.Join(sources.localDir, "opensandbox-mitmproxy")
+func registeredCANames(sources caTrustSources, owned os.FileInfo) (map[string]struct{}, error) {
 	names := make(map[string]struct{})
-	add := func(path string) {
-		name := filepath.Base(path)
+	// Only the direct parent owns an entry; paths and leaf inodes can be aliased.
+	add := func(name string, parent os.FileInfo) {
 		stem, crt := strings.CutSuffix(name, ".crt")
-		if managedCAStem.MatchString(stem) && (!crt || path != filepath.Join(ownedDir, name)) {
+		if managedCAStem.MatchString(stem) && (!crt || !os.SameFile(parent, owned)) {
 			names[stem] = struct{}{}
 		}
 	}
@@ -367,12 +368,12 @@ func registeredCANames(sources caTrustSources) (map[string]struct{}, error) {
 	scan = func(path string, link bool, parents []os.FileInfo) error {
 		info, err := os.Stat(path)
 		switch {
-		case link && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)):
+		case link && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENAMETOOLONG)):
 			return nil // This link has no resolvable certificate source.
 		case err != nil:
 			return err
 		case info.Mode().IsRegular() && strings.HasSuffix(path, ".crt"):
-			add(path)
+			add(filepath.Base(path), parents[len(parents)-1])
 		case info.IsDir() && !slices.ContainsFunc(parents, func(parent os.FileInfo) bool { return os.SameFile(parent, info) }):
 			entries, err := os.ReadDir(path)
 			if err != nil {
@@ -395,21 +396,35 @@ func registeredCANames(sources caTrustSources) (map[string]struct{}, error) {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read CA source configuration: %w", err)
 		}
-		// Match the runtime updater's literal paths and shell-read whitespace handling.
-		cmd := exec.Command("/bin/bash", "-o", "pipefail", "-c", `sed -e '/^$/d' -e '/^#/d' -e '/^!/d' | while read -r crt; do
-  if [ -f "$1/$crt" ]; then
-    printf '%s/%s\0' "$1" "$crt"
-  fi
-done`, "ca-sources", sources.systemDir)
-		cmd.Stdin = bytes.NewReader(config)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("enumerate configured CA sources: %w: %s", err, strings.TrimSpace(stderr.String()))
+		// Bookworm updaters use either read -r or read. Only escapes can change the names.
+		modes := [][]string{{"-r"}}
+		if bytes.IndexByte(config, '\\') >= 0 {
+			modes = append(modes, nil)
 		}
-		for path := range bytes.SplitSeq(out, []byte{0}) {
-			add(string(path))
+		for _, flags := range modes {
+			cmd := exec.Command("/bin/bash", "-o", "pipefail", "-c", `sed -e '/^$/d' -e '/^#/d' -e '/^!/d' | while read "${@:2}" crt; do
+  [ -f "$1/$crt" ] || continue
+  printf '%s/%s\0' "$1" "$crt"
+done`, "ca-sources", sources.systemDir)
+			cmd.Args = append(cmd.Args, flags...)
+			cmd.Stdin = bytes.NewReader(config)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				return nil, fmt.Errorf("enumerate configured CA sources: %w: %s", err, strings.TrimSpace(stderr.String()))
+			}
+			for path := range bytes.SplitSeq(out, []byte{0}) {
+				dir, name := filepath.Split(string(path)) // Keep symlink/.. components for Stat.
+				if !strings.HasPrefix(name, MITM_CA_FILE_PREFIX) {
+					continue
+				}
+				parent, err := os.Stat(dir)
+				if err != nil {
+					return nil, err
+				}
+				add(name, parent)
+			}
 		}
 	}
 	return names, nil

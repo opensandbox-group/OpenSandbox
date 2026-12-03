@@ -124,59 +124,21 @@ func TestMitmCApathKeepsOperatorTrustDuringOrdinaryUpdates(t *testing.T) {
 			require.NoError(t, updateMitmCATrust(first.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
 			leaf := caPathTestLeaf(t, operator.certPEM, operator.keyPEM)
 			s.verify(t, leaf)
-			started, release := filepath.Join(t.TempDir(), "started"), filepath.Join(t.TempDir(), "release")
-			t.Setenv("OPENSANDBOX_CA_TEST_STARTED", started)
-			t.Setenv("OPENSANDBOX_CA_TEST_RELEASE", release)
-			interceptCApathRehash(t, s, "  : > \"$OPENSANDBOX_CA_TEST_STARTED\"\n  while [ ! -e \"$OPENSANDBOX_CA_TEST_RELEASE\" ]; do sleep 0.01; done")
+			t.Setenv("OPENSANDBOX_CA_TEST_LEAF", leaf)
+			t.Setenv("OPENSANDBOX_CA_TEST_BUNDLE", s.bundlePath)
+			// Verify at the actual rehash boundary, before delegating to OpenSSL.
+			interceptCApathRehash(t, s, `  set -e
+  "$OPENSANDBOX_CA_TEST_OPENSSL" verify -purpose sslserver -no-CAstore -no-CAfile -CApath "${OPENSANDBOX_CA_TEST_BUNDLE%/*}" "$OPENSANDBOX_CA_TEST_LEAF"
+  "$OPENSANDBOX_CA_TEST_OPENSSL" verify -purpose sslserver -no-CAstore -no-CApath -CAfile "$OPENSANDBOX_CA_TEST_BUNDLE" "$OPENSANDBOX_CA_TEST_LEAF"
+  : > "$OPENSANDBOX_CA_TEST_LEAF.rehashed"`)
 			bundle := first.certPEM
 			if change == "addition" {
 				bundle = append(append([]byte(nil), bundle...), second.certPEM...)
 			}
-			done := make(chan struct{})
-			var updateErr error
-			go func() {
-				updateErr = updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...)
-				close(done)
-			}()
-			defer func() {
-				if err := os.WriteFile(release, nil, 0600); err != nil {
-					t.Errorf("release rehash gate: %v", err)
-				}
-				select {
-				case <-done:
-				case <-time.After(10 * time.Second):
-					t.Error("updater did not stop after releasing rehash")
-				}
-			}()
-			timer, tick := time.NewTimer(10*time.Second), time.NewTicker(10*time.Millisecond)
-			defer timer.Stop()
-			defer tick.Stop()
-		wait:
-			for {
-				if _, err := os.Stat(started); err == nil {
-					break
-				}
-				select {
-				case <-done:
-					require.Equal(t, "unchanged", change, "addition must reach rehash")
-					break wait
-				case <-timer.C:
-					t.Fatal("updater neither completed nor reached rehash")
-				case <-tick.C:
-				}
-			}
-			// During rehash, an existing operator's issuer must still be findable.
-			// An unchanged incremental update may finish without needing rehash.
-			s.verify(t, leaf)
-			require.NoError(t, os.WriteFile(release, nil, 0600))
-			select {
-			case <-done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("updater did not finish")
-			}
-			require.NoError(t, updateErr)
+			require.NoError(t, updateMitmCATrust(bundle, s.sources(), s.bundlePath, s.updater, s.args...))
 			s.verify(t, leaf)
 			if change == "addition" {
+				require.FileExists(t, leaf+".rehashed", "addition must reach rehash")
 				s.verify(t, caPathTestLeaf(t, second.certPEM, second.keyPEM))
 			}
 		})
@@ -184,16 +146,26 @@ func TestMitmCApathKeepsOperatorTrustDuringOrdinaryUpdates(t *testing.T) {
 }
 
 func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
-	for _, location := range []string{"local", "nested-owned-local", "symlinked-local", "directory-loop", "system", "system-unindexed", "system-no-extension", "system-symlink-parent", "system-literal-backslash"} {
+	for _, location := range []string{"local", "nested-owned-local", "managed-alias", "system-managed-alias", "symlinked-local", "directory-loop", "system", "system-unindexed", "system-no-extension", "system-symlink-parent", "system-literal-backslash"} {
 		t.Run(location, func(t *testing.T) {
 			s := newCApathTestStore(t)
 			ca, operator := generateTestCA(t, "managed-source"), generateTestCA(t, "conflicting-operator")
-			name := fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, sha256.Sum256(ca.certPEM))
+			digest := sha256.Sum256(ca.certPEM)
+			name := fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, digest)
+			fallback := fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, sha256.Sum256(digest[:]))
 			dir, configName := s.local, name
 			switch location {
 			case "nested-owned-local":
 				dir = filepath.Join(s.local, "opensandbox-mitmproxy", "operator")
 				require.NoError(t, os.MkdirAll(dir, 0755))
+				require.NoError(t, os.Symlink(filepath.Dir(dir), filepath.Join(s.local, "managed-view")))
+			case "managed-alias", "system-managed-alias":
+				if location == "system-managed-alias" {
+					dir = s.system
+					configName = "operator.crt\nmanaged-view/" + name
+				}
+				name = "operator.crt"
+				require.NoError(t, os.Symlink(filepath.Join(s.local, "opensandbox-mitmproxy"), filepath.Join(dir, "managed-view")))
 			case "symlinked-local":
 				dir = t.TempDir()
 				require.NoError(t, os.Symlink(dir, filepath.Join(s.local, "operator")))
@@ -201,6 +173,7 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 				require.NoError(t, os.Symlink(".", filepath.Join(dir, "archive")))
 				require.NoError(t, os.Symlink("self", filepath.Join(dir, "self")))
 				require.NoError(t, os.Symlink(filepath.Join(name, "child"), filepath.Join(dir, "stale.crt")))
+				require.NoError(t, os.Symlink(strings.Repeat("x", 256), filepath.Join(dir, "long-target.crt")))
 			case "system", "system-unindexed", "system-no-extension":
 				dir = s.system
 				if location == "system-no-extension" {
@@ -218,7 +191,9 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			case "system-literal-backslash":
 				dir = filepath.Join(s.system, "operator\\")
 				require.NoError(t, os.Mkdir(dir, 0755))
-				configName = "operator\\/" + name
+				// Each Bookworm reader registers the same operator CA under a different candidate name.
+				require.NoError(t, os.WriteFile(filepath.Join(s.system, fallback), operator.certPEM, 0644))
+				configName = "operator\\/" + name + "\n\\" + fallback
 			}
 			if strings.HasPrefix(location, "system") {
 				require.NoError(t, os.WriteFile(s.config, []byte(configName+"\n"), 0600))
@@ -227,10 +202,8 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, operator.certPEM, 0644))
 			operatorLeaves := []string{caPathTestLeaf(t, operator.certPEM, operator.keyPEM)}
 			if location == "local" {
-				digest := sha256.Sum256(ca.certPEM)
-				digest = sha256.Sum256(digest[:])
 				extra := generateTestCA(t, "second-conflicting-operator")
-				require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s%x.crt", MITM_CA_FILE_PREFIX, digest)), extra.certPEM, 0644))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, fallback), extra.certPEM, 0644))
 				operatorLeaves = append(operatorLeaves, caPathTestLeaf(t, extra.certPEM, extra.keyPEM))
 			}
 			out, err := exec.Command(s.updater, s.args...).CombinedOutput()
@@ -243,27 +216,38 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			}
 			confDir, exportDir := t.TempDir(), t.TempDir()
 			require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), ca.certPEM, 0600))
+			probe := filepath.Join(t.TempDir(), "updater")
+			t.Setenv("OPENSANDBOX_CA_TEST_UPDATER", s.updater)
+			require.NoError(t, os.WriteFile(probe, []byte("#!/bin/sh\nset -e\nprintf '%s\\n' \"$*\" >> \"$0.args\"\nexec \"$OPENSANDBOX_CA_TEST_UPDATER\" \"$@\"\n"), 0755))
 			install := func(cert []byte) error {
-				return updateMitmCATrust(cert, s.sources(), s.bundlePath, s.updater, s.args...)
+				return updateMitmCATrust(cert, s.sources(), s.bundlePath, probe, s.args...)
 			}
-			require.NoError(t, exportRootCA(confDir, "", exportDir, install))
-			published, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
+			leaves := append(operatorLeaves, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
+			var observed [3]string
+			for round := range observed {
+				require.NoError(t, exportRootCA(confDir, "", exportDir, install))
+				paths, err := filepath.Glob(filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt"))
+				require.NoError(t, err)
+				require.Len(t, paths, 1)
+				observed[round] = paths[0]
+				published, err := os.ReadFile(filepath.Join(exportDir, mitmCACertName))
+				require.NoError(t, err)
+				require.Equal(t, ca.certPEM, published)
+				for _, leaf := range leaves {
+					s.verify(t, leaf)
+				}
+			}
+			require.Equal(t, observed[0], observed[1], "second update renamed the managed source")
+			require.Equal(t, observed[1], observed[2], "third update renamed the managed source")
+			if location == "system-literal-backslash" {
+				require.NotContains(t, []string{name, fallback}, filepath.Base(observed[0]), "reserve the source name used by either reader")
+			}
+			args, err := os.ReadFile(probe + ".args")
 			require.NoError(t, err)
-			require.Equal(t, ca.certPEM, published)
-			s.verify(t, caPathTestLeaf(t, ca.certPEM, ca.keyPEM))
-			for _, leaf := range operatorLeaves {
-				s.verify(t, leaf)
-			}
+			require.Equal(t, strings.Repeat(strings.Join(s.args, " ")+"\n", 3), string(args), "three real updater calls, none with --fresh")
 			contents, err := os.ReadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, operator.certPEM, contents)
-			owned := filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt")
-			before, err := filepath.Glob(owned)
-			require.NoError(t, err)
-			require.NoError(t, exportRootCA(confDir, "", exportDir, install))
-			after, err := filepath.Glob(owned)
-			require.NoError(t, err)
-			require.Equal(t, before, after, "unchanged sources must retain the same managed names")
 		})
 	}
 }
@@ -294,6 +278,7 @@ func TestMitmCApathAllowsSameCertificateName(t *testing.T) {
 			operatorPath := filepath.Join(operatorDir, name)
 			require.NoError(t, os.WriteFile(operatorPath, operator, 0644))
 			require.NoError(t, updateMitmCATrust(ca.certPEM, s.sources(), s.bundlePath, s.updater, s.args...))
+			require.NoFileExists(t, filepath.Join(s.local, "opensandbox-mitmproxy", name), "the operator already owns this basename")
 			target, err := filepath.EvalSymlinks(filepath.Join(s.certs, strings.TrimSuffix(name, ".crt")+".pem"))
 			require.NoError(t, err)
 			require.Equal(t, operatorPath, target)
