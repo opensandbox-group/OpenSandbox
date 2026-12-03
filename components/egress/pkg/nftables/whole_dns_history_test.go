@@ -271,22 +271,35 @@ func TestWholeDNSHistoryProjectsRemainingPortsAndFamilies(t *testing.T) {
 }
 
 func TestOrdinaryReloadToDefaultAllowKeepsOnlyEligibleDNSPorts(t *testing.T) {
-	ctx := t.Context()
-	m, scripts := recordingManager()
-	original := mustPolicy(t, `{"egress":[{"action":"allow","target":"2001:db8::/64","ports":[8443]}]}`)
-	restricted := mustPolicy(t, `{"egress":[{"action":"allow","target":"view.example"},{"action":"deny","ports":[8443]}]}`)
-	open := mustPolicy(t, `{"defaultAction":"allow","egress":[{"action":"deny","target":"2001:db8::b","ports":[8443]}]}`)
-	x, y := netip.MustParseAddr("2001:db8::a"), netip.MustParseAddr("2001:db8::b")
-	require.NoError(t, m.ApplyStatic(ctx, original))
-	withdrawToDefaultDeny(t, ctx, m, original)
-	require.NoError(t, m.ApplyStatic(ctx, restricted))
-	require.NoError(t, m.AddResolvedDomain(ctx, "view.example", []ResolvedIP{{Addr: x}, {Addr: y}}))
+	for _, denyDomain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deny_domain=%v", denyDomain), func(t *testing.T) {
+			ctx := t.Context()
+			m, scripts := recordingManager()
+			original := mustPolicy(t, `{"egress":[{"action":"allow","target":"2001:db8::/64","ports":[8443]}]}`)
+			restricted := mustPolicy(t, `{"egress":[{"action":"allow","target":"view.example"},{"action":"deny","ports":[8443]}]}`)
+			rules := `{"action":"deny","target":"2001:db8::b","ports":[8443]}`
+			if denyDomain {
+				rules += `,{"action":"deny","target":"view.example"}`
+			}
+			open := mustPolicy(t, `{"defaultAction":"allow","egress":[`+rules+`]}`)
+			x, y := netip.MustParseAddr("2001:db8::a"), netip.MustParseAddr("2001:db8::b")
+			require.NoError(t, m.ApplyStatic(ctx, original))
+			withdrawToDefaultDeny(t, ctx, m, original)
+			require.NoError(t, m.ApplyStatic(ctx, restricted))
+			require.NoError(t, m.AddResolvedDomain(ctx, "view.example", []ResolvedIP{{Addr: x}, {Addr: y}}))
 
-	for range 2 {
-		require.NoError(t, m.ApplyStatic(ctx, open))
-		require.NotContains(t, (*scripts)[len(*scripts)-1], "add element inet opensandbox dyn_allow_v6")
-		require.False(t, m.lastDrops.MatchesFlow(x, 8443), "the replacement admits this address")
-		require.True(t, m.lastDrops.MatchesFlow(y, 8443), "the other address keeps the prefix withdrawal active")
+			for range 2 {
+				require.NoError(t, m.ApplyStatic(ctx, open))
+				require.NotContains(t, (*scripts)[len(*scripts)-1], "add element inet opensandbox dyn_allow_v6")
+				require.False(t, m.lastDrops.MatchesFlow(x, 8443), "the replacement permits direct traffic to this address")
+				require.True(t, m.lastDrops.MatchesFlow(y, 8443), "the sibling is still denied")
+			}
+			if denyDomain {
+				writes := len(*scripts)
+				require.ErrorContains(t, m.AddResolvedDomain(ctx, "view.example", []ResolvedIP{{Addr: x}}), "no longer allowed")
+				require.Len(t, *scripts, writes, "the denied domain cannot install a new DNS grant")
+			}
+		})
 	}
 }
 

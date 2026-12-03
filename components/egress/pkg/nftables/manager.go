@@ -388,8 +388,8 @@ func (m *Manager) retainedDomainLeasesLocked(p *policy.NetworkPolicy, now time.T
 		return plan
 	}
 	for name, current := range m.domains {
-		// Revocations use historical addresses. Only sources the replacement
-		// still allows can change the teardown decision when they expire.
+		// Only permitted DNS names contribute to lease replay and name-based
+		// teardown. Ordinary default-allow capture handles direct IP admission separately.
 		if p.Evaluate(name) != policy.ActionAllow {
 			continue
 		}

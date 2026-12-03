@@ -316,9 +316,9 @@ func (m *Manager) keepOrdinaryWholeDNSLocked(plan *staticApplyPlan, p *policy.Ne
 	for addr, expiry := range plan.leases {
 		live[addr] = [2]time.Time{newView: expiry}
 	}
-	collectConfirmed := func(view int, pol *policy.NetworkPolicy) {
+	collectConfirmed := func(view int) {
 		for domain, entry := range m.domains {
-			if entry == nil || pol.Evaluate(domain) != policy.ActionAllow {
+			if entry == nil || (view == oldView && m.domainPolicy.Evaluate(domain) != policy.ActionAllow) {
 				continue
 			}
 			for addr, lease := range entry.addresses {
@@ -351,11 +351,12 @@ func (m *Manager) keepOrdinaryWholeDNSLocked(plan *staticApplyPlan, p *policy.Ne
 				views[oldView] = &previous
 			}
 		}
-		collectConfirmed(oldView, m.domainPolicy)
+		collectConfirmed(oldView)
 	}
 	if p.DefaultAction == policy.ActionAllow {
-		// The source can still admit traffic even though its timed grant is not reinstalled.
-		collectConfirmed(newView, p)
+		// Direct admission uses the replacement's IP and port denies, not
+		// permission to resolve the name again. No timed grant is reinstalled.
+		collectConfirmed(newView)
 	}
 	var denyPair tcpDenyPair
 	var staged map[netip.Addr]wholeDNSEstablishedKeep
