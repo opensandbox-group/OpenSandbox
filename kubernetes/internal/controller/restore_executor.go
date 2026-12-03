@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/noderuntime"
@@ -198,14 +199,28 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreFailed, nil
 	}
-	if !utils.IsPodReady(pod) {
-		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	wasReady := utils.IsPodReady(pod)
+	var earlyContainerID string
+	if !wasReady {
+		earlyContainerID = runningRestoreContainerID(pod)
+		if pod.Status.Phase != corev1.PodRunning || pod.Spec.NodeName == "" || pod.Spec.HostNetwork || net.ParseIP(pod.Status.PodIP) == nil || earlyContainerID == "" {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+		}
 	}
 	probe := e.HealthProbe
 	if probe == nil {
 		probe = ProbeExecdHTTP
 	}
-	if err := probe(ctx, pod); err != nil {
+	probeCtx := ctx
+	cancelProbe := func() {}
+	if !wasReady {
+		// A speculative probe must not tie up the Ready watch behind the full HTTP timeout.
+		probeCtx, cancelProbe = context.WithTimeout(ctx, 200*time.Millisecond)
+	}
+	probeErr := probe(probeCtx, pod)
+	probeFinished := time.Now()
+	cancelProbe()
+	if probeErr != nil {
 		if restoreDeadlineExceeded(bs, now, timeout) {
 			return sandboxv1alpha1.BatchSandboxPhaseFailed, ReasonRestoreTimeout, nil
 		}
@@ -240,6 +255,10 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if !utils.IsPodReady(currentPod) {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 	}
+	if !wasReady && runningRestoreContainerID(currentPod) != earlyContainerID {
+		// Pod UID and IP may survive a restart; the health result may not.
+		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
+	}
 	if net.ParseIP(currentPod.Status.PodIP) == nil || currentPod.Status.PodIP != pod.Status.PodIP {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 	}
@@ -249,7 +268,24 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 	if err := e.publishRestoreEndpoint(ctx, bs, currentPod.Status.PodIP); err != nil {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", err
 	}
+	if !wasReady {
+		logf.FromContext(ctx).Info("VM restore used pre-Ready execd probe", "batchSandboxUID", bs.UID,
+			"attempt", restoreAttempt(bs), "podUID", currentPod.UID,
+			"probeFinishedAtUTC", probeFinished.UTC().Format(time.RFC3339Nano))
+	}
 	return sandboxv1alpha1.BatchSandboxPhaseSucceed, "", nil
+}
+
+func runningRestoreContainerID(pod *corev1.Pod) string {
+	if len(pod.Spec.Containers) != 1 {
+		return ""
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == pod.Spec.Containers[0].Name && status.State.Running != nil {
+			return status.ContainerID
+		}
+	}
+	return ""
 }
 
 func (e *KubernetesRestoreExecutor) continuationTestEnabled(bs *sandboxv1alpha1.BatchSandbox) bool {
