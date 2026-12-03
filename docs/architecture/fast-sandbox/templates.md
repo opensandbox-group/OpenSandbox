@@ -16,6 +16,8 @@ A template exists in two places, on purpose:
 
 Builds are asynchronous by design: the API returns an accepted state immediately, and the template becomes usable when the build reports readiness.
 
+If template creation returns HTTP 503 with a template ID, the server could not confirm whether Kubernetes accepted the build. Use `osb template get <template-id>` to track that submission. If Kubernetes never receives the request, the retained entry can stay `Pending` until removed. A new create request allocates a new ID and can start a second build.
+
 ## What a build produces
 
 A `SandboxTemplate` describes a conversion, not just a copy: an ordinary OCI image plus the OpenSandbox guest wiring, compiled into an immutable golden image.
