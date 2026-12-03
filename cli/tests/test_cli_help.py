@@ -54,6 +54,14 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_describes_template_env(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        help_text = " ".join(result.output.split())
+        assert "--env" in help_text
+        assert "With --template, overrides env for new commands/sessions" in help_text
+        assert "does not restart the entrypoint" in help_text
+
     def test_sandbox_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "--help"])
         assert result.exit_code == 0
