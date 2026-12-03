@@ -278,6 +278,7 @@ EOF
 
 k8s_e2e_validate_rendered_config_toml() {
   python3 - <<'PY' "${REPO_ROOT}" "${SERVER_VALUES_FILE}"
+import re
 import subprocess
 import sys
 
@@ -316,7 +317,25 @@ for line in rendered.splitlines():
 if not config_lines:
     raise RuntimeError("Failed to extract config.toml from rendered Helm manifest")
 
-tomllib.loads("\n".join(config_lines) + "\n")
+config = tomllib.loads("\n".join(config_lines) + "\n")
+config_port = config.get("server", {}).get("port")
+if config_port is None:
+    raise RuntimeError("Rendered config.toml is missing [server].port")
+
+port_match = re.search(
+    r"^\s*-\s*name:\s*http\s*\n\s*containerPort:\s*(\d+)\s*$",
+    rendered,
+    re.MULTILINE,
+)
+if not port_match:
+    raise RuntimeError("Failed to extract the server containerPort from rendered Helm manifest")
+
+container_port = int(port_match.group(1))
+if container_port != int(config_port):
+    raise RuntimeError(
+        "Rendered server port mismatch: "
+        f"containerPort is {container_port}, [server].port is {config_port}"
+    )
 PY
 }
 
