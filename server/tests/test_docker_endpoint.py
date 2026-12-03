@@ -567,6 +567,22 @@ def test_get_endpoint_brackets_ipv6_server_host(mock_docker_service):
     assert endpoint.endpoint == "[fd00::5]:8080"
 
 
+def test_get_internal_endpoint_brackets_ipv6_bridge_ip(mock_docker_service):
+    service, mock_client = mock_docker_service
+    service.app_config.docker.network_mode = "bridge"
+    service.network_mode = "bridge"
+    _host_mapped_container(mock_client)
+    container = mock_client.containers.list.return_value[0]
+    container.attrs["NetworkSettings"]["IPAddress"] = "fd00::42"
+
+    with patch(
+        "opensandbox_server.services.docker.networking._running_inside_docker_container",
+        return_value=True,
+    ):
+        endpoint = service.get_endpoint("sbx-123", 8080, resolve_internal=True)
+    assert endpoint.endpoint == "[fd00::42]:8080"
+
+
 def test_egress_sidecar_health_url_brackets_ipv6_proxy_host(mock_docker_service):
     service, _ = mock_docker_service
     seen = []

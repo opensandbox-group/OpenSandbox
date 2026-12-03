@@ -21,6 +21,7 @@ so multiple container runtimes (docker, kubernetes, etc.) can reuse them.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import re
@@ -255,6 +256,16 @@ def build_list_sandboxes_response(
     )
 
 
+def authority_host(host: str) -> str:
+    """Bracket an IPv6 literal so it can be followed by ``:port``."""
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            return f"[{host}]"
+    except ValueError:
+        pass
+    return host
+
+
 def format_ingress_endpoint(
     ingress_config: Optional[IngressConfig],
     sandbox_id: str,
@@ -466,6 +477,7 @@ __all__ = [
     "parse_gpu_request",
     "parse_timestamp",
     "normalize_external_endpoint_url",
+    "authority_host",
     "format_ingress_endpoint",
     "matches_filter",
     "split_egress_env",
