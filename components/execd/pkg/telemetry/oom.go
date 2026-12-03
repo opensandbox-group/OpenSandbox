@@ -61,19 +61,38 @@ type oomProc struct {
 	StartTicks int64 // starttime field of /proc/<pid>/stat, in clock ticks
 }
 
-// oomSample is one read of the cgroup OOM counters. counters carries the
-// full memory.events key set (oom, oom_kill, oom_group_kill, ...);
-// oom_kill drives detection and is the kill total of the whole watched
-// cgroup subtree. local counts kills of processes belonging to the watched
-// cgroup itself, without descendants (cgroup v2 only).
+// oomSample holds the event counters from one poll. When the base has no
+// memory.events, subtreeCounters holds the hierarchical counters by child
+// cgroup name so resets in one subtree cannot mask increases in another.
 type oomSample struct {
-	counters  map[string]int64
-	local     int64
-	haveLocal bool
+	counters        map[string]int64
+	local           int64
+	haveLocal       bool
+	subtreeCounters map[string]map[string]int64
 }
 
-func (s oomSample) killTotal() int64 {
-	return s.counters["oom_kill"]
+func (s oomSample) counterDelta(prev oomSample, key string) (int64, bool) {
+	if s.subtreeCounters == nil {
+		count, ok := s.counters[key]
+		return monotonicDelta(prev.counters[key], count), ok
+	}
+	var total int64
+	var present bool
+	for name, counters := range s.subtreeCounters {
+		if count, ok := counters[key]; ok {
+			total += monotonicDelta(prev.subtreeCounters[name][key], count)
+			present = true
+		}
+	}
+	return total, present
+}
+
+func (s oomSample) subtreeKillCounts() map[string]int64 {
+	counts := make(map[string]int64, len(s.subtreeCounters))
+	for name, counters := range s.subtreeCounters {
+		counts[name] = counters["oom_kill"]
+	}
+	return counts
 }
 
 // oomDelta is the change between two samples.
@@ -102,7 +121,7 @@ type oomExited struct {
 // counter is treated as a reset and counted from zero.
 func diffOOMSample(prev, cur oomSample) oomDelta {
 	delta := oomDelta{haveLocal: cur.haveLocal}
-	delta.total = monotonicDelta(prev.killTotal(), cur.killTotal())
+	delta.total, _ = cur.counterDelta(prev, "oom_kill")
 	if cur.haveLocal {
 		delta.local = monotonicDelta(prev.local, cur.local)
 		// memory.events and memory.events.local are read separately; a kill
@@ -238,10 +257,9 @@ func formatEventsDelta(prev, cur oomSample) string {
 	}
 	parts := make([]string, 0, 3)
 	for _, key := range []string{"oom", "oom_kill", "oom_group_kill"} {
-		if _, present := cur.counters[key]; !present {
-			continue
+		if delta, present := cur.counterDelta(prev, key); present {
+			parts = append(parts, fmt.Sprintf("%s=%d", key, delta))
 		}
-		parts = append(parts, fmt.Sprintf("%s=%d", key, monotonicDelta(prev.counters[key], cur.counters[key])))
 	}
 	if len(parts) == 0 {
 		return ""

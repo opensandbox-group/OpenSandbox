@@ -211,7 +211,9 @@ Disk I/O is reported as cumulative counters and aggregated over the sandbox (no 
 
 ### OOM kill observation
 
-Execd polls its own cgroup every 5 seconds and diffs the kernel OOM kill counter: `memory.events` (`oom_kill`) on cgroup v2, `memory.oom_control` on cgroup v1. Coverage spans the whole sandbox cgroup subtree — user and business processes and nested cgroups (e.g. isolated sessions), not only the sandbox main process. cgroup v2 hosts are covered fully; cgroup v1 reports a single increment without `level`. Kernel logs (dmesg) are intentionally not used: the sandbox container has no `CAP_SYSLOG`, and the kernel ring buffer is not sandbox-scoped.
+Execd polls the sandbox cgroup every 5 seconds. On cgroup v2, the sandbox base's `memory.events` reports `oom_kill` for the entire subtree, including nested cgroups such as isolated sessions. On cgroup v1, `memory.oom_control` supplies a per-cgroup increment without `level`. Kernel logs (dmesg) are intentionally not used because the kernel ring buffer is shared across sandboxes and sandbox containers lack `CAP_SYSLOG`.
+
+In a guest with cgroup QoS enabled, the sandbox base can be the cgroup v2 root, which has no `memory.events`. Execd then reads the hierarchical counters of the registered system, workload, and optional external cgroups that expose `memory.events` at startup. This includes nested workload cgroups through their parent counter and excludes unregistered root children. Kills in the registered subtrees are reported with `level=descendant` relative to the sandbox base. The `kill_cgroups` log field names the registered subtrees whose counters increased in the sampled interval.
 
 Every detection produces two signals:
 

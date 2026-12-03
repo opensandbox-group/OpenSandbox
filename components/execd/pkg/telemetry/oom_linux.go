@@ -59,17 +59,15 @@ const (
 	oomSourceV1 = "cgroup-v1"
 )
 
-// oomSource is the cgroupfs location of the sandbox OOM counters. execd sits
-// in the sandbox's own cgroup (often also its own cgroup namespace), so its
-// /proc/self/cgroup path resolved under the cgroup mount scopes the whole
-// sandbox subtree: kills of user processes and of nested cgroups all show up
-// in the counters read here.
+// oomSource reads the sandbox base's OOM counters, or the registered QoS
+// subtrees when the base is the cgroup v2 root without a memory.events file.
 type oomSource struct {
-	mode       string
-	cgroupPath string
-	dir        string // cgroup directory holding the memory interface files
-	eventsPath string // memory.events (v2) or memory.oom_control (v1)
-	localPath  string // memory.events.local (v2 only, empty otherwise)
+	mode          string
+	cgroupPath    string
+	dir           string            // sandbox base directory
+	eventsPath    string            // memory.events (v2) or memory.oom_control (v1)
+	localPath     string            // memory.events.local (v2 only, empty otherwise)
+	subtreeEvents map[string]string // registered first-level name to memory.events path
 }
 
 // runOOMWatch polls the sandbox cgroup OOM counters until ctx is done.
@@ -129,7 +127,7 @@ func (s *oomWatchState) seed() {
 	s.prevFp = bindingFingerprint()
 	prev, err := s.source.sample()
 	if err != nil {
-		log.Warn("oom: reading %s failed at startup: %v", s.source.eventsPath, err)
+		log.Warn("oom: sampling cgroup %s failed at startup: %v", s.source.cgroupPath, err)
 		return
 	}
 	s.prev, s.havePrev = prev, true
@@ -144,7 +142,7 @@ func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
 		// teardown) would otherwise spam the log every interval.
 		if !s.readErrReported {
 			s.readErrReported = true
-			log.Warn("oom: reading %s failed, retrying: %v", s.source.eventsPath, err)
+			log.Warn("oom: sampling cgroup %s failed, retrying: %v", s.source.cgroupPath, err)
 		}
 		return true
 	}
@@ -230,6 +228,9 @@ func (s *oomSource) killContext(prev, cur oomSample, prevChildren, curChildren m
 	if events := formatEventsDelta(prev, cur); events != "" {
 		parts = append(parts, events)
 	}
+	if cur.subtreeCounters != nil {
+		prevChildren, curChildren = prev.subtreeKillCounts(), cur.subtreeKillCounts()
+	}
 	kills := killCgroupNames(prevChildren, curChildren)
 	if len(kills) > 0 {
 		shown := kills
@@ -256,7 +257,8 @@ func newOOMSource() (*oomSource, error) {
 
 func newCgroupV2Source() (*oomSource, error) {
 	var cgroupPath, dir string
-	if scope, ok := cgroupfs.GetSandboxV2Scope(); ok {
+	scope, registered := cgroupfs.GetSandboxV2Scope()
+	if registered {
 		cgroupPath = scope.BaseRelPath
 		dir = scope.BaseDir
 		if dir == "" {
@@ -275,14 +277,24 @@ func newCgroupV2Source() (*oomSource, error) {
 		dir = filepath.Join(mount, filepath.FromSlash(cgroupPath))
 	}
 	eventsPath := filepath.Join(dir, "memory.events")
-	if _, err := os.Stat(eventsPath); err != nil {
-		return nil, fmt.Errorf("stat %s: %w", eventsPath, err)
-	}
 	source := &oomSource{
 		mode:       oomSourceV2,
 		cgroupPath: cgroupPath,
 		dir:        dir,
 		eventsPath: eventsPath,
+	}
+	if _, err := os.Stat(eventsPath); err != nil {
+		if registered && cgroupPath == "/" && errors.Is(err, os.ErrNotExist) {
+			paths, probeErr := qosSubtreeEvents(dir, scope)
+			if probeErr != nil {
+				return nil, probeErr
+			}
+			if len(paths) > 0 {
+				source.subtreeEvents = paths
+				return source, nil
+			}
+		}
+		return nil, fmt.Errorf("stat %s: %w", eventsPath, err)
 	}
 	// memory.events.local separates kills of processes in this cgroup from
 	// kills propagated from descendants; absent on very old kernels.
@@ -291,6 +303,32 @@ func newCgroupV2Source() (*oomSource, error) {
 		source.localPath = localPath
 	}
 	return source, nil
+}
+
+func qosSubtreeEvents(baseDir string, scope cgroupfs.SandboxV2Scope) (map[string]string, error) {
+	baseDir = filepath.Clean(baseDir)
+	paths := make(map[string]string)
+	for _, dir := range []string{scope.SystemDir, scope.WorkloadDir, scope.ExternalDir} {
+		if dir == "" {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		if dir == baseDir || filepath.Dir(dir) != baseDir {
+			continue
+		}
+		name := filepath.Base(dir)
+		if _, seen := paths[name]; seen {
+			continue
+		}
+		path := filepath.Join(dir, "memory.events")
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", path, err)
+		}
+		paths[name] = path
+	}
+	return paths, nil
 }
 
 func newCgroupV1Source() (*oomSource, error) {
@@ -324,29 +362,48 @@ func (s *oomSource) eventSource() oomEventSource {
 }
 
 func (s *oomSource) sample() (oomSample, error) {
-	data, err := os.ReadFile(s.eventsPath)
+	if len(s.subtreeEvents) > 0 {
+		// Each file covers a disjoint subtree. Only a complete sample can
+		// advance the baseline, and there are no local counters at the root.
+		sample := oomSample{
+			haveLocal:       true,
+			subtreeCounters: make(map[string]map[string]int64, len(s.subtreeEvents)),
+		}
+		for name, path := range s.subtreeEvents {
+			counters, err := readOOMCounters(path)
+			if err != nil {
+				return oomSample{}, err
+			}
+			sample.subtreeCounters[name] = counters
+		}
+		return sample, nil
+	}
+	counters, err := readOOMCounters(s.eventsPath)
 	if err != nil {
 		return oomSample{}, err
 	}
-	counters := parseOOMEvents(data)
-	if _, ok := counters["oom_kill"]; !ok {
-		return oomSample{}, fmt.Errorf("no oom_kill counter in %s", s.eventsPath)
-	}
 	sample := oomSample{counters: counters}
 	if s.localPath != "" {
-		data, err := os.ReadFile(s.localPath)
+		local, err := readOOMCounters(s.localPath)
 		if err != nil {
 			return oomSample{}, err
 		}
-		local := parseOOMEvents(data)
-		localKills, ok := local["oom_kill"]
-		if !ok {
-			return oomSample{}, fmt.Errorf("no oom_kill counter in %s", s.localPath)
-		}
-		sample.local = localKills
+		sample.local = local["oom_kill"]
 		sample.haveLocal = true
 	}
 	return sample, nil
+}
+
+func readOOMCounters(path string) (map[string]int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	counters := parseOOMEvents(data)
+	if kills, ok := counters["oom_kill"]; !ok || kills < 0 {
+		return nil, fmt.Errorf("no valid oom_kill counter in %s", path)
+	}
+	return counters, nil
 }
 
 // memoryContext describes how close the watched cgroup was to its limit when
@@ -377,12 +434,11 @@ func (s *oomSource) memoryContext() string {
 	return fmt.Sprintf("memory=%s/%s", humanBytes(current), limitStr)
 }
 
-// childKillCounts returns the hierarchical oom_kill counter of every
-// first-level child cgroup. Hierarchical (not .local) counters are used so a
-// kill nested deeper than one level still increments the child subtree that
-// contains it.
+// childKillCounts reads first-level counters for attribution when detection
+// uses the base counter. In root guests, the detection samples already have
+// the hierarchical counters needed for attribution.
 func (s *oomSource) childKillCounts() map[string]int64 {
-	if s.mode != oomSourceV2 {
+	if s.mode != oomSourceV2 || len(s.subtreeEvents) > 0 {
 		return nil
 	}
 	entries, err := os.ReadDir(s.dir)
