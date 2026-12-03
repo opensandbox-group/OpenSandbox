@@ -55,6 +55,11 @@ Kubernetes: `>=1.22.0-0`
 | gateway.port | int | `28888` | Gateway container port. |
 | gateway.priorityClassName | string | `""` | Priority class name for the gateway pod. |
 | gateway.providerType | string | `"batchsandbox"` | Gateway provider type (e.g. batchsandbox). |
+| gateway.renewIntent.enabled | bool | `false` | Enable renew-intent publishing. |
+| gateway.renewIntent.minIntervalSeconds | int | `60` | Min seconds between intents for the same sandbox (integer seconds, not a duration). |
+| gateway.renewIntent.queueKey | string | `"opensandbox:renew:intent"` | Redis list key; must match the server's [renew_intent] redis.queue_key. |
+| gateway.renewIntent.queueMaxLen | int | `0` | Max queue length (0 = no cap). |
+| gateway.renewIntent.redisDsn | string | `"redis://127.0.0.1:6379/0"` | Redis DSN; must match the server's [renew_intent] redis.dsn. |
 | gateway.replicaCount | int | `2` | Number of gateway replicas. |
 | gateway.resources | object | `{"limits":{"cpu":"2","memory":"8Gi"},"requests":{"cpu":"1","memory":"4Gi"}}` | Resource requests and limits for the gateway. |
 | gateway.secureAccess.existingSecret | string | `""` | Name of an existing Secret holding the signing key ring. Mutually exclusive with keys. The Secret must carry a `keys` entry containing the ring, "a=<base64-secret>[,b=<base64-secret>...]". The chart wires it into the `--secure-access-keys` arg via $(...) env expansion, so key material never appears in values or pod args. |
