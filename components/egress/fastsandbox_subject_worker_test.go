@@ -839,6 +839,11 @@ type snapshotFault struct {
 
 func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, outcome, failOperation string) (*snapshotFault, mitmproxy.SubjectRevisionIPCConfig) {
 	t.Helper()
+	return startSnapshotFaultForUID(t, h, testUID, outcome, failOperation)
+}
+
+func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, uid, outcome, failOperation string) (*snapshotFault, mitmproxy.SubjectRevisionIPCConfig) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "si-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
@@ -863,12 +868,13 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 		fault.mu.Lock()
 		fault.events = append(fault.events, event)
 		firstPrepare := false
-		if event.Target.SubjectKey == "s-"+testUID && strings.HasSuffix(event.Path, "/prepare") {
+		isTarget := event.Target.SubjectKey == "s-"+uid
+		if isTarget && strings.HasSuffix(event.Path, "/prepare") {
 			fault.prepareCount++
 			firstPrepare = fault.prepareCount == 1
 		}
 		duplicateCommit := false
-		if event.Target.SubjectKey == "s-"+testUID && event.Path == "/v2/revisions/commit" {
+		if isTarget && event.Path == "/v2/revisions/commit" {
 			fault.commitCount++
 			duplicateCommit = fault.commitCount == 2
 		}
@@ -880,7 +886,6 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			fault.once.Do(func() { close(fault.reached) })
 			return
 		}
-		isTarget := event.Target.SubjectKey == "s-"+testUID
 		if failOperation == "prepare-disconnect" && isTarget {
 			if firstPrepare {
 				connection, _, err := w.(http.Hijacker).Hijack()
@@ -922,11 +927,17 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 				}
 			}
 		}
-		if isTarget && failOperation == "readiness" && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		if isTarget && (failOperation == "readiness" || failOperation == "vault-write") && event.Path == "/v2/revisions/prepare" && !firstPrepare {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
 			case <-r.Context().Done():
+				return
+			}
+			if failOperation == "vault-write" && outcome != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": outcome})
 				return
 			}
 		}
@@ -945,7 +956,8 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			fault.once.Do(func() { close(fault.reached) })
 			return
 		}
-		if ((outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect") || failOperation == "commit-after") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
+		loseCommit := outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect" && failOperation != "vault-write"
+		if (loseCommit || failOperation == "commit-after") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
 			select {
 			case <-fault.release:
 			case <-r.Context().Done():
@@ -985,7 +997,7 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			}
 		}
 		lose := false
-		if ((outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect") || failOperation == "active") && isTarget && strings.HasSuffix(r.URL.Path, "/commit") {
+		if (loseCommit || failOperation == "active") && isTarget && strings.HasSuffix(r.URL.Path, "/commit") {
 			fault.once.Do(func() { lose = true; close(fault.reached) })
 		}
 		if lose {
