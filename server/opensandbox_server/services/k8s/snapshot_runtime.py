@@ -161,10 +161,13 @@ class KubernetesSnapshotRuntime:
             ) from exc
 
         if runtime is not None and is_gvisor_handler(runtime.handler):
-            raise SnapshotRuntimeUnsupportedError(
-                f"gVisor RuntimeClass {runtime.runtime_class_name!r} "
-                f"(handler {runtime.handler!r}) "
-                "does not support the built-in rootfs snapshot committer."
+            logger.warning(
+                "Sandbox %s runs under gVisor (RuntimeClass %r, handler %r); "
+                "snapshot correctness depends on runsc being configured with "
+                "overlay2=none on the source node.",
+                sandbox_id,
+                runtime.runtime_class_name,
+                runtime.handler,
             )
 
     def create_snapshot(
