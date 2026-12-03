@@ -235,8 +235,15 @@ provider = "configmap"
 max_stale_seconds = 300.0   # shared with the HTTP provider; must be >= 2 here
 ```
 
-**Tenant object (one or more per tenant namespace):**
+**Tenant objects (the namespace label, plus one or more ConfigMaps per tenant namespace):**
 ```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-alpha
+  labels:
+    opensandbox.io/tenant-keys: "true"   # cluster-admin opt-in
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -256,17 +263,21 @@ start():
   LIST — failure → raise, server exits (same as missing tenants.toml)
   start watch thread
 
-state: dict[(namespace, name) → ConfigMap data], watch cursor (resourceVersion)
+state: dict[(namespace, name) → ConfigMap data], enabled namespaces, watch cursor (resourceVersion)
 
 LIST:   # at start, after a watch error, and every 300s as a safety resync
+  list Namespaces with label opensandbox.io/tenant-keys=true → enabled namespaces
   list ConfigMaps in all namespaces with label opensandbox.io/tenant-keys=true
   replace state, cursor = list resourceVersion, rebuild
 
 WATCH:  # same label selector, from cursor, server-side timeout ≤ min(60s, max_stale_seconds / 2)
+  before each stream: re-list labeled Namespaces; rebuild if the set changed
+  ADDED / MODIFIED in a namespace not yet enabled → re-list labeled Namespaces first
   ADDED / MODIFIED → state[(ns, name)] = data;  DELETED → remove;  cursor = object resourceVersion; rebuild
   410 Gone → LIST immediately;  other errors → LIST after exponential backoff (1s → 10s)
 
 rebuild:
+  skip ConfigMaps outside enabled namespaces
   for each value: must match ^[0-9a-f]{64}$, else warn and skip
   tenant name = namespace = ConfigMap namespace
   swap dict[(namespace, hash) → TenantEntry] under lock; on_reload callbacks if tenant entries changed
@@ -286,10 +297,10 @@ lookup(api_key):
 - `supports_enumeration = True`: startup namespace validation still runs.
 - **One tenant per namespace.** The tenant name is the namespace, so several tenants cannot share one namespace (the `opensandbox.io/tenant` label-based sharing) through this provider. Deployments that need shared namespaces keep using the file or HTTP provider.
 - Additions and revocations apply as soon as the WATCH event arrives (no polling interval or per-key TTL).
-- **API load:** one LIST at start and every 300s, plus a long-lived WATCH filtered by label. Steady-state load is proportional to changes of labeled ConfigMaps, not to the number of tenants or requests.
-- **RBAC:** cluster-wide `list` and `watch` on `configmaps`, already granted by the default server ClusterRole. No access to Secrets is needed.
+- **API load:** one LIST at start and every 300s, plus a long-lived WATCH filtered by label, plus one labeled Namespace LIST per watch stream (at most once a minute). Steady-state load is proportional to changes of labeled ConfigMaps, not to the number of tenants or requests.
+- **RBAC:** cluster-wide `list` and `watch` on `configmaps` and `list` on `namespaces`, already granted by the default server ClusterRole. No access to Secrets is needed.
 
-**Trust model.** Any principal that can create a labeled ConfigMap in namespace X can register a key for tenant X, and only keys prefixed `X.`. That principal already controls namespace X, so this does not cross tenant boundaries. Operators who need stricter control restrict creation of labeled ConfigMaps with an admission policy.
+**Trust model.** A tenant key reaches more than the tenant's namespace: routes such as `/pools` act on shared resources. Self-registration from inside a namespace must therefore not be enough to obtain a key. Namespaces are cluster-scoped, so only a principal allowed to label Namespaces (normally a cluster administrator) can opt a namespace in. After namespace X is labeled, any principal that can create a labeled ConfigMap in X can register keys for tenant X, and only keys prefixed `X.`. Operators who need stricter control restrict creation of labeled ConfigMaps with an admission policy. Removing the namespace label revokes the tenant's keys at the next watch stream.
 
 ---
 

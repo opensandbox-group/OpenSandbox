@@ -19,7 +19,15 @@ from typing import Any, Callable, List, Union
 from unittest.mock import MagicMock
 
 import pytest
-from kubernetes.client import ApiException, V1ConfigMap, V1ConfigMapList, V1ListMeta, V1ObjectMeta
+from kubernetes.client import (
+    ApiException,
+    V1ConfigMap,
+    V1ConfigMapList,
+    V1ListMeta,
+    V1Namespace,
+    V1NamespaceList,
+    V1ObjectMeta,
+)
 
 from opensandbox_server.config import TenantsConfig
 from opensandbox_server.tenants import validate_tenant_namespaces_on_startup
@@ -49,9 +57,14 @@ def _cm_list(*config_maps: V1ConfigMap, resource_version: str = "1") -> V1Config
     )
 
 
-def _api(*config_maps: V1ConfigMap) -> MagicMock:
+def _ns_list(*names: str) -> V1NamespaceList:
+    return V1NamespaceList(items=[V1Namespace(metadata=V1ObjectMeta(name=n)) for n in names])
+
+
+def _api(*config_maps: V1ConfigMap, enabled_namespaces: tuple[str, ...] = ("ns-alpha", "ns-beta")) -> MagicMock:
     api = MagicMock()
     api.list_config_map_for_all_namespaces.return_value = _cm_list(*config_maps)
+    api.list_namespace.return_value = _ns_list(*enabled_namespaces)
     return api
 
 
@@ -377,6 +390,54 @@ def test_event_and_relist_publish_state_in_one_critical_section():
         lock.acquired = 0
         provider._list()
         assert lock.acquired == 1
+    finally:
+        provider.close()
+
+
+def test_configmaps_only_count_in_labeled_namespaces():
+    api = _api(
+        _cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}),
+        _cm("ns-rogue", {"k": hash_api_key("ns-rogue.key-rogue")}),
+        enabled_namespaces=("ns-alpha",),
+    )
+    provider = _provider(api)
+    try:
+        assert api.list_namespace.call_args.kwargs["label_selector"] == TENANT_KEYS_LABEL_SELECTOR
+        assert _namespace(provider, "ns-alpha.key-alpha") == "ns-alpha"
+        # A namespace-local writer cannot self-register a tenant without the cluster-scoped label.
+        assert provider.lookup("ns-rogue.key-rogue") is None
+        assert [e.namespace for e in provider.list_tenants()] == ["ns-alpha"]
+    finally:
+        provider.close()
+
+
+def test_configmap_event_in_newly_labeled_namespace_refreshes_namespaces(monkeypatch):
+    api = _api(enabled_namespaces=())
+    provider = _provider(api)
+    api.list_namespace.return_value = _ns_list("ns-alpha")
+    _fake_watch(
+        monkeypatch,
+        [[_event("ADDED", _cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}, resource_version="2"))]],
+    )
+    try:
+        provider._watch_once()
+        assert _namespace(provider, "ns-alpha.key-alpha") == "ns-alpha"
+    finally:
+        provider.close()
+
+
+def test_removing_namespace_label_revokes_keys_on_next_watch_cycle(monkeypatch):
+    api = _api(_cm("ns-alpha", {"k": hash_api_key("ns-alpha.key-alpha")}))
+    provider = _provider(api)
+    reloads = []
+    provider.on_reload(lambda entries: reloads.append([e.namespace for e in entries]))
+    _fake_watch(monkeypatch, [[]])
+    try:
+        assert _namespace(provider, "ns-alpha.key-alpha") == "ns-alpha"
+        api.list_namespace.return_value = _ns_list()
+        assert provider._run_cycle() is True
+        assert provider.lookup("ns-alpha.key-alpha") is None
+        assert reloads == [[]]
     finally:
         provider.close()
 

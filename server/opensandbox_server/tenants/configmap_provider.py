@@ -23,8 +23,14 @@ API keys take the form ``<namespace>.<secret>``. A lookup consults only the
 digests registered in the key's own namespace, so copying a digest into
 another namespace neither grants nor revokes anything.
 
+ConfigMaps only count in namespaces that carry the same label. Namespaces are
+cluster-scoped, so a principal with write access inside a namespace cannot
+turn that namespace into a tenant; a cluster administrator opts it in.
+
 The provider keeps the labeled ConfigMaps in memory with LIST + WATCH, so key
-additions and revocations apply as soon as the API server reports them.
+additions and revocations apply as soon as the API server reports them. The
+labeled namespaces are re-listed before every watch stream, so removing the
+namespace label revokes its keys within one watch timeout.
 """
 
 from __future__ import annotations
@@ -65,9 +71,13 @@ def hash_api_key(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 
-def _build_lookup(config_maps: Dict[_ConfigMapKey, Dict[str, str]]) -> Dict[_LookupKey, TenantEntry]:
+def _build_lookup(
+    config_maps: Dict[_ConfigMapKey, Dict[str, str]], enabled_namespaces: Set[str]
+) -> Dict[_LookupKey, TenantEntry]:
     digests_by_namespace: Dict[str, Set[str]] = {}
     for (namespace, name), data in config_maps.items():
+        if namespace not in enabled_namespaces:
+            continue
         for data_key, value in data.items():
             digest = (value or "").strip()
             if not _SHA256_HEX.match(digest):
@@ -112,6 +122,7 @@ class ConfigMapTenantProvider:
         self._resync_period_seconds = resync_period_seconds
         self._lock = threading.Lock()
         self._config_maps: Dict[_ConfigMapKey, Dict[str, str]] = {}
+        self._enabled_namespaces: Set[str] = set()
         self._lookup: Dict[_LookupKey, TenantEntry] = {}
         self._resource_version: Optional[str] = None
         self._needs_list = True
@@ -195,6 +206,7 @@ class ConfigMapTenantProvider:
         ):
             self._list()
             return False
+        self._refresh_namespaces()
         self._watch_once()
         return True
 
@@ -202,8 +214,26 @@ class ConfigMapTenantProvider:
         self._stop.wait(backoff)
         return min(backoff * 2, _MAX_BACKOFF_SECONDS)
 
+    def _list_enabled_namespaces(self) -> Set[str]:
+        assert self._core_v1_api is not None
+        result = self._core_v1_api.list_namespace(
+            label_selector=TENANT_KEYS_LABEL_SELECTOR,
+            _request_timeout=(_WATCH_CONNECT_TIMEOUT_SECONDS, _LIST_READ_TIMEOUT_SECONDS),
+        )
+        return {ns.metadata.name for ns in result.items or [] if ns.metadata and ns.metadata.name}
+
+    def _refresh_namespaces(self) -> None:
+        enabled = self._list_enabled_namespaces()
+        with self._lock:
+            if enabled == self._enabled_namespaces:
+                return
+            self._enabled_namespaces = enabled
+            changed_entries = self._rebuild_locked()
+        self._notify(changed_entries)
+
     def _list(self) -> None:
         assert self._core_v1_api is not None
+        enabled = self._list_enabled_namespaces()
         result = self._core_v1_api.list_config_map_for_all_namespaces(
             label_selector=TENANT_KEYS_LABEL_SELECTOR,
             # Without this a half-open connection hangs startup or the watcher.
@@ -217,6 +247,7 @@ class ConfigMapTenantProvider:
 
         now = time.monotonic()
         with self._lock:
+            self._enabled_namespaces = enabled
             self._config_maps = config_maps
             self._resource_version = result.metadata.resource_version if result.metadata else None
             self._last_list_at = now
@@ -262,6 +293,10 @@ class ConfigMapTenantProvider:
             return
         key, data = parsed
         resource_version = obj.metadata.resource_version if obj.metadata else None
+        if event_type in ("ADDED", "MODIFIED") and key[0] not in self._enabled_namespaces:
+            # Onboarding usually labels the namespace just before adding keys;
+            # pick that up now instead of at the next watch stream.
+            self._refresh_namespaces()
 
         with self._lock:
             if event_type == "DELETED":
@@ -280,7 +315,7 @@ class ConfigMapTenantProvider:
         """Swap the lookup while the caller holds the lock; return entries if tenants changed."""
         # Swapping in the same critical section as the state update keeps a
         # concurrent lookup from authenticating a key the event just revoked.
-        lookup = _build_lookup(self._config_maps)
+        lookup = _build_lookup(self._config_maps, self._enabled_namespaces)
         entries = _unique_entries(lookup)
         changed = entries != _unique_entries(self._lookup)
         self._lookup = lookup

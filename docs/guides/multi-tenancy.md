@@ -142,7 +142,7 @@ The HTTP provider resolves tenants per API key and cannot enumerate all tenants 
 
 ### ConfigMap Provider
 
-For platforms that already provision each tenant namespace through a deploy pipeline. The pipeline drops a labeled ConfigMap holding API key digests into the tenant namespace; no shared file or resolver service is needed.
+For platforms that already provision each tenant namespace through a deploy pipeline. A cluster administrator labels the tenant namespace, and the pipeline drops a labeled ConfigMap holding API key digests into it; no shared file or resolver service is needed.
 
 ```toml
 [tenants]
@@ -151,6 +151,13 @@ max_stale_seconds = 300.0
 ```
 
 ```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-alpha
+  labels:
+    opensandbox.io/tenant-keys: "true"   # opts the namespace in; set by a cluster administrator
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -171,6 +178,7 @@ printf %s "$API_KEY" | sha256sum | cut -d' ' -f1
 
 Rules:
 - The ConfigMap's namespace is the tenant namespace and the tenant name.
+- Only namespaces labeled `opensandbox.io/tenant-keys=true` are tenants. ConfigMaps in other namespaces are ignored. Removing the namespace label revokes its keys at the next watch stream (within `min(60, max_stale_seconds / 2)` seconds).
 - One tenant per namespace. Every labeled ConfigMap in a namespace belongs to the same tenant, so the shared-namespace mode (several tenants in one namespace, separated by the `opensandbox.io/tenant` label) is not available with this provider. Use the file or HTTP provider for that layout.
 - The namespace prefix selects the tenant: a key is checked only against digests in the namespace named before the first `.`. A key without a prefix is rejected.
 - Values must be lowercase SHA-256 hex digests; other values are skipped with a warning. Only digests are stored, so ConfigMap read access never reveals a usable key.
@@ -178,14 +186,14 @@ Rules:
 - A namespace may hold several values (or several labeled ConfigMaps) for key rotation.
 - The server lists labeled ConfigMaps across all namespaces once, then watches them; changes apply as soon as the API server reports them. It re-lists every 300 seconds as a safety resync and after a watch error (retrying with backoff up to 10 seconds). If the API server has not confirmed the view for longer than `max_stale_seconds`, requests fail with 503 instead of using outdated keys. `max_stale_seconds` must be at least 2 for this provider (startup error otherwise). If the first list at startup fails, the server exits.
 - Startup namespace validation runs as with the file provider.
-- RBAC: the default Helm ClusterRole already grants `list`/`watch` on `configmaps` cluster-wide; Secrets access is not required.
+- RBAC: the default Helm ClusterRole already grants `list`/`watch` on `configmaps` and `list` on `namespaces` cluster-wide; Secrets access is not required.
 
 ::: warning Sandbox placement
 Sandboxes are created in the namespace that holds the ConfigMap. If that namespace also runs application workloads, harden it before registering keys: by default, sandboxes can reach same-namespace pods by IP and can mount same-namespace PVCs by name. Disable token automount on the namespace's default ServiceAccount and grant it no RoleBindings, add NetworkPolicies between sandbox and application pods, and see [Network Security](/guides/network-security) for cluster-network isolation.
 :::
 
 ::: warning Trust model
-Anyone who can create a labeled ConfigMap in namespace X can register a key for tenant X. That principal already controls namespace X, so this does not cross tenant boundaries. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace. Restrict creation of labeled ConfigMaps with an admission policy if only your provisioning pipeline should register keys.
+A tenant key authenticates more than the tenant's own namespace: some routes, such as `/pools`, act on shared resources. Only a principal that can label Namespaces (a cluster-scoped permission) can make a namespace a tenant, so write access inside a namespace is not enough to obtain a key. Once namespace X is labeled, anyone who can create a labeled ConfigMap in X can register keys for tenant X; restrict that with an admission policy if only your provisioning pipeline should register keys. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace.
 :::
 
 ## Namespace Setup
