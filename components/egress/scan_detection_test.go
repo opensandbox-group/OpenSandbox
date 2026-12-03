@@ -33,7 +33,9 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
 	"github.com/alibaba/opensandbox/egress/pkg/scandetection"
+	inttelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,6 +163,7 @@ func TestScanControlDNSUsesSnapshotsAndMarkedSockets(t *testing.T) {
 	require.NoError(t, err)
 	dnsServer := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		queries.Add(1)
+		assert.Equal(t, "notify.invalid.", q.Question[0].Name)
 		reply := new(dns.Msg)
 		reply.SetReply(q)
 		if q.Question[0].Qtype == dns.TypeA {
@@ -179,7 +182,8 @@ func TestScanControlDNSUsesSnapshotsAndMarkedSockets(t *testing.T) {
 	dir := t.TempDir()
 	hosts := filepath.Join(dir, "hosts")
 	resolv := filepath.Join(dir, "resolv.conf")
-	require.NoError(t, os.WriteFile(resolv, []byte("nameserver 127.0.0.1\n"), 0600))
+	require.NoError(t, os.WriteFile(resolv, []byte("nameserver 127.0.0.1\nsearch test.invalid\noptions ndots:5\n"), 0600))
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://notify.invalid.:"+port)
 	for _, pinned := range []bool{true, false} {
 		content := ""
 		if pinned {
@@ -188,7 +192,7 @@ func TestScanControlDNSUsesSnapshotsAndMarkedSockets(t *testing.T) {
 		require.NoError(t, os.WriteFile(hosts, []byte(content), 0600))
 		var socketCalls atomic.Int32
 		control := func(string, string, syscall.RawConn) error { socketCalls.Add(1); return nil }
-		dial, err := scanControlDNS("http://notify.invalid:"+port, hosts, resolv, control)
+		dial, err := scanControlDNS(inttelemetry.MetricsDialEndpoint(), hosts, resolv, control)
 		require.NoError(t, err)
 		_, err = dial(context.Background(), "tcp", "notify.invalid:1")
 		require.Error(t, err, "the endpoint port is pinned as well as its hostname")
@@ -238,7 +242,7 @@ func TestScanControlDNSDoesNotReplaceDefaultResolver(t *testing.T) {
 	net.DefaultResolver = sentinel
 	defer func() { net.DefaultResolver = original }()
 	t.Setenv(constants.EnvDNSUpstream, "127.0.0.53:53")
-	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://collector.invalid:4318")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://[fe80::1%25eth0]:4318")
 	t.Setenv("OTEL_SDK_DISABLED", "")
 	t.Setenv("OTEL_METRICS_EXPORTER", "")
 	s := &scanRuntime{cfg: scanConfiguration{webhook: "https://notify.invalid:443"}}

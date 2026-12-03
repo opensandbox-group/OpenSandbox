@@ -459,6 +459,25 @@ func otlpEndpointFromEnv() string {
 	return firstEndpoint(os.Getenv(envOTLPMetricsEndpoint), os.Getenv(envOTLPEndpoint))
 }
 
+// MetricsDialEndpoint retains the exporter's transport hostname, including its
+// DNS root or IPv6 zone. The ordinary sidecar only uses node IP fallback.
+func MetricsDialEndpoint() string {
+	if raw := otlpEndpointFromEnv(); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			return ""
+		}
+		if u.Port() == "" && otlpMetricsProtocol() == otlpGRPCProtocol {
+			u.Host = net.JoinHostPort(u.Hostname(), "443")
+		}
+		return u.String()
+	}
+	if host, port, ok := OTLPEndpointNodeFallbackHostPort(); ok {
+		return (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, port)}).String()
+	}
+	return ""
+}
+
 func resolveNodeIP() (string, bool) {
 	if ip := strings.TrimSpace(os.Getenv(envHostIP)); ip != "" && net.ParseIP(ip) != nil {
 		return ip, true

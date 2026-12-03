@@ -403,18 +403,11 @@ func (s *scanRuntime) configureDNS() error {
 		}
 	}
 	if !inttelemetry.MetricsDisabled() {
-		host, port, ok := inttelemetry.OTLPEndpointHostPort()
-		if !ok && !inttelemetry.OTLPEndpointEnvSet() {
-			host, port, ok = inttelemetry.OTLPEndpointNodeFallbackHostPort()
-		}
-		if ok {
-			s.telemetryDial, err = scanControlDNS("http://"+net.JoinHostPort(host, port), hosts, resolv, telemetryControl)
-			if err != nil {
-				return err
-			}
+		if endpoint := inttelemetry.MetricsDialEndpoint(); endpoint != "" {
+			s.telemetryDial, err = scanControlDNS(endpoint, hosts, resolv, telemetryControl)
 		}
 	}
-	return nil
+	return err
 }
 
 func (s *scanRuntime) telemetryDialer() func(context.Context, string, string) (net.Conn, error) {
