@@ -14,6 +14,7 @@
 
 """Renew-intent JSON parsing tests."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -47,7 +48,7 @@ def test_parse_matches_ingress_intent_shape():
     ],
 )
 def test_parse_accepts_short_fractional_seconds(observed_at, microsecond):
-    intent = parse_renew_intent_json(f'{{"sandbox_id":"abc","observed_at":"{observed_at}"}}')
+    intent = parse_renew_intent_json(json.dumps({"sandbox_id": "abc", "observed_at": observed_at}))
     assert intent is not None
     assert intent.observed_at.microsecond == microsecond
 
