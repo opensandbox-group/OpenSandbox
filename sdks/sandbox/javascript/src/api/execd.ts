@@ -855,9 +855,9 @@ export interface paths {
         };
         /**
          * Get system metrics
-         * @description Retrieves current system resource metrics including CPU usage percentage,
-         *     CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-         *     of system resource utilization at the time of request.
+         * @description Returns the latest collected snapshot of system resource metrics, including
+         *     CPU usage percentage, CPU core count, total memory, and used memory. The
+         *     timestamp records when the snapshot was collected.
          */
         get: operations["getMetrics"];
         put?: never;

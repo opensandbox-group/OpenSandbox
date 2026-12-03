@@ -16,27 +16,37 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/resources"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
+var errMetricsUnavailable = errors.New("resource snapshot unavailable")
+
 type MetricController struct {
 	*basicController
+	revision     *binding.Snapshot
+	readSnapshot func() (resources.Snapshot, bool)
 }
 
-func NewMetricController(ctx *gin.Context) *MetricController {
-	return &MetricController{basicController: newBasicController(ctx)}
+func NewMetricController(ctx *gin.Context, revision *binding.Snapshot) *MetricController {
+	return &MetricController{
+		basicController: newBasicController(ctx),
+		revision:        revision,
+		readSnapshot:    resources.Latest,
+	}
 }
 
 func (c *MetricController) GetMetrics() {
-	metrics, err := c.readMetrics()
+	metrics, err := c.readMetrics(c.revision)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -52,63 +62,65 @@ func (c *MetricController) GetMetrics() {
 func (c *MetricController) WatchMetrics() {
 	c.setupSSEResponse()
 
-	// readMetrics samples CPU usage over a second, so an update is due one
-	// second after the previous one started, not one second after it ended;
-	// the wait only matters when a read returned early, such as a failure
-	// before the sample.
-	next := time.Now()
+	ctx := c.ctx.Request.Context()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-c.ctx.Request.Context().Done():
+		case <-ctx.Done():
 			return
-		case <-time.After(time.Until(next)):
-			// The timer is usually due already, so it can win the select
-			// against a disconnect; check for one before sampling again.
-			if c.ctx.Request.Context().Err() != nil {
+		case <-ticker.C:
+			revision := binding.CurrentSnapshot()
+			metrics, err := c.readMetrics(revision)
+			if ctx.Err() != nil {
 				return
 			}
-			next = time.Now().Add(time.Second)
-			func() {
-				if flusher, ok := c.ctx.Writer.(http.Flusher); ok {
-					defer flusher.Flush()
-				}
-				metrics, err := c.readMetrics()
-				if err != nil {
-					msg, _ := json.Marshal(map[string]string{ //nolint:errchkjson
-						"error": err.Error(),
-					})
-					_, err = c.ctx.Writer.Write(append(msg, '\n'))
-					if err != nil {
-						log.Error("metrics: write %s: %v", string(msg), err)
-					}
-				} else {
-					msg, _ := json.Marshal(metrics) //nolint:errchkjson
-					_, err = c.ctx.Writer.Write(append(msg, '\n'))
-					if err != nil {
-						log.Error("metrics: write %s: %v", string(msg), err)
-					}
-				}
-			}()
+			if err == errMetricsUnavailable || revision != binding.CurrentSnapshot() || !c.canWatchBinding(revision) {
+				continue
+			}
+			var frame any = metrics
+			if err != nil {
+				frame = map[string]string{"error": err.Error()}
+			}
+			msg, _ := json.Marshal(frame) //nolint:errchkjson
+			if _, err := c.ctx.Writer.Write(append(msg, '\n')); err != nil {
+				log.Error("metrics: write %s: %v", string(msg), err)
+				return
+			}
+			if flusher, ok := c.ctx.Writer.(http.Flusher); ok {
+				flusher.Flush()
+			}
 		}
 	}
 }
 
-func (c *MetricController) readMetrics() (*model.Metrics, error) {
-	metric := model.NewMetrics()
-
-	metric.CpuCount = resources.CPUCount()
-	cpuPercent, err := resources.CPUPercent(time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get CPU percent: %w", err)
+func (c *MetricController) canWatchBinding(revision *binding.Snapshot) bool {
+	if c.revision == revision {
+		return true
 	}
-	metric.CpuUsedPct = cpuPercent
+	// A renewal can keep the stream when sandbox identity and credentials
+	// are unchanged. A stream authorized for another allocation stays idle.
+	initial, current := c.revision.Binding(), revision.Binding()
+	return initial != nil && current != nil && initial.SandboxID == current.SandboxID &&
+		initial.HasAccessToken == current.HasAccessToken && initial.AccessTokenHash == current.AccessTokenHash
+}
 
-	memStats, err := resources.MemoryStats()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get memory info: %w", err)
+func (c *MetricController) readMetrics(revision *binding.Snapshot) (*model.Metrics, error) {
+	sample, ok := c.readSnapshot()
+	if !ok || revision != binding.CurrentSnapshot() {
+		return nil, errMetricsUnavailable
 	}
-	metric.MemTotalMiB = float64(memStats.TotalBytes) / 1024 / 1024
-	metric.MemUsedMiB = float64(memStats.UsedBytes) / 1024 / 1024
-
-	return metric, nil
+	if sample.CPUErr != nil {
+		return nil, fmt.Errorf("failed to get CPU percent: %w", sample.CPUErr)
+	}
+	if sample.MemoryErr != nil {
+		return nil, fmt.Errorf("failed to get memory info: %w", sample.MemoryErr)
+	}
+	return &model.Metrics{
+		CpuCount:    sample.CPUCount,
+		CpuUsedPct:  sample.CPUPercent,
+		MemTotalMiB: float64(sample.Memory.TotalBytes) / 1024 / 1024,
+		MemUsedMiB:  float64(sample.Memory.UsedBytes) / 1024 / 1024,
+		Timestamp:   sample.Timestamp.UnixMilli(),
+	}, nil
 }

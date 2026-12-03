@@ -173,6 +173,8 @@ To authenticate `POST /internal/init` itself once a token is configured, enable 
 
 Execd exposes local CPU and memory metrics as a snapshot and as a live stream, and exports OpenTelemetry metrics when the platform configures an endpoint — attributed to your sandbox ID and allocation. See [telemetry](/guides/telemetry#execd) for the metric list and how export is configured.
 
+One background sampler collects CPU and memory metrics for `GET /metrics`, `GET /metrics/watch`, and OpenTelemetry. `GET /metrics` returns the latest snapshot for the current allocation without waiting for a new sample. The `timestamp` records when the sample was collected. The watch stream sends updates every second and can repeat a snapshot and its timestamp while a sample is in progress.
+
 Command-related operational records add only the top-level JSON field `command_id`, equal to the runtime-generated ID in the SSE `init` event and command status, output, and interrupt endpoints. Query this field to correlate existing records. No public wire field or header is added. Noncommand records are unchanged.
 
 Existing formatted messages, levels, event counts, ordering, and sampling remain unchanged, including the ID already present in the init message. Received commands remain INFO; start and wait failures remain ERROR. Successful verbose SSE writes, including completion, remain INFO; successful stdout/stderr and keepalive writes remain quiet. Correlation is assigned before output workers start, including Unix output before init, without emitting init or committing headers earlier.

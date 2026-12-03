@@ -36,6 +36,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/resources"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/telemetry"
 	"github.com/alibaba/opensandbox/execd/pkg/web"
@@ -117,6 +118,13 @@ func run() int {
 		log.Error("qos.cgroup: %v", err)
 		return 1
 	}
+	sampleCtx, stopSampling := context.WithCancel(context.Background())
+	samplingDone := resources.StartSampler(sampleCtx)
+	stopAndWaitForSampling := func() {
+		stopSampling()
+		<-samplingDone
+	}
+	defer stopAndWaitForSampling()
 	if (isoCfg.QoS.Enabled || isoCfg.QoS.Cgroup.Enabled) && !flag.InitMode {
 		log.Warn("qos: init mode is off (EXECD_INIT unset); the bootstrap ENTRYPOINT is outside QoS coverage")
 	}
@@ -155,7 +163,10 @@ func run() int {
 		initStartupCtx, stopInitStartupSignals = signal.NotifyContext(
 			context.Background(), os.Interrupt, syscall.SIGTERM,
 		)
-		startInitEntrypoint = runtime.PrepareInitMode()
+		startInitEntrypoint = runtime.PrepareInitMode(func(code int) {
+			stopAndWaitForSampling()
+			os.Exit(code)
+		})
 		defer stopInitStartupSignals()
 	}
 
