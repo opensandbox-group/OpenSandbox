@@ -1181,14 +1181,18 @@ func ensureWorkerTemplate(
 		return res, fmt.Errorf("list server templates: %w", err)
 	}
 
-	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage); id != "" {
+	wantDiskGiB := prof.Stack.Template.DiskGiB
+	if wantDiskGiB <= 0 {
+		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+	}
+	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); id != "" {
 		log.Info("reusing existing Succeeded template from server catalog",
-			"templateId", id, "image", prof.Stack.Template.BaseImage)
+			"templateId", id, "image", prof.Stack.Template.BaseImage, "diskGiB", wantDiskGiB)
 		res.TemplateID, res.Action = id, "reused"
 		return res, nil
 	}
 
-	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage); pendingID != "" {
+	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); pendingID != "" {
 		log.Info("found in-progress OverlayBD template in server catalog; waiting for completion instead of creating duplicate",
 			"templateId", pendingID, "image", prof.Stack.Template.BaseImage)
 		if info, waitErr := waitForServerTemplate(ctx, lc, pendingID, pollInterval, log); waitErr == nil {
@@ -1310,6 +1314,6 @@ func waitForServerTemplate(ctx context.Context, lc *opensandbox.LifecycleClient,
 	return ready, err
 }
 
-func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
-	return suite.PickBestSucceededTemplate(items, preferredImage)
+func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
+	return suite.PickBestSucceededTemplate(items, preferredImage, wantDiskGiB)
 }

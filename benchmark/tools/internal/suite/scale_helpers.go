@@ -232,8 +232,13 @@ func (c *scaleClient) probeURL(ctx context.Context, targetURL string, headers ma
 // runCommand executes a shell command against execd and returns combined stdout.
 // Non-zero exit codes from execution_complete or error events always return an error.
 func (c *scaleClient) runCommand(ctx context.Context, endpointURL string, headers map[string]string, command string) (string, error) {
+	// Streaming execd commands (such as multi-GiB dirty upper writes) can exceed
+	// the short unary HTTP Client.Timeout; rely on ctx cancellation instead.
+	streamHTTP := &http.Client{
+		Transport: c.http.Transport,
+	}
 	opts := []opensandbox.Option{
-		opensandbox.WithHTTPClient(c.http),
+		opensandbox.WithHTTPClient(streamHTTP),
 	}
 	if len(headers) > 0 {
 		opts = append(opts, opensandbox.WithHeaders(headers))
