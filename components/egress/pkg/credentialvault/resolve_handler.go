@@ -744,17 +744,19 @@ func buildResolveTarget(document resolveEndpointRequest) (ResolveDestination, Re
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	return ResolveDestination{
+	destination := ResolveDestination{
 		Scheme:    scheme,
 		Authority: host + ":" + strconv.Itoa(port),
 		SNI:       sni,
-	}, ResolveRequestFrame{
+	}
+	frame := ResolveRequestFrame{
 		Method:     method,
 		Host:       host,
 		Path:       path,
 		Headers:    headers,
 		BodySHA256: document.Request.BodySHA256,
-	}, nil
+	}
+	return destination, frame, nil
 }
 
 // resolveRequestError is a fixed-vocabulary request-shape failure.
