@@ -27,12 +27,12 @@ func TestProcessStreamEvent_ExecdResultShape(t *testing.T) {
 		{
 			name: "text key",
 			data: `{"type":"result","results":{"text":"2"},"timestamp":1}`,
-			want: map[string]string{"text/plain": "2"},
+			want: map[string]string{"text": "2", "text/plain": "2"},
 		},
 		{
 			name: "non-string MIME value",
 			data: `{"type":"result","results":{"text":"x","application/json":{"a":1}},"timestamp":2}`,
-			want: map[string]string{"text/plain": "x", "application/json": `{"a":1}`},
+			want: map[string]string{"text": "x", "text/plain": "x", "application/json": `{"a":1}`},
 		},
 		{
 			name: "text/plain wins over text",

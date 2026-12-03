@@ -163,21 +163,22 @@ type sseEvent struct {
 
 // decodeResults converts a result event's MIME map into ExecutionResult.Results.
 // String values are unquoted and other JSON values keep their encoded form.
-// execd sends Jupyter's "text/plain" output under "text", so that key is
-// stored as "text/plain" to keep Results keyed by MIME type, unless the event
-// already carries a "text/plain" value.
+// execd sends Jupyter's "text/plain" output under "text"; it is also stored as
+// "text/plain" so Text() and MIME-keyed lookups work, unless the event already
+// carries a "text/plain" value. The "text" entry itself is kept as sent.
 func decodeResults(raw map[string]json.RawMessage) map[string]string {
-	_, hasPlain := raw["text/plain"]
-	results := make(map[string]string, len(raw))
+	results := make(map[string]string, len(raw)+1)
 	for key, value := range raw {
 		var text string
 		if err := json.Unmarshal(value, &text); err != nil {
 			text = string(value)
 		}
-		if key == "text" && !hasPlain {
-			key = "text/plain"
-		}
 		results[key] = text
+	}
+	if text, ok := results["text"]; ok {
+		if _, hasPlain := results["text/plain"]; !hasPlain {
+			results["text/plain"] = text
+		}
 	}
 	return results
 }
