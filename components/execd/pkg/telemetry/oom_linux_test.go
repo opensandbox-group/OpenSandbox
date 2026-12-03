@@ -188,6 +188,45 @@ func TestGuestRootOOMWatchDiffsEachSubtree(t *testing.T) {
 	requireDescendantKills(t, reader, 2)
 }
 
+func TestCgroupV2OOMWatchReportsKillAcrossBindingRetry(t *testing.T) {
+	scope := registerOOMScope(t)
+	localEvents := filepath.Join(scope.BaseDir, "memory.events.local")
+	writeOOMEvents(t, scope.BaseDir, "oom_kill 0\n")
+	require.NoError(t, os.WriteFile(localEvents, []byte("oom_kill 0\n"), 0o644))
+	newBinding := func() *binding.RuntimeBinding {
+		return &binding.RuntimeBinding{
+			SandboxID: "same", Generation: 1, TelemetryAttrs: map[string]string{"tenant": "same"},
+		}
+	}
+	previous := binding.Apply(newBinding())
+	t.Cleanup(func() { binding.Apply(previous) })
+	reader, logFile := captureOOMOutputs(t)
+	state := startGuestRootOOMWatch(t)
+
+	writeOOMEvents(t, scope.BaseDir, "oom_kill 1\n")
+	state.tick(t.Context())
+	require.Empty(t, oomDetections(t, logFile))
+
+	binding.ApplyPreservingTelemetry(newBinding())
+	state.readCounters = func(path string) (map[string]int64, error) {
+		if path == localEvents {
+			binding.ApplyPreservingTelemetry(newBinding())
+		}
+		return readOOMCounters(path)
+	}
+	state.tick(t.Context())
+	state.readCounters = readOOMCounters
+	state.tick(t.Context())
+
+	detections := oomDetections(t, logFile)
+	require.Len(t, detections, 1)
+	require.Contains(t, detections[0], "detected 1 OOM kill(s) (local=0, descendant=1")
+	point := requireDescendantKills(t, reader, 1)
+	require.Subset(t, point.Attributes.ToSlice(), []attribute.KeyValue{
+		attribute.String("sandbox_id", "same"), attribute.Int64("generation", 1), attribute.String("tenant", "same"),
+	})
+}
+
 func TestGuestRootOOMWatchDropsPendingKillOnRebind(t *testing.T) {
 	scope := registerOOMScope(t)
 	writeOOMEvents(t, scope.WorkloadDir, "oom_kill 5\n")

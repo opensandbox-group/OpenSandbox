@@ -90,7 +90,7 @@ type oomWatchState struct {
 
 	prev         oomSample
 	prevChildren map[string]int64
-	prevBinding  *binding.Snapshot
+	prevRevision uint64
 	havePrev     bool
 
 	pendingExited []oomExited
@@ -135,22 +135,22 @@ func watchOOMSource(ctx context.Context, source *oomSource, interval time.Durati
 
 // seed takes the initial baseline without waiting for the first tick.
 func (s *oomWatchState) seed() {
-	active := s.currentBinding()
+	revision := s.currentBinding().TelemetryRevision()
 	children := s.source.childKillCounts()
 	prev, err := s.source.sample(s.readCounters)
 	if err != nil {
 		log.Warn("oom: sampling cgroup %s failed at startup: %v", s.source.cgroupPath, err)
 		return
 	}
-	if s.currentBinding() == active {
-		s.prev, s.prevChildren, s.prevBinding, s.havePrev = prev, children, active, true
+	if s.currentBinding().TelemetryRevision() == revision {
+		s.prev, s.prevChildren, s.prevRevision, s.havePrev = prev, children, revision, true
 	}
 }
 
 // tick runs one polling step. skip is true when the step must not proceed to
 // detection (read failure or binding handoff).
 func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
-	active := s.currentBinding()
+	revision := s.currentBinding().TelemetryRevision()
 	cur, err := s.source.sample(s.readCounters)
 	if err != nil {
 		// Report once: repeated failures (e.g. cgroupfs gone during
@@ -173,11 +173,12 @@ func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
 
 	// A sample spanning a handoff can miss old kills in subtrees already
 	// read. Only a complete sample taken under one binding can be a baseline.
-	if s.currentBinding() != active {
+	active := s.currentBinding()
+	if active.TelemetryRevision() != revision {
 		s.dropInterval()
 		return true
 	}
-	rebound := s.havePrev && s.prevBinding != active
+	rebound := s.havePrev && s.prevRevision != revision
 	if rebound {
 		s.dropInterval()
 	}
@@ -190,7 +191,7 @@ func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
 	} else {
 		s.pendingExited = nil
 	}
-	s.prev, s.prevChildren, s.prevBinding, s.havePrev = cur, curChildren, active, true
+	s.prev, s.prevChildren, s.prevRevision, s.havePrev = cur, curChildren, revision, true
 	return rebound
 }
 
