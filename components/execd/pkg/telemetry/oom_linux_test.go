@@ -27,6 +27,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -40,7 +41,7 @@ func TestCgroupV2SourceGuestRoot(t *testing.T) {
 
 	source, err := newCgroupV2Source()
 	require.NoError(t, err)
-	sample, err := source.sample()
+	sample, err := source.sample(readOOMCounters)
 	require.NoError(t, err)
 	delta := diffOOMSample(oomSample{}, sample)
 	require.EqualValues(t, 1, delta.total)
@@ -55,7 +56,7 @@ func TestCgroupV2SourcePrefersBaseEvents(t *testing.T) {
 
 	source, err := newCgroupV2Source()
 	require.NoError(t, err)
-	sample, err := source.sample()
+	sample, err := source.sample(readOOMCounters)
 	require.NoError(t, err)
 	delta := diffOOMSample(oomSample{}, sample)
 	require.EqualValues(t, 5, delta.total)
@@ -216,11 +217,138 @@ func TestGuestRootOOMWatchDropsPendingKillOnRebind(t *testing.T) {
 	require.Equal(t, "after", id.AsString())
 }
 
+func TestGuestRootOOMWatchRebindDuringSample(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rollback bool
+	}{
+		{name: "handoff"},
+		{name: "rollback", rollback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := registerOOMScope(t)
+			writeOOMEvents(t, scope.SystemDir, "oom_kill 0\n")
+			writeOOMEvents(t, scope.WorkloadDir, "oom_kill 0\n")
+			before := &binding.RuntimeBinding{SandboxID: "before", Generation: 1}
+			after := &binding.RuntimeBinding{SandboxID: "after", Generation: 2}
+			previous := binding.Apply(before)
+			t.Cleanup(func() { binding.Apply(previous) })
+			reader, logFile := captureOOMOutputs(t)
+			state := startGuestRootOOMWatch(t)
+
+			var killedDir string
+			reads := 0
+			state.readCounters = func(path string) (map[string]int64, error) {
+				counters, err := readOOMCounters(path)
+				require.NoError(t, err)
+				reads++
+				if reads == 1 {
+					killedDir = filepath.Dir(path)
+					writeOOMEvents(t, killedDir, "oom_kill 2\n")
+					binding.Apply(after)
+					if tc.rollback {
+						binding.Apply(before)
+					}
+				}
+				return counters, nil
+			}
+
+			state.tick(t.Context())
+			require.Equal(t, 2, reads)
+			state.readCounters = readOOMCounters
+			state.tick(t.Context())
+			state.tick(t.Context())
+			state.tick(t.Context())
+			require.Empty(t, oomDetections(t, logFile))
+			require.NotContains(t, collectMetrics(t, reader), "execd.system.oom.kills")
+
+			writeOOMEvents(t, killedDir, "oom_kill 3\n")
+			state.tick(t.Context())
+			state.tick(t.Context())
+			state.tick(t.Context())
+
+			detections := oomDetections(t, logFile)
+			require.Len(t, detections, 1)
+			require.Contains(t, detections[0], "events=[oom_kill=1], kill_cgroups="+filepath.Base(killedDir)+")")
+			point := requireDescendantKills(t, reader, 1)
+			want := after
+			if tc.rollback {
+				want = before
+			}
+			require.Subset(t, point.Attributes.ToSlice(), []attribute.KeyValue{
+				attribute.String("sandbox_id", want.SandboxID),
+				attribute.Int64("generation", int64(want.Generation)),
+			})
+		})
+	}
+}
+
+func TestGuestRootOOMWatchRebindBeforeEmission(t *testing.T) {
+	scope := registerOOMScope(t)
+	writeOOMEvents(t, scope.WorkloadDir, "oom_kill 0\n")
+	previous := binding.Apply(&binding.RuntimeBinding{
+		SandboxID: "before", Generation: 1, TelemetryAttrs: map[string]string{"tenant": "old"},
+	})
+	t.Cleanup(func() { binding.Apply(previous) })
+	reader, logFile := captureOOMOutputs(t)
+	state := startGuestRootOOMWatch(t)
+
+	writeOOMEvents(t, scope.WorkloadDir, "oom_kill 2\n")
+	state.tick(t.Context())
+
+	loads := 0
+	state.currentBinding = func() *binding.Snapshot {
+		snapshot := binding.CurrentSnapshot()
+		loads++
+		if loads == 2 {
+			// The watcher has loaded the final snapshot but has yet to emit.
+			binding.Apply(&binding.RuntimeBinding{
+				SandboxID: "after", Generation: 2, TelemetryAttrs: map[string]string{"tenant": "new"},
+			})
+		}
+		return snapshot
+	}
+	state.tick(t.Context())
+	require.GreaterOrEqual(t, loads, 2)
+	state.currentBinding = binding.CurrentSnapshot
+
+	before := requireDescendantKills(t, reader, 2)
+	require.Subset(t, before.Attributes.ToSlice(), []attribute.KeyValue{
+		attribute.String("sandbox_id", "before"), attribute.Int64("generation", 1), attribute.String("tenant", "old"),
+	})
+
+	writeOOMEvents(t, scope.WorkloadDir, "oom_kill 5\n")
+	state.tick(t.Context())
+	writeOOMEvents(t, scope.WorkloadDir, "oom_kill 6\n")
+	state.tick(t.Context())
+	state.tick(t.Context())
+	state.tick(t.Context())
+
+	detections := oomDetections(t, logFile)
+	require.Len(t, detections, 2)
+	require.Contains(t, detections[0], "events=[oom_kill=2], kill_cgroups=opensandbox-workload)")
+	require.Contains(t, detections[1], "events=[oom_kill=1], kill_cgroups=opensandbox-workload)")
+
+	points := oomKillPoints(t, reader)
+	require.Len(t, points, 2)
+	for _, point := range points {
+		if point.Attributes.Equals(&before.Attributes) {
+			require.EqualValues(t, 2, point.Value)
+			continue
+		}
+		require.EqualValues(t, 1, point.Value)
+		require.Subset(t, point.Attributes.ToSlice(), []attribute.KeyValue{
+			attribute.String("sandbox_id", "after"), attribute.Int64("generation", 2),
+			attribute.String("tenant", "new"), attribute.String("level", "descendant"),
+		})
+	}
+}
+
 func startGuestRootOOMWatch(t *testing.T) *oomWatchState {
 	t.Helper()
 	source, err := newOOMSource()
 	require.NoError(t, err)
-	state := &oomWatchState{source: source, tracker: newProcTracker()}
+	state := newOOMWatchState(source)
 	state.seed()
 	return state
 }
@@ -250,16 +378,22 @@ func oomDetections(t *testing.T, logFile string) []string {
 
 func requireDescendantKills(t *testing.T, reader *sdkmetric.ManualReader, count int64) metricdata.DataPoint[int64] {
 	t.Helper()
-	metric := collectMetrics(t, reader)["execd.system.oom.kills"]
-	sum, ok := metric.Data.(metricdata.Sum[int64])
-	require.True(t, ok, "expected execd.system.oom.kills")
-	require.Len(t, sum.DataPoints, 1)
-	point := sum.DataPoints[0]
+	points := oomKillPoints(t, reader)
+	require.Len(t, points, 1)
+	point := points[0]
 	level, ok := point.Attributes.Value("level")
 	require.True(t, ok)
 	require.Equal(t, "descendant", level.AsString())
 	require.Equal(t, count, point.Value)
 	return point
+}
+
+func oomKillPoints(t *testing.T, reader *sdkmetric.ManualReader) []metricdata.DataPoint[int64] {
+	t.Helper()
+	metric := collectMetrics(t, reader)["execd.system.oom.kills"]
+	sum, ok := metric.Data.(metricdata.Sum[int64])
+	require.True(t, ok, "expected execd.system.oom.kills")
+	return sum.DataPoints
 }
 
 func registerOOMScope(t *testing.T) cgroupfs.SandboxV2Scope {

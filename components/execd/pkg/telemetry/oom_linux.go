@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
@@ -82,12 +83,14 @@ func runOOMWatch(ctx context.Context) {
 
 // oomWatchState carries one watcher's polling state across ticks.
 type oomWatchState struct {
-	source  *oomSource
-	tracker *procTracker
+	source         *oomSource
+	tracker        *procTracker
+	readCounters   func(string) (map[string]int64, error)
+	currentBinding func() *binding.Snapshot
 
 	prev         oomSample
 	prevChildren map[string]int64
-	prevFp       string
+	prevBinding  *binding.Snapshot
 	havePrev     bool
 
 	pendingExited []oomExited
@@ -98,6 +101,15 @@ type oomWatchState struct {
 	readErrReported bool
 }
 
+func newOOMWatchState(source *oomSource) *oomWatchState {
+	return &oomWatchState{
+		source:         source,
+		tracker:        newProcTracker(),
+		readCounters:   readOOMCounters,
+		currentBinding: binding.CurrentSnapshot,
+	}
+}
+
 // watchOOMSource polls the sandbox cgroup OOM counters until ctx is done.
 // The baseline is seeded synchronously so kills during the first interval
 // are reported instead of being swallowed.
@@ -105,7 +117,7 @@ func watchOOMSource(ctx context.Context, source *oomSource, interval time.Durati
 	log.Info("oom: watching for OOM kills (source=%s, cgroup=%s, interval=%s)",
 		source.mode, source.cgroupPath, interval)
 
-	state := &oomWatchState{source: source, tracker: newProcTracker()}
+	state := newOOMWatchState(source)
 	state.seed()
 
 	ticker := time.NewTicker(interval)
@@ -123,20 +135,23 @@ func watchOOMSource(ctx context.Context, source *oomSource, interval time.Durati
 
 // seed takes the initial baseline without waiting for the first tick.
 func (s *oomWatchState) seed() {
-	s.prevChildren = s.source.childKillCounts()
-	s.prevFp = bindingFingerprint()
-	prev, err := s.source.sample()
+	active := s.currentBinding()
+	children := s.source.childKillCounts()
+	prev, err := s.source.sample(s.readCounters)
 	if err != nil {
 		log.Warn("oom: sampling cgroup %s failed at startup: %v", s.source.cgroupPath, err)
 		return
 	}
-	s.prev, s.havePrev = prev, true
+	if s.currentBinding() == active {
+		s.prev, s.prevChildren, s.prevBinding, s.havePrev = prev, children, active, true
+	}
 }
 
 // tick runs one polling step. skip is true when the step must not proceed to
 // detection (read failure or binding handoff).
 func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
-	cur, err := s.source.sample()
+	active := s.currentBinding()
+	cur, err := s.source.sample(s.readCounters)
 	if err != nil {
 		// Report once: repeated failures (e.g. cgroupfs gone during
 		// teardown) would otherwise spam the log every interval.
@@ -156,43 +171,43 @@ func (s *oomWatchState) tick(ctx context.Context) (skip bool) {
 	}
 	curChildren := s.source.childKillCounts()
 
-	if s.handleRebind(cur, curChildren) {
+	// A sample spanning a handoff can miss old kills in subtrees already
+	// read. Only a complete sample taken under one binding can be a baseline.
+	if s.currentBinding() != active {
+		s.dropInterval()
 		return true
 	}
-	s.emitHeld(ctx, curChildren)
+	rebound := s.havePrev && s.prevBinding != active
+	if rebound {
+		s.dropInterval()
+	}
+	s.emitHeld(ctx, curChildren, active.Binding())
 
 	if s.havePrev {
 		if delta := diffOOMSample(s.prev, cur); delta.total > 0 {
 			s.holdDetection(delta, s.prev, cur)
 		}
+	} else {
+		s.pendingExited = nil
 	}
-	s.prev, s.prevChildren, s.havePrev = cur, curChildren, true
-	return false
+	s.prev, s.prevChildren, s.prevBinding, s.havePrev = cur, curChildren, active, true
+	return rebound
 }
 
-// handleRebind drops the in-flight interval when the RuntimeBinding changed:
-// a /internal/init handoff switches the attribution to the new sandbox while
-// the cgroup counters stay continuous, so exporting the old sandbox's kills
-// under the new identity must be avoided.
-func (s *oomWatchState) handleRebind(cur oomSample, curChildren map[string]int64) bool {
-	fp := bindingFingerprint()
-	if fp == s.prevFp {
-		return false
-	}
+func (s *oomWatchState) dropInterval() {
 	if s.havePrev {
 		log.Info("oom: binding handoff detected, dropping the in-flight interval")
 	}
 	s.hold, s.holdPrev, s.holdCur, s.pendingExited = nil, oomSample{}, oomSample{}, nil
-	s.prev, s.prevChildren, s.prevFp, s.havePrev = cur, curChildren, fp, true
-	return true
+	s.havePrev = false
 }
 
 // emitHeld reports a detection held since the previous tick.
-func (s *oomWatchState) emitHeld(ctx context.Context, curChildren map[string]int64) {
+func (s *oomWatchState) emitHeld(ctx context.Context, curChildren map[string]int64, b *binding.RuntimeBinding) {
 	if !s.havePrev || s.hold == nil {
 		return
 	}
-	emitOOMKill(ctx, s.source.eventSource(),
+	emitOOMKill(ctx, b, s.source.eventSource(),
 		s.source.killContext(s.holdPrev, s.holdCur, s.prevChildren, curChildren),
 		*s.hold, limitExited(s.pendingExited, int(s.hold.total)),
 		s.tracker.bootTime, time.Now().Unix())
@@ -361,7 +376,7 @@ func (s *oomSource) eventSource() oomEventSource {
 	return oomEventSource{Mode: s.mode, CgroupPath: s.cgroupPath}
 }
 
-func (s *oomSource) sample() (oomSample, error) {
+func (s *oomSource) sample(readCounters func(string) (map[string]int64, error)) (oomSample, error) {
 	if len(s.subtreeEvents) > 0 {
 		// Each file covers a disjoint subtree. Only a complete sample can
 		// advance the baseline, and there are no local counters at the root.
@@ -370,7 +385,7 @@ func (s *oomSource) sample() (oomSample, error) {
 			subtreeCounters: make(map[string]map[string]int64, len(s.subtreeEvents)),
 		}
 		for name, path := range s.subtreeEvents {
-			counters, err := readOOMCounters(path)
+			counters, err := readCounters(path)
 			if err != nil {
 				return oomSample{}, err
 			}
@@ -378,13 +393,13 @@ func (s *oomSource) sample() (oomSample, error) {
 		}
 		return sample, nil
 	}
-	counters, err := readOOMCounters(s.eventsPath)
+	counters, err := readCounters(s.eventsPath)
 	if err != nil {
 		return oomSample{}, err
 	}
 	sample := oomSample{counters: counters}
 	if s.localPath != "" {
-		local, err := readOOMCounters(s.localPath)
+		local, err := readCounters(s.localPath)
 		if err != nil {
 			return oomSample{}, err
 		}
