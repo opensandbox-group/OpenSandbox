@@ -27,7 +27,7 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
 | `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
 | `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash) |
-| `rootfs-only-restore` | RootfsOnly snapshot create/fork across source stall, warm/cold cache, fan-out, cross-node, and resource overrides |
+| `rootfs-only-restore` | RootfsOnly snapshot create/fork across multi-GiB dirty uppers (`16 / 256 / 1024 / 4096 MiB` on a `20 GiB` sparse rootfs template), continuous external `execd` `/ping` + `/command` health/downtime probing (`source_health`), warm/cold cache, fan-out, cross-node, and resource overrides |
 | `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
 | `high-density-soak` | Multi-node active sandbox capacity, memory oversubscription ratios, Firecracker PSS/RSS, and OOM behavior |
 | `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |

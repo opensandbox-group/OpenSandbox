@@ -63,6 +63,7 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 				"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
 				"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
 				"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+				"template_disk_gib":    prof.Stack.Template.DiskGiB,
 				"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
 				"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
 			},
