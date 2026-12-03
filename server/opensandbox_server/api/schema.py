@@ -246,6 +246,13 @@ class NetworkPolicy(BaseModel):
         default=None,
         description="Default action when no egress rule matches (allow | deny). If omitted, sidecar defaults to deny.",
     )
+    dns_mode: Optional[Literal["forward", "closed"]] = Field(
+        default=None,
+        description=(
+            "Optional DNS handling mode. closed requires defaultAction=deny and "
+            "dns+nft with transparent MITM; omitted/forward retains existing behavior."
+        ),
+    )
     egress: list[NetworkRule] = Field(
         default_factory=list,
         description="Ordered egress rules. Empty/omitted yields allow-all at startup.",
@@ -256,6 +263,12 @@ class NetworkPolicy(BaseModel):
         populate_by_name=True,
         extra="forbid",
     )
+
+    @model_validator(mode="after")
+    def validate_closed_dns_default(self) -> "NetworkPolicy":
+        if self.dns_mode == "closed" and (self.default_action or "deny").strip().lower() != "deny":
+            raise ValueError("networkPolicy.dnsMode=closed requires defaultAction=deny.")
+        return self
 
 
 class CredentialProxyConfig(BaseModel):

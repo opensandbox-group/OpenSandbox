@@ -153,6 +153,9 @@ func main() {
 	allowIPs := allowIps()
 	mode := parseMode()
 	log.Infof("enforcement mode: %s", mode)
+	if err := validateClosedDNSPolicy(initialRules, mode); err != nil {
+		log.Fatalf("invalid closed DNS policy: %v", err)
+	}
 
 	// upstreamSpec was already validated at startup; it scopes the infra nft
 	// exception and lets DNS exempt the proxy hostname from sandbox policy

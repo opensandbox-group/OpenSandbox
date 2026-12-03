@@ -326,6 +326,9 @@ class SandboxModelConverter:
         from opensandbox.api.lifecycle.models.network_policy_default_action import (
             NetworkPolicyDefaultAction,
         )
+        from opensandbox.api.lifecycle.models.network_policy_dns_mode import (
+            NetworkPolicyDnsMode,
+        )
         from opensandbox.api.lifecycle.models.network_rule import (
             NetworkRule as ApiNetworkRule,
         )
@@ -362,6 +365,11 @@ class SandboxModelConverter:
 
         return ApiNetworkPolicy(
             default_action=api_default_action,
+            dns_mode=(
+                NetworkPolicyDnsMode(network_policy.dns_mode)
+                if network_policy.dns_mode
+                else UNSET
+            ),
             egress=api_egress,
         )
 
@@ -499,6 +507,13 @@ class SandboxModelConverter:
                 getattr(api_policy.default_action, "value", api_policy.default_action),
             )
 
+        dns_mode: Literal["forward", "closed"] | None = None
+        if not isinstance(api_policy.dns_mode, Unset):
+            dns_mode = cast(
+                Literal["forward", "closed"],
+                getattr(api_policy.dns_mode, "value", api_policy.dns_mode),
+            )
+
         egress: list[NetworkRule] | None = None
         if not isinstance(api_policy.egress, Unset):
             egress = [
@@ -518,6 +533,7 @@ class SandboxModelConverter:
         return NetworkPolicy.model_validate(
             {
                 "defaultAction": default_action,
+                "dnsMode": dns_mode,
                 "egress": egress,
             }
         )

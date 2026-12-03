@@ -37,6 +37,12 @@ internal static class NetworkPolicyCodec
             policy.DefaultAction = ParseNetworkRuleAction(defaultAction.GetString());
         }
 
+        if (element.TryGetProperty("dnsMode", out var dnsMode) &&
+            dnsMode.ValueKind == JsonValueKind.String)
+        {
+            policy.DnsMode = dnsMode.GetString();
+        }
+
         if (element.TryGetProperty("egress", out var egress) &&
             egress.ValueKind == JsonValueKind.Array)
         {

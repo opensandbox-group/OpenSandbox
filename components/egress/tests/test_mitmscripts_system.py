@@ -161,6 +161,8 @@ def _load_system_module() -> Any:
     ):
         spec.loader.exec_module(module)
     module.requestheaders = _drive_async_hook(module.requestheaders)
+    module.async_tls_clienthello = module.tls_clienthello
+    module.tls_clienthello = _drive_async_hook(module.tls_clienthello)
     return module
 
 

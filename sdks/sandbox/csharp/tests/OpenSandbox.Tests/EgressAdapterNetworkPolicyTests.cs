@@ -30,6 +30,16 @@ namespace OpenSandbox.Tests;
 /// </summary>
 public class EgressAdapterNetworkPolicyTests
 {
+    [Fact]
+    public void ClosedDnsMode_RoundTripsThroughPolicyJson()
+    {
+        var policy = new NetworkPolicy { DnsMode = "closed" };
+        var json = JsonSerializer.Serialize(policy);
+        Assert.Contains("\"dnsMode\":\"closed\"", json);
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal("closed", NetworkPolicyCodec.ParsePolicy(document.RootElement).DnsMode);
+    }
+
     private const string OkResponse = """{ "status": "ok" }""";
 
     private const string OkPolicyWithPortOnlyRule = """

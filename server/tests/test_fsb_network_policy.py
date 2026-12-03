@@ -19,6 +19,16 @@ from opensandbox_server.services.fast_sandbox.network_policy import (
 )
 
 
+def test_closed_dns_is_rejected_before_fast_sandbox_policy_loses_the_mode():
+    with pytest.raises(HTTPException, match="Fast Sandbox"):
+        normalized_policy(NetworkPolicy(dnsMode="closed"))
+    legacy = {"dnsMode": "closed", "defaultAction": "deny", "egress": []}
+    with pytest.raises(HTTPException, match="Fast Sandbox"):
+        merge_policy_rules(legacy, [])
+    with pytest.raises(HTTPException, match="Fast Sandbox"):
+        delete_policy_rules(legacy, [])
+
+
 @pytest.mark.parametrize("target", [None, "", "  "])
 def test_normalized_policy_preserves_wire_shape_and_port_order(target):
     policy = NetworkPolicy(

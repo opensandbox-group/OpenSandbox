@@ -32,7 +32,7 @@ func StartActiveSocketServer(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, socketPath, socketGID)
+	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, nil, socketPath, socketGID)
 }
 
 // StartActiveSocketServerRequestAware passes the request to active-vault
@@ -43,18 +43,20 @@ func StartActiveSocketServer(
 func StartActiveSocketServerRequestAware(
 	activeHandler func(http.ResponseWriter, *http.Request),
 	resolveHandler http.Handler,
+	closedDNSHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(activeHandler, resolveHandler, socketPath, socketGID)
+	return startActiveSocketServer(activeHandler, resolveHandler, closedDNSHandler, socketPath, socketGID)
 }
 
 func startActiveSocketServer(
 	activeHandler func(http.ResponseWriter, *http.Request),
 	resolveHandler http.Handler,
+	closedDNSHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
@@ -121,6 +123,18 @@ func startActiveSocketServer(
 			return
 		}
 		resolveHandler.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("/dns/_resolve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if closedDNSHandler == nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		closedDNSHandler.ServeHTTP(w, r)
 	})
 
 	srv := &http.Server{Handler: mux}

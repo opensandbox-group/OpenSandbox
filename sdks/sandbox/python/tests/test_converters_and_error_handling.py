@@ -747,6 +747,25 @@ def test_sandbox_model_converter_serializes_port_scoped_rules() -> None:
     assert roundtripped.egress[2].ports == [25]
 
 
+def test_closed_dns_mode_roundtrips_through_lifecycle_policy() -> None:
+    from opensandbox.api.lifecycle.models.network_policy import (
+        NetworkPolicy as ApiNetworkPolicy,
+    )
+
+    domain_policy = NetworkPolicy(
+        defaultAction="deny",
+        dnsMode="closed",
+        egress=[NetworkRule(action="allow", target="*.example.com")],
+    )
+    api_policy = SandboxModelConverter.to_api_network_policy(domain_policy)
+    wire_policy = api_policy.to_dict()
+    assert wire_policy["dnsMode"] == "closed"
+    restored = SandboxModelConverter.to_sandbox_network_policy(
+        ApiNetworkPolicy.from_dict(wire_policy)
+    )
+    assert restored.dns_mode == "closed"
+
+
 def test_network_rule_requires_target_or_ports() -> None:
     with pytest.raises(ValidationError):
         NetworkRule(action="allow")

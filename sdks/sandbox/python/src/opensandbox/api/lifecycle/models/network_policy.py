@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 
 from ..models.network_policy_default_action import NetworkPolicyDefaultAction
+from ..models.network_policy_dns_mode import NetworkPolicyDnsMode
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -40,16 +41,30 @@ class NetworkPolicy:
         Attributes:
             default_action (NetworkPolicyDefaultAction | Unset): Default action when no egress rule matches. Defaults to
                 "deny".
+            dns_mode (NetworkPolicyDnsMode | Unset): Optional; omitted or forward keeps existing DNS behavior. closed
+                requires defaultAction: deny, dns+nft enforcement and transparent
+                MITM in the sidecar profile. It answers wildcard-allowed A/AAAA
+                locally with synthetic addresses and refuses other query types;
+                exact-name allows still resolve upstream. The transparent proxy
+                rechecks the same name policy before resolving and connecting.
+                This prevents guest-chosen wildcard labels from leaving through
+                the DNS proxy. DNS tunneled over an allowed connection remains
+                outside this guarantee.
             egress (list[NetworkRule] | Unset): List of egress rules evaluated in order.
     """
 
     default_action: NetworkPolicyDefaultAction | Unset = UNSET
+    dns_mode: NetworkPolicyDnsMode | Unset = UNSET
     egress: list[NetworkRule] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         default_action: str | Unset = UNSET
         if not isinstance(self.default_action, Unset):
             default_action = self.default_action.value
+
+        dns_mode: str | Unset = UNSET
+        if not isinstance(self.dns_mode, Unset):
+            dns_mode = self.dns_mode.value
 
         egress: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.egress, Unset):
@@ -63,6 +78,8 @@ class NetworkPolicy:
         field_dict.update({})
         if default_action is not UNSET:
             field_dict["defaultAction"] = default_action
+        if dns_mode is not UNSET:
+            field_dict["dnsMode"] = dns_mode
         if egress is not UNSET:
             field_dict["egress"] = egress
 
@@ -80,6 +97,13 @@ class NetworkPolicy:
         else:
             default_action = NetworkPolicyDefaultAction(_default_action)
 
+        _dns_mode = d.pop("dnsMode", UNSET)
+        dns_mode: NetworkPolicyDnsMode | Unset
+        if isinstance(_dns_mode, Unset):
+            dns_mode = UNSET
+        else:
+            dns_mode = NetworkPolicyDnsMode(_dns_mode)
+
         _egress = d.pop("egress", UNSET)
         egress: list[NetworkRule] | Unset = UNSET
         if _egress is not UNSET:
@@ -91,6 +115,7 @@ class NetworkPolicy:
 
         network_policy = cls(
             default_action=default_action,
+            dns_mode=dns_mode,
             egress=egress,
         )
 

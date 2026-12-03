@@ -90,6 +90,8 @@ DEFAULT_CREDENTIAL_PROXY_SOCKET = "/run/opensandbox/credential-proxy/active.sock
 ACTIVE_VAULT_PATH = "/credential-vault/_active"
 ACTIVE_VAULT_SUBJECT_HEADER = "X-OpenSandbox-Subject"
 CREDENTIAL_RESOLVE_PATH = "/credential-vault/_resolve"
+CLOSED_DNS_RESOLVE_PATH = "/dns/_resolve"
+CLOSED_DNS_ADDRESSES = frozenset({"198.18.0.1", "2001:db8::1"})
 # Mirrors the Go resolver timeout env (seconds, 1..120, default 2); the fixed
 # margin lets the egress deliver its own timeout classification first.
 CREDENTIAL_RESOLVER_TIMEOUT_ENV = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"
@@ -447,7 +449,7 @@ def tls_failed_server(data: TlsData) -> None:
         ctx.log.warn("credential proxy: upstream-tls-failure " + json.dumps(record))
 
 
-def tls_clienthello(data: ClientHelloData) -> None:
+async def tls_clienthello(data: ClientHelloData) -> None:
     """Decide TLS interception for this ClientHello.
 
     Live credential-bound mode (OSEP-0023 experimental sidecar): classify
@@ -473,6 +475,23 @@ def tls_clienthello(data: ClientHelloData) -> None:
     MITM remains possible and the escape hatch keeps working. TCP-layer
     enforcement (deny/allow rules) still applies.
     """
+    context = getattr(data, "context", None)
+    server = getattr(context, "server", None)
+    address = getattr(server, "address", None)
+    if _closed_dns_destination(address):
+        host = _closed_dns_host(data.client_hello.sni)
+        try:
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host or "", address[1])
+            if resolved is not None:
+                if host is None:
+                    _deny_closed_dns_handshake(data)
+                    return
+                server.address = (resolved, address[1])
+                data.context.client._opensandbox_closed_dns_tls_host = host
+        except Exception:  # noqa: BLE001 - any lookup failure must stop the handshake
+            _deny_closed_dns_handshake(data)
+            return
+
     subject = _subject_admission_runtime()
     if subject is not None:
         try:
@@ -1926,7 +1945,7 @@ def _connection_sni(flow: http.HTTPFlow) -> str | None:
 _H1_AUTHORITY_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f,@/\\?#%]")
 
 
-def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
+def _parse_h1_authority(value: Any, default_port: int = 443) -> tuple[str, int] | None:
     """Parse one Host/absolute-target authority into (normalized host, port).
 
     Strict HTTP/1 identity semantics for the live credential-bound mode: no
@@ -1942,7 +1961,7 @@ def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
     if value.count(":") > 1:
         return None
     host, separator, port_text = value.partition(":")
-    port = 443
+    port = default_port
     if separator:
         if (
             not port_text
@@ -1962,6 +1981,100 @@ def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
     ):
         return None
     return host, port
+
+
+def _closed_dns_destination(address: Any) -> bool:
+    try:
+        return str(ipaddress.ip_address(address[0])) in CLOSED_DNS_ADDRESSES
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _closed_dns_host(value: Any) -> str | None:
+    if type(value) is not str or not value.isascii():
+        return None
+    host = value.lower().removesuffix(".")
+    if _active_vault_host_is_ip(host) or not _active_vault_host_is_fqdn(host):
+        return None
+    return host
+
+
+def _deny_closed_dns_handshake(data: ClientHelloData) -> None:
+    import credential_bound
+
+    credential_bound.terminate_handshake(data.context.client)
+    ctx.log.warn("closed DNS: TLS handshake denied before upstream connection")
+
+
+def _resolve_closed_dns_host(host: str, port: int) -> str | None:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid closed DNS port")
+    socket_path = (
+        os.environ.get(CREDENTIAL_PROXY_SOCKET_ENV, "").strip()
+        or DEFAULT_CREDENTIAL_PROXY_SOCKET
+    )
+    connection = UnixSocketHTTPConnection(socket_path, timeout=5.5)
+    try:
+        connection.request(
+            "POST", CLOSED_DNS_RESOLVE_PATH,
+            body=json.dumps({"host": host, "port": port}).encode("ascii"),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        payload = response.read(513)
+        if response.status != 200 or len(payload) > 512:
+            raise ValueError("closed DNS resolution denied")
+        result = json.loads(payload.decode("utf-8"))
+        if result == {"mode": "forward"}:
+            return None
+        address = result["address"]
+        if type(address) is not str:
+            raise ValueError("invalid closed DNS resolution")
+        if address != host:
+            parsed = ipaddress.ip_address(address)
+            if str(parsed) in CLOSED_DNS_ADDRESSES:
+                raise ValueError("synthetic DNS address returned upstream")
+        return address
+    finally:
+        connection.close()
+
+
+def _closed_dns_request_host(flow: http.HTTPFlow) -> str | None:
+    request = flow.request
+    if (request.method or "").upper() == "CONNECT":
+        return None
+    try:
+        port = int(request.port)
+        hosts = request.headers.get_all("host")
+        if not isinstance(hosts, (list, tuple)) or len(hosts) > 1:
+            return None
+        raw_authority = getattr(request.data, "authority", None)
+        if isinstance(raw_authority, bytes):
+            authority = raw_authority.decode("ascii")
+        elif raw_authority is None:
+            authority = ""
+        else:
+            authority = raw_authority
+        version = (request.http_version or "").upper()
+        if version in ("HTTP/1.0", "HTTP/1.1"):
+            if len(hosts) != 1:
+                return None
+            parsed = _parse_h1_authority(hosts[0], port)
+            if authority and _parse_h1_authority(authority, port) != parsed:
+                return None
+        elif version in ("HTTP/2", "HTTP/2.0"):
+            if not authority:
+                return None
+            parsed = _parse_h1_authority(authority, port)
+            if hosts and _parse_h1_authority(hosts[0], port) != parsed:
+                return None
+        else:
+            return None
+        if parsed is None or parsed[1] != port:
+            return None
+        return parsed[0]
+    except (AttributeError, TypeError, ValueError, UnicodeDecodeError):
+        return None
 
 
 def _live_h1_authority(flow: http.HTTPFlow) -> str | None:
@@ -2207,6 +2320,39 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
     continues: exchange bindings defer resolve I/O to the single await
     below; static bindings stay inline and never suspend.
     """
+    client = getattr(flow, "client_conn", None)
+    tls_host = getattr(client, "_opensandbox_closed_dns_tls_host", None)
+    server = getattr(flow, "server_conn", None)
+    address = getattr(server, "address", None)
+    # In mitmproxy 11 requestheaders may run before server_conn.address is
+    # assigned. The request's transport host still holds the intercepted IP.
+    request_data = getattr(flow.request, "data", None)
+    synthetic = _closed_dns_destination(address) or _closed_dns_destination(
+        (getattr(request_data, "host", None), getattr(flow.request, "port", None))
+    )
+    if tls_host or synthetic or getattr(client, "_opensandbox_closed_dns_http", False):
+        host = _closed_dns_request_host(flow)
+        if tls_host and host != tls_host:
+            _reject_request(flow, b"closed DNS host mismatch")
+            return
+        try:
+            resolved = await asyncio.to_thread(_resolve_closed_dns_host, host or "", int(flow.request.port))
+            if resolved is not None:
+                if host is None:
+                    _reject_request(flow, b"closed DNS host mismatch")
+                    return
+                if not getattr(server, "connected", False):
+                    server.address = (resolved, int(flow.request.port))
+                # mitmproxy selects/reuses an upstream connection using request.host.
+                # A connected Server cannot have its address changed, and its old
+                # address must not become the destination of this request.
+                flow.request.data.host = resolved
+                if synthetic and not tls_host:
+                    client._opensandbox_closed_dns_http = True
+        except Exception:  # noqa: BLE001 - no direct dial after a failed check
+            _reject_request(flow, b"closed DNS host denied")
+            return
+
     subject = _subject_admission_runtime()
     if subject is not None:
         flow.metadata[FLOW_SUBJECT_REQUEST_KEY] = True

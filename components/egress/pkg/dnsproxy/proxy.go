@@ -31,6 +31,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -44,6 +45,10 @@ const (
 	sandboxHostLocalDomain = "sandbox.host.local"
 	envHostIP              = "HOST_IP"
 	sandboxHostLocalTTL    = 300
+	closedDNSAnswerTTL     = 5
+	closedDNSIPv4          = "198.18.0.1"
+	closedDNSIPv6          = "2001:db8::1"
+	closedDNSProbeTimeout  = 750 * time.Millisecond
 )
 
 type Proxy struct {
@@ -243,6 +248,12 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
 		return
 	}
+	currentPolicy := p.currentPolicy()
+	closedMode := currentPolicy != nil && currentPolicy.DNSMode == policy.DNSModeClosed
+	if closedMode && !closedDNSQuestionSupported(r) {
+		p.refuseClosedDNS(w, r)
+		return
+	}
 	q := r.Question[0]
 	domain := q.Name
 	host := normalizeDNSHost(domain)
@@ -256,7 +267,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
-		})
+		}, closedMode)
 		return
 	}
 
@@ -286,7 +297,22 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			notifyResolved = p.onResolved
 		}
 	}
-	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
+	if policyToEval != nil && policyToEval.DNSMode == policy.DNSModeClosed {
+		closedMode = true
+		if !closedDNSQuestionSupported(r) {
+			p.refuseClosedDNS(w, r)
+			return
+		}
+	}
+	action, wildcard := policy.ActionAllow, false
+	if policyToEval != nil {
+		if policyToEval.DNSMode == policy.DNSModeClosed {
+			action, wildcard = policyToEval.DomainDecision(domain)
+		} else {
+			action = policyToEval.Evaluate(domain)
+		}
+	}
+	if action == policy.ActionDeny {
 		telemetry.RecordDNSDenied()
 		p.publishBlocked(domain)
 		deniedDNSLogger(cmp.Or(host, domain), telemetry.DNSReplyStageDeny).Warnf("[dns] denied by policy (remote=%s question=%q)",
@@ -296,15 +322,51 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
 		return
 	}
+	if policyToEval != nil && policyToEval.DNSMode == policy.DNSModeClosed {
+		if wildcard {
+			resp := closedDNSReply(r)
+			logOutboundDNS(cmp.Or(host, domain), resp, true, telemetry.DNSReplyStageAnswer, "")
+			p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
+			return
+		}
+	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved, closedMode)
+}
+
+func closedDNSQuestionSupported(r *dns.Msg) bool {
+	if len(r.Question) != 1 {
+		return false
+	}
+	q := r.Question[0]
+	return q.Qclass == dns.ClassINET && (q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA)
+}
+
+func (p *Proxy) refuseClosedDNS(w dns.ResponseWriter, r *dns.Msg) {
+	resp := new(dns.Msg)
+	resp.SetRcode(r, dns.RcodeRefused)
+	p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
+}
+
+func closedDNSReply(r *dns.Msg) *dns.Msg {
+	resp := new(dns.Msg)
+	resp.SetReply(r)
+	resp.Authoritative = true
+	q := r.Question[0]
+	header := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: closedDNSAnswerTTL}
+	if q.Qtype == dns.TypeA {
+		resp.Answer = []dns.RR{&dns.A{Hdr: header, A: net.ParseIP(closedDNSIPv4)}}
+	} else {
+		resp.Answer = []dns.RR{&dns.AAAA{Hdr: header, AAAA: net.ParseIP(closedDNSIPv6)}}
+	}
+	return resp
 }
 
 // forwardAndReply resolves r (locally for sandbox.host.local, otherwise upstream)
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error, closedMode bool) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -314,7 +376,15 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		start := time.Now()
 		var failure string
 		var err error
-		resp, failure, err = p.forward(r, upstreamNetwork(w))
+		query := r
+		if closedMode {
+			// Only the approved exact name may leave the proxy. Never pass a
+			// guest-supplied second question, RR, or EDNS option upstream.
+			query = new(dns.Msg)
+			query.SetQuestion(dns.Fqdn(host), r.Question[0].Qtype)
+			query.Id = r.Id
+		}
+		resp, failure, err = p.forward(query, upstreamNetwork(w))
 		elapsed := time.Since(start).Seconds()
 		if err != nil {
 			telemetry.RecordDNSForward(elapsed)
@@ -326,6 +396,9 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 			return
 		}
 		telemetry.RecordDNSForward(elapsed)
+		if closedMode {
+			resp.Question = append([]dns.Question(nil), r.Question...)
+		}
 	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
 		// The resolver succeeded: do not classify grant installation as an
@@ -614,6 +687,100 @@ func (p *Proxy) ResolveInfra(ctx context.Context, domain string) ([]nftables.Res
 		return nil, err4
 	}
 	return nil, err6
+}
+
+// ResolveClosedDomain checks the same effective policy used by serveDNS before
+// resolving a synthetic-address connection. The caller is the private MITM socket.
+func (p *Proxy) ResolveClosedDomain(ctx context.Context, host string, port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid closed DNS port")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	host = normalizeDNSHost(host)
+	if _, err := hostselector.ParseCanonical(host); err != nil {
+		return "", fmt.Errorf("invalid closed DNS host")
+	}
+	allowed := func() bool {
+		pol := p.currentPolicy()
+		return pol != nil && pol.DNSMode == policy.DNSModeClosed && pol.Evaluate(host) == policy.ActionAllow
+	}
+	if !allowed() {
+		return "", fmt.Errorf("closed DNS policy denied host")
+	}
+	// A chained CONNECT gateway owns destination resolution. Keep the checked
+	// hostname as the CONNECT authority so its TLS identity is preserved.
+	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" {
+		return host, nil
+	}
+	ips, err := p.ResolveInfra(ctx, host)
+	if err != nil {
+		return "", err
+	}
+	if !allowed() || len(ips) == 0 {
+		return "", fmt.Errorf("closed DNS host unavailable or no longer allowed")
+	}
+	// The proxy's re-originated connection and reachability probes traverse
+	// the nft output chain. Grant the checked DNS candidates before probing.
+	if p.onResolved == nil {
+		return "", fmt.Errorf("closed DNS address installer unavailable")
+	}
+	if err := p.onResolved(host, ips); err != nil {
+		return "", fmt.Errorf("install closed DNS address: %w", err)
+	}
+	address, err := probeClosedDNSAddresses(ctx, ips, port)
+	if err != nil {
+		return "", err
+	}
+	if !allowed() {
+		return "", fmt.Errorf("closed DNS policy denied host after probe")
+	}
+	return address, nil
+}
+
+func probeClosedDNSAddresses(ctx context.Context, ips []nftables.ResolvedIP, port int) (string, error) {
+	var ipv4, ipv6 []nftables.ResolvedIP
+	for _, ip := range ips {
+		if ip.Addr.Is4() {
+			ipv4 = append(ipv4, ip)
+		} else if ip.Addr.Is6() {
+			ipv6 = append(ipv6, ip)
+		}
+	}
+	// Alternate families so several dead A records cannot consume the whole
+	// request budget before a reachable AAAA record is tried.
+	ordered := make([]nftables.ResolvedIP, 0, len(ipv4)+len(ipv6))
+	for i := 0; i < max(len(ipv4), len(ipv6)); i++ {
+		if i < len(ipv4) {
+			ordered = append(ordered, ipv4[i])
+		}
+		if i < len(ipv6) {
+			ordered = append(ordered, ipv6[i])
+		}
+	}
+	dialer := &net.Dialer{}
+	service := strconv.Itoa(port)
+	for i, ip := range ordered {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		probeTimeout := closedDNSProbeTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			probeTimeout = min(probeTimeout, remaining/time.Duration(len(ordered)-i))
+		}
+		if probeTimeout <= 0 {
+			return "", fmt.Errorf("closed DNS probe budget exhausted")
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		connection, err := dialer.DialContext(probeCtx, "tcp", net.JoinHostPort(ip.Addr.String(), service))
+		cancel()
+		if err == nil {
+			_ = connection.Close()
+			return ip.Addr.String(), nil
+		}
+	}
+	return "", fmt.Errorf("no reachable closed DNS address")
 }
 
 func (p *Proxy) forwardContext(ctx context.Context, r *dns.Msg, network string) (*dns.Msg, string, error) {

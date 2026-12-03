@@ -51,6 +51,7 @@ func patchMergedPolicy(base *policy.NetworkPolicy, patchRules []policy.EgressRul
 	merged := mergeEgressRules(baseCopy.Egress, patchRules)
 	rawMerged, err := json.Marshal(policy.NetworkPolicy{
 		DefaultAction: baseCopy.DefaultAction,
+		DNSMode:       baseCopy.DNSMode,
 		Egress:        merged,
 	})
 	if err != nil {

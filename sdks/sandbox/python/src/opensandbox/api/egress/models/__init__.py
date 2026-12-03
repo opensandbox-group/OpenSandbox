@@ -39,6 +39,7 @@ from .credential_vault_state import CredentialVaultState
 from .custom_header_entry import CustomHeaderEntry
 from .network_policy import NetworkPolicy
 from .network_policy_default_action import NetworkPolicyDefaultAction
+from .network_policy_dns_mode import NetworkPolicyDnsMode
 from .network_rule import NetworkRule
 from .network_rule_action import NetworkRuleAction
 from .policy_status_response import PolicyStatusResponse
@@ -67,6 +68,7 @@ __all__ = (
     "CustomHeaderEntry",
     "NetworkPolicy",
     "NetworkPolicyDefaultAction",
+    "NetworkPolicyDnsMode",
     "NetworkRule",
     "NetworkRuleAction",
     "PolicyStatusResponse",
