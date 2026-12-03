@@ -25,6 +25,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from kubernetes.client import ApiException, CustomObjectsApi, V1APIResource, V1APIResourceList
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 from unittest.mock import Mock, patch
 
 from opensandbox_server.api import templates as templates_api
@@ -615,6 +616,115 @@ def test_create_rolls_back_row_on_crd_conflict(service, crs, repo):
         with pytest.raises(Exception) as excinfo:
             service.create_template(_create_request())
     assert excinfo.value.status_code == 409
+    assert repo.get("tpl-dup", "ns-1") is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), ApiException(status=0), ApiException(status=408), ApiException(status=504)],
+    ids=["read-timeout", "transport", "408", "504"],
+)
+def test_template_create_recovers_accepted_build_after_lost_response(client, service, crs, failure):
+    k8s = service._kubernetes()
+    create = k8s.get_custom_objects_api().create_namespaced_custom_object
+    store = create.side_effect
+
+    def store_then_fail(**kwargs):
+        store(**kwargs)
+        raise failure
+
+    create.side_effect = store_then_fail
+    with patch.object(k8s, "get_custom_object", wraps=k8s.get_custom_object) as lookup:
+        response = client.post(
+            "/v1/templates", json=_create_request().model_dump(by_alias=True, exclude_none=True)
+        )
+
+    assert response.status_code == 201
+    template_id = response.json()["templateId"]
+    create.assert_called_once()
+    lookup.assert_called_once_with(
+        "sandbox.fast.io",
+        "v1alpha2",
+        "ns-1",
+        "sandboxtemplates",
+        template_id,
+        use_cache=False,
+    )
+    assert crs.created[0]["metadata"]["name"] == template_id
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+    crs.set_status("ns-1", template_id, {"phase": "Succeeded"})
+    _converge(service, crs, "ns-1", template_id)
+    assert client.get(f"/v1/templates/{template_id}").json()["status"]["phase"] == "Succeeded"
+
+
+def test_template_create_does_not_adopt_foreign_build_after_timeout(service, crs):
+    crs.crs[("ns-1", "tpl-dup")] = {
+        "metadata": {"name": "tpl-dup", "namespace": "ns-1"},
+        "spec": {"indexKey": "different-build"},
+    }
+    api = service._kubernetes().get_custom_objects_api()
+    api.create_namespaced_custom_object.side_effect = TimeoutError()
+    with patch(
+        "opensandbox_server.services.templates.template_service.uuid.uuid4", return_value="dup"
+    ):
+        with pytest.raises(HTTPException) as error:
+            service.create_template(_create_request())
+    assert error.value.status_code == 409
+    assert service.list_templates() == ([], 0)
+    assert ("ns-1", "tpl-dup") in crs.crs
+
+
+@pytest.mark.parametrize("lookup_status", [404, 503])
+def test_template_create_retains_id_when_confirmation_is_inconclusive(service, crs, lookup_status):
+    api = service._kubernetes().get_custom_objects_api()
+    store = api.create_namespaced_custom_object.side_effect
+    api.create_namespaced_custom_object.side_effect = TimeoutError("response lost")
+    api.get_namespaced_custom_object.side_effect = ApiException(status=lookup_status)
+
+    with pytest.raises(HTTPException) as error:
+        service.create_template(_create_request())
+
+    assert error.value.status_code == 503
+    submitted = api.create_namespaced_custom_object.call_args.kwargs
+    template_id = submitted["body"]["metadata"]["name"]
+    assert template_id in error.value.detail["message"]
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+    assert "ns-1" in service._watched_namespaces
+
+    service._on_template_event("ns-1")(
+        "MODIFIED",
+        {
+            "metadata": {"name": template_id},
+            "spec": {"indexKey": "other-build"},
+            "status": {"phase": "Succeeded"},
+        },
+    )
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+
+    # The original POST can commit after the verification GET.
+    store(**submitted)
+    crs.set_status("ns-1", template_id, {"phase": "Building"})
+    _converge(service, crs, "ns-1", template_id)
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.BUILDING
+    api.create_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (ApiException(status=422, reason="invalid template"), 400),
+        (ApiException(status=403), 503),
+        (MaxRetryError(Mock(), "/templates", ConnectTimeoutError()), 503),
+    ],
+)
+def test_template_create_discards_definite_failures(service, failure, expected_status):
+    api = service._kubernetes().get_custom_objects_api()
+    api.create_namespaced_custom_object.side_effect = failure
+    with pytest.raises(HTTPException) as error:
+        service.create_template(_create_request())
+    assert error.value.status_code == expected_status
+    assert service.list_templates() == ([], 0)
+    api.get_namespaced_custom_object.assert_not_called()
 
 
 def test_get_reads_watch_converged_row(service, crs, repo):

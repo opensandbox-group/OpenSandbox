@@ -20,10 +20,12 @@ import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from socket import gaierror
 from typing import Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
 
 from opensandbox_server.api.schema import (
     CreateFsbTemplateRequest,
@@ -86,6 +88,38 @@ _TEMPLATE_NOT_FOUND = {
     "code": SandboxErrorCodes.FSB_TEMPLATE_NOT_FOUND,
     "message": "Template not found.",
 }
+
+_TEMPLATE_CONFLICT = {
+    "code": SandboxErrorCodes.FSB_TEMPLATE_CONFLICT,
+    "message": "A template build with the same name already exists.",
+}
+
+_TEMPLATE_API_UNAVAILABLE = {
+    "code": SandboxErrorCodes.FSB_API_ERROR,
+    "message": "SandboxTemplate CRDs are unavailable.",
+}
+
+
+def _create_rejection(exc: Exception) -> Optional[HTTPException]:
+    """Return an API error only when the create is known not to have succeeded."""
+    if isinstance(exc, ApiException):
+        if exc.status == 409:
+            return HTTPException(status.HTTP_409_CONFLICT, _TEMPLATE_CONFLICT)
+        if exc.status in (400, 422):
+            return HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                {
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": f"SandboxTemplate rejected: {exc.reason}",
+                },
+            )
+        if not 400 <= (exc.status or 0) < 500 or exc.status == 408:
+            return None
+    else:
+        cause = exc.reason if isinstance(exc, MaxRetryError) else exc
+        if not isinstance(cause, (ConnectTimeoutError, ConnectionRefusedError, gaierror)):
+            return None
+    return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _TEMPLATE_API_UNAVAILABLE)
 
 
 def _publish_validation_error(format: str, publish: str) -> Optional[str]:
@@ -223,6 +257,8 @@ class FastSandboxTemplateService:
             record = self._repo().get_by_crd_name(namespace, name)
             if record is None:
                 return  # not a server-managed template
+            if (obj.get("spec") or {}).get("indexKey", record.template_id) != record.template_id:
+                return  # a same-name resource for a different build
             if event_type == "DELETED":
                 if record.phase in (FastSandboxTemplatePhase.PENDING, FastSandboxTemplatePhase.BUILDING):
                     self._update_phase(
@@ -354,55 +390,62 @@ class FastSandboxTemplateService:
             created_at=now,
             updated_at=now,
         )
+        try:
+            k8s = self._kubernetes()
+            body = self._build_crd(record)
+        except Exception as exc:
+            logger.warning(f"Could not prepare SandboxTemplate {template_id}: {exc}")
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, _TEMPLATE_API_UNAVAILABLE
+            ) from exc
         self._repo().create(record)
         try:
-            self._kubernetes().create_custom_object(
-                GROUP, VERSION, namespace, PLURAL, self._build_crd(record)
-            )
-        except ApiException as exc:
-            self._repo().delete(template_id, namespace)
-            if exc.status == 409:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail={
-                        "code": SandboxErrorCodes.FSB_TEMPLATE_CONFLICT,
-                        "message": "A template build with the same name already exists.",
-                    },
-                ) from exc
-            if exc.status in (400, 422):
-                # e.g. an invalid resourceLimits value rejected by the CRD
-                # schema; surface the API server message instead of a 503.
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": f"SandboxTemplate rejected: {exc.reason}",
-                    },
-                ) from exc
-            logger.warning(f"SandboxTemplate CRD create failed: {exc}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": SandboxErrorCodes.FSB_API_ERROR,
-                    "message": "SandboxTemplate CRDs are unavailable.",
-                },
-            ) from exc
+            k8s.create_custom_object(GROUP, VERSION, namespace, PLURAL, body)
         except Exception as exc:
-            # Transport failures (connection refused, DNS, timeout) are not
-            # ApiException; the catalog row must roll back all the same.
-            self._repo().delete(template_id, namespace)
-            logger.warning(f"SandboxTemplate CRD create failed: {exc}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": SandboxErrorCodes.FSB_API_ERROR,
-                    "message": "SandboxTemplate CRDs are unavailable.",
-                },
-            ) from exc
+            rejection = _create_rejection(exc)
+            if rejection is not None:
+                self._repo().delete(template_id, namespace)
+                if rejection.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+                    logger.warning(f"SandboxTemplate {template_id} create failed: {exc}")
+                raise rejection from exc
+            self._confirm_template_create(k8s, record, exc)
         # The namespace may be new (fresh tenant): start watching it now so
         # the row converges without waiting for a read.
         self._ensure_namespace_watch(namespace)
         return record
+
+    def _confirm_template_create(
+        self, k8s: K8sClient, record: FastSandboxTemplateRecord, create_error: Exception
+    ) -> None:
+        """Check an ambiguous POST against the API server using its original identity."""
+        try:
+            obj = k8s.get_custom_object(
+                GROUP, VERSION, record.namespace, PLURAL, record.crd_name, use_cache=False
+            )
+        except Exception as exc:
+            logger.warning(f"Could not verify SandboxTemplate {record.template_id}: {exc}")
+            obj = None
+        if obj is not None:
+            if (obj.get("spec") or {}).get("indexKey") == record.template_id:
+                return
+            self._repo().delete(record.template_id, record.namespace)
+            raise HTTPException(status.HTTP_409_CONFLICT, _TEMPLATE_CONFLICT) from create_error
+
+        # Even a live GET can return 404 while the original POST is still committing.
+        self._ensure_namespace_watch(record.namespace)
+        logger.warning(
+            f"SandboxTemplate {record.template_id} creation is unconfirmed: {create_error}"
+        )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {
+                "code": SandboxErrorCodes.FSB_API_ERROR,
+                "message": (
+                    f"Could not confirm creation of template {record.template_id}. "
+                    "Check its status before submitting another build."
+                ),
+            },
+        ) from create_error
 
     def get_template(self, template_id: str) -> FastSandboxTemplateRecord:
         namespace = self._resolve_namespace()
