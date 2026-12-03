@@ -185,3 +185,74 @@ func TestHTTPOriginsObserveDeliveredPolicyAnswersOnly(t *testing.T) {
 	ask("10.0.0.6", false)
 	require.False(t, second.Allows(second.Pin(addr), "example.com"))
 }
+
+func TestHTTPOriginsNonAddressNXDOMAIN(t *testing.T) {
+	for _, typ := range []uint16{dns.TypeTXT, dns.TypeHTTPS} {
+		t.Run(dns.TypeToString[typ], func(t *testing.T) {
+			scope := NewHTTPOrigins()
+			host := "api.example"
+			v4 := netip.MustParseAddrPort("192.0.2.1:80")
+			v6 := netip.MustParseAddrPort("[2001:db8::1]:80")
+			q, a := originAnswer(t, host, dns.TypeA, "api.example. 60 IN A 192.0.2.1")
+			scope.observe(q, a, scope.now())
+			q, a = originAnswer(t, host, dns.TypeAAAA, "api.example. 60 IN AAAA 2001:db8::1")
+			scope.observe(q, a, scope.now())
+			pins := []HTTPDestination{scope.Pin(v4), scope.Pin(v6)}
+			q, a = originAnswer(t, host, typ)
+			scope.observe(q, a, scope.now()) // NODATA only applies to the requested RRtype.
+			for _, pin := range pins {
+				require.True(t, scope.Allows(pin, host))
+			}
+			a.SetRcode(q, dns.RcodeNameError)
+			scope.observe(q, a, scope.now())
+			for _, pin := range append(pins, scope.Pin(v4), scope.Pin(v6)) {
+				require.False(t, scope.Allows(pin, host))
+			}
+		})
+	}
+}
+
+type blockingOriginWriter struct {
+	fakeRespWriter
+	written chan struct{}
+	resume  chan struct{}
+}
+
+func (w *blockingOriginWriter) WriteMsg(m *dns.Msg) error {
+	err := w.fakeRespWriter.WriteMsg(m)
+	close(w.written)
+	<-w.resume
+	return err
+}
+
+func TestHTTPOriginsOrderConcurrentReplies(t *testing.T) {
+	scope := NewHTTPOrigins()
+	proxy := new(Proxy)
+	host := "api.example"
+	q1, first := originAnswer(t, host, dns.TypeA, "api.example. 60 IN A 192.0.2.1")
+	q2, second := originAnswer(t, host, dns.TypeA, "api.example. 60 IN A 192.0.2.2")
+	writer := &blockingOriginWriter{written: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		proxy.writeForwardedReply(writer, q1, first, scope, scope.now())
+	}()
+	<-writer.written
+	started, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		defer close(finished)
+		proxy.writeForwardedReply(&fakeRespWriter{}, q2, second, scope, scope.now())
+	}()
+	<-started
+	select {
+	case <-finished:
+		t.Error("replacement finished while the first publication was still in progress")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(writer.resume)
+	<-done
+	<-finished
+	require.False(t, scope.Allows(scope.Pin(netip.MustParseAddrPort("192.0.2.1:80")), host))
+	require.True(t, scope.Allows(scope.Pin(netip.MustParseAddrPort("192.0.2.2:80")), host))
+}

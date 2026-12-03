@@ -29,6 +29,7 @@ import (
 // It is independent of the process nft address sets, whose leases can be
 // refreshed by traffic and do not preserve the original DNS name.
 type HTTPOrigins struct {
+	replyMu      sync.Mutex // orders scoped reply writes and observations without blocking Revoke on I/O
 	mu           sync.Mutex
 	byIP         map[netip.Addr]*originLease
 	blockedUntil time.Time
@@ -194,12 +195,14 @@ func forwardOrigins(query, reply *dns.Msg) (string, map[netip.Addr]time.Duration
 	question, answered := query.Question[0], reply.Question[0]
 	host := originName(question.Name)
 	if question.Qclass != dns.ClassINET || question.Qclass != answered.Qclass || question.Qtype != answered.Qtype ||
-		(question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA) ||
 		host == "" || originName(answered.Name) != host {
 		return "", nil
 	}
 	if reply.Rcode == dns.RcodeNameError {
 		return host, nil
+	}
+	if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
+		return "", nil
 	}
 	ttl := uint32(math.MaxUint32)
 	name := host

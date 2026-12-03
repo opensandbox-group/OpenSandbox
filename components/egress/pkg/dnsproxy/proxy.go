@@ -348,7 +348,17 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 	if upstreamNetwork(w) == "udp" && r.IsEdns0() == nil {
 		fitClassicUDPReply(resp)
 	}
-	if p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer) && !received.IsZero() {
+	p.writeForwardedReply(w, r, resp, origins, received)
+}
+
+func (p *Proxy) writeForwardedReply(w dns.ResponseWriter, r, resp *dns.Msg, origins *HTTPOrigins, received time.Time) {
+	if received.IsZero() {
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
+		return
+	}
+	origins.replyMu.Lock()
+	defer origins.replyMu.Unlock()
+	if p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer) {
 		origins.observe(r, resp, received)
 	}
 }
