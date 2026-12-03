@@ -76,6 +76,14 @@ def _build_tenant_provider(config) -> TenantProvider | None:
             auth_token=config.tenants.auth_token,
         )
         return HTTPTenantProvider(http_cfg)
+    if config.tenants.provider == "configmap":
+        from opensandbox_server.services.k8s.client import K8sClient
+        from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
+
+        return ConfigMapTenantProvider(
+            core_v1_api_factory=lambda: K8sClient(config.kubernetes).get_core_v1_api(),
+            max_stale_seconds=config.tenants.max_stale_seconds,
+        )
     from opensandbox_server.tenants.file_provider import FileTenantProvider
 
     return FileTenantProvider()
@@ -146,7 +154,11 @@ async def lifespan(app: FastAPI):
             os._exit(1)
 
     if tenant_provider is not None:
-        tenant_provider.start()
+        try:
+            tenant_provider.start()
+        except Exception as exc:
+            logger.error(f"Tenant provider startup failed: {exc}")
+            os._exit(1)
         sandbox_service.set_tenant_provider(tenant_provider)
 
         if app_config.runtime.type == "kubernetes":

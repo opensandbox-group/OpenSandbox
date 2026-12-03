@@ -1669,9 +1669,12 @@ class StoreConfig(BaseModel):
 
 
 class TenantsConfig(BaseModel):
-    provider: Literal["file", "http"] = Field(
+    provider: Literal["file", "http", "configmap"] = Field(
         default="file",
-        description="Tenant provider type: 'file' (tenants.toml) or 'http' (remote endpoint).",
+        description=(
+            "Tenant provider type: 'file' (tenants.toml), 'http' (remote endpoint), "
+            "or 'configmap' (labeled ConfigMaps holding key digests in tenant namespaces)."
+        ),
     )
     endpoint: Optional[str] = Field(
         default=None,
@@ -1680,7 +1683,10 @@ class TenantsConfig(BaseModel):
     max_stale_seconds: float = Field(
         default=300.0,
         ge=0,
-        description="Maximum seconds to serve stale cache when HTTP endpoint is unreachable.",
+        description=(
+            "Maximum seconds to serve stale tenant data when the HTTP endpoint or "
+            "the Kubernetes API (configmap provider) is unreachable."
+        ),
     )
     timeout_seconds: float = Field(
         default=5.0,
@@ -1700,6 +1706,16 @@ class TenantsConfig(BaseModel):
     def require_endpoint_for_http(self) -> "TenantsConfig":
         if self.provider == "http" and not self.endpoint:
             raise ValueError("[tenants] endpoint must be set when provider='http'.")
+        return self
+
+    @model_validator(mode="after")
+    def require_positive_max_stale_for_configmap(self) -> "TenantsConfig":
+        # The configmap provider measures freshness from the last API server contact,
+        # so 0 would reject every lookup; HTTP treats 0 as "never serve stale".
+        if self.provider == "configmap" and self.max_stale_seconds <= 0:
+            raise ValueError(
+                "[tenants] max_stale_seconds must be greater than 0 when provider='configmap'."
+            )
         return self
 
 
