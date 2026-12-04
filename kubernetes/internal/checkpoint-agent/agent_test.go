@@ -87,6 +87,12 @@ func TestAgentProcessSnapshotClaimsAndPublishesArtifact(t *testing.T) {
 	if got.Status.SourcePodName != "sandbox-0" || got.Status.SourceNodeName != "node-221" {
 		t.Fatalf("source metadata = %s/%s", got.Status.SourcePodName, got.Status.SourceNodeName)
 	}
+	if got.Status.RestoreWorkloadTemplate == nil {
+		t.Fatal("VM snapshot did not record RestoreWorkloadTemplate; prebuilt restore Pod fast path would never trigger")
+	}
+	if len(got.Status.RestoreWorkloadTemplate.Spec.Containers) != 1 || got.Status.RestoreWorkloadTemplate.Spec.Containers[0].Name != "main" {
+		t.Fatalf("restore workload template = %+v", got.Status.RestoreWorkloadTemplate.Spec)
+	}
 	if got.Status.Resources == nil || got.Status.Resources.CPU != 500 || got.Status.Resources.Memory != 128 {
 		t.Fatalf("resources = %+v", got.Status.Resources)
 	}
