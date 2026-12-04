@@ -35,6 +35,7 @@ from opensandbox_server.services.snapshot_runtime import (
 SNAPSHOT_ID = "11111111-2222-4333-8444-555555555555"
 SNAPSHOT_HEX = "11111111222243338444555555555555"
 SANDBOX_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+SANDBOX_UID = "test-uid"
 
 
 class FakeK8sClient:
@@ -68,7 +69,14 @@ class FakeK8sClient:
         return deepcopy(pod) if pod is not None else None
 
     def list_pods(self, namespace: str, label_selector: str = ""):
-        return [deepcopy(pod) for pod in self.pods.values()]
+        if "=" not in label_selector:
+            return [deepcopy(pod) for pod in self.pods.values()]
+        key, expected = label_selector.split("=", 1)
+        return [
+            deepcopy(pod)
+            for pod in self.pods.values()
+            if ((pod.get("metadata") or {}).get("labels") or {}).get(key) == expected
+        ]
 
     def read_runtime_class(self, name: str):
         runtime_class = self.runtime_classes.get(name)
@@ -170,15 +178,25 @@ def test_public_snapshot_name_and_tag_are_derived_from_snapshot_id() -> None:
     assert build_public_snapshot_tag(SNAPSHOT_ID) == f"snap-{SNAPSHOT_HEX}"
 
 
-def test_preflight_rejects_gvisor_runtimeclass_before_snapshot_cr_creation() -> None:
+def _single_pod_client(pod_spec: dict, *, phase: str = "Running") -> FakeK8sClient:
     k8s_client = FakeK8sClient()
     k8s_client.workloads[SANDBOX_ID] = {
-        "spec": {"template": {"spec": {"runtimeClassName": "sandboxed"}}},
+        "metadata": {"name": SANDBOX_ID, "uid": SANDBOX_UID},
+        "spec": {"template": {"spec": pod_spec}},
     }
     k8s_client.pods[f"{SANDBOX_ID}-0"] = {
-        "spec": {"runtimeClassName": "sandboxed"},
-        "status": {"phase": "Running"},
+        "metadata": {
+            "labels": {"batch-sandbox.sandbox.opensandbox.io/name": SANDBOX_ID},
+            "ownerReferences": [{"uid": SANDBOX_UID, "controller": True}],
+        },
+        "spec": pod_spec,
+        "status": {"phase": phase},
     }
+    return k8s_client
+
+
+def test_preflight_rejects_gvisor_runtimeclass_before_snapshot_cr_creation() -> None:
+    k8s_client = _single_pod_client({"runtimeClassName": "sandboxed"})
     k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
@@ -196,14 +214,7 @@ def test_supports_synchronous_create() -> None:
 
 
 def test_preflight_allows_non_gvisor_runtimeclass() -> None:
-    k8s_client = FakeK8sClient()
-    k8s_client.workloads[SANDBOX_ID] = {
-        "spec": {"template": {"spec": {"runtimeClassName": "native"}}},
-    }
-    k8s_client.pods[f"{SANDBOX_ID}-0"] = {
-        "spec": {"runtimeClassName": "native"},
-        "status": {"phase": "Running"},
-    }
+    k8s_client = _single_pod_client({"runtimeClassName": "native"})
     k8s_client.runtime_classes["native"] = {"handler": "runc"}
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
@@ -212,10 +223,29 @@ def test_preflight_allows_non_gvisor_runtimeclass() -> None:
     assert k8s_client.created == []
 
 
+def test_preflight_skips_labeled_pod_from_previous_same_name_sandbox() -> None:
+    k8s_client = _single_pod_client({"runtimeClassName": "sandboxed"})
+    k8s_client.workloads[SANDBOX_ID]["spec"]["podNamePrefix"] = "worker"
+    current = k8s_client.pods.pop(f"{SANDBOX_ID}-0")
+    stale = deepcopy(current)
+    stale["metadata"]["ownerReferences"][0]["uid"] = "previous-uid"
+    stale["spec"] = {}
+    k8s_client.pods = {"worker-old": stale, "worker-current": current}
+    k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="gVisor"):
+        runtime.preflight_create_snapshot(SANDBOX_ID)
+
+    assert k8s_client.created == []
+
+
 def test_preflight_uses_allocated_pool_pod_runtimeclass() -> None:
     k8s_client = FakeK8sClient()
     k8s_client.workloads[SANDBOX_ID] = {
         "metadata": {
+            "name": SANDBOX_ID,
+            "uid": SANDBOX_UID,
             "annotations": {
                 "sandbox.opensandbox.io/alloc-status": (
                     '{"pods":["pool-pod-1"],"poolRef":"gvisor-pool"}'
@@ -241,6 +271,8 @@ def test_preflight_skips_pool_pod_released_back_to_the_pool() -> None:
     k8s_client = FakeK8sClient()
     k8s_client.workloads[SANDBOX_ID] = {
         "metadata": {
+            "name": SANDBOX_ID,
+            "uid": SANDBOX_UID,
             "annotations": {
                 "sandbox.opensandbox.io/alloc-status": (
                     '{"pods":["pool-pod-1","pool-pod-2"],"poolRef":"pool-a"}'
@@ -262,11 +294,21 @@ def test_preflight_skips_pool_pod_released_back_to_the_pool() -> None:
     runtime.preflight_create_snapshot(SANDBOX_ID)
 
 
-def _single_pod_client(pod_spec: dict, *, phase: str = "Running") -> FakeK8sClient:
-    k8s_client = FakeK8sClient()
-    k8s_client.workloads[SANDBOX_ID] = {"spec": {"template": {"spec": pod_spec}}}
-    k8s_client.pods[f"{SANDBOX_ID}-0"] = {"spec": pod_spec, "status": {"phase": phase}}
-    return k8s_client
+def test_preflight_of_resumed_pooled_sandbox_ignores_recycled_pool_pod() -> None:
+    k8s_client = _single_pod_client({"runtimeClassName": "native"})
+    k8s_client.workloads[SANDBOX_ID]["metadata"]["annotations"] = {
+        "sandbox.opensandbox.io/alloc-status": '{"pods":["pool-pod-1"],"poolRef":"gvisor-pool"}',
+    }
+    k8s_client.pods["pool-pod-1"] = {
+        "metadata": {"labels": {"sandbox.opensandbox.io/pool-name": "gvisor-pool"}},
+        "spec": {"runtimeClassName": "sandboxed"},
+        "status": {"phase": "Running"},
+    }
+    k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
+    k8s_client.runtime_classes["native"] = {"handler": "runc"}
+    runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
+
+    runtime.preflight_create_snapshot(SANDBOX_ID)
 
 
 @pytest.mark.parametrize(

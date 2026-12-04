@@ -25,8 +25,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from opensandbox_server.services.constants import BATCHSANDBOX_NAME_LABEL
-from opensandbox_server.services.k8s.workload_mapper import allocated_pod_names
+from opensandbox_server.services.k8s.workload_access import iter_dedicated_pods
+from opensandbox_server.services.k8s.workload_mapper import _field, allocated_pod_names
 
 
 class RuntimeClassLookupError(Exception):
@@ -77,18 +77,11 @@ def _source_pod(k8s_client: Any, workload: Any, *, sandbox_id: str, namespace: s
         if _pod_is_running(pod):
             return pod
 
-    pods = k8s_client.list_pods(
-        namespace=namespace,
-        label_selector=f"{BATCHSANDBOX_NAME_LABEL}={sandbox_id}",
-    )
-    for pod in pods:
+    for pod in iter_dedicated_pods(
+        k8s_client, workload, namespace, legacy_sandbox_id=sandbox_id
+    ):
         if _pod_is_running(pod):
             return pod
-
-    if not _field(_field(workload, "spec"), "podNamePrefix", "pod_name_prefix"):
-        fallback = k8s_client.read_pod(namespace, f"{sandbox_id}-0")
-        if _pod_is_running(fallback):
-            return fallback
 
     raise RuntimeClassLookupError("no running source Pod was found.")
 
@@ -100,16 +93,3 @@ def _pod_is_running(pod: Any) -> bool:
 def _runtime_class_handler(runtime_class: Any) -> str | None:
     handler = _field(runtime_class, "handler")
     return handler if isinstance(handler, str) and handler else None
-
-
-def _field(value: Any, *names: str) -> Any:
-    if isinstance(value, dict):
-        for name in names:
-            if name in value:
-                return value[name]
-        return None
-    for name in names:
-        field = getattr(value, name, None)
-        if field is not None:
-            return field
-    return None

@@ -331,7 +331,7 @@ class TestExtractPlatformFromWorkload:
 
 
 def _allocation_workload(**annotations: str) -> dict:
-    return {"metadata": {"annotations": annotations}}
+    return {"metadata": {"annotations": annotations}, "spec": {"poolRef": "pool-a"}}
 
 
 @pytest.mark.parametrize(
@@ -379,3 +379,52 @@ def test_allocated_pod_names(annotations: dict, expected: list[str]) -> None:
 def test_allocated_pod_names_ignores_non_dict_workloads() -> None:
     assert allocated_pod_names(None) == []
     assert allocated_pod_names(object()) == []
+
+
+@pytest.mark.parametrize(
+    ("fields", "allocation", "expected"),
+    [
+        pytest.param(
+            {"spec": {"template": {}}}, {"poolRef": "pool-a"}, [], id="detached-omitted-poolref"
+        ),
+        pytest.param(
+            {"spec": {"poolRef": "", "template": {}}},
+            {"poolRef": "pool-a"},
+            [],
+            id="detached-empty-poolref",
+        ),
+        pytest.param(
+            {"spec": {"poolRef": "pool-a", "template": {"spec": {}}}},
+            {"poolRef": "pool-a"},
+            ["pool-pod-0"],
+            id="poolref-with-template",
+        ),
+        pytest.param(
+            {"spec": {"poolRef": " pool-a "}},
+            {"poolRef": "pool-a"},
+            ["pool-pod-0"],
+            id="trimmed-poolref",
+        ),
+        pytest.param({"spec": {"poolRef": " "}}, {}, [], id="blank-poolref"),
+        pytest.param({"spec": {"poolRef": 42}}, {}, [], id="invalid-poolref"),
+        pytest.param({"spec": {"poolRef": "*"}}, {}, [], id="auto-assign-sentinel"),
+        pytest.param(
+            {"spec": {"poolRef": "pool-b"}}, {"poolRef": "pool-a"}, [], id="mismatched-poolref"
+        ),
+        pytest.param(
+            {"spec": {"poolRef": "pool-a"}}, {"poolRef": ""}, [], id="empty-annotation-poolref"
+        ),
+        pytest.param({"spec": None}, {}, [], id="null-spec"),
+        pytest.param({}, {}, [], id="missing-spec"),
+    ],
+)
+def test_allocated_pod_names_checks_pool_ref(
+    fields: dict,
+    allocation: dict,
+    expected: list[str],
+) -> None:
+    annotations = {
+        "sandbox.opensandbox.io/alloc-status": json.dumps({"pods": ["pool-pod-0"], **allocation}),
+    }
+    workload = {"metadata": {"annotations": annotations}, **fields}
+    assert allocated_pod_names(workload) == expected

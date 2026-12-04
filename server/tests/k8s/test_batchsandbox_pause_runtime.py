@@ -23,6 +23,7 @@ from kubernetes.client import (
     ApiException,
     V1Container,
     V1ObjectMeta,
+    V1OwnerReference,
     V1Pod,
     V1PodSpec,
     V1PodStatus,
@@ -35,7 +36,16 @@ from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxPr
 from opensandbox_server.services.k8s.client import K8sClient
 
 SANDBOX_ID = "test-id"
+SANDBOX_UID = "test-uid"
 NAMESPACE = "test-ns"
+
+
+def _dedicated_pod(spec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "metadata": {"ownerReferences": [{"uid": SANDBOX_UID, "controller": True}]},
+        "spec": spec,
+        "status": {"phase": "Running"},
+    }
 
 
 def _client(
@@ -43,19 +53,23 @@ def _client(
     runtime_classes: dict[str, Any],
     *,
     workload_metadata: dict[str, Any] | None = None,
+    workload_spec: dict[str, Any] | None = None,
     pods: dict[str, Any] | None = None,
     conditions: list[dict[str, Any]] | None = None,
 ) -> MagicMock:
     client = MagicMock(spec=K8sClient)
-    client.get_custom_object.return_value = {
-        "metadata": {"name": SANDBOX_ID, "namespace": NAMESPACE, **(workload_metadata or {})},
+    workload: dict[str, Any] = {
+        "metadata": {
+            "name": SANDBOX_ID,
+            "namespace": NAMESPACE,
+            "uid": SANDBOX_UID,
+            **(workload_metadata or {}),
+        },
+        "spec": workload_spec or {},
         "status": {"phase": "Succeed", "conditions": conditions or []},
     }
-    known_pods = (
-        pods
-        if pods is not None
-        else {f"{SANDBOX_ID}-0": {"spec": pod_spec, "status": {"phase": "Running"}}}
-    )
+    client.get_custom_object.return_value = workload
+    known_pods = pods if pods is not None else {f"{SANDBOX_ID}-0": _dedicated_pod(pod_spec)}
     client.read_pod.side_effect = lambda namespace, name: known_pods.get(name)
     client.list_pods.return_value = []
 
@@ -110,6 +124,7 @@ def test_pause_refuses_gvisor_handler_of_allocated_pool_pod() -> None:
                 ),
             },
         },
+        workload_spec={"poolRef": "gvisor-pool"},
         pods={
             "pool-pod-1": {
                 "spec": {"runtimeClassName": "sandboxed"},
@@ -123,6 +138,36 @@ def test_pause_refuses_gvisor_handler_of_allocated_pool_pod() -> None:
         provider.pause_sandbox(SANDBOX_ID, NAMESPACE)
 
     client.patch_custom_object.assert_not_called()
+
+
+def test_pause_of_resumed_pooled_sandbox_ignores_recycled_pool_pod() -> None:
+    client = _client(
+        {},
+        {"sandboxed": {"handler": "runsc"}, "native": {"handler": "runc"}},
+        workload_metadata={
+            "annotations": {
+                "sandbox.opensandbox.io/alloc-status": (
+                    '{"pods":["pool-pod-1"],"poolRef":"gvisor-pool"}'
+                ),
+            },
+        },
+        workload_spec={
+            "template": {"spec": {"runtimeClassName": "native"}},
+        },
+        pods={
+            "pool-pod-1": {
+                "spec": {"runtimeClassName": "sandboxed"},
+                "status": {"phase": "Running"},
+            },
+            f"{SANDBOX_ID}-0": _dedicated_pod({"runtimeClassName": "native"}),
+        },
+    )
+    provider = BatchSandboxProvider(client)
+
+    provider.pause_sandbox(SANDBOX_ID, NAMESPACE)
+
+    client.patch_custom_object.assert_called_once()
+    assert client.patch_custom_object.call_args.kwargs["body"] == {"spec": {"pause": True}}
 
 
 def test_pause_without_runtime_class_patches_pause() -> None:
@@ -173,12 +218,7 @@ def test_pause_reads_pods_of_a_workload_named_differently_from_the_sandbox() -> 
     client = _client(
         {},
         {"sandboxed": {"handler": "runsc"}},
-        pods={
-            "legacy-name-0": {
-                "spec": {"runtimeClassName": "sandboxed"},
-                "status": {"phase": "Running"},
-            },
-        },
+        pods={"legacy-name-0": _dedicated_pod({"runtimeClassName": "sandboxed"})},
     )
     client.get_custom_object.return_value["metadata"]["name"] = "legacy-name"
     provider = BatchSandboxProvider(client)
@@ -199,6 +239,26 @@ def test_pause_fails_closed_without_running_source_pod() -> None:
     client.patch_custom_object.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("uid", "owner_uid", "controller"),
+    [
+        (SANDBOX_UID, "previous-uid", True),
+        (SANDBOX_UID, SANDBOX_UID, False),
+        (" ", " ", True),
+    ],
+    ids=["recreated-sandbox", "non-controller", "blank-uid"],
+)
+def test_pause_rejects_unverified_legacy_pod(uid: str, owner_uid: str, controller: bool) -> None:
+    pod = _dedicated_pod({})
+    pod["metadata"]["ownerReferences"] = [{"uid": owner_uid, "controller": controller}]
+    client = _client({}, {}, workload_metadata={"uid": uid}, pods={f"{SANDBOX_ID}-0": pod})
+
+    with pytest.raises(ValueError, match="no running source Pod was found"):
+        BatchSandboxProvider(client).pause_sandbox(SANDBOX_ID, NAMESPACE)
+
+    client.patch_custom_object.assert_not_called()
+
+
 def test_pause_skips_legacy_name_lookup_for_prefixed_pods() -> None:
     client = _client({}, {})
     client.get_custom_object.return_value["spec"] = {"podNamePrefix": "worker"}
@@ -209,7 +269,19 @@ def test_pause_skips_legacy_name_lookup_for_prefixed_pods() -> None:
 
 def _typed_pod(runtime_class_name: str | None) -> V1Pod:
     return V1Pod(
-        metadata=V1ObjectMeta(name=f"{SANDBOX_ID}-0", namespace=NAMESPACE),
+        metadata=V1ObjectMeta(
+            name=f"{SANDBOX_ID}-0",
+            namespace=NAMESPACE,
+            owner_references=[
+                V1OwnerReference(
+                    api_version="sandbox.opensandbox.io/v1alpha1",
+                    kind="BatchSandbox",
+                    name=SANDBOX_ID,
+                    uid=SANDBOX_UID,
+                    controller=True,
+                ),
+            ],
+        ),
         spec=V1PodSpec(
             containers=[V1Container(name="sandbox")],
             runtime_class_name=runtime_class_name,
