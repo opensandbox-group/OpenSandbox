@@ -281,9 +281,13 @@ non-deleting VMSnapshot with its original CR UID/generation can be warmed.
 POST accepts either targetNodes or an equality-based nodeSelector. Omitting both
 returns 400, as required by OSEP-0015 section 9. Explicit empty selections,
 duplicate nodes, unknown fields and selector syntax are rejected. All targets
-are validated before any mapping mutation: every node must be Ready, carry
-opensandbox.io/runtime=kata-firecracker and match the recorded source node.
-Cross-node preparation is unavailable with node-local artifact storage.
+are validated before any mapping mutation: every node must be Ready and carry
+opensandbox.io/runtime=kata-firecracker. The recorded source node is provenance,
+not a placement constraint, so any Ready pool node may be selected. Warming on a
+non-source node requires that the agent's artifact, scratch, resolver and lease
+evidence roots are shared and mounted at the same absolute paths on both nodes;
+otherwise publication verification fails closed. RESTORE remains source-node
+bound until the target preparation protocol is reviewed and implemented.
 
 A mapping records the admitted snapshot UID/generation and a consumer finalizer
 at creation. The agent checks those pins before claiming it. Repeated POST for

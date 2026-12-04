@@ -621,7 +621,11 @@ or partial operations are rejected rather than overwritten. Publication checks
 compare the sealed journal, archive inventory, OCI index and referenced blobs,
 resolver files, exact UID-bound disk leases, RuntimeClass handler, and measured
 node runtime/BOM. Extra OCI transport files and malformed layout metadata fail
-validation. The node executor now uses these helpers through its manager watch.
+validation. On a non-source target, the source containerd is unreachable, so the
+agent verifies the publisher's sealed shared lease evidence for every source
+disk instead of querying source-local leases; it still creates its own target
+image and content lease. The node executor now uses these helpers through its
+manager watch.
 
 The resource and consumer protection alone do not perform warming. Node import,
 content leases and owned mapping cleanup are connected through the agent;
@@ -649,8 +653,12 @@ watcher now registers this executor, but this change has not been deployed.
 
 The WarmMapping control-plane controller persists the consumer finalizer before
 reading the source. It enforces the creation-bounded fifteen-minute timeout for
-unfinished preparation, checks node availability and source identity, and never
-claims a node operation or publishes Ready. A completed Ready mapping does not
+unfinished preparation, checks target node availability and source identity, and
+never claims a node operation or publishes Ready. The recorded source node is
+publication provenance, not a placement constraint: an unclaimed request may
+target any Ready node, while the agent must still prove the sealed source
+publication and matching runtime fingerprint before importing. A completed Ready
+mapping does not
 expire merely because the original preparation deadline passes. The agent
 revalidates it every thirty seconds and when its source changes. Snapshot and
 node watches include both the requested source/target and the previous binding
