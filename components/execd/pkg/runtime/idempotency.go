@@ -47,6 +47,16 @@ func (e *IdempotentReplayError) Error() string {
 	return fmt.Sprintf("idempotency key already started command %s", e.CommandID)
 }
 
+// InvalidWorkingDirError reports that a new command with an idempotency key
+// has an invalid working directory. No process started and the key is free.
+type InvalidWorkingDirError struct {
+	Err error
+}
+
+func (e *InvalidWorkingDirError) Error() string { return e.Err.Error() }
+
+func (e *InvalidWorkingDirError) Unwrap() error { return e.Err }
+
 type idempotencyRecord struct {
 	fingerprint string
 	commandID   string

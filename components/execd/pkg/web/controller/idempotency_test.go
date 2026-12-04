@@ -195,3 +195,42 @@ func TestRunCommandIdempotencyKeyRejectedBeforeExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCommandIdempotencyKeyReplaysAfterWorkingDirectoryRemoved(t *testing.T) {
+	runner := runtime.NewController("", "")
+	useIdempotencyTestRunner(t, runner)
+	workdir := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.Mkdir(workdir, 0o755))
+	counter := filepath.Join(t.TempDir(), "count.txt")
+	var request map[string]any
+	require.NoError(t, json.Unmarshal(backgroundAppendBody(t, counter), &request))
+	request["cwd"] = workdir
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+
+	first := postCommand(body, "retry-1")
+	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+	commandID := sseEvents(t, first.Body.String())[0].Text
+	require.Eventually(t, func() bool {
+		status, err := runner.GetCommandStatus(commandID)
+		return err == nil && !status.Running
+	}, 10*time.Second, 20*time.Millisecond)
+	require.NoError(t, os.Remove(workdir))
+
+	// Without the key, the request fails validation as before.
+	plain := postCommand(body)
+	require.Equal(t, http.StatusBadRequest, plain.Code, plain.Body.String())
+	require.Equal(t, model.ErrorCodeInvalidRequest, errorCode(t, plain))
+
+	// With the key, the retry still recovers the original command.
+	replay := postCommand(body, "retry-1")
+	require.Equal(t, http.StatusOK, replay.Code, replay.Body.String())
+	require.Equal(t, "true", replay.Header().Get(model.IdempotencyKeyReplayedHeader))
+	require.Equal(t, commandID, sseEvents(t, replay.Body.String())[0].Text)
+
+	// A new key with the missing directory gets the usual validation error.
+	fresh := postCommand(body, "retry-2")
+	require.Equal(t, http.StatusBadRequest, fresh.Code, fresh.Body.String())
+	require.Equal(t, model.ErrorCodeInvalidRequest, errorCode(t, fresh))
+	require.Equal(t, 1, appendedLines(t, counter))
+}

@@ -92,6 +92,17 @@ func (r *RunCommandRequest) UnmarshalJSON(data []byte) error {
 }
 
 func (r *RunCommandRequest) Validate() error {
+	if err := r.ValidateStructure(); err != nil {
+		return err
+	}
+	return runtime.ValidateCommandWorkingDir(r.Cwd, r.Envs)
+}
+
+// ValidateStructure checks the request without the filesystem. A request with
+// an Idempotency-Key uses it, so that a retry can replay its command after the
+// working directory was removed; the runtime checks the directory only before
+// it starts a new command.
+func (r *RunCommandRequest) ValidateStructure() error {
 	if (r.Command != "") == (r.Argv != nil) {
 		return errors.New("exactly one of command or argv is required")
 	}
@@ -112,7 +123,7 @@ func (r *RunCommandRequest) Validate() error {
 	if r.Gid != nil && r.Uid == nil {
 		return errors.New("uid is required when gid is provided")
 	}
-	return runtime.ValidateCommandWorkingDir(r.Cwd, r.Envs)
+	return nil
 }
 
 type ServerStreamEventType string

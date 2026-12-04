@@ -159,18 +159,88 @@ func TestIdempotencyKey_InProgressClaimReturnsConflict(t *testing.T) {
 }
 
 func TestIdempotencyKey_FailedStartReleasesKey(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*ExecuteCodeRequest)
+		check   func(*testing.T, error)
+	}{
+		{
+			name:    "missing working directory",
+			prepare: func(r *ExecuteCodeRequest) { r.Cwd = filepath.Join(t.TempDir(), "missing") },
+			check: func(t *testing.T, err error) {
+				var invalid *InvalidWorkingDirError
+				require.ErrorAs(t, err, &invalid)
+			},
+		},
+		{
+			name: "missing executable",
+			prepare: func(r *ExecuteCodeRequest) {
+				r.Code = ""
+				r.Argv = []string{"opensandbox-idempotency-test-missing-executable"}
+			},
+			check: func(t *testing.T, err error) { require.Error(t, err) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewController("", "")
+			counter := filepath.Join(t.TempDir(), "count.txt")
+			code := appendLineCommand(counter)
+
+			failing := idempotentBackgroundRequest("key-1", "fp-1", code, func(string) {})
+			tc.prepare(failing)
+			tc.check(t, c.Execute(failing))
+
+			var id string
+			require.NoError(t, c.Execute(idempotentBackgroundRequest("key-1", "fp-1", code, func(s string) { id = s })))
+			waitCommandFinished(t, c, id)
+			require.Equal(t, 1, countLines(t, counter))
+		})
+	}
+}
+
+func TestIdempotencyKey_ReplayDoesNotCheckWorkingDirectory(t *testing.T) {
+	c := NewController("", "")
+	workdir := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.Mkdir(workdir, 0o755))
+	counter := filepath.Join(t.TempDir(), "count.txt")
+	code := appendLineCommand(counter)
+
+	first := idempotentBackgroundRequest("key-1", "fp-1", code, nil)
+	var id string
+	first.Hooks.OnExecuteInit = func(s string) { id = s }
+	first.Cwd = workdir
+	require.NoError(t, c.Execute(first))
+	waitCommandFinished(t, c, id)
+	require.NoError(t, os.Remove(workdir))
+
+	retry := idempotentBackgroundRequest("key-1", "fp-1", code, func(string) {
+		t.Error("a replay must not start a command")
+	})
+	retry.Cwd = workdir
+	var replay *IdempotentReplayError
+	require.ErrorAs(t, c.Execute(retry), &replay)
+	require.Equal(t, id, replay.CommandID)
+}
+
+func TestIdempotencyKey_ResetForgetsKeys(t *testing.T) {
 	c := NewController("", "")
 	counter := filepath.Join(t.TempDir(), "count.txt")
 	code := appendLineCommand(counter)
 
-	failing := idempotentBackgroundRequest("key-1", "fp-1", code, func(string) {})
-	failing.Cwd = filepath.Join(t.TempDir(), "missing")
-	require.Error(t, c.Execute(failing))
+	var first string
+	require.NoError(t, c.Execute(idempotentBackgroundRequest("key-1", "fp-1", code, func(s string) { first = s })))
+	waitCommandFinished(t, c, first)
 
-	var id string
-	require.NoError(t, c.Execute(idempotentBackgroundRequest("key-1", "fp-1", code, func(s string) { id = s })))
-	waitCommandFinished(t, c, id)
-	require.Equal(t, 1, countLines(t, counter))
+	c.Reset()
+	c.mu.RLock()
+	require.Empty(t, c.idempotencyKeys)
+	c.mu.RUnlock()
+
+	var second string
+	require.NoError(t, c.Execute(idempotentBackgroundRequest("key-1", "fp-1", code, func(s string) { second = s })))
+	waitCommandFinished(t, c, second)
+	require.NotEqual(t, first, second)
+	require.Equal(t, 2, countLines(t, counter))
 }
 
 func TestIdempotencyKey_ExpiresWithCommandRecord(t *testing.T) {

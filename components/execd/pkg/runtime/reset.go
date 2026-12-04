@@ -62,6 +62,11 @@ func (c *Controller) resetSessionProcesses() {
 		c.commandClientMap.Delete(key)
 		return true
 	})
+	// The command records are gone, so their idempotency keys go too. A
+	// preserving /internal/init does not call Reset and keeps both.
+	c.mu.Lock()
+	c.idempotencyKeys = nil
+	c.mu.Unlock()
 
 	c.resetInteractiveSessions()
 }

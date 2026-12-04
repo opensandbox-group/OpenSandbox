@@ -119,6 +119,12 @@ func (c *Controller) Execute(request *ExecuteCodeRequest) error {
 		if err != nil {
 			return err
 		}
+		// A new command checks its working directory here, after the key
+		// lookup, so that a replay does not depend on the directory.
+		if err := ValidateCommandWorkingDir(request.Cwd, request.Envs); err != nil {
+			finish(err)
+			return &InvalidWorkingDirError{Err: err}
+		}
 		err = c.execute(request)
 		finish(err)
 		return err

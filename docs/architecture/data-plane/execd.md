@@ -64,23 +64,15 @@ A foreground command that fails after execd sends deadline cancellation returns 
 
 ### Safe retries for background commands
 
-If the response to a background `POST /command` is lost, the caller cannot tell whether the command started. To make a retry safe, send an `Idempotency-Key` header. Generate the key before the first attempt, and send the same key on every retry of that request. The key is 1 to 255 printable ASCII characters.
+A background `POST /command` accepts an optional `Idempotency-Key` header, so that a caller can retry after a lost response without a second process. For usage, see [Safe command retries](/guides/command-retries).
 
-| Request | Response |
-|---|---|
-| First request with a key | Starts the command, as without a key |
-| Same key, same request body | Starts no process. Replays `init` with the original command ID and `execution_complete`, and sets `Idempotency-Key-Replayed: true` |
-| Same key, different request body | `422` with `IDEMPOTENCY_KEY_MISMATCH` |
-| Same key while the first request is still starting | `409` with `IDEMPOTENCY_KEY_IN_PROGRESS`. Retry later |
-| Foreground request with a key | `400` with `NOT_SUPPORTED` |
+How execd implements it:
 
-The replayed response has the same shape as the first response, so current SDKs read the command ID from it without changes. Then use the status and log APIs with that ID.
-
-Limits:
-
-- If no process starts (for example, the `cwd` does not exist), execd releases the key. A retry with the same key runs again.
-- A key expires together with the command record, 24 hours after the command finishes. After that, the same key starts a new command.
-- Keys are kept in memory. After an execd restart, the same key starts a new command. When execd runs as PID 1, the restart also ends the old command. In other modes, for example in pool sandboxes, the old command can still run.
+- **Claim before the side effect.** `Controller.Execute` claims the key under the controller lock before it starts the process. The claim is in shared code, so it covers the Unix and the Windows background command paths.
+- **Fingerprint.** The key stores a SHA-256 of the JSON encoding of the request body. The same key with a different body returns `422`. A retry while the first request is still starting returns `409`. execd does not wait for the first request.
+- **Replay.** A retry gets the original `init` event and an `execution_complete` event, which is the shape of a first background response. A replay does not check the working directory again.
+- **Release.** If no process starts, execd releases the key, so a retry runs again.
+- **Lifetime.** The command output janitor removes a key together with its command record. A non-preserving runtime init removes all keys together with the command records. Keys are kept in memory only.
 
 ::: warning Legacy SDK compatibility
 SDKs built before `sandbox-api 1.0.18` do not know the `exit_code` key, and when a consumer classpath resolves an incompatible kotlinx-serialization runtime, decoding the unknown key crashes with `AbstractMethodError` — the command finishes inside the sandbox but the client call never returns and logs nothing. Setting `EXECD_SSE_LEGACY_COMPAT=true` makes execd omit the field from both events for such fleets; successful commands lose nothing because the value is a constant 0 and newer SDKs infer it. The long-term fix is upgrading the sandbox SDK to a build that shades its serialization runtime (`sandbox-api` 1.0.18 or newer), which removes the dependency-conflict hazard for every field added in the future.
