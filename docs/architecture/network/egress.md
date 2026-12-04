@@ -72,6 +72,8 @@ Public CA bundles are limited to 64 KiB and must contain complete header-free ce
 
 ::: warning Private and workload-writable storage must be isolated
 The private CA source tree must not also be reachable through any workload-writable mount. Distinct pathnames do not prove storage isolation: binding an export subtree or file into the private tree is unsupported. Path/symlink and matching-directory identity checks reject detectable aliases, but are not a complete mount-topology or cross-container access-control check. Deployments must keep the underlying private CA sources inaccessible to the workload.
+
+The Classic egress process needs read and search (`r+x`) permission on every directory it traverses to the private CA, including directories reached through symlinks. A search-only ancestor is no longer sufficient, even if the certificate is readable by its full path. For custom mounts, grant the missing access to the egress identity through a dedicated group or ACL, not to the workload.
 :::
 
 **Status: experimental but production-usable.** Interception, credential injection, and CA delivery are complete and run in production settings; the configuration surface — extra ports and diagnostic switches — may still change between releases.

@@ -385,6 +385,42 @@ func TestExportRootCAFallsBackOnlyForMissingSource(t *testing.T) {
 	require.Equal(t, cert, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)))
 }
 
+func TestExportRootCARequiresReadablePrivateAncestors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root process to exercise directory permissions")
+	}
+	ancestor, home, exportDir := t.TempDir(), t.TempDir(), t.TempDir()
+	confDir, homeDir := filepath.Join(ancestor, ".mitmproxy"), filepath.Join(home, ".mitmproxy")
+	src, dst := filepath.Join(confDir, mitmCACertName), filepath.Join(exportDir, mitmCACertName)
+	cert := generateTestCA(t, "preferred").certPEM
+	previous := generateTestCA(t, "fallback").certPEM
+	require.NoError(t, os.Mkdir(confDir, 0o700))
+	require.NoError(t, os.Mkdir(homeDir, 0o700))
+	require.NoError(t, os.WriteFile(src, cert, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, mitmCACertName), previous, 0o600))
+	require.NoError(t, os.WriteFile(dst, previous, 0o644))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(ancestor, 0o700)) })
+
+	require.NoError(t, os.Chmod(ancestor, 0o100))
+	require.Equal(t, cert, readCAFixture(t, src), "search permission still permits reading the known filename")
+	err := exportRootCA(confDir, home, exportDir, func([]byte) error {
+		t.Fatal("an unreadable ancestor must stop trust installation even with a valid fallback")
+		return nil
+	})
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Equal(t, previous, readCAFixture(t, dst))
+
+	// Grant only the owner read access; neither the file nor any other identity's permissions change.
+	require.NoError(t, os.Chmod(ancestor, 0o500))
+	var installed []byte
+	require.NoError(t, exportRootCA(confDir, home, exportDir, func(snapshot []byte) error {
+		installed = snapshot
+		return nil
+	}))
+	require.Equal(t, cert, installed)
+	require.Equal(t, cert, readCAFixture(t, dst))
+}
+
 func TestExportRootCATrustFailureLeavesCAInvisible(t *testing.T) {
 	confDir, exportDir := t.TempDir(), t.TempDir()
 	cert := generateTestCA(t, "failed-trust-ca").certPEM
