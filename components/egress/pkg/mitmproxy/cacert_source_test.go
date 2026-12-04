@@ -407,3 +407,10 @@ func TestReadCACertSnapshotPreservesReadErrors(t *testing.T) {
 		})
 	}
 }
+
+func readCAFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return data
+}
