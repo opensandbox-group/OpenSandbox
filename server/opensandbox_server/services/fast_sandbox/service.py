@@ -429,13 +429,17 @@ class FastSandboxService(SandboxService, ExtensionService):
         )
         response, audit_shape = await asyncio.to_thread(self._create_sandbox_sync, request)
         if audit_shape is not None:
-            from opensandbox_server.services.lifecycle_history import publish_lifecycle_history_shape
-
-            publish_lifecycle_history_shape(
-                image_uri=audit_shape.image_uri,
-                resource_limits=audit_shape.resource_limits,
-                artifact_refs=audit_shape.artifact_refs,
+            from opensandbox_server.services.lifecycle_history import (
+                lifecycle_history_enabled,
+                publish_lifecycle_history_shape,
             )
+
+            if lifecycle_history_enabled():
+                publish_lifecycle_history_shape(
+                    image_uri=audit_shape.image_uri,
+                    resource_limits=audit_shape.resource_limits,
+                    artifact_refs=audit_shape.artifact_refs,
+                )
         return response
 
     def _create_sandbox_sync(
@@ -467,20 +471,24 @@ class FastSandboxService(SandboxService, ExtensionService):
         template_id = (request.template_id or "").strip()
         pool_is_resource_aware = False
         if template_id:
-            image_ref, template_entrypoint, template_machine = (
-                self.resolve_template_service().resolve_template_artifact(template_id)
+            resolved = self.resolve_template_service().resolve_template_for_create(template_id)
+            image_ref = resolved.image_ref
+            template_entrypoint = resolved.entrypoint
+            template_machine = resolved.machine
+            from opensandbox_server.services.lifecycle_history import (
+                lifecycle_history_enabled,
+                shape_from_template_spec,
             )
-            record = self.resolve_template_service().get_template(template_id)
-            from opensandbox_server.services.lifecycle_history import shape_from_template_spec
 
-            audit_shape = shape_from_template_spec(
-                record.source_image,
-                record.spec.get("resourceLimits"),
-                artifact_refs={
-                    "resolved_image": image_ref,
-                    "template_id": template_id,
-                },
-            )
+            if lifecycle_history_enabled():
+                audit_shape = shape_from_template_spec(
+                    resolved.source_image,
+                    resolved.resource_limits,
+                    artifact_refs={
+                        "resolved_image": image_ref,
+                        "template_id": template_id,
+                    },
+                )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
             pool_is_resource_aware = self._pool_snapshot(namespace, pool_ref).is_resource_aware
@@ -529,21 +537,24 @@ class FastSandboxService(SandboxService, ExtensionService):
                         "message": str(exc),
                     },
                 ) from exc
-            observed_limits = request.resolved_snapshot_limits or pool.resources
-            pooled_limits = {
-                key: str(value)
-                for key, value in observed_limits.items()
-                if key in {"cpu", "memory"} and value
-            }
-            if pooled_limits:
-                from opensandbox_server.api.schema import ResourceLimits
-                from opensandbox_server.services.lifecycle_history import LifecycleHistoryShape
+            from opensandbox_server.services.lifecycle_history import lifecycle_history_enabled
 
-                image = request.image.uri if request.image is not None else None
-                audit_shape = LifecycleHistoryShape(
-                    image_uri=str(image) if image else None,
-                    resource_limits=ResourceLimits(root=pooled_limits),
-                )
+            if lifecycle_history_enabled():
+                observed_limits = request.resolved_snapshot_limits or pool.resources
+                pooled_limits = {
+                    key: str(value)
+                    for key, value in observed_limits.items()
+                    if key in {"cpu", "memory"} and value
+                }
+                if pooled_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import LifecycleHistoryShape
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=pooled_limits),
+                    )
 
         rootfs_request = None
         # OSEP-0028: CreateRootfsSandbox is only accepted by FastPath on

@@ -247,6 +247,24 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def resolve_history_backend_type(
+    request: CreateSandboxRequest,
+    sandbox_id: str,
+) -> str | None:
+    """Derive history backend_type from create routing — no post-create I/O."""
+    runtime = get_config().runtime.type.lower()
+    if runtime == "docker":
+        return "docker"
+    if (request.template_id or "").strip():
+        return "fast-sandbox"
+    snapshot_backend = getattr(request, "resolved_snapshot_backend", None)
+    if (request.snapshot_id or "").strip() and snapshot_backend == "fsb":
+        return "fast-sandbox"
+    if sandbox_id.startswith("fsb-"):
+        return "fast-sandbox"
+    return "kubernetes"
+
+
 def load_sandbox_for_history_delete(load: Callable[[], Sandbox]) -> Sandbox | None:
     """Read the pre-delete sandbox only when audit will store it."""
     if not lifecycle_history_enabled():
@@ -261,13 +279,12 @@ def schedule_lifecycle_history_create(
     background_tasks: BackgroundTasks,
     request: CreateSandboxRequest,
     response: CreateSandboxResponse,
-    *,
-    backend_type: str | None = None,
 ) -> None:
     # Always consume a published shape so it cannot leak into a later request.
     shape = take_lifecycle_history_shape()
     if not lifecycle_history_enabled():
         return
+    backend_type = resolve_history_backend_type(request, response.id)
     tenant_name, namespace = _tenant_context()
     if shape is not None:
         image_uri = shape.image_uri

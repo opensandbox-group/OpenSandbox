@@ -27,6 +27,7 @@ from opensandbox_server.services.lifecycle_history import (
     _parse_memory_gi,
     load_sandbox_for_history_delete,
     publish_lifecycle_history_shape,
+    resolve_history_backend_type,
     schedule_lifecycle_history_create,
     schedule_lifecycle_history_metadata,
     shape_from_pool_manifest,
@@ -47,6 +48,30 @@ def test_history_metadata_drops_empty() -> None:
 def test_bare_memory_quantity_is_bytes() -> None:
     assert _parse_memory_gi("1073741824") == 1
     assert _parse_memory_gi("512Mi") == 0.5
+
+
+_MIN_RUNTIME = {"type": "kubernetes", "execd_image": "example/execd:latest"}
+
+
+def test_resolve_history_backend_type_from_create_routing(monkeypatch) -> None:
+    from opensandbox_server.config import AppConfig
+
+    monkeypatch.setattr(
+        "opensandbox_server.services.lifecycle_history.get_config",
+        lambda: AppConfig.model_validate({"runtime": _MIN_RUNTIME}),
+    )
+    base = CreateSandboxRequest(
+        image=ImageSpec(uri="img:1"),
+        entrypoint=["sleep"],
+        timeout=60,
+        resourceLimits=ResourceLimits(root={"cpu": "1", "memory": "512Mi"}),
+    )
+    assert resolve_history_backend_type(base, "sbx-pod-1") == "kubernetes"
+    assert resolve_history_backend_type(
+        base.model_copy(update={"templateId": "tpl-a"}),
+        "fsb-xyz",
+    ) == "fast-sandbox"
+    assert resolve_history_backend_type(base, "fsb-xyz") == "fast-sandbox"
 
 
 def test_delete_lookup_is_skipped_when_audit_is_disabled(monkeypatch) -> None:
@@ -112,6 +137,13 @@ def test_schedule_create_records_published_shape(monkeypatch) -> None:
         def add_task(self, func, **kwargs) -> None:  # type: ignore[no-untyped-def]
             self.calls.append((func, kwargs))
 
+    from opensandbox_server.config import AppConfig
+
+    monkeypatch.setattr(
+        audit_module,
+        "get_config",
+        lambda: AppConfig.model_validate({"runtime": _MIN_RUNTIME}),
+    )
     monkeypatch.setattr(audit_module, "lifecycle_history_enabled", lambda: True)
     monkeypatch.setattr(audit_module, "get_lifecycle_history_repository", lambda: _Repo())
     monkeypatch.setattr(audit_module, "_tenant_context", lambda: ("acme", "ns-acme"))
@@ -137,6 +169,7 @@ def test_schedule_create_records_published_shape(monkeypatch) -> None:
     assert recorded["image_uri"] == "pool.example/sandbox:1"
     assert recorded["cpu_limit"] == "2"
     assert recorded["memory_gi"] == 1
+    assert recorded["backend_type"] == "kubernetes"
 
 
 def test_schedule_metadata_patch_records_current_labels(monkeypatch) -> None:
