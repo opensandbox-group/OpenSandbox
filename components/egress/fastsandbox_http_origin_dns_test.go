@@ -21,7 +21,9 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,18 +34,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
+func inOriginDNSFixture(t *testing.T) bool {
+	t.Helper()
 	// The DNS proxy caches nameserver exemptions process-wide. Isolate the
 	// loopback exemption so this fixture can forward without SO_MARK on Linux.
 	const childEnv = "OPENSANDBOX_TEST_HTTP_ORIGINS_DNS_CHILD"
 	if os.Getenv(childEnv) != "1" {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFastSandboxHTTPOriginsPolicyMutationRevokesPin$")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
 		cmd.Env = append(os.Environ(), childEnv+"=1", constants.EnvNameserverExempt+"=127.0.0.1")
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", output)
+		return false
+	}
+	return true
+}
+
+func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
+	if !inOriginDNSFixture(t) {
 		return
 	}
-
 	for _, mutation := range []string{http.MethodPut, http.MethodDelete, "null binding"} {
 		t.Run(mutation, func(t *testing.T) {
 			s, reg, _ := fastSandboxTestServer(t)
@@ -84,6 +93,67 @@ func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
 			require.False(t, scope.Allows(scope.Pin(dest), host))
 		})
 	}
+}
+
+func TestFastSandboxHTTPOriginsDuringVaultExport(t *testing.T) {
+	if !inOriginDNSFixture(t) {
+		return
+	}
+	h := newVaultPersistHarness(t)
+	s := h.srv
+	s.startSubjectDrainWithTLSAdmission(true)
+	t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+	receiver := readinessReceiver(t, s)
+	register := func(uid, ip string) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, ip, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		waitReadiness(t, s, uid, testFenceR, testFenceA)
+	}
+	register(snapshotTestUID, snapshotTestIP)
+	source := netip.MustParseAddr("127.0.0.1")
+	register(testUID, source.String())
+	subj := subject.FromSandboxUID(testUID)
+	body := strings.Replace(vaultCredential(), `"hosts":`, `"schemes":["http"],"hosts":`, 1)
+	require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, testUID, body, "").Code)
+	checkMutationInstalled(t, s, receiver, testUID, testFenceR, testFenceA)
+	scope := s.httpOriginsForDNS(subj, source, h.reg.EffectivePolicy(subj))
+	require.NotNil(t, scope)
+	proxy := startOriginTestDNS(t, s, subj)
+
+	entered, resume := make(chan struct{}), make(chan struct{})
+	h.fileFor(snapshotTestUID).onSnapshot = sync.OnceFunc(func() {
+		close(entered)
+		<-resume
+	})
+	export := snapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"))
+	result := make(chan int, 1)
+	go func() { result <- doAction(t, s, export).Code }()
+	finishExport := sync.OnceFunc(func() {
+		close(resume)
+		require.Equal(t, http.StatusOK, <-result)
+	})
+	defer finishExport()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Vault export did not reach its source snapshot")
+	}
+
+	host := "api.example.com"
+	dest := netip.MustParseAddrPort("192.0.2.19:80")
+	query := func() {
+		t.Helper()
+		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+		require.Len(t, reply.Answer, 1)
+	}
+	query()
+	require.Nil(t, s.httpOriginsForDNS(subj, source, h.reg.EffectivePolicy(subj)))
+	require.False(t, scope.Allows(scope.Pin(dest), host))
+	finishExport()
+	query()
+	require.Eventually(t, func() bool { return scope.Allows(scope.Pin(dest), host) }, time.Second, 5*time.Millisecond)
 }
 
 func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.Subject) string {

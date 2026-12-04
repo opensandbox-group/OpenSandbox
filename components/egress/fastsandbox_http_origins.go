@@ -42,7 +42,9 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	if !registered {
 		return nil
 	}
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return nil
+	}
 	defer s.mu.Unlock()
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission || d.httpOrigins[subj] == nil {
