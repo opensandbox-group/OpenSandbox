@@ -65,7 +65,7 @@ func (w *WarmAgent) claimOperation(ctx context.Context, request *sandboxv1alpha1
 	if err := snapshotuse.ValidateWarmRequestSource(current, source); err != nil {
 		return nil, err
 	}
-	_, publication, err := a.publicationIntent(source, a.ArtifactStore)
+	_, publication, err := a.publicationReadIntent(source, a.ArtifactStore)
 	if err != nil {
 		return nil, err
 	}

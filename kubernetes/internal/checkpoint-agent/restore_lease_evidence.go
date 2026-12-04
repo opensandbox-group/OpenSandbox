@@ -3,6 +3,7 @@ package checkpointagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -133,6 +134,41 @@ func driveIndex(slot string) (int, error) {
 		return 0, fmt.Errorf("invalid slot")
 	}
 	return index, nil
+}
+
+// VerifyPublishedLeaseEvidence proves that the source publisher recorded a
+// containerd content lease for one checkpoint disk under a shared, verified
+// root. It never contacts the source node's local containerd, so a warm target
+// on another node can validate source disk ownership from the sealed evidence.
+func VerifyPublishedLeaseEvidence(root, snapshotUID, dmUUID, leaseID string) error {
+	if strings.TrimSpace(root) != root || !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return errors.New("shared lease evidence root is unavailable")
+	}
+	for _, value := range []string{snapshotUID, dmUUID, leaseID} {
+		if !restoreIDRE.MatchString(value) {
+			return errors.New("shared lease evidence identity is invalid")
+		}
+	}
+	dir := filepath.Join(root, snapshotUID)
+	if err := validateRealDirectoryAncestors(dir); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, dmUUID)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect shared lease evidence: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("shared lease evidence is not a regular file")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read shared lease evidence: %w", err)
+	}
+	if strings.TrimSpace(string(raw)) != leaseID {
+		return errors.New("shared lease evidence differs from the sealed manifest")
+	}
+	return nil
 }
 
 func writeLeaseEvidence(root, dmUUID, leaseID string) error {

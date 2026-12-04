@@ -78,6 +78,25 @@ func TestWarmMappingControllerPersistsConsumerBeforeSourceRead(t *testing.T) {
 	require.NotEqual(t, sandboxv1alpha1.WarmMappingPhaseReady, current.Status.Phase)
 }
 
+// The recorded source node is provenance, not the execution node. An unclaimed
+// request may name any Ready pool node, including one that is not the source.
+func TestWarmMappingControllerAcceptsNonSourceTargetNode(t *testing.T) {
+	r, m, _ := warmControllerFixture(t, false)
+	target := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-219"},
+		Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
+	}
+	require.NoError(t, r.Client.Create(context.Background(), target))
+	m.Spec.NodeName = "node-219"
+	require.NoError(t, r.Client.Update(context.Background(), m))
+	runWarmController(t, r, m)
+	runWarmController(t, r, m)
+	current := getControllerWarm(t, r, client.ObjectKeyFromObject(m))
+	require.Contains(t, current.Finalizers, snapshotuse.WarmConsumerFinalizer)
+	require.Empty(t, current.Status.OperationID, "controller fabricated a node claim")
+	require.NotEqual(t, sandboxv1alpha1.WarmMappingPhaseFailed, current.Status.Phase)
+}
+
 func TestWarmMappingControllerTimesOutUnclaimedWithoutInventingEffects(t *testing.T) {
 	r, m, _ := warmControllerFixture(t, false)
 	r.Now = func() time.Time { return m.CreationTimestamp.Add(16 * time.Minute) }

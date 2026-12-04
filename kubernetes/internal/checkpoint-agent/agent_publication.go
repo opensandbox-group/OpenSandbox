@@ -45,12 +45,30 @@ func (a *Agent) matchesPublicationOwner(recorded, expected PublicationOwner) boo
 }
 
 func (a *Agent) publicationIntent(snapshot *sandboxv1alpha1.SandboxSnapshot, store ArtifactStore) (PublicationJournal, PublicationRecord, error) {
-	owner := PublicationOwner{
-		Identity:  OperationIdentity{CRUID: string(snapshot.UID), Generation: snapshot.Generation, Operation: OperationCheckpoint, OperationID: snapshot.Annotations[ClaimOperationAnnotation]},
-		Namespace: snapshot.Namespace, SnapshotName: snapshot.Name, NodeName: a.NodeName,
-	}
 	if snapshot.Annotations[ClaimNodeAnnotation] != a.NodeName {
 		return PublicationJournal{}, PublicationRecord{}, errors.New("publication claim node does not match")
+	}
+	return a.publicationIntentForNode(snapshot, store, a.NodeName)
+}
+
+// publicationReadIntent describes a sealed publication as recorded by its
+// publishing node. Warm may execute on another node and must not claim the
+// source identity; it only reads the source-owned journal and artifacts.
+func (a *Agent) publicationReadIntent(snapshot *sandboxv1alpha1.SandboxSnapshot, store ArtifactStore) (PublicationJournal, PublicationRecord, error) {
+	sourceNode := strings.TrimSpace(snapshot.Status.SourceNodeName)
+	if sourceNode == "" {
+		return PublicationJournal{}, PublicationRecord{}, errors.New("publication source node is not recorded")
+	}
+	if snapshot.Annotations[ClaimNodeAnnotation] != sourceNode {
+		return PublicationJournal{}, PublicationRecord{}, errors.New("publication claim node differs from its recorded source")
+	}
+	return a.publicationIntentForNode(snapshot, store, sourceNode)
+}
+
+func (a *Agent) publicationIntentForNode(snapshot *sandboxv1alpha1.SandboxSnapshot, store ArtifactStore, nodeName string) (PublicationJournal, PublicationRecord, error) {
+	owner := PublicationOwner{
+		Identity:  OperationIdentity{CRUID: string(snapshot.UID), Generation: snapshot.Generation, Operation: OperationCheckpoint, OperationID: snapshot.Annotations[ClaimOperationAnnotation]},
+		Namespace: snapshot.Namespace, SnapshotName: snapshot.Name, NodeName: nodeName,
 	}
 	roots := []struct {
 		target *string
