@@ -209,3 +209,52 @@ func TestInitCgroupQoS_AdaptiveSmallMemoryReserve(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "234881024", string(wkMax)) // 224 MiB
 }
+
+func TestEnableSubtreeControllersBatchesReadOnlyWrite(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root user so the cgroup control file is unwritable")
+	}
+	baseDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o600))
+	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	require.NoError(t, os.WriteFile(subtreePath, nil, 0o600))
+	require.NoError(t, os.Chmod(subtreePath, 0o444))
+
+	active, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"})
+
+	assert.Empty(t, active)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "+cpu +memory +pids")
+}
+
+func TestEnableSubtreeControllersSkipsAlreadyEnabledWrites(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root user so the cgroup control file is unwritable")
+	}
+	baseDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o600))
+	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	require.NoError(t, os.WriteFile(subtreePath, []byte("cpu memory pids\n"), 0o600))
+	require.NoError(t, os.Chmod(subtreePath, 0o444))
+
+	active, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"})
+
+	assert.Equal(t, []string{"cpu", "memory", "pids"}, active)
+	assert.Empty(t, warnings)
+}
+
+func TestMoveExistingBaseProcsSkipsProcessFreeBase(t *testing.T) {
+	origSelfPID := cgroupQoSSelfPID
+	cgroupQoSSelfPID = func() int { return 4242 }
+	t.Cleanup(func() { cgroupQoSSelfPID = origSelfPID })
+
+	baseDir := t.TempDir()
+	systemDir := filepath.Join(baseDir, cgroupSystemDirName)
+	require.NoError(t, os.MkdirAll(systemDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.procs"), nil, 0o600))
+
+	require.NoError(t, moveExistingBaseProcs(baseDir, systemDir, ""))
+
+	_, err := os.Stat(filepath.Join(systemDir, "cgroup.procs"))
+	assert.True(t, os.IsNotExist(err), "process-free base must not trigger a self migration write")
+}
