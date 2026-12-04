@@ -94,7 +94,9 @@ func startGRPCBackend(t *testing.T) *grpcBackend {
 // one port.
 func startH2CIngress(t *testing.T) string {
 	t.Helper()
+	previousLogger := Logger
 	Logger = slogger.MustNew(slogger.Config{Level: "debug"})
+	t.Cleanup(func() { Logger = previousLogger })
 	provider := &mockProvider{endpoints: map[string]string{grpcTestSandbox: "127.0.0.1"}}
 	server := httptest.NewUnstartedServer(NewProxy(context.Background(), provider, ModeHeader, nil, nil, nil))
 	server.Config.Protocols = new(http.Protocols)
@@ -231,7 +233,7 @@ func TestGRPCFullDuplexIsNotBuffered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	t.Cleanup(func() { _ = resp.Body.Close() })
 
 	for i := 1; i <= 2; i++ {
 		msg := fmt.Sprintf("ping%d", i)
@@ -270,7 +272,7 @@ func h2cRequestBody(t *testing.T, method, contentType, port string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	t.Cleanup(func() { _ = resp.Body.Close() })
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, body %q", resp.StatusCode, body)
