@@ -284,7 +284,7 @@ func TestOSEP0015MockFullChainCheckpointToRestore(t *testing.T) {
 	restoreStarted := time.Now()
 	currentRestore := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(ctx, client.ObjectKey{Namespace: namespace, Name: restore.Name}, currentRestore))
-	require.NoError(t, reconciler.reconcileRestore(ctx, currentRestore))
+	dispatchRestoreForTest(t, reconciler, currentRestore)
 	stage("restore-pod-create", restoreStarted)
 
 	restorePod := &corev1.Pod{}
@@ -307,7 +307,7 @@ func TestOSEP0015MockFullChainCheckpointToRestore(t *testing.T) {
 	restoreReadyStarted := time.Now()
 	currentRestore = &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(ctx, client.ObjectKey{Namespace: namespace, Name: restore.Name}, currentRestore))
-	require.NoError(t, reconciler.reconcileRestore(ctx, currentRestore))
+	dispatchRestoreForTest(t, reconciler, currentRestore)
 	stage("restore-ready-execd", restoreReadyStarted)
 
 	finalRestore := &sandboxv1alpha1.BatchSandbox{}
