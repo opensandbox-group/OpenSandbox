@@ -110,6 +110,27 @@ func newHTTPTransport(observer connectivity.Observer, pool *httpConnectionPoolCo
 	return transport
 }
 
+// newGRPCTransport returns the upstream transport for native gRPC requests:
+// HTTP/2 only, as h2c for http:// targets and via ALPN for https:// targets,
+// with the same pool settings and dial observation as the HTTP/1.1 transport.
+func newGRPCTransport(observer connectivity.Observer, pool *httpConnectionPoolConfig) http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil
+	}
+	transport := base.Clone()
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP2(true)
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	if pool != nil {
+		transport.MaxIdleConns = pool.maxIdleConns
+		transport.MaxIdleConnsPerHost = pool.maxIdleConnsPerHost
+		transport.IdleConnTimeout = pool.idleConnTimeout
+	}
+	observeTransport(transport, observer, "http")
+	return transport
+}
+
 func newObservedWebSocketHTTPClient(observer connectivity.Observer) *http.Client {
 	if observer == nil {
 		return nil

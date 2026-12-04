@@ -72,6 +72,7 @@ type Proxy struct {
 	fastSandboxNamespace string
 
 	httpTransport             http.RoundTripper
+	grpcTransport             http.RoundTripper
 	fastPathHTTPTransport     http.RoundTripper
 	fastPathTransportOnce     sync.Once
 	websocketClient           *http.Client
@@ -93,6 +94,10 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 	if transport, ok := httpTransport.(*http.Transport); ok {
 		enableFastPathDialTimeout(transport)
 	}
+	grpcTransport := newGRPCTransport(options.connectObserver, options.httpConnectionPool)
+	if transport, ok := grpcTransport.(*http.Transport); ok {
+		enableFastPathDialTimeout(transport)
+	}
 	websocketClient := newObservedWebSocketHTTPClient(options.connectObserver)
 	if websocketClient != nil {
 		if transport, ok := websocketClient.Transport.(*http.Transport); ok {
@@ -109,6 +114,7 @@ func NewProxy(_ context.Context, sandboxProvider sandbox.Provider, mode Mode, re
 		scope:                     scope,
 		fastSandboxNamespace:      options.fastSandboxNamespace,
 		httpTransport:             httpTransport,
+		grpcTransport:             grpcTransport,
 		websocketClient:           websocketClient,
 		websocketMessageSizeLimit: options.webSocketMessageSizeLimit,
 	}
@@ -119,7 +125,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).EnableFullDuplex()
 
 	start := time.Now()
-	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, outcome: "ingress_error"}
+	sw := &statusCapturingResponseWriter{ResponseWriter: w, statusCode: http.StatusOK, outcome: "ingress_error", http1: r.ProtoMajor == 1}
 	// Full duplex disables net/http's unread-body close announcement; restore it in the writer.
 	if r.Body != nil && r.ContentLength != 0 {
 		body := &requestBody{ReadCloser: r.Body, size: r.ContentLength}
@@ -201,13 +207,13 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 		if errors.As(err, &detailed) {
 			Logger.With(slogger.Field{Key: "error", Value: detailed.InternalCause()}).Errorf("ingress: provider resolution failed")
 		}
-		if respondWakeTimeout(sw, err) {
+		if respondWakeTimeout(sw, r, err) {
 			return
 		}
 		if status == 0 {
 			status = http.StatusBadRequest
 		}
-		writeIngressError(sw, err, status)
+		writeIngressError(sw, r, err, status)
 		return
 	}
 
@@ -226,7 +232,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	targetURL, code, err := p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, code)
+		writeIngressError(sw, r, err, code)
 		return
 	}
 
@@ -267,7 +273,7 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	if replay.wakeErr != nil {
 		sw.outcome = "wake_error"
 		if status := httpStatusForWakeErr(replay.wakeErr); status != 0 {
-			writeIngressError(sw, replay.wakeErr, status)
+			writeIngressError(sw, r, replay.wakeErr, status)
 		}
 		return
 	}
@@ -279,14 +285,14 @@ func (p *Proxy) handle(sw *statusCapturingResponseWriter, r *http.Request) {
 	endpoint, err := p.resolveEndpoint(r.Context(), target)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, providerErrHTTPStatus(err))
+		writeIngressError(sw, r, err, providerErrHTTPStatus(err))
 		return
 	}
 	host.info = endpoint
 	targetURL, code, err = p.resolveRealHost(host, r.URL)
 	if err != nil {
 		sw.outcome = outcomeRoutingError
-		writeIngressError(sw, err, code)
+		writeIngressError(sw, r, err, code)
 		return
 	}
 	p.applyUpstreamRequest(r, host, targetURL)
@@ -389,10 +395,19 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		proxy := &httpProxy{
 			responseObservers: observers,
 			errorObserver:     observeError,
-			transport:         transport,
+			transport:         p.requestTransport(r, transport),
 		}
 		proxy.ServeHTTP(w, r)
 	}
+}
+
+// requestTransport picks the upstream transport for r: native gRPC needs the
+// HTTP/2 transport, everything else keeps the transport serve selected.
+func (p *Proxy) requestTransport(r *http.Request, transport http.RoundTripper) http.RoundTripper {
+	if isGRPCRequest(r) && p.grpcTransport != nil {
+		return p.grpcTransport
+	}
+	return transport
 }
 
 func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) func(*http.Response) {
