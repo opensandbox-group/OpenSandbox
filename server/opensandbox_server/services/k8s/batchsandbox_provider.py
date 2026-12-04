@@ -1160,7 +1160,7 @@ class BatchSandboxProvider(WorkloadProvider):
         - Paused + ResumeFailed=True: allowed (retry after failure, server internally patches nil->false)
         - Resuming/Pausing: not allowed (operation in progress)
         - Succeed: not allowed (not paused)
-        - Failed + ResumeFailed=True: allowed (explicit resume retry)
+        - Failed + ResumeFailed=True: allowed unless a terminal Pod failure was recorded
         - Other Failed: not allowed (sandbox unavailable)
         - Completed: not allowed (workload finished, terminal)
         """
@@ -1173,6 +1173,14 @@ class BatchSandboxProvider(WorkloadProvider):
         conditions = status.get("conditions", [])
 
         resume_failed = self._has_true_condition(conditions, "ResumeFailed")
+        if phase == "Failed" and any(
+            condition.get("type") == "PodFailed"
+            and condition.get("status") == "True"
+            # Match the controller's terminal Pod failure reasons.
+            and condition.get("reason") in {"PodFailed", "ContainerFailed", "InitContainerFailed"}
+            for condition in conditions
+        ):
+            raise ValueError("Cannot resume: sandbox is not available after a terminal Pod failure")
 
         if phase == "Paused" or (phase == "Failed" and resume_failed):
             pass

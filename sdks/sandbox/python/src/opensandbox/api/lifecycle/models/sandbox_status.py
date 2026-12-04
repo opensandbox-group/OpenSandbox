@@ -52,7 +52,7 @@ class SandboxStatus:
             - Pausing → Paused (pause operation completes)
             - Paused → Resuming (when resume is requested)
             - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with
-            ResumeFailed=True)
+            ResumeFailed=True and no terminal Pod failure)
             - Resuming → Running (when resume operation completes)
             - Running/Paused → Stopping (when kill is requested or TTL expires)
             - Stopping → Terminated (kill/timeout operation completes)

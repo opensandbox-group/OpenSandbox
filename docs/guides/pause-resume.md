@@ -62,7 +62,7 @@ The sandbox transitions through both stable and intermediate states:
 
 The Lifecycle API exposes only the coarse-grained sandbox states above. For detailed snapshot progress, inspect the internal `SandboxSnapshot` resource:
 
-Pod termination can continue after the controller reports `Paused`. A resume request can be submitted during this interval; the controller waits for the old Pod to be removed before recreating its replacement. Pods with a deletion timestamp do not contribute new runtime failure conditions, including terminal exit statuses reported by Kubernetes during deletion. A replacement Pod failure remains visible on the sandbox. For Kubernetes BatchSandbox, an explicit resume request can retry a sandbox in `Failed` when `ResumeFailed=True` is recorded. Ordinary `Failed` sandboxes still reject resume.
+Pod termination can continue after the controller reports `Paused`. A resume request can be submitted during this interval; the controller waits for the old Pod to be removed before recreating its replacement. Pods with a deletion timestamp do not contribute new runtime failure conditions, including terminal exit statuses reported by Kubernetes during deletion. A replacement Pod failure remains visible on the sandbox. For Kubernetes BatchSandbox, an explicit resume request can retry a sandbox in `Failed` when `ResumeFailed=True` is recorded. The server returns HTTP 409 if the controller recorded a terminal Pod failure or the sandbox failed outside resume.
 
 - `Pending`: snapshot request accepted, waiting to resolve source Pod / create commit Job
 - `Committing`: commit Job is running and pushing snapshot images

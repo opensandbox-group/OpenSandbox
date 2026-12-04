@@ -961,38 +961,35 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Paused"))
 			}, 3*time.Minute).Should(Succeed())
 
-			By("tampering SandboxSnapshot with invalid image URI")
-			cmd = exec.Command("kubectl", "get", "sandboxsnapshot", sandboxName+"-pause",
-				"-n", pauseResumeNamespace, "-o", "jsonpath={.status.containers}")
-			originalOutput, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			var originalContainers []interface{}
-			Expect(json.Unmarshal([]byte(originalOutput), &originalContainers)).To(Succeed())
-			Expect(originalContainers).To(HaveLen(1))
-			originalContainer, ok := originalContainers[0].(map[string]interface{})
-			Expect(ok).To(BeTrue())
-			imageDigest, ok := originalContainer["imageDigest"].(string)
-			Expect(ok).To(BeTrue())
-			Expect(imageDigest).NotTo(BeEmpty())
-			// `kubectl patch --subresource=status` requires kubectl v1.24+, so write
-			// the tampered status through the raw status subresource endpoint
-			// instead; that keeps the suite runnable against older kubectl (e.g.
-			// v1.22) with identical semantics: a JSON merge patch of
-			// status.containers replaces the whole array.
-			tamperedContainers := []interface{}{
-				map[string]interface{}{
-					"containerName": "sandbox-container",
-					"imageUri":      "invalid.registry/unreachable/image:nonexistent",
-					"imageDigest":   imageDigest,
-				},
+			// The registry stores snapshots on emptyDir. Change only its Service
+			// selector so the exact snapshot reference becomes pullable again.
+			patchRegistry := func(patch string) error {
+				_, err := utils.Run(exec.Command("kubectl", "patch", "service", "docker-registry",
+					"-n", pauseResumeNamespace, "--type=merge", "-p", patch))
+				return err
 			}
-			Expect(patchSandboxSnapshotStatusContainers(
-				pauseResumeNamespace, sandboxName+"-pause", tamperedContainers)).To(Succeed())
+			const disconnectRegistry = `{"spec":{"selector":{"pause-resume-test":"disconnected"}}}`
+			const reconnectRegistry = `{"spec":{"selector":{"pause-resume-test":null}}}`
+			DeferCleanup(func() { Expect(patchRegistry(reconnectRegistry)).To(Succeed()) })
 
-			By("triggering resume with tampered snapshot")
+			By("making the snapshot registry temporarily unreachable")
+			Expect(patchRegistry(disconnectRegistry)).To(Succeed())
+			Eventually(func(g Gomega) {
+				addresses, err := utils.Run(exec.Command("kubectl", "get", "endpointslices",
+					"-n", pauseResumeNamespace, "-l", "kubernetes.io/service-name=docker-registry",
+					"-o", "jsonpath={.items[*].endpoints[*].addresses[*]}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(addresses)).To(BeEmpty())
+			}, time.Minute).Should(Succeed())
+
+			By("triggering resume while the snapshot registry is unreachable")
+			// Force a pull even if the snapshot commit left an image in the node cache.
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
-				"-n", pauseResumeNamespace, "--type=merge",
-				"-p", `{"spec":{"pause":false}}`)
+				"-n", pauseResumeNamespace, "--type=json",
+				"-p", `[
+					{"op":"add","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"Always"},
+					{"op":"replace","path":"/spec/pause","value":false}
+				]`)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
@@ -1061,18 +1058,21 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(observed).To(BeNumerically(">=", generation))
 					g.Expect(fields[1]).To(Equal(phase))
-					if resumeFailed != "" {
-						g.Expect(fields[2]).To(Equal(resumeFailed))
-					}
+					g.Expect(fields[2]).To(Equal(resumeFailed))
 				}, 3*time.Minute, 2*time.Second).Should(Succeed())
 			}
 
 			By("retrying while the snapshot image is still unavailable")
 			waitForRetry(retryResume(), "Failed", "True")
 
-			By("restoring the valid snapshot image and explicitly retrying")
-			Expect(patchSandboxSnapshotStatusContainers(
-				pauseResumeNamespace, sandboxName+"-pause", originalContainers)).To(Succeed())
+			By("restoring the registry and waiting for the same pod to pull its image")
+			Expect(patchRegistry(reconnectRegistry)).To(Succeed())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "--for=condition=Ready", "--timeout=7m",
+				"pod/"+podValue("metadata.name"), "-n", pauseResumeNamespace))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(podValue("metadata.uid")).To(Equal(failedPodUID))
+
+			By("explicitly retrying once the original snapshot can run")
 			waitForRetry(retryResume(), "Succeed", "")
 			Expect(podValue("metadata.uid")).To(Equal(failedPodUID))
 			output, err = utils.Run(exec.Command("kubectl", "exec", podValue("metadata.name"), "-n", pauseResumeNamespace,
@@ -1088,59 +1088,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 	})
 })
 
-// patchSandboxSnapshotStatusContainers replaces status.containers of the named
-// SandboxSnapshot through the raw status subresource endpoint. It is the
-// equivalent of `kubectl patch --type=merge --subresource=status` for kubectl
-// versions older than v1.24, where the --subresource flag does not exist: read
-// the current object, swap in the new containers array, and PUT it back with
-// `kubectl replace --raw`, which has been available since well before v1.22.
-// The read-modify-write round trip is retried so that a concurrent controller
-// status update (409 Conflict) between the GET and the PUT cannot flake the
-// caller.
-func patchSandboxSnapshotStatusContainers(namespace, name string, containers []interface{}) error {
-	rawPath := fmt.Sprintf("/apis/sandbox.opensandbox.io/v1alpha1/namespaces/%s/sandboxsnapshots/%s/status",
-		namespace, name)
-	bodyFile, err := os.CreateTemp("", "sandboxsnapshot-status-*.json")
-	if err != nil {
-		return fmt.Errorf("create temp file for the status body: %w", err)
-	}
-	defer os.Remove(bodyFile.Name())
-
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		current, err := utils.Run(exec.Command("kubectl", "get", "sandboxsnapshot", name,
-			"-n", namespace, "-o", "json"))
-		if err != nil {
-			return fmt.Errorf("get sandboxsnapshot %s: %w", name, err)
-		}
-		var obj map[string]interface{}
-		if err := json.Unmarshal([]byte(current), &obj); err != nil {
-			return fmt.Errorf("parse sandboxsnapshot %s: %w", name, err)
-		}
-		status, ok := obj["status"].(map[string]interface{})
-		if !ok {
-			status = map[string]interface{}{}
-			obj["status"] = status
-		}
-		status["containers"] = containers
-		updated, err := json.Marshal(obj)
-		if err != nil {
-			return fmt.Errorf("serialize sandboxsnapshot %s: %w", name, err)
-		}
-		if err := os.WriteFile(bodyFile.Name(), updated, 0600); err != nil {
-			return fmt.Errorf("write the status body: %w", err)
-		}
-		if _, err := utils.Run(exec.Command("kubectl", "replace", "--raw", rawPath,
-			"-f", bodyFile.Name())); err != nil {
-			lastErr = fmt.Errorf("put the status of sandboxsnapshot %s: %w", name, err)
-			continue
-		}
-		return nil
-	}
-	return lastErr
-}
-
-// createHtpasswdSecret creates the htpasswd secret for registry authentication.
 // Docker Registry v2 only supports bcrypt hashes, not MD5 ($apr1$) or SHA1.
 func createHtpasswdSecret(namespace string) error {
 	htpasswdEntry := ""

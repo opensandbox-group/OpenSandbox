@@ -284,7 +284,7 @@ def resume_sandbox(
     Resume a sandbox.
 
     Resume execution of a paused sandbox. An explicit retry is also accepted for
-    a Kubernetes BatchSandbox in Failed when its ResumeFailed condition is True.
+    a Kubernetes BatchSandbox in Failed with ResumeFailed=True and no terminal Pod failure.
     Other Failed sandboxes return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
