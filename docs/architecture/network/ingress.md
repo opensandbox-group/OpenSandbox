@@ -37,7 +37,7 @@ Once a sandbox is reached, its responses pass through **verbatim**, including re
 
 ## Upstream HTTP connection reuse
 
-Each ingress replica reuses one HTTP transport across requests to different sandbox upstreams. Its idle connection pool can be configured independently of connection observation; WebSocket traffic keeps a separate transport, and native gRPC uses its own h2c transport with the same pool settings. See [Ingress HTTP connection pool](/guides/ingress-connection-pool) for configuration and zero-value semantics, and the [defaults decision](/architecture/network/ingress-http-pool-defaults) for compatibility and resource trade-offs.
+Each ingress replica reuses one HTTP transport across requests to different sandbox upstreams. Its idle connection pool can be configured independently of connection observation; WebSocket traffic keeps a separate transport, and native gRPC uses its own HTTP/2 transport with the same pool settings. See [Ingress HTTP connection pool](/guides/ingress-connection-pool) for configuration and zero-value semantics, and the [defaults decision](/architecture/network/ingress-http-pool-defaults) for compatibility and resource trade-offs.
 
 ## WebSocket support
 
@@ -54,10 +54,10 @@ WebSocket is a first-class path, not an upgrade hack bolted onto HTTP proxying:
 Native gRPC reaches sandbox ports over cleartext HTTP/2 (h2c prior knowledge) on the same listener port as HTTP/1.1 and WebSocket. It is off by default: start the ingress with `--h2c-enabled` (Helm: `gateway.h2cEnabled: true`). Without it, h2c connections are rejected and HTTP/1.1 and WebSocket behave exactly as before.
 
 - Unary, server-streaming, client-streaming, and bidirectional streaming calls are supported; streams flow message by message, and `grpc-status` trailers reach the client unchanged.
-- A request is treated as gRPC when it arrives over HTTP/2 with `Content-Type: application/grpc` or `application/grpc+<codec>`; it is forwarded to the sandbox over h2c. gRPC-Web and all other HTTP keep the HTTP/1.1 upstream path.
+- A request is treated as gRPC when it arrives over HTTP/2 with `Content-Type: application/grpc` or `application/grpc+<codec>`; it is forwarded to the sandbox over HTTP/2 (h2c, or TLS when the route is `https`). gRPC-Web and all other HTTP keep the HTTP/1.1 upstream path.
 - Route with the `:authority` `<sandbox-id>-<port>.<domain>` or with the `opensandbox-ingress-to` metadata key. Platform metadata (`opensandbox-ingress-to`, `opensandbox-secure-access`, `opensandbox-access-renew`) is stripped before forwarding, as for HTTP headers.
 - Wake-on-access parks the call before it is forwarded. gRPC calls are `POST`, so a call that already reached a stale upstream is never replayed.
-- Fast Sandbox routes also need h2c on the Fastlet proxy hop, which is provided by the fast-sandbox platform.
+- Fast Sandbox routes are not supported yet: the sandbox proxy and the Fastlet proxy hops speak HTTP/1.1 only, so a call fails with `UNAVAILABLE` until the fast-sandbox data plane accepts h2c.
 
 ## Fronting ingress with TLS
 
