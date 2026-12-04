@@ -46,6 +46,7 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.factory import create_sandbox_service
+from opensandbox_server.services.helpers import authority_host
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 from opensandbox_server.services.snapshot_service import create_snapshot_service
 from opensandbox_server.services.validators import normalize_network_policy_actions
@@ -513,6 +514,7 @@ def get_sandbox_endpoint(
             mount_prefix = request.url.path.split("/sandboxes/", 1)[0]
             base_url = str(request.base_url).rstrip("/") + mount_prefix
         base_url = base_url.replace("https://", "").replace("http://", "")
+        base_url = authority_host(base_url)
         endpoint.endpoint = f"{base_url}/sandboxes/{sandbox_id}/proxy/{port}"
         if endpoint.headers:
             endpoint.headers = {

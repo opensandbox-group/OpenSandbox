@@ -51,6 +51,7 @@ from opensandbox_server.services.endpoint_auth import (
     merge_endpoint_headers,
 )
 from opensandbox_server.services.helpers import (
+    authority_host,
     forward_mode_egress_env,
     upstream_proxy_egress_env,
 )
@@ -76,7 +77,6 @@ _CONTAINER_RUNTIME_VALUES = frozenset(
 # Bind hosts that name the process's own loopback: inside a container they never reach the
 # host-mapped ports, so they must not switch ``[docker].host_ip`` off (see the resolvers below).
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-
 
 
 def _running_inside_docker_container() -> bool:
@@ -324,7 +324,7 @@ class DockerNetworkingMixin:
             public_host = self._resolve_public_host()
 
         if self.network_mode == HOST_NETWORK_MODE:
-            endpoint = Endpoint(endpoint=f"{public_host}:{port}")
+            endpoint = Endpoint(endpoint=f"{authority_host(public_host)}:{port}")
             container = self._get_container_by_sandbox_id(sandbox_id)
             if use_proxy_host:
                 self._reject_proxy_unless_running(sandbox_id, container, port)
@@ -410,7 +410,7 @@ class DockerNetworkingMixin:
                         "message": "Missing host port mapping for container port 8080.",
                     },
                 )
-            endpoint = Endpoint(endpoint=f"{public_host}:{http_host_port}")
+            endpoint = Endpoint(endpoint=f"{authority_host(public_host)}:{http_host_port}")
             if include_egress_auth_headers:
                 self._attach_egress_auth_headers(endpoint, labels, port)
             return endpoint
@@ -424,7 +424,7 @@ class DockerNetworkingMixin:
                 },
             )
 
-        endpoint = Endpoint(endpoint=f"{public_host}:{execd_host_port}/proxy/{port}")
+        endpoint = Endpoint(endpoint=f"{authority_host(public_host)}:{execd_host_port}/proxy/{port}")
         if include_egress_auth_headers:
             self._attach_egress_auth_headers(endpoint, labels, port)
         return endpoint
@@ -499,7 +499,7 @@ class DockerNetworkingMixin:
             endpoint = Endpoint(endpoint=f"127.0.0.1:{port}")
         else:
             ip_address = self._extract_bridge_ip(container)
-            endpoint = Endpoint(endpoint=f"{ip_address}:{port}")
+            endpoint = Endpoint(endpoint=f"{authority_host(ip_address)}:{port}")
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         self._attach_egress_auth_headers(endpoint, labels, port)
         return endpoint
@@ -728,7 +728,7 @@ class DockerNetworkingMixin:
         timeout_seconds: float,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
-        url = f"http://{self._resolve_proxy_host()}:{host_port}/healthz"
+        url = f"http://{authority_host(self._resolve_proxy_host())}:{host_port}/healthz"
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             request = urllib.request.Request(

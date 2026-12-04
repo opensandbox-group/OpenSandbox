@@ -202,6 +202,33 @@ def test_get_endpoint_use_server_proxy_without_mount_prefix(
     assert response.json()["endpoint"] == "testserver/sandboxes/sbx-001/proxy/44772"
 
 
+def test_get_endpoint_use_server_proxy_brackets_ipv6_server_eip(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(endpoint="[2001:db8::10]:40109/proxy/44772")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(
+        lifecycle,
+        "get_config",
+        lambda: SimpleNamespace(server=SimpleNamespace(eip="2001:db8::10")),
+    )
+
+    response = client.get(
+        "/v1/sandboxes/sbx-001/endpoints/44772",
+        params={"use_server_proxy": "true"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["endpoint"] == "[2001:db8::10]/sandboxes/sbx-001/proxy/44772"
+
+
 def test_get_endpoint_use_server_proxy_prefers_server_eip(
     client: TestClient,
     auth_headers: dict,
