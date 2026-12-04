@@ -344,8 +344,12 @@ func TestOrdinaryReloadConsistentDNSDenies(t *testing.T) {
 			_, rest, ok := strings.Cut(script, "add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related jump ")
 			require.True(t, ok, "expected a guarded IPv4 DNS rule")
 			guard, _, _ := strings.Cut(rest, "\n")
-			ruleIndex(t, script, "ip6 daddr @dyn_allow_v6 ct state established,related jump "+guard)
+			lateDrop := ruleIndex(t, script, "ip daddr 192.0.2.20 tcp dport { 8443 } ct state established,related drop")
+			require.Less(t, lateDrop, ruleIndex(t, script, "ct state established,related accept"))
+			require.True(t, m.lastDrops.MatchesFlow(netip.MustParseAddr("192.0.2.20"), 8443), "this withdrawal has no separate keep")
 			for _, dest := range []string{"ip daddr @dyn_allow_v4", "ip6 daddr @dyn_allow_v6"} {
+				jump := ruleIndex(t, script, dest+" ct state established,related jump "+guard)
+				require.Less(t, jump, lateDrop, "the guard must return to the carried withdrawal")
 				require.NotContains(t, script, dest+" ct state established,related accept\n")
 			}
 			freshAccept := min(ruleIndex(t, script, "ip daddr @dyn_allow_v4 accept"), ruleIndex(t, script, "ip6 daddr @dyn_allow_v6 accept"))
