@@ -671,7 +671,7 @@ func (allocator *defaultAllocator) checkRecovery(ctx context.Context) error {
 
 func (allocator *defaultAllocator) getAvailablePodsFromAlloc(ctx context.Context, podAllocation map[string]string, pods []*corev1.Pod) []string {
 	availablePods := make([]string, 0)
-	checked := map[string]error{}
+	checked := map[client.ObjectKey]error{}
 	for _, pod := range pods {
 		if _, ok := podAllocation[pod.Name]; ok {
 			continue

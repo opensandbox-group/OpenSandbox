@@ -37,7 +37,7 @@ from opensandbox_server.services.k8s.client import (
     POOL_KIND,
     POOL_PLURAL,
 )
-from opensandbox_server.services.k8s.volume_helper import template_claim_names
+from opensandbox_server.services.k8s.volume_helper import pool_claim_refs
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +130,8 @@ class PoolService:
         )
 
         try:
-            for claim_name in template_claim_names(request.template):
-                pvc = self._k8s_client.get_pvc(self._namespace, claim_name)
+            for namespace, claim_name in pool_claim_refs(request.template, self._namespace):
+                pvc = self._k8s_client.get_pvc(namespace, claim_name)
                 labels = pvc.metadata.labels if pvc is not None else None
                 if labels and labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) == "workspace":
                     raise HTTPException(

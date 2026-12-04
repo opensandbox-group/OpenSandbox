@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -28,6 +29,8 @@ from kubernetes.client import (
 
 from opensandbox_server.api import volumes
 from opensandbox_server.api.schema import Volume
+from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.services.k8s.volume_helper import batch_claim_names
 from opensandbox_server.services.constants import (
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
@@ -140,9 +143,73 @@ def test_workload_without_pod_remains_in_use(api, k8s_service, group, template):
     k8s_service.k8s_client.delete_pvc.assert_not_called()
 
 
-def test_zero_pod_pool_reserves_name_and_blocks_release_until_reference_removed(api, k8s_service):
+def test_shard_claims_without_pods(api, k8s_service):
+    client = k8s_service.k8s_client
+    client.get_pvc.side_effect = lambda namespace, name: claim(name)
+    client.list_pods.return_value = []
+    volume = {"name": "data", "persistentVolumeClaim": {"claimName": "base"}}
+    patch_volume = {"name": "data", "persistentVolumeClaim": {"claimName": "work"}}
+    spec = {
+        "replicas": 1,
+        "template": {"spec": {"volumes": [volume]}},
+        "shardPatches": [{"spec": {"volumes": [patch_volume]}}],
+    }
+    workload = {
+        "metadata": {"labels": {SANDBOX_ID_LABEL: "paused", SANDBOX_TENANT_LABEL: "alice"}},
+        "spec": spec,
+    }
+    client.list_custom_objects.side_effect = (
+        lambda g, v, ns, plural, **kw: [workload] if plural == "batchsandboxes" else []
+    )
+    assert api.get("/v1/volumes/work").json()["sandboxIds"] == ["paused"]
+    assert api.delete("/v1/volumes/work").status_code == 409
+    assert api.get("/v1/volumes/base").json()["sandboxIds"] == []
+    spec["replicas"] = 2
+    assert api.get("/v1/volumes/base").json()["sandboxIds"] == ["paused"]
+    client.delete_pvc.assert_not_called()
+    spec["shardPatches"].clear()
+    client.get_pvc.side_effect = [claim(), None]
+    assert api.delete("/v1/volumes/work").status_code == 204
+
+
+@pytest.mark.parametrize(
+    ("patch_volumes", "expected"),
+    [
+        ([{"name": "data", "persistentVolumeClaim": {"readOnly": True}}], {"base"}),
+        ([{"name": "data", "$patch": "delete"}], set()),
+        ([{"persistentVolumeClaim": {"claimName": "work"}}], {"base", "work"}),
+        ([{"name": "data", "$retainKeys": ["name", "emptyDir"], "emptyDir": {}}], set()),
+        (
+            [
+                {"$patch": "replace"},
+                {"name": "new", "persistentVolumeClaim": {"claimName": "work"}},
+            ],
+            {"work"},
+        ),
+    ],
+)
+def test_shard_volume_merge(patch_volumes, expected):
+    base = {"name": "data", "persistentVolumeClaim": {"claimName": "base"}}
+    assert (
+        batch_claim_names(
+            {
+                "template": {"spec": {"volumes": [base]}},
+                "shardPatches": [{"spec": {"volumes": patch_volumes}}],
+            }
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("clone", [False, True], ids=["mounted", "clone-source"])
+def test_zero_pod_pool_reserves_name_and_blocks_release_until_reference_removed(
+    api, k8s_service, clone
+):
     client = k8s_service.k8s_client
     volumes = [{"name": "data", "persistentVolumeClaim": {"claimName": "work"}}]
+    if clone:
+        spec = {"dataSource": {"kind": "PersistentVolumeClaim", "name": "work"}}
+        volumes = [{"name": "data", "ephemeral": {"volumeClaimTemplate": {"spec": spec}}}]
     pool = {"spec": {"template": {"spec": {"volumes": volumes}}}}
 
     def list_resources(group, version, namespace, plural, *, fresh):
@@ -159,6 +226,63 @@ def test_zero_pod_pool_reserves_name_and_blocks_release_until_reference_removed(
     volumes.clear()
     client.get_pvc.side_effect = [claim(), None]
     assert api.delete("/v1/volumes/work").status_code == 204
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner,changed,expected_error",
+    [("bob", False, 404), ("alice", True, 409), ("alice", False, None)],
+)
+async def test_template_workspace_mount(
+    k8s_service, create_sandbox_request, tmp_path, monkeypatch, owner, changed, expected_error
+):
+    client = k8s_service.k8s_client
+    pvc = claim(owner=owner)
+    client.get_pvc.return_value = pvc
+    client.patch_pvc.return_value = pvc
+    if changed:
+        client.patch_pvc.side_effect = ApiException(status=409)
+    template = tmp_path / "batch.yaml"
+    template.write_text("""
+spec:
+  template:
+    spec:
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: work}
+      containers:
+        - name: sandbox
+          volumeMounts: [{name: data, mountPath: /data}]
+""")
+    k8s_service.app_config.kubernetes.batchsandbox_template_file = str(template)
+    provider = BatchSandboxProvider(client, k8s_service.app_config)
+    k8s_service.workload_provider = provider
+    client.create_custom_object.side_effect = lambda **kw: {
+        "metadata": {"name": kw["body"]["metadata"]["name"], "uid": "cr-uid"}
+    }
+    monkeypatch.setattr(
+        k8s_service,
+        "_wait_for_sandbox_ready",
+        AsyncMock(return_value={"status": {"phase": "Running"}}),
+    )
+
+    if expected_error is None:
+        response = await k8s_service.create_sandbox(create_sandbox_request)
+        assert response.status.state == "Running"
+    else:
+        with pytest.raises(HTTPException) as error:
+            await k8s_service.create_sandbox(create_sandbox_request)
+        assert error.value.status_code == expected_error
+    client.get_pvc.assert_called_once_with("shared", "work")
+    if owner != "alice":
+        client.create_custom_object.assert_not_called()
+        client.patch_pvc.assert_not_called()
+    else:
+        client.create_custom_object.assert_called_once()
+        namespace, name, patch = client.patch_pvc.call_args.args
+        assert (namespace, name, patch["metadata"]["uid"]) == ("shared", "work", pvc.metadata.uid)
+        if changed:
+            client.delete_custom_object.assert_called_once()
 
 
 def test_pod_without_sandbox_id_still_blocks_release(api, k8s_service):

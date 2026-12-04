@@ -724,27 +724,45 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 		Complete(r)
 }
 
+func poolClaimRefs(namespace string, volume corev1.Volume) []client.ObjectKey {
+	var refs []client.ObjectKey
+	if source := volume.PersistentVolumeClaim; source != nil {
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: source.ClaimName})
+	}
+	if volume.Ephemeral == nil || volume.Ephemeral.VolumeClaimTemplate == nil {
+		return refs
+	}
+	spec := volume.Ephemeral.VolumeClaimTemplate.Spec
+	if src := spec.DataSource; src != nil && src.Kind == "PersistentVolumeClaim" && (src.APIGroup == nil || *src.APIGroup == "") {
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: src.Name})
+	}
+	if src := spec.DataSourceRef; src != nil && src.Kind == "PersistentVolumeClaim" && (src.APIGroup == nil || *src.APIGroup == "") {
+		if src.Namespace != nil && *src.Namespace != "" {
+			namespace = *src.Namespace
+		}
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: src.Name})
+	}
+	return refs
+}
+
 // Pools can be submitted directly to Kubernetes. Check the live claim before
 // warming Pods and before handing out Pods from a previous template revision.
-func checkPoolClaims(ctx context.Context, reader client.Reader, namespace string, volumes []corev1.Volume, checked map[string]error) error {
+func checkPoolClaims(ctx context.Context, reader client.Reader, namespace string, volumes []corev1.Volume, checked map[client.ObjectKey]error) error {
 	for _, volume := range volumes {
-		source := volume.PersistentVolumeClaim
-		if source == nil {
-			continue
-		}
-		err, found := checked[source.ClaimName]
-		if !found {
-			key := client.ObjectKey{Namespace: namespace, Name: source.ClaimName}
-			claim := &corev1.PersistentVolumeClaim{}
-			if err = reader.Get(ctx, key, claim); err != nil {
-				err = fmt.Errorf("read shared Pool PVC %s: %w", key, err)
-			} else if claim.Labels["opensandbox.io/volume-managed-by"] == "workspace" {
-				err = fmt.Errorf("shared Pool cannot mount private workspace PVC %s", key)
+		for _, key := range poolClaimRefs(namespace, volume) {
+			err, found := checked[key]
+			if !found {
+				claim := &corev1.PersistentVolumeClaim{}
+				if err = reader.Get(ctx, key, claim); err != nil {
+					err = fmt.Errorf("read shared Pool PVC %s: %w", key, err)
+				} else if claim.Labels["opensandbox.io/volume-managed-by"] == "workspace" {
+					err = fmt.Errorf("shared Pool cannot mount private workspace PVC %s", key)
+				}
+				checked[key] = err
 			}
-			checked[source.ClaimName] = err
-		}
-		if err != nil {
-			return err
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1271,7 +1289,7 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
 		if createCnt > 0 && pool.Spec.Template != nil {
-			if err := checkPoolClaims(ctx, r.APIReader, pool.Namespace, pool.Spec.Template.Spec.Volumes, map[string]error{}); err != nil {
+			if err := checkPoolClaims(ctx, r.APIReader, pool.Namespace, pool.Spec.Template.Spec.Volumes, map[client.ObjectKey]error{}); err != nil {
 				errs = append(errs, err)
 				createCnt = 0
 			}

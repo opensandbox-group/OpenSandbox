@@ -207,20 +207,36 @@ class TestCreatePool:
         assert request.template == expected_template
         assert template == expected_template
 
-    def test_create_pool_rejects_workspace_pvc_before_creating_resource(self):
+    @pytest.mark.parametrize(
+        ("source_field", "source_namespace"),
+        [
+            (None, None),
+            ("dataSource", None),
+            ("dataSourceRef", "source-ns"),
+        ],
+    )
+    def test_create_pool_rejects_workspace_pvc_before_creating_resource(
+        self, source_field, source_namespace
+    ):
         svc, api = _make_pool_service()
         svc._k8s_client.get_pvc.return_value = V1PersistentVolumeClaim(
             metadata=V1ObjectMeta(labels={SANDBOX_MANAGED_VOLUMES_LABEL: "workspace"})
         )
+        volume = {"persistentVolumeClaim": {"claimName": "work"}}
+        if source_field:
+            source = {"kind": "PersistentVolumeClaim", "name": "work"}
+            if source_namespace:
+                source["namespace"] = source_namespace
+            volume = {"ephemeral": {"volumeClaimTemplate": {"spec": {source_field: source}}}}
         request = CreatePoolRequest(
             name="shared",
             capacitySpec=_capacity_spec(),
-            template={"spec": {"volumes": [{"persistentVolumeClaim": {"claimName": "work"}}]}},
+            template={"spec": {"volumes": [volume]}},
         )
         with pytest.raises(HTTPException) as error:
             svc.create_pool(request)
         assert error.value.status_code == 400
-        svc._k8s_client.get_pvc.assert_called_once_with("test-ns", "work")
+        svc._k8s_client.get_pvc.assert_called_once_with(source_namespace or "test-ns", "work")
         api.create_namespaced_custom_object.assert_not_called()
 
     def test_create_pool_returns_pool_response(self):

@@ -50,7 +50,7 @@ curl --fail-with-body -G "$OPEN_SANDBOX_BASE_URL/v1/volumes" -H "OPEN-SANDBOX-AP
 curl --fail-with-body "$OPEN_SANDBOX_BASE_URL/v1/volumes/task-work" -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY"
 ```
 
-Mount `task-work` using `pvc.claimName` and `createIfNotExists: false` in each sandbox. A claim may stay `Pending` until the first consumer is scheduled. The detail response includes its UID, bound PV name, PVC phase, deletion status and the IDs of referencing sandboxes visible to the caller. A paused sandbox can retain a reference without a running Pod.
+Mount `task-work` using `pvc.claimName` and `createIfNotExists: false` in each sandbox. The same tenant ownership check applies to workspace mounts supplied by a BatchSandbox template. A claim may stay `Pending` until the first consumer is scheduled. The detail response includes its UID, bound PV name, PVC phase, deletion status and the IDs of referencing sandboxes visible to the caller. A paused sandbox can retain a reference without a running Pod, including through a per-replica `shardPatches` entry.
 
 After the last consumer has finished and the workspace has been archived, call `DELETE /v1/volumes/task-work?uid=<uid-from-create>`. The optional UID protects a replacement with the same name. A Pool template also keeps its claim in use when the Pool has zero Pods. A conflict (409) means the claim is in use or its identity or version changed. A pending deletion returns 202. Retry until the server returns 204 for an absent claim. The storage class determines what happens to the underlying PV. Only claims created through the workspace volume API can be managed this way.
 
@@ -160,7 +160,7 @@ With custom RBAC, grant the Pool controller `get` on `persistentvolumeclaims` so
 Apply the PVC and updated Pool before creating sandboxes. Set `extensions.poolRef` to `shared-workspace-pool` and omit per-sandbox `volumes`. You can also [select the Pool from an SDK client pool](/guides/client-pool#use-a-kubernetes-pool-as-the-backend).
 
 ::: warning Static pool storage only
-Pool templates require a shared PVC. Tenant-owned workspace volumes are reserved for individual sandbox mounts. The shared PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
+Pool templates require a shared PVC. This also applies to the source PVC when an ephemeral Pool volume requests a clone. Tenant-owned workspace volumes are reserved for individual sandbox mounts. The shared PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
 :::
 
 ## Mode 2: Server-managed PVC

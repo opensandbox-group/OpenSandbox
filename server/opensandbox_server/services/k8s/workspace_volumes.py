@@ -33,14 +33,18 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.helpers import build_pagination_info
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
-from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
 from opensandbox_server.services.k8s.client import (
     K8sClient,
     OPENSANDBOX_API_GROUP,
     OPENSANDBOX_API_VERSION,
     POOL_PLURAL,
 )
-from opensandbox_server.services.k8s.volume_helper import build_pvc, template_claim_names
+from opensandbox_server.services.k8s.volume_helper import (
+    batch_claim_names,
+    build_pvc,
+    pool_claim_refs,
+    template_claim_names,
+)
 from opensandbox_server.services.validators import ensure_metadata_labels
 from opensandbox_server.tenants.context import get_current_tenant
 
@@ -140,20 +144,23 @@ class WorkspaceVolumeService:
         return pvc
 
     def _pool_references_claim(self, claim_name: str) -> bool:
+        namespace = self.resolve_namespace()
         pools = self.client.list_custom_objects(
             OPENSANDBOX_API_GROUP,
             OPENSANDBOX_API_VERSION,
-            self.resolve_namespace(),
+            namespace,
             POOL_PLURAL,
             fresh=True,
         )
         for pool in pools:
             spec = pool.get("spec") or {}
-            if claim_name in template_claim_names(spec.get("template") or {}):
+            if (namespace, claim_name) in pool_claim_refs(spec.get("template") or {}, namespace):
                 return True
         return False
 
     def _references(self, claim_name: str) -> Iterator[dict]:
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
         # A pending or paused sandbox may have no Pod. Consult the API server,
         # since an informer can still be catching up to a successful mount.
         for provider in (BatchSandboxProvider, AgentSandboxProvider):
@@ -166,8 +173,11 @@ class WorkspaceVolumeService:
             )
             for workload in workloads:
                 spec = workload.get("spec") or {}
-                template = spec.get("template") or spec.get("podTemplate") or {}
-                if claim_name in template_claim_names(template):
+                names = (
+                    batch_claim_names(spec) if provider is BatchSandboxProvider
+                    else template_claim_names(spec.get("podTemplate") or {})
+                )
+                if claim_name in names:
                     yield workload["metadata"].get("labels") or {}
         for pod in self.client.list_pods(self.resolve_namespace()):
             if any(

@@ -1198,6 +1198,7 @@ class KubernetesSandboxService(
                     volumes=request.volumes,
                     platform=request.platform,
                 )
+                workspace_claims.update(workload_info.get("workspace_claims", {}))
                 if workspace_claims:
                     await asyncio.to_thread(self.workspace_volumes.confirm_mounts, workspace_claims, sandbox_id)
                 workload_left_alive = True
