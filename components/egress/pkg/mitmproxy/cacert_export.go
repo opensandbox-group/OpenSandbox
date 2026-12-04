@@ -152,6 +152,9 @@ func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
 		if !certificateSequenceExhausted(cert) {
 			return nil, fmt.Errorf("invalid public CA certificate: expected exactly three fields in the Certificate sequence")
 		}
+		if !tbsCertificateSequenceExhausted(cert) {
+			return nil, fmt.Errorf("invalid public CA certificate: unexpected fields in the TBSCertificate sequence")
+		}
 		certificates = append(certificates, cert)
 		remaining = bytes.TrimSpace(remaining[blockEnd:])
 	}
@@ -171,6 +174,41 @@ func certificateSequenceExhausted(cert *x509.Certificate) bool {
 		remaining, err = asn1.Unmarshal(remaining, &field)
 	}
 	return err == nil && len(remaining) == 0
+}
+
+// ParseCertificate already validates the required fields. Check that only the
+// version-appropriate optional fields remain after subjectPublicKeyInfo.
+func tbsCertificateSequenceExhausted(cert *x509.Certificate) bool {
+	var field asn1.RawValue
+	if _, err := asn1.Unmarshal(cert.RawTBSCertificate, &field); err != nil {
+		return false
+	}
+	remaining := field.Bytes
+	// Skip serialNumber through subjectPublicKeyInfo and the optional [0] EXPLICIT version.
+	fieldCount := 6
+	if len(remaining) > 0 && remaining[0] == 0xa0 {
+		fieldCount++
+	}
+	for range fieldCount {
+		var err error
+		if remaining, err = asn1.Unmarshal(remaining, &field); err != nil {
+			return false
+		}
+	}
+
+	// Unique IDs ([1], [2]) are allowed in v2 and v3; extensions ([3])
+	// are allowed only in v3. Each may occur at most once, in tag order.
+	lastTag := 0
+	for len(remaining) > 0 {
+		var err error
+		remaining, err = asn1.Unmarshal(remaining, &field)
+		if err != nil || cert.Version == 1 || field.Class != asn1.ClassContextSpecific ||
+			field.Tag <= lastTag || field.Tag > cert.Version || field.IsCompound != (field.Tag == 3) {
+			return false
+		}
+		lastTag = field.Tag
+	}
+	return true
 }
 
 func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error) {

@@ -61,6 +61,40 @@ func TestExportRootCARejectsSkippedOrHeaderContent(t *testing.T) {
 	}
 }
 
+func TestExportRootCARejectsTrailingTBSCertificateField(t *testing.T) {
+	ca := generateTestCA(t, "private-ca")
+	certificate, err := parseCertificatePEM(ca.certPEM)
+	require.NoError(t, err)
+	var outer, tbs []asn1.RawValue
+	_, err = asn1.Unmarshal(certificate.Raw, &outer)
+	require.NoError(t, err)
+	_, err = asn1.Unmarshal(certificate.RawTBSCertificate, &tbs)
+	require.NoError(t, err)
+	outer[0].FullBytes, err = asn1.Marshal(append(tbs, asn1.NullRawValue))
+	require.NoError(t, err)
+	der, err := asn1.Marshal(outer)
+	require.NoError(t, err)
+	invalid := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	confDir, exportDir := t.TempDir(), t.TempDir()
+	dst := filepath.Join(exportDir, mitmCACertName)
+	require.NoError(t, os.WriteFile(dst, ca.certPEM, 0o600))
+	before, err := os.Stat(dst)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), bytes.Join([][]byte{ca.certPEM, invalid}, nil), 0o600))
+	var installs int
+	err = exportRootCA(confDir, "", exportDir, func([]byte) error {
+		installs++
+		return nil
+	})
+	require.Zero(t, installs, "an invalid certificate must prevent installation of the entire bundle")
+	require.ErrorContains(t, err, "TBSCertificate sequence")
+	require.Equal(t, ca.certPEM, readCAFixture(t, dst))
+	after, err := os.Stat(dst)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "the previous export must not be replaced")
+}
+
 func TestExportRootCAEmitsCanonicalDERBundle(t *testing.T) {
 	first := generateTestCA(t, "first-public-ca")
 	second := generateTestCA(t, "second-public-ca")
