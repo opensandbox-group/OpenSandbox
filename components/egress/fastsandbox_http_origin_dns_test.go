@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +33,17 @@ import (
 )
 
 func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
+	// The DNS proxy caches nameserver exemptions process-wide. Isolate the
+	// loopback exemption so this fixture can forward without SO_MARK on Linux.
+	const childEnv = "OPENSANDBOX_TEST_HTTP_ORIGINS_DNS_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFastSandboxHTTPOriginsPolicyMutationRevokesPin$")
+		cmd.Env = append(os.Environ(), childEnv+"=1", constants.EnvNameserverExempt+"=127.0.0.1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
 	for _, mutation := range []string{http.MethodPut, http.MethodDelete, "null binding"} {
 		t.Run(mutation, func(t *testing.T) {
 			s, reg, _ := fastSandboxTestServer(t)
@@ -51,6 +64,7 @@ func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
 			dest := netip.MustParseAddrPort("192.0.2.19:80")
 			resp, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
 			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, resp.Rcode)
 			require.Len(t, resp.Answer, 1)
 			var pin dnsproxy.HTTPDestination
 			require.Eventually(t, func() bool {
