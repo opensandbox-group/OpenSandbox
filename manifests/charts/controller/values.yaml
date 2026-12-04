@@ -92,6 +92,17 @@ controller:
     # OutOf* reasons always apply). Leave empty to use the built-in defaults.
     admissionReasons: ""
 
+  # -- Same-name recreation of deleted allocated Pods in Pools with
+  # `allocatedPodReplacementPolicy: Recreate`. Rendered into the `feature-flags`
+  # ConfigMap in the controller namespace; the controller hot-reloads it without a restart.
+  poolPodReplacement:
+    # -- Maximum number of replacements per task before the sandbox gives the
+    # Pod back to the Pool (`pool-pod-replacement-max-attempts`).
+    maxAttempts: 3
+    # -- How long a task waits for its replacement Pod to accept it before the
+    # sandbox gives the Pod back to the Pool (`pool-pod-replacement-timeout`).
+    timeout: "10m"
+
   # -- Pause/Resume snapshot configuration
   snapshot:
     # -- Image used for commit operations.

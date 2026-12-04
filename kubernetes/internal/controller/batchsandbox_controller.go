@@ -530,11 +530,16 @@ func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx 
 		if err != nil {
 			return nil, err
 		}
-		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, log)
+		replacement, err := r.podReplacementFor(ctx, batchSbx, taskSpecs)
+		if err != nil {
+			return nil, err
+		}
+		sc, err := taskscheduler.NewTaskScheduler(key, taskSpecs, pods, policy, replacement, log)
 		if err != nil {
 			return nil, fmt.Errorf("new task scheduler err %w", err)
 		}
 		log.Info("successfully created task scheduler")
+		r.applyPodReplacement(batchSbx, sc, replacement)
 		tSch = sc
 		r.taskSchedulers.Store(key, sc)
 	} else {
@@ -554,6 +559,12 @@ func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx 
 		if err := tSch.AddTasks(taskSpecs); err != nil {
 			return nil, fmt.Errorf("failed to add tasks on scale-out: %w", err)
 		}
+		// Re-read the Pool policy and the allocation order on every reconcile.
+		replacement, err := r.podReplacementFor(ctx, batchSbx, taskSpecs)
+		if err != nil {
+			return nil, err
+		}
+		r.applyPodReplacement(batchSbx, tSch, replacement)
 	}
 	return tSch, nil
 }
@@ -591,13 +602,16 @@ func (r *BatchSandboxReconciler) scheduleTasks(ctx context.Context, tSch tasksch
 	)
 	for i := range len(tasks) {
 		task := tasks[i]
-		if task.GetPodName() == "" {
+		podName := task.GetPodName()
+		released := podName != "" && task.IsResourceReleased()
+		if released {
+			toReleasedPods = append(toReleasedPods, podName)
+		}
+		// A task waiting for a replacement Pod keeps its Pod name but is not running.
+		if podName == "" || (!released && task.IsAwaitingPod()) {
 			pending++
 		} else {
 			state := task.GetState()
-			if task.IsResourceReleased() {
-				toReleasedPods = append(toReleasedPods, task.GetPodName())
-			}
 			switch state {
 			case taskscheduler.RunningTaskState:
 				running++

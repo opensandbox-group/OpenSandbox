@@ -96,6 +96,9 @@ The following table lists the configurable parameters of the chart and their def
 | controller.podRecovery.maxAttempts | int | `3` | Maximum number of stuck-pod replacements per BatchSandbox generation (`pod-recovery-max-attempts`). |
 | controller.podRecovery.stuckThreshold | string | `"1m"` | How long a pod must stay in ImagePullBackOff/ErrImagePull during initial startup before the controller replaces it (`pod-recovery-stuck-threshold`). |
 | controller.podSecurityContext | object | `{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod security context |
+| controller.poolPodReplacement | object | `{"maxAttempts":3,"timeout":"10m"}` | Same-name recreation of deleted allocated Pods in Pools with `allocatedPodReplacementPolicy: Recreate`. Rendered into the `feature-flags` ConfigMap in the controller namespace; the controller hot-reloads it without a restart. |
+| controller.poolPodReplacement.maxAttempts | int | `3` | Maximum number of replacements per task before the sandbox gives the Pod back to the Pool (`pool-pod-replacement-max-attempts`). |
+| controller.poolPodReplacement.timeout | string | `"10m"` | How long a task waits for its replacement Pod to accept it before the sandbox gives the Pod back to the Pool (`pool-pod-replacement-timeout`). |
 | controller.priorityClassName | string | `""` | Priority class name for controller pods |
 | controller.readinessProbe | object | `{"enabled":true,"failureThreshold":3,"httpGet":{"path":"/readyz","port":8081},"initialDelaySeconds":5,"periodSeconds":10,"successThreshold":1,"timeoutSeconds":1}` | Readiness probe configuration. Shares the health-probe port with livenessProbe. |
 | controller.replicaCount | int | `1` | Number of controller replicas |

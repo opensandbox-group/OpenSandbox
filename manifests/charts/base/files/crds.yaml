@@ -337,6 +337,16 @@ spec:
           spec:
             description: PoolSpec defines the desired state of Pool.
             properties:
+              allocatedPodReplacementPolicy:
+                default: Never
+                description: |-
+                  AllocatedPodReplacementPolicy controls what happens when an allocated Pod is deleted.
+                  Never (default) fails the sandbox task. Recreate recreates the Pod under its reserved
+                  name and re-dispatches the task, so volumes keyed by the Pod name reconnect.
+                enum:
+                - Never
+                - Recreate
+                type: string
               capacitySpec:
                 description: CapacitySpec controls the size of the resource pool.
                 properties:

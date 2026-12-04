@@ -77,6 +77,20 @@ func (mr *MockTaskMockRecorder) GetState() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetState", reflect.TypeOf((*MockTask)(nil).GetState))
 }
 
+// IsAwaitingPod mocks base method.
+func (m *MockTask) IsAwaitingPod() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsAwaitingPod")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsAwaitingPod indicates an expected call of IsAwaitingPod.
+func (mr *MockTaskMockRecorder) IsAwaitingPod() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsAwaitingPod", reflect.TypeOf((*MockTask)(nil).IsAwaitingPod))
+}
+
 // IsResourceReleased mocks base method.
 func (m *MockTask) IsResourceReleased() bool {
 	m.ctrl.T.Helper()

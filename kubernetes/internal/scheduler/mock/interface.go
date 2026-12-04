@@ -79,6 +79,18 @@ func (mr *MockTaskSchedulerMockRecorder) Schedule() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Schedule", reflect.TypeOf((*MockTaskScheduler)(nil).Schedule))
 }
 
+// SetPodReplacement mocks base method.
+func (m *MockTaskScheduler) SetPodReplacement(cfg *scheduler.PodReplacement) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetPodReplacement", cfg)
+}
+
+// SetPodReplacement indicates an expected call of SetPodReplacement.
+func (mr *MockTaskSchedulerMockRecorder) SetPodReplacement(cfg interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPodReplacement", reflect.TypeOf((*MockTaskScheduler)(nil).SetPodReplacement), cfg)
+}
+
 // StopTask mocks base method.
 func (m *MockTaskScheduler) StopTask() []scheduler.Task {
 	m.ctrl.T.Helper()

@@ -21,6 +21,9 @@ type Task interface {
 	// IsResourceReleased task resource is released
 	// TODO func name is strange
 	IsResourceReleased() bool
+	// IsAwaitingPod reports whether the task lost its Pod and waits for a
+	// replacement under the same name. Such a task counts as pending.
+	IsAwaitingPod() bool
 	// GetTerminatedMessage returns a human-readable message when the task has
 	// reached a terminal failure state (e.g., a lifecycle hook error with stderr).
 	// Returns an empty string if there is no message or the task is not failed.

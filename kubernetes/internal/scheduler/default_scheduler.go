@@ -61,6 +61,11 @@ type taskNode struct {
 	// inner sch state
 	sStateLastTransTime *time.Time
 	sState              string
+
+	// rebind mode: how often the task lost its Pod, and when it started
+	// waiting for a replacement that has not yet accepted the task.
+	replacementAttempts int
+	replacementSince    *time.Time
 }
 
 func (t *taskNode) GetPodName() string {
@@ -73,6 +78,10 @@ func (t *taskNode) GetState() TaskState {
 
 func (t *taskNode) IsResourceReleased() bool {
 	return t.sState == stateReleased
+}
+
+func (t *taskNode) IsAwaitingPod() bool {
+	return t.IP == "" && t.PodName != "" && !t.IsResourceReleased()
 }
 
 // GetTerminatedMessage returns the failure message from the task status, including
@@ -180,17 +189,19 @@ type defaultTaskScheduler struct {
 	taskStatusCollector       taskStatusCollector
 	taskClientCreator         taskClientCreator
 	resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy
+	replacement               *PodReplacement
 	name                      string
 	logger                    logr.Logger
 }
 
-func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, logger logr.Logger) (*defaultTaskScheduler, error) {
+func newTaskScheduler(name string, tasks []*api.Task, pods []*corev1.Pod, resPolicyWhenTaskComplete sandboxv1alpha1.TaskResourcePolicy, replacement *PodReplacement, logger logr.Logger) (*defaultTaskScheduler, error) {
 	sch := &defaultTaskScheduler{
 		allPods:                   pods,
 		maxConcurrency:            defaultSchConcurrency,
 		taskClientCreator:         newTaskClient,
 		taskStatusCollector:       newTaskStatusCollector(newTaskClient, logger),
 		resPolicyWhenTaskComplete: resPolicyWhenTaskComplete,
+		replacement:               replacement,
 		name:                      name,
 		logger:                    logger,
 	}
@@ -221,11 +232,17 @@ func indexByName(taskNodes []*taskNode) map[string]*taskNode {
 func (sch *defaultTaskScheduler) Schedule() error {
 	sch.refreshFreePods()
 	sch.collectTaskStatus(sch.taskNodes)
+	sch.awaitMissingPinnedPods()
+	sch.expireReplacements()
 	return sch.scheduleTaskNodes()
 }
 
 func (sch *defaultTaskScheduler) UpdatePods(pods []*corev1.Pod) {
 	sch.allPods = pods
+}
+
+func (sch *defaultTaskScheduler) SetPodReplacement(cfg *PodReplacement) {
+	sch.replacement = cfg
 }
 
 // AddTasks registers task specs that are not yet tracked by the scheduler.
@@ -293,7 +310,7 @@ func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode) {
 			continue
 		}
 		if !sch.hasValidPodBinding(tNode) {
-			sch.releaseMissingPod(tNode)
+			sch.handleInvalidBinding(tNode)
 			continue
 		}
 		ips = append(ips, tNode.IP)
@@ -346,6 +363,80 @@ func (sch *defaultTaskScheduler) releaseMissingPod(tNode *taskNode) {
 		tNode.transTaskState(FailedTaskState, sch.logger)
 	}
 	tNode.transSchState(stateReleased, sch.logger)
+	tNode.replacementSince = nil
+}
+
+// handleInvalidBinding releases a task whose Pod is gone, unless rebind mode
+// lets it wait for a replacement Pod with the same name.
+func (sch *defaultTaskScheduler) handleInvalidBinding(tNode *taskNode) {
+	if !sch.canAwaitReplacement(tNode) {
+		sch.releaseMissingPod(tNode)
+		return
+	}
+	tNode.replacementAttempts++
+	if tNode.replacementAttempts > sch.replacement.MaxAttempts {
+		sch.logger.Info("pod replacement attempts exhausted", "taskName", tNode.Name, "podName", tNode.PodName, "attempts", tNode.replacementAttempts-1)
+		sch.releaseMissingPod(tNode)
+		return
+	}
+	if tNode.replacementSince == nil {
+		tNode.replacementSince = ptr.To(timeNow())
+	}
+	// Keep the Pod name so the task is bound back to the same Pod, and with it
+	// the same Pod-name-keyed volume paths.
+	sch.logger.Info("task waits for pod replacement", "taskName", tNode.Name, "podName", tNode.PodName, "attempt", tNode.replacementAttempts)
+	tNode.IP = ""
+	tNode.PodUID = ""
+	tNode.Status = nil
+	tNode.tState = ""
+}
+
+func (sch *defaultTaskScheduler) canAwaitReplacement(tNode *taskNode) bool {
+	if sch.replacement == nil || tNode.DeletionTimestamp != nil || tNode.isTaskCompleted() || tNode.sState == stateReleasing {
+		return false
+	}
+	return sch.replacement.PinnedPods[tNode.Name] == tNode.PodName
+}
+
+// awaitMissingPinnedPods starts the replacement budget for unbound tasks whose
+// pinned Pod is gone, e.g. deleted while the controller was down.
+func (sch *defaultTaskScheduler) awaitMissingPinnedPods() {
+	if sch.replacement == nil {
+		return
+	}
+	present := make(map[string]bool, len(sch.allPods))
+	for _, pod := range sch.allPods {
+		present[pod.Name] = true
+	}
+	for _, tNode := range sch.taskNodes {
+		podName := sch.replacement.PinnedPods[tNode.Name]
+		if tNode.PodName != "" || podName == "" || present[podName] || tNode.DeletionTimestamp != nil || tNode.isTaskCompleted() {
+			continue
+		}
+		tNode.PodName = podName
+		sch.handleInvalidBinding(tNode)
+	}
+}
+
+// expireReplacements gives up on tasks whose replacement did not accept the
+// task in time, or whose rebind mode was turned off while they waited.
+func (sch *defaultTaskScheduler) expireReplacements() {
+	now := timeNow()
+	for _, tNode := range sch.taskNodes {
+		if tNode.replacementSince == nil || tNode.IsResourceReleased() {
+			continue
+		}
+		if sch.replacement == nil && tNode.IP != "" {
+			// Already bound to its replacement; it runs on like any other task.
+			tNode.replacementSince = nil
+			continue
+		}
+		if sch.replacement != nil && now.Sub(*tNode.replacementSince) <= sch.replacement.Timeout {
+			continue
+		}
+		sch.logger.Info("pod replacement timed out", "taskName", tNode.Name, "podName", tNode.PodName, "since", *tNode.replacementSince)
+		sch.releaseMissingPod(tNode)
+	}
 }
 
 func parseTaskState(task *api.Task) TaskState {
@@ -386,7 +477,11 @@ func parsePodTaskState(status *corev1.PodStatus) TaskState {
 }
 
 func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
-	sch.freePods = assignTaskNodes(sch.taskNodes, sch.freePods, sch.logger)
+	if sch.replacement != nil {
+		sch.freePods = assignPinnedTaskNodes(sch.taskNodes, sch.freePods, sch.replacement, sch.logger)
+	} else {
+		sch.freePods = assignTaskNodes(sch.taskNodes, sch.freePods, sch.logger)
+	}
 	semaphore := make(chan struct{}, sch.maxConcurrency)
 	var wg sync.WaitGroup
 	for idx := range sch.taskNodes {
@@ -401,7 +496,7 @@ func (sch *defaultTaskScheduler) scheduleTaskNodes() error {
 			// This sender-side snapshot check can race with Pod replacement; closing
 			// that window requires owner fencing in the task-executor.
 			if node.IP != "" && !node.IsResourceReleased() && !sch.hasValidPodBinding(node) {
-				sch.releaseMissingPod(node)
+				sch.handleInvalidBinding(node)
 			}
 			scheduleSingleTaskNode(node, sch.taskClientCreator, sch.resPolicyWhenTaskComplete, sch.logger)
 		}(tNode)
@@ -445,6 +540,34 @@ func assignTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, log logr.Log
 	return freePods
 }
 
+// assignPinnedTaskNodes binds each unassigned task only to its pinned Pod, so a
+// task returns to the same Pod name, and with it the same Pod-name-keyed data.
+// The Pod must be controlled by the Pool: anyone can create a Pod under a free name.
+func assignPinnedTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, cfg *PodReplacement, log logr.Logger) []*corev1.Pod {
+	for _, tNode := range taskNodes {
+		if tNode.IP != "" || tNode.IsResourceReleased() {
+			continue
+		}
+		podName := cfg.PinnedPods[tNode.Name]
+		for i, pod := range freePods {
+			if pod.Name != podName {
+				continue
+			}
+			if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != cfg.PoolUID {
+				log.Info("pinned Pod is not controlled by the Pool; not assigning", "podName", pod.Name, "taskName", tNode.Name)
+				break
+			}
+			log.Info("assign pinned Pod to task node", "podName", pod.Name, "podNamespace", pod.Namespace, "podIP", pod.Status.PodIP, "taskName", tNode.Name)
+			tNode.IP = pod.Status.PodIP
+			tNode.PodName = pod.Name
+			tNode.PodUID = pod.UID
+			freePods = append(freePods[:i:i], freePods[i+1:]...)
+			break
+		}
+	}
+	return freePods
+}
+
 func needRelease(tNode *taskNode, policy sandboxv1alpha1.TaskResourcePolicy) bool {
 	if tNode.DeletionTimestamp != nil {
 		return true
@@ -480,6 +603,9 @@ func scheduleSingleTaskNode(tNode *taskNode, taskClientCreator func(endpoint str
 				_, err := setTask(taskClientCreator(tNode.IP), task, log)
 				if err != nil {
 					log.Error(err, "Failed to set task", "taskName", tNode.Name, "endpoint", tNode.IP)
+				} else {
+					// The replacement accepted the task; stop its replacement deadline.
+					tNode.replacementSince = nil
 				}
 			}
 		}
