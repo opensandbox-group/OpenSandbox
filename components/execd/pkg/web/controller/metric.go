@@ -74,7 +74,7 @@ func (c *MetricController) WatchMetrics() {
 			if ctx.Err() != nil {
 				return
 			}
-			if err == errMetricsUnavailable {
+			if errors.Is(err, errMetricsUnavailable) {
 				continue
 			}
 			var frame any = metrics

@@ -54,7 +54,15 @@ func TestInitModeExitsWithStalledSampler(t *testing.T) {
 			var output bytes.Buffer
 			newCommand := func() *exec.Cmd {
 				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStalledSamplerInitHelper$")
-				cmd.Env = append(os.Environ(), stalledSamplerTestDir+"="+dir, "OTEL_SDK_DISABLED=true", "EXECD_LOG_FILE=", "EXECD_LIFECYCLE=", "EXECD_LIFECYCLE_PATH=")
+				// The root test may follow smoke tests that left a non-root command output directory in /tmp.
+				cmd.Env = append(os.Environ(),
+					stalledSamplerTestDir+"="+dir,
+					"TMPDIR="+dir,
+					"OTEL_SDK_DISABLED=true",
+					"EXECD_LOG_FILE=",
+					"EXECD_LIFECYCLE=",
+					"EXECD_LIFECYCLE_PATH=",
+				)
 				cmd.Stdout, cmd.Stderr = &output, &output
 				cmd.WaitDelay = time.Second
 				return cmd
@@ -79,6 +87,9 @@ func TestInitModeExitsWithStalledSampler(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(dir, "exit"), nil, 0600)
 				cancel()
 				<-done
+				if t.Failed() {
+					t.Logf("execd helper output:\n%s", output.String())
+				}
 			})
 			require.Eventually(t, func() bool {
 				_, err := os.Stat(filepath.Join(dir, "entrypoint-ready"))
