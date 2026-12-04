@@ -57,6 +57,10 @@ type jupyterKernelClient interface {
 	IsConnected() bool
 	ConnectToKernel(kernelID string) error
 	DisconnectFromKernel()
+	// ExecuteCodeStream sends output on resultChan, then at most one terminal
+	// result (an error, or a completion with its execution time), and then
+	// closes resultChan. runJupyterCode relies on the close following the
+	// terminal result.
 	ExecuteCodeStream(kernelID, code string, resultChan chan *execute.ExecutionResult) error
 	InterruptKernel(kernelID string) error
 	DeleteSession(sessionID string) error
