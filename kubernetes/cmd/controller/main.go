@@ -229,7 +229,16 @@ func main() {
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 
+	var restorePollInterval time.Duration
+	flag.DurationVar(&restorePollInterval, "restore-poll-interval", controller.DefaultRestorePollInterval,
+		"Fallback poll interval for active Pending VM restores (200ms to 1s).")
+
 	flag.Parse()
+	if restorePollInterval < controller.MinRestorePollInterval || restorePollInterval > controller.DefaultRestorePollInterval {
+		fmt.Fprintf(os.Stderr, "--restore-poll-interval must be between %s and %s (got %s)\n",
+			controller.MinRestorePollInterval, controller.DefaultRestorePollInterval, restorePollInterval)
+		os.Exit(2)
+	}
 
 	// Setup logger with file rotation support
 	logOpts := logging.Options{
@@ -439,6 +448,7 @@ func main() {
 		Scheme:              mgr.GetScheme(),
 		Recorder:            mgr.GetEventRecorderFor("batchsandbox-controller"),
 		ResumePullSecret:    resumePullSecret,
+		RestorePollInterval: restorePollInterval,
 		RestoreExecutor:     &controller.KubernetesRestoreExecutor{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), ContinuationTestEnabled: enableRestoreContinuationTest, RuntimeInfoNamespace: os.Getenv("POD_NAMESPACE")},
 		ProfileStore:        profileStore,
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),

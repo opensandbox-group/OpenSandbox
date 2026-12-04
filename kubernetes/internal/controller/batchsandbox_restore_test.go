@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -289,15 +290,140 @@ func TestReconcile_RestoreOnlyDeletionDoesNotReexecuteRestore(t *testing.T) {
 
 // ---------- snapshot state gating ----------
 
+func TestDispatchRestore_ActivePendingPollInterval(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		interval, want time.Duration
+	}{
+		{name: "default", want: time.Second},
+		{name: "explicit default", interval: time.Second, want: time.Second},
+		{name: "fast", interval: 200 * time.Millisecond, want: 200 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs, snapshot, _ := restoreExecutorObjects(t, nil)
+			r := newTestReconciler(bs, snapshot)
+			r.RestorePollInterval = tc.interval
+			r.RestoreExecutor = &KubernetesRestoreExecutor{Client: r.Client, RuntimeInfoVerifier: restoreFixtureRuntimeInfo}
+
+			result, handled, err := r.dispatchRestore(ctx, bs)
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, bs.Status.Phase)
+			pod := &corev1.Pod{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: "restore-0"}, pod))
+			require.NotEmpty(t, pod.Spec.SchedulingGates, "first reconcile must leave the Pod gated")
+			require.Equal(t, ctrl.Result{RequeueAfter: tc.want}, result)
+		})
+	}
+}
+
+func TestDispatchRestore_FastPollRespectsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		interval          time.Duration
+		expireDuringProbe bool
+	}{
+		{name: "clamps to remaining time", interval: 200 * time.Millisecond},
+		{name: "preserves default", interval: time.Second},
+		{name: "deadline elapsed during probe", interval: 200 * time.Millisecond, expireDuringProbe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bs, snapshot, _ := restoreExecutorObjects(t, nil)
+			r := newTestReconciler(bs, snapshot)
+			executor := &KubernetesRestoreExecutor{Client: r.Client, RuntimeInfoVerifier: restoreFixtureRuntimeInfo}
+			r.RestoreExecutor = executor
+			r.RestorePollInterval = tc.interval
+			// Create and activate before shortening the deadline to test the health wait.
+			dispatchRestoreForTest(t, r, bs)
+			dispatchRestoreForTest(t, r, getBatchSandboxForRestore(t, r, bs.Name))
+			pod := &corev1.Pod{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: "restore-0"}, pod))
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.250.0.42", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+			require.NoError(t, r.Status().Update(ctx, pod))
+			bs = getBatchSandboxForRestore(t, r, bs.Name)
+			deadline := time.Now().Add(time.Second)
+			bs.Annotations[AnnotationRestoreDeadline] = deadline.Format(time.RFC3339Nano)
+			require.NoError(t, r.Update(ctx, bs))
+			executor.HealthProbe = func(ctx context.Context, _ *corev1.Pod) error {
+				if tc.expireDuringProbe {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				// Leave a short window, without assuming how quickly the fake API runs.
+				timer := time.NewTimer(time.Until(deadline.Add(-50 * time.Millisecond)))
+				defer timer.Stop()
+				<-timer.C
+				return errors.New("execd not ready yet")
+			}
+			result, handled, err := r.dispatchRestore(ctx, bs)
+			require.NoError(t, err)
+			require.True(t, handled)
+			if tc.interval == time.Second {
+				require.Equal(t, ctrl.Result{RequeueAfter: time.Second}, result)
+				return
+			}
+			require.Positive(t, result.RequeueAfter)
+			require.LessOrEqual(t, result.RequeueAfter, 50*time.Millisecond)
+			if tc.expireDuringProbe {
+				result, handled, err = r.dispatchRestore(ctx, getBatchSandboxForRestore(t, r, bs.Name))
+				require.NoError(t, err)
+				require.True(t, handled)
+				require.Empty(t, result, "terminal timeout must not poll")
+				require.True(t, restoreTimedOut(getBatchSandboxForRestore(t, r, bs.Name)))
+			}
+		})
+	}
+}
+
+func TestDispatchRestore_AuthoritativeSnapshotStillPublishingUsesSlowPoll(t *testing.T) {
+	bs, snapshot, _ := restoreExecutorObjects(t, nil)
+	r := newTestReconciler(bs, snapshot)
+	r.RestorePollInterval = 200 * time.Millisecond
+	reader := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if snapshot, ok := obj.(*sandboxv1alpha1.SandboxSnapshot); ok {
+				snapshot.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseCommitting
+			}
+			return nil
+		},
+	})
+	r.RestoreExecutor = &KubernetesRestoreExecutor{Client: r.Client, APIReader: reader, RuntimeInfoVerifier: restoreFixtureRuntimeInfo}
+	result, handled, err := r.dispatchRestore(context.Background(), bs)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, ctrl.Result{RequeueAfter: time.Second}, result)
+}
+
+func TestDispatchRestore_ExecutorErrorDoesNotPoll(t *testing.T) {
+	bs, snapshot, _ := restoreExecutorObjects(t, nil)
+	r := newTestReconciler(bs, snapshot)
+	r.RestorePollInterval = 200 * time.Millisecond
+	failure := errors.New("runtime info read failed")
+	r.RestoreExecutor = &KubernetesRestoreExecutor{Client: r.Client, RuntimeInfoVerifier: func(context.Context, string, *sandboxv1alpha1.RuntimeFingerprint, time.Time) error {
+		return failure
+	}}
+	result, handled, err := r.dispatchRestore(context.Background(), bs)
+	require.ErrorIs(t, err, failure)
+	require.True(t, handled)
+	require.Empty(t, result, "errors keep controller-runtime's normal rate-limited retry")
+}
+
 func TestDispatchRestore_SnapshotStillPendingKeepsBatchSandboxPending(t *testing.T) {
 	bs := restoreTestBatchSandbox("restore-bs", "snap-vm-001")
+	bs.Annotations[AnnotationRestoreDeadline] = time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
 	r := newTestReconciler(bs, restoreTestSnapshot(restoreSnapshotCRName("snap-vm-001"), sandboxv1alpha1.SandboxSnapshotPhaseCommitting, nil))
+	r.RestorePollInterval = 200 * time.Millisecond
 	r.RestoreExecutor = NewMockRestoreExecutor(RestoreOutcomeSucceed)
 
 	result, handled, err := r.dispatchRestore(context.Background(), bs)
 	require.NoError(t, err)
 	assert.True(t, handled)
-	assert.True(t, result.RequeueAfter > 0, "in-progress snapshot must requeue")
+	assert.Equal(t, ctrl.Result{RequeueAfter: time.Second}, result, "snapshot publication keeps the slow poll even past the deadline")
 
 	updated := getBatchSandboxForRestore(t, r, "restore-bs")
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, updated.Status.Phase)
@@ -568,9 +694,9 @@ func TestDispatchRestore_MockExecutorRecordsAttempts(t *testing.T) {
 	executor := NewMockRestoreExecutor(RestoreOutcomeSucceed)
 	r.RestoreExecutor = executor
 
-	require.NoError(t, r.reconcileRestore(context.Background(), bs))
+	dispatchRestoreForTest(t, r, bs)
 	// Second reconcile on an already-Succeed sandbox is a no-op.
-	require.NoError(t, r.reconcileRestore(context.Background(), bs))
+	dispatchRestoreForTest(t, r, bs)
 
 	assert.Equal(t, 1, executor.Attempts)
 }
