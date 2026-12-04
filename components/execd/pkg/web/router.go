@@ -32,6 +32,7 @@ import (
 )
 
 const internalInitPath = "/internal/init"
+const metricsRevisionKey = "metricsBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
 // applied: liveness, readiness, and the internal runtime-init call.
@@ -180,7 +181,9 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		fn(controller.NewMetricController(ctx))
+		value, _ := ctx.Get(metricsRevisionKey)
+		revision, _ := value.(*binding.Snapshot)
+		fn(controller.NewMetricController(ctx, revision))
 	}
 }
 
@@ -256,13 +259,17 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 			return
 		}
 
-		currentBinding := binding.Current()
+		revision := binding.CurrentSnapshot()
+		currentBinding := revision.Binding()
 		if !verifyAccessToken(currentBinding, presented, legacyToken, expectedHash, isHashed, hashValid) {
 			abortUnauthorized(ctx)
 			return
 		}
-		if fullPath == internalInitPath {
+		switch fullPath {
+		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
+		case "/metrics", "/metrics/watch":
+			ctx.Set(metricsRevisionKey, revision)
 		}
 		ctx.Next()
 	}
