@@ -62,7 +62,7 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
     }
 
     image_uri = ""
-    entrypoint = []
+    container_command = []
     if isinstance(workload, dict):
         template = spec.get("template") or spec.get("podTemplate") or {}
         pod_spec = template.get("spec", {})
@@ -70,13 +70,11 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
         if containers:
             container = containers[0]
             image_uri = container.get("image", "")
-            entrypoint = container.get("command", [])
+            container_command = container.get("command", [])
     elif hasattr(spec, "containers") and spec.containers:
         container = spec.containers[0]
         image_uri = container.image or ""
-        entrypoint = container.command or []
-
-    entrypoint = _request_entrypoint(annotations, entrypoint)
+        container_command = container.command or []
 
     image_spec = None
     if not snapshot_id:
@@ -99,7 +97,7 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
         extensions=extract_extensions_from_mapping(annotations),
         image=image_spec,
         snapshotId=snapshot_id,
-        entrypoint=entrypoint,
+        entrypoint=_request_entrypoint(annotations, container_command),
         platform=platform_spec,
         allocation=allocation,
     )
