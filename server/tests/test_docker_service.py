@@ -4979,6 +4979,7 @@ class TestDockerVolumeValidation:
         creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
 
         def unmount(cmd, **_kwargs):
+            # Let the create run while the unmount is in progress.
             creator.start()
             creator.join(timeout=0.2)
             mounted[cmd[-1]] = False
