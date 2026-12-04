@@ -395,7 +395,12 @@ class OSSFSMixin:
             return mount_key
 
     def _release_ossfs_mount(self, mount_key: str) -> None:
-        """Release one reference and unmount when ref count reaches zero."""
+        """Release one reference and unmount when ref count reaches zero.
+
+        The unmount runs under the mount lock, like the mount in
+        _ensure_ossfs_mounted, so a concurrent create waits for it and mounts
+        again instead of reusing a path that is being unmounted.
+        """
         self._validate_mount_path(mount_key)
 
         with self._ossfs_mount_lock:
@@ -405,16 +410,15 @@ class OSSFSMixin:
                     f"Skipping OSSFS unmount for untracked mount key '{mount_key}'."
                 )
                 return
-            if current == 1:
-                self._ossfs_mount_ref_counts.pop(mount_key, None)
-                should_unmount = True
-            else:
+            if current > 1:
                 self._ossfs_mount_ref_counts[mount_key] = current - 1
-                should_unmount = False
+                return
+            self._ossfs_mount_ref_counts.pop(mount_key, None)
+            if os.path.ismount(mount_key):
+                self._unmount_ossfs_path(mount_key)
 
-        if not should_unmount or not os.path.ismount(mount_key):
-            return
-
+    @staticmethod
+    def _unmount_ossfs_path(mount_key: str) -> None:
         errors: list[str] = []
         for cmd in (["fusermount", "-u", mount_key], ["umount", mount_key]):
             result = subprocess.run(

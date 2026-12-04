@@ -4968,6 +4968,41 @@ class TestDockerVolumeValidation:
         mock_run.assert_not_called()
         assert mount_key not in service._ossfs_mount_ref_counts
 
+    def test_ensure_waits_for_a_release_that_is_unmounting(self, mock_docker):
+        # A create that needs the path while the last user is being deleted
+        # must not reuse the mount that is about to go away.
+        mount_key = "/mnt/ossfs/bucket-test-3/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[mount_key] = 1
+        mounted = {mount_key: True}
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+
+        def unmount(cmd, **_kwargs):
+            creator.start()
+            creator.join(timeout=0.2)
+            mounted[cmd[-1]] = False
+            return MagicMock(returncode=0, stderr="")
+
+        def mount(_volume, backend_path):
+            mounted[backend_path] = True
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(mount_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path", side_effect=mount),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: mounted.get(path, False),
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(mount_key)
+            creator.join(timeout=5)
+
+        assert not creator.is_alive()
+        assert service._ossfs_mount_ref_counts[mount_key] == 1
+        assert mounted[mount_key] is True
+
     def test_restore_existing_sandboxes_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-test-3/task-001"
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
