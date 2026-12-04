@@ -128,6 +128,7 @@ _PUBLIC_STATE_BY_PHASE = {
     # existing terminal vocabulary instead of a running state.
     "Completed": "Terminated",
 }
+
 # The condition the controller turns on when a sandbox enters each phase. False
 # conditions are dropped, so its lastTransitionTime marks the phase change.
 _TRANSITION_CONDITIONS_BY_PHASE = {
@@ -1333,8 +1334,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 "message": self._first_true_condition_text(
                     conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
                 ) or "Operation failed",
-                "last_transition_at": self._phase_transition_time(phase, conditions)
-                or creation_timestamp,
+                "last_transition_at": (
+                    self._phase_transition_time(phase, conditions) or creation_timestamp
+                ),
             }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
