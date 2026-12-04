@@ -860,7 +860,37 @@ printf 'UNVERIFIED|%s\n' "${STAGE_UNVERIFIED[@]+"${STAGE_UNVERIFIED[@]}"}"
 # The final PASS line of each AC (intermediate wait_for lines share the prefix).
 VERDICT = {"AC2": "AC2: A (no vault yet)", "AC8": "AC8: deny blocks", "AC3": "AC3: same ",
            "AC7": "AC7: mitmdump and egress restarts", "AC4": "AC4: held socket", "AC5": "AC5: last binding removed",
-           "AC6": "AC6: guest address", "AC9": "AC9: no test credential"}
+           "AC6": "AC6: source address", "AC9": "AC9: no test credential"}
+
+
+@unittest.skipUnless(BASH and HAVE_JQ, "needs bash>=4 and jq")
+class SourceAddressTest(ShellCase):
+    def test_source_address_requires_one_installed_subject_mapping(self):
+        mapping = {"map": {"name": "dispatch_v4", "table": "opensandbox-fast-sandbox", "elem": [
+            ["10.0.0.2", {"jump": {"target": "subj_s_abc_123"}}],
+            ["10.0.0.4", {"jump": {"target": "subj_s_other"}}]]}}
+        for case in ("valid", "missing", "ambiguous", "malformed", "exec-failed"):
+            with self.subTest(case=case):
+                data = json.loads(json.dumps(mapping))
+                if case == "missing":
+                    data["map"]["elem"] = data["map"]["elem"][1:]
+                elif case == "ambiguous":
+                    data["map"]["elem"].append(["10.0.0.6", {"jump": {"target": "subj_s_abc_123"}}])
+                path = os.path.join(self.tmp, "map.json")
+                with open(path, "w") as handle:
+                    handle.write("invalid" if case == "malformed" else json.dumps({"nftables": [data]}))
+                proc = self.sourced(r'''
+source "$SCRIPT_DIR/verify/credential-bound.sh"
+cb_placement() { CB_POD_NAME=fastlet-0; }
+cb_sandbox_uid() { echo abc-123; }
+kubectl() { [[ "$CASE" != exec-failed ]] && cat "$MAP_FILE"; }
+cb_source_ip candidate
+''', check=False, MAP_FILE=path, CASE=case)
+                if case == "valid":
+                    self.assertEqual((proc.returncode, proc.stdout), (0, "10.0.0.2\n"))
+                else:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, "")
 
 
 @unittest.skipUnless(BASH and HAVE_JQ and HAVE_OPENSSL, "needs bash>=4, jq and openssl")
@@ -930,6 +960,21 @@ class StageFlowTest(ShellCase):
                 self.assert_passes(proc, "AC3", "AC9")
                 self.assertNotIn("PASS\x1b[0m " + VERDICT["AC6"], proc.stderr)
                 self.assertIn("UNVERIFIED|NOT_RUN: AC6 source-IP reuse", proc.stdout)
+
+    def test_ac6_retains_misses_until_reuse_then_cleans_every_candidate(self):
+        proc, events = self.stage(["p1", "p1", "p2", "p1", "p1@reuse"])
+        self.assert_passes(proc, "AC6", "AC9")
+        reused = next(i for i, event in enumerate(events) if event.startswith("probe sbx-5 ac6-3"))
+        for sid in ("sbx-3", "sbx-4", "sbx-5"):
+            kills = [i for i, event in enumerate(events) if event.startswith("kill " + sid + " ")]
+            self.assertEqual(len(kills), 1, events)
+            self.assertGreater(kills[0], reused, "a miss was released before the search finished")
+
+    def test_ac6_same_baked_guest_ip_is_not_slot_reuse(self):
+        proc, _ = self.stage(["p1", "p1"] + ["p1"] * 4, guest_ip="172.30.0.3")
+        self.assert_passes(proc, "AC3", "AC9")
+        self.assertNotIn("PASS\x1b[0m " + VERDICT["AC6"], proc.stderr)
+        self.assertIn("UNVERIFIED|NOT_RUN: AC6 source-IP reuse", proc.stdout)
 
     def assert_fails_at_first_evidence(self, proc, events, tag_prefix, reason):
         self.assertEqual(proc.returncode, 1, proc.stderr[-3000:])

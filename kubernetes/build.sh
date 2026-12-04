@@ -28,7 +28,7 @@ PUSH=${PUSH:-true}
 GHCR_REPO=${GHCR_REPO:-}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/${COMPONENT}-image-metadata.json}
 BUILD_ARGS=()
-for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS; do
+for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS APT_MIRROR; do
     build_arg_if_set "${name}"
 done
 BUILD_ARGS+=(--build-arg "COMMIT_ID=$(git rev-parse --short HEAD)")
@@ -49,6 +49,9 @@ elif [ "$COMPONENT" == "image-committer" ]; then
     IMAGE_NAME="image-committer"
     BUILD_ARG=""
     DOCKERFILE="Dockerfile.image-committer"
+    for name in NERDCTL_VERSION NERDCTL_DOWNLOAD_BASE NERDCTL_SHA256_AMD64 NERDCTL_SHA256_ARM64; do
+        build_arg_if_set "${name}"
+    done
 else
     echo "Error: Unknown component: $COMPONENT"
     echo "Available components: controller, task-executor, image-committer"

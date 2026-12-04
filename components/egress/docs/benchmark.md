@@ -82,3 +82,26 @@ Run profile (sample): `10 rounds × 40 URLs × 1 inflight = 400 requests`.
 **Takeaway**: this sample shows clear request-side overhead from transparent MITM, about **+289.88 ms/request** on average with throughput dropping to about half. `P50` is close to baseline while `P99` grows sharply, indicating tail-latency amplification. With only **40 requests**, tail metrics are timing-sensitive; use more rounds or more domains for stable P99.
 
 CPU/memory trend remains consistent: peak CPU sample **~1.8×** (**232/132**), and RSS is much higher with mitmdump. For denser host/container telemetry, use longer runs or **`BENCH_DOCKER_STATS_INTERVAL=0.5`**.
+
+## 4. Subject revision publication and worker baseline
+
+These opt-in benchmarks measure the Python publication owner and the Go subject drain without changing runtime code or adding a CI timing gate. Run them serially in Linux with Python dependencies from the egress test environment. Use the same CPU quota, memory limit, architecture, versions, and workload when comparing changes.
+
+```bash
+cd components/egress
+python3 tests/bench_subject_revision.py --repeats 5 > subject-python.jsonl
+go test -tags subjectbench -run TestSubjectBaselineQueueShape -count=1 .
+go test -tags subjectbench -run '^$' -bench 'BenchmarkSubject(RecordSnapshot|Enqueue)$' -benchtime=100ms -count=5 .
+go test -tags subjectbench -run '^$' -bench 'BenchmarkSubjectWorkerIPC$' -benchtime=1x -count=5 -timeout=60m .
+go test -tags subjectbench -run '^$' -bench 'BenchmarkSubjectReconcileBlocking$' -benchtime=1x -count=5 -timeout=60m .
+```
+
+Use `--gil-switch-seconds .001` or `.05` for a GIL switch-interval sensitivity run with the same reader workload. The default keeps the interpreter setting unchanged.
+
+The default matrix is 1, 256, 1024, 2048, and 4096 subjects and 1, 16, and 256 bindings. `SUBJECT_BENCH_SIZES=1,256` narrows Go runs; `--subjects 1,256 --bindings 1,16` narrows Python runs. Worker benchmarks use a real Unix socket, the production Python receiver with TLS registries, and the production Go drain. Registration/setup and producer enqueue time are excluded from install throughput. Every subject receives a B-binding snapshot in the measured worker batch. The N=1 reconciliation case uses two subjects to measure interference.
+
+Python setup uses real lifecycle registration and active-empty snapshots, with publication batched outside timing. Each subject has one source address and an empty connection registry; only the changed subject has B bindings. Commit timing excludes prepare/validation; the concurrent-reader workload includes both prepare and commit. `lookup` measures wall time inside a call. `reader_start_gap` also exposes scheduling/GIL pauses between calls; it includes the reader's measurement bookkeeping. Raw JSONL contains each repetition's p50, p99, max, writer CPU time, and operation counts. A background reader's throughput is affected by its timestamp/list bookkeeping. These results do not measure live TLS traffic, nft, persistence, or production request latency.
+
+Count instrumentation is separate from latency timing. `--counts-only --assert-max-visits 0 --assert-max-publishes 1` checks incremental publication: no full entry-table traversal and at most one registry publication per operation. Default unit tests additionally count entry/source point accesses and teardown selection with unrelated live clients. These bounds are independent of total subject count; snapshot compilation and closing the selected subject’s own connections still depend on that subject’s bindings and connections. The tagged Go queue-shape test checks that coalescing preserves other subjects and FIFO position; Go microbenchmarks expose scan cost as queue length grows.
+
+`BenchmarkSubjectReconcileBlocking` drops one successful commit reply, waits until the real receiver's next readback is blocked, holds it for 250 ms, and checks that another subject has not completed before release. Its `other-wait-ns/op` excludes the preceding 100 ms retry delay and therefore understates total head-of-line wait. This assertion records the serial-worker baseline; update its expected independence when the worker is parallelized. Record host/container load, CPU throttling, and RSS alongside measurements. Go `ns/op` for worker batches is per batch; use `install-ns/op` and `installs/s` for per-subject comparisons.

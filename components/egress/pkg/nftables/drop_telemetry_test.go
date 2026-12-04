@@ -62,7 +62,7 @@ func TestDropTelemetryEveryDrop(t *testing.T) {
 	for _, script := range dropFixture(t) {
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		got, err := droptelemetry.Instrument(script, cfg, dropReason)
+		got, err := droptelemetry.Instrument(script, tableName, cfg, dropReason)
 		require.NoError(t, err)
 		for _, line := range strings.Split(script, "\n") {
 			if !strings.HasPrefix(line, "add rule ") || !strings.HasSuffix(line, " drop") {
@@ -114,7 +114,7 @@ func TestDropTelemetryAlternateDropForms(t *testing.T) {
 		require.Equal(t, reason, dropReason(line))
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		out, err := droptelemetry.Instrument(line+"\n", cfg, dropReason)
+		out, err := droptelemetry.Instrument(line+"\n", tableName, cfg, dropReason)
 		require.NoError(t, err)
 		require.Contains(t, out, "counter name")
 		if reason == droptelemetry.EstablishedRevoke {
@@ -232,4 +232,28 @@ func TestDynamicLeaseDoesNotWaitForCounterRead(t *testing.T) {
 	require.LessOrEqual(t, time.Duration(seconds)*time.Second, base.Add(ClampTTL(2*time.Minute)).Sub(got.at), "queued timeout must not outlive the planned deadline")
 	<-readDone
 	require.FileExists(t, advanced)
+}
+
+func TestDropTelemetryExactPortTokens(t *testing.T) {
+	for _, port := range []string{"4433", "8530"} {
+		for _, match := range []string{"tcp dport", "ct status dnat meta l4proto tcp ct original proto-dst"} {
+			line := "add rule inet " + tableName + " " + chainName + " " + match + " " + port + " drop"
+			require.Empty(t, dropReason(line), line)
+		}
+		line := "add rule inet " + tableName + " " + chainName + " tcp dport { " + port + " } drop"
+		require.Equal(t, droptelemetry.PortDeny, dropReason(line), line)
+		line = "add rule inet " + tableName + " " + chainName + " ip daddr @deny_v4 tcp dport " + port + " drop"
+		require.Equal(t, droptelemetry.DenySet, dropReason(line), line)
+	}
+	for _, tc := range []struct {
+		port string
+		want droptelemetry.Reason
+	}{{"443", droptelemetry.DoH}, {"853", droptelemetry.DoT}} {
+		for _, match := range []string{"tcp dport", "ct status dnat meta l4proto tcp ct original proto-dst"} {
+			line := "add rule inet " + tableName + " " + chainName + " " + match + "\t" + tc.port + " drop"
+			require.Equal(t, tc.want, dropReason(line), line)
+		}
+		line := "add rule inet " + tableName + " " + chainName + " ct status dnat tcp dport " + tc.port + " ct original proto-dst { 1-21 } drop"
+		require.Equal(t, droptelemetry.PortDeny, dropReason(line), line)
+	}
 }

@@ -44,6 +44,18 @@ limitations under the License.
 -->
 `
 
+// MATLAB `lines` scientific color palette.
+const (
+	matlabBlue   = "#0072BD"
+	matlabOrange = "#D95319"
+	matlabAmber  = "#EDB120"
+	matlabPurple = "#7E2F8E"
+	matlabGreen  = "#77AC30"
+	matlabCyan   = "#4DBEEE"
+	matlabRed    = "#A2142F"
+	matlabGray   = "#C8C8C8"
+)
+
 // Options configures HTML report generation for opensandbox-bench plot.
 type Options struct {
 	Title          string
@@ -122,7 +134,7 @@ func WriteHTML(rep *report.Report, outputPath string, opts Options) error {
 
 func defaultReportTitle(rep *report.Report) string {
 	if rep == nil {
-		return "OpenSandbox Benchmark Report"
+		return "OpenSandbox Benchmark Technical Report"
 	}
 	tag := strings.TrimSpace(rep.Provenance.OpenSandboxTag)
 	rt := strings.TrimSpace(rep.Provenance.Runtime)
@@ -132,10 +144,11 @@ func defaultReportTitle(rep *report.Report) string {
 	if rt != "" {
 		return fmt.Sprintf("OpenSandbox Benchmark Report — %s", rt)
 	}
-	return "OpenSandbox Benchmark Report"
+	return "OpenSandbox Benchmark Technical Report"
 }
 
-// RenderHTML builds a standalone, zero-external-CDN interactive HTML benchmark report.
+// RenderHTML builds a standalone, zero-external-CDN interactive HTML benchmark report
+// styled with MATLAB scientific plots and academic technical report typography.
 func RenderHTML(rep *report.Report, opts Options) (string, error) {
 	if rep == nil {
 		return "", fmt.Errorf("report must not be nil")
@@ -154,50 +167,67 @@ func RenderHTML(rep *report.Report, opts Options) (string, error) {
 		title = defaultReportTitle(rep)
 	}
 
-	var sections strings.Builder
+	secNum := 0
+	nextSec := func() int {
+		secNum++
+		return secNum
+	}
+	figNum := 0
+	nextFig := func() int {
+		figNum++
+		return figNum
+	}
 
-	// 1. Concurrency Knee Chart (schedule-burst)
+	var body strings.Builder
+
+	// Section 1: Executive Summary
+	body.WriteString(renderSummarySection(nextSec(), rep, hostMem))
+
+	// Section 2: Experimental Setup
+	if envSec := renderEnvironmentSpecsSection(nextSec(), rep); envSec != "" {
+		body.WriteString(envSec)
+	} else {
+		secNum--
+	}
+
+	// Section 3: Lifecycle Performance (Concurrency Knee + Latency Quantiles)
 	var burstLevels []burstLevelData
 	if sb, ok := rep.Suites["schedule-burst"]; ok {
 		burstLevels = extractBurstLevels(sb.Extra)
-		if len(burstLevels) > 0 {
-			sections.WriteString(renderConcurrencyKneeSection(burstLevels))
-		}
 	}
-
-	// 2. Latency Quantile Distribution (grouped bars + concurrency switcher + readiness delta)
 	cdfSuiteName, ackDist, pingDist, hasCDF := selectCDFLatencies(rep)
-	if hasCDF {
-		sections.WriteString(renderLatencyQuantileSection(cdfSuiteName, ackDist, pingDist, burstLevels))
+	if len(burstLevels) > 0 || hasCDF {
+		body.WriteString(renderLifecycleSection(nextSec(), nextFig, burstLevels, cdfSuiteName, ackDist, pingDist, hasCDF))
 	}
 
-	// 3. Single-Host Density & Per-Sandbox Memory (dual single-axis panels + proportional X-axis)
+	// Section 4: High-Density & Memory Scaling
 	densitySuite, hasDensity := rep.Suites["density-ramp"]
 	var densitySteps []densityStepData
 	if hasDensity {
 		densitySteps = extractDensitySteps(densitySuite.Extra)
 	}
 	if len(densitySteps) > 0 || (hostMem != nil && len(hostMem.StepSnapshots) > 0) {
-		sections.WriteString(renderDensityMemorySection(densitySteps, hostMem))
+		body.WriteString(renderDensityMemorySection(nextSec(), nextFig(), densitySteps, hostMem))
 	}
 
-	// 4. Dataplane Microbench & Noisy-Neighbor Degradation
-	if mb, ok := rep.Suites["dataplane-microbench"]; ok {
-		sections.WriteString(renderDataplaneMicrobenchSection(mb))
-	}
-	if nn, ok := rep.Suites["noisy-neighbor"]; ok {
-		sections.WriteString(renderNoisyNeighborSection(nn))
+	// Section 5: Data-Plane & Isolation
+	mb, hasMB := rep.Suites["dataplane-microbench"]
+	nn, hasNN := rep.Suites["noisy-neighbor"]
+	if hasMB || hasNN {
+		body.WriteString(renderDataplaneAndIsolationSection(nextSec(), nextFig, mb, hasMB, nn, hasNN))
 	}
 
-	// 4b. RootfsOnly Snapshot & Cold-Boot Restore (FSEP-0001)
+	// Optional Section: RootfsOnly Snapshot & Cold-Boot Restore
 	if rr, ok := rep.Suites["rootfs-only-restore"]; ok {
-		if sec := renderRootfsOnlyRestoreSection(rr); sec != "" {
-			sections.WriteString(sec)
+		if sec := renderRootfsOnlyRestoreSection(nextSec(), nextFig, rr); sec != "" {
+			body.WriteString(sec)
+		} else {
+			secNum--
 		}
 	}
 
-	// 5. Suite Summary Table (always rendered)
-	sections.WriteString(renderSuiteOverviewSection(rep))
+	// Final Section: Suite Summary & Stability / Leak Audit
+	body.WriteString(renderSuiteOverviewAndAuditSection(nextSec(), rep))
 
 	var doc strings.Builder
 	doc.WriteString("<!DOCTYPE html>\n")
@@ -209,14 +239,11 @@ func RenderHTML(rep *report.Report, opts Options) (string, error) {
 	doc.WriteString("<style>\n")
 	doc.WriteString(reportCSS)
 	doc.WriteString("\n</style>\n</head>\n<body>\n")
-	doc.WriteString("<div class=\"container\">\n")
-	doc.WriteString(renderHeader(title, rep, hostMem))
-	if envCard := renderEnvironmentSpecsCard(rep); envCard != "" {
-		doc.WriteString(envCard)
-	}
-	doc.WriteString(sections.String())
+	doc.WriteString("<main class=\"container\">\n")
+	doc.WriteString(renderHeader(title, rep))
+	doc.WriteString(body.String())
 	doc.WriteString(renderFooter(rep))
-	doc.WriteString("</div>\n")
+	doc.WriteString("</main>\n")
 	doc.WriteString("<div id=\"tooltip\" class=\"tooltip\" role=\"status\" aria-live=\"polite\"></div>\n")
 	doc.WriteString("<script>\n")
 	doc.WriteString(reportJS)
@@ -262,7 +289,6 @@ func FindZeroErrorKnee(levels []burstLevelData) int {
 	if len(levels) == 0 {
 		return -1
 	}
-	// Work on indices sorted by ascending Concurrency.
 	order := make([]int, len(levels))
 	for i := range levels {
 		order[i] = i
@@ -422,32 +448,170 @@ func leakAuditFailureSummary(la *report.LeakAudit) string {
 	return "audit gate failed"
 }
 
-func renderHeader(title string, rep *report.Report, hostMem *HostMemoryProfile) string {
+// --- MATLAB SVG Primitives ---
+
+type legendItem struct {
+	Kind      string // "bar", "line"
+	Label     string
+	Color     string
+	DashArray string
+	Marker    string // "circle", "square", "triangle", "diamond", ""
+	Hollow    bool
+}
+
+func renderMATLABBox(svg *strings.Builder, x, y, w, h float64) {
+	svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="none" stroke="#000000" stroke-width="1"/>`, x, y, w, h))
+}
+
+func renderMATLABYGridAndTicks(svg *strings.Builder, padL, padT, plotW, plotH float64, ticks int, maxVal float64, fmtLabel func(float64) string) {
+	const tickLen = 4.0
+	for i := 0; i <= ticks; i++ {
+		frac := float64(i) / float64(ticks)
+		y := padT + plotH*(1-frac)
+		if i > 0 && i < ticks {
+			svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, padL+plotW, y))
+		}
+		// Inward ticks on left and right axes.
+		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, padL, y, padL+tickLen, y))
+		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, padL+plotW-tickLen, y, padL+plotW, y))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%s</text>`, padL-6, y+3.5, html.EscapeString(fmtLabel(maxVal*frac))))
+	}
+}
+
+func renderMATLABXTick(svg *strings.Builder, x, padT, plotH float64, label string) {
+	const tickLen = 4.0
+	// Inward ticks on bottom and top axes.
+	svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, x, padT+plotH, x, padT+plotH-tickLen))
+	svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, x, padT, x, padT+tickLen))
+	if label != "" {
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%s</text>`, x, padT+plotH+15, html.EscapeString(label)))
+	}
+}
+
+func renderSVGMarker(shape string, cx, cy, r float64, stroke, fill string, strokeWidth float64, tip string) string {
+	extra := ""
+	if tip != "" {
+		extra = fmt.Sprintf(` class="hoverable" tabindex="0" data-tip="%s"`, html.EscapeString(tip))
+	}
+	switch shape {
+	case "square":
+		side := r * 1.85
+		return fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="%s" stroke-width="%.1f"%s/>`,
+			cx-side/2, cy-side/2, side, side, fill, stroke, strokeWidth, extra)
+	case "triangle":
+		pts := fmt.Sprintf("%.1f,%.1f %.1f,%.1f %.1f,%.1f",
+			cx, cy-r*1.25, cx-r*1.1, cy+r*0.9, cx+r*1.1, cy+r*0.9)
+		return fmt.Sprintf(`<polygon points="%s" fill="%s" stroke="%s" stroke-width="%.1f"%s/>`,
+			pts, fill, stroke, strokeWidth, extra)
+	case "diamond":
+		d := r * 1.25
+		pts := fmt.Sprintf("%.1f,%.1f %.1f,%.1f %.1f,%.1f %.1f,%.1f",
+			cx, cy-d, cx+d, cy, cx, cy+d, cx-d, cy)
+		return fmt.Sprintf(`<polygon points="%s" fill="%s" stroke="%s" stroke-width="%.1f"%s/>`,
+			pts, fill, stroke, strokeWidth, extra)
+	default: // circle
+		return fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s" stroke="%s" stroke-width="%.1f"%s/>`,
+			cx, cy, r, fill, stroke, strokeWidth, extra)
+	}
+}
+
+// renderMATLABLegendBox renders a sharp 1px black-bordered white-fill legend box
+// aligned to rightEdge (or centered if rightEdge <= 0) at top y.
+func renderMATLABLegendBox(rightEdge, y float64, items []legendItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	const (
+		padX    = 7.0
+		itemGap = 11.0
+		boxH    = 20.0
+		symW    = 18.0
+	)
+	widths := make([]float64, len(items))
+	totalW := padX * 2
+	for i, it := range items {
+		// Approximate Helvetica 9.5px character advance (~5.4px average).
+		w := symW + 4.0 + float64(len([]rune(it.Label)))*5.4
+		widths[i] = w
+		totalW += w
+		if i > 0 {
+			totalW += itemGap
+		}
+	}
+	boxX := rightEdge - totalW
+	if boxX < 4 {
+		boxX = 4
+	}
 	var b strings.Builder
-	b.WriteString("<header class=\"hero\">\n")
+	b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff" stroke="#000000" stroke-width="1"/>`, boxX, y, totalW, boxH))
+	curX := boxX + padX
+	midY := y + boxH/2.0
+	for i, it := range items {
+		if it.Kind == "bar" {
+			b.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="12" height="9" rx="0" fill="%s" stroke="#111111" stroke-width="0.8"/>`, curX+2, midY-4.5, it.Color))
+		} else {
+			dash := ""
+			if it.DashArray != "" {
+				dash = fmt.Sprintf(` stroke-dasharray="%s"`, it.DashArray)
+			}
+			b.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="1.6"%s/>`, curX, midY, curX+symW, midY, it.Color, dash))
+			if it.Marker != "" {
+				fill := it.Color
+				if it.Hollow {
+					fill = "#ffffff"
+				}
+				b.WriteString(renderSVGMarker(it.Marker, curX+symW/2, midY, 2.8, it.Color, fill, 1.3, ""))
+			}
+		}
+		b.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" class="legend-label">%s</text>`, curX+symW+4, midY+3.2, html.EscapeString(it.Label)))
+		curX += widths[i] + itemGap
+	}
+	return b.String()
+}
+
+// --- Paper Header & Sections ---
+
+func renderHeader(title string, rep *report.Report) string {
+	var b strings.Builder
+	b.WriteString("<header class=\"paper-header\">\n")
+	b.WriteString("<div class=\"paper-kicker\">OpenSandbox Performance Technical Report</div>\n")
 	b.WriteString(fmt.Sprintf("<h1>%s</h1>\n", html.EscapeString(title)))
-	b.WriteString("<div class=\"meta-row\">\n")
+
+	var meta []string
 	if rep.Provenance.Runtime != "" {
-		b.WriteString(fmt.Sprintf("<span class=\"pill\">Runtime: <strong>%s</strong></span>\n", html.EscapeString(rep.Provenance.Runtime)))
+		meta = append(meta, fmt.Sprintf("Runtime: <code>%s</code>", html.EscapeString(rep.Provenance.Runtime)))
 	}
 	if rep.Provenance.OpenSandboxTag != "" {
-		b.WriteString(fmt.Sprintf("<span class=\"pill\">OpenSandbox: <strong>%s</strong></span>\n", html.EscapeString(rep.Provenance.OpenSandboxTag)))
+		tag := rep.Provenance.OpenSandboxTag
+		if sha := shortSHA(rep.Provenance.OpenSandboxCommit); sha != "n/a" {
+			tag += " (" + sha + ")"
+		}
+		meta = append(meta, fmt.Sprintf("Release: <code>%s</code>", html.EscapeString(tag)))
 	}
 	if rep.Environment.KubernetesVersion != "" {
-		b.WriteString(fmt.Sprintf("<span class=\"pill\">K8s: <strong>%s</strong></span>\n", html.EscapeString(rep.Environment.KubernetesVersion)))
+		meta = append(meta, fmt.Sprintf("Kubernetes: <code>%s</code>", html.EscapeString(rep.Environment.KubernetesVersion)))
 	}
 	if rep.Environment.PoolMode != "" {
-		b.WriteString(fmt.Sprintf("<span class=\"pill\">Pool: <strong>%s</strong></span>\n", html.EscapeString(rep.Environment.PoolMode)))
+		meta = append(meta, fmt.Sprintf("Pool: <code>%s</code>", html.EscapeString(rep.Environment.PoolMode)))
 	}
 	if !rep.Provenance.Timestamp.IsZero() {
-		b.WriteString(fmt.Sprintf("<span class=\"pill\">Generated: <strong>%s</strong></span>\n", rep.Provenance.Timestamp.UTC().Format("2006-01-02 15:04 UTC")))
+		meta = append(meta, fmt.Sprintf("Generated: <code>%s</code>", rep.Provenance.Timestamp.UTC().Format("2006-01-02 15:04 UTC")))
 	}
-	b.WriteString("</div>\n")
+	if len(meta) > 0 {
+		b.WriteString("<div class=\"meta-row\">" + strings.Join(meta, "<span class=\"meta-sep\">·</span>") + "</div>\n")
+	}
+	b.WriteString("</header>\n")
+	return b.String()
+}
 
-	// Top KPI cards
-	b.WriteString("<div class=\"kpi-grid\">\n")
+func renderSummarySection(secNum int, rep *report.Report, hostMem *HostMemoryProfile) string {
+	type summaryRow struct {
+		Metric  string
+		Value   string
+		Details string
+	}
+	var rows []summaryRow
 
-	// Overall suite pass rate card
 	if len(rep.Suites) > 0 {
 		passed := 0
 		var failedNames []string
@@ -463,32 +627,47 @@ func renderHeader(title string, rep *report.Report, hostMem *HostMemoryProfile) 
 				failedNames = append(failedNames, k)
 			}
 		}
-		accent := "accent-green"
-		sub := "All suites passed"
+		sub := "All executed suites passed"
 		if len(failedNames) > 0 {
-			accent = "accent-red"
 			if len(failedNames) <= 2 {
 				sub = "Failed: " + strings.Join(failedNames, ", ")
 			} else {
 				sub = fmt.Sprintf("Failed: %s (+%d)", strings.Join(failedNames[:2], ", "), len(failedNames)-2)
 			}
 		}
-		b.WriteString(renderKPICard("Suites Passed", fmt.Sprintf("%d / %d", passed, len(rep.Suites)), sub, accent))
+		rows = append(rows, summaryRow{
+			Metric:  "Suites Passed",
+			Value:   fmt.Sprintf("%d / %d", passed, len(rep.Suites)),
+			Details: sub,
+		})
 	}
 
 	if sb, ok := rep.Suites["schedule-burst"]; ok {
 		levels := extractBurstLevels(sb.Extra)
 		if kneeIdx := FindZeroErrorKnee(levels); kneeIdx >= 0 {
 			k := levels[kneeIdx]
-			b.WriteString(renderKPICard("Zero-Error Knee", fmt.Sprintf("c=%d · %.1f RPS", k.Concurrency, k.RPS), fmt.Sprintf("t_api_ack P99 %.1f ms · 100%% ok", k.ackP99Ms()), "accent-blue"))
+			rows = append(rows, summaryRow{
+				Metric:  "Zero-Error Concurrency Knee",
+				Value:   fmt.Sprintf("c=%d (%.1f RPS)", k.Concurrency, k.RPS),
+				Details: fmt.Sprintf("t_api_ack P99 %.1f ms; 100%% success in contiguous prefix", k.ackP99Ms()),
+			})
 		}
 		if d, ok := sb.Latencies["t_first_ping"]; ok && d.Count > 0 {
-			b.WriteString(renderKPICard("First Ping P50 / P99", fmt.Sprintf("%.1f / %.1f ms", d.P50Ms, d.P99Ms), fmt.Sprintf("schedule-burst (n=%d)", d.Count), "accent-teal"))
+			rows = append(rows, summaryRow{
+				Metric:  "First Ping Latency (P50 / P99)",
+				Value:   fmt.Sprintf("%.1f / %.1f ms", d.P50Ms, d.P99Ms),
+				Details: fmt.Sprintf("schedule-burst overall (n=%d)", d.Count),
+			})
 		}
 	}
+
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
 		pk := hostMem.PeakSnapshot
-		b.WriteString(renderKPICard("Per-Sandbox Memory", fmt.Sprintf("%.2f MiB/sbx", pk.HostMemAvailableDeltaMiBPerSandbox), fmt.Sprintf("PSS %.2f MiB · Peak %d VMs", pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerCount), "accent-purple"))
+		rows = append(rows, summaryRow{
+			Metric:  "Per-Sandbox Memory Footprint",
+			Value:   fmt.Sprintf("%.2f MiB/sbx", pk.HostMemAvailableDeltaMiBPerSandbox),
+			Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerCount),
+		})
 	} else if dr, ok := rep.Suites["density-ramp"]; ok {
 		steps := extractDensitySteps(dr.Extra)
 		var peakMem, peakPSS float64
@@ -501,42 +680,186 @@ func renderHeader(title string, rep *report.Report, hostMem *HostMemoryProfile) 
 			}
 		}
 		if peakMem > 0 {
-			b.WriteString(renderKPICard("Per-Sandbox Memory", fmt.Sprintf("%.2f MiB/sbx", peakMem), fmt.Sprintf("PSS %.2f MiB · Peak %d VMs", peakPSS, peakCount), "accent-purple"))
+			rows = append(rows, summaryRow{
+				Metric:  "Per-Sandbox Memory Footprint",
+				Value:   fmt.Sprintf("%.2f MiB/sbx", peakMem),
+				Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", peakPSS, peakCount),
+			})
 		} else if peak, ok := dr.Extra["peak_active_sandboxes"]; ok {
-			b.WriteString(renderKPICard("Peak Live Density", fmt.Sprintf("%v sandboxes", peak), fmt.Sprintf("density-ramp (%s)", dr.Status), "accent-purple"))
+			rows = append(rows, summaryRow{
+				Metric:  "Peak Live Density",
+				Value:   fmt.Sprintf("%v sandboxes", peak),
+				Details: fmt.Sprintf("density-ramp (%s)", dr.Status),
+			})
 		}
 	}
+
 	if nn, ok := rep.Suites["noisy-neighbor"]; ok {
 		if ratio := asFloat(nn.Extra["p99_degradation_ratio"]); ratio > 0 {
-			accent := "accent-green"
-			if ratio > 1.5 {
-				accent = "accent-red"
-			} else if ratio > 1.05 {
-				accent = "accent-amber"
-			}
 			aggCount := int(asFloat(nn.Extra["aggressor_count"]))
-			b.WriteString(renderKPICard("Noisy P99 Degradation", fmt.Sprintf("%.2fx", ratio),
-				fmt.Sprintf("P50 %.2fx · %s", asFloat(nn.Extra["p50_degradation_ratio"]), pluralize(aggCount, "aggressor", "aggressors")), accent))
+			rows = append(rows, summaryRow{
+				Metric:  "Noisy-Neighbor P99 Degradation",
+				Value:   fmt.Sprintf("%.2fx", ratio),
+				Details: fmt.Sprintf("P50 %.2fx; %s", asFloat(nn.Extra["p50_degradation_ratio"]), pluralize(aggCount, "aggressor", "aggressors")),
+			})
 		}
 	}
+
 	if rep.LeakAudit != nil {
 		st := "PASS"
-		cls := "accent-green"
 		if !rep.LeakAudit.Passed {
 			st = "FAIL"
-			cls = "accent-red"
 		}
-		b.WriteString(renderKPICard("Leak Audit", st, leakAuditFailureSummary(rep.LeakAudit), cls))
+		rows = append(rows, summaryRow{
+			Metric:  "Stability & Leak Audit Gate",
+			Value:   st,
+			Details: leakAuditFailureSummary(rep.LeakAudit),
+		})
 	}
-	b.WriteString("</div>\n</header>\n")
-	return b.String()
+
+	var tb strings.Builder
+	tb.WriteString(fmt.Sprintf("<section class=\"paper-section\" id=\"section-summary\">\n<h2>%d. Summary</h2>\n", secNum))
+	tb.WriteString("<p class=\"section-intro\">Key control-plane, density, isolation, and stability indicators aggregated from <code>report.json</code> (schema v" + fmt.Sprintf("%d", rep.SchemaVersion) + ").</p>\n")
+	tb.WriteString("<table class=\"booktabs\">\n<thead><tr><th>Indicator</th><th class=\"num\">Measured Value</th><th>Context</th></tr></thead>\n<tbody>\n")
+	for _, r := range rows {
+		tb.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"num\"><strong>%s</strong></td><td>%s</td></tr>\n",
+			html.EscapeString(r.Metric), html.EscapeString(r.Value), html.EscapeString(r.Details)))
+	}
+	tb.WriteString("</tbody>\n</table>\n</section>\n")
+	return tb.String()
 }
 
-func renderKPICard(label, value, sub, cls string) string {
-	return fmt.Sprintf(
-		"<div class=\"kpi-card %s\"><div class=\"kpi-label\">%s</div><div class=\"kpi-value\">%s</div><div class=\"kpi-sub\">%s</div></div>\n",
-		cls, html.EscapeString(label), html.EscapeString(value), html.EscapeString(sub),
-	)
+func renderEnvironmentSpecsCard(rep *report.Report) string {
+	return renderEnvironmentSpecsSection(0, rep)
+}
+
+func renderEnvironmentSpecsSection(secNum int, rep *report.Report) string {
+	if rep == nil {
+		return ""
+	}
+	env := rep.Environment
+	prov := rep.Provenance
+
+	type kv struct{ k, v string }
+	var hostRows []kv
+	if len(env.Nodes) > 0 {
+		n0 := env.Nodes[0]
+		nodeSummary := fmt.Sprintf("%d node(s)", len(env.Nodes))
+		if n0.CPUCapacity != "" || n0.MemoryCapacity != "" {
+			specParts := make([]string, 0, 2)
+			if n0.CPUCapacity != "" {
+				specParts = append(specParts, n0.CPUCapacity+" vCPU")
+			}
+			if n0.MemoryCapacity != "" {
+				specParts = append(specParts, formatMemoryCapacity(n0.MemoryCapacity))
+			}
+			nodeSummary += " (" + strings.Join(specParts, " / ") + " each)"
+		}
+		hostRows = append(hostRows, kv{"Nodes", nodeSummary})
+		if n0.OSImage != "" {
+			hostRows = append(hostRows, kv{"Operating System", n0.OSImage})
+		}
+		if n0.KernelVersion != "" {
+			hostRows = append(hostRows, kv{"Kernel", n0.KernelVersion})
+		}
+		if n0.ContainerRuntime != "" {
+			hostRows = append(hostRows, kv{"Container Runtime", n0.ContainerRuntime})
+		}
+	}
+	if env.KubernetesVersion != "" {
+		k8s := env.KubernetesVersion
+		if env.ClusterArch != "" {
+			k8s += " (" + env.ClusterArch + ")"
+		}
+		hostRows = append(hostRows, kv{"Kubernetes", k8s})
+	}
+
+	var compRows []kv
+	if prov.Runtime != "" {
+		rt := prov.Runtime
+		if env.PoolMode != "" {
+			rt += " · " + env.PoolMode
+		}
+		compRows = append(compRows, kv{"Runtime & Pool", rt})
+	}
+	if prov.OpenSandboxTag != "" || prov.OpenSandboxCommit != "" {
+		osb := strings.TrimSpace(prov.OpenSandboxTag)
+		if sha := shortSHA(prov.OpenSandboxCommit); sha != "n/a" {
+			if osb != "" {
+				osb += " (" + sha + ")"
+			} else {
+				osb = sha
+			}
+		}
+		compRows = append(compRows, kv{"OpenSandbox", osb})
+	}
+	if prov.FastSandboxTag != "" || prov.FastSandboxCommit != "" {
+		fsb := strings.TrimSpace(prov.FastSandboxTag)
+		if sha := shortSHA(prov.FastSandboxCommit); sha != "n/a" {
+			if fsb != "" {
+				fsb += " (" + sha + ")"
+			} else {
+				fsb = sha
+			}
+		}
+		compRows = append(compRows, kv{"fast-sandbox", fsb})
+	}
+	if len(env.OverlayBD) > 0 {
+		keys := make([]string, 0, len(env.OverlayBD))
+		for k := range env.OverlayBD {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%v", k, env.OverlayBD[k]))
+		}
+		compRows = append(compRows, kv{"OverlayBD", strings.Join(parts, ", ")})
+	}
+	if len(env.ImageDigests) > 0 {
+		keys := make([]string, 0, len(env.ImageDigests))
+		for k := range env.ImageDigests {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			val := env.ImageDigests[k]
+			if len(val) > 48 {
+				val = val[:45] + "..."
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", k, val))
+		}
+		compRows = append(compRows, kv{"Components", strings.Join(parts, " · ")})
+	}
+
+	if len(hostRows) == 0 && len(compRows) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	heading := "Experimental Setup"
+	if secNum > 0 {
+		heading = fmt.Sprintf("%d. Experimental Setup", secNum)
+	}
+	b.WriteString(fmt.Sprintf("<section class=\"paper-section\" id=\"section-env-specs\">\n<h2>%s</h2>\n", heading))
+	b.WriteString("<div class=\"two-col\">\n")
+	if len(hostRows) > 0 {
+		b.WriteString("<div><h3>Host &amp; Cluster</h3><table class=\"booktabs compact\"><thead><tr><th>Parameter</th><th>Specification</th></tr></thead><tbody>\n")
+		for _, r := range hostRows {
+			b.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"mono-cell\">%s</td></tr>\n", html.EscapeString(r.k), html.EscapeString(r.v)))
+		}
+		b.WriteString("</tbody></table></div>\n")
+	}
+	if len(compRows) > 0 {
+		b.WriteString("<div><h3>Control Plane &amp; Runtime</h3><table class=\"booktabs compact\"><thead><tr><th>Parameter</th><th>Specification</th></tr></thead><tbody>\n")
+		for _, r := range compRows {
+			b.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"mono-cell\">%s</td></tr>\n", html.EscapeString(r.k), html.EscapeString(r.v)))
+		}
+		b.WriteString("</tbody></table></div>\n")
+	}
+	b.WriteString("</div>\n</section>\n")
+	return b.String()
 }
 
 func mapLog2X(c int, minLog, maxLog, leftX, rightX float64) float64 {
@@ -547,14 +870,30 @@ func mapLog2X(c int, minLog, maxLog, leftX, rightX float64) float64 {
 	return leftX + ((v-minLog)/(maxLog-minLog))*(rightX-leftX)
 }
 
-func renderConcurrencyKneeSection(levels []burstLevelData) string {
+func renderLifecycleSection(secNum int, nextFig func() int, levels []burstLevelData, cdfSuiteName string, allAck, allPing *report.LatencyDist, hasCDF bool) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("<section class=\"paper-section\" id=\"section-lifecycle\">\n<h2>%d. Lifecycle Performance</h2>\n", secNum))
+	subIdx := 0
+	if len(levels) > 0 {
+		subIdx++
+		b.WriteString(renderConcurrencyKneeSubsection(secNum, subIdx, nextFig(), levels))
+	}
+	if hasCDF {
+		subIdx++
+		b.WriteString(renderLatencyQuantileSubsection(secNum, subIdx, nextFig(), cdfSuiteName, allAck, allPing, levels))
+	}
+	b.WriteString("</section>\n")
+	return b.String()
+}
+
+func renderConcurrencyKneeSubsection(secNum, subNum, figNum int, levels []burstLevelData) string {
 	const (
-		w      = 440.0
-		h      = 275.0
-		padL   = 58.0
-		padR   = 22.0
-		padT   = 46.0
-		padB   = 44.0
+		w      = 450.0
+		h      = 286.0
+		padL   = 54.0
+		padR   = 16.0
+		padT   = 36.0
+		padB   = 42.0
 		plotW  = w - padL - padR
 		plotH  = h - padT - padB
 		innerL = padL + 26.0
@@ -580,11 +919,10 @@ func renderConcurrencyKneeSection(levels []burstLevelData) string {
 			maxLog = lg
 		}
 	}
-	maxRPS = niceCeiling(maxRPS)
-	maxP99 = niceCeiling(maxP99)
+	maxRPS = niceCeiling(maxRPS * 1.16)
+	maxP99 = niceCeiling(maxP99 * 1.16)
 	kneeIdx := FindZeroErrorKnee(levels)
 
-	// Compute bar width safe against log2 neighbor spacing.
 	minGap := innerR - innerL
 	for i := 1; i < len(levels); i++ {
 		x0 := mapLog2X(levels[i-1].Concurrency, minLog, maxLog, innerL, innerR)
@@ -593,109 +931,110 @@ func renderConcurrencyKneeSection(levels []burstLevelData) string {
 			minGap = g
 		}
 	}
-	barW := math.Min(30.0, math.Max(12.0, minGap*0.58))
+	barW := math.Min(28.0, math.Max(12.0, minGap*0.56))
 
-	// Left sub-chart: Throughput (RPS) + Zero-Error Knee (log2 X-axis)
+	// Panel (a): Throughput (RPS) + Zero-Error Knee
 	var leftSVG strings.Builder
 	leftSVG.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="Throughput by Concurrency (Log2 Scale)">`, w, h))
-	for i := 0; i <= 4; i++ {
-		frac := float64(i) / 4.0
-		y := padT + plotH*(1-frac)
-		leftSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
-		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f</text>`, padL-8, y+4, maxRPS*frac))
-	}
+	leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+	renderMATLABYGridAndTicks(&leftSVG, padL, padT, plotW, plotH, 4, maxRPS, func(v float64) string {
+		return fmt.Sprintf("%.1f", v)
+	})
 	if kneeIdx >= 0 {
 		kx := mapLog2X(levels[kneeIdx].Concurrency, minLog, maxLog, innerL, innerR)
-		leftSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="5,4"/>`, kx, padT-12, kx, padT+plotH))
-		k := levels[kneeIdx]
-		label := fmt.Sprintf("Zero-Error Knee: c=%d (%.1f RPS)", k.Concurrency, k.RPS)
-		bx := math.Min(w-padR-196, math.Max(padL, kx-98))
-		leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="6" width="196" height="22" rx="4" fill="#f0fdf4" stroke="#86efac" stroke-width="1"/>`, bx))
-		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="21" text-anchor="middle" fill="#15803d" font-size="10.5" font-weight="600">%s</text>`, bx+98, html.EscapeString(label)))
+		leftSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="1.5" stroke-dasharray="8,3,2,3"/>`, kx, padT, kx, padT+plotH, matlabGreen))
 	}
 	for _, lvl := range levels {
 		cx := mapLog2X(lvl.Concurrency, minLog, maxLog, innerL, innerR)
 		barH := (lvl.RPS / maxRPS) * plotH
 		by := padT + plotH - barH
-		fill := "#2563eb"
+		fill := matlabBlue
 		if lvl.Failed > 0 {
-			fill = "#94a3b8"
+			fill = matlabGray
 		}
 		tip := fmt.Sprintf("c=%d | Throughput: %.2f RPS | Success: %.1f%% (%d/%d)",
 			lvl.Concurrency, lvl.RPS, lvl.successPct(), lvl.Succeeded, lvl.Attempts)
-		leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="%s" opacity="0.88" class="hoverable" tabindex="0" data-tip="%s"/>`,
-			cx-barW/2, by, barW, math.Max(2, barH), fill, html.EscapeString(tip)))
-		succColor := "#16a34a"
+		leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s"/>`,
+			cx-barW/2, by, barW, math.Max(1.5, barH), fill, html.EscapeString(tip)))
+		succColor := "#111111"
 		if lvl.Failed > 0 {
-			succColor = "#dc2626"
+			succColor = matlabRed
 		}
-		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="9.5" font-weight="600" fill="%s">%.0f%%</text>`,
-			cx, math.Max(padT-2, by-5), succColor, lvl.successPct()))
-		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">c=%d</text>`, cx, padT+plotH+18, lvl.Concurrency))
+		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="data-label" fill="%s">%.0f%%</text>`,
+			cx, math.Max(padT+10, by-4), succColor, lvl.successPct()))
+		renderMATLABXTick(&leftSVG, cx, padT, plotH, fmt.Sprintf("c=%d", lvl.Concurrency))
 	}
-	leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Concurrency (log2 scale)</text>`, padL+plotW/2, h-8))
+	renderMATLABBox(&leftSVG, padL, padT, plotW, plotH)
+	leftSVG.WriteString(renderMATLABLegendBox(w-padR, 7, []legendItem{
+		{Kind: "bar", Label: "0% err", Color: matlabBlue},
+		{Kind: "bar", Label: "With err", Color: matlabGray},
+		{Kind: "line", Label: "Knee", Color: matlabGreen, DashArray: "8,3,2,3"},
+	}))
+	leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Concurrency (log2 scale)</text>`, padL+plotW/2, h-7))
 	leftSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title">Throughput (RPS)</text>`, padT+plotH/2, padT+plotH/2))
 	leftSVG.WriteString(`</svg>`)
 
-	// Right sub-chart: t_api_ack P99 Latency (ms) with knee line & red hollow warning markers for failed levels
+	// Panel (b): t_api_ack P99 Latency (ms)
 	var rightSVG strings.Builder
 	rightSVG.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="t_api_ack P99 by Concurrency (Log2 Scale)">`, w, h))
-	for i := 0; i <= 4; i++ {
-		frac := float64(i) / 4.0
-		y := padT + plotH*(1-frac)
-		rightSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
-		rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.0f</text>`, padL-8, y+4, maxP99*frac))
-	}
+	rightSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+	renderMATLABYGridAndTicks(&rightSVG, padL, padT, plotW, plotH, 4, maxP99, func(v float64) string {
+		return fmt.Sprintf("%.0f", v)
+	})
 	if kneeIdx >= 0 {
 		kx := mapLog2X(levels[kneeIdx].Concurrency, minLog, maxLog, innerL, innerR)
-		rightSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#16a34a" stroke-width="1.6" stroke-dasharray="5,4"/>`, kx, padT-12, kx, padT+plotH))
+		rightSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="1.5" stroke-dasharray="8,3,2,3"/>`, kx, padT, kx, padT+plotH, matlabGreen))
 	}
 	var p99Pts []string
 	for _, lvl := range levels {
 		cx := mapLog2X(lvl.Concurrency, minLog, maxLog, innerL, innerR)
 		p99Y := padT + plotH*(1-(lvl.ackP99Ms()/maxP99))
 		p99Pts = append(p99Pts, fmt.Sprintf("%.1f,%.1f", cx, p99Y))
-		rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">c=%d</text>`, cx, padT+plotH+18, lvl.Concurrency))
+		renderMATLABXTick(&rightSVG, cx, padT, plotH, fmt.Sprintf("c=%d", lvl.Concurrency))
 	}
 	if len(p99Pts) > 0 {
-		rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="#d97706" stroke-width="2.2"/>`, strings.Join(p99Pts, " ")))
+		rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="%s" stroke-width="1.8"/>`, strings.Join(p99Pts, " "), matlabOrange))
 		for _, lvl := range levels {
 			cx := mapLog2X(lvl.Concurrency, minLog, maxLog, innerL, innerR)
 			p99Y := padT + plotH*(1-(lvl.ackP99Ms()/maxP99))
 			tip := fmt.Sprintf("c=%d | t_api_ack P99: %.1f ms | Success: %.1f%% (%d/%d)", lvl.Concurrency, lvl.ackP99Ms(), lvl.successPct(), lvl.Succeeded, lvl.Attempts)
 			if lvl.Failed > 0 {
-				rightSVG.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="4.8" fill="#ffffff" stroke="#dc2626" stroke-width="2.2" class="hoverable" tabindex="0" data-tip="%s"/>`, cx, p99Y, html.EscapeString(tip)))
-				lblY := math.Max(padT-4, p99Y-10)
-				rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="9.5" font-weight="600" fill="#dc2626">%.0f%% err</text>`, cx, lblY, lvl.failurePct()))
+				rightSVG.WriteString(renderSVGMarker("diamond", cx, p99Y, 4.0, matlabRed, "#ffffff", 1.8, tip))
+				lblY := math.Max(padT+11, p99Y-8)
+				rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="data-label" fill="%s">%.0f%% err</text>`, cx, lblY, matlabRed, lvl.failurePct()))
 			} else {
-				rightSVG.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="4" fill="#d97706" stroke="#ffffff" stroke-width="1.5" class="hoverable" tabindex="0" data-tip="%s"/>`, cx, p99Y, html.EscapeString(tip)))
+				rightSVG.WriteString(renderSVGMarker("square", cx, p99Y, 3.6, matlabOrange, matlabOrange, 1.2, tip))
 			}
 		}
 	}
-	rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Concurrency (log2 scale)</text>`, padL+plotW/2, h-8))
-	rightSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title axis-amber">t_api_ack P99 (ms)</text>`, padT+plotH/2, padT+plotH/2))
+	renderMATLABBox(&rightSVG, padL, padT, plotW, plotH)
+	rightSVG.WriteString(renderMATLABLegendBox(w-padR, 7, []legendItem{
+		{Kind: "line", Label: "P99 (0% err)", Color: matlabOrange, Marker: "square"},
+		{Kind: "line", Label: "With err", Color: matlabRed, Marker: "diamond", Hollow: true},
+		{Kind: "line", Label: "Knee", Color: matlabGreen, DashArray: "8,3,2,3"},
+	}))
+	rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Concurrency (log2 scale)</text>`, padL+plotW/2, h-7))
+	rightSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title">t_api_ack P99 (ms)</text>`, padT+plotH/2, padT+plotH/2))
 	rightSVG.WriteString(`</svg>`)
 
+	kneeNote := "No contiguous zero-error prefix detected."
+	if kneeIdx >= 0 {
+		k := levels[kneeIdx]
+		kneeNote = fmt.Sprintf("Contiguous zero-error knee at c=%d (%.1f RPS, t_api_ack P99 %.1f ms).", k.Concurrency, k.RPS, k.ackP99Ms())
+	}
+
 	return fmt.Sprintf(`
-<section class="card" id="section-concurrency-knee">
-  <div class="card-head">
-    <div>
-      <h2>Concurrency Knee — Throughput &amp; t_api_ack P99</h2>
-      <p class="subtitle">schedule-burst concurrency sweep on log2 X-axis with contiguous zero-error knee detection.</p>
+<div class="subsection" id="section-concurrency-knee">
+  <h3>%d.%d Concurrency Sweep &amp; Zero-Error Knee (<code>schedule-burst</code>)</h3>
+  <figure class="figure">
+    <div class="two-col">
+      <div class="panel"><div class="panel-title">(a) Scheduling Throughput &amp; Success Rate</div>%s</div>
+      <div class="panel"><div class="panel-title">(b) Control-Plane ACK P99 Latency</div>%s</div>
     </div>
-    <div class="legend">
-      <span class="leg-item"><i class="swatch" style="background:#2563eb"></i>0%% err</span>
-      <span class="leg-item"><i class="swatch" style="background:#94a3b8"></i>With errors</span>
-      <span class="leg-item"><i class="swatch-line" style="border-color:#d97706"></i>t_api_ack P99</span>
-      <span class="leg-item"><i class="swatch-dash" style="border-color:#16a34a"></i>Zero-error knee</span>
-    </div>
-  </div>
-  <div class="two-col">
-    <div><h3>Throughput (RPS) &amp; Success %%</h3>%s</div>
-    <div><h3>t_api_ack P99 Latency (ms)</h3>%s</div>
-  </div>
-</section>
-`, leftSVG.String(), rightSVG.String())
+    <figcaption><strong>Fig. %d.</strong> Scheduling throughput (a) and <code>t_api_ack</code> P99 latency (b) across concurrency levels on a log<sub>2</sub> scale. %s</figcaption>
+  </figure>
+</div>
+`, secNum, subNum, leftSVG.String(), rightSVG.String(), figNum, html.EscapeString(kneeNote))
 }
 
 type quantileView struct {
@@ -707,7 +1046,7 @@ type quantileView struct {
 	SampleSize int
 }
 
-func renderLatencyQuantileSection(suiteName string, allAck, allPing *report.LatencyDist, burstLevels []burstLevelData) string {
+func renderLatencyQuantileSubsection(secNum, subNum, figNum int, suiteName string, allAck, allPing *report.LatencyDist, burstLevels []burstLevelData) string {
 	var views []quantileView
 	defaultKey := "all"
 
@@ -805,32 +1144,30 @@ func renderLatencyQuantileSection(suiteName string, allAck, allPing *report.Late
 		}
 		viewBlocks.WriteString(fmt.Sprintf(`<div class="lat-view" data-lat-view="%s"%s>`, html.EscapeString(v.Key), style))
 		viewBlocks.WriteString(fmt.Sprintf(`<p class="view-caption">%s</p>`, html.EscapeString(v.Subtitle)))
-		viewBlocks.WriteString(`<div class="two-col">`)
+		viewBlocks.WriteString(`<figure class="figure"><div class="two-col">`)
 		if v.Ack != nil {
-			viewBlocks.WriteString(renderQuantileBarPanel("t_api_ack", v.Ack, "#2563eb"))
+			viewBlocks.WriteString(renderQuantileBarPanel("(a) t_api_ack", "t_api_ack", v.Ack, matlabBlue))
 		}
 		if delta := computeReadinessDelta(v.Ack, v.Ping); delta != nil {
-			viewBlocks.WriteString(renderQuantileBarPanel("readiness_delta (t_first_ping − t_api_ack)", delta, "#0d9488"))
+			viewBlocks.WriteString(renderQuantileBarPanel("(b) readiness_delta (t_first_ping − t_api_ack)", "readiness_delta", delta, matlabGreen))
 		} else if v.Ping != nil {
-			viewBlocks.WriteString(renderQuantileBarPanel("t_first_ping", v.Ping, "#0d9488"))
+			viewBlocks.WriteString(renderQuantileBarPanel("(b) t_first_ping", "t_first_ping", v.Ping, matlabGreen))
 		}
 		viewBlocks.WriteString(`</div>`)
+		viewBlocks.WriteString(fmt.Sprintf(`<figcaption><strong>Fig. %d.</strong> Stored latency quantiles (Min, P50, P90, P95, P99, Max) for control-plane acknowledgement (<code>t_api_ack</code>) and guest readiness delta (<code>t_first_ping − t_api_ack</code>), %s.</figcaption></figure>`, figNum, html.EscapeString(v.Subtitle)))
 		viewBlocks.WriteString(renderQuantileTable(v.Ack, v.Ping))
 		viewBlocks.WriteString(`</div>`)
 	}
 
 	return fmt.Sprintf(`
-<section class="card" id="section-latency-cdf">
-  <div class="card-head">
-    <div>
-      <h2>Latency Quantile Distribution (Stored Quantiles: Min / P50 / P90 / P95 / P99 / Max)</h2>
-      <p class="subtitle">Grouped quantile bars for control-plane ACK (<code>t_api_ack</code>) and guest readiness delta (<code>t_first_ping − t_api_ack</code>).</p>
-    </div>
+<div class="subsection" id="section-latency-cdf">
+  <div class="subsection-head">
+    <h3>%d.%d Latency Quantile Distribution</h3>
     %s
   </div>
   %s
-</section>
-`, switcher.String(), viewBlocks.String())
+</div>
+`, secNum, subNum, switcher.String(), viewBlocks.String())
 }
 
 func computeReadinessDelta(ack, ping *report.LatencyDist) *report.LatencyDist {
@@ -854,14 +1191,14 @@ func computeReadinessDelta(ack, ping *report.LatencyDist) *report.LatencyDist {
 	}
 }
 
-func renderQuantileBarPanel(label string, d *report.LatencyDist, color string) string {
+func renderQuantileBarPanel(panelTitle, metricLabel string, d *report.LatencyDist, color string) string {
 	const (
-		w     = 440.0
-		h     = 255.0
-		padL  = 58.0
-		padR  = 18.0
-		padT  = 28.0
-		padB  = 44.0
+		w     = 450.0
+		h     = 264.0
+		padL  = 54.0
+		padR  = 16.0
+		padT  = 16.0
+		padB  = 42.0
 		plotW = w - padL - padR
 		plotH = h - padT - padB
 	)
@@ -883,50 +1220,48 @@ func renderQuantileBarPanel(label string, d *report.LatencyDist, color string) s
 			maxVal = p.ms
 		}
 	}
-	maxMs := niceCeiling(maxVal)
+	maxMs := niceCeiling(maxVal * 1.15)
 	stepW := plotW / float64(len(pts))
-	barW := math.Min(34.0, stepW*0.56)
+	barW := math.Min(32.0, stepW*0.54)
 
 	var svg strings.Builder
-	svg.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="%s Quantile Bar Chart">`, w, h, html.EscapeString(label)))
-	for i := 0; i <= 4; i++ {
-		frac := float64(i) / 4.0
-		y := padT + plotH*(1-frac)
-		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
+	svg.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="%s Quantile Bar Chart">`, w, h, html.EscapeString(metricLabel)))
+	svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+	renderMATLABYGridAndTicks(&svg, padL, padT, plotW, plotH, 4, maxMs, func(v float64) string {
 		if maxMs < 20 {
-			svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f</text>`, padL-8, y+4, maxMs*frac))
-		} else {
-			svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.0f</text>`, padL-8, y+4, maxMs*frac))
+			return fmt.Sprintf("%.1f", v)
 		}
-	}
+		return fmt.Sprintf("%.0f", v)
+	})
 	for i, p := range pts {
 		cx := padL + stepW*(float64(i)+0.5)
 		bh := (p.ms / maxMs) * plotH
 		by := padT + plotH - bh
-		tip := fmt.Sprintf("%s %s: %.2f ms (n=%d)", label, p.tag, p.ms, d.Count)
-		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="%s" opacity="0.88" class="hoverable" tabindex="0" data-tip="%s"/>`,
-			cx-barW/2, by, barW, math.Max(2, bh), color, html.EscapeString(tip)))
+		tip := fmt.Sprintf("%s %s: %.2f ms (n=%d)", metricLabel, p.tag, p.ms, d.Count)
+		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s"/>`,
+			cx-barW/2, by, barW, math.Max(1.5, bh), color, html.EscapeString(tip)))
 		valLbl := fmt.Sprintf("%.0f", p.ms)
 		if p.ms < 100 {
 			valLbl = fmt.Sprintf("%.1f", p.ms)
 		}
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="9.5" fill="#475569">%s</text>`, cx, math.Max(padT-4, by-4), valLbl))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%s</text>`, cx, padT+plotH+18, p.tag))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="data-label" fill="#111111">%s</text>`, cx, math.Max(padT+11, by-4), valLbl))
+		renderMATLABXTick(&svg, cx, padT, plotH, p.tag)
 	}
-	svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Stored Quantile</text>`, padL+plotW/2, h-8))
+	renderMATLABBox(&svg, padL, padT, plotW, plotH)
+	svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Stored Quantile</text>`, padL+plotW/2, h-7))
 	svg.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title">Latency (ms)</text>`, padT+plotH/2, padT+plotH/2))
 	svg.WriteString(`</svg>`)
-	return fmt.Sprintf(`<div><h3><code>%s</code> (ms, n=%d)</h3>%s</div>`, html.EscapeString(label), d.Count, svg.String())
+	return fmt.Sprintf(`<div class="panel"><div class="panel-title">%s (ms, n=%d)</div>%s</div>`, html.EscapeString(panelTitle), d.Count, svg.String())
 }
 
 func renderQuantileTable(ack, ping *report.LatencyDist) string {
 	var tbl strings.Builder
-	tbl.WriteString(`<table class="mini-table"><thead><tr><th>Metric</th><th>N</th><th>Min</th><th>P50</th><th>P90</th><th>P95</th><th>P99</th><th>Max</th></tr></thead><tbody>`)
+	tbl.WriteString(`<table class="booktabs"><thead><tr><th>Metric</th><th class="num">N</th><th class="num">Min (ms)</th><th class="num">P50 (ms)</th><th class="num">P90 (ms)</th><th class="num">P95 (ms)</th><th class="num">P99 (ms)</th><th class="num">Max (ms)</th></tr></thead><tbody>`)
 	appendRow := func(label string, d *report.LatencyDist) {
 		if d == nil || d.Count == 0 {
 			return
 		}
-		tbl.WriteString(fmt.Sprintf(`<tr><td><code>%s</code></td><td>%d</td><td>%.1f ms</td><td><strong>%.1f ms</strong></td><td>%.1f ms</td><td>%.1f ms</td><td><strong>%.1f ms</strong></td><td>%.1f ms</td></tr>`,
+		tbl.WriteString(fmt.Sprintf(`<tr><td><code>%s</code></td><td class="num">%d</td><td class="num">%.1f</td><td class="num"><strong>%.1f</strong></td><td class="num">%.1f</td><td class="num">%.1f</td><td class="num"><strong>%.1f</strong></td><td class="num">%.1f</td></tr>`,
 			html.EscapeString(label), d.Count, d.MinMs, d.P50Ms, d.P90Ms, d.P95Ms, d.P99Ms, d.MaxMs))
 	}
 	appendRow("t_api_ack", ack)
@@ -938,14 +1273,14 @@ func renderQuantileTable(ack, ping *report.LatencyDist) string {
 	return tbl.String()
 }
 
-func renderDensityMemorySection(steps []densityStepData, hostMem *HostMemoryProfile) string {
+func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hostMem *HostMemoryProfile) string {
 	const (
-		w      = 440.0
-		h      = 265.0
-		padL   = 58.0
-		padR   = 22.0
-		padT   = 28.0
-		padB   = 44.0
+		w      = 450.0
+		h      = 286.0
+		padL   = 54.0
+		padR   = 16.0
+		padT   = 36.0
+		padB   = 42.0
 		plotW  = w - padL - padR
 		plotH  = h - padT - padB
 		innerL = padL + 22.0
@@ -1023,17 +1358,16 @@ func renderDensityMemorySection(steps []densityStepData, hostMem *HostMemoryProf
 			}
 		}
 	}
-	maxPing = niceCeiling(maxPing)
-	maxMem = niceCeiling(maxMem)
+	maxPing = niceCeiling(maxPing * 1.15)
+	maxMem = niceCeiling(maxMem * 1.15)
 
 	// Decide which X-axis labels to show without overlap (>= 38px apart).
 	labelAllowed := make([]bool, len(pts))
 	lastLabelX := -1e9
 	for i, p := range pts {
 		cx := mapX(p.sandboxes)
-		if i == 0 || i == len(pts)-1 || cx-lastLabelX >= 40 {
-			// If close to the last point on the penultimate item, drop penultimate to keep final peak visible.
-			if i == len(pts)-1 && cx-lastLabelX < 40 && i > 0 {
+		if i == 0 || i == len(pts)-1 || cx-lastLabelX >= 38 {
+			if i == len(pts)-1 && cx-lastLabelX < 38 && i > 0 {
 				for j := i - 1; j >= 0; j-- {
 					if labelAllowed[j] {
 						labelAllowed[j] = false
@@ -1056,44 +1390,46 @@ func renderDensityMemorySection(steps []densityStepData, hostMem *HostMemoryProf
 				minGap = g
 			}
 		}
-		barW := math.Min(28.0, math.Max(10.0, minGap*0.58))
+		barW := math.Min(26.0, math.Max(10.0, minGap*0.56))
 
 		var leftSVG strings.Builder
 		leftSVG.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="Guest Ping P99 vs Live Sandboxes">`, w, h))
-		for i := 0; i <= 4; i++ {
-			frac := float64(i) / 4.0
-			y := padT + plotH*(1-frac)
-			leftSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
-			leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f</text>`, padL-8, y+4, maxPing*frac))
-		}
+		leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+		renderMATLABYGridAndTicks(&leftSVG, padL, padT, plotW, plotH, 4, maxPing, func(v float64) string {
+			return fmt.Sprintf("%.1f", v)
+		})
 		for i, p := range pts {
 			cx := mapX(p.sandboxes)
 			if p.hasPing {
 				bh := (p.pingP99Ms / maxPing) * plotH
 				by := padT + plotH - bh
 				tip := fmt.Sprintf("%d live sandboxes | /ping P99: %.2f ms", p.sandboxes, p.pingP99Ms)
-				leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="#2563eb" opacity="0.85" class="hoverable" tabindex="0" data-tip="%s"/>`,
-					cx-barW/2, by, barW, math.Max(2, bh), html.EscapeString(tip)))
+				leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s"/>`,
+					cx-barW/2, by, barW, math.Max(1.5, bh), matlabBlue, html.EscapeString(tip)))
 			}
+			lbl := ""
 			if labelAllowed[i] {
-				leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%d</text>`, cx, padT+plotH+18, p.sandboxes))
+				lbl = fmt.Sprintf("%d", p.sandboxes)
 			}
+			renderMATLABXTick(&leftSVG, cx, padT, plotH, lbl)
 		}
-		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Live Sandboxes (proportional)</text>`, padL+plotW/2, h-8))
+		renderMATLABBox(&leftSVG, padL, padT, plotW, plotH)
+		leftSVG.WriteString(renderMATLABLegendBox(w-padR, 7, []legendItem{
+			{Kind: "bar", Label: "/ping P99 (ms)", Color: matlabBlue},
+		}))
+		leftSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Live Sandboxes (proportional)</text>`, padL+plotW/2, h-7))
 		leftSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title">/ping P99 (ms)</text>`, padT+plotH/2, padT+plotH/2))
 		leftSVG.WriteString(`</svg>`)
-		panels.WriteString(`<div><h3>Guest <code>/ping</code> P99 (ms)</h3>` + leftSVG.String() + `</div>`)
+		panels.WriteString(`<div class="panel"><div class="panel-title">(a) Guest <code>/ping</code> P99 Latency</div>` + leftSVG.String() + `</div>`)
 	}
 
 	if hasAnyMem {
 		var rightSVG strings.Builder
 		rightSVG.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="Per-Sandbox Memory vs Live Sandboxes">`, w, h))
-		for i := 0; i <= 4; i++ {
-			frac := float64(i) / 4.0
-			y := padT + plotH*(1-frac)
-			rightSVG.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
-			rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f</text>`, padL-8, y+4, maxMem*frac))
-		}
+		rightSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+		renderMATLABYGridAndTicks(&rightSVG, padL, padT, plotW, plotH, 4, maxMem, func(v float64) string {
+			return fmt.Sprintf("%.1f", v)
+		})
 		var hostMemPts, pssPts []string
 		for i, p := range pts {
 			cx := mapX(p.sandboxes)
@@ -1105,15 +1441,17 @@ func renderDensityMemorySection(steps []densityStepData, hostMem *HostMemoryProf
 					pssPts = append(pssPts, fmt.Sprintf("%.1f,%.1f", cx, padT+plotH*(1-p.pssPerVM/maxMem)))
 				}
 			}
+			lbl := ""
 			if labelAllowed[i] {
-				rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%d</text>`, cx, padT+plotH+18, p.sandboxes))
+				lbl = fmt.Sprintf("%d", p.sandboxes)
 			}
+			renderMATLABXTick(&rightSVG, cx, padT, plotH, lbl)
 		}
 		if len(hostMemPts) > 0 {
-			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="#7c3aed" stroke-width="2.4"/>`, strings.Join(hostMemPts, " ")))
+			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="%s" stroke-width="1.8"/>`, strings.Join(hostMemPts, " "), matlabBlue))
 		}
 		if len(pssPts) > 0 {
-			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="#0d9488" stroke-width="2.2" stroke-dasharray="6,4"/>`, strings.Join(pssPts, " ")))
+			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="%s" stroke-width="1.8" stroke-dasharray="6,3"/>`, strings.Join(pssPts, " "), matlabOrange))
 		}
 		for _, p := range pts {
 			if !p.hasMem {
@@ -1122,49 +1460,46 @@ func renderDensityMemorySection(steps []densityStepData, hostMem *HostMemoryProf
 			cx := mapX(p.sandboxes)
 			if p.hostMemPerVM > 0 {
 				hy := padT + plotH*(1-p.hostMemPerVM/maxMem)
-				rightSVG.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="4" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5" class="hoverable" tabindex="0" data-tip="%d VMs | Host ΔMemAvailable: %.2f MiB/sbx"/>`, cx, hy, p.sandboxes, p.hostMemPerVM))
+				tip := fmt.Sprintf("%d VMs | Host ΔMemAvailable: %.2f MiB/sbx", p.sandboxes, p.hostMemPerVM)
+				rightSVG.WriteString(renderSVGMarker("circle", cx, hy, 3.6, matlabBlue, "#ffffff", 1.6, tip))
 			}
 			if p.pssPerVM > 0 {
 				py := padT + plotH*(1-p.pssPerVM/maxMem)
-				rightSVG.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="4" fill="#0d9488" stroke="#ffffff" stroke-width="1.5" class="hoverable" tabindex="0" data-tip="%d VMs | Firecracker PSS: %.2f MiB/sbx"/>`, cx, py, p.sandboxes, p.pssPerVM))
+				tip := fmt.Sprintf("%d VMs | Firecracker PSS: %.2f MiB/sbx", p.sandboxes, p.pssPerVM)
+				rightSVG.WriteString(renderSVGMarker("square", cx, py, 3.5, matlabOrange, "#ffffff", 1.6, tip))
 			}
 		}
-		rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Live Sandboxes (proportional)</text>`, padL+plotW/2, h-8))
-		rightSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title axis-purple">Memory / Sandbox (MiB)</text>`, padT+plotH/2, padT+plotH/2))
+		renderMATLABBox(&rightSVG, padL, padT, plotW, plotH)
+		rightSVG.WriteString(renderMATLABLegendBox(w-padR, 7, []legendItem{
+			{Kind: "line", Label: "Host ΔMemAvail", Color: matlabBlue, Marker: "circle", Hollow: true},
+			{Kind: "line", Label: "Firecracker PSS", Color: matlabOrange, DashArray: "6,3", Marker: "square", Hollow: true},
+		}))
+		rightSVG.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Live Sandboxes (proportional)</text>`, padL+plotW/2, h-7))
+		rightSVG.WriteString(fmt.Sprintf(`<text x="14" y="%.1f" text-anchor="middle" transform="rotate(-90 14 %.1f)" class="axis-title">Memory / Sandbox (MiB)</text>`, padT+plotH/2, padT+plotH/2))
 		rightSVG.WriteString(`</svg>`)
-		panels.WriteString(`<div><h3>Per-Sandbox Memory (MiB/sbx)</h3>` + rightSVG.String() + `</div>`)
+		panels.WriteString(`<div class="panel"><div class="panel-title">(b) Per-Sandbox Memory Footprint</div>` + rightSVG.String() + `</div>`)
 	}
 	panels.WriteString(`</div>`)
 
-	var extraCards strings.Builder
+	var extraTable strings.Builder
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
 		pk := hostMem.PeakSnapshot
-		extraCards.WriteString("<div class=\"stat-strip\">")
-		extraCards.WriteString(fmt.Sprintf("<div><span>Target Node</span><strong>%s</strong></div>", html.EscapeString(hostMem.TargetNode)))
-		extraCards.WriteString(fmt.Sprintf("<div><span>Peak VMs</span><strong>%d</strong></div>", pk.FirecrackerCount))
-		extraCards.WriteString(fmt.Sprintf("<div><span>Host ΔMemAvailable / sbx</span><strong>%.2f MiB</strong></div>", pk.HostMemAvailableDeltaMiBPerSandbox))
-		extraCards.WriteString(fmt.Sprintf("<div><span>Firecracker PSS / sbx</span><strong>%.2f MiB</strong></div>", pk.FirecrackerPSSMiBPerSandbox))
-		extraCards.WriteString(fmt.Sprintf("<div><span>Firecracker RSS / sbx</span><strong>%.2f MiB</strong></div>", pk.FirecrackerRSSMiBPerSandbox))
-		extraCards.WriteString("</div>")
+		extraTable.WriteString("<table class=\"booktabs\"><thead><tr><th>Target Node</th><th class=\"num\">Peak VMs</th><th class=\"num\">Host ΔMemAvail (MiB/sbx)</th><th class=\"num\">Firecracker PSS (MiB/sbx)</th><th class=\"num\">Firecracker RSS (MiB/sbx)</th></tr></thead><tbody>")
+		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
+			html.EscapeString(hostMem.TargetNode), pk.FirecrackerCount, pk.HostMemAvailableDeltaMiBPerSandbox, pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerRSSMiBPerSandbox))
+		extraTable.WriteString("</tbody></table>")
 	}
 
 	return fmt.Sprintf(`
-<section class="card" id="section-density-memory">
-  <div class="card-head">
-    <div>
-      <h2>Single-Host Density &amp; Per-Sandbox Memory</h2>
-      <p class="subtitle">Independent single-axis panels on proportional live-sandbox scale for guest <code>/ping</code> P99 and per-sandbox host memory.</p>
-    </div>
-    <div class="legend">
-      <span class="leg-item"><i class="swatch" style="background:#2563eb"></i>/ping P99 (ms)</span>
-      <span class="leg-item"><i class="swatch-line" style="border-color:#7c3aed"></i>Host ΔMemAvailable/sbx</span>
-      <span class="leg-item"><i class="swatch-dash" style="border-color:#0d9488"></i>Firecracker PSS/sbx</span>
-    </div>
-  </div>
-  %s
+<section class="paper-section" id="section-density-memory">
+  <h2>%d. High-Density &amp; Memory Scaling</h2>
+  <figure class="figure">
+    %s
+    <figcaption><strong>Fig. %d.</strong> Single-host scaling behavior across live sandbox count (proportional X-axis): guest <code>/ping</code> P99 latency (a) and per-sandbox host memory consumption vs Firecracker PSS (b).</figcaption>
+  </figure>
   %s
 </section>
-`, panels.String(), extraCards.String())
+`, secNum, panels.String(), figNum, extraTable.String())
 }
 
 func nearestMemorySnapshot(snaps []HostMemorySnapshot, count int) *HostMemorySnapshot {
@@ -1183,7 +1518,23 @@ func nearestMemorySnapshot(snaps []HostMemorySnapshot, count int) *HostMemorySna
 	return best
 }
 
-func renderDataplaneMicrobenchSection(sr report.SuiteResult) string {
+func renderDataplaneAndIsolationSection(secNum int, nextFig func() int, mb report.SuiteResult, hasMB bool, nn report.SuiteResult, hasNN bool) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("<section class=\"paper-section\" id=\"section-dataplane-isolation\">\n<h2>%d. Data-Plane &amp; Isolation</h2>\n", secNum))
+	subIdx := 0
+	if hasMB {
+		subIdx++
+		b.WriteString(renderDataplaneMicrobenchSubsection(secNum, subIdx, nextFig(), mb))
+	}
+	if hasNN {
+		subIdx++
+		b.WriteString(renderNoisyNeighborSubsection(secNum, subIdx, nextFig(), nn))
+	}
+	b.WriteString("</section>\n")
+	return b.String()
+}
+
+func renderDataplaneMicrobenchSubsection(secNum, subNum, figNum int, sr report.SuiteResult) string {
 	cpuMap := asMap(sr.Extra["cpu"])
 	singleCPU := asMap(cpuMap["single"])
 	concCPU := asMap(cpuMap["concurrent"])
@@ -1192,42 +1543,46 @@ func renderDataplaneMicrobenchSection(sr report.SuiteResult) string {
 
 	var bars []barItem
 	if singleEPS := asFloat(singleCPU["events_per_sec"]); singleEPS > 0 {
-		bars = append(bars, barItem{Label: "CPU Single (" + asString(singleCPU["tool"]) + ")", Value: singleEPS, Unit: "events/s", Color: "#2563eb"})
+		bars = append(bars, barItem{Label: "CPU Single (" + asString(singleCPU["tool"]) + ")", Value: singleEPS, Unit: "events/s", Color: matlabBlue})
 	}
 	if concEPS := asFloat(concCPU["mean_events_per_sec"]); concEPS > 0 {
-		bars = append(bars, barItem{Label: fmt.Sprintf("CPU %dx Conc Mean", int(asFloat(concCPU["sandbox_count"]))), Value: concEPS, Unit: "events/s", Color: "#7c3aed"})
+		bars = append(bars, barItem{Label: fmt.Sprintf("CPU %dx Conc Mean", int(asFloat(concCPU["sandbox_count"]))), Value: concEPS, Unit: "events/s", Color: matlabPurple})
 	}
 
 	var storageBars []barItem
 	if v := asFloat(storage["seq_read_1m_cold_mibs"]); v > 0 {
-		storageBars = append(storageBars, barItem{Label: "1M Seq Read (Cold)", Value: v, Unit: "MiB/s", Color: "#2563eb"})
+		storageBars = append(storageBars, barItem{Label: "1M Seq Read (Cold)", Value: v, Unit: "MiB/s", Color: matlabBlue})
 	}
 	if v := asFloat(storage["seq_read_1m_hot_mibs"]); v > 0 {
-		storageBars = append(storageBars, barItem{Label: "1M Seq Read (Hot)", Value: v, Unit: "MiB/s", Color: "#0d9488"})
+		storageBars = append(storageBars, barItem{Label: "1M Seq Read (Hot)", Value: v, Unit: "MiB/s", Color: matlabGreen})
 	}
 	if v := asFloat(storage["seq_write_1m_mibs"]); v > 0 {
-		storageBars = append(storageBars, barItem{Label: "1M Seq Write", Value: v, Unit: "MiB/s", Color: "#d97706"})
+		storageBars = append(storageBars, barItem{Label: "1M Seq Write", Value: v, Unit: "MiB/s", Color: matlabOrange})
 	}
 
 	var body strings.Builder
-	body.WriteString("<div class=\"two-col\">\n")
-	if len(bars) > 0 {
-		body.WriteString("<div><h3>CPU Microbench (events/s)</h3>" + renderHorizontalBarSVG("CPU Microbench", bars) + "</div>\n")
+	if len(bars) > 0 || len(storageBars) > 0 {
+		body.WriteString("<figure class=\"figure\">\n<div class=\"two-col\">\n")
+		if len(bars) > 0 {
+			body.WriteString("<div class=\"panel\"><div class=\"panel-title\">(a) CPU Microbench (events/s)</div>" + renderHorizontalBarSVG("CPU Microbench", "Throughput (events/s)", bars) + "</div>\n")
+		}
+		if len(storageBars) > 0 {
+			body.WriteString(fmt.Sprintf("<div class=\"panel\"><div class=\"panel-title\">(b) Storage Throughput (%s)</div>%s</div>\n", html.EscapeString(asString(storage["tool"])), renderHorizontalBarSVG("Storage Throughput", "Throughput (MiB/s)", storageBars)))
+		}
+		body.WriteString("</div>\n")
+		body.WriteString(fmt.Sprintf("<figcaption><strong>Fig. %d.</strong> Guest-absolute data-plane compute throughput (a) and OverlayBD upper-layer sequential I/O throughput (b) (<code>measurement_scope: guest_absolute</code>).</figcaption>\n</figure>\n", figNum))
 	}
-	if len(storageBars) > 0 {
-		body.WriteString(fmt.Sprintf("<div><h3>Storage Throughput (%s)</h3>%s</div>\n", html.EscapeString(asString(storage["tool"])), renderHorizontalBarSVG("Storage Throughput", storageBars)))
-	}
-	body.WriteString("</div>\n")
 
-	body.WriteString("<div class=\"stat-strip\">")
+	type kv struct{ k, v string }
+	var stats []kv
 	if v := asFloat(concCPU["scaling_efficiency_ratio"]); v > 0 {
-		body.WriteString(fmt.Sprintf("<div><span>CPU Scaling Efficiency</span><strong>%.2fx</strong></div>", v))
+		stats = append(stats, kv{"CPU Scaling Efficiency", fmt.Sprintf("%.3fx", v)})
 	}
 	if v := asFloat(storage["rand_read_4k_iops"]); v > 0 {
-		body.WriteString(fmt.Sprintf("<div><span>4K Rand Read</span><strong>%.0f IOPS</strong></div>", v))
+		stats = append(stats, kv{"4K Random Read", fmt.Sprintf("%.0f IOPS", v)})
 	}
 	if v := asFloat(storage["rand_write_4k_iops"]); v > 0 {
-		body.WriteString(fmt.Sprintf("<div><span>4K Rand Write</span><strong>%.0f IOPS</strong></div>", v))
+		stats = append(stats, kv{"4K Random Write", fmt.Sprintf("%.0f IOPS", v)})
 	}
 	if len(netMap) > 0 {
 		tool := asString(netMap["tool"])
@@ -1239,35 +1594,33 @@ func renderDataplaneMicrobenchSection(sr report.SuiteResult) string {
 			if total == 0 {
 				total = fail
 			}
-			body.WriteString(fmt.Sprintf(
-				`<div><span>Network (%s)</span><strong><span class="badge badge-fail">0 / %d OK (Blocked / Failed)</span></strong></div>`,
-				html.EscapeString(tool), total,
-			))
+			stats = append(stats, kv{fmt.Sprintf("Network (%s)", tool), fmt.Sprintf("FAIL: 0 / %d OK (Blocked / Failed)", total)})
 		} else if tool != "" {
 			if mbps := asFloat(netMap["throughput_mbps"]); mbps > 0 {
-				body.WriteString(fmt.Sprintf("<div><span>Network (%s)</span><strong>%.1f Mbps</strong></div>", html.EscapeString(tool), mbps))
+				stats = append(stats, kv{fmt.Sprintf("Network (%s)", tool), fmt.Sprintf("%.1f Mbps", mbps)})
 			}
 			if p99 := asFloat(netMap["rtt_p99_ms"]); p99 > 0 {
-				body.WriteString(fmt.Sprintf("<div><span>Network RTT P50 / P99</span><strong>%.2f / %.2f ms</strong></div>", asFloat(netMap["rtt_p50_ms"]), p99))
+				stats = append(stats, kv{"Network RTT (P50 / P99)", fmt.Sprintf("%.2f / %.2f ms", asFloat(netMap["rtt_p50_ms"]), p99)})
 			}
 		}
 	}
-	body.WriteString("</div>")
+	if len(stats) > 0 {
+		body.WriteString("<table class=\"booktabs\"><thead><tr><th>Data-Plane Metric</th><th class=\"num\">Measured Value</th></tr></thead><tbody>\n")
+		for _, s := range stats {
+			body.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"num\">%s</td></tr>\n", html.EscapeString(s.k), html.EscapeString(s.v)))
+		}
+		body.WriteString("</tbody></table>\n")
+	}
 
 	return fmt.Sprintf(`
-<section class="card" id="section-dataplane-microbench">
-  <div class="card-head">
-    <div>
-      <h2>Dataplane Microbench — CPU, Storage (OverlayBD ublk) &amp; Network</h2>
-      <p class="subtitle">Guest-absolute in-sandbox compute, block I/O (cold vs hot read), and egress/proxy network metrics (<code>measurement_scope: guest_absolute</code>).</p>
-    </div>
-  </div>
+<div class="subsection" id="section-dataplane-microbench">
+  <h3>%d.%d Data-Plane Microbench — CPU, Storage (OverlayBD ublk) &amp; Network</h3>
   %s
-</section>
-`, body.String())
+</div>
+`, secNum, subNum, body.String())
 }
 
-func renderNoisyNeighborSection(sr report.SuiteResult) string {
+func renderNoisyNeighborSubsection(secNum, subNum, figNum int, sr report.SuiteResult) string {
 	baseP50 := asFloat(sr.Extra["baseline_p50_ms"])
 	baseP95 := asFloat(sr.Extra["baseline_p95_ms"])
 	baseP99 := asFloat(sr.Extra["baseline_p99_ms"])
@@ -1293,30 +1646,25 @@ func renderNoisyNeighborSection(sr report.SuiteResult) string {
 		{Group: "P99", Baseline: baseP99, Noisy: noisyP99},
 	}
 
-	cards := fmt.Sprintf(`
-<div class="stat-strip">
-  <div><span>P99 Degradation Ratio</span><strong>%.2fx</strong></div>
-  <div><span>P50 Degradation Ratio</span><strong>%.2fx</strong></div>
-  <div><span>Failure Rate Delta</span><strong>%+.2f%%</strong></div>
-  <div><span>Fleet Split</span><strong>%s / %s</strong></div>
-</div>`, p99Ratio, p50Ratio, failDelta, pluralize(aggressors, "aggressor", "aggressors"), pluralize(victims, "victim", "victims"))
+	tbl := fmt.Sprintf(`
+<table class="booktabs">
+  <thead><tr><th>P99 Degradation Ratio</th><th class="num">P50 Degradation Ratio</th><th class="num">Failure Rate Delta</th><th class="num">Fleet Split</th></tr></thead>
+  <tbody><tr><td class="mono-cell"><strong>%.3fx</strong></td><td class="num">%.3fx</td><td class="num">%+.2f%%</td><td class="num">%s / %s</td></tr></tbody>
+</table>`, p99Ratio, p50Ratio, failDelta, pluralize(aggressors, "aggressor", "aggressors"), pluralize(victims, "victim", "victims"))
 
 	return fmt.Sprintf(`
-<section class="card" id="section-noisy-neighbor">
-  <div class="card-head">
-    <div>
-      <h2>Noisy-Neighbor Isolation — Victim Baseline vs Under Aggressor Load</h2>
-      <p class="subtitle">Multi-tenant interference comparison measuring victim exec P50/P95/P99 latency degradation.</p>
-    </div>
-    <div class="legend">
-      <span class="leg-item"><i class="swatch" style="background:#2563eb"></i>Baseline (Idle Aggressors)</span>
-      <span class="leg-item"><i class="swatch" style="background:#ea580c"></i>Noisy (Active Aggressors)</span>
-    </div>
-  </div>
+<div class="subsection" id="section-noisy-neighbor">
+  <h3>%d.%d Noisy-Neighbor Isolation — Victim Baseline vs Under Aggressor Load</h3>
+  <figure class="figure">
+    %s
+    <figcaption><strong>Fig. %d.</strong> Multi-tenant victim execution latency (P50, P95, P99) under idle baseline vs active co-located aggressor stress (%s / %s).</figcaption>
+  </figure>
   %s
-  %s
-</section>
-`, renderGroupedBarSVG("Noisy-Neighbor Victim Latency Comparison", groups), cards)
+</div>
+`, secNum, subNum, renderGroupedBarSVG("Noisy-Neighbor Victim Latency Comparison", groups), figNum,
+		html.EscapeString(pluralize(aggressors, "aggressor", "aggressors")),
+		html.EscapeString(pluralize(victims, "victim", "victims")),
+		tbl)
 }
 
 type rootfsDirtyTierPlot struct {
@@ -1384,7 +1732,7 @@ func decodePlotExtra[T any](extra map[string]any, key string) (T, bool) {
 	return out, true
 }
 
-func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
+func renderRootfsOnlyRestoreSection(secNum int, nextFig func() int, sr report.SuiteResult) string {
 	tiers, _ := decodePlotExtra[[]rootfsDirtyTierPlot](sr.Extra, "dirty_upper_tiers")
 	fanout, _ := decodePlotExtra[[]rootfsFanoutPlot](sr.Extra, "fanout")
 	crossNode, hasCross := decodePlotExtra[rootfsCrossNodePlot](sr.Extra, "cross_node")
@@ -1407,7 +1755,7 @@ func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
 				Label: fmt.Sprintf("Snap %d MiB", t.DirtyUpperMiB),
 				Value: t.SnapshotCreateMs,
 				Unit:  "ms",
-				Color: "#2563eb",
+				Color: matlabBlue,
 			})
 		}
 		if t.WarmFirstPingMs > 0 {
@@ -1415,17 +1763,17 @@ func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
 				Label: fmt.Sprintf("Warm %d MiB", t.DirtyUpperMiB),
 				Value: t.WarmFirstPingMs,
 				Unit:  "ms",
-				Color: "#0d9488",
+				Color: matlabGreen,
 			})
 		}
 		if t.ColdFirstPingMs > 0 {
 			anyCold = true
 			label := fmt.Sprintf("Cold %d MiB", t.DirtyUpperMiB)
-			color := "#d97706"
+			color := matlabOrange
 			if t.ColdCacheEvicted == nil || !*t.ColdCacheEvicted {
 				allColdEvicted = false
 				label = fmt.Sprintf("No-Evict %d MiB", t.DirtyUpperMiB)
-				color = "#94a3b8"
+				color = matlabGray
 			}
 			restoreBars = append(restoreBars, barItem{
 				Label: label,
@@ -1438,45 +1786,46 @@ func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
 
 	var body strings.Builder
 	if len(snapBars) > 0 || len(restoreBars) > 0 {
-		body.WriteString("<div class=\"two-col\">\n")
+		figNum := nextFig()
+		body.WriteString("<figure class=\"figure\">\n<div class=\"two-col\">\n")
 		if len(snapBars) > 0 {
-			body.WriteString("<div><h3>Snapshot Create Latency by Dirty Upper</h3>" + renderHorizontalBarSVG("RootfsOnly Snapshot Create Latency", snapBars) + "</div>\n")
+			body.WriteString("<div class=\"panel\"><div class=\"panel-title\">(a) Snapshot Create Latency by Dirty Upper</div>" + renderHorizontalBarSVG("RootfsOnly Snapshot Create Latency", "Latency (ms)", snapBars) + "</div>\n")
 		}
 		if len(restoreBars) > 0 {
-			restoreTitle := "Cold-Boot First Ping (Warm vs Cold Cache)"
+			restoreTitle := "(b) Cold-Boot First Ping (Warm vs Cold Cache)"
 			if anyCold && !allColdEvicted {
-				restoreTitle = "Cold-Boot First Ping (Warm vs No-Evict Restore)"
+				restoreTitle = "(b) Cold-Boot First Ping (Warm vs No-Evict Restore)"
 			}
-			body.WriteString("<div><h3>" + restoreTitle + "</h3>" + renderHorizontalBarSVG("RootfsOnly Restore First Ping Latency", restoreBars) + "</div>\n")
+			body.WriteString("<div class=\"panel\"><div class=\"panel-title\">" + restoreTitle + "</div>" + renderHorizontalBarSVG("RootfsOnly Restore First Ping Latency", "Latency (ms)", restoreBars) + "</div>\n")
 		}
 		body.WriteString("</div>\n")
+		body.WriteString(fmt.Sprintf("<figcaption><strong>Fig. %d.</strong> RootfsOnly snapshot capture latency across dirty-upper tiers (a) and cold-boot first-ping latency comparing warm vs evicted cold cache (b).</figcaption>\n</figure>\n", figNum))
 	}
 
-	body.WriteString("<div class=\"stat-strip\">")
+	type kv struct{ k, v string }
+	var summaryStats []kv
 	if d, ok := sr.Latencies["snapshot_create"]; ok && d.Count > 0 {
-		body.WriteString(fmt.Sprintf("<div><span>Snapshot Create P50</span><strong>%.1f ms</strong></div>", d.P50Ms))
+		summaryStats = append(summaryStats, kv{"Snapshot Create P50", fmt.Sprintf("%.1f ms", d.P50Ms)})
 	}
 	if maxStallMs > 0 || (len(tiers) > 0 && sr.Latencies["source_pause_stall"].Count > 0) {
-		body.WriteString(fmt.Sprintf("<div><span>Max Source Pause Stall</span><strong>%.1f ms</strong></div>", maxStallMs))
+		summaryStats = append(summaryStats, kv{"Max Source Pause Stall", fmt.Sprintf("%.1f ms", maxStallMs)})
 	}
 	if d, ok := sr.Latencies["warm_materialize_first_ping"]; ok && d.Count > 0 {
-		body.WriteString(fmt.Sprintf("<div><span>Warm First Ping P50</span><strong>%.1f ms</strong></div>", d.P50Ms))
+		summaryStats = append(summaryStats, kv{"Warm First Ping P50", fmt.Sprintf("%.1f ms", d.P50Ms)})
 	}
 	if d, ok := sr.Latencies["cold_materialize_first_ping"]; ok && d.Count > 0 {
 		coldLabel := "Cold First Ping P50"
 		if anyCold && !allColdEvicted {
 			coldLabel = "Cold First Ping P50 (no evict)"
 		}
-		body.WriteString(fmt.Sprintf("<div><span>%s</span><strong>%.1f ms</strong></div>", coldLabel, d.P50Ms))
+		summaryStats = append(summaryStats, kv{coldLabel, fmt.Sprintf("%.1f ms", d.P50Ms)})
 	}
 	if hasCross {
-		badge := "badge-fail"
 		label := "FAIL"
 		if crossNode.CrossNodeOK {
-			badge = "badge-pass"
 			label = fmt.Sprintf("PASS (%.1f ms)", crossNode.FirstPingMs)
 		}
-		body.WriteString(fmt.Sprintf(`<div><span>Cross-Node Cold Boot</span><strong><span class="badge %s">%s</span></strong></div>`, badge, html.EscapeString(label)))
+		summaryStats = append(summaryStats, kv{"Cross-Node Cold Boot", label})
 	}
 	if len(overrides) > 0 {
 		okCnt := 0
@@ -1485,16 +1834,19 @@ func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
 				okCnt++
 			}
 		}
-		badge := "badge-pass"
-		if okCnt < len(overrides) {
-			badge = "badge-fail"
-		}
-		body.WriteString(fmt.Sprintf(`<div><span>Resource Overrides</span><strong><span class="badge %s">%d / %d Verified</span></strong></div>`, badge, okCnt, len(overrides)))
+		summaryStats = append(summaryStats, kv{"Resource Overrides", fmt.Sprintf("%d / %d Verified", okCnt, len(overrides))})
 	}
-	body.WriteString("</div>\n")
+	if len(summaryStats) > 0 {
+		body.WriteString("<table class=\"booktabs\"><thead><tr><th>Snapshot &amp; Restore Metric</th><th class=\"num\">Measured Value</th></tr></thead><tbody>\n")
+		for _, s := range summaryStats {
+			body.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"num\">%s</td></tr>\n", html.EscapeString(s.k), html.EscapeString(s.v)))
+		}
+		body.WriteString("</tbody></table>\n")
+	}
 
 	if len(fanout) > 0 {
-		body.WriteString("<table class=\"mini-table\"><thead><tr><th>Fan-Out Concurrency</th><th>Succeeded / Total</th><th>First Ping (P50 / P95 / P99 ms)</th><th>Guest Boot Gap (P50 / P95 / P99 ms)</th></tr></thead><tbody>")
+		body.WriteString("<h3>Concurrent Fan-Out Restore</h3>\n")
+		body.WriteString("<table class=\"booktabs\"><thead><tr><th>Concurrency</th><th class=\"num\">Succeeded / Total</th><th class=\"num\">First Ping (P50 / P95 / P99 ms)</th><th class=\"num\">Guest Boot Gap (P50 / P95 / P99 ms)</th></tr></thead><tbody>")
 		for _, f := range fanout {
 			pingStr := "-"
 			if f.FirstPing.Count > 0 {
@@ -1504,37 +1856,33 @@ func renderRootfsOnlyRestoreSection(sr report.SuiteResult) string {
 			if f.GuestBootGap.Count > 0 {
 				gapStr = fmt.Sprintf("%.1f / %.1f / %.1f", f.GuestBootGap.P50Ms, f.GuestBootGap.P95Ms, f.GuestBootGap.P99Ms)
 			}
-			body.WriteString(fmt.Sprintf("<tr><td>c=%d</td><td>%d / %d</td><td>%s</td><td>%s</td></tr>", f.Concurrency, f.Succeeded, f.Total, pingStr, gapStr))
+			body.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">c=%d</td><td class=\"num\">%d / %d</td><td class=\"num\">%s</td><td class=\"num\">%s</td></tr>", f.Concurrency, f.Succeeded, f.Total, pingStr, gapStr))
 		}
 		body.WriteString("</tbody></table>\n")
 	}
 
 	if len(overrides) > 0 {
-		body.WriteString("<table class=\"mini-table\"><thead><tr><th>Target (vCPU / MiB)</th><th>Observed (vCPU / MiB)</th><th>First Ping / Boot Gap (ms)</th><th>Status</th></tr></thead><tbody>")
+		body.WriteString("<h3>Resource Overrides</h3>\n")
+		body.WriteString("<table class=\"booktabs\"><thead><tr><th>Target (vCPU / MiB)</th><th>Observed (vCPU / MiB)</th><th class=\"num\">First Ping / Boot Gap (ms)</th><th class=\"num\">Status</th></tr></thead><tbody>")
 		for _, ov := range overrides {
-			badge := "badge-pass"
-			st := "verified"
+			cls := "status-pass"
+			st := "VERIFIED"
 			if !ov.OK || !ov.OverrideVerified {
-				badge = "badge-fail"
-				st = "failed"
+				cls = "status-fail"
+				st = "FAILED"
 			}
-			body.WriteString(fmt.Sprintf("<tr><td>%d vCPU / %d MiB</td><td>%d vCPU / %.1f MiB</td><td>%.1f / %.1f</td><td><span class=\"badge %s\">%s</span></td></tr>",
-				ov.VCPUs, ov.MemoryMiB, ov.ObservedVCPUs, ov.ObservedMemoryMiB, ov.FirstPingMs, ov.BootGapMs, badge, st))
+			body.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%d vCPU / %d MiB</td><td class=\"mono-cell\">%d vCPU / %.1f MiB</td><td class=\"num\">%.1f / %.1f</td><td class=\"num\"><span class=\"%s\">%s</span></td></tr>",
+				ov.VCPUs, ov.MemoryMiB, ov.ObservedVCPUs, ov.ObservedMemoryMiB, ov.FirstPingMs, ov.BootGapMs, cls, st))
 		}
 		body.WriteString("</tbody></table>\n")
 	}
 
 	return fmt.Sprintf(`
-<section class="card" id="section-rootfs-only-restore">
-  <div class="card-head">
-    <div>
-      <h2>RootfsOnly Snapshot &amp; Cold-Boot Restore (FSEP-0001)</h2>
-      <p class="subtitle">Dump-free RootfsOnly capture, source stall window, warm vs cold-cache cold-boot restore, concurrent fan-out, and resource overrides.</p>
-    </div>
-  </div>
+<section class="paper-section" id="section-rootfs-only-restore">
+  <h2>%d. RootfsOnly Snapshot &amp; Cold-Boot Restore (FSEP-0001)</h2>
   %s
 </section>
-`, body.String())
+`, secNum, body.String())
 }
 
 type barItem struct {
@@ -1544,14 +1892,14 @@ type barItem struct {
 	Color string
 }
 
-func renderHorizontalBarSVG(ariaLabel string, items []barItem) string {
+func renderHorizontalBarSVG(ariaLabel, xAxisTitle string, items []barItem) string {
 	const (
-		w     = 440.0
-		rowH  = 38.0
-		padL  = 150.0
-		padR  = 96.0
-		padT  = 10.0
-		padB  = 24.0
+		w     = 450.0
+		rowH  = 34.0
+		padL  = 144.0
+		padR  = 92.0
+		padT  = 12.0
+		padB  = 38.0
 		plotW = w - padL - padR
 	)
 	barsH := float64(len(items)) * rowH
@@ -1566,20 +1914,38 @@ func renderHorizontalBarSVG(ariaLabel string, items []barItem) string {
 
 	var svg strings.Builder
 	svg.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="%s">`, w, h, html.EscapeString(ariaLabel)))
-	// Subtle X-axis gridlines and ticks (0%, 50%, 100%)
-	for i := 0; i <= 2; i++ {
-		frac := float64(i) / 2.0
+	svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, barsH))
+
+	// Vertical dashed gridlines and inward X ticks (0%, 25%, 50%, 75%, 100%)
+	for i := 0; i <= 4; i++ {
+		frac := float64(i) / 4.0
 		x := padL + plotW*frac
-		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, x, padT, x, padT+barsH))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%.0f</text>`, x, padT+barsH+14, maxV*frac))
+		if i > 0 && i < 4 {
+			svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, x, padT, x, padT+barsH))
+		}
+		lbl := ""
+		if i%2 == 0 {
+			lbl = fmt.Sprintf("%.0f", maxV*frac)
+		}
+		renderMATLABXTick(&svg, x, padT, barsH, lbl)
 	}
+
+	const tickLen = 4.0
 	for i, it := range items {
 		y := padT + float64(i)*rowH
-		bw := math.Max(4, (it.Value/maxV)*plotW)
+		midY := y + rowH/2.0
+		bw := math.Max(2, (it.Value/maxV)*plotW)
 		tip := fmt.Sprintf("%s: %.2f %s", it.Label, it.Value, it.Unit)
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%s</text>`, padL-10, y+22, html.EscapeString(it.Label)))
-		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="20" rx="3" fill="%s" class="hoverable" tabindex="0" data-tip="%s"/>`, padL, y+8, bw, it.Color, html.EscapeString(tip)))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f %s</text>`, w-4, y+22, it.Value, html.EscapeString(it.Unit)))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%s</text>`, padL-6, midY+3.5, html.EscapeString(it.Label)))
+		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="18" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s"/>`, padL, midY-9, bw, it.Color, html.EscapeString(tip)))
+		// Inward ticks on left and right axes at bar midpoint.
+		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, padL, midY, padL+tickLen, midY))
+		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="axis-tick"/>`, padL+plotW-tickLen, midY, padL+plotW, midY))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f %s</text>`, w-4, midY+3.5, it.Value, html.EscapeString(it.Unit)))
+	}
+	renderMATLABBox(&svg, padL, padT, plotW, barsH)
+	if xAxisTitle != "" {
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">%s</text>`, padL+plotW/2, h-6, html.EscapeString(xAxisTitle)))
 	}
 	svg.WriteString(`</svg>`)
 	return svg.String()
@@ -1594,10 +1960,10 @@ type groupedBar struct {
 func renderGroupedBarSVG(ariaLabel string, groups []groupedBar) string {
 	const (
 		w     = 880.0
-		h     = 265.0
-		padL  = 64.0
-		padR  = 32.0
-		padT  = 28.0
+		h     = 282.0
+		padL  = 60.0
+		padR  = 24.0
+		padT  = 36.0
 		padB  = 42.0
 		plotW = w - padL - padR
 		plotH = h - padT - padB
@@ -1611,38 +1977,43 @@ func renderGroupedBarSVG(ariaLabel string, groups []groupedBar) string {
 			maxV = g.Noisy
 		}
 	}
-	maxV = niceCeiling(maxV)
+	maxV = niceCeiling(maxV * 1.15)
 
 	var svg strings.Builder
 	svg.WriteString(fmt.Sprintf(`<svg viewBox="0 0 %.0f %.0f" class="chart-svg" role="img" aria-label="%s">`, w, h, html.EscapeString(ariaLabel)))
-	for i := 0; i <= 4; i++ {
-		frac := float64(i) / 4.0
-		y := padT + plotH*(1-frac)
-		svg.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="grid-line"/>`, padL, y, w-padR, y))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" class="axis-label">%.1f ms</text>`, padL-8, y+4, maxV*frac))
-	}
+	svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="#ffffff"/>`, padL, padT, plotW, plotH))
+	renderMATLABYGridAndTicks(&svg, padL, padT, plotW, plotH, 4, maxV, func(v float64) string {
+		return fmt.Sprintf("%.0f", v)
+	})
 
 	gw := plotW / float64(len(groups))
-	bw := math.Min(48.0, gw*0.26)
+	bw := math.Min(48.0, gw*0.24)
 	for i, g := range groups {
 		cx := padL + gw*(float64(i)+0.5)
 		bh1 := (g.Baseline / maxV) * plotH
 		bh2 := (g.Noisy / maxV) * plotH
 		y1 := padT + plotH - bh1
 		y2 := padT + plotH - bh2
-		x1 := cx - bw - 5
-		x2 := cx + 5
-		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="#2563eb" opacity="0.88" class="hoverable" tabindex="0" data-tip="%s Baseline: %.2f ms"/>`, x1, y1, bw, math.Max(2, bh1), g.Group, g.Baseline))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="10" fill="#1e40af">%.1f</text>`, x1+bw/2, math.Max(padT-4, y1-5), g.Baseline))
-		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="3" fill="#ea580c" opacity="0.88" class="hoverable" tabindex="0" data-tip="%s Noisy: %.2f ms"/>`, x2, y2, bw, math.Max(2, bh2), g.Group, g.Noisy))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="10" fill="#9a3412">%.1f</text>`, x2+bw/2, math.Max(padT-4, y2-5), g.Noisy))
-		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-label">%s</text>`, cx, padT+plotH+20, html.EscapeString(g.Group)))
+		x1 := cx - bw - 4
+		x2 := cx + 4
+		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s Baseline: %.2f ms"/>`, x1, y1, bw, math.Max(1.5, bh1), matlabBlue, g.Group, g.Baseline))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="data-label" fill="#111111">%.1f</text>`, x1+bw/2, math.Max(padT+11, y1-4), g.Baseline))
+		svg.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s Noisy: %.2f ms"/>`, x2, y2, bw, math.Max(1.5, bh2), matlabOrange, g.Group, g.Noisy))
+		svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="data-label" fill="#111111">%.1f</text>`, x2+bw/2, math.Max(padT+11, y2-4), g.Noisy))
+		renderMATLABXTick(&svg, cx, padT, plotH, g.Group)
 	}
+	renderMATLABBox(&svg, padL, padT, plotW, plotH)
+	svg.WriteString(renderMATLABLegendBox(w-padR, 7, []legendItem{
+		{Kind: "bar", Label: "Baseline (Idle Aggressors)", Color: matlabBlue},
+		{Kind: "bar", Label: "Noisy (Active Aggressors)", Color: matlabOrange},
+	}))
+	svg.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="axis-title">Latency Quantile</text>`, padL+plotW/2, h-7))
+	svg.WriteString(fmt.Sprintf(`<text x="16" y="%.1f" text-anchor="middle" transform="rotate(-90 16 %.1f)" class="axis-title">Victim Exec Latency (ms)</text>`, padT+plotH/2, padT+plotH/2))
 	svg.WriteString(`</svg>`)
 	return svg.String()
 }
 
-func renderSuiteOverviewSection(rep *report.Report) string {
+func renderSuiteOverviewAndAuditSection(secNum int, rep *report.Report) string {
 	names := make([]string, 0, len(rep.Suites))
 	for k := range rep.Suites {
 		names = append(names, k)
@@ -1652,167 +2023,84 @@ func renderSuiteOverviewSection(rep *report.Report) string {
 	var rows strings.Builder
 	for _, name := range names {
 		sr := rep.Suites[name]
-		badge := "badge-pass"
+		stCls := "status-pass"
 		if sr.Status != "passed" {
-			badge = "badge-fail"
+			stCls = "status-fail"
 		}
 		ack := "-"
 		if d, ok := sr.Latencies["t_api_ack"]; ok && d.Count > 0 {
-			ack = fmt.Sprintf("%.1f / %.1f ms", d.P50Ms, d.P99Ms)
+			ack = fmt.Sprintf("%.1f / %.1f", d.P50Ms, d.P99Ms)
 		}
 		ping := "-"
 		if d, ok := sr.Latencies["t_first_ping"]; ok && d.Count > 0 {
-			ping = fmt.Sprintf("%.1f / %.1f ms", d.P50Ms, d.P99Ms)
+			ping = fmt.Sprintf("%.1f / %.1f", d.P50Ms, d.P99Ms)
 		}
 		rows.WriteString(fmt.Sprintf(
-			`<tr><td><code>%s</code></td><td><span class="badge %s">%s</span></td><td>%d / %d</td><td>%.2f RPS</td><td>%s</td><td>%s</td><td>%.1fs</td></tr>`,
-			html.EscapeString(name), badge, html.EscapeString(sr.Status), sr.SucceededOps, sr.TotalOps, sr.ThroughputRPS, ack, ping, sr.DurationSeconds,
+			`<tr><td><code>%s</code></td><td><span class="%s">%s</span></td><td class="num">%d / %d</td><td class="num">%.2f</td><td class="num">%s</td><td class="num">%s</td><td class="num">%.1f</td></tr>`,
+			html.EscapeString(name), stCls, html.EscapeString(strings.ToUpper(sr.Status)), sr.SucceededOps, sr.TotalOps, sr.ThroughputRPS, ack, ping, sr.DurationSeconds,
 		))
 	}
 	if len(names) == 0 {
 		rows.WriteString(`<tr><td colspan="7" class="muted">No suites recorded in this report.</td></tr>`)
 	}
 
+	var auditBlock strings.Builder
+	if la := rep.LeakAudit; la != nil {
+		gateCls := "status-pass"
+		gateTxt := "PASS"
+		if !la.Passed {
+			gateCls = "status-fail"
+			gateTxt = "FAIL"
+		}
+		auditBlock.WriteString(fmt.Sprintf("<h3>%d.2 Stability &amp; Leak Audit</h3>\n", secNum))
+		auditBlock.WriteString("<table class=\"booktabs\">\n<thead><tr><th>Audit Check</th><th class=\"num\">Observed</th><th class=\"num\">Status</th></tr></thead>\n<tbody>\n")
+		auditRow := func(label, val string, ok bool) {
+			cls := "status-pass"
+			st := "PASS"
+			if !ok {
+				cls = "status-fail"
+				st = "FAIL"
+			}
+			auditBlock.WriteString(fmt.Sprintf("<tr><td>%s</td><td class=\"num\">%s</td><td class=\"num\"><span class=\"%s\">%s</span></td></tr>\n",
+				html.EscapeString(label), html.EscapeString(val), cls, st))
+		}
+		auditRow("Host OOM Kills", fmt.Sprintf("%d", la.HostOOMKills), la.HostOOMKills == 0)
+		auditRow("Pod Cgroup OOM Kills", fmt.Sprintf("%d", la.PodCgroupOOMKills), la.PodCgroupOOMKills == 0)
+		auditRow("Residual Sandbox CRs", fmt.Sprintf("%d", la.ResidualSandboxCRs), la.ResidualSandboxCRs == 0)
+		auditRow("Residual Snapshot CRs", fmt.Sprintf("%d", la.ResidualSnapshotCRs), la.ResidualSnapshotCRs == 0)
+		auditRow("Orphaned ublk Devices", fmt.Sprintf("%d", la.OrphanedUblkDevices), la.OrphanedUblkDevices == 0)
+		auditRow("Leaked Firecracker PIDs", fmt.Sprintf("%d", la.LeakedFirecrackerPIDs), la.LeakedFirecrackerPIDs == 0)
+		if la.BaselineCleanSlots > 0 || la.LostCleanSlots > 0 {
+			auditRow("Lost Clean Slots", fmt.Sprintf("%d", la.LostCleanSlots), la.LostCleanSlots == 0)
+		}
+		if la.StateRootFreeHeadroomG > 0 {
+			auditRow("StateRoot Free Headroom", fmt.Sprintf("%.2f GiB", la.StateRootFreeHeadroomG), true)
+		}
+		auditBlock.WriteString(fmt.Sprintf("<tr><td><strong>Overall Audit Gate</strong></td><td class=\"num\">%s</td><td class=\"num\"><span class=\"%s\">%s</span></td></tr>\n",
+			html.EscapeString(leakAuditFailureSummary(la)), gateCls, gateTxt))
+		auditBlock.WriteString("</tbody>\n</table>\n")
+	}
+
 	return fmt.Sprintf(`
-<section class="card" id="section-suite-overview">
-  <div class="card-head">
-    <div>
-      <h2>Suite Summary</h2>
-      <p class="subtitle">Aggregated results across all executed suites in schema_version=%d.</p>
-    </div>
-  </div>
-  <table class="mini-table">
-    <thead><tr><th>Suite</th><th>Status</th><th>Succeeded / Total</th><th>Throughput</th><th>t_api_ack (P50/P99)</th><th>t_first_ping (P50/P99)</th><th>Duration</th></tr></thead>
+<section class="paper-section" id="section-suite-overview">
+  <h2>%d. Suite Summary &amp; Stability Audit</h2>
+  <h3>%d.1 Executed Suite Overview</h3>
+  <table class="booktabs">
+    <thead><tr><th>Suite</th><th>Status</th><th class="num">OK / Total</th><th class="num">Throughput (RPS)</th><th class="num">t_api_ack P50/P99 (ms)</th><th class="num">t_first_ping P50/P99 (ms)</th><th class="num">Duration (s)</th></tr></thead>
     <tbody>%s</tbody>
   </table>
+  %s
 </section>
-`, rep.SchemaVersion, rows.String())
+`, secNum, secNum, rows.String(), auditBlock.String())
 }
 
 func renderFooter(rep *report.Report) string {
 	return fmt.Sprintf(
-		`<footer class="footer">OpenSandbox Benchmark Report · Run ID: <code>%s</code> · Profile: <code>%s</code> · OpenSandbox Commit: <code>%s</code></footer>`,
+		`<footer class="footer">OpenSandbox Benchmark Technical Report · Run ID: <code>%s</code> · Profile: <code>%s</code> · Commit: <code>%s</code></footer>`,
 		html.EscapeString(rep.Provenance.RunID),
 		html.EscapeString(rep.Provenance.ProfileName),
 		html.EscapeString(shortSHA(rep.Provenance.OpenSandboxCommit)),
 	)
-}
-
-func renderEnvironmentSpecsCard(rep *report.Report) string {
-	if rep == nil {
-		return ""
-	}
-	env := rep.Environment
-	prov := rep.Provenance
-
-	var hostRows []string
-	if len(env.Nodes) > 0 {
-		n0 := env.Nodes[0]
-		nodeSummary := fmt.Sprintf("%d node(s)", len(env.Nodes))
-		if n0.CPUCapacity != "" || n0.MemoryCapacity != "" {
-			specParts := make([]string, 0, 2)
-			if n0.CPUCapacity != "" {
-				specParts = append(specParts, n0.CPUCapacity+" vCPU")
-			}
-			if n0.MemoryCapacity != "" {
-				specParts = append(specParts, formatMemoryCapacity(n0.MemoryCapacity))
-			}
-			nodeSummary += " (" + strings.Join(specParts, " / ") + " each)"
-		}
-		hostRows = append(hostRows, fmt.Sprintf("<li><span>Nodes</span><strong>%s</strong></li>", html.EscapeString(nodeSummary)))
-		if n0.OSImage != "" {
-			hostRows = append(hostRows, fmt.Sprintf("<li><span>OS</span><strong>%s</strong></li>", html.EscapeString(n0.OSImage)))
-		}
-		if n0.KernelVersion != "" {
-			hostRows = append(hostRows, fmt.Sprintf("<li><span>Kernel</span><strong>%s</strong></li>", html.EscapeString(n0.KernelVersion)))
-		}
-		if n0.ContainerRuntime != "" {
-			hostRows = append(hostRows, fmt.Sprintf("<li><span>Container Runtime</span><strong>%s</strong></li>", html.EscapeString(n0.ContainerRuntime)))
-		}
-	}
-	if env.KubernetesVersion != "" {
-		k8s := env.KubernetesVersion
-		if env.ClusterArch != "" {
-			k8s += " (" + env.ClusterArch + ")"
-		}
-		hostRows = append(hostRows, fmt.Sprintf("<li><span>Kubernetes</span><strong>%s</strong></li>", html.EscapeString(k8s)))
-	}
-
-	var compRows []string
-	if prov.Runtime != "" {
-		rt := prov.Runtime
-		if env.PoolMode != "" {
-			rt += " · " + env.PoolMode
-		}
-		compRows = append(compRows, fmt.Sprintf("<li><span>Runtime &amp; Pool</span><strong>%s</strong></li>", html.EscapeString(rt)))
-	}
-	if prov.OpenSandboxTag != "" || prov.OpenSandboxCommit != "" {
-		osb := strings.TrimSpace(prov.OpenSandboxTag)
-		if sha := shortSHA(prov.OpenSandboxCommit); sha != "n/a" {
-			if osb != "" {
-				osb += " (" + sha + ")"
-			} else {
-				osb = sha
-			}
-		}
-		compRows = append(compRows, fmt.Sprintf("<li><span>OpenSandbox</span><strong>%s</strong></li>", html.EscapeString(osb)))
-	}
-	if prov.FastSandboxTag != "" || prov.FastSandboxCommit != "" {
-		fsb := strings.TrimSpace(prov.FastSandboxTag)
-		if sha := shortSHA(prov.FastSandboxCommit); sha != "n/a" {
-			if fsb != "" {
-				fsb += " (" + sha + ")"
-			} else {
-				fsb = sha
-			}
-		}
-		compRows = append(compRows, fmt.Sprintf("<li><span>fast-sandbox</span><strong>%s</strong></li>", html.EscapeString(fsb)))
-	}
-	if len(env.OverlayBD) > 0 {
-		keys := make([]string, 0, len(env.OverlayBD))
-		for k := range env.OverlayBD {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, env.OverlayBD[k]))
-		}
-		compRows = append(compRows, fmt.Sprintf("<li><span>OverlayBD</span><strong>%s</strong></li>", html.EscapeString(strings.Join(parts, ", "))))
-	}
-	if len(env.ImageDigests) > 0 {
-		keys := make([]string, 0, len(env.ImageDigests))
-		for k := range env.ImageDigests {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			val := env.ImageDigests[k]
-			if len(val) > 48 {
-				val = val[:45] + "..."
-			}
-			parts = append(parts, fmt.Sprintf("%s: %s", k, val))
-		}
-		compRows = append(compRows, fmt.Sprintf("<li><span>Components</span><strong>%s</strong></li>", html.EscapeString(strings.Join(parts, " · "))))
-	}
-
-	if len(hostRows) == 0 && len(compRows) == 0 {
-		return ""
-	}
-
-	var b strings.Builder
-	b.WriteString(`<section class="card spec-card" id="section-env-specs">`)
-	b.WriteString(`<div class="card-head"><div><h2>Environment &amp; Component Specs</h2></div></div>`)
-	b.WriteString(`<div class="two-col">`)
-	if len(hostRows) > 0 {
-		b.WriteString(`<div><h3>Host &amp; Cluster</h3><ul class="spec-list">` + strings.Join(hostRows, "") + `</ul></div>`)
-	}
-	if len(compRows) > 0 {
-		b.WriteString(`<div><h3>Control Plane &amp; Runtime</h3><ul class="spec-list">` + strings.Join(compRows, "") + `</ul></div>`)
-	}
-	b.WriteString(`</div></section>`)
-	return b.String()
 }
 
 func formatMemoryCapacity(raw string) string {
@@ -1910,102 +2198,279 @@ func maxInt(a, b int) int {
 const reportCSS = `
 :root {
   --bg: #ffffff;
-  --surface: #ffffff;
-  --surface-2: #f8fafc;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --muted: #64748b;
-  --subtle: #475569;
-  --grid: #f1f5f9;
+  --ink: #111111;
+  --muted: #444444;
+  --rule: #111111;
+  --rule-light: #e5e5e5;
+  --grid: #d0d0d0;
+  --font-serif: Georgia, "Times New Roman", "STIXGeneral", serif;
+  --font-sans: Helvetica, Arial, sans-serif;
+  --font-mono: "SFMono-Regular", Menlo, Consolas, monospace;
 }
-* { box-sizing: border-box; }
+* { box-sizing: border-box; border-radius: 0; }
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
   background: var(--bg);
-  color: var(--text);
-  line-height: 1.6;
-  -webkit-font-smoothing: antialiased;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 15px;
+  line-height: 1.55;
 }
-.container { max-width: 1000px; margin: 0 auto; padding: 40px 24px 64px; }
-.hero { margin-bottom: 32px; padding-bottom: 24px; border-bottom: 1px solid var(--border); }
-.hero h1 { font-size: 1.7rem; font-weight: 700; margin: 0 0 12px; letter-spacing: -0.02em; color: var(--text); }
-.meta-row { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 22px; font-size: 0.84rem; color: var(--muted); }
-.pill { display: inline-flex; align-items: center; gap: 4px; }
-.pill strong { color: var(--subtle); font-weight: 600; }
-.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
-.kpi-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-.accent-blue { border-left: 3px solid #2563eb; }
-.accent-teal { border-left: 3px solid #0d9488; }
-.accent-purple { border-left: 3px solid #7c3aed; }
-.accent-amber { border-left: 3px solid #d97706; }
-.accent-green { border-left: 3px solid #16a34a; }
-.accent-red { border-left: 3px solid #dc2626; }
-.kpi-label { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
-.kpi-value { font-size: 1.22rem; font-weight: 700; margin: 4px 0 2px; color: var(--text); }
-.kpi-sub { font-size: 0.78rem; color: var(--muted); }
-.delta-good { color: #16a34a; font-weight: 600; }
-.delta-bad { color: #dc2626; font-weight: 600; }
+.container {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 36px 28px 56px;
+}
+
+/* Academic Paper Masthead */
+.paper-header {
+  text-align: center;
+  padding: 18px 0 16px;
+  margin-bottom: 28px;
+  border-top: 1.5px solid var(--rule);
+  border-bottom: 1.5px solid var(--rule);
+}
+.paper-kicker {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.paper-header h1 {
+  margin: 0 0 10px;
+  font-family: var(--font-serif);
+  font-size: 1.65rem;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 10px;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.meta-sep { color: #888888; }
+
+/* Numbered Academic Sections */
+.paper-section, .card {
+  background: var(--bg);
+  padding: 0;
+  margin: 0 0 32px;
+  border: none;
+}
+.paper-section h2, .card h2 {
+  font-family: var(--font-serif);
+  font-size: 1.22rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0 0 12px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--rule);
+}
+.paper-section h3, .card h3 {
+  font-family: var(--font-serif);
+  font-size: 1.0rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 18px 0 10px;
+}
+.section-intro, .subtitle {
+  margin: 0 0 12px;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.subsection { margin-bottom: 22px; }
+.subsection-head, .card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.subsection-head h3 { margin: 0; }
+.view-caption {
+  margin: 0 0 10px;
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* Figures & Captions */
+.figure {
+  margin: 10px 0 18px;
+  padding: 0;
+}
+.panel-title {
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+  text-align: center;
+  margin-bottom: 4px;
+}
+.figure figcaption {
+  margin-top: 8px;
+  font-family: var(--font-serif);
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+/* MATLAB SVG Styling */
+.chart-svg { width: 100%; height: auto; display: block; background: #ffffff; }
+.grid-line { stroke: var(--grid); stroke-width: 0.75; stroke-dasharray: 2,2; }
+.axis-tick { stroke: #000000; stroke-width: 1; }
+.axis-label { font-family: var(--font-sans); fill: #000000; font-size: 10.5px; }
+.axis-title { font-family: var(--font-sans); fill: #000000; font-size: 11px; font-weight: 700; }
+.data-label { font-family: var(--font-sans); font-size: 9.5px; font-weight: 600; }
+.legend-label { font-family: var(--font-sans); fill: #000000; font-size: 9.5px; }
+.hoverable { cursor: pointer; }
+.hoverable:hover, .hoverable:focus { outline: none; stroke-width: 1.4; }
+
+/* Concurrency Switcher (Crisp Square Tabs) */
+.switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+}
+.switch-btn {
+  background: #ffffff;
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  margin-left: -1px;
+  padding: 4px 10px;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.switch-btn:first-child { margin-left: 0; }
+.switch-btn.active {
+  background: var(--ink);
+  color: #ffffff;
+}
+
+/* Booktabs Three-Line Tables */
+.booktabs, .mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0 18px;
+  font-size: 0.86rem;
+  border-top: 1.5px solid var(--rule);
+  border-bottom: 1.5px solid var(--rule);
+  background: #ffffff;
+}
+.booktabs th, .booktabs td,
+.mini-table th, .mini-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-left: none;
+  border-right: none;
+  border-bottom: 1px solid var(--rule-light);
+  vertical-align: top;
+}
+.booktabs thead th, .mini-table thead th {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  color: var(--ink);
+  background: #ffffff;
+  border-bottom: 1px solid var(--rule);
+}
+.booktabs tbody tr:last-child td,
+.mini-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.booktabs.compact th, .booktabs.compact td { padding: 5px 8px; font-size: 0.82rem; }
+.num {
+  text-align: right !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.mono-cell {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  word-break: break-word;
+}
+
+/* Flat Academic Status Labels (Zero Rounded Pills) */
+.status-pass, .badge-pass {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #2e6b17;
+  background: none;
+  padding: 0;
+}
+.status-fail, .badge-fail {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #A2142F;
+  background: none;
+  padding: 0;
+}
+.badge { font-family: var(--font-mono); font-size: 0.78rem; font-weight: 700; }
+.delta-good { color: #2e6b17; font-weight: 700; }
+.delta-bad { color: #A2142F; font-weight: 700; }
 .delta-neutral { color: var(--muted); font-weight: 600; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 24px; margin-bottom: 24px; }
-.card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 18px; }
-.card h2 { margin: 0; font-size: 1.1rem; font-weight: 650; color: var(--text); }
-.card h3 { margin: 0 0 10px; font-size: 0.94rem; font-weight: 600; color: var(--subtle); }
-.subtitle { margin: 4px 0 0; font-size: 0.84rem; color: var(--muted); }
-.view-caption { margin: 0 0 12px; font-size: 0.8rem; color: var(--subtle); font-weight: 500; }
-.switcher { display: inline-flex; flex-wrap: wrap; gap: 6px; }
-.switch-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--subtle); padding: 4px 10px; border-radius: 6px; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
-.switch-btn.active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.79rem; color: var(--subtle); }
+
+/* Compatibility classes for compare.go */
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-family: var(--font-sans); font-size: 0.78rem; color: var(--ink); }
 .leg-item { display: inline-flex; align-items: center; gap: 6px; }
-.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border: 0.8px solid #111111; }
 .swatch-dash { display: inline-block; width: 16px; height: 0; border-top: 2px dashed; }
-.swatch-line { display: inline-block; width: 16px; height: 0; border-top: 2.5px solid; }
-.chart-svg { width: 100%; height: auto; display: block; }
-.grid-line { stroke: var(--grid); stroke-width: 1; }
-.grid-line-ref { stroke: #cbd5e1; stroke-width: 1; stroke-dasharray: 4,3; }
-.axis-label { fill: #64748b; font-size: 11px; }
-.axis-title { fill: #475569; font-size: 11.5px; font-weight: 600; }
-.axis-amber { fill: #b45309; }
-.axis-purple { fill: #7c3aed; }
-.hoverable { cursor: pointer; transition: opacity 0.12s ease; }
-.hoverable:hover, .hoverable:focus { opacity: 1; outline: none; }
-.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; }
-.stat-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
-.stat-strip span { display: block; font-size: 0.74rem; color: var(--muted); }
-.stat-strip strong { font-size: 0.96rem; color: var(--text); }
-.spec-card { padding: 18px 24px; }
-.spec-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 0.83rem; }
-.spec-list li { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 5px; border-bottom: 1px solid var(--grid); }
-.spec-list li:last-child { border-bottom: none; padding-bottom: 0; }
-.spec-list span { color: var(--muted); flex-shrink: 0; }
-.spec-list strong { color: var(--text); font-weight: 500; text-align: right; word-break: break-word; }
-.mini-table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 0.84rem; }
-.mini-table th, .mini-table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
-.mini-table th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; background: var(--surface-2); }
-.badge { padding: 2px 8px; border-radius: 999px; font-size: 0.73rem; font-weight: 600; }
-.badge-pass { background: #dcfce7; color: #166534; }
-.badge-fail { background: #fee2e2; color: #991b1b; }
-code { background: var(--surface-2); border: 1px solid var(--border); padding: 1px 5px; border-radius: 4px; font-size: 0.82em; color: var(--text); }
+.swatch-line { display: inline-block; width: 16px; height: 0; border-top: 2px solid; }
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  color: var(--ink);
+  background: none;
+  border: none;
+  padding: 0;
+}
 .muted { color: var(--muted); text-align: center; }
-.footer { text-align: center; font-size: 0.79rem; color: var(--muted); margin-top: 32px; padding-top: 18px; border-top: 1px solid var(--border); }
+
+.footer {
+  text-align: center;
+  font-family: var(--font-serif);
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-top: 36px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+}
+
+/* Sharp Academic Tooltip */
 .tooltip {
   position: fixed;
   pointer-events: none;
-  background: #0f172a;
-  color: #ffffff;
-  padding: 7px 11px;
-  border-radius: 6px;
-  font-size: 0.78rem;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
+  background: #ffffff;
+  color: #111111;
+  border: 1px solid #111111;
+  padding: 5px 9px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
   opacity: 0;
-  transition: opacity 0.1s ease;
   z-index: 100;
 }
+
 @media print {
-  body { background: #ffffff; }
+  body { background: #ffffff; color: #000000; font-size: 11pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .container { max-width: 100%; padding: 0; }
-  .card { break-inside: avoid; box-shadow: none; }
+  .paper-section, .figure, .booktabs { break-inside: avoid; }
   .tooltip, .switcher { display: none !important; }
 }
 `
@@ -2016,8 +2481,8 @@ const reportJS = `
   function showTip(el, clientX, clientY) {
     if (!tip || !el) return;
     tip.textContent = el.getAttribute('data-tip');
-    var left = Math.max(8, Math.min(window.innerWidth - 260, clientX + 14));
-    var top = Math.max(8, clientY - 34);
+    var left = Math.max(8, Math.min(window.innerWidth - 280, clientX + 12));
+    var top = Math.max(8, clientY - 32);
     tip.style.left = left + 'px';
     tip.style.top = top + 'px';
     tip.style.opacity = '1';

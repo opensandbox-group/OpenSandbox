@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from kubernetes.client import ApiException
 
 from opensandbox_server.api.schema import (
+    CreateSandboxRequest,
     ImageSpec,
     ImageAuth,
     NetworkPolicy,
@@ -213,7 +214,8 @@ class TestBatchSandboxProvider:
             label_selector="opensandbox.io/id=sbx-1",
         )
 
-    def test_create_workload_builds_correct_manifest(self, mock_k8s_client):
+    @pytest.mark.parametrize("prefix", [None, "worker-v2.1"])
+    def test_create_workload_builds_correct_manifest(self, mock_k8s_client, prefix):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "test-uid"}
@@ -231,6 +233,7 @@ class TestBatchSandboxProvider:
             labels={"opensandbox.io/id": "test-id"},
             expires_at=expires_at,
             execd_image="execd:latest",
+            extensions={"kubernetes.podNamePrefix": prefix} if prefix is not None else {},
         )
         
         assert result == {"name": "test-id", "uid": "test-uid", "apiVersion": "sandbox.opensandbox.io/v1alpha1", "kind": "BatchSandbox"}
@@ -242,6 +245,10 @@ class TestBatchSandboxProvider:
         assert body["kind"] == "BatchSandbox"
         assert body["metadata"]["name"] == "test-id"
         assert body["metadata"]["namespace"] == "test-ns"
+        if prefix is None:
+            assert "podNamePrefix" not in body["spec"]
+        else:
+            assert body["spec"]["podNamePrefix"] == prefix
         assert body["spec"]["replicas"] == 1
         assert body["spec"]["expireTime"] == "2025-12-31T10:00:00+00:00"
         assert "template" in body["spec"]
@@ -250,6 +257,56 @@ class TestBatchSandboxProvider:
         assert "initContainers" in body["spec"]["template"]["spec"]
         assert "containers" in body["spec"]["template"]["spec"]
         assert "volumes" in body["spec"]["template"]["spec"]
+
+    def test_accepts_max_length_pod_name_prefix(self, mock_k8s_client):
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
+            extensions={"kubernetes.podNamePrefix": "a" * 62 + "." + "b" * 63},
+        )
+        BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
+
+    @pytest.mark.parametrize("prefix", ["", "Upper", "two..dots", "-start", "end-", "a" * 63 + "." + "b" * 63])
+    def test_rejects_invalid_pod_name_prefix(self, mock_k8s_client, prefix):
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
+            extensions={"kubernetes.podNamePrefix": prefix},
+        )
+        with pytest.raises(ValueError, match="DNS subdomain"):
+            BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
+
+    @pytest.mark.parametrize("pool", ["shared", "*"])
+    def test_rejects_pod_name_prefix_before_pool_lookup(self, mock_k8s_client, pool):
+        request = CreateSandboxRequest(extensions={"poolRef": pool, "kubernetes.podNamePrefix": "runtime"})
+        with pytest.raises(ValueError, match="poolRef"):
+            BatchSandboxProvider(mock_k8s_client).validate_create_request(request, "test-ns")
+        mock_k8s_client.get_custom_object.assert_not_called()
+
+    def test_rejects_pod_name_prefix_with_template_pool(self, mock_k8s_client, tmp_path):
+        template = tmp_path / "pool.yaml"
+        template.write_text("spec:\n  poolRef: shared\n")
+        provider = BatchSandboxProvider(mock_k8s_client, _app_config_with_template(str(template)))
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="alpine"), entrypoint=["sleep"], resourceLimits={"cpu": "1"},
+            extensions={"kubernetes.podNamePrefix": "worker"},
+        )
+        with pytest.raises(ValueError, match="poolRef"):
+            provider.validate_create_request(request, "test-ns")
+
+    def test_sync_labels_on_existing_pod_after_prefix_changes(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        provider.metadata_sync_pods = True
+        workload = {
+            "metadata": {"name": "sandbox", "uid": "uid", "resourceVersion": "1"},
+            "spec": {"podNamePrefix": "worker-v3"},
+        }
+
+        def pod(name, uid):
+            ref = SimpleNamespace(controller=True, uid=uid)
+            return SimpleNamespace(metadata=SimpleNamespace(name=name, owner_references=[ref]))
+
+        mock_k8s_client.list_pods.return_value = [pod("worker-v2-123-0", "uid"), pod("other", "other-uid")]
+        provider.sync_pod_metadata_labels(workload, "ns", {"stage": "ready"})
+        mock_k8s_client.patch_pod_labels.assert_called_once_with("ns", "worker-v2-123-0", {"stage": "ready"})
 
     def test_create_workload_template_restart_policy_wins_over_never_default(
         self, mock_k8s_client, tmp_path
@@ -1689,7 +1746,10 @@ spec:
         assert result["state"] == "Failed"
         assert result["message"] == message
 
-    def test_get_status_returns_failed_when_pod_unschedulable(self):
+    # The controller keeps phase Pending while no pod is ready; older
+    # BatchSandboxes may carry no phase at all.
+    @pytest.mark.parametrize("phase", [None, "Pending"])
+    def test_get_unschedulable_status_returns_failed_when_pod_unschedulable(self, phase):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.list_pods.return_value = [
@@ -1723,21 +1783,33 @@ spec:
                 "replicas": 1,
                 "ready": 0,
                 "allocated": 0,
-                "selector": "app=sandbox",
             },
             "metadata": {
+                "name": "sandbox-1",
                 "namespace": "test-ns",
                 "creationTimestamp": "2025-12-24T10:00:00Z",
             },
         }
+        if phase is not None:
+            workload["status"]["phase"] = phase
 
-        result = provider.get_status(workload)
+        # get_status serves every read, so it never lists pods.
+        assert provider.get_status(workload)["state"] == "Pending"
+        mock_k8s_client.list_pods.assert_not_called()
 
+        result = provider.get_unschedulable_status(workload)
+
+        assert result is not None
         assert result["state"] == "Failed"
         assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
         assert "didn't match Pod's node affinity" in result["message"]
+        # The controller labels its pods with the BatchSandbox name.
+        mock_k8s_client.list_pods.assert_called_once_with(
+            namespace="test-ns",
+            label_selector="batch-sandbox.sandbox.opensandbox.io/name=sandbox-1",
+        )
 
-    def test_get_status_keeps_pending_for_generic_failed_scheduling(self):
+    def test_get_unschedulable_status_is_none_for_generic_failed_scheduling(self):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.list_pods.return_value = [
@@ -1761,20 +1833,17 @@ spec:
                 "replicas": 1,
                 "ready": 0,
                 "allocated": 0,
-                "selector": "app=sandbox",
             },
             "metadata": {
+                "name": "sandbox-1",
                 "namespace": "test-ns",
                 "creationTimestamp": "2025-12-24T10:00:00Z",
             },
         }
 
-        result = provider.get_status(workload)
+        assert provider.get_unschedulable_status(workload) is None
 
-        assert result["state"] == "Pending"
-        assert result["reason"] == "BATCHSANDBOX_PENDING"
-
-    def test_get_status_keeps_pending_when_non_platform_affinity_mismatch(self):
+    def test_get_unschedulable_status_is_none_when_non_platform_affinity_mismatch(self):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.list_pods.return_value = [
@@ -1809,20 +1878,18 @@ spec:
                 "replicas": 1,
                 "ready": 0,
                 "allocated": 0,
-                "selector": "app=sandbox",
             },
             "metadata": {
+                "name": "sandbox-1",
                 "namespace": "test-ns",
                 "creationTimestamp": "2025-12-24T10:00:00Z",
             },
         }
 
-        result = provider.get_status(workload)
+        assert provider.get_unschedulable_status(workload) is None
+        mock_k8s_client.list_pods.assert_called_once()
 
-        assert result["state"] == "Pending"
-        assert result["reason"] == "BATCHSANDBOX_PENDING"
-
-    def test_get_status_keeps_pending_for_mixed_capacity_and_affinity_message(self):
+    def test_get_unschedulable_status_is_none_for_mixed_capacity_and_affinity_message(self):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.list_pods.return_value = [
@@ -1859,18 +1926,16 @@ spec:
                 "replicas": 1,
                 "ready": 0,
                 "allocated": 0,
-                "selector": "app=sandbox",
             },
             "metadata": {
+                "name": "sandbox-1",
                 "namespace": "test-ns",
                 "creationTimestamp": "2025-12-24T10:00:00Z",
             },
         }
 
-        result = provider.get_status(workload)
-
-        assert result["state"] == "Pending"
-        assert result["reason"] == "BATCHSANDBOX_PENDING"
+        assert provider.get_unschedulable_status(workload) is None
+        mock_k8s_client.list_pods.assert_called_once()
 
     def test_get_endpoint_info_parses_json_annotation(self):
         provider = BatchSandboxProvider(MagicMock())

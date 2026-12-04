@@ -68,6 +68,14 @@ class SandboxStatus:
             the pod and carries the kubelet's pull error. The state stays `Pending` because a
             failed pull can recover, so this is a progress report, not a failure; it clears
             once the image is pulled.
+
+            When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+            `PodFailed` condition reason, passed through unchanged. Examples include
+            `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+            Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
+            sandbox has been running. If no active `PodFailed` condition provides a reason,
+            the API reports `FAILED`. Detect failures with `state == "Failed"` rather than
+            matching a specific reason.
         message (str | Unset): Human-readable message describing the current state or reason for state transition
         last_transition_at (datetime.datetime | Unset): Timestamp of the last state transition
     """

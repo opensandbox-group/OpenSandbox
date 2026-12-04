@@ -13,8 +13,6 @@ Example resources for the **same cluster and namespace** as the lifecycle server
 | `console-web-deployment.example.yaml` | Web Deployment + Service |
 | `console-ingress.example.yaml` | Ingress example |
 
-Build and image push: [../docs/06-build-and-deploy.md](../docs/06-build-and-deploy.md).
-
 ## Apply order
 
 ```bash

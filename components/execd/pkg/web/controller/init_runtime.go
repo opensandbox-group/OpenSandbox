@@ -398,7 +398,11 @@ func (m *RuntimeInitManager) applyBinding(req *model.RuntimeInitRequest, tokenHa
 	if req.Telemetry != nil {
 		newBinding.TelemetryAttrs = req.Telemetry.Attributes
 	}
-	binding.Apply(newBinding)
+	if req.PreserveRuntimeState {
+		binding.ApplyPreservingTelemetry(newBinding)
+	} else {
+		binding.Apply(newBinding)
+	}
 
 	// Sandbox attribution for the eBPF observation layer (no-op for builds
 	// without it).

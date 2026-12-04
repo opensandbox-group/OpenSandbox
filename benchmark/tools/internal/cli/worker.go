@@ -40,6 +40,8 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/suite"
 )
 
+const defaultInterSuiteCooldown = 15 * time.Second
+
 type workerRunOptions struct {
 	ProfilePath            string
 	SuitesFlag             string
@@ -54,6 +56,8 @@ type workerRunOptions struct {
 	NoLeakAudit            bool
 	LeakAuditGrace         time.Duration
 	LeakAuditGraceSet      bool
+	InterSuiteCooldown     time.Duration
+	InterSuiteCooldownSet  bool
 	AllowDegradedTelemetry bool
 	AsJSON                 bool
 	OpenSandboxCommit      string
@@ -204,6 +208,16 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 	baseEnv := report.EnvironmentFingerprint{
 		PoolMode:        prof.Stack.FastSandbox.Pool.Mode,
 		ReadinessPollMs: 10,
+		OverlayBD: map[string]any{
+			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
+			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
+			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
+			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
+			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+			"template_disk_gib":    prof.Stack.Template.DiskGiB,
+			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
+			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
+		},
 	}
 
 	if a.NewCollectorClients != nil {
@@ -301,6 +315,32 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		)
 		for idx, s := range selected {
 			suiteName := s.Name()
+			if idx > 0 {
+				if clusterOps != nil {
+					waitStart := time.Now()
+					a.Logger.Info("waiting for pool drain and slot replenishment before next suite", "nextSuite", suiteName)
+					if wErr := clusterOps.WaitForPoolReplenished(ctx, 120*time.Second); wErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						a.Logger.Warn("inter-suite pool replenishment did not fully converge; proceeding", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()), "error", wErr)
+					} else {
+						a.Logger.Info("pool replenished before next suite", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()))
+					}
+				}
+				cooldown := defaultInterSuiteCooldown
+				if opts.InterSuiteCooldownSet {
+					cooldown = opts.InterSuiteCooldown
+				}
+				if cooldown > 0 {
+					a.Logger.Info("waiting inter-suite cooldown", "nextSuite", suiteName, "cooldown", cooldown.String())
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(cooldown):
+					}
+				}
+			}
 			suiteStart := time.Now().UTC()
 			a.Logger.Info("starting benchmark suite", "suite", suiteName, "index", idx+1, "total", len(selected))
 
@@ -551,7 +591,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption":
 		return true
 	default:
 		return false
@@ -672,9 +712,10 @@ func buildClusterBenchHooks(
 	scraper *collector.PrometheusScraper,
 ) suite.BenchHooks {
 	hooks := suite.BenchHooks{
-		CacheEvictor: &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
-		NodeIsolator: &collectorNodeIsolator{ops: ops},
-		NodeResolver: &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
+		NodeIsolator:   &collectorNodeIsolator{ops: ops},
+		NodeResolver:   &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -692,6 +733,9 @@ func buildClusterBenchHooks(
 		SoakNodeMemoryMiB:    detectSoakNodeMemoryMiB(ctx, clients),
 		SoakNodeMemorySource: "k8s_node_allocatable",
 		RequireNodeMemory:    true,
+		WaitForPoolReplenished: func(rCtx context.Context) error {
+			return ops.WaitForPoolReplenished(rCtx, 120*time.Second)
+		},
 	}
 	return hooks
 }
@@ -749,6 +793,32 @@ func (i *collectorNodeIsolator) IsolateNodeFastlets(ctx context.Context, nodeNam
 	return func(restoreCtx context.Context) error {
 		return i.ops.RestoreFastletNode(restoreCtx, nodeName)
 	}, nil
+}
+
+type collectorRolloutTrigger struct {
+	ops *collector.ClusterOps
+}
+
+func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
+	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
+		PoolName:       opts.PoolName,
+		DaemonSetName:  opts.DaemonSetName,
+		Timeout:        opts.Timeout,
+		ColocationHold: opts.ColocationHold,
+		PollInterval:   opts.PollInterval,
+	})
+	if res == nil {
+		return nil, err
+	}
+	return &suite.RolloutTriggerResult{
+		Scenario:         res.Scenario,
+		Target:           res.Target,
+		TargetNode:       res.TargetNode,
+		DurationSeconds:  res.DurationSeconds,
+		AffectedPods:     res.AffectedPods,
+		RolloutCompleted: res.RolloutCompleted,
+		Detail:           res.Detail,
+	}, err
 }
 
 type collectorNodeResolver struct {
@@ -1121,14 +1191,18 @@ func ensureWorkerTemplate(
 		return res, fmt.Errorf("list server templates: %w", err)
 	}
 
-	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage); id != "" {
+	wantDiskGiB := prof.Stack.Template.DiskGiB
+	if wantDiskGiB <= 0 {
+		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+	}
+	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); id != "" {
 		log.Info("reusing existing Succeeded template from server catalog",
-			"templateId", id, "image", prof.Stack.Template.BaseImage)
+			"templateId", id, "image", prof.Stack.Template.BaseImage, "diskGiB", wantDiskGiB)
 		res.TemplateID, res.Action = id, "reused"
 		return res, nil
 	}
 
-	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage); pendingID != "" {
+	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); pendingID != "" {
 		log.Info("found in-progress OverlayBD template in server catalog; waiting for completion instead of creating duplicate",
 			"templateId", pendingID, "image", prof.Stack.Template.BaseImage)
 		if info, waitErr := waitForServerTemplate(ctx, lc, pendingID, pollInterval, log); waitErr == nil {
@@ -1250,6 +1324,6 @@ func waitForServerTemplate(ctx context.Context, lc *opensandbox.LifecycleClient,
 	return ready, err
 }
 
-func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
-	return suite.PickBestSucceededTemplate(items, preferredImage)
+func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
+	return suite.PickBestSucceededTemplate(items, preferredImage, wantDiskGiB)
 }

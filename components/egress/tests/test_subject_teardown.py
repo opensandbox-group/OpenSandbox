@@ -168,6 +168,19 @@ class TeardownTest(unittest.TestCase):
         self.assertIsNot(self.owner.lookup_source("192.0.2.1").registry, registry)
         self.assertEqual(self.runtime.acquire_request(admitted.token).reason, "invalid_token")
 
+    def test_repeated_unload_closes_residual_by_target_alone(self):
+        # The entry and its addresses are gone: only the target selects it.
+        self.register()
+        self.install()
+        old, _ = self.connect()
+        self.handler.mode = "ignore"
+        self.assertEqual(self.unload_counts(self.command("unload"))[3:], (0, 1))
+        self.handler.mode = "disconnect"
+        receipt = self.command("unload")
+        self.assertEqual(receipt["result"]["outcome"], "already_absent")
+        self.assertEqual(self.unload_counts(receipt)[3:], (1, 0))
+        self.assertFalse(self.live(old))
+
     def test_same_key_new_generation_does_not_adopt_old_members(self):
         self.register()
         self.install()
@@ -261,7 +274,7 @@ class TeardownTest(unittest.TestCase):
         b, _ = self.connect("192.0.2.2")
         item = f.snapshot(f.A, 2, HOST)
         self.owner.prepare(f.A, item.revision, item.payload)
-        with patch.object(self.owner, "_publish_index", side_effect=RuntimeError("boom")):
+        with patch.object(self.owner, "_publish_entry", side_effect=RuntimeError("boom")):
             with self.assertRaises(f.subject.SubjectError):
                 self.owner.commit(f.A, item.revision)
         self.assertEqual({id(c) for c in self.handler.closed}, {id(a), id(b)})

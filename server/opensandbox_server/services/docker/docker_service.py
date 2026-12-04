@@ -194,6 +194,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._expiration_timers: Dict[str, Timer] = {}
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
+        self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._restore_existing_sandboxes()
 
         self.resolver = SecureRuntimeResolver(self.app_config)

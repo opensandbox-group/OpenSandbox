@@ -17,9 +17,14 @@ package provisioner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -79,8 +84,13 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			},
 			{
 				APIGroups: []string{"apps"},
-				Resources: []string{"deployments", "daemonsets"},
+				Resources: []string{"deployments"},
 				Verbs:     []string{"get", "list", "watch"},
+			},
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"daemonsets"},
+				Verbs:     []string{"get", "list", "watch", "patch"},
 			},
 			{
 				APIGroups: []string{"sandbox.fast.io"},
@@ -636,21 +646,156 @@ func (p *OverlayBDProvisioner) deployRedis(ctx context.Context, rc *resolvedClie
 	return p.waitForDeploymentReady(ctx, rc, benchNS, ephemeralRedisName)
 }
 
+var managedFastSandboxOTelEnvKeys = []string{
+	"OTEL_EXPORTER_OTLP_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_INSECURE",
+	"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+	"OTEL_METRIC_EXPORT_INTERVAL",
+	"OTEL_SDK_DISABLED",
+	"OTEL_SERVICE_NAME",
+	"OTEL_TRACES_SAMPLER",
+	"OTEL_TRACES_SAMPLER_ARG",
+}
+
+func tracingEnabled(prof *profile.BenchmarkProfile) bool {
+	if prof == nil {
+		return false
+	}
+	t := prof.Environment.Tracing
+	return t.InCluster ||
+		strings.TrimSpace(t.Endpoint) != "" ||
+		strings.TrimSpace(t.EndpointGRPC) != "" ||
+		strings.TrimSpace(t.EndpointHTTP) != ""
+}
+
 func otelCollectorOTLPEndpoint() string {
 	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPGRPCPort)
 }
 
-func otelMetricsEnvMaps() []any {
-	return []any{
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_ENDPOINT",
-			"value": otelCollectorOTLPEndpoint(),
-		},
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_PROTOCOL",
-			"value": "grpc",
-		},
+func otelCollectorOTLPHTTPEndpoint() string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPHTTPPort)
+}
+
+// deriveOTLPEndpoint resolves an OTLP endpoint for the requested protocol port
+// (4317 for gRPC, 4318 for HTTP). Explicit protocol-specific fields (endpointGrpc /
+// endpointHttp) take precedence; otherwise a shared environment.tracing.endpoint
+// is normalized and mapped between standard OTLP ports (:4317 <-> :4318).
+func deriveOTLPEndpoint(explicit, shared string, inCluster bool, targetPort int, defaultInCluster string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
 	}
+	raw := strings.TrimSpace(shared)
+	if raw == "" {
+		if inCluster {
+			return defaultInCluster
+		}
+		return ""
+	}
+	parseInput := raw
+	if !strings.Contains(raw, "://") {
+		parseInput = "http://" + raw
+	}
+	u, err := url.Parse(parseInput)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	port := u.Port()
+	if port == "" || port == strconv.Itoa(otelCollectorOTLPGRPCPort) || port == strconv.Itoa(otelCollectorOTLPHTTPPort) {
+		u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(targetPort))
+	}
+	return u.String()
+}
+
+func otelEffectiveGRPCEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointGRPC, t.Endpoint, t.InCluster, otelCollectorOTLPGRPCPort, otelCollectorOTLPEndpoint())
+}
+
+func otelEffectiveHTTPEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointHTTP, t.Endpoint, t.InCluster, otelCollectorOTLPHTTPPort, otelCollectorOTLPHTTPEndpoint())
+}
+
+func otelEndpointIsInsecure(endpoint string) bool {
+	return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "https://")
+}
+
+func otelSamplerEnvPairs(prof *profile.BenchmarkProfile) [][2]string {
+	if prof == nil {
+		return nil
+	}
+	var pairs [][2]string
+	if sampler := strings.TrimSpace(prof.Environment.Tracing.Sampler); sampler != "" {
+		pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER", sampler})
+		if strings.Contains(sampler, "ratio") {
+			pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER_ARG", strconv.FormatFloat(prof.Environment.Tracing.DefaultSamplerArg, 'f', -1, 64)})
+		}
+	}
+	return pairs
+}
+
+// otelGoComponentEnvMaps returns OTLP gRPC tracing and cumulative Prometheus-friendly
+// metrics env vars for OpenSandbox Go components (ingress-gateway, egress).
+func otelGoComponentEnvMaps(prof *profile.BenchmarkProfile) []any {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	out := []any{
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": endpoint},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "grpc"},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_INSECURE", "value": strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "cumulative"},
+		map[string]any{"name": "OTEL_METRIC_EXPORT_INTERVAL", "value": "5000"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+// otelFastSandboxEnvPairs returns OTLP gRPC tracing env vars for fast-sandbox Go components
+// (controller, firecracker-runtime, fastlet; fastlet-proxy inherits OTEL_* from fastlet).
+func otelFastSandboxEnvPairs(prof *profile.BenchmarkProfile, serviceName string) [][2]string {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	pairs := [][2]string{
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
+		{"OTEL_EXPORTER_OTLP_INSECURE", strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+	}
+	if strings.TrimSpace(serviceName) != "" {
+		pairs = append(pairs, [2]string{"OTEL_SERVICE_NAME", serviceName})
+	}
+	pairs = append(pairs, otelSamplerEnvPairs(prof)...)
+	return pairs
+}
+
+func otelFastSandboxEnvMaps(prof *profile.BenchmarkProfile, serviceName string) []any {
+	pairs := otelFastSandboxEnvPairs(prof, serviceName)
+	out := make([]any, 0, len(pairs))
+	for _, kv := range pairs {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+func otelServerEnvMaps(prof *profile.BenchmarkProfile) []any {
+	out := []any{
+		map[string]any{"name": "OTEL_SERVICE_NAME", "value": "opensandbox-server"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
 }
 
 func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile) error {
@@ -751,6 +896,7 @@ func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolved
     protocols:
       grpc:
         endpoint: 0.0.0.0:%d
+        max_recv_msg_size_mib: 32
       http:
         endpoint: 0.0.0.0:%d
 processors:
@@ -758,10 +904,14 @@ processors:
     check_interval: 1s
     limit_mib: 1536
     spike_limit_mib: 384
-  batch: {}
+  batch:
+    send_batch_size: 1024
+    timeout: 1s
 exporters:
   prometheus:
     endpoint: 0.0.0.0:%d
+    resource_to_telemetry_conversion:
+      enabled: true
   otlp/jaeger:
     endpoint: %s:%d
     tls:
@@ -792,6 +942,9 @@ service:
 		return err
 	}
 
+	collectorConfigSum := sha256.Sum256([]byte(collectorConfigYAML))
+	collectorConfigChecksum := hex.EncodeToString(collectorConfigSum[:])
+
 	collectorImage := applyImageMirror(prof, otelCollectorImage)
 	collectorDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -806,6 +959,7 @@ service:
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: collectorLabels,
 					Annotations: map[string]string{
+						"checksum/config":      collectorConfigChecksum,
 						"prometheus.io/scrape": "true",
 						"prometheus.io/port":   fmt.Sprintf("%d", otelCollectorPrometheusPort),
 					},
@@ -917,7 +1071,10 @@ func (p *OverlayBDProvisioner) waitForDeploymentReady(ctx context.Context, rc *r
 		if dep.Spec.Replicas != nil {
 			desired = *dep.Spec.Replicas
 		}
-		return dep.Status.ReadyReplicas >= desired && dep.Status.AvailableReplicas >= desired, nil
+		return dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= desired &&
+			dep.Status.ReadyReplicas >= desired &&
+			dep.Status.AvailableReplicas >= desired, nil
 	})
 }
 
@@ -930,7 +1087,10 @@ func (p *OverlayBDProvisioner) waitForDaemonSetReady(ctx context.Context, rc *re
 		if err != nil {
 			return false, fmt.Errorf("poll daemonset %s/%s: %w", namespace, name, err)
 		}
-		return ds.Status.DesiredNumberScheduled > 0 && ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled, nil
+		return ds.Status.ObservedGeneration >= ds.Generation &&
+			ds.Status.DesiredNumberScheduled > 0 &&
+			ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled &&
+			ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled, nil
 	})
 }
 
