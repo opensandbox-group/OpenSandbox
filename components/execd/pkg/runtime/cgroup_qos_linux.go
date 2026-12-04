@@ -222,7 +222,7 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	activeCtrls, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"})
+	activeCtrls, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"}, os.WriteFile)
 
 	if err := os.MkdirAll(workloadDir, 0o755); err != nil {
 		msg := fmt.Sprintf("cannot create %s: %v", workloadDir, err)
@@ -497,31 +497,29 @@ func moveExistingBaseProcs(baseDir, systemDir, externalDir string) error {
 		otherTargetDir = externalDir
 	}
 	otherProcs := filepath.Join(otherTargetDir, "cgroup.procs")
-	data, readErr := os.ReadFile(filepath.Join(baseDir, "cgroup.procs"))
-	if readErr != nil {
-		// Keep the historical fallback: if <base> is unreadable, place execd in
-		// opensandbox-system and leave any other processes where they are.
-		return os.WriteFile(systemProcs, []byte(selfPID), 0o600)
-	}
 	selfInBase := false
-	for _, field := range strings.Fields(string(data)) {
-		if field == selfPID {
-			selfInBase = true
-			continue
-		}
-		if err := os.WriteFile(otherProcs, []byte(field), 0o600); err != nil {
-			log.Warn("qos.cgroup: move existing pid %s to %s failed: %v", field, otherTargetDir, err)
+	if data, err := os.ReadFile(filepath.Join(baseDir, "cgroup.procs")); err == nil {
+		for _, field := range strings.Fields(string(data)) {
+			if field == selfPID {
+				selfInBase = true
+				continue
+			}
+			if err := os.WriteFile(otherProcs, []byte(field), 0o600); err != nil {
+				log.Warn("qos.cgroup: move existing pid %s to %s failed: %v", field, otherTargetDir, err)
+			}
 		}
 	}
-	// An already-process-free <base> needs no self migration; skipping the
-	// write avoids a redundant cgroup_mutex acquisition during setup.
+	// Absence from the base is not proof of system-group membership on
+	// restart. Skip the write only when execd is already in the system leaf.
 	if !selfInBase {
-		return nil
+		if data, err := os.ReadFile(systemProcs); err == nil && slices.Contains(strings.Fields(string(data)), selfPID) {
+			return nil
+		}
 	}
 	return os.WriteFile(systemProcs, []byte(selfPID), 0o600)
 }
 
-func enableSubtreeControllers(baseDir string, want []string) (active []string, warnings []string) {
+func enableSubtreeControllers(baseDir string, want []string, writeFile func(string, []byte, os.FileMode) error) (active []string, warnings []string) {
 	data, err := os.ReadFile(filepath.Join(baseDir, "cgroup.controllers"))
 	if err != nil {
 		return nil, []string{fmt.Sprintf("read cgroup.controllers: %v", err)}
@@ -558,7 +556,7 @@ func enableSubtreeControllers(baseDir string, want []string) (active []string, w
 		ops = append(ops, "+"+ctrl)
 	}
 	batch := strings.Join(ops, " ")
-	writeErr := os.WriteFile(subtreePath, []byte(batch), 0o600)
+	writeErr := writeFile(subtreePath, []byte(batch), 0o600)
 	if writeErr == nil {
 		return available, warnings
 	}
@@ -574,7 +572,7 @@ func enableSubtreeControllers(baseDir string, want []string) (active []string, w
 	// Fall back to individual writes so one rejected controller does not
 	// prevent the others from being enabled.
 	for _, ctrl := range missing {
-		if writeErr := os.WriteFile(subtreePath, []byte("+"+ctrl), 0o600); writeErr != nil {
+		if writeErr := writeFile(subtreePath, []byte("+"+ctrl), 0o600); writeErr != nil {
 			warnings = append(warnings, fmt.Sprintf("enable +%s failed: %v", ctrl, writeErr))
 			continue
 		}
