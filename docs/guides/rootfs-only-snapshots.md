@@ -153,8 +153,11 @@ for err == nil && info.Status.State == opensandbox.SnapshotStateCreating {
         info, err = mgr.GetSnapshot(ctx, snap.ID)
     }
 }
-if err != nil || info.Status.State != opensandbox.SnapshotStateReady {
-    log.Fatalf("snapshot not Ready: err=%v state=%s reason=%s", err, info.Status.State, info.Status.Reason)
+if err != nil {
+    log.Fatal(err)
+}
+if info.Status.State != opensandbox.SnapshotStateReady {
+    log.Fatalf("snapshot not Ready: state=%s reason=%s", info.Status.State, info.Status.Reason)
 }
 ```
 
@@ -273,6 +276,9 @@ restored, err := lc.CreateSandbox(ctx, opensandbox.CreateSandboxRequest{
     SnapshotID: snap.ID,
     Timeout:    &timeout,
 })
+if err != nil {
+    log.Fatal(err)
+}
 
 // Or override CPU and memory on cold boot
 resized, err := lc.CreateSandbox(ctx, opensandbox.CreateSandboxRequest{
@@ -283,6 +289,9 @@ resized, err := lc.CreateSandbox(ctx, opensandbox.CreateSandboxRequest{
         "memory": "8Gi",
     },
 })
+if err != nil {
+    log.Fatal(err)
+}
 ```
 
 ```bash [CLI (osb)]
