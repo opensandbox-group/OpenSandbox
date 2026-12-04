@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Literal, cast
 
 from fastapi import HTTPException
-from kubernetes.client import ApiException
+from kubernetes.client import ApiException, V1LabelSelector
 from urllib3.exceptions import HTTPError
 
 from opensandbox_server.api.batch_schema import (
@@ -37,6 +37,20 @@ def _error(status: int, message: str) -> HTTPException:
     return HTTPException(
         status_code=status, detail={"code": "K8S_BATCH_API_ERROR", "message": message}
     )
+
+
+def _pod_selector(selector: V1LabelSelector) -> str:
+    terms = [f"{key}={value}" for key, value in (selector.match_labels or {}).items()]
+    for expr in selector.match_expressions or []:
+        if expr.operator in ("In", "NotIn"):
+            terms.append(f"{expr.key} {expr.operator.lower()} ({','.join(expr.values)})")
+        elif expr.operator == "Exists":
+            terms.append(expr.key)
+        elif expr.operator == "DoesNotExist":
+            terms.append(f"!{expr.key}")
+        else:
+            raise _error(503, f"Unsupported Job selector operator: {expr.operator}")
+    return ",".join(terms)
 
 
 @contextmanager
@@ -157,13 +171,19 @@ class BatchService:
             job = self._get("job", name)
             pods = self.client.list_pods(
                 self.namespace,
-                label_selector=f"batch.kubernetes.io/controller-uid={job.metadata.uid}",
+                label_selector=_pod_selector(job.spec.selector),
             )
         return {
             "items": self.serialize(
                 [pod for pod in pods if self._child(pod, "Job", job.metadata.uid)]
             )
         }
+
+    def _job_pod_uid(self, pod_name: str, job_uid: str) -> str:
+        pod = self.client.read_pod(self.namespace, pod_name)
+        if pod is None or not pod.metadata.uid or not self._child(pod, "Job", job_uid):
+            raise _error(404, "Job Pod not found.")
+        return pod.metadata.uid
 
     def logs(
         self,
@@ -176,9 +196,11 @@ class BatchService:
         """Read bounded logs from a Pod verified against the current Job UID."""
         with _kubernetes_errors():
             job = self._get("job", name)
-            pod = self.client.read_pod(self.namespace, pod_name)
-            if pod is None or not self._child(pod, "Job", job.metadata.uid):
-                raise _error(404, "Job Pod not found.")
-            return self.client.read_pod_logs(
+            pod_uid = self._job_pod_uid(pod_name, job.metadata.uid)
+            logs = self.client.read_pod_logs(
                 self.namespace, pod_name, container, tail_lines, limit_bytes
             )
+            # Kubernetes addresses logs by name, which a replacement Pod can reuse.
+            if self._job_pod_uid(pod_name, job.metadata.uid) != pod_uid:
+                raise _error(404, "Job Pod not found.")
+            return logs

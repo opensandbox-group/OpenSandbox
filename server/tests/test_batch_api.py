@@ -92,7 +92,13 @@ def backend(monkeypatch):
     api.api_client = k8s.ApiClient()
     transport._batch_v1_api = api
     transport._core_v1_api = core
-    job = k8s.V1Job(api_version="batch/v1", kind="Job", metadata=metadata())
+    job = k8s.V1Job(
+        api_version="batch/v1", kind="Job", metadata=metadata(),
+        spec=k8s.V1JobSpec(
+            template=k8s.V1PodTemplateSpec(),
+            selector=k8s.V1LabelSelector(match_labels={"batch.kubernetes.io/controller-uid": "job-uid"}),
+        ),
+    )
     cronjob = k8s.V1CronJob(metadata=metadata("scheduled", "cron-uid"))
     api.create_namespaced_job.return_value = api.read_namespaced_job.return_value = job
     api.create_namespaced_cron_job.return_value = api.read_namespaced_cron_job.return_value = (
@@ -116,8 +122,10 @@ def test_authentication_and_disabled_runtime(client, auth_headers, resource):
     assert response.status_code == 501
 
 
-def test_feature_gate_and_unauthenticated_config(monkeypatch):
+@pytest.mark.parametrize("api_key", [None, "", "  \t "])
+def test_feature_gate_and_unauthenticated_config(monkeypatch, api_key):
     config = AppConfig.model_validate({
+        "server": {"api_key": api_key},
         "runtime": {"type": "kubernetes", "execd_image": "unused"},
         "kubernetes": {"batch_api_enabled": False},
     })
@@ -258,6 +266,9 @@ def test_pod_diagnostics_authorize_owner_and_bound_logs(client, auth_headers, ba
     backend.core.list_namespaced_pod.return_value = k8s.V1PodList(items=[pod, other])
     response = client.get(f"{PREFIX}/jobs/archive/pods", headers=auth_headers)
     assert [p["metadata"]["name"] for p in response.json()["items"]] == ["archive-abcde"]
+    assert backend.core.list_namespaced_pod.call_args.kwargs["label_selector"] == (
+        "batch.kubernetes.io/controller-uid=job-uid"
+    )
     backend.core.read_namespaced_pod.return_value = pod
     backend.core.read_namespaced_pod_log.return_value = "archived\n"
     path = f"{PREFIX}/jobs/archive/pods/archive-abcde/logs"
@@ -269,6 +280,52 @@ def test_pod_diagnostics_authorize_owner_and_bound_logs(client, auth_headers, ba
     assert client.get(path + "?tailLines=-1", headers=auth_headers).status_code == 400
     backend.core.read_namespaced_pod.return_value = other
     assert client.get(path, headers=auth_headers).status_code == 404
+
+
+def test_pod_diagnostics_use_manual_job_selector(client, auth_headers, backend):
+    backend.job.spec.manual_selector = True
+    backend.job.spec.selector = k8s.V1LabelSelector(
+        match_labels={"app": "archive"},
+        match_expressions=[
+            k8s.V1LabelSelectorRequirement(key="stage", operator="In", values=["a", "b"]),
+            k8s.V1LabelSelectorRequirement(key="env", operator="NotIn", values=["dev"]),
+            k8s.V1LabelSelectorRequirement(key="enabled", operator="Exists"),
+            k8s.V1LabelSelectorRequirement(key="disabled", operator="DoesNotExist"),
+        ],
+    )
+    pod = k8s.V1Pod(metadata=metadata("worker", "pod-uid", owners=[owner("Job", "job-uid")]))
+    other = k8s.V1Pod(metadata=metadata("other", "other-uid"))
+    backend.core.list_namespaced_pod.return_value = k8s.V1PodList(items=[pod, other])
+
+    response = client.get(f"{PREFIX}/jobs/archive/pods", headers=auth_headers)
+
+    assert [item["metadata"]["uid"] for item in response.json()["items"]] == ["pod-uid"]
+    assert backend.core.list_namespaced_pod.call_args.kwargs["label_selector"] == (
+        "app=archive,stage in (a,b),env notin (dev),enabled,!disabled"
+    )
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        pytest.param(k8s.ApiException(status=404), id="deleted"),
+        pytest.param(
+            k8s.V1Pod(metadata=metadata("worker", "new-uid", owners=[owner("Job", "job-uid")])),
+            id="replaced",
+        ),
+        pytest.param(k8s.V1Pod(metadata=metadata("worker", "pod-uid", owners=[])), id="reassigned"),
+    ],
+)
+def test_logs_recheck_pod_identity(client, auth_headers, backend, current):
+    pod = k8s.V1Pod(metadata=metadata("worker", "pod-uid", owners=[owner("Job", "job-uid")]))
+    backend.core.read_namespaced_pod.side_effect = [pod, current]
+    backend.core.read_namespaced_pod_log.return_value = "buffered output"
+
+    response = client.get(f"{PREFIX}/jobs/archive/pods/worker/logs", headers=auth_headers)
+
+    assert response.status_code == 404
+    assert "buffered output" not in response.text
+    backend.core.read_namespaced_pod_log.assert_called_once()
 
 
 @pytest.mark.parametrize("status", [400, 403, 404, 409, 422, 429, 500])

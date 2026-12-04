@@ -58,7 +58,7 @@ def get_batch_service() -> BatchService:
                 "message": "The Kubernetes Batch API is disabled.",
             },
         )
-    if not config.server.api_key and config.tenants is None:
+    if config.tenants is None and not (config.server.api_key or "").strip():
         raise HTTPException(
             403,
             detail={
