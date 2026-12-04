@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -230,6 +231,61 @@ func TestInitGRPCPreservesCollectorHostname(t *testing.T) {
 	case <-exported:
 	case <-ctx.Done():
 		t.Fatal("missing gRPC export")
+	}
+}
+
+func TestInitGRPCFallbackSandboxHostLocalExportsMetrics(t *testing.T) {
+	preserveTelemetryGlobals(t)
+	endpoint, exported := newTestGRPCCollector(t)
+	dns := resolver.Get("dns")
+	testDNS := manual.NewBuilderWithScheme("dns")
+	testDNS.InitialState(resolver.State{Addresses: []resolver.Address{{Addr: strings.TrimPrefix(endpoint, "http://")}}})
+	testDNS.BuildCallback = func(target resolver.Target, _ resolver.ClientConn, _ resolver.BuildOptions) {
+		want := defaultFallbackHost + ":" + otlpGRPCPort
+		if got := target.Endpoint(); got != want {
+			t.Errorf("gRPC fallback resolver endpoint = %q, want %q", got, want)
+		}
+	}
+	resolver.Register(testDNS)
+	t.Cleanup(func() { resolver.Register(dns) })
+
+	stubFallbackProbe(t, func(_ context.Context, host, port string, _ func(string, string, syscall.RawConn) error) bool {
+		return host == defaultFallbackHost && port == otlpGRPCPort
+	})
+
+	t.Setenv(envSDKDisabled, "")
+	t.Setenv(envMetricsExporter, "")
+	t.Setenv(envOTLPEndpoint, "")
+	t.Setenv(envOTLPMetricsEndpoint, "")
+	t.Setenv(envHostIP, "")
+	t.Setenv(envOTLPProtocol, "")
+	t.Setenv(envOTLPMetricsProtocol, otlpGRPCProtocol)
+	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "3600000")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx, Config{ServiceName: "grpc-fallback-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	counter, err := otel.Meter("test").Int64Counter("grpc.fallback.counter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter.Add(ctx, 1)
+	if err := ForceFlush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exported:
+	case <-ctx.Done():
+		t.Fatal("missing gRPC export via sandbox.host.local fallback")
 	}
 }
 

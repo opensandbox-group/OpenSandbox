@@ -53,9 +53,25 @@ RUN if [ -n "${CC}" ]; then export CC; fi; \
     -ldflags "${LDFLAGS} -buildid= -B none -X main.commitID=${COMMIT_ID} -X main.buildDate=${BUILD_DATE}" \
     -o server ${PACKAGE}
 
-# Use golang image as base to ensure nsenter (util-linux) is available
-# distroless does not contain shell or nsenter
-FROM golang:1.26.11-alpine
+# task-executor shells out to nsenter and /bin/sh; both ship in debian-slim.
+FROM debian:bookworm-slim
+
+ARG APT_MIRROR=
+
+# debian-slim ships no CA bundle; the static Go binary needs it for webhooks, OIDC and registries.
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        procps \
+        iproute2 \
+        strace \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG USERID=65532
 WORKDIR /workspace
 COPY --from=builder /workspace/server .

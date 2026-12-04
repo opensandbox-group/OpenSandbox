@@ -21,14 +21,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
+	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	"github.com/stretchr/testify/require"
 )
@@ -42,6 +45,91 @@ type teardownPeer struct {
 	commands []string
 	receipt  revision.LifecycleReceipt
 	dirty    bool
+}
+
+func TestFastSandboxSubjectSourceReuseRegistryDrainAndNft(t *testing.T) {
+	for _, workflow := range []string{"remove-set", "takeover"} {
+		t.Run(workflow, func(t *testing.T) {
+			s, reg, _ := fastSandboxTestServer(t)
+			model := &transitionRuleModel{}
+			s.nft = fastsandboxnft.NewApplier(model.run, fastsandboxnft.Options{MitmRedirectPort: 18080})
+			peer := startTeardownPeer(t, s, 0)
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, nil)).Code)
+			peer.waitCommands(t, "register:s-"+testUID)
+			before := len(model.scripts)
+			if workflow == "remove-set" {
+				require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+				_, exists := reg.Resolve(subject.SubjectKey{SourceIP: netip.MustParseAddr(testIP)})
+				require.False(t, exists)
+				peer.waitCommands(t, "register:s-"+testUID, "unload:s-"+testUID)
+			}
+			require.Equal(t, 200, doAction(t, s, bindBody(t, "successor", testIP, "new-r", "new-a", 1, nil)).Code)
+			peer.waitCommands(t, "register:s-"+testUID, "unload:s-"+testUID, "register:s-successor")
+			require.Len(t, model.scripts[before:], 2, "one old removal precedes one new deny-first transaction")
+			require.Contains(t, model.scripts[before], "delete element inet "+fastsandboxnft.TableName+" dispatch_v4 { "+testIP+" }")
+			require.Contains(t, model.scripts[before+1], "add element inet "+fastsandboxnft.TableName+" dispatch_v4 { "+testIP+" : jump subj_s_successor }")
+			for _, mapName := range []string{"dispatch_v4", "marking_v4", "mitm_input_v4"} {
+				require.Contains(t, model.maps[mapName][testIP], "s_successor")
+			}
+			owner, exists := reg.Resolve(subject.SubjectKey{SourceIP: netip.MustParseAddr(testIP)})
+			require.True(t, exists)
+			require.Equal(t, subject.FromSandboxUID("successor"), owner)
+			require.Equal(t, subject.StateDenying, mustState(reg.Get(owner)))
+			require.Nil(t, reg.EffectivePolicy(owner))
+			_, exists = reg.Get(subject.FromSandboxUID(testUID))
+			require.False(t, exists)
+			before = len(model.scripts)
+			require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+			require.Len(t, model.scripts, before, "late REMOVE cannot remove successor enforcement")
+			peer.waitCommands(t, "register:s-"+testUID, "unload:s-"+testUID, "register:s-successor")
+			require.Empty(t, s.subjectLifecycleDegraded())
+		})
+	}
+}
+
+func TestFastSandboxSubjectSourceReuseLateACKCannotReadySuccessor(t *testing.T) {
+	s, h, fault := snapshotFaultHarness(t, "held", "reuse-ack")
+	s.mu.Lock()
+	s.subjectDrain.deadline = 30 * time.Second
+	s.mu.Unlock()
+	var releaseOld, releaseNew sync.Once
+	unblockOld := func() { releaseOld.Do(func() { close(fault.release) }) }
+	unblockNew := func() { releaseNew.Do(func() { close(fault.retryRelease) }) }
+	defer unblockOld()
+	defer unblockNew()
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal("source reuse IPC barrier not reached")
+		}
+	}
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	wait(fault.reached) // A's real Commit applied, but its ACK has not returned.
+	require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "successor", testIP, "new-r", "new-a", 1, vaultAllowPolicy())).Code)
+	requireReadinessBlocked(t, s, "successor", "new-r", "new-a")
+	unblockOld()
+	wait(fault.retryReached) // B's Prepare is held after A's ACK and Unload.
+	s.mu.Lock()
+	_, oldACK := s.subjectDrain.acked[subject.FromSandboxUID(testUID)]
+	_, successorACK := s.subjectDrain.acked[subject.FromSandboxUID("successor")]
+	s.mu.Unlock()
+	require.False(t, oldACK, "A's late ACK must not recreate retired state")
+	require.False(t, successorACK, "B needs its own snapshot ACK")
+	requireReadinessBlocked(t, s, "successor", "new-r", "new-a")
+	fault.mu.Lock()
+	paths := make([]string, len(fault.events))
+	for i, event := range fault.events {
+		paths[i] = event.Path + ":" + event.Target.SubjectKey
+	}
+	fault.mu.Unlock()
+	require.Equal(t, []string{"/v2/subjects/register:s-" + testUID, "/v2/revisions/prepare:s-" + testUID, "/v2/revisions/commit:s-" + testUID, "/v2/subjects/unload:s-" + testUID, "/v2/subjects/register:s-successor", "/v2/revisions/prepare:s-successor"}, paths)
+	unblockNew()
+	waitReadiness(t, s, "successor", "new-r", "new-a")
+	waitSubjectInstalled(t, h, lifecycleTarget(t, "successor", "new-r", "new-a"), latestSubjectSnapshot(t, s, "successor"))
+	waitSubjectKnown(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), false)
 }
 
 func startTeardownPeer(t *testing.T, s *fastSandboxPolicyServer, remaining uint64) *teardownPeer {

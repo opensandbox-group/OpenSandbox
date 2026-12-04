@@ -126,6 +126,12 @@ func EgressLogFields() []slogger.Field {
 
 func registerEgressMetrics() error {
 	meter = otel.Meter("opensandbox/egress")
+	if err := registerQuarantineMetrics(); err != nil {
+		return err
+	}
+	if err := RegisterDropMetrics(); err != nil {
+		return err
+	}
 
 	var err error
 	dnsQueryDur, err = meter.Float64Histogram(

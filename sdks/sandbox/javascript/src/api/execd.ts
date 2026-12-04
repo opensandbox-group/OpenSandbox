@@ -364,7 +364,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["chmodFiles"];
         delete?: never;
@@ -623,7 +623,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["identityChmodFiles"];
         delete?: never;
@@ -1515,12 +1515,12 @@ export interface components {
              */
             created_at: string;
             /**
-             * @description File owner username
+             * @description File owner name, or a decimal UID string if unmapped on Unix
              * @example admin
              */
             owner: string;
             /**
-             * @description File group name
+             * @description File group name, or a decimal GID string if unmapped on Unix
              * @example admin
              */
             group: string;
@@ -1533,12 +1533,12 @@ export interface components {
         /** @description File ownership and mode settings */
         Permission: {
             /**
-             * @description Owner username
+             * @description Owner name or decimal UID string on ordinary Unix filesystem routes
              * @example root
              */
             owner?: string;
             /**
-             * @description Group name
+             * @description Group name or decimal GID string on ordinary Unix filesystem routes
              * @example root
              */
             group?: string;
@@ -1557,12 +1557,12 @@ export interface components {
              */
             path?: string;
             /**
-             * @description File owner
+             * @description File owner name or decimal UID string on ordinary Unix filesystem routes
              * @example admin
              */
             owner?: string;
             /**
-             * @description File group
+             * @description File group name or decimal GID string on ordinary Unix filesystem routes
              * @example admin
              */
             group?: string;
@@ -1888,6 +1888,8 @@ export interface components {
                 landlock?: components["schemas"]["HardeningLayerState"];
                 /** @description eBPF exec/connect/privilege observation. */
                 ebpf?: components["schemas"]["HardeningLayerState"];
+                /** @description Cgroup v2 system/workload QoS isolation (OSEP-0031 Phase 2). */
+                cgroup_qos?: components["schemas"]["HardeningLayerState"];
             };
         };
         /** @description Whether one hardening layer is actually enforced. state is "active" | "disabled" (not configured) | "degraded" (configured but a prerequisite is missing) | "unsupported" (kernel/build cannot provide it). message gives the concrete reason whenever state is not active. */

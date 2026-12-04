@@ -28,6 +28,8 @@ import com.alibaba.opensandbox.sandbox.api.infrastructure.Serializer
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ServerError
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ServerException
 import com.alibaba.opensandbox.sandbox.api.infrastructure.Success
+import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
+import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxResponse
 import com.alibaba.opensandbox.sandbox.api.models.Endpoint
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
@@ -70,6 +72,8 @@ import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandb
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -210,13 +214,37 @@ internal class SandboxesAdapter(
                     resourceRequests = resourceRequests,
                     lifecycle = lifecycle,
                 )
-            val apiResponse = api.sandboxesPost(createRequest)
+            val apiResponse =
+                if (snapshotId != null && entrypoint == null) {
+                    restoreWithOmittedEntrypoint(createRequest)
+                } else {
+                    api.sandboxesPost(createRequest)
+                }
             val response = apiResponse.toSandboxCreateResponse()
 
             logger.info("Successfully created sandbox: {}", response.id)
             response
         } catch (e: Exception) {
             throw e.toSandboxException()
+        }
+    }
+
+    private fun restoreWithOmittedEntrypoint(createRequest: CreateSandboxRequest): CreateSandboxResponse {
+        // The generated client encodes optional defaults as JSON null. Preserve all
+        // other fields (including a null timeout for manual cleanup).
+        val json = Serializer.kotlinxSerializationJson
+        val fields = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject
+        val body = JsonObject(fields - "entrypoint").toString().toRequestBody("application/json".toMediaType())
+        val url = provider.config.getBaseUrl().toHttpUrl().newBuilder().addPathSegment("sandboxes").build()
+        val request = Request.Builder().url(url).post(body).header("Accept", "application/json").build()
+        provider.authenticatedClient.newCall(request).execute().use { response ->
+            val responseBody = response.body?.string().orEmpty()
+            if (response.isSuccessful) {
+                return json.decodeResponseBody(CreateSandboxResponse.serializer(), responseBody, "restore sandbox")
+            }
+            throw response.toSandboxApiException(responseBody) { statusCode, message ->
+                "Failed to restore sandbox. Status code: $statusCode, Body: $message"
+            }
         }
     }
 

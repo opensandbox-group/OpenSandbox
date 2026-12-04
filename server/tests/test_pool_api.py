@@ -140,42 +140,42 @@ class TestCreatePoolRoute:
         assert body["capacitySpec"]["bufferMax"] == 3
         assert body["status"]["total"] == 2
 
-    def test_create_pool_missing_name_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_create_pool_missing_name_returns_400(self, client: TestClient, auth_headers: dict):
         body = _create_request_body()
         del body["name"]
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_create_pool_missing_template_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_create_pool_missing_template_returns_400(self, client: TestClient, auth_headers: dict):
         body = _create_request_body()
         del body["template"]
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_create_pool_missing_capacity_spec_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_create_pool_missing_capacity_spec_returns_400(self, client: TestClient, auth_headers: dict):
         body = _create_request_body()
         del body["capacitySpec"]
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_create_pool_invalid_name_pattern_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_create_pool_invalid_name_pattern_returns_400(self, client: TestClient, auth_headers: dict):
         """Pool name must be a valid k8s name (no uppercase, no spaces)."""
         body = _create_request_body("Invalid_Name")
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_create_pool_negative_buffer_max_returns_422(self, client: TestClient, auth_headers: dict):
+    def test_create_pool_negative_buffer_max_returns_400(self, client: TestClient, auth_headers: dict):
         body = _create_request_body()
         body["capacitySpec"]["bufferMax"] = -1
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_create_pool_buffer_min_above_buffer_max_returns_422(
+    def test_create_pool_buffer_min_above_buffer_max_returns_400(
         self, client: TestClient, auth_headers: dict
     ):
         mock_svc = MagicMock()
@@ -184,7 +184,7 @@ class TestCreatePoolRoute:
         body["capacitySpec"]["bufferMax"] = 2
         with patch(_POOL_SERVICE_PATCH, return_value=mock_svc):
             response = client.post("/pools", json=body, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
         mock_svc.create_pool.assert_not_called()
 
     def test_create_pool_buffer_min_equal_buffer_max_is_accepted(
@@ -334,14 +334,14 @@ class TestUpdatePoolRoute:
 
         assert response.status_code == 404
 
-    def test_update_pool_missing_capacity_spec_returns_422(
+    def test_update_pool_missing_capacity_spec_returns_400(
         self, client: TestClient, auth_headers: dict
     ):
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
             response = client.put("/pools/p", json={}, headers=auth_headers)
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_update_pool_negative_pool_max_returns_422(
+    def test_update_pool_negative_pool_max_returns_400(
         self, client: TestClient, auth_headers: dict
     ):
         with patch(_POOL_SERVICE_PATCH, return_value=MagicMock()):
@@ -350,9 +350,9 @@ class TestUpdatePoolRoute:
                 json={"capacitySpec": {"bufferMax": 1, "bufferMin": 0, "poolMax": -5, "poolMin": 0}},
                 headers=auth_headers,
             )
-        assert response.status_code == 422
+        assert response.status_code == 400
 
-    def test_update_pool_buffer_min_above_buffer_max_returns_422(
+    def test_update_pool_buffer_min_above_buffer_max_returns_400(
         self, client: TestClient, auth_headers: dict
     ):
         mock_svc = MagicMock()
@@ -362,7 +362,7 @@ class TestUpdatePoolRoute:
                 json={"capacitySpec": {"bufferMax": 1, "bufferMin": 4, "poolMax": 10, "poolMin": 0}},
                 headers=auth_headers,
             )
-        assert response.status_code == 422
+        assert response.status_code == 400
         mock_svc.update_pool.assert_not_called()
 
 

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -321,7 +322,7 @@ func TestGRPCCodeForHTTPStatus(t *testing.T) {
 
 func TestWriteIngressErrorPlainHTTPUnchanged(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	writeIngressError(recorder, httptest.NewRequest(http.MethodGet, "/", nil), http.StatusNotFound, "OpenSandbox Ingress: gone")
+	writeIngressError(recorder, httptest.NewRequest(http.MethodGet, "/", nil), errors.New("gone"), http.StatusNotFound)
 	if recorder.Code != http.StatusNotFound || recorder.Body.String() != "OpenSandbox Ingress: gone\n" {
 		t.Fatalf("got %d %q; want what http.Error writes", recorder.Code, recorder.Body.String())
 	}
@@ -335,7 +336,7 @@ func TestWriteIngressErrorGRPCTrailersOnly(t *testing.T) {
 	r.Header.Set("Content-Type", "application/grpc")
 	sw.Header().Set("Retry-After", "1")
 
-	writeIngressError(sw, r, http.StatusNotFound, "OpenSandbox Ingress: sandbox not found: x")
+	writeIngressError(sw, r, errors.New("sandbox not found: x"), http.StatusNotFound)
 
 	message, _ := url.PathUnescape(recorder.Header().Get("Grpc-Message"))
 	switch {
