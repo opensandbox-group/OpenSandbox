@@ -83,7 +83,11 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 	otelEnabled := tracingEnabled(prof)
 	otelHTTPEndpoint := otelEffectiveHTTPEndpoint(prof)
 	serverOTelEnabled := otelEnabled && otelHTTPEndpoint != ""
-	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN, serverOTelEnabled, otelHTTPEndpoint)
+	mitmCASecret := ""
+	if prof.Stack.FastSandbox.Pool.EgressEnabled {
+		mitmCASecret = egressMitmCASeedSecretName
+	}
+	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, mitmCASecret, prof.Environment.Redis.Enabled, redisDSN, serverOTelEnabled, otelHTTPEndpoint)
 
 	gatewayValues := map[string]any{
 		"image": map[string]any{
@@ -313,7 +317,7 @@ environments:
 `
 }
 
-func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret string, redisEnabled bool, redisDSN string, otelEnabled bool, otelHTTPEndpoint string) string {
+func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret, mitmCASecret string, redisEnabled bool, redisDSN string, otelEnabled bool, otelHTTPEndpoint string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `[server]
 host = "0.0.0.0"
@@ -334,11 +338,17 @@ workload_provider = "batchsandbox"
 fastpath_endpoint = %q
 fastpath_resource_pool = %q
 template_oci_publish_secret = %q
-
+`, execdImage, resourceNS, fastpathEndpoint, poolName, publishSecret)
+	if strings.TrimSpace(mitmCASecret) != "" {
+		fmt.Fprintf(&b, `template_mitm_ca_secret = %q
+template_mitm_ca_secret_key = %q
+`, mitmCASecret, egressMitmCASeedCertKey)
+	}
+	fmt.Fprintf(&b, `
 [egress]
 image = %q
 mode = "dns+nft"
-`, execdImage, resourceNS, fastpathEndpoint, poolName, publishSecret, egressImage)
+`, egressImage)
 
 	if redisEnabled {
 		fmt.Fprintf(&b, `
