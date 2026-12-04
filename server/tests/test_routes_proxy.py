@@ -399,9 +399,8 @@ def test_proxy_openapi_describes_transparent_responses(
     for status_code in ("default", "200"):
         assert responses[status_code]["description"]
         assert responses[status_code]["content"] == {"*/*": {}}
-    assert responses["422"]["content"] == {
-        "application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}
-    }
+    assert "422" not in responses
+    assert "400" not in responses
 
 
 @pytest.mark.parametrize(
@@ -471,8 +470,9 @@ def test_proxy_invalid_port_preserves_validation_error(
         f"{prefix}/sandboxes/sbx-123/proxy/not-a-port{suffix}", headers=auth_headers
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 @pytest.mark.parametrize(
@@ -1841,6 +1841,45 @@ def test_networkpolicy_route_forwards_egress_auth_header(
     ]
     assert len(egress_headers) == 1
     assert egress_headers[0][1] == "injected-egress-token"
+
+
+@pytest.mark.parametrize(
+    ("method", "body"),
+    [("PATCH", [{"action": "deny", "target": "example.com"}]), ("DELETE", ["example.com"])],
+)
+def test_networkpolicy_route_forwards_drop_established(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+    method: str,
+    body: list,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, resolve_internal: bool = False, use_proxy_host: bool = False) -> Endpoint:
+            return Endpoint(endpoint="10.57.1.91:18080")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    fake_client = _FakeAsyncClient()
+    fake_client.response = _FakeStreamingResponse(
+        status_code=200,
+        headers={"content-type": "application/json"},
+        chunks=[b'{"status":"ok","droppedEstablished":0}'],
+    )
+    _set_http_client(client, fake_client)
+
+    response = client.request(
+        method,
+        "/v1/sandboxes/sbx-123/networkpolicy?dropEstablished=true",
+        headers=auth_headers,
+        json=body,
+    )
+
+    assert response.status_code == 200
+    assert fake_client.built is not None
+    assert fake_client.built["method"] == method
+    assert fake_client.built["url"] == "http://10.57.1.91:18080/policy?dropEstablished=true"
 
 
 def test_credential_vault_route_forwards_egress_auth_header(

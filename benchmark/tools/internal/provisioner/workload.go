@@ -77,6 +77,124 @@ func (p *OverlayBDProvisioner) ensureControllerNetworkCIDR(ctx context.Context, 
 	return nil
 }
 
+// ensureFastSandboxOTelEnv reconciles OTLP tracing env vars on fast-sandbox-controller
+// and firecracker-runtime (whose Helm subcharts do not expose arbitrary container env
+// overrides): upserts managed OTEL_* keys when tracing is enabled and strips them when
+// tracing is disabled so switching to an OTel-OFF baseline leaves zero residual exporters.
+func (p *OverlayBDProvisioner) ensureFastSandboxOTelEnv(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS string) error {
+	if rc == nil || rc.kube == nil {
+		return nil
+	}
+
+	var ctrlUpdates, runtimeUpdates [][2]string
+	if tracingEnabled(prof) {
+		ctrlUpdates = otelFastSandboxEnvPairs(prof, "fast-sandbox-controller")
+		runtimeUpdates = otelFastSandboxEnvPairs(prof, "firecracker-runtime")
+	}
+	if err := reconcileDeploymentContainerEnv(ctx, rc, systemNS, "fast-sandbox-controller", "manager", ctrlUpdates, managedFastSandboxOTelEnvKeys); err != nil {
+		return err
+	}
+	return reconcileDaemonSetContainerEnv(ctx, rc, systemNS, "firecracker-runtime", "firecracker-agent", runtimeUpdates, managedFastSandboxOTelEnvKeys)
+}
+
+func reconcileEnvVars(env []corev1.EnvVar, updates [][2]string, managedKeys []string) ([]corev1.EnvVar, bool) {
+	desired := make(map[string]string, len(updates))
+	for _, kv := range updates {
+		desired[kv[0]] = kv[1]
+	}
+	managed := make(map[string]struct{}, len(managedKeys))
+	for _, k := range managedKeys {
+		managed[k] = struct{}{}
+	}
+
+	changed := false
+	filtered := make([]corev1.EnvVar, 0, len(env)+len(updates))
+	for _, item := range env {
+		if _, isManaged := managed[item.Name]; isManaged {
+			if _, keep := desired[item.Name]; !keep {
+				changed = true
+				continue
+			}
+		}
+		filtered = append(filtered, item)
+	}
+
+	for _, kv := range updates {
+		found := false
+		for i := range filtered {
+			if filtered[i].Name == kv[0] {
+				found = true
+				if filtered[i].Value != kv[1] || filtered[i].ValueFrom != nil {
+					filtered[i].Value = kv[1]
+					filtered[i].ValueFrom = nil
+					changed = true
+				}
+				break
+			}
+		}
+		if !found {
+			filtered = append(filtered, corev1.EnvVar{Name: kv[0], Value: kv[1]})
+			changed = true
+		}
+	}
+	return filtered, changed
+}
+
+func reconcileDeploymentContainerEnv(ctx context.Context, rc *resolvedClients, ns, depName, containerName string, updates [][2]string, managedKeys []string) error {
+	dep, err := rc.kube.AppsV1().Deployments(ns).Get(ctx, depName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get Deployment %s/%s for OTel env: %w", ns, depName, err)
+	}
+	idx := -1
+	for i := range dep.Spec.Template.Spec.Containers {
+		if dep.Spec.Template.Spec.Containers[i].Name == containerName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		if len(dep.Spec.Template.Spec.Containers) == 0 {
+			return fmt.Errorf("Deployment %s/%s has no containers", ns, depName)
+		}
+		idx = 0
+	}
+	newEnv, changed := reconcileEnvVars(dep.Spec.Template.Spec.Containers[idx].Env, updates, managedKeys)
+	if !changed {
+		return nil
+	}
+	dep.Spec.Template.Spec.Containers[idx].Env = newEnv
+	if _, err := rc.kube.AppsV1().Deployments(ns).Update(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update Deployment %s/%s with OTel env: %w", ns, depName, err)
+	}
+	return nil
+}
+
+func reconcileDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns, dsName, containerName string, updates [][2]string, managedKeys []string) error {
+	ds, err := rc.kube.AppsV1().DaemonSets(ns).Get(ctx, dsName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get DaemonSet %s/%s for OTel env: %w", ns, dsName, err)
+	}
+	idx := -1
+	for i := range ds.Spec.Template.Spec.Containers {
+		if ds.Spec.Template.Spec.Containers[i].Name == containerName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("DaemonSet %s/%s has no container %q", ns, dsName, containerName)
+	}
+	newEnv, changed := reconcileEnvVars(ds.Spec.Template.Spec.Containers[idx].Env, updates, managedKeys)
+	if !changed {
+		return nil
+	}
+	ds.Spec.Template.Spec.Containers[idx].Env = newEnv
+	if _, err := rc.kube.AppsV1().DaemonSets(ns).Update(ctx, ds, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("update DaemonSet %s/%s with OTel env: %w", ns, dsName, err)
+	}
+	return nil
+}
+
 func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string) error {
 	if tplClient := rc.templateCatalogClient(systemNS); tplClient != nil {
 		err := p.ensureGoldenTemplateViaServer(ctx, rc, tplClient, prof, benchNS)
@@ -129,7 +247,7 @@ func (p *OverlayBDProvisioner) ensureGoldenTemplateViaServer(
 		return fmt.Errorf("list server templates: %w", err)
 	}
 
-	if existing := pickMatchingCatalogTemplate(listResp.Items, prof.Stack.Template.BaseImage); existing != nil {
+	if existing := pickMatchingCatalogTemplate(listResp.Items, prof.Stack.Template.BaseImage, desiredTemplateDiskGiB(prof)); existing != nil {
 		switch existing.Status.Phase {
 		case opensandbox.TemplatePhaseSucceeded:
 			if !strings.HasPrefix(existing.Status.ManifestRef, "oci://") {
@@ -244,10 +362,21 @@ func (p *OverlayBDProvisioner) waitForServerTemplateReady(
 	})
 }
 
-// pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage.
+func desiredTemplateDiskGiB(prof *profile.BenchmarkProfile) int {
+	if prof == nil {
+		return 0
+	}
+	if prof.Stack.Template.DiskGiB > 0 {
+		return prof.Stack.Template.DiskGiB
+	}
+	return prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+}
+
+// pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage
+// (and diskGiB when wantDiskGiB > 0).
 // Preference order: Succeeded golden -> Succeeded bench-managed -> Succeeded matching image ->
 // Pending/Building golden -> Pending/Building bench-managed -> Pending/Building matching image.
-func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage string) *opensandbox.TemplateInfo {
+func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage string, wantDiskGiB int) *opensandbox.TemplateInfo {
 	var best *opensandbox.TemplateInfo
 	bestRank := 0
 	for i := range items {
@@ -256,6 +385,9 @@ func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage str
 			continue
 		}
 		if baseImage != "" && tpl.Image != baseImage {
+			continue
+		}
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		isGolden := tpl.Metadata[goldenTemplateRoleKey] == goldenTemplateRoleValue
@@ -467,6 +599,10 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			"value": strconv.FormatInt(pool.BlobCacheMaxBytes, 10),
 		})
 	}
+	if tracingEnabled(prof) {
+		// fastlet-proxy inherits OTEL_* (except OTEL_SERVICE_NAME) from the fastlet container.
+		fastletEnv = append(fastletEnv, otelFastSandboxEnvMaps(prof, "fast-sandbox-fastlet")...)
+	}
 
 	fastletMounts := []any{
 		map[string]any{"name": "agent-socket", "mountPath": "/run/fast-sandbox/firecracker"},
@@ -568,8 +704,8 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			map[string]any{"name": "OPENSANDBOX_EGRESS_VAULT_DIR", "value": "/var/lib/opensandbox-egress/vault"},
 			map[string]any{"name": "OPENSANDBOX_EGRESS_POLICY_DIR", "value": "/var/lib/opensandbox-egress/policy"},
 		}
-		if prof.Environment.Tracing.InCluster {
-			egressEnv = append(egressEnv, otelMetricsEnvMaps()...)
+		if tracingEnabled(prof) {
+			egressEnv = append(egressEnv, otelGoComponentEnvMaps(prof)...)
 		}
 		containers = append(containers, map[string]any{
 			"name":            "egress",

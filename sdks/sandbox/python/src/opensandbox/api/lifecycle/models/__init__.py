@@ -35,7 +35,9 @@ from .create_snapshot_request import CreateSnapshotRequest
 from .create_snapshot_request_mode import CreateSnapshotRequestMode
 from .credential import Credential
 from .credential_auth import CredentialAuth
+from .credential_auth_body_digest import CredentialAuthBodyDigest
 from .credential_auth_metadata import CredentialAuthMetadata
+from .credential_auth_metadata_body_digest import CredentialAuthMetadataBodyDigest
 from .credential_auth_type import CredentialAuthType
 from .credential_binding import CredentialBinding
 from .credential_binding_list_response import CredentialBindingListResponse
@@ -126,7 +128,9 @@ __all__ = (
     "CreateSnapshotRequestMode",
     "Credential",
     "CredentialAuth",
+    "CredentialAuthBodyDigest",
     "CredentialAuthMetadata",
+    "CredentialAuthMetadataBodyDigest",
     "CredentialAuthType",
     "CredentialBinding",
     "CredentialBindingListResponse",

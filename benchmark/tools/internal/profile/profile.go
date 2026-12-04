@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/profiles"
 )
@@ -99,6 +100,8 @@ type TracingSpec struct {
 	InCluster         bool    `yaml:"inCluster" json:"inCluster"`
 	Backend           string  `yaml:"backend" json:"backend"` // jaeger | tempo
 	Endpoint          string  `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	EndpointGRPC      string  `yaml:"endpointGrpc,omitempty" json:"endpointGrpc,omitempty"`
+	EndpointHTTP      string  `yaml:"endpointHttp,omitempty" json:"endpointHttp,omitempty"`
 	Sampler           string  `yaml:"sampler" json:"sampler"`
 	DefaultSamplerArg float64 `yaml:"defaultSamplerArg" json:"defaultSamplerArg"`
 }
@@ -721,4 +724,23 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg
+}
+
+// TemplateDiskMatches reports whether a template's disk resource limit equals
+// wantDiskGiB (comparing parsed Kubernetes quantities so equivalent forms like
+// "20Gi" and "20480Mi" match). When wantDiskGiB <= 0, any disk limit matches.
+func TemplateDiskMatches(diskLimit string, wantDiskGiB int) bool {
+	if wantDiskGiB <= 0 {
+		return true
+	}
+	raw := strings.TrimSpace(diskLimit)
+	if raw == "" {
+		return false
+	}
+	got, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return false
+	}
+	want := resource.MustParse(fmt.Sprintf("%dGi", wantDiskGiB))
+	return got.Cmp(want) == 0
 }

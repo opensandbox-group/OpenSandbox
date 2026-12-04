@@ -1,7 +1,7 @@
 ---
 name: opensandbox-benchmark
 version: 1.0.0
-description: Operational playbook for running OpenSandbox performance benchmarks with opensandbox-bench on Kubernetes (Firecracker + OverlayBD), verifying release purity, running full 6-suite or single-suite baselines, analyzing traces and regressions offline, and archiving reports under benchmark/reports/. Triggered when users ask to run opensandbox-bench, execute performance benchmarks, generate benchmark plots or comparisons, archive release performance reports, or 跑 benchmark / 性能压测 / 基准测试 / 归档性能报告.
+description: Operational playbook for running OpenSandbox performance benchmarks with opensandbox-bench on Kubernetes (Firecracker + OverlayBD), deploying the default in-cluster OTel gateway and full-stack tracing, probing and pulling Jaeger traces locally, verifying release purity, running full 6-suite or single-suite baselines, analyzing traces and regressions offline, and archiving reports under benchmark/reports/. Triggered when users ask to run opensandbox-bench, execute performance benchmarks, deploy OTel tracing or pull/probe cluster traces, generate benchmark plots or comparisons, archive release performance reports, or 跑 benchmark / 性能压测 / 基准测试 / 拉取 trace / 归档性能报告.
 ---
 
 # OpenSandbox Benchmark Playbook (`opensandbox-bench`)
@@ -48,7 +48,8 @@ Critical cluster and profile invariants:
 
 - **`FAST_SANDBOX_NETWORK_CIDR` placement**: MUST be set on `Deployment/fast-sandbox-controller` (the controller validates and propagates it to Fastlets). NEVER place `FAST_SANDBOX_NETWORK_CIDR` on the `SandboxPool` pod template env, where the controller strips it. Use a `/20` block (4,093 usable guest IPs after network, gateway, and broadcast) via `stack.fastSandbox.pool.networkCIDR` and the `env up --only controller-cidr` step.
 - **Default pool sizing**: Use `2 Fastlets × maxSandboxesPerPod: 1000` (`minFastlets: 2`, `maxFastlets: 2`, `mode: ResourceAware`). This stays within both the `/20` CIDR ceiling (4,093 usable IPs) and the Linux kernel bridge hard ceiling `BR_MAX_PORTS=1024` (maximum `1,023` attached sandbox tap ports per Fastlet `fsb0` bridge).
-- **OverlayBD warm pool & local registry**: Configure the reference warm pool (`OVERLAYBD_POOL_LOW=64`, `OVERLAYBD_POOL_HIGH=80` for standard baseline tuning or embedded default `poolHigh: 96`, `OVERLAYBD_POOL_SIZE_GB=2`, `OVERLAYBD_CACHE_SIZE_GB=32` or `64`), an in-cluster `registry:2` with `plainHTTP: true` (`environment.registry.ephemeralInCluster: true`), spill dir `/dev/shm/fsb-spill`, and DART P2P disabled.
+- **OverlayBD warm pool & local registry**: Configure the reference warm pool (`OVERLAYBD_POOL_LOW=64`, `OVERLAYBD_POOL_HIGH=80` for standard baseline tuning or embedded default `poolHigh: 96`, `OVERLAYBD_POOL_SIZE_GB=20`, `OVERLAYBD_CACHE_SIZE_GB=32` or `64`), an in-cluster `registry:2` with `plainHTTP: true` (`environment.registry.ephemeralInCluster: true`), spill dir `/dev/shm/fsb-spill`, and DART P2P disabled.
+- **Default in-cluster OTel gateway & full-stack tracing**: Enabled by default in the embedded reference profile (`environment.tracing.inCluster: true`). `env up` deploys Jaeger + OTel Collector (`32 MiB` gRPC max receive size, `1024 / 1s` batching, Prometheus `resource_to_telemetry_conversion`, and `checksum/config` rollout annotation) in `opensandbox-bench-obs` (`otel` step) and reconciles OTLP export and sampling across `opensandbox-server` (`[otel]` HTTP `:4318`), `opensandbox-ingress-gateway`, `fast-sandbox-controller` + `firecracker-runtime` (`otel-wiring` step), `fastlet`/`fastlet-proxy`, and `egress` (`pool` step). External collectors can set `environment.tracing.endpoint` (auto-mapped to `:4317` gRPC / `:4318` HTTP) or explicit `endpointGrpc` / `endpointHttp`. Set `environment.tracing.inCluster: false` (with empty endpoint fields) when running an OTel-OFF overhead control baseline — `otel-wiring` runs unconditionally and strips managed `OTEL_*` keys from `fast-sandbox-controller` and `firecracker-runtime`.
 
 Plan, provision, and verify the stack:
 
@@ -66,7 +67,7 @@ Plan, provision, and verify the stack:
 ./benchmark/tools/bin/opensandbox-bench env status --kubeconfig "$KUBECONFIG" --profile /tmp/bench-profile.yaml --wait --timeout 15m
 ```
 
-`env up` executes idempotent steps in fixed order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes` (opt-in `--prepare-nodes`), `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. Use `--values <file>` to layer Helm overrides (for example, output from `opensandbox-bench build --write-values`).
+`env up` executes idempotent steps in fixed order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes` (opt-in `--prepare-nodes`), `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `otel-wiring`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. Use `--values <file>` to layer Helm overrides (for example, output from `opensandbox-bench build --write-values`), or `--only otel,otel-wiring` to deploy or refresh the OTel gateway and component wiring on an existing stack.
 
 ## 4. Running Benchmarks (`env`, `run`, `worker`)
 
@@ -78,7 +79,7 @@ Every command supports `--json` (logs always stay on `stderr`; `run --json` emit
 |---|---|
 | `0` | Success (all checks passed) |
 | `1` | Usage, input, or infrastructure error |
-| `2` | Verification failure (`preflight`, `env status`, suite failure, or leak audit) |
+| `2` | Verification failure (`preflight`, `env status`, `trace probe`, suite failure, or leak audit) |
 | `3` | Regression detected by `compare --fail-on-regression` |
 | `130` | Interrupted (`SIGINT`/`SIGTERM`) |
 
@@ -133,15 +134,37 @@ Inside a running Runner Pod (`kubectl -n <benchNamespace> exec <pod> -- /tmp/ope
 - `worker registry-gc --profile /tmp/bench-profile.yaml`: Runs `garbage-collect --delete-untagged` in the ephemeral registry in the profile's `benchNamespace`.
 - `worker leak-audit baseline --profile /tmp/bench-profile.yaml --output <file>` and `worker leak-audit check --profile /tmp/bench-profile.yaml --baseline <file> [--grace <dur>]`: Captures pre-run OOM/ublk/slot counters and diffs after one or more `--no-leak-audit` runs.
 
-## 5. Offline Analysis & Visualization (`plot`, `compare`, `trace`)
+## 5. Trace Collection, Offline Analysis & Visualization (`trace`, `plot`, `compare`)
+
+### Pulling & Probing Cluster Traces (`trace pull`, `trace probe`)
+
+Both subcommands connect directly through the Kubernetes API Server Service Proxy (`opensandbox-bench-obs/opensandbox-bench-jaeger:16686`, `opensandbox-system/opensandbox-server:80`, and `opensandbox-system/opensandbox-ingress-gateway:80`) with no manual `kubectl port-forward` or Runner Pod required. Pulled traces are written to `<output>/traces/<trace_id>.json` (compatible with offline `opensandbox-bench trace <dir>`) and optionally `<output>/jaeger-raw.json` (`--raw`).
+
+```bash
+# Run a lightweight E2E lifecycle trace probe (Create -> Get -> Endpoint -> Ingress /ping -> Egress policy -> RootfsOnly Snapshot -> Delete),
+# wait --flush-wait (default 7s) for OTLP batch export, and pull all probed trace IDs locally (add --full for Full Snapshot + Pause/Resume/Wake)
+./benchmark/tools/bin/opensandbox-bench trace probe \
+  --kubeconfig "$KUBECONFIG" \
+  --profile /tmp/bench-profile.yaml \
+  --output /tmp/probe-traces \
+  --raw --json
+
+# Pull recent traces from in-cluster Jaeger across all services (or filter by --service, --lookback, --limit, or --trace-id)
+./benchmark/tools/bin/opensandbox-bench trace pull \
+  --kubeconfig "$KUBECONFIG" \
+  --output /tmp/jaeger-traces \
+  --lookback 1h --limit 50 --raw --json
+```
+
+### Offline Analysis & Visualization
 
 All offline commands operate locally without cluster access and must produce deterministic output on identical inputs:
 
 ```bash
-# 1. Generate standalone interactive HTML report (for archiving)
+# 1. Preview a standalone interactive HTML report locally
 ./benchmark/tools/bin/opensandbox-bench plot \
   benchmark/reports/<tag>-<short-sha>/report.json \
-  --output benchmark/reports/<tag>-<short-sha>/plot.html
+  --output /tmp/report.html
 
 # 2. Local regression check against a previous baseline (exits 3 on regression)
 ./benchmark/tools/bin/opensandbox-bench compare \
@@ -158,8 +181,8 @@ All offline commands operate locally without cluster access and must produce det
   benchmark/reports/<candidate>/report.json \
   --output /tmp/compare.html
 
-# 3. Inspect sampled OTel trace waterfalls from a run bundle
-./benchmark/tools/bin/opensandbox-bench trace /tmp/run-schedule-burst --top-slow 5
+# 3. Inspect OTel trace waterfalls from a run bundle or a `trace pull` / `trace probe` output directory
+./benchmark/tools/bin/opensandbox-bench trace /tmp/probe-traces --top-slow 5
 ./benchmark/tools/bin/opensandbox-bench trace /tmp/run-schedule-burst --trace-id <trace_id>
 ```
 
@@ -169,8 +192,8 @@ Create a directory named `benchmark/reports/<tag>-<short-sha>/` (for example `be
 
 - `report.json`: Full `schema_version: 2` JSON bundle stamped with exact `OpenSandbox` and `fast-sandbox` commit SHAs and tags.
 - `summary.md`: Standalone executive report authored to the repository's publication rules.
-- `plot.html`: Standalone interactive HTML report generated by `opensandbox-bench plot` with an Apache 2.0 license header at the top of the file.
-- **Do NOT archive `compare*.html`** (comparison HTML files are local-only).
+
+Link the summary to `https://open-sandbox.ai/benchmarks/<tag>-<short-sha>/`. The docs workflow generates that page from the archived JSON. Keep locally rendered reports and comparisons out of the archive.
 
 ### `summary.md` Style & Publication Rules
 

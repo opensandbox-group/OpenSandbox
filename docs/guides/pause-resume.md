@@ -469,6 +469,8 @@ curl http://localhost:8080/v1/sandboxes/{sandbox_id}
 
 ## SandboxSnapshot Reference
 
+When restoring with the Python, JavaScript/TypeScript, Go, or Kotlin SDK, omit the entrypoint to let the backend apply its snapshot restore semantics. These SDKs send an explicitly supplied command. Whether it runs depends on the backend and snapshot mode.
+
 ### Spec fields
 
 | Field | Type | Description |

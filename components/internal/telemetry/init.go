@@ -90,6 +90,10 @@ type Config struct {
 	// exporter connections (e.g. setting SO_MARK in egress forward mode so
 	// sidecar telemetry bypasses sandbox capture while staying endpoint-scoped).
 	DialControl func(network, address string, c syscall.RawConn) error
+	// DialContext overrides only the metrics exporter endpoint/DNS dialer.
+	// The caller owns its socket controls. Traces retain their existing
+	// transport; DialControl still governs fallback probes and default dials.
+	DialContext func(context.Context, string, string) (net.Conn, error)
 }
 
 const (
@@ -150,7 +154,7 @@ func Init(ctx context.Context, cfg Config) (shutdown func(context.Context) error
 	}
 
 	if enabled, fallbackHost, fallbackPort := resolveMetricsTarget(ctx, cfg); enabled {
-		mexp, err := newMetricsExporter(ctx, fallbackHost, fallbackPort, cfg.DialControl)
+		mexp, err := newMetricsExporter(ctx, fallbackHost, fallbackPort, cfg.DialControl, cfg.DialContext)
 		if err != nil {
 			if traceShutdown != nil {
 				_ = traceShutdown(ctx)
@@ -267,7 +271,12 @@ func MetricsDisabled() bool {
 }
 
 // newMetricsExporter keeps protocol selection separate from provider ownership.
-func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, dialControl func(network, address string, c syscall.RawConn) error) (sdkmetric.Exporter, error) {
+func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, dialControl func(network, address string, c syscall.RawConn) error, custom ...func(context.Context, string, string) (net.Conn, error)) (sdkmetric.Exporter, error) {
+	var dialContext func(context.Context, string, string) (net.Conn, error)
+	if len(custom) > 0 {
+		dialContext = custom[0]
+	}
+
 	protocol := otlpMetricsProtocol()
 	if protocol == otlpGRPCProtocol {
 		var opts []otlpmetricgrpc.Option
@@ -277,7 +286,16 @@ func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, 
 			if parsed, err := url.Parse(endpoint); err == nil {
 				if parsed.Host != "" {
 					// A hostname such as dns:4317 can otherwise look like a resolver scheme.
-					target := url.URL{Scheme: "dns", Path: "/" + parsed.Host}
+					scheme := "dns"
+					authority := parsed.Host
+					if dialContext != nil {
+						scheme = "passthrough"
+						// Passthrough does not supply the DNS resolver's default port.
+						if parsed.Port() == "" {
+							authority = net.JoinHostPort(parsed.Hostname(), "443")
+						}
+					}
+					target := url.URL{Scheme: scheme, Path: "/" + authority}
 					opts = append(opts, otlpmetricgrpc.WithEndpoint(target.String()))
 				}
 				if parsed.Scheme == "http" {
@@ -286,16 +304,25 @@ func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, 
 				}
 			}
 		} else if fallbackHost != "" {
-			opts = append(opts, otlpmetricgrpc.WithEndpoint(grpcFallbackEndpoint(fallbackHost, fallbackPort)), otlpmetricgrpc.WithInsecure(), otlpmetricgrpc.WithTLSCredentials(nil))
+			endpoint := grpcFallbackEndpoint(fallbackHost, fallbackPort)
+			if dialContext != nil {
+				endpoint = (&url.URL{Scheme: "passthrough", Path: "/" + net.JoinHostPort(fallbackHost, fallbackPort)}).String()
+			}
+			opts = append(opts, otlpmetricgrpc.WithEndpoint(endpoint), otlpmetricgrpc.WithInsecure(), otlpmetricgrpc.WithTLSCredentials(nil))
 		}
-		if dialControl != nil {
+		if dialControl != nil || dialContext != nil {
 			dialer := &net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 				Control:   dialControl,
 			}
+			dial := dialer.DialContext
+			if dialContext != nil {
+				dial = dialContext
+				opts = append(opts, otlpmetricgrpc.WithDialOption(grpc.WithNoProxy()))
+			}
 			opts = append(opts, otlpmetricgrpc.WithDialOption(grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-				return dialer.DialContext(ctx, "tcp", addr)
+				return dial(ctx, "tcp", addr)
 			})))
 		}
 		if strings.TrimSpace(os.Getenv(envTemporality)) == "" {
@@ -307,8 +334,8 @@ func newMetricsExporter(ctx context.Context, fallbackHost, fallbackPort string, 
 		slog.Warn("telemetry: unsupported OTLP metrics protocol; using http/protobuf", "protocol", protocol)
 	}
 	opts := metricsClientOptions(fallbackHost, fallbackPort)
-	if dialControl != nil {
-		httpClient, err := controlledOTLPHTTPClient(dialControl)
+	if dialControl != nil || dialContext != nil {
+		httpClient, err := controlledOTLPHTTPClient(dialControl, dialContext)
 		if err != nil {
 			return nil, err
 		}
@@ -338,26 +365,32 @@ type otlpHTTPClientEnv struct {
 	timeoutEnv    string
 }
 
-func controlledOTLPHTTPClient(dialControl func(network, address string, c syscall.RawConn) error) (*http.Client, error) {
+func controlledOTLPHTTPClient(dialControl func(network, address string, c syscall.RawConn) error, custom ...func(context.Context, string, string) (net.Conn, error)) (*http.Client, error) {
 	return controlledOTLPHTTPClientForSignal(dialControl, otlpHTTPClientEnv{
 		endpoint:      otlpEndpointFromEnv(),
 		certEnv:       envOTLPMetricsCertificate,
 		clientCertEnv: envOTLPMetricsClientCert,
 		clientKeyEnv:  envOTLPMetricsClientKey,
 		timeoutEnv:    envOTLPMetricsTimeout,
-	})
+	}, custom...)
 }
 
 // controlledOTLPHTTPClientForSignal builds an HTTP client with a custom
 // net.Dialer.Control while preserving standard OTLP TLS certificate and timeout
 // env vars (which WithHTTPClient otherwise supersedes).
-func controlledOTLPHTTPClientForSignal(dialControl func(network, address string, c syscall.RawConn) error, env otlpHTTPClientEnv) (*http.Client, error) {
+func controlledOTLPHTTPClientForSignal(dialControl func(network, address string, c syscall.RawConn) error, env otlpHTTPClientEnv, custom ...func(context.Context, string, string) (net.Conn, error)) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = (&net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control:   dialControl,
 	}).DialContext
+	if len(custom) > 0 && custom[0] != nil {
+		tr.DialContext = custom[0]
+		tr.DialTLS = nil
+		tr.DialTLSContext = nil
+		tr.Proxy = nil
+	}
 
 	if env.endpoint != "" {
 		if parsed, err := url.Parse(env.endpoint); err == nil && strings.EqualFold(parsed.Scheme, "https") {
@@ -395,7 +428,11 @@ func controlledOTLPHTTPClientForSignal(dialControl func(network, address string,
 			timeout = time.Duration(ms) * time.Millisecond
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}, nil
+	client := &http.Client{Transport: tr, Timeout: timeout}
+	if len(custom) > 0 && custom[0] != nil {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return client, nil
 }
 
 func otlpClientCertPairForSignal(certEnv, keyEnv string) (certPath, keyPath string) {
@@ -420,6 +457,25 @@ func metricsClientOptions(fallbackHost, fallbackPort string) []otlpmetrichttp.Op
 
 func otlpEndpointFromEnv() string {
 	return firstEndpoint(os.Getenv(envOTLPMetricsEndpoint), os.Getenv(envOTLPEndpoint))
+}
+
+// MetricsDialEndpoint retains the exporter's transport hostname, including its
+// DNS root or IPv6 zone. The ordinary sidecar only uses node IP fallback.
+func MetricsDialEndpoint() string {
+	if raw := otlpEndpointFromEnv(); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			return ""
+		}
+		if u.Port() == "" && otlpMetricsProtocol() == otlpGRPCProtocol {
+			u.Host = net.JoinHostPort(u.Hostname(), "443")
+		}
+		return u.String()
+	}
+	if host, port, ok := OTLPEndpointNodeFallbackHostPort(); ok {
+		return (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, port)}).String()
+	}
+	return ""
 }
 
 func resolveNodeIP() (string, bool) {

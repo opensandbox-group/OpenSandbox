@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -355,6 +356,33 @@ func TestExportRootCARejectsPrivateKeyInPublicSource(t *testing.T) {
 	require.ErrorContains(t, err, "only public certificates")
 	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestExportRootCAFallsBackOnlyForMissingSource(t *testing.T) {
+	confDir, home, exportDir := t.TempDir(), t.TempDir(), t.TempDir()
+	homeDir := filepath.Join(home, ".mitmproxy")
+	cert := generateTestCA(t, "home-fallback").certPEM
+	require.NoError(t, os.Mkdir(homeDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(homeDir, mitmCACertName), cert, 0600))
+
+	optionalDir := filepath.Join(confDir, ".mitmproxy")
+	require.NoError(t, os.WriteFile(optionalDir, nil, 0600))
+	err := exportRootCA(confDir, home, exportDir, func([]byte) error {
+		t.Fatal("a non-directory source component must not fall back to the valid home CA")
+		return nil
+	})
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+	_, err = os.Lstat(filepath.Join(exportDir, mitmCACertName))
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	require.NoError(t, os.Remove(optionalDir))
+	var installed []byte
+	require.NoError(t, exportRootCA(confDir, home, exportDir, func(snapshot []byte) error {
+		installed = snapshot
+		return nil
+	}))
+	require.Equal(t, cert, installed)
+	require.Equal(t, cert, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)))
 }
 
 func TestExportRootCATrustFailureLeavesCAInvisible(t *testing.T) {

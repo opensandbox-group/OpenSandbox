@@ -47,6 +47,7 @@ const (
 )
 
 type Proxy struct {
+	quarantined             atomic.Bool
 	policyMu                sync.RWMutex
 	userPolicy              *policy.NetworkPolicy
 	effectivePolicy         *policy.NetworkPolicy
@@ -238,7 +239,16 @@ func (p *Proxy) Shutdown() error {
 	return outErr
 }
 
+func (p *Proxy) SetQuarantined(active bool) { p.quarantined.Store(active) }
+
 func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
+	if p.quarantined.Load() {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeRefused)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageDeny)
+		return
+	}
+
 	if len(r.Question) == 0 {
 		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
 		return

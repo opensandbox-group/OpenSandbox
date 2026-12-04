@@ -1,6 +1,6 @@
 # OpenSandbox `release-1.3.0-rc.4` ACK OverlayBD Benchmark Baseline
 
-This directory archives the full 7-suite benchmark baseline executed on 2026-11-28 against pure `release-1.3.0-rc.4` (`opensandbox` commit `8d26739750e7f14b3da1c6af17703165e0166881`) on a two-node ACK bare-metal cluster using the Firecracker + OverlayBD runtime: the initial 6 suites were collected with harness commit `cef9ae3bc`, and `rootfs-only-restore` was collected with `main` harness commit `4cecd124a` (post-#3183) and merged into the same report. Companion artifacts: [`report.json`](./report.json) (standard `schema_version: 2`, verified across all 7 suites with `opensandbox-bench compare`) and [`plot.html`](./plot.html).
+This directory archives the full 7-suite benchmark baseline executed on 2026-11-28 against pure `release-1.3.0-rc.4` (`opensandbox` commit `8d26739750e7f14b3da1c6af17703165e0166881`) on a two-node ACK bare-metal cluster using the Firecracker + OverlayBD runtime: the initial 6 suites were collected with harness commit `cef9ae3bc`, and `rootfs-only-restore` was collected with `main` harness commit `4cecd124a` (post-#3183) and merged into the same report. View the [interactive charts](https://open-sandbox.ai/benchmarks/release-1.3.0-rc.4-8d26739/) or inspect [`report.json`](./report.json) (standard `schema_version: 2`, verified across all 7 suites with `opensandbox-bench compare`).
 
 ## Methodology & Caveats Card
 

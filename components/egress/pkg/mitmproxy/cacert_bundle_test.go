@@ -16,6 +16,7 @@ package mitmproxy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/pem"
 	"os"
 	"path/filepath"
@@ -68,5 +69,52 @@ func TestExportRootCAEmitsCanonicalDERBundle(t *testing.T) {
 		}))
 		require.Equal(t, canonical, readCAFixture(t, filepath.Join(exportDir, mitmCACertName)), "export the full validated chain in its original order")
 		require.Equal(t, canonical, installed)
+	}
+}
+
+func TestExportRootCABundleSizeLimits(t *testing.T) {
+	const LIMIT = 64 << 10 // The documented bound on both input and canonical output.
+	cert := generateTestCA(t, "size-limit").certPEM
+	atLimit := append(bytes.Repeat([]byte(" "), LIMIT-len(cert)), cert...)
+
+	// Unwrapped base64 fits more certificates on disk than canonical PEM can publish.
+	parsed, err := parseCertificatePEM(cert)
+	require.NoError(t, err)
+	compact := []byte("-----BEGIN CERTIFICATE-----\n" + base64.StdEncoding.EncodeToString(parsed.Raw) + "\n-----END CERTIFICATE-----\n")
+	expandsOverLimit := bytes.Repeat(compact, LIMIT/len(cert)+1)
+	require.LessOrEqual(t, len(expandsOverLimit), LIMIT)
+
+	for _, tc := range []struct {
+		name    string
+		input   []byte
+		wantErr string
+	}{
+		{"input-at-limit", atLimit, ""},
+		{"input-over-limit", append(atLimit, '\n'), "certificate size is invalid"},
+		{"canonical-over-limit", expandsOverLimit, "canonical public CA bundle exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confDir, exportDir := t.TempDir(), t.TempDir()
+			dst := filepath.Join(exportDir, mitmCACertName)
+			previous := []byte("previous public export")
+			require.NoError(t, os.WriteFile(dst, previous, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), tc.input, 0600))
+			var installed []byte
+			err := exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+				if tc.wantErr != "" {
+					t.Fatal("oversized bundle reached trust installation")
+				}
+				installed = snapshot
+				return nil
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Equal(t, previous, readCAFixture(t, dst))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, cert, installed)
+			require.Equal(t, cert, readCAFixture(t, dst))
+		})
 	}
 }

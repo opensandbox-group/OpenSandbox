@@ -129,6 +129,17 @@ jobs:
             TestDropTelemetryRulesetKernel \
             TestDropTelemetrySidecarDataPlaneKernel \
             TestDropTelemetryBindCloseKernel
+          bash scripts/ci-nft-go-test.sh . \
+            TestScanDetectionKernelPrivateNS \
+            TestScanDetectPolicyKernelPrivateNS \
+            TestScanForwardMainKernelPrivateNS
+
+      - name: Run privileged scan containment regressions
+        working-directory: components/egress
+        run: |
+          bash scripts/ci-nft-go-test.sh ./pkg/containment \
+            TestContainmentKernelPrivateNS \
+            TestContainmentIPv6KernelPrivateNS
 
       - name: Run privileged quarantine packet regressions
         working-directory: components/egress

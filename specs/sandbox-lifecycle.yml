@@ -149,6 +149,8 @@ paths:
         → relay PUT carrying the read revision) — a concurrent writer wins
         and the stale merge is a 409. Other backends proxy the sandbox-side
         egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -179,6 +181,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -194,6 +204,8 @@ paths:
         entries. Matching is by exact target string; unknown targets are
         silently ignored (idempotent). The current defaultAction is
         preserved. Other backends proxy the sandbox-side egress service.
+      parameters:
+        - $ref: '#/components/parameters/DropEstablished'
       requestBody:
         required: true
         content:
@@ -224,6 +236,14 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '501':
+          description: |
+            `dropEstablished=true` was requested but the egress sidecar cannot
+            honor it. The policy was not changed.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: FastPath or policy state is temporarily unavailable.
           content:
@@ -622,8 +642,8 @@ paths:
         - name: metadata
           in: query
           description: |
-            Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-            Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+            Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+            Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
           schema:
             type: string
           style: form
@@ -640,6 +660,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -891,6 +912,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -1314,7 +1336,7 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
-            OpenSandboxOrigin:
+            OPEN-SANDBOX-ORIGIN:
               $ref: '#/components/headers/SandboxOrigin'
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -1400,6 +1422,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -1476,6 +1499,22 @@ components:
         1. HTTP Header: OPEN-SANDBOX-API-KEY: your-api-key
         2. Environment variable: OPEN_SANDBOX_API_KEY (for SDK clients)
   parameters:
+    DropEstablished:
+      name: dropEstablished
+      in: query
+      required: false
+      description: |
+        When true, established and related flows to destinations that this
+        change removes from the policy are dropped instead of being allowed to
+        continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+        /policy` endpoint and supported only by `dns+nft` enforcement; see
+        `egress-api.yaml` for teardown semantics. Configurations that cannot
+        honor it return `501` without changing the policy: `dns`-only
+        enforcement, the experimental revision runtime, and an upstream proxy
+        combined with transparent MITM. Fsb sandboxes do not support it and
+        ignore the parameter. Omitted means `false`.
+      schema:
+        type: boolean
     SandboxId:
       name: sandboxId
       in: path
@@ -2488,6 +2527,7 @@ components:
             - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
             **Well-known keys**:
+            - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
             - `access.renew.extend.seconds` (**deprecated**): Decimal integer
               string from **300** to **86400** (5 minutes to 24 hours
               inclusive). Opts the sandbox into OSEP-0009 renew-on-access and
@@ -2645,6 +2685,13 @@ components:
           description: Optional context returned by the sidecar.
         policy:
           $ref: '#/components/schemas/NetworkPolicy'
+        droppedEstablished:
+          type: integer
+          minimum: 0
+          description: |
+            Present when the request set `dropEstablished=true` on a sidecar
+            backend. Best-effort count of TCP conntrack flows whose original
+            destination the new policy no longer allows.
       additionalProperties: false
     NetworkPolicy:
       type: object
@@ -2864,7 +2911,7 @@ components:
       additionalProperties: false
     CredentialAuthMetadata:
       type: object
-      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form.
+      description: Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form.
       properties:
         type:
           type: string
@@ -2872,6 +2919,10 @@ components:
           type: string
         credential:
           type: string
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Configured digest mode for typeless exchange auth.
       additionalProperties: false
     Credential:
       type: object
@@ -2970,7 +3021,7 @@ components:
         - `apiKey`: `type: apiKey` plus `name` and `credential`.
         - `customHeaders`: `type: customHeaders` plus `headers`.
         - `passthrough`: `type: passthrough`, no credential reference.
-        - typeless exchange: `type` omitted with only `credential` set. The
+        - typeless exchange: `type` omitted with `credential` set. The
           referenced credential must be exchange-sourced; egress resolves the
           header set per request from the credential's endpoint.
 
@@ -3002,6 +3053,10 @@ components:
           items:
             $ref: '#/components/schemas/CustomHeaderEntry'
           description: Static header set. Required for `customHeaders`; must be absent otherwise.
+        bodyDigest:
+          type: string
+          enum: [sha256]
+          description: Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
         substitutions:
           type: array
           items:
