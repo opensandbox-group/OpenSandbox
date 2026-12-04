@@ -85,6 +85,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
+	if dropAuditActive(dropRuntime) {
+		reg.EnableSourceIPAuditIndex()
+	}
 	nftOptions := fastSandboxNftOptions(upstreamSpec)
 	nftOptions.DropTelemetry = dropRuntime
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)

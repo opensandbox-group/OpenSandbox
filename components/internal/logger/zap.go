@@ -15,6 +15,7 @@
 package logger
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -26,6 +27,9 @@ import (
 )
 
 const envLogOutput = "OPENSANDBOX_LOG_OUTPUT"
+
+// defaultClock lets package tests drive zap's sampler deterministically.
+var defaultClock zapcore.Clock = zapcore.DefaultClock
 
 const (
 	// DefaultRotateMaxSize is the default max size in megabytes before rotation.
@@ -132,14 +136,16 @@ func newWithRotate(cfg Config, extra ...zapcore.Core) (Logger, error) {
 
 	atom := zap.NewAtomicLevelAt(parseLevel(cfg.Level))
 
-	var cores []zapcore.Core
+	outSinks := make([]zapcore.WriteSyncer, 0, len(cfg.OutputPaths))
 	for _, path := range cfg.OutputPaths {
-		cores = append(cores, zapcore.NewCore(encoder, writers[path], atom))
+		outSinks = append(outSinks, writers[path])
 	}
-
-	core := teeCores(cores)
+	leaf := &leafCore{LevelEnabler: atom, enc: encoder, outs: outSinks}
+	var inner hookableCore = leaf
 	if len(extra) > 0 {
-		core = zapcore.NewTee(append([]zapcore.Core{core}, extra...)...)
+		cores := make(routeCore, 1, 1+len(extra))
+		cores[0] = leaf
+		inner = append(cores, extra...)
 	}
 
 	// Wire error output paths into zap's internal error sink (encoder/sync
@@ -148,12 +154,12 @@ func newWithRotate(cfg Config, extra ...zapcore.Core) (Logger, error) {
 	for _, path := range cfg.ErrorOutputPaths {
 		errSinks = append(errSinks, writers[path])
 	}
+	errSink := zapcore.NewMultiWriteSyncer(errSinks...)
 
-	base := zap.New(core,
-		zap.ErrorOutput(zapcore.NewMultiWriteSyncer(errSinks...)),
-		zap.WrapCore(func(c zapcore.Core) zapcore.Core {
-			return zapcore.NewSamplerWithOptions(c, time.Second, 100, 100)
-		}),
+	gate := zapcore.NewSamplerWithOptions(admitSentinelCore{}, time.Second, 100, 100)
+	base := zap.New(&sampledGateCore{hookableCore: inner, gate: gate},
+		zap.ErrorOutput(errSink),
+		zap.WithClock(defaultClock),
 	)
 	return &zapLogger{base: base, sugar: base.Sugar()}, nil
 }
@@ -190,21 +196,6 @@ func rotateWriter(path string, rc *RotateConfig) zapcore.WriteSyncer {
 	}
 }
 
-func teeCores(cores []zapcore.Core) zapcore.Core {
-	switch len(cores) {
-	case 0:
-		return zapcore.NewCore(
-			zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
-			zapcore.AddSync(os.Stdout),
-			zap.NewAtomicLevelAt(zapcore.InfoLevel),
-		)
-	case 1:
-		return cores[0]
-	default:
-		return zapcore.NewTee(cores...)
-	}
-}
-
 // AsZapSugared returns the underlying zap SugaredLogger when available.
 func AsZapSugared(l Logger) (*zap.SugaredLogger, bool) {
 	zl, ok := l.(*zapLogger)
@@ -212,6 +203,199 @@ func AsZapSugared(l Logger) (*zap.SugaredLogger, bool) {
 		return nil, false
 	}
 	return zl.sugar, true
+}
+
+// InfoEnabled reports whether info-level entries are enabled on l.
+// Non-zap loggers return true so callers preserve emission on custom doubles.
+func InfoEnabled(l Logger) bool {
+	zl, ok := l.(*zapLogger)
+	if !ok || zl == nil || zl.base == nil {
+		return true
+	}
+	return zl.base.Core().Enabled(zapcore.InfoLevel)
+}
+
+// Unsampled returns a Logger sharing the same underlying output writers and
+// eagerly encoded context without zap's per-second message sampler. When
+// onWriteError is non-nil, write errors on the built-in output writers invoke
+// onWriteError while extra cores retain their exact zapcore.Core.Check and
+// Write semantics. Repeated calls replace rather than stack onWriteError.
+// Non-zap loggers are returned unchanged.
+func Unsampled(l Logger, onWriteError func(error)) Logger {
+	zl, ok := l.(*zapLogger)
+	if !ok || zl == nil || zl.base == nil {
+		return l
+	}
+	var hc hookableCore
+	switch v := zl.base.Core().(type) {
+	case *sampledGateCore:
+		hc = v.hookableCore
+	case hookableCore:
+		hc = v
+	default:
+		return l
+	}
+	u := zl.base.WithOptions(zap.WrapCore(func(zapcore.Core) zapcore.Core {
+		return hc.withWriteErrorHook(onWriteError)
+	}))
+	return &zapLogger{base: u, sugar: u.Sugar()}
+}
+
+type hookableCore interface {
+	zapcore.Core
+	Level() zapcore.Level
+	withFields(fields []zapcore.Field) hookableCore
+	withWriteErrorHook(fn func(error)) hookableCore
+}
+
+var admittedEntrySentinel = &zapcore.CheckedEntry{}
+
+// admitSentinelCore lets zapcore.NewSamplerWithOptions act as a zero-allocation
+// admission gate without mutating or retaining CheckedEntry values.
+type admitSentinelCore struct{}
+
+func (admitSentinelCore) Enabled(zapcore.Level) bool                 { return true }
+func (admitSentinelCore) With([]zapcore.Field) zapcore.Core          { return admitSentinelCore{} }
+func (admitSentinelCore) Write(zapcore.Entry, []zapcore.Field) error { return nil }
+func (admitSentinelCore) Sync() error                                { return nil }
+func (admitSentinelCore) Check(zapcore.Entry, *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return admittedEntrySentinel
+}
+
+type sampledGateCore struct {
+	hookableCore
+	gate zapcore.Core
+}
+
+func (c *sampledGateCore) With(fields []zapcore.Field) zapcore.Core {
+	return &sampledGateCore{hookableCore: c.hookableCore.withFields(fields), gate: c.gate}
+}
+func (c *sampledGateCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if !c.hookableCore.Enabled(ent.Level) || c.gate.Check(ent, nil) == nil {
+		return ce
+	}
+	return c.hookableCore.Check(ent, ce)
+}
+
+type routeCore []zapcore.Core
+
+func (c routeCore) Enabled(lvl zapcore.Level) bool {
+	for _, core := range c {
+		if core.Enabled(lvl) {
+			return true
+		}
+	}
+	return false
+}
+func (c routeCore) Level() zapcore.Level {
+	minLvl := zapcore.InvalidLevel
+	for _, core := range c {
+		if lvl := zapcore.LevelOf(core); lvl < minLvl {
+			minLvl = lvl
+		}
+	}
+	return minLvl
+}
+func (c routeCore) With(fields []zapcore.Field) zapcore.Core { return c.withFields(fields) }
+func (c routeCore) withFields(fields []zapcore.Field) hookableCore {
+	clone := make(routeCore, len(c))
+	for i, core := range c {
+		clone[i] = core.With(fields)
+	}
+	return clone
+}
+func (c routeCore) withWriteErrorHook(fn func(error)) hookableCore {
+	clone := make(routeCore, len(c))
+	clone[0] = c[0].(*leafCore).withWriteErrorHook(fn)
+	copy(clone[1:], c[1:])
+	return clone
+}
+func (c routeCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	for _, core := range c {
+		ce = core.Check(ent, ce)
+	}
+	return ce
+}
+func joinErr(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return errors.Join(a, b)
+}
+
+func (c routeCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	var err error
+	for _, core := range c {
+		err = joinErr(err, core.Write(ent, fields))
+	}
+	return err
+}
+func (c routeCore) Sync() error {
+	var err error
+	for _, core := range c {
+		err = joinErr(err, core.Sync())
+	}
+	return err
+}
+
+type leafCore struct {
+	zapcore.LevelEnabler
+	enc          zapcore.Encoder
+	outs         []zapcore.WriteSyncer
+	onWriteError func(error)
+}
+
+func (c *leafCore) Level() zapcore.Level                     { return zapcore.LevelOf(c.LevelEnabler) }
+func (c *leafCore) With(fields []zapcore.Field) zapcore.Core { return c.withFields(fields) }
+func (c *leafCore) withFields(fields []zapcore.Field) hookableCore {
+	clone := &leafCore{LevelEnabler: c.LevelEnabler, enc: c.enc.Clone(), outs: c.outs, onWriteError: c.onWriteError}
+	for i := range fields {
+		fields[i].AddTo(clone.enc)
+	}
+	return clone
+}
+func (c *leafCore) withWriteErrorHook(fn func(error)) hookableCore {
+	return &leafCore{LevelEnabler: c.LevelEnabler, enc: c.enc.Clone(), outs: c.outs, onWriteError: fn}
+}
+func (c *leafCore) Sync() error {
+	var err error
+	for _, out := range c.outs {
+		err = joinErr(err, out.Sync())
+	}
+	return err
+}
+func (c *leafCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.Enabled(ent.Level) {
+		return ce.AddCore(ent, c)
+	}
+	return ce
+}
+
+func (c *leafCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	buf, err := c.enc.EncodeEntry(ent, fields)
+	if err != nil {
+		if c.onWriteError != nil {
+			c.onWriteError(err)
+		}
+		return err
+	}
+	b := buf.Bytes()
+	for _, out := range c.outs {
+		if _, werr := out.Write(b); werr != nil {
+			if c.onWriteError != nil {
+				c.onWriteError(werr)
+			}
+			err = joinErr(err, werr)
+		}
+	}
+	buf.Free()
+	if ent.Level > zapcore.ErrorLevel {
+		_ = c.Sync()
+	}
+	return err
 }
 
 type zapLogger struct {
@@ -276,7 +460,8 @@ func applyEnvOutputs(cfg Config) Config {
 	if len(cfg.OutputPaths) == 0 {
 		if envVal != "" {
 			cfg.OutputPaths = splitAndTrim(envVal)
-		} else {
+		}
+		if len(cfg.OutputPaths) == 0 {
 			cfg.OutputPaths = []string{"stdout"}
 		}
 	}

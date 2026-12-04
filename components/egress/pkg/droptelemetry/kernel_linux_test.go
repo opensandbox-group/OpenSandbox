@@ -157,6 +157,7 @@ collect:
 		case p := <-samples:
 			seen[string(p.Reason)+":"+p.Proto]++
 			require.True(t, p.SrcIP.IsLoopback())
+			require.NotZero(t, p.SrcPort)
 		case <-deadline.C:
 			break collect
 		}
