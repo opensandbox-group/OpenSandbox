@@ -93,6 +93,8 @@ func (f *forbiddenTaskScheduler) StopTask() []taskscheduler.Task {
 	return nil
 }
 
+func (_ *forbiddenTaskScheduler) SetPodReplacement(_ *taskscheduler.PodReplacement) {}
+
 func (f *forbiddenTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	f.t.Fatalf("task scheduler should not add tasks while sandbox is paused")
 	return nil
@@ -103,6 +105,7 @@ type fakeSchedulerTask struct {
 	state    taskscheduler.TaskState
 	podName  string
 	released bool
+	awaiting bool
 }
 
 func (f fakeSchedulerTask) GetName() string {
@@ -119,6 +122,10 @@ func (f fakeSchedulerTask) GetPodName() string {
 
 func (f fakeSchedulerTask) IsResourceReleased() bool {
 	return f.released
+}
+
+func (f fakeSchedulerTask) IsAwaitingPod() bool {
+	return f.awaiting
 }
 
 func (f fakeSchedulerTask) GetTerminatedMessage() string {
@@ -149,6 +156,8 @@ func (r *recordingTaskScheduler) StopTask() []taskscheduler.Task {
 	r.stopCalls++
 	return r.tasks
 }
+
+func (_ *recordingTaskScheduler) SetPodReplacement(_ *taskscheduler.PodReplacement) {}
 
 func (r *recordingTaskScheduler) AddTasks(_ []*taskexecutor.Task) error {
 	return nil

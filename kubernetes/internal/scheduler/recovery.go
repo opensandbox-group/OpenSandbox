@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
 )
@@ -41,6 +42,11 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 		pod := sch.allPods[i]
 		if !hasTaskEndpoint(pod) {
 			continue
+		}
+		if sch.replacement != nil {
+			if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != sch.replacement.PoolUID {
+				continue
+			}
 		}
 		ips = append(ips, pod.Status.PodIP)
 		pods = append(pods, pod)
@@ -69,6 +75,9 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 			continue
 		}
 		if tNode := sch.taskNodeByNameIndex[task.Name]; tNode != nil {
+			if sch.replacement != nil && sch.replacement.PinnedPods[task.Name] != pod.Name {
+				continue
+			}
 			recoverOneTaskNode(tNode, task, pod, sch.logger)
 		} else {
 		}

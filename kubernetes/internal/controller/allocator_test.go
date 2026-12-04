@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/golang/mock/gomock"
@@ -316,7 +317,8 @@ func TestGetPoolAllocation_Empty(t *testing.T) {
 func newTestSyncer(sandbox *sandboxv1alpha1.BatchSandbox) (*annoAllocationSyncer, *sandboxv1alpha1.BatchSandbox) {
 	scheme := runtime.NewScheme()
 	_ = sandboxv1alpha1.AddToScheme(scheme)
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox).Build()
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: sandbox.Spec.PoolRef, Namespace: sandbox.Namespace, UID: types.UID("pool-uid")}}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, pool).Build()
 	return &annoAllocationSyncer{client: fakeClient, apiReader: fakeClient}, sandbox
 }
 

@@ -45,6 +45,16 @@ type RecycleStrategy struct {
 	Type RecycleType `json:"type,omitempty"`
 }
 
+// AllocatedPodReplacementPolicy defines what happens when an allocated pool Pod is deleted.
+type AllocatedPodReplacementPolicy string
+
+const (
+	// AllocatedPodReplacementNever keeps the sandbox bound to the deleted Pod: its task fails.
+	AllocatedPodReplacementNever AllocatedPodReplacementPolicy = "Never"
+	// AllocatedPodReplacementRecreate recreates the Pod under the same name for the same sandbox.
+	AllocatedPodReplacementRecreate AllocatedPodReplacementPolicy = "Recreate"
+)
+
 // PoolSpec defines the desired state of Pool.
 type PoolSpec struct {
 	// Pod Template used to create pre-warmed nodes in the pool.
@@ -66,6 +76,16 @@ type PoolSpec struct {
 	// Restart strategy restarts the pod containers instead of deleting.
 	// +optional
 	RecycleStrategy *RecycleStrategy `json:"recycleStrategy,omitempty"`
+	// AllocatedPodReplacementPolicy controls what happens when an allocated Pod is deleted.
+	// Never (default) fails the sandbox task. Recreate recreates the Pod under its reserved
+	// name and re-dispatches the task, so volumes keyed by the Pod name reconnect.
+	// Recreate takes effect only with the Delete recycle strategy: Restart cannot
+	// recycle a replacement that never ran, and Restart or Noop would hand the
+	// Pod-name-keyed data to the next sandbox. Otherwise the Pool behaves as Never.
+	// +kubebuilder:validation:Enum=Never;Recreate
+	// +kubebuilder:default=Never
+	// +optional
+	AllocatedPodReplacementPolicy AllocatedPodReplacementPolicy `json:"allocatedPodReplacementPolicy,omitempty"`
 }
 
 type CapacitySpec struct {

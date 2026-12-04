@@ -1,0 +1,43 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{.ClaimName}}
+  namespace: {{.Namespace}}
+spec:
+  # The e2e Kind cluster has a single node, so a ReadWriteOnce claim is shared
+  # by every Pool Pod the way a ReadWriteMany claim would be on a real cluster.
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata:
+  name: {{.PoolName}}
+  namespace: {{.Namespace}}
+spec:
+  allocatedPodReplacementPolicy: Recreate
+  template:
+    spec:
+      containers:
+      - name: task-executor
+        image: {{.TaskExecutorImage}}
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        volumeMounts:
+        - name: data
+          mountPath: /data
+          subPathExpr: $(POD_NAME)
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: {{.ClaimName}}
+  capacitySpec:
+    bufferMax: 0
+    bufferMin: 0
+    poolMax: 4
+    poolMin: 2

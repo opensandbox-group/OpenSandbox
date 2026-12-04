@@ -44,6 +44,9 @@ const (
 	// list of kubelet admission rejection reasons; it replaces the built-in
 	// set when present.
 	featureConfigKeyPodRecoveryAdmissionReasons = "pod-recovery-admission-reasons"
+
+	featureConfigKeyPoolPodReplacementMaxAttempts = "pool-pod-replacement-max-attempts"
+	featureConfigKeyPoolPodReplacementTimeout     = "pool-pod-replacement-timeout"
 )
 
 var featureConfigLog = logf.Log.WithName("feature-config")

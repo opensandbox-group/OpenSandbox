@@ -91,7 +91,7 @@ func TestCreatePoolPodPreservesStaticPVC(t *testing.T) {
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(10),
 	}
-	require.NoError(t, r.createPoolPod(context.Background(), pool, "revision-1"))
+	require.NoError(t, r.createPoolPod(context.Background(), pool, "revision-1", ""))
 	require.NotNil(t, createdPod)
 	require.Len(t, createdPod.Spec.Volumes, 1)
 	require.NotNil(t, createdPod.Spec.Volumes[0].PersistentVolumeClaim)

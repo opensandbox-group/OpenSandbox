@@ -415,6 +415,7 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 			idlePods:       updateResult.IdlePods,
 			toDeletePods:   toDeletePods,
 			supplyCnt:      schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
+			replacePods:    schedResult.Replacements,
 		}
 
 		scalePending, err := r.scalePool(ctx, latestPool, args)
@@ -483,6 +484,7 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 	}
 
 	allocation.PoolRef = pool.Name
+	allocation.PoolUID = string(pool.UID)
 	allocation.Generation = sandbox.Generation
 	rawAllocation, err := json.Marshal(allocation)
 	if err != nil {
@@ -514,6 +516,9 @@ func parseLegacySandboxAllocation(sandbox *sandboxv1alpha1.BatchSandbox) (sandbo
 		return sandboxAllocation{}, false
 	}
 	if _, exists := payload["poolRef"]; exists {
+		return sandboxAllocation{}, false
+	}
+	if _, exists := payload["poolUID"]; exists {
 		return sandboxAllocation{}, false
 	}
 	if _, exists := payload["generation"]; exists {
@@ -1104,12 +1109,14 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	// A missed delete or recovery from sandbox annotations can leave old
 	// reservations under the same Pool name. Confirm ownership before pruning:
 	// terminating Pods of this generation can also be absent from the candidates.
-	var stale []string
+	var stale, missing []string
 	for name := range unlisted {
 		pod := &corev1.Pod{}
 		err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: name}, pod)
 		if errors.IsNotFound(err) {
-			continue // Preserve the existing handback semantics for missing Pods.
+			// Preserve the existing handback semantics for missing Pods.
+			missing = append(missing, name)
+			continue
 		}
 		if err != nil {
 			return nil, err
@@ -1122,11 +1129,16 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	if len(stale) > 0 {
 		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, stale)
 	}
+	if len(missing) > 0 && pool.Spec.AllocatedPodReplacementPolicy == sandboxv1alpha1.AllocatedPodReplacementRecreate && !recreatesAllocatedPods(pool) {
+		r.Recorder.Eventf(pool, corev1.EventTypeWarning, eventReasonPodReplacementDisabled,
+			"allocatedPodReplacementPolicy Recreate requires recycleStrategy.type Delete; deleted allocated pods are not recreated")
+	}
 	result := &scheduleResult{
 		LatestAllocation: latestAllocation,
 		IdlePods:         idlePods,
 		ToDelete:         toDeletePods,
 		SupplyCnt:        allocAction.PodSupplement,
+		Replacements:     replacementCandidates(pool, missing, latestAllocation, batchSandboxes),
 	}
 
 	log.Info("Schedule result", "pool", pool.Name, "toDeletePods", toDeletePods, "supplyCnt", allocAction.PodSupplement)
@@ -1158,6 +1170,7 @@ type scaleArgs struct {
 	supplyCnt      int32 // to create
 	idlePods       []string
 	toDeletePods   []string
+	replacePods    []string // deleted allocated pods to recreate first, under the same name; not in allocatedCnt
 }
 
 type scheduleResult struct {
@@ -1165,6 +1178,8 @@ type scheduleResult struct {
 	LatestAllocation map[string]string
 	// IdlePods contains pods that are not currently allocated to any sandbox.
 	IdlePods []string
+	// Replacements contains deleted allocated pods to recreate under the same name.
+	Replacements []string
 	// ToDelete contains pods that the recycle handler has decided to delete
 	// (e.g. direct deletion or restart failure fallback).
 	ToDelete []string
@@ -1237,10 +1252,24 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		"toDeletePods", len(toDeletePods), "idlePods", len(args.idlePods),
 		"finishedPods", len(finishedPods))
 
+	// A replacement restores a Pod a sandbox already holds, so it is created
+	// before the buffer, bounded only by PoolMax. It is not counted as allocated
+	// or schedulable: the buffer math stays as if the Pod had been handed back,
+	// so surplus idle Pods are still reaped.
+	replaceCnt := min(int32(len(args.replacePods)), maxNewPods)
+	for _, name := range args.replacePods[:replaceCnt] {
+		if err := r.createPoolPod(ctx, pool, args.updateRevision, name); err != nil {
+			log.Error(err, "Failed to recreate allocated pool pod", "name", name)
+			errs = append(errs, err)
+		}
+	}
+	maxNewPods -= replaceCnt
+
 	if desiredSchedulableCnt > schedulableCnt && maxNewPods > 0 {
 		createCnt := min(desiredSchedulableCnt-schedulableCnt, maxNewPods)
 		scaleMaxUnavailable := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		notReadyCnt := r.countNotReadyPods(schedulablePods)
+		// New replacements are not ready yet and spend the scale-up budget.
+		notReadyCnt := r.countNotReadyPods(schedulablePods) + replaceCnt
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
 		if createCnt > 0 {
@@ -1248,7 +1277,7 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 				"createCnt", createCnt, "scaleMaxUnavailable", scaleMaxUnavailable,
 				"notReadyCnt", notReadyCnt, "desiredSchedulableCnt", desiredSchedulableCnt, "limitedCreateCnt", limitedCreateCnt)
 			for range createCnt {
-				if err := r.createPoolPod(ctx, pool, args.updateRevision); err != nil {
+				if err := r.createPoolPod(ctx, pool, args.updateRevision, ""); err != nil {
 					log.Error(err, "Failed to create pool pod")
 					errs = append(errs, err)
 				}
@@ -1263,7 +1292,10 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// Idle pods above a lowered PoolMax are excess too: scale-up only stops
 	// creating them. Pods already planned for deletion count toward it.
 	planned := int32(len(plannedDeletions(podsByName(pods), toDeletePods)))
-	scaleIn = max(scaleIn, schedulableCnt-planned-pool.Spec.CapacitySpec.PoolMax)
+	// Replacements PoolMax deferred are owed slots too: idle Pods make room for
+	// them, or a full Pool never recreates them before the sandbox gives up.
+	deferredReplaceCnt := int32(len(args.replacePods)) - replaceCnt
+	scaleIn = max(scaleIn, schedulableCnt-planned-(pool.Spec.CapacitySpec.PoolMax-deferredReplaceCnt))
 	if scaleIn > 0 || len(toDeletePods) > 0 || len(finishedPods) > 0 {
 		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, toDeletePods, scaleIn)
 		// maxUnavailable throttles available capacity going away, and a finished pod
@@ -1527,27 +1559,54 @@ func (r *PoolReconciler) countNotReadyPods(pods []*corev1.Pod) int32 {
 	return count
 }
 
-func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision string) error {
+// createPoolPod creates a pool Pod. An empty name lets the apiserver
+// generate one; a set name recreates a deleted allocated Pod for its sandbox.
+func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision, name string) error {
 	log := logf.FromContext(ctx)
 	pod, err := utils.GetPodFromTemplate(pool.Spec.Template, pool, metav1.NewControllerRef(pool, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool")))
 	if err != nil {
 		return err
 	}
 	pod.Namespace = pool.Namespace
-	pod.Name = ""
-	pod.GenerateName = pool.Name + "-"
+	pod.Name = name
+	if name == "" {
+		pod.GenerateName = pool.Name + "-"
+	}
 	pod.Labels[labelPoolName] = pool.Name
 	pod.Labels[labelPoolRevision] = updateRevision
 	if err := ctrl.SetControllerReference(pool, pod, r.Scheme); err != nil {
 		return err
 	}
 	if err := r.Create(ctx, pod); err != nil {
+		if name != "" && errors.IsAlreadyExists(err) {
+			return r.confirmReplacementOwner(ctx, pool, name)
+		}
 		r.Recorder.Eventf(pool, corev1.EventTypeWarning, eventReasonFailedCreate, "Failed to create pool pod: %v", err)
 		return err
 	}
 	poolScaleExpectations.ExpectScale(controllerutils.GetControllerKey(pool), expectations.Create, pod.Name)
 	log.Info("Created pool pod", "pool", pool.Name, "pod", pod.Name, "revision", updateRevision)
+	if name != "" {
+		r.Recorder.Eventf(pool, corev1.EventTypeNormal, eventReasonPodReplaced, "Recreated deleted allocated pod: %v", pod.Name)
+		return nil
+	}
 	r.Recorder.Eventf(pool, corev1.EventTypeNormal, eventReasonSuccessfulCreate, "Created pool pod: %v", pod.Name)
+	return nil
+}
+
+// confirmReplacementOwner handles a replacement whose name already exists: the
+// informer cache can lag behind the apiserver.
+func (r *PoolReconciler) confirmReplacementOwner(ctx context.Context, pool *sandboxv1alpha1.Pool, name string) error {
+	if r.APIReader == nil {
+		return fmt.Errorf("uncached API reader is not configured")
+	}
+	existing := &corev1.Pod{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: name}, existing); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(existing, pool) {
+		r.Recorder.Eventf(pool, corev1.EventTypeWarning, eventReasonFailedCreate, "Cannot recreate allocated pod %s: the name is taken by a pod the pool does not own", name)
+	}
 	return nil
 }
 

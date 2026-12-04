@@ -1,4 +1,4 @@
-{{- if .Values.controller.podRecovery }}
+{{- if or .Values.controller.podRecovery .Values.controller.poolPodReplacement }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,13 +8,23 @@ metadata:
     {{- include "opensandbox.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller-manager
 data:
-  {{- with .Values.controller.podRecovery.stuckThreshold }}
+  {{- with .Values.controller.podRecovery }}
+  {{- with .stuckThreshold }}
   pod-recovery-stuck-threshold: {{ . | quote }}
   {{- end }}
-  {{- with .Values.controller.podRecovery.maxAttempts }}
+  {{- with .maxAttempts }}
   pod-recovery-max-attempts: {{ . | quote }}
   {{- end }}
-  {{- with .Values.controller.podRecovery.admissionReasons }}
+  {{- with .admissionReasons }}
   pod-recovery-admission-reasons: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .Values.controller.poolPodReplacement }}
+  {{- with .maxAttempts }}
+  pool-pod-replacement-max-attempts: {{ . | quote }}
+  {{- end }}
+  {{- with .timeout }}
+  pool-pod-replacement-timeout: {{ . | quote }}
+  {{- end }}
   {{- end }}
 {{- end }}

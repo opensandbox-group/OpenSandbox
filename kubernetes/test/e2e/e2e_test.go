@@ -5214,6 +5214,104 @@ spec:
 		})
 	})
 
+	Context("Pool Allocated Pod Replacement", Label("Pool"), func() {
+		It("should recreate deleted allocated pods under the same name and keep their pod-name data", func() {
+			const poolName = "test-pool-pod-replacement"
+			const claimName = "test-pool-pod-replacement-data"
+			const bsName = "test-bs-pod-replacement"
+			const testNamespace = "default"
+			const replicas = 2
+
+			defer func() {
+				cmd := exec.Command("kubectl", "delete", "batchsandbox", bsName, "-n", testNamespace, "--ignore-not-found")
+				_, _ = utils.Run(cmd)
+				cmd = exec.Command("kubectl", "delete", "pool", poolName, "-n", testNamespace, "--ignore-not-found")
+				_, _ = utils.Run(cmd)
+				cmd = exec.Command("kubectl", "delete", "pvc", claimName, "-n", testNamespace, "--ignore-not-found", "--wait=false")
+				_, _ = utils.Run(cmd)
+			}()
+
+			By("creating a Recreate Pool whose pods mount a shared claim at $(POD_NAME)")
+			applyTemplate("testdata/pool-with-pod-replacement.yaml", map[string]interface{}{
+				"PoolName":          poolName,
+				"ClaimName":         claimName,
+				"Namespace":         testNamespace,
+				"TaskExecutorImage": utils.TaskExecutorImage,
+			}, poolName+".yaml")
+			waitPoolStable(poolName, testNamespace, 3*time.Minute)
+
+			By("creating a pooled BatchSandbox with a long-running task")
+			applyTemplate("testdata/batchsandbox-pooled-running-task.yaml", map[string]interface{}{
+				"BatchSandboxName": bsName,
+				"Namespace":        testNamespace,
+				"Replicas":         replicas,
+				"PoolName":         poolName,
+			}, bsName+".yaml")
+			expectTaskCounts := func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "batchsandbox", bsName, "-n", testNamespace,
+					"-o", "jsonpath={.status.taskRunning}/{.status.taskFailed}")
+				out, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(out).To(Equal(fmt.Sprintf("%d/0", replicas)))
+			}
+			Eventually(expectTaskCounts, 3*time.Minute).Should(Succeed())
+			allocPods := getAllocatedPods(bsName, testNamespace, replicas)
+
+			podUID := func(name string) string {
+				cmd := exec.Command("kubectl", "get", "pod", name, "-n", testNamespace, "-o", "jsonpath={.metadata.uid}")
+				out, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+				return out
+			}
+			oldUIDs := map[string]string{}
+			By("writing a marker into each pod's own directory")
+			for _, pod := range allocPods {
+				oldUIDs[pod] = podUID(pod)
+				cmd := exec.Command("kubectl", "exec", pod, "-n", testNamespace, "-c", "task-executor", "--",
+					"/bin/sh", "-c", "echo data-of-"+pod+" > /data/marker")
+				_, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			By("deleting both allocated pods")
+			for _, pod := range allocPods {
+				cmd := exec.Command("kubectl", "delete", "pod", pod, "-n", testNamespace, "--wait=false")
+				_, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			By("verifying each pod comes back under its name with a new UID")
+			Eventually(func(g Gomega) {
+				for _, pod := range allocPods {
+					cmd := exec.Command("kubectl", "get", "pod", pod, "-n", testNamespace,
+						"-o", "jsonpath={.metadata.uid}/{.status.phase}")
+					out, err := utils.Run(cmd)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(out).NotTo(HavePrefix(oldUIDs[pod]+"/"), "pod %s is not recreated yet", pod)
+					g.Expect(out).To(HaveSuffix("/Running"))
+				}
+			}, 3*time.Minute).Should(Succeed())
+
+			By("verifying the tasks run again without failing or releasing the pods")
+			Eventually(expectTaskCounts, 3*time.Minute).Should(Succeed())
+			Expect(getAllocatedPods(bsName, testNamespace, replicas)).To(Equal(allocPods))
+			cmd := exec.Command("kubectl", "get", "batchsandbox", bsName, "-n", testNamespace,
+				"-o", "jsonpath={.metadata.annotations.sandbox\\.opensandbox\\.io/alloc-release}")
+			out, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(BeEmpty(), "no pod may be handed back")
+
+			By("verifying each replacement sees its own data")
+			for _, pod := range allocPods {
+				cmd := exec.Command("kubectl", "exec", pod, "-n", testNamespace, "-c", "task-executor", "--",
+					"cat", "/data/marker")
+				out, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(out).To(Equal("data-of-" + pod + "\n"))
+			}
+		})
+	})
+
 	Context("Pod Recovery", Label("Batch"), func() {
 		It("should replace pods stuck in image pull failures and respect the replacement budget", func() {
 			const batchSandboxName = "test-bs-pod-recovery"
