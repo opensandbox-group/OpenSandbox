@@ -75,6 +75,19 @@ func TestWarmJournalRequiresSealedContentBeforeMutationStart(t *testing.T) {
 	require.Error(t, validateWarmRecord(pure), "preparation-only journal claimed runtime mutations")
 }
 
+// The bound source node records where sealed artifacts were published. It is
+// not the execution node; the journal must persist and reload the separation.
+func TestWarmJournalKeepsArtifactSourceDistinctFromExecutionNode(t *testing.T) {
+	j, r, _ := warmJournalFixture(t)
+	r.Owner.Binding.SourceNodeName = "node-220"
+	r.Owner.NodeName = "node-219"
+	require.NoError(t, validateWarmRecord(r))
+	require.NoError(t, j.Save(context.Background(), r))
+	got, err := j.Load(context.Background(), r.Owner.Identity)
+	require.NoError(t, err)
+	require.Equal(t, r, got)
+}
+
 func TestWarmJournalRejectsConflictingOrRegressingRecords(t *testing.T) {
 	for _, mode := range []string{"node", "namespace", "mapping", "snapshot-uid", "snapshot-generation", "manifest", "artifact", "runtime-address", "runtime-namespace", "snapshotter", "work-root", "content-size", "content-digest", "lost-content", "lost-start", "lost-finish", "lost-cleanup", "lost-completion", "extended-deadline"} {
 		t.Run(mode, func(t *testing.T) {
@@ -258,7 +271,7 @@ func TestWarmJournalCancellationAndOperationIsolation(t *testing.T) {
 }
 
 func TestWarmOperationRequiresPersistedConsumerBindingAndAbsoluteDeadline(t *testing.T) {
-	for _, mode := range []string{"nil", "uid", "namespace", "resource-version", "finalizer", "deleting", "generation", "operation", "agent", "binding", "source-name", "node", "bound-node", "start", "deadline", "extended-deadline", "inverted-deadline", "image", "lease"} {
+	for _, mode := range []string{"nil", "uid", "namespace", "resource-version", "finalizer", "deleting", "generation", "operation", "agent", "binding", "source-name", "node", "start", "deadline", "extended-deadline", "inverted-deadline", "image", "lease"} {
 		t.Run(mode, func(t *testing.T) {
 			_, r, mapping := warmJournalFixture(t)
 			switch mode {
@@ -287,8 +300,6 @@ func TestWarmOperationRequiresPersistedConsumerBindingAndAbsoluteDeadline(t *tes
 				mapping.Spec.SnapshotName = "changed"
 			case "node":
 				mapping.Spec.NodeName = "node-219"
-			case "bound-node":
-				mapping.Status.Binding.SourceNodeName = "node-219"
 			case "start":
 				mapping.Status.StartTime = nil
 			case "deadline":

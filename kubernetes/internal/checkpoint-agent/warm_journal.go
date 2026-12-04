@@ -83,8 +83,10 @@ func warmOwnerFromMapping(mapping *sandboxv1alpha1.WarmMapping, node, workRoot s
 	if !finalized || s.OperationGeneration != mapping.Generation || s.AgentPodUID == "" || s.StartTime == nil || s.Deadline == nil || snapshotuse.ValidateWarmSnapshotBinding(s.Binding) != nil {
 		return WarmOwner{}, errors.New("warm operation requires a persisted consumer, claim, binding and deadline")
 	}
-	if node == "" || s.NodeName != node || mapping.Spec.NodeName != node || s.Binding.SourceNodeName != node || s.Binding.SnapshotName != mapping.Spec.SnapshotName {
-		return WarmOwner{}, errors.New("warm operation differs from its bound local source")
+	// The binding's source node records where the sealed artifacts were
+	// published; it is not necessarily this execution node.
+	if node == "" || s.NodeName != node || mapping.Spec.NodeName != node || s.Binding.SnapshotName != mapping.Spec.SnapshotName {
+		return WarmOwner{}, errors.New("warm operation differs from its persisted claim")
 	}
 	identity := OperationIdentity{CRUID: string(mapping.UID), Generation: s.OperationGeneration, Operation: OperationWarm, OperationID: s.OperationID}
 	owner := WarmOwner{Identity: identity, Namespace: mapping.Namespace, MappingName: mapping.Name, NodeName: node, Binding: *s.Binding, WorkRoot: workRoot, Runtime: runtime,
@@ -125,8 +127,11 @@ func validateWarmOwner(owner WarmOwner) error {
 			return errors.New("warm journal ownership or runtime is incomplete")
 		}
 	}
-	if owner.NodeName != owner.Binding.SourceNodeName || !strings.HasPrefix(owner.Runtime.Address, "/") || !filepath.IsAbs(owner.WorkRoot) || filepath.Clean(owner.WorkRoot) != owner.WorkRoot {
-		return errors.New("warm journal has a foreign node or noncanonical runtime/root")
+	// NodeName is the execution node that owns the warm image, content lease
+	// and journal. Binding.SourceNodeName is the artifact publisher and may be
+	// a different node that shares the verified publication roots.
+	if !strings.HasPrefix(owner.Runtime.Address, "/") || !filepath.IsAbs(owner.WorkRoot) || filepath.Clean(owner.WorkRoot) != owner.WorkRoot {
+		return errors.New("warm journal has a noncanonical runtime/root")
 	}
 	if owner.ImageRef != warmImageRef(owner.Identity) || owner.LeaseID != warmLeaseID(owner.Identity) {
 		return errors.New("warm image or content lease is outside the operation")

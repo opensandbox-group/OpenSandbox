@@ -154,6 +154,49 @@ func warmPublicationFixtureWithSource(t *testing.T, runtimeConfig PublicationRun
 	return w, owner, snapshot, journal, record, service
 }
 
+// A target node cannot query the source node's local containerd. It must rely
+// on the source publication's shared, sealed lease evidence instead.
+func TestWarmTargetNodeVerifiesSourceLeaseEvidence(t *testing.T) {
+	w, owner, _, _, record, leaseService := warmPublicationFixture(t)
+	// The target's local containerd has none of the source leases.
+	leaseService.items = map[string]*leaseEvidenceService{}
+	target := *w.Checkpoint
+	target.NodeName = "node-219"
+	w.Checkpoint = &target
+	cross := owner
+	cross.NodeName = "node-219"
+	_, err := w.verifyPublication(context.Background(), cross)
+	require.Error(t, err, "target trusted a publication without shared lease evidence")
+	manifest, err := verifyCompleteResolverPublication(context.Background(), record)
+	require.NoError(t, err)
+	require.NotEmpty(t, manifest.Disks)
+	for _, disk := range manifest.Disks {
+		dir := filepath.Join(target.RestoreLeaseEvidence.LeaseRoot, cross.Binding.SnapshotUID)
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, disk.Device.DMUUID), []byte(disk.LeaseID+"\n"), 0o640))
+	}
+	_, err = w.verifyPublication(context.Background(), cross)
+	require.NoError(t, err)
+}
+
+// A warm target reads the source publication without claiming to be its
+// publisher. The recorded source node remains the expected journal owner.
+func TestPublicationReadIntentUsesRecordedSourceNode(t *testing.T) {
+	w, _, snapshot, journal, record, _ := warmPublicationFixture(t)
+	target := *w.Checkpoint
+	target.NodeName = "node-219"
+	w.Checkpoint = &target
+	readJournal, intent, err := target.publicationReadIntent(snapshot, target.ArtifactStore)
+	require.NoError(t, err)
+	require.Equal(t, "node-221", intent.Owner.NodeName)
+	require.Equal(t, record.Owner, intent.Owner)
+	require.Equal(t, journal.RootDir, readJournal.RootDir)
+	_, err = readJournal.Load(context.Background(), intent.Owner.Identity)
+	require.NoError(t, err)
+	_, _, err = target.publicationIntent(snapshot, target.ArtifactStore)
+	require.Error(t, err, "the target must not claim the source publication")
+}
+
 // Omitting archive/OCI/resolver validation must permit one of the independently
 // corrupted representations below. The valid case measures real temporary files.
 func TestWarmPublicationVerifiesCompleteSealedSourceWithoutRuntimeMutation(t *testing.T) {

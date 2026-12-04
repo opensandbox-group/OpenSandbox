@@ -106,15 +106,17 @@ func (r *WarmMappingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return ctrl.Result{}, err
 	}
+	// The recorded source node is publication provenance. Warm may execute on
+	// any Ready node; the node agent independently proves artifact ownership and
+	// runtime compatibility before importing anything.
 	valid := snapshotuse.ValidateWarmRequestSource(m, source) == nil && source.UID != "" && source.DeletionTimestamp.IsZero() && isVMSnapshotPolicy(source) &&
-		source.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseSucceed && source.Status.ObservedGeneration == source.Generation &&
-		source.Status.SourceNodeName == m.Spec.NodeName
+		source.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseSucceed && source.Status.ObservedGeneration == source.Generation
 	if b := m.Status.Binding; b != nil {
 		valid = valid && snapshotuse.ValidateWarmSnapshotBinding(b) == nil && string(source.UID) == b.SnapshotUID && source.Generation == b.SnapshotGeneration &&
 			source.Spec.RuntimeClassName == b.RuntimeClassName && source.Status.RestoreManifestDigest == b.ManifestDigest && source.Status.ArchiveSha256 == b.ArtifactDigest && source.Status.ArtifactSizeBytes == b.ArtifactSizeBytes
 	}
 	if !valid {
-		return r.failWarm(ctx, m, "WARM_SOURCE_UNAVAILABLE", "The source snapshot no longer matches this node-local request.", claimed)
+		return r.failWarm(ctx, m, "WARM_SOURCE_UNAVAILABLE", "The source snapshot no longer matches this warm request.", claimed)
 	}
 	// Leave pristine status empty/Pending so the node can claim it atomically.
 	return ctrl.Result{RequeueAfter: warmMappingPollInterval}, nil

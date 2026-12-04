@@ -77,7 +77,7 @@ func (w *WarmAgent) verifyPublicationPolicy(ctx context.Context, owner WarmOwner
 			return warmPublication{}, err
 		}
 	}
-	journal, expected, err := a.publicationIntent(capture, a.ArtifactStore)
+	journal, expected, err := a.publicationReadIntent(capture, a.ArtifactStore)
 	if err != nil {
 		return warmPublication{}, err
 	}
@@ -126,8 +126,17 @@ func (w *WarmAgent) verifyPublicationPolicy(ctx context.Context, owner WarmOwner
 		if disk.LeaseID != snapshotLeaseID(owner.Binding.SnapshotUID, disk.SnapshotKey) {
 			return warmPublication{}, errors.New("warm disk lease differs from its snapshot UID")
 		}
-		if err := a.RestoreLeaseEvidence.Runtime.VerifyOwned(ctx, owner.Binding.SnapshotUID, disk.SnapshotKey); err != nil {
-			return warmPublication{}, fmt.Errorf("verify warm source disk lease: %w", err)
+		if owner.NodeName == owner.Binding.SourceNodeName {
+			// The publisher still holds the source leases locally.
+			if err := a.RestoreLeaseEvidence.Runtime.VerifyOwned(ctx, owner.Binding.SnapshotUID, disk.SnapshotKey); err != nil {
+				return warmPublication{}, fmt.Errorf("verify warm source disk lease: %w", err)
+			}
+			continue
+		}
+		// A target node cannot query the source containerd. Accept only the
+		// sealed, shared evidence written by the publisher after its own check.
+		if err := VerifyPublishedLeaseEvidence(a.RestoreLeaseEvidence.LeaseRoot, owner.Binding.SnapshotUID, disk.Device.DMUUID, disk.LeaseID); err != nil {
+			return warmPublication{}, fmt.Errorf("verify sealed source disk lease evidence: %w", err)
 		}
 	}
 	measure := w.MeasureRuntime

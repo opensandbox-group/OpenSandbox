@@ -105,7 +105,7 @@ class KubernetesSnapshotWarm:
             )
         return source
 
-    def targets(self, source, request):
+    def targets(self, request):
         if request.target_nodes is None and request.node_selector is None:
             warm_error(
                 400,
@@ -135,6 +135,8 @@ class KubernetesSnapshotWarm:
         names = []
         for node in nodes:
             labels = node.metadata.labels or {}
+            # The recorded source node is provenance only: every Ready
+            # kata-firecracker pool node may hold the shared artifacts.
             if (
                 node.metadata.deletion_timestamp
                 or labels.get("opensandbox.io/runtime") != "kata-firecracker"
@@ -147,12 +149,6 @@ class KubernetesSnapshotWarm:
                     400,
                     "SNAPSHOT::INVALID_WARM_TARGET",
                     "Every target must be a Ready kata-firecracker pool node.",
-                )
-            if node.metadata.name != source["status"]["sourceNodeName"]:
-                warm_error(
-                    400,
-                    "SNAPSHOT::WARM_LOCALITY_REQUIRED",
-                    "Node-local artifacts can be warmed only on their recorded source node.",
                 )
             names.append(node.metadata.name)
         return sorted(set(names))
@@ -218,7 +214,7 @@ class KubernetesSnapshotWarm:
 
     def post(self, record, request):
         source = self.source(record)
-        nodes = self.targets(source, request)  # Entire selection validated before any mutation.
+        nodes = self.targets(request)  # Entire selection validated before any mutation.
         bodies = [self.body(record, source, node) for node in nodes]
         # Validate pre-existing identities for the whole request before creating or deleting.
         existing = [self.get_mapping(body["metadata"]["name"]) for body in bodies]

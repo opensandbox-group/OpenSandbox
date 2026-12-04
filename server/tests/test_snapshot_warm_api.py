@@ -145,6 +145,38 @@ def test_warm_post_accepts_and_get_projects_pending(client, auth_headers, warm_a
     }
 
 
+def test_warm_accepts_targets_across_pool_nodes(client, auth_headers, warm_api):
+    cluster, *_ = warm_api
+    response = client.post(
+        f"/v1/snapshots/{SID}/warm",
+        json={"targetNodes": ["node-221", "node-219"]},
+        headers=auth_headers,
+    )
+    assert response.status_code == 202, response.text
+    assert {item["spec"]["nodeName"] for item in cluster.mappings.values()} == {
+        "node-221",
+        "node-219",
+    }
+    assert all(
+        item["spec"]["snapshotName"] == "osb-snap-11111111222243338444555555555555"
+        for item in cluster.mappings.values()
+    )
+
+
+def test_warm_selector_accepts_non_source_pool_nodes(client, auth_headers, warm_api):
+    cluster, *_ = warm_api
+    response = client.post(
+        f"/v1/snapshots/{SID}/warm",
+        json={"nodeSelector": {"zone": "local"}},
+        headers=auth_headers,
+    )
+    assert response.status_code == 202, response.text
+    assert {item["spec"]["nodeName"] for item in cluster.mappings.values()} == {
+        "node-221",
+        "node-219",
+    }
+
+
 @pytest.mark.parametrize("method", ["get", "post"])
 def test_warm_requires_authentication(client, warm_api, method):
     cluster, *_ = warm_api
@@ -156,9 +188,7 @@ def test_warm_requires_authentication(client, warm_api, method):
 @pytest.mark.parametrize(
     "body",
     [
-        {"targetNodes": ["node-221", "node-219"]},
         {"targetNodes": ["node-221", "missing"]},
-        {"nodeSelector": {"zone": "local"}},
         {"nodeSelector": {"zone": "unknown"}},
     ],
 )
