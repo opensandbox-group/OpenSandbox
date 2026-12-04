@@ -812,6 +812,7 @@ type recycleOutcome struct {
 	succeeded map[string][]string
 	toDelete  []string
 	sandboxes []*sandboxv1alpha1.BatchSandbox
+	orphans   map[string]sets.Set[string]
 	deferred  bool
 }
 
@@ -838,18 +839,37 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 			errs = append(errs, fmt.Errorf("verify sandbox %s before recycling: %w", key, err))
 			continue
 		}
-		allowed, err := podsAllowedForRecycle(latestSandbox, podNames)
+
+		owned, orphans, err := partitionRecyclePodsByOwnership(pool.Name, latestSandbox, podNames)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("read alloc-release for sandbox %s before recycling: %w", key, err))
+			errs = append(errs, fmt.Errorf("read alloc-status for sandbox %s before recycling: %w", key, err))
 			continue
 		}
-		outcome.deferred = outcome.deferred || len(allowed) < len(podNames)
-		if len(allowed) == 0 {
+
+		eligiblePods := make([]string, 0, len(podNames))
+		if len(orphans) > 0 {
+			if outcome.orphans == nil {
+				outcome.orphans = make(map[string]sets.Set[string])
+			}
+			outcome.orphans[sandboxName] = sets.New(orphans...)
+			eligiblePods = append(eligiblePods, orphans...)
+		}
+
+		var allowed []string
+		if len(owned) > 0 {
+			allowed, err = podsAllowedForRecycle(latestSandbox, owned)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("read alloc-release for sandbox %s before recycling: %w", key, err))
+			} else {
+				outcome.deferred = outcome.deferred || len(allowed) < len(owned)
+				eligiblePods = append(eligiblePods, allowed...)
+			}
+		}
+		if len(eligiblePods) == 0 {
 			continue
 		}
-		eligible[sandboxName] = allowed
-		// A live sandbox absent from the cache still needs its completed handoffs persisted.
-		if latestSandbox.Spec.PoolRef == pool.Name && latestSandbox.Spec.Template == nil {
+		eligible[sandboxName] = eligiblePods
+		if len(allowed) > 0 {
 			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
 		}
 	}
@@ -865,6 +885,31 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler)
 	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
 	return outcome, gerrors.Join(append(errs, err)...)
+}
+
+// partitionRecyclePodsByOwnership splits queued recycle pods between entries
+// owned by the live sandbox in this pool and confirmed orphans left behind by
+// an earlier sandbox of the same name.
+func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
+	if sandbox.Spec.PoolRef != poolName || sandbox.Spec.Template != nil {
+		return nil, podNames, nil
+	}
+	alloc, err := parseSandboxAllocation(sandbox)
+	if err != nil {
+		return nil, nil, err
+	}
+	if alloc.PoolRef != "" && alloc.PoolRef != poolName {
+		return nil, podNames, nil
+	}
+	allocated := sets.New(alloc.Pods...)
+	for _, podName := range podNames {
+		if allocated.Has(podName) {
+			owned = append(owned, podName)
+		} else {
+			orphans = append(orphans, podName)
+		}
+	}
+	return owned, orphans, nil
 }
 
 func podsAllowedForRecycle(sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) ([]string, error) {
@@ -998,7 +1043,7 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 
 	// 2. Compute latest released pods per sandbox (merge current + recycle-succeeded).
 	// Also collect orphan pods that have no live sandbox in this pool.
-	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded)
+	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded, outcome.orphans)
 
 	// 3. Concurrently sync each sandbox's Released annotation.
 	syncErr := r.syncSandboxConcurrently(ctx, outcome.sandboxes, toSyncMap, r.Allocator.SyncSandboxReleased, "released")
@@ -1077,7 +1122,7 @@ func (r *PoolReconciler) pendingPoolPods(ctx context.Context, sandbox *sandboxv1
 
 // getLatestReleased computes the latest released pods for each sandbox by merging current released with recycle-succeeded pods.
 // It also returns pods with no live sandbox in this pool for direct release by the caller.
-func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string) (map[string][]string, []string) {
+func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string, orphansBySandbox map[string]sets.Set[string]) (map[string][]string, []string) {
 	log := logf.FromContext(ctx)
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
 	for _, bs := range batchSandboxes {
@@ -1096,12 +1141,24 @@ func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes [
 			orphanPods = append(orphanPods, succeedPods...)
 			continue
 		}
+		confirmedOrphans := orphansBySandbox[sandboxName]
+		ownedSucceeded := make([]string, 0, len(succeedPods))
+		for _, podName := range succeedPods {
+			if confirmedOrphans.Has(podName) {
+				orphanPods = append(orphanPods, podName)
+			} else {
+				ownedSucceeded = append(ownedSucceeded, podName)
+			}
+		}
+		if len(ownedSucceeded) == 0 {
+			continue
+		}
 		currentReleased, err := r.Allocator.GetSandboxReleased(ctx, sandbox)
 		if err != nil {
 			log.Error(err, "Failed to get sandbox released", "sandbox", sandboxName)
 			continue
 		}
-		toSyncMap[sandboxName] = append(currentReleased, succeedPods...)
+		toSyncMap[sandboxName] = append(currentReleased, ownedSucceeded...)
 	}
 	return toSyncMap, orphanPods
 }

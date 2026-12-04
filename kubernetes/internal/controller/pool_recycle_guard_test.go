@@ -185,6 +185,119 @@ func TestPoolRecycleGuardOnlyAllowsExplicitHandoffFromActiveSandbox(t *testing.T
 	assert.Equal(t, []string{releasedPod.Name}, released, "the live sandbox records the completed handoff")
 }
 
+func TestPoolRecycleGuardTreatsRecreatedSandboxEntriesAsOrphans(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		recreatePool   string
+		recreatePods   []string
+		explicitHanded bool
+	}{
+		{
+			name:         "recreated in different pool with task-cleanup",
+			recreatePool: "other-pool",
+			recreatePods: []string{"other-pod"},
+		},
+		{
+			name:         "recreated in same pool before allocation",
+			recreatePool: "pool",
+		},
+		{
+			name:           "recreated in same pool with new pod and explicit alloc-release",
+			recreatePool:   "pool",
+			recreatePods:   []string{"new-pod"},
+			explicitHanded: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeNoop)
+			orphanPod := recycleGuardTestPod(t, pool, "orphan-pod")
+
+			oldSandbox := terminatingPoolSandbox("shared-name", pool.Name, nil)
+			setSandboxAllocation(oldSandbox, sandboxAllocation{
+				Pods:    []string{orphanPod.Name},
+				PoolRef: pool.Name,
+			})
+			recreated := terminatingPoolSandbox("shared-name", tc.recreatePool, nil)
+			recreated.Finalizers = append(recreated.Finalizers, finalizerTaskCleanup)
+			if len(tc.recreatePods) > 0 {
+				setSandboxAllocation(recreated, sandboxAllocation{
+					Pods:    tc.recreatePods,
+					PoolRef: tc.recreatePool,
+				})
+			}
+			if tc.explicitHanded {
+				recreated.Annotations[annoAllocReleaseKey] = `{"pods":["new-pod"]}`
+			}
+
+			r := newRecycleGuardTestReconciler(pool, oldSandbox, orphanPod)
+			allocation, err := r.Allocator.GetPoolAllocation(ctx, pool)
+			require.NoError(t, err)
+			require.Equal(t, map[string]string{orphanPod.Name: oldSandbox.Name}, allocation)
+
+			// Force-delete the old sandbox and replace it with a same-named object.
+			oldSandbox.Finalizers = nil
+			require.NoError(t, r.Update(ctx, oldSandbox))
+			require.NoError(t, r.Delete(ctx, oldSandbox))
+			require.NoError(t, r.Create(ctx, recreated))
+
+			result, err := r.reconcilePool(ctx, pool, nil, []*corev1.Pod{orphanPod}, 1)
+			require.NoError(t, err)
+			assert.Zero(t, result.RequeueAfter, "confirmed orphan should not be deferred by recreated sandbox")
+
+			allocation, err = r.Allocator.GetPoolAllocation(ctx, pool)
+			require.NoError(t, err)
+			assert.Empty(t, allocation, "orphaned reservation should be cleared from the pool")
+
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(recreated), recreated))
+			assert.NotContains(t, recreated.Annotations, annoAllocReleasedKey,
+				"recreated sandbox must not receive stale alloc-released state from the old sandbox")
+		})
+	}
+}
+
+func TestPoolRecycleGuardMixedOwnedAndOrphanPods(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeNoop)
+	orphanPod := recycleGuardTestPod(t, pool, "orphan-pod")
+	ownedPod := recycleGuardTestPod(t, pool, "owned-pod")
+
+	sandbox := terminatingPoolSandbox("shared-name", pool.Name, nil)
+	sandbox.Finalizers = append(sandbox.Finalizers, finalizerTaskCleanup)
+	setSandboxAllocation(sandbox, sandboxAllocation{
+		Pods:    []string{ownedPod.Name},
+		PoolRef: pool.Name,
+	})
+	sandbox.Annotations[annoAllocReleaseKey] = `{"pods":["owned-pod"]}`
+
+	r := newRecycleGuardTestReconciler(pool, sandbox, orphanPod, ownedPod)
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{orphanPod, ownedPod}, map[string][]string{
+		sandbox.Name: {orphanPod.Name, ownedPod.Name},
+	})
+	require.NoError(t, err)
+	assert.False(t, outcome.deferred)
+	assert.ElementsMatch(t, []string{orphanPod.Name, ownedPod.Name}, outcome.succeeded[sandbox.Name])
+	assert.True(t, outcome.orphans[sandbox.Name].Has(orphanPod.Name))
+	assert.False(t, outcome.orphans[sandbox.Name].Has(ownedPod.Name))
+
+	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded, outcome.orphans)
+	assert.Equal(t, []string{orphanPod.Name}, orphanPods)
+	assert.Equal(t, map[string][]string{sandbox.Name: {ownedPod.Name}}, toSyncMap)
+}
+
+func TestPoolRecycleGuardFailsClosedOnCorruptAllocStatus(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeNoop)
+	pod := recycleGuardTestPod(t, pool, "pod")
+	sandbox := terminatingPoolSandbox("sandbox", pool.Name, nil)
+	sandbox.Annotations = map[string]string{annoAllocStatusKey: "{not-json"}
+
+	r := newRecycleGuardTestReconciler(pool, sandbox, pod)
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sandbox.Name: {pod.Name}})
+	require.Error(t, err)
+	assert.Empty(t, outcome.succeeded)
+}
+
 func recycleGuardTestPool(strategy sandboxv1alpha1.RecycleType) *sandboxv1alpha1.Pool {
 	return &sandboxv1alpha1.Pool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"},
