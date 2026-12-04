@@ -411,3 +411,14 @@ func TestWakeTimeoutForGRPCIsUnavailable(t *testing.T) {
 		t.Fatalf("got %d %v; want trailers-only UNAVAILABLE with wake marker", recorder.Code, recorder.Header())
 	}
 }
+
+func TestNewProxyHandlesReplacedDefaultTransport(t *testing.T) {
+	previous := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })
+	t.Cleanup(func() { http.DefaultTransport = previous })
+
+	proxy := NewProxy(context.Background(), &mockProvider{endpoints: map[string]string{grpcTestSandbox: "127.0.0.1"}}, ModeHeader, nil, nil, nil)
+	if proxy.grpcTransport != nil {
+		t.Fatalf("grpcTransport = %T, want nil fallback for non-standard default transport", proxy.grpcTransport)
+	}
+}

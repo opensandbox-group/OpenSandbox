@@ -114,7 +114,11 @@ func newHTTPTransport(observer connectivity.Observer, pool *httpConnectionPoolCo
 // HTTP/2 over cleartext (h2c) only, with the same pool settings and dial
 // observation as the HTTP/1.1 transport.
 func newGRPCTransport(observer connectivity.Observer, pool *httpConnectionPoolConfig) http.RoundTripper {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil
+	}
+	transport := base.Clone()
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	if pool != nil {
