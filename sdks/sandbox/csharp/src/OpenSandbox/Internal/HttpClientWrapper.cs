@@ -271,7 +271,7 @@ internal sealed class HttpClientWrapper
                         request.Headers.TryAddWithoutValidation(header.Key, header.Value);
                     }
                 }
-                return request;
+                return RetryHandler.MarkBufferedDownload(request);
             },
             cancellationToken,
             SendTransferAsync).ConfigureAwait(false);
@@ -542,7 +542,7 @@ internal sealed class HttpClientWrapper
     /// SDK's existing (bare 503) rules untouched.
     /// </para>
     /// </summary>
-    private static bool IsWakeTimeoutResponse(HttpResponseMessage response)
+    internal static bool IsWakeTimeoutResponse(HttpResponseMessage response)
     {
         return (int)response.StatusCode == 503 &&
                response.Headers.TryGetValues(Constants.WakeMarkerHeader, out var values) &&
@@ -555,7 +555,10 @@ internal sealed class HttpClientWrapper
     /// operational ceiling, or the 1-second fallback when the header is
     /// missing or unparseable.
     /// </summary>
-    private static TimeSpan ResolveWakeRetryAfter(HttpResponseMessage response)
+    private static TimeSpan ResolveWakeRetryAfter(HttpResponseMessage response) =>
+        ParseRetryAfter(response) ?? WakeDefaultRetryAfter;
+
+    internal static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
     {
         TimeSpan? parsed = null;
         if (response.Headers.TryGetValues("Retry-After", out var values))
@@ -564,9 +567,11 @@ internal sealed class HttpClientWrapper
             if (!string.IsNullOrWhiteSpace(raw))
             {
                 var trimmed = raw.Trim();
-                if (int.TryParse(trimmed, out var seconds))
+                var digits = trimmed.TrimStart('+', '-');
+                if (digits.Length > 0 && digits.All(c => c is >= '0' and <= '9') &&
+                    double.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var seconds))
                 {
-                    parsed = seconds <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(seconds);
+                    parsed = TimeSpan.FromSeconds(Math.Min(RetryAfterCap.TotalSeconds, Math.Max(0, seconds)));
                 }
                 else if (
                     // HTTP dates are fixed-format RFC1123; parse with the
@@ -590,8 +595,7 @@ internal sealed class HttpClientWrapper
             }
         }
 
-        var wait = parsed ?? WakeDefaultRetryAfter;
-        return wait > RetryAfterCap ? RetryAfterCap : wait;
+        return parsed > RetryAfterCap ? RetryAfterCap : parsed;
     }
 
     /// <summary>
@@ -759,7 +763,7 @@ internal sealed class HttpClientWrapper
             requestId ?? string.Empty);
     }
 
-    private static void ThrowApiException(HttpResponseMessage response, string content)
+    internal static void ThrowApiException(HttpResponseMessage response, string content, string? fallbackMessage = null)
     {
         var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
             ? values.FirstOrDefault()
@@ -796,15 +800,20 @@ internal sealed class HttpClientWrapper
             }
         }
 
-        var message = errorMessage ?? $"Request failed with status code {(int)response.StatusCode}" +
+        var message = errorMessage ?? (fallbackMessage ?? $"Request failed with status code {(int)response.StatusCode}") +
             (string.IsNullOrEmpty(content) ? string.Empty : $": {content}");
         var sandboxErrorCode = errorCode ?? SandboxErrorCodes.UnexpectedResponse;
+        var error = new SandboxError(sandboxErrorCode, errorMessage ?? message);
+        if ((int)response.StatusCode == 429)
+        {
+            throw new SandboxRateLimitException(message, requestId, rawBody, error, ParseRetryAfter(response));
+        }
 
         throw new SandboxApiException(
             message: message,
             statusCode: (int)response.StatusCode,
             requestId: requestId,
             rawBody: rawBody,
-            error: new SandboxError(sandboxErrorCode, errorMessage ?? message));
+            error: error);
     }
 }
