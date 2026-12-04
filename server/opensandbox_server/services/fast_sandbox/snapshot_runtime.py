@@ -163,7 +163,10 @@ class FastSandboxSnapshotRuntime:
         ns = namespace if namespace is not None else self._namespace
         self._ensure_namespace_watch(ns)
 
-        source_spec = self._source_sandbox_spec(ns, sandbox_id)
+        source_cr = self._source_sandbox_cr(ns, sandbox_id)
+        source_spec = source_cr.get("spec")
+        if not isinstance(source_spec, dict):
+            source_spec = {}
         source_image = source_spec.get("image")
         if not source_image:
             # The encoding decides template_name semantics; guessing wrong is
@@ -179,7 +182,19 @@ class FastSandboxSnapshotRuntime:
             )
 
         mode = normalize_snapshot_mode(mode)
+        expected_uid = ""
         resource_limits = None
+        if mode is None:
+            metadata = source_cr.get("metadata")
+            uid = metadata.get("uid") if isinstance(metadata, dict) else None
+            if not isinstance(uid, str) or not uid.strip():
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_create_failed",
+                    message=f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR UID could not be read.",
+                )
+            # FastPath must snapshot the instance whose configuration we read.
+            expected_uid = uid
         # Only an omitted resources field confirms that the source uses pool defaults.
         if mode is None and "resources" in source_spec:
             resources = source_spec["resources"]
@@ -199,7 +214,7 @@ class FastSandboxSnapshotRuntime:
 
         request = pb2.CreateSandboxSnapshotRequest(
             request_id=snapshot_name,
-            sandbox=namespaced_reference(ns, sandbox_id),
+            sandbox=namespaced_reference(ns, sandbox_id, expected_uid=expected_uid),
         )
         if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
             request.mode = pb2.SNAPSHOT_MODE_ROOTFS_ONLY
@@ -275,7 +290,7 @@ class FastSandboxSnapshotRuntime:
             )
             return None
 
-    def _source_sandbox_spec(self, namespace: str, sandbox_id: str) -> dict:
+    def _source_sandbox_cr(self, namespace: str, sandbox_id: str) -> dict:
         try:
             cr = self._k8s_client.get_custom_object(
                 group=GROUP,
@@ -290,8 +305,7 @@ class FastSandboxSnapshotRuntime:
                 f"snapshot: {exc}"
             )
             return {}
-        spec = cr.get("spec") if isinstance(cr, dict) else None
-        return spec if isinstance(spec, dict) else {}
+        return cr if isinstance(cr, dict) else {}
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)

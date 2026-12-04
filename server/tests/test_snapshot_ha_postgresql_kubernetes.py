@@ -171,9 +171,12 @@ class _SharedK8sClient:
         self._delete_barrier = Barrier(2) if force_create_conflict else None
         self.objects: dict[str, dict] = {}
         self.workloads = {SANDBOX_ID: {}}
-        # fsb snapshot creation classifies the artifact encoding by reading
-        # the source Sandbox CR; native image keeps template_name semantics.
-        self.sandboxes = {FSB_SANDBOX_ID: {"spec": {"image": "alpine:3.19"}}}
+        self.sandboxes = {
+            FSB_SANDBOX_ID: {
+                "metadata": {"uid": f"uid-{FSB_SANDBOX_ID}"},
+                "spec": {"image": "alpine:3.19"},
+            }
+        }
         self.pods = {
             f"{SANDBOX_ID}-0": {
                 "spec": {},
