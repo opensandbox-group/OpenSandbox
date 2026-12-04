@@ -168,6 +168,39 @@ def _merge_security_context(
     return merged
 
 
+def _pod_controlled_by_uid(pod: Any, uid: str) -> bool:
+    metadata = pod.get("metadata") if isinstance(pod, dict) else getattr(pod, "metadata", None)
+    if metadata is None:
+        return False
+    owner_refs = (
+        metadata.get("ownerReferences")
+        if isinstance(metadata, dict)
+        else getattr(metadata, "owner_references", None)
+    )
+    if not isinstance(owner_refs, (list, tuple)):
+        return False
+    for ref in owner_refs:
+        controller = (
+            ref.get("controller") if isinstance(ref, dict) else getattr(ref, "controller", None)
+        )
+        ref_uid = ref.get("uid") if isinstance(ref, dict) else getattr(ref, "uid", None)
+        if controller is True and ref_uid == uid:
+            return True
+    return False
+
+
+def _pod_is_terminating(pod: Any) -> bool:
+    metadata = pod.get("metadata") if isinstance(pod, dict) else getattr(pod, "metadata", None)
+    if metadata is None:
+        return False
+    deletion_ts = (
+        metadata.get("deletionTimestamp")
+        if isinstance(metadata, dict)
+        else getattr(metadata, "deletion_timestamp", None)
+    )
+    return bool(deletion_ts)
+
+
 class BatchSandboxProvider(WorkloadProvider):
     def __init__(
         self,
@@ -407,6 +440,35 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def get_allocated_pod_names(self, workload: Any) -> List[str]:
         return allocated_pod_names(workload)
+
+    def list_workload_pods(self, workload: Any, namespace: str) -> List[Any]:
+        """List dedicated pods owned by a non-pooled BatchSandbox."""
+        if not isinstance(workload, dict):
+            return []
+        spec = workload.get("spec")
+        if not isinstance(spec, dict):
+            return []
+        pool_ref = spec.get("poolRef")
+        if pool_ref is not None and (not isinstance(pool_ref, str) or pool_ref.strip()):
+            return []
+        metadata = workload.get("metadata")
+        if not isinstance(metadata, dict):
+            return []
+        name = metadata.get("name")
+        if not isinstance(name, str) or not name:
+            return []
+        pods = list(
+            self.k8s_client.list_pods(
+                namespace=namespace,
+                label_selector=f"{BATCHSANDBOX_NAME_LABEL}={name}",
+            )
+            or []
+        )
+        uid = metadata.get("uid")
+        if isinstance(uid, str) and uid:
+            pods = [pod for pod in pods if _pod_controlled_by_uid(pod, uid)]
+        pods.sort(key=_pod_is_terminating)
+        return pods
 
     def create_pool_service(self, namespace: str) -> Optional["PoolService"]:
         from opensandbox_server.services.k8s.pool_service import PoolService
