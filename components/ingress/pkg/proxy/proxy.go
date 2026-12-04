@@ -392,16 +392,22 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request, target sandbox.End
 		observers := []func(*http.Response){observeResponse, stripWakeMarkerObserver()}
 		observers = append(observers, extraResponseObservers...)
 		observers = append(observers, p.upstreamResponseObserver(target, expected))
-		if isGRPCRequest(r) && p.grpcTransport != nil {
-			transport = p.grpcTransport
-		}
 		proxy := &httpProxy{
 			responseObservers: observers,
 			errorObserver:     observeError,
-			transport:         transport,
+			transport:         p.requestTransport(r, transport),
 		}
 		proxy.ServeHTTP(w, r)
 	}
+}
+
+// requestTransport picks the upstream transport for r: native gRPC needs the
+// HTTP/2 transport, everything else keeps the transport serve selected.
+func (p *Proxy) requestTransport(r *http.Request, transport http.RoundTripper) http.RoundTripper {
+	if isGRPCRequest(r) && p.grpcTransport != nil {
+		return p.grpcTransport
+	}
+	return transport
 }
 
 func (p *Proxy) upstreamResponseObserver(target sandbox.EndpointTarget, expected *sandbox.EndpointInfo) func(*http.Response) {
