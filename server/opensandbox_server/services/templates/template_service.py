@@ -103,8 +103,6 @@ _TEMPLATE_API_UNAVAILABLE = {
 def _create_rejection(exc: Exception) -> Optional[HTTPException]:
     """Return an API error only when the create is known not to have succeeded."""
     if isinstance(exc, ApiException):
-        if exc.status == 409:
-            return HTTPException(status.HTTP_409_CONFLICT, _TEMPLATE_CONFLICT)
         if exc.status in (400, 422):
             return HTTPException(
                 status.HTTP_400_BAD_REQUEST,
@@ -113,7 +111,8 @@ def _create_rejection(exc: Exception) -> Optional[HTTPException]:
                     "message": f"SandboxTemplate rejected: {exc.reason}",
                 },
             )
-        if not 400 <= (exc.status or 0) < 500 or exc.status == 408:
+        # AlreadyExists can refer to this build after a lost create response.
+        if not 400 <= (exc.status or 0) < 500 or exc.status in (408, 409):
             return None
     else:
         cause = exc.reason if isinstance(exc, MaxRetryError) else exc
@@ -400,7 +399,7 @@ class FastSandboxTemplateService:
             ) from exc
         self._repo().create(record)
         try:
-            k8s.create_custom_object(GROUP, VERSION, namespace, PLURAL, body)
+            k8s.create_custom_object(GROUP, VERSION, namespace, PLURAL, body, retry=False)
         except Exception as exc:
             rejection = _create_rejection(exc)
             if rejection is not None:
