@@ -151,6 +151,22 @@ def test_validate_windows_resource_limits_rejects_values_below_minimum(
     assert expected_message_fragment in exc_info.value.detail["message"]
 
 
+def test_windows_profile_accepts_decimal_quantities():
+    # The Docker runtime accepts decimal quantities (1.5Gi), so the Windows
+    # profile must size and validate them instead of misreporting a minimum.
+    validate_windows_resource_limits({"memory": "4.5Gi", "disk": "64.5G"})
+    updated = inject_windows_resource_limits_env(
+        ["VERSION=11"], {"memory": "4.5Gi", "disk": "0.5Ti"}
+    )
+    assert "RAM_SIZE=5G" in updated
+    assert "DISK_SIZE=512G" in updated
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_windows_resource_limits({"memory": "3.99Gi"})
+    assert exc_info.value.status_code == 400
+    assert "resourceLimits.memory >= 4G" in exc_info.value.detail["message"]
+
+
 def test_validate_windows_resource_limits_rejects_mebibytes_under_the_minimum():
     # ceil(3073/1024) is 4, so checking the rounded dockur env value accepts ~3Gi.
     with pytest.raises(HTTPException) as exc_info:

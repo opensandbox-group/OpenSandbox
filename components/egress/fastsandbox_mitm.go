@@ -91,7 +91,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 		if err != nil {
 			return nil, err
 		}
-		log.Infof("fast-sandbox mitmproxy: shared listener with installation-only subject receiver (fingerprint %s)", fp)
+		log.Infof("fast-sandbox mitmproxy: shared listener with subject revision receiver (fingerprint %s)", fp)
 		return m, nil
 	}
 
@@ -153,7 +153,7 @@ func startFastSandboxActiveSocket(ctx context.Context, srv *fastSandboxPolicySer
 	socketPath := fastSandboxActiveSocketPath()
 	activeSrv, cleanup, err := credentialvault.StartActiveSocketServerRequestAware(
 		srv.handleCredentialVaultActive,
-		credentialvault.NewResolveHandler(srv.resolveVaultAccess),
+		credentialvault.NewFastSandboxResolveHandler(srv.resolveVaultAccess),
 		socketPath, int(mitmGID))
 	if err != nil {
 		log.Fatalf("credential vault active socket: %v", err)

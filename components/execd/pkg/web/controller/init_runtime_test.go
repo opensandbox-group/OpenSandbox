@@ -180,6 +180,7 @@ func TestApplyPreservesRuntimeStateWhenExplicitlyRequested(t *testing.T) {
 		Generation:           8,
 		AccessTokenHash:      binding.HashAccessToken("restored-token"),
 		Envs:                 map[string]string{"RESTORED_ENV": "visible-to-new-processes"},
+		Telemetry:            &model.RuntimeInitTelemetry{Attributes: map[string]string{"tenant": "restored"}},
 		PreserveRuntimeState: true,
 	}
 
@@ -191,6 +192,22 @@ func TestApplyPreservesRuntimeStateWhenExplicitlyRequested(t *testing.T) {
 	require.EqualValues(t, 8, binding.Current().Generation)
 	require.Equal(t, "visible-to-new-processes", binding.Current().Envs["RESTORED_ENV"])
 	require.True(t, binding.Current().VerifyAccessToken("restored-token"))
+
+	before := binding.CurrentSnapshot()
+	retry := *rebind
+	retry.Telemetry = &model.RuntimeInitTelemetry{Attributes: map[string]string{"tenant": "restored"}}
+	_, _, status, err = manager.Apply(&retry)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	retried := binding.CurrentSnapshot()
+	require.NotSame(t, before.Binding(), retried.Binding())
+	require.Equal(t, before.TelemetryRevision(), retried.TelemetryRevision())
+
+	retry.Telemetry = &model.RuntimeInitTelemetry{Attributes: map[string]string{"tenant": "changed"}}
+	_, _, status, err = manager.Apply(&retry)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.NotEqual(t, retried.TelemetryRevision(), binding.CurrentSnapshot().TelemetryRevision())
 }
 
 func TestApplyInvalidRequestDoesNotConsumeSlot(t *testing.T) {

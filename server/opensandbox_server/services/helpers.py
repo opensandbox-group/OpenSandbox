@@ -25,6 +25,7 @@ import logging
 import math
 import re
 from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Dict, Optional
 
 from opensandbox_server.api.schema import (
@@ -63,7 +64,8 @@ logger = logging.getLogger(__name__)
 
 EXECD_ISOLATION_CONFIG_ENV = "EXECD_ISOLATION_CONFIG"
 
-MEMORY_PATTERN = re.compile(r"^\s*(\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
+# The amount may be a decimal (``1.5Gi``, ``.5Gi``), as in Kubernetes quantities.
+MEMORY_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
 MEMORY_MULTIPLIERS: Dict[str, int] = {
     "": 1,
     "b": 1,
@@ -90,7 +92,7 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
     if not match:
         logger.warning(f"Invalid memory limit format '{value}'; ignoring.")
         return None
-    amount = int(match.group(1))
+    amount_text = match.group(1)
     unit = (match.group(2) or "").lower()
     multiplier = MEMORY_MULTIPLIERS.get(unit)
     if not multiplier:
@@ -98,11 +100,15 @@ def parse_memory_limit(value: Optional[str]) -> Optional[int]:
         return None
     # Docker HostConfig.Memory and DiskQuota are signed int64. An unbounded
     # Python int is accepted here and then fails inside the daemon as a 500.
-    result = amount * multiplier
+    with localcontext() as ctx:
+        # Exact product: the multiplier has at most 13 digits.
+        ctx.prec = len(amount_text) + 20
+        result = Decimal(amount_text) * multiplier
     if result > (1 << 63) - 1:
         logger.warning(f"Memory limit is too large. Got '{value}'. Ignoring.")
         return None
-    return result
+    # Fractional bytes round up, as Kubernetes does.
+    return int(result.to_integral_value(rounding=ROUND_CEILING))
 
 
 def parse_nano_cpus(value: Optional[str]) -> Optional[int]:

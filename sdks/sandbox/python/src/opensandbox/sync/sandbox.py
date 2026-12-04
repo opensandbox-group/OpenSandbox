@@ -542,9 +542,14 @@ class SandboxSync:
         Raises:
             SandboxException: if sandbox creation or initialization fails
         """
-        if (image is None) == (snapshot_id is None):
+        extensions = extensions or {}
+        if extensions.get("poolRef", "").strip():
+            if (snapshot_id or "").strip():
+                raise InvalidArgumentException("snapshot_id cannot be used together with extensions.poolRef")
+            snapshot_id = None
+        elif (image is None) == (snapshot_id is None):
             raise InvalidArgumentException(
-                "Exactly one of image or snapshot_id must be specified"
+                "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
@@ -552,14 +557,14 @@ class SandboxSync:
         config = (
             connection_config or ConnectionConfigSync()
         ).with_transport_if_missing()
-        entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
         env = env or {}
         metadata = metadata or {}
         if inherit_snapshot_resources and not snapshot_id:
             raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
-        if not inherit_snapshot_resources:
+        if image is not None:
+            entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
+        if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
             resource = resource or {"cpu": "1", "memory": "2Gi"}
-        extensions = extensions or {}
 
         if isinstance(image, str):
             image = SandboxImageSpec(image=image)

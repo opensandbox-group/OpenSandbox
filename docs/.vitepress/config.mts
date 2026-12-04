@@ -185,10 +185,6 @@ export default withMermaid(defineConfig({
               text: "Firecracker",
               link: "/architecture/fast-sandbox/firecracker",
             },
-            {
-              text: "Performance",
-              link: "/architecture/fast-sandbox/performance",
-            },
           ],
         },
       ],
@@ -230,6 +226,7 @@ export default withMermaid(defineConfig({
               text: "Kernel Drop Telemetry",
               link: "/guides/egress-drop-telemetry",
             },
+            { text: "Scan Detection and Quarantine", link: "/guides/scan-detection" },
             { text: "Secure Access", link: "/guides/secure-access" },
             {
               text: "Fast Sandbox System Authentication",
@@ -338,6 +335,7 @@ export default withMermaid(defineConfig({
             { text: "Scheduled Client Pool", link: "/examples/client-pool-schedule" },
             { text: "AIO Sandbox", link: "/examples/aio-sandbox" },
             { text: "Agent Sandbox", link: "/examples/agent-sandbox" },
+            { text: "Agentgateway Egress", link: "/examples/agentgateway-egress" },
             { text: "Windows", link: "/examples/windows" },
             { text: "AKS Kata", link: "/examples/aks-kata" },
             { text: "ACK PeerPods", link: "/examples/ack-peerpods" },

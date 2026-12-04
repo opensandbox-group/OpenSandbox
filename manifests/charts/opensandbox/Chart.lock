@@ -1,21 +1,21 @@
 dependencies:
 - name: base
   repository: file://../base
-  version: 1.3.0-rc.3
+  version: 1.3.0
 - name: opensandbox-controller
   repository: file://../controller
-  version: 1.3.0-rc.3
+  version: 1.3.0
 - name: opensandbox-server
   repository: file://../server
-  version: 1.3.0-rc.3
+  version: 1.3.0
 - name: ingress-gateway
   repository: file://../ingress-gateway
-  version: 1.3.0-rc.3
+  version: 1.3.0
 - name: opensandbox-node-agent
   repository: file://../node-agent
-  version: 1.3.0-rc.3
+  version: 1.3.0
 - name: fast-sandbox
   repository: file://../fast-sandbox
-  version: 1.3.0-rc.3
-digest: sha256:870ece7a5790eeaaa972880fb06a3831e5d39bc18bc177c96de709d19d11de57
-generated: "2026-11-23T23:49:26.871237+08:00"
+  version: 1.3.0
+digest: sha256:4a1fdab61f5be115b9689c3083d28d9061ac49c26be2ab96a5e3ba6e76a87825
+generated: "2026-11-30T12:00:06.44742+08:00"

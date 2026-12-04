@@ -213,29 +213,32 @@ class RenewIntentRedisConfig(BaseModel):
 
 
 class OtelConfig(BaseModel):
-    """Optional OpenTelemetry export for Server and ingested SDK metrics."""
+    """Optional OpenTelemetry export for Server metrics and distributed traces."""
 
     enabled: bool = Field(
         default=False,
         description=(
-            "Enable OTLP metrics export. When false, Server and SDK metrics are noops."
+            "Master switch for OpenTelemetry OTLP export (metrics and traces). "
+            "When false, metrics and trace export are noops."
         ),
     )
     endpoint: Optional[str] = Field(
         default=None,
         description=(
-            "OTLP HTTP metrics endpoint. When omitted, OpenTelemetry uses "
-            "OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT."
+            "OTLP HTTP collector endpoint (e.g. http://otel-collector:4318; "
+            "/v1/metrics and /v1/traces are appended automatically when omitted). "
+            "When omitted, OpenTelemetry uses OTEL_EXPORTER_OTLP_ENDPOINT / "
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT."
         ),
     )
     service_name: str = Field(
         default="opensandbox-server",
-        description="service.name resource attribute for exported metrics.",
+        description="service.name resource attribute for exported metrics and traces.",
     )
     export_interval_millis: int = Field(
         default=60000,
         ge=1000,
-        description="Periodic export interval in milliseconds.",
+        description="Periodic metrics export interval in milliseconds.",
     )
 
 
@@ -1688,9 +1691,12 @@ class StoreConfig(BaseModel):
 
 
 class TenantsConfig(BaseModel):
-    provider: Literal["file", "http"] = Field(
+    provider: Literal["file", "http", "configmap"] = Field(
         default="file",
-        description="Tenant provider type: 'file' (tenants.toml) or 'http' (remote endpoint).",
+        description=(
+            "Tenant provider type: 'file' (tenants.toml), 'http' (remote endpoint), "
+            "or 'configmap' (labeled ConfigMaps holding key digests in tenant namespaces)."
+        ),
     )
     endpoint: Optional[str] = Field(
         default=None,
@@ -1699,7 +1705,10 @@ class TenantsConfig(BaseModel):
     max_stale_seconds: float = Field(
         default=300.0,
         ge=0,
-        description="Maximum seconds to serve stale cache when HTTP endpoint is unreachable.",
+        description=(
+            "Maximum seconds to serve stale tenant data when the HTTP endpoint or "
+            "the Kubernetes API (configmap provider) is unreachable."
+        ),
     )
     timeout_seconds: float = Field(
         default=5.0,
@@ -1719,6 +1728,18 @@ class TenantsConfig(BaseModel):
     def require_endpoint_for_http(self) -> "TenantsConfig":
         if self.provider == "http" and not self.endpoint:
             raise ValueError("[tenants] endpoint must be set when provider='http'.")
+        return self
+
+    @model_validator(mode="after")
+    def require_min_max_stale_for_configmap(self) -> "TenantsConfig":
+        # The configmap provider measures freshness from the last API server contact,
+        # and a quiet watch only confirms it every max_stale_seconds / 2 (at least 1s),
+        # so shorter windows would reject lookups on a healthy cluster.
+        # HTTP treats 0 as "never serve stale".
+        if self.provider == "configmap" and self.max_stale_seconds < 2:
+            raise ValueError(
+                "[tenants] max_stale_seconds must be at least 2 when provider='configmap'."
+            )
         return self
 
 

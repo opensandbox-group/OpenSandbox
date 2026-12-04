@@ -162,6 +162,7 @@ def test_schedule_create_records_published_shape(monkeypatch) -> None:
         id="sbx-pool",
         status=SandboxStatus(state="Pending"),
         createdAt=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        entrypoint=["sleep"],
     )
     tasks = _Tasks()
     schedule_lifecycle_history_create(tasks, request, response)  # type: ignore[arg-type]

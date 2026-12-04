@@ -118,6 +118,7 @@ func (c *Controller) deleteSessionAndCleanup(session string) error {
 	}
 	c.jupyterClientMap.Delete(session)
 	c.deleteDefaultSessionByID(session)
+	kernel.markDeletedAndDisconnect()
 	return nil
 }
 

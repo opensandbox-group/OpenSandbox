@@ -46,6 +46,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -357,7 +358,8 @@ class SandboxesAdapterTest {
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals("snap-123", payload["snapshotId"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, payload["image"])
-        assertEquals(JsonNull, payload["entrypoint"])
+        assertFalse("entrypoint" in payload)
+        assertEquals(JsonNull, payload["timeout"])
     }
 
     @Test

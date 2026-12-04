@@ -232,7 +232,7 @@ def test_get_endpoint_rejects_non_numeric_port(
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_get_endpoint_passes_expires_to_service(
