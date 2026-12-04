@@ -17,10 +17,22 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
 from typing import cast
-import pytest
+from unittest.mock import Mock
 
-from opensandbox_server.api.schema import CreateSnapshotRequest
+import pytest
+from fastapi import HTTPException
+
+from opensandbox_server.api.schema import (
+    CreateSandboxRequest,
+    CreateSandboxResponse,
+    CreateSnapshotRequest,
+)
+from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
@@ -28,6 +40,7 @@ from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathNotFound,
 )
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
+from opensandbox_server.services.fast_sandbox.service import FastSandboxService
 from opensandbox_server.services.fast_sandbox.snapshot_runtime import (
     PLURAL,
     SNAPSHOT_ID_LABEL_KEY,
@@ -35,8 +48,15 @@ from opensandbox_server.services.fast_sandbox.snapshot_runtime import (
     FastSandboxSnapshotRuntime,
     snapshot_id_from_crd,
 )
+from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotRecord,
+    SnapshotState,
+    SnapshotStatusRecord,
+)
+from opensandbox_server.services.snapshot_repository import SnapshotListQuery
+from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SnapshotRuntimePreflightError,
@@ -50,19 +70,23 @@ SANDBOX_ID = "fsb-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 class FakeFastPathClient:
     def __init__(self) -> None:
         self.create_requests: list = []
+        self.restore_requests: list[pb2.CreateSandboxRequest] = []
         self.deleted: list[tuple[str, str]] = []
         self.get_by_name: dict[tuple[str, str], object] = {}
         self.get_snapshot_error: Exception | None = None
         self.create_error: Exception | None = None
         self.get_sandbox_error: Exception | None = None
+        self.get_sandbox_error_after_submit: Exception | None = None
         self.get_sandbox_calls: list[tuple[str, str]] = []
         # Per-sandbox limits reported by SandboxInfo.resources.
         self.sandbox_limits: tuple[str, str] | None = None
 
     def get_sandbox(self, namespace: str, sandbox_name: str, *, expected_uid: str = ""):
+        self.get_sandbox_calls.append((namespace, sandbox_name))
         if self.get_sandbox_error is not None:
             raise self.get_sandbox_error
-        self.get_sandbox_calls.append((namespace, sandbox_name))
+        if self.create_requests and self.get_sandbox_error_after_submit is not None:
+            raise self.get_sandbox_error_after_submit
 
         class _Limits:
             def __init__(self, cpu, memory):
@@ -93,6 +117,12 @@ class FakeFastPathClient:
             snapshot = object()
 
         return _Response()
+
+    async def create_sandbox_async(
+        self, request: pb2.CreateSandboxRequest, *, wait_timeout_millis: int
+    ) -> pb2.CreateSandboxResponse:
+        self.restore_requests.append(request)
+        return pb2.CreateSandboxResponse(sandbox=pb2.SandboxInfo(ready=True))
 
     def get_sandbox_snapshot(self, namespace: str, snapshot_name: str, *, expected_uid: str = ""):
         if self.get_snapshot_error is not None:
@@ -145,17 +175,14 @@ class WatchRecordingK8sClient:
         self.custom_object_reads.append((group, version, namespace, plural, name))
         if self.sandbox_cr_error is not None:
             raise self.sandbox_cr_error
-        cr = self.sandbox_crs.get((namespace, name))
-        if cr is None:
-            raise KeyError((namespace, name))
-        return cr
+        return self.sandbox_crs.get((namespace, name))
 
     def stop_informers(self) -> None:
         self.stopped += 1
 
 
-def _sandbox_cr(image: str) -> dict:
-    return {"spec": {"image": image}}
+def _sandbox_cr(image: str, **spec_fields: object) -> dict:
+    return {"spec": {"image": image, **spec_fields}}
 
 
 def _runtime(
@@ -173,6 +200,69 @@ def _runtime(
         namespace="default",
     )
     return runtime, fastpath, k8s
+
+
+class _RunningSandboxService:
+    @staticmethod
+    def get_sandbox(sandbox_id: str) -> dict:
+        return {"id": sandbox_id, "status": {"state": "Running"}}
+
+
+_SnapshotStack = tuple[
+    PersistedSnapshotService, SQLiteSnapshotRepository, FakeFastPathClient, WatchRecordingK8sClient
+]
+
+
+@pytest.fixture
+def snapshot_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_SnapshotStack]:
+    runtime, fastpath, k8s = _runtime()
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo
+    )
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
+    try:
+        yield service, repo, fastpath, k8s
+    finally:
+        service.close()
+
+
+async def _restore_snapshot(
+    fastpath: FakeFastPathClient, snapshot_id: str, limits: dict[str, str]
+) -> CreateSandboxResponse:
+    k8s = Mock(spec=K8sClient)
+    k8s.get_cached_custom_object.return_value = None
+    k8s.get_custom_object.return_value = {
+        "spec": {
+            "sandboxResources": {
+                "mode": "ResourceAware",
+                "cpu": "1",
+                "memory": "512Mi",
+                "overcommitRatio": {"cpu": "2", "memory": "2"},
+            },
+        },
+    }
+    service = FastSandboxService(
+        AppConfig(
+            runtime=RuntimeConfig(
+                type="kubernetes", execd_image="ghcr.io/opensandbox/execd:latest"
+            ),
+            kubernetes=KubernetesRuntimeConfig(namespace="default"),
+        ),
+        fastpath_client=cast(FastPathClient, fastpath),
+        k8s_client=k8s,
+    )
+    request = CreateSandboxRequest.model_validate(
+        {"snapshotId": snapshot_id, "timeout": 600, "resourceLimits": limits}
+    )
+    return await service.create_sandbox(await resolve_sandbox_image_from_request(request))
+
+
+def _publish_full_snapshot(fastpath: FakeFastPathClient, snapshot_id: str) -> None:
+    name = build_public_snapshot_name(snapshot_id)
+    fastpath.get_by_name[("default", name)] = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, template_name=name, mode=pb2.SNAPSHOT_MODE_FULL)
+    )
 
 
 def test_supports_create_snapshot() -> None:
@@ -212,14 +302,148 @@ def test_create_snapshot_submits_intent_without_waiting() -> None:
     assert request.metadata[SNAPSHOT_ID_METADATA_KEY] == SNAPSHOT_ID
 
 
-def test_create_snapshot_records_source_sandbox_limits() -> None:
-    fastpath = FakeFastPathClient()
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_request", "live_read_error"),
+    [
+        (
+            CreateSnapshotRequest.model_validate({}),
+            FastPathError("UNAVAILABLE", "fastlet unavailable"),
+        ),
+        (
+            CreateSnapshotRequest.model_validate({"mode": "full"}),
+            FastPathNotFound("NOT_FOUND", "source sandbox gone"),
+        ),
+    ],
+    ids=["omitted-unavailable", "explicit-full-source-gone"],
+)
+async def test_full_snapshot_replays_source_limits_when_live_read_fails(
+    snapshot_stack: _SnapshotStack,
+    snapshot_request: CreateSnapshotRequest,
+    live_read_error: FastPathError,
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "alpine:3.19", resources={"limits": {"cpu": 2, "memory": "1Gi"}}
+    )
+    fastpath.get_sandbox_error_after_submit = live_read_error
+
+    created = service.create_snapshot(SANDBOX_ID, snapshot_request)
+    reads_at_submission = fastpath.get_sandbox_calls.copy()
+    _publish_full_snapshot(fastpath, created.id)
+
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    limits = {"cpu": "2", "memory": "1Gi"}
+    restored = await _restore_snapshot(fastpath, created.id, limits)
+
+    record = repo.get(created.id)
+    assert record is not None
+    assert record.status.state == SnapshotState.READY
+    assert record.restore_config.limits == limits
+    assert reads_at_submission == [("default", SANDBOX_ID)]
+    assert restored.status.state == "Running"
+    assert len(fastpath.restore_requests) == 1
+    restored_limits = fastpath.restore_requests[0].resources.limits
+    assert (restored_limits.cpu, restored_limits.memory) == ("2", "1Gi")
+
+    with pytest.raises(HTTPException) as mismatch:
+        await _restore_snapshot(fastpath, created.id, {"cpu": "1", "memory": "512Mi"})
+    assert mismatch.value.status_code == 400
+    detail = cast(dict[str, str], mismatch.value.detail)
+    assert "the snapshot's recorded" in detail["message"]
+    assert len(fastpath.restore_requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["unavailable", "not-found", "cpu-only", "memory-only"])
+async def test_full_snapshot_retries_after_source_limits_can_be_confirmed(
+    snapshot_stack: _SnapshotStack, fault: str
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    source = ("default", SANDBOX_ID)
+    limits = {"cpu": "2", "memory": "1Gi"}
+    if fault == "unavailable":
+        k8s.sandbox_cr_error = RuntimeError("Kubernetes API unavailable")
+    elif fault == "not-found":
+        del k8s.sandbox_crs[source]
+    else:
+        key = fault.removesuffix("-only")
+        k8s.sandbox_crs[source] = _sandbox_cr(
+            "alpine:3.19", resources={"limits": {key: limits[key]}}
+        )
+
+    with pytest.raises(HTTPException) as failed:
+        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+    assert failed.value.status_code == 500
+    detail = cast(dict[str, str], failed.value.detail)
+    assert detail["code"] == "SNAPSHOT::RUNTIME_CREATE_FAILED"
+    assert fastpath.create_requests == []
+    assert repo.list(SnapshotListQuery()).total_items == 0
+
+    k8s.sandbox_cr_error = None
+    k8s.sandbox_crs[source] = _sandbox_cr("alpine:3.19", resources={"limits": limits})
+    created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+    _publish_full_snapshot(fastpath, created.id)
+
+    assert len(fastpath.create_requests) == 1
+    assert repo.list(SnapshotListQuery()).total_items == 1
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    await _restore_snapshot(fastpath, created.id, limits)
+    restored_limits = fastpath.restore_requests[0].resources.limits
+    assert (restored_limits.cpu, restored_limits.memory) == ("2", "1Gi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["pool-default-source", "legacy-ready"])
+async def test_full_snapshot_without_overrides_restores_with_pool_defaults(
+    snapshot_stack: _SnapshotStack, legacy: bool
+) -> None:
+    service, repo, fastpath, _ = snapshot_stack
+    if legacy:
+        snapshot_id = SNAPSHOT_ID
+        repo.create(
+            SnapshotRecord(
+                id=snapshot_id,
+                source_sandbox_id=SANDBOX_ID,
+                status=SnapshotStatusRecord(state=SnapshotState.READY),
+            )
+        )
+        with closing(sqlite3.connect(repo.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE snapshots SET restore_config = ? WHERE id = ?",
+                ('{"image": "legacy-template", "backend": "fsb"}', snapshot_id),
+            )
+    else:
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+        snapshot_id = created.id
+        _publish_full_snapshot(fastpath, snapshot_id)
+        assert service.get_snapshot(snapshot_id).status.state == SnapshotState.READY.value
+
+    record = repo.get(snapshot_id)
+    assert record is not None
+    assert record.restore_config.limits is None
+    restored = await _restore_snapshot(fastpath, snapshot_id, {"cpu": "1", "memory": "512Mi"})
+    assert restored.status.state == "Running"
+    assert not fastpath.restore_requests[0].HasField("resources")
+
+
+def test_unfinished_full_snapshot_recovers_source_limits_when_it_becomes_ready(
+    snapshot_stack: _SnapshotStack,
+) -> None:
+    service, repo, fastpath, _ = snapshot_stack
+    repo.create(
+        SnapshotRecord(
+            id=SNAPSHOT_ID,
+            source_sandbox_id=SANDBOX_ID,
+        )
+    )
     fastpath.sandbox_limits = ("2", "1Gi")
-    runtime, _, _ = _runtime(fastpath=fastpath)
+    _publish_full_snapshot(fastpath, SNAPSHOT_ID)
 
-    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
-
-    assert status.resource_limits == {"cpu": "2", "memory": "1Gi"}
+    assert service.get_snapshot(SNAPSHOT_ID).status.state == SnapshotState.READY.value
+    record = repo.get(SNAPSHOT_ID)
+    assert record is not None
+    assert record.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
 
 
 def test_create_snapshot_maps_fastpath_errors_to_failed() -> None:
@@ -248,40 +472,33 @@ def test_create_snapshot_reports_snapshot_persisted_before_the_error(phase: int)
     fastpath.get_by_name[("tenant-a", build_public_snapshot_name(SNAPSHOT_ID))] = _Response(
         _Info(phase)
     )
-    runtime, _, _ = _runtime(fastpath=fastpath)
+    runtime, _, k8s = _runtime(fastpath=fastpath)
+    k8s.sandbox_crs[("tenant-a", SANDBOX_ID)] = _sandbox_cr(
+        "alpine:3.19", resources={"limits": {"cpu": "2", "memory": "1Gi"}}
+    )
 
     status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
 
     assert status.state == SnapshotState.CREATING
     assert status.reason == "snapshot_runtime_submitted"
+    assert status.resource_limits == {"cpu": "2", "memory": "1Gi"}
 
 
-def test_service_records_a_recovered_snapshot_that_already_failed(tmp_path) -> None:
-    fastpath = FakeFastPathClient()
+def test_service_records_a_recovered_snapshot_that_already_failed(
+    snapshot_stack: _SnapshotStack,
+) -> None:
+    service, _, fastpath, _ = snapshot_stack
     fastpath.create_error = FastPathError("DEADLINE_EXCEEDED", "deadline exceeded")
     # The snapshot id is generated by the service, so answer for any name.
     fastpath.get_sandbox_snapshot = lambda namespace, snapshot_name, **_: _Response(  # type: ignore[method-assign]
         _Info(pb2.SNAPSHOT_PHASE_FAILED, message="commit job crashed")
     )
-    runtime, _, _ = _runtime(fastpath=fastpath)
-
-    class _SandboxService:
-        @staticmethod
-        def get_sandbox(sandbox_id: str):
-            return {"id": sandbox_id, "status": {"state": "Running"}}
-
-    service = PersistedSnapshotService(
-        SQLiteSnapshotRepository(tmp_path / "snapshots.db"),
-        _SandboxService(),
-        snapshot_runtime=runtime,
-    )
     # The create succeeds and writes the row; reading it converges the row to
     # the snapshot's real state, and the snapshot is kept for delete to clean up.
-    try:
-        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="lost-reply"))
-        snapshot = service.get_snapshot(created.id)
-    finally:
-        service.close()
+    created = service.create_snapshot(
+        SANDBOX_ID, CreateSnapshotRequest(name="lost-reply", mode=None)
+    )
+    snapshot = service.get_snapshot(created.id)
 
     assert snapshot.status.state == SnapshotState.FAILED.value
     assert fastpath.deleted == []
@@ -376,6 +593,7 @@ def test_preflight_accepts_rootfs_only_for_oci_source() -> None:
 
 def test_create_snapshot_passes_rootfs_only_mode() -> None:
     fastpath = FakeFastPathClient()
+    fastpath.sandbox_limits = ("2", "1Gi")
     k8s = WatchRecordingK8sClient()
     k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr("oci://reg.example.com/tpl@sha256:a")
     runtime, fastpath, _ = _runtime(fastpath=fastpath, k8s=k8s)
@@ -384,6 +602,7 @@ def test_create_snapshot_passes_rootfs_only_mode() -> None:
 
     assert status.state == SnapshotState.CREATING
     assert status.mode == "rootfsOnly"
+    assert status.resource_limits == {"cpu": "2", "memory": "1Gi"}
     assert fastpath.create_requests[0].mode == pb2.SNAPSHOT_MODE_ROOTFS_ONLY
 
 

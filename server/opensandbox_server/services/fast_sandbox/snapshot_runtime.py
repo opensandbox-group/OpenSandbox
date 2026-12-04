@@ -163,8 +163,9 @@ class FastSandboxSnapshotRuntime:
         ns = namespace if namespace is not None else self._namespace
         self._ensure_namespace_watch(ns)
 
-        source_image = self._source_sandbox_image(ns, sandbox_id)
-        if source_image is None:
+        source_spec = self._source_sandbox_spec(ns, sandbox_id)
+        source_image = source_spec.get("image")
+        if not source_image:
             # The encoding decides template_name semantics; guessing wrong is
             # a guaranteed upstream rejection.
             return SnapshotRuntimeStatus(
@@ -177,13 +178,32 @@ class FastSandboxSnapshotRuntime:
                 ),
             )
 
+        mode = normalize_snapshot_mode(mode)
+        resource_limits = None
+        # Only an omitted resources field confirms that the source uses pool defaults.
+        if mode is None and "resources" in source_spec:
+            resources = source_spec["resources"]
+            limits = resources.get("limits") if isinstance(resources, dict) else None
+            cpu = limits.get("cpu") if isinstance(limits, dict) else None
+            memory = limits.get("memory") if isinstance(limits, dict) else None
+            if not all(type(limit) in (str, int) and str(limit).strip() for limit in (cpu, memory)):
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_create_failed",
+                    message=(
+                        f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
+                        "resources must include both CPU and memory limits."
+                    ),
+                )
+            resource_limits = {"cpu": str(cpu), "memory": str(memory)}
+
         request = pb2.CreateSandboxSnapshotRequest(
             request_id=snapshot_name,
             sandbox=namespaced_reference(ns, sandbox_id),
         )
         if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
             request.mode = pb2.SNAPSHOT_MODE_ROOTFS_ONLY
-        if not source_image.startswith(OCI_IMAGE_PREFIX):
+        if not str(source_image).startswith(OCI_IMAGE_PREFIX):
             # native publishes under a template-name index key; OCI snapshots
             # omit it and restore from the returned manifest_ref.
             request.template_name = snapshot_name
@@ -224,6 +244,8 @@ class FastSandboxSnapshotRuntime:
                     f"Could not check fsb snapshot {snapshot_name} after a failed create "
                     f"({exc}): {probe_exc}"
                 )
+        if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
+            resource_limits = self._source_sandbox_limits(ns, sandbox_id)
         return SnapshotRuntimeStatus(
             state=SnapshotState.CREATING,
             reason="snapshot_runtime_submitted",
@@ -232,8 +254,8 @@ class FastSandboxSnapshotRuntime:
                 "completion is observed via watch."
             ),
             backend=_BACKEND_FSB,
-            resource_limits=self._source_sandbox_limits(ns, sandbox_id),
-            mode=normalize_snapshot_mode(mode),
+            resource_limits=resource_limits,
+            mode=mode,
         )
 
     def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
@@ -253,8 +275,7 @@ class FastSandboxSnapshotRuntime:
             )
             return None
 
-    def _source_sandbox_image(self, namespace: str, sandbox_id: str) -> Optional[str]:
-        """The source Sandbox CR's image, or None when unreadable."""
+    def _source_sandbox_spec(self, namespace: str, sandbox_id: str) -> dict:
         try:
             cr = self._k8s_client.get_custom_object(
                 group=GROUP,
@@ -268,10 +289,9 @@ class FastSandboxSnapshotRuntime:
                 f"Failed to read Sandbox CR {namespace}/{sandbox_id} before "
                 f"snapshot: {exc}"
             )
-            return None
+            return {}
         spec = cr.get("spec") if isinstance(cr, dict) else None
-        image = spec.get("image") if isinstance(spec, dict) else None
-        return str(image) if image else None
+        return spec if isinstance(spec, dict) else {}
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)
@@ -322,8 +342,8 @@ class FastSandboxSnapshotRuntime:
 
         status = self._status_from_info(response.snapshot)
         if status.state == SnapshotState.READY and source_sandbox_id:
-            # Retry point for a transient read failure at creation: the
-            # source still exists at its terminal transition.
+            # Fill missing limits for RootfsOnly and Full snapshots that were
+            # already creating before limits were captured from the source CR.
             status = replace(
                 status,
                 resource_limits=self._source_sandbox_limits(ns, source_sandbox_id),
