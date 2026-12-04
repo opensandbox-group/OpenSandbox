@@ -103,3 +103,35 @@ func TestSourcePodTemplateForPause_LastDuplicateEnvWins(t *testing.T) {
 	assert.Empty(t, mount.SubPath)
 	assert.Equal(t, "$(POD_NAME)", mount.SubPathExpr)
 }
+
+func TestSourcePodTemplateForPause_SkipsPodScopedVolumes(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-abc"},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{
+				{Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared"}}},
+				{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+				{Name: "ephemeral", VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{}}},
+				{Name: "inline-csi", VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{Driver: "example.csi"}}},
+			},
+			Containers: []corev1.Container{{
+				Name: "sandbox",
+				Env:  []corev1.EnvVar{podNameEnv("POD_NAME")},
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "workspace", MountPath: "/workspace", SubPathExpr: "$(POD_NAME)"},
+					{Name: "scratch", MountPath: "/scratch", SubPathExpr: "$(POD_NAME)"},
+					{Name: "ephemeral", MountPath: "/ephemeral", SubPathExpr: "$(POD_NAME)"},
+					{Name: "inline-csi", MountPath: "/csi", SubPathExpr: "$(POD_NAME)"},
+				},
+			}},
+		},
+	}
+
+	mounts := sourcePodTemplateForPause(pod).Spec.Containers[0].VolumeMounts
+	assert.Equal(t, "pool-abc", mounts[0].SubPath)
+	assert.Empty(t, mounts[0].SubPathExpr)
+	for _, podScoped := range mounts[1:] {
+		assert.Empty(t, podScoped.SubPath, podScoped.MountPath)
+		assert.Equal(t, "$(POD_NAME)", podScoped.SubPathExpr, podScoped.MountPath)
+	}
+}

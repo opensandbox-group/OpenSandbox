@@ -123,17 +123,22 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 
 // pinPodNameSubPaths freezes subPathExpr values derived from metadata.name. The
 // resumed Pod gets a different name, so an unresolved $(POD_NAME) would mount a
-// different directory than the paused Pod used.
+// different directory than the paused Pod used. Volumes created per Pod start
+// empty on resume, so their mounts keep following the new Pod name.
 func pinPodNameSubPaths(spec *corev1.PodSpec, podName string) {
+	podScoped := map[string]bool{}
+	for _, volume := range spec.Volumes {
+		podScoped[volume.Name] = volume.EmptyDir != nil || volume.Ephemeral != nil || volume.CSI != nil
+	}
 	for i := range spec.InitContainers {
-		pinContainerPodNameSubPaths(&spec.InitContainers[i], podName)
+		pinContainerPodNameSubPaths(&spec.InitContainers[i], podName, podScoped)
 	}
 	for i := range spec.Containers {
-		pinContainerPodNameSubPaths(&spec.Containers[i], podName)
+		pinContainerPodNameSubPaths(&spec.Containers[i], podName, podScoped)
 	}
 }
 
-func pinContainerPodNameSubPaths(container *corev1.Container, podName string) {
+func pinContainerPodNameSubPaths(container *corev1.Container, podName string, podScoped map[string]bool) {
 	// The last definition of a name wins, as in kubelet env resolution.
 	podNameVars := map[string]bool{}
 	for _, env := range container.Env {
@@ -142,7 +147,7 @@ func pinContainerPodNameSubPaths(container *corev1.Container, podName string) {
 	}
 	for i := range container.VolumeMounts {
 		mount := &container.VolumeMounts[i]
-		if mount.SubPathExpr == "" {
+		if mount.SubPathExpr == "" || podScoped[mount.Name] {
 			continue
 		}
 		if resolved, ok := resolvePodNameSubPathExpr(mount.SubPathExpr, podNameVars, podName); ok {
