@@ -5004,6 +5004,36 @@ class TestDockerVolumeValidation:
         assert service._ossfs_mount_ref_counts[mount_key] == 1
         assert mounted[mount_key] is True
 
+    def test_unmounting_one_path_does_not_block_another(self, mock_docker):
+        released_key = "/mnt/ossfs/bucket-a/task-001"
+        other_key = "/mnt/ossfs/bucket-b/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[released_key] = 1
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+        blocked_during_unmount = []
+
+        def unmount(_cmd, **_kwargs):
+            creator.start()
+            creator.join(timeout=5)
+            blocked_during_unmount.append(creator.is_alive())
+            return MagicMock(returncode=0, stderr="")
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(other_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path"),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: path == released_key,
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(released_key)
+            creator.join(timeout=5)
+
+        assert blocked_during_unmount == [False]
+        assert service._ossfs_mount_ref_counts == {other_key: 1}
+
     def test_restore_existing_sandboxes_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-test-3/task-001"
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
