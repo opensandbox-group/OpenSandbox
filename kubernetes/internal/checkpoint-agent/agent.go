@@ -596,6 +596,12 @@ func (a *Agent) taskID(ctx context.Context, pod *corev1.Pod) (string, error) {
 }
 
 func (a *Agent) succeed(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, pod *corev1.Pod, artifact ArtifactRef, fingerprint *sandboxv1alpha1.RuntimeFingerprint, restoreManifestDigest, restoreImageRef string, workloadProcessArgs []string) error {
+	// The prebuilt-restore-Pod fast path (OSEP-0015 restore latency) builds its
+	// gated Pod from Status.RestoreWorkloadTemplate. The Rootfs path records it
+	// in the controller's handlePending; the VM path leaves Pending resolution
+	// to this agent, so it must record the same source template here, otherwise
+	// warmmapping never prebuilds a restore Pod for VM snapshots.
+	workloadTemplate := a.sourceWorkloadTemplate(ctx, snapshot)
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := a.Client.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
@@ -617,9 +623,28 @@ func (a *Agent) succeed(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSn
 		latest.Status.WorkloadProcessArgs = workloadProcessArgs
 		latest.Status.RuntimeFingerprint = fingerprint
 		latest.Status.Resources = podResources(pod)
+		if workloadTemplate != nil {
+			latest.Status.RestoreWorkloadTemplate = workloadTemplate.DeepCopy()
+		}
 		setAgentConditions(&latest.Status, true, "SnapshotReady", "VM checkpoint artifact is ready")
 		return a.Client.Status().Update(ctx, latest)
 	})
+}
+
+// sourceWorkloadTemplate resolves the source BatchSandbox template so a VM
+// snapshot records the same RestoreWorkloadTemplate the Rootfs path persists in
+// the controller. A missing BatchSandbox or template is non-fatal: the snapshot
+// still succeeds, only the prebuilt-restore-Pod fast path is skipped and restore
+// falls back to the deterministic Pod creation.
+func (a *Agent) sourceWorkloadTemplate(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) *corev1.PodTemplateSpec {
+	if a.readClient() == nil || strings.TrimSpace(snapshot.Spec.SandboxName) == "" {
+		return nil
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{}
+	if err := a.readClient().Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Spec.SandboxName}, bs); err != nil {
+		return nil
+	}
+	return bs.Spec.Template
 }
 
 func (a *Agent) fail(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, code string, cause error) error {
