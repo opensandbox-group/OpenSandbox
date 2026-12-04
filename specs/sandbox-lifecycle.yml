@@ -642,8 +642,8 @@ paths:
         - name: metadata
           in: query
           description: |
-            Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-            Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+            Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+            Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
           schema:
             type: string
           style: form
@@ -660,6 +660,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -911,6 +912,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
@@ -1334,7 +1336,7 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
-            OpenSandboxOrigin:
+            OPEN-SANDBOX-ORIGIN:
               $ref: '#/components/headers/SandboxOrigin'
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -1420,6 +1422,7 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 20
       responses:
         '200':
