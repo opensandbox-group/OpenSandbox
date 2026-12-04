@@ -73,6 +73,7 @@ Operators can already mount a static PVC through `Pool.spec.template`. `pool_sta
 - **Caller-chosen PVC or sub-path prefix**: Pooled mode cannot select storage per request.
 - **Pool-provisioned per-Pod PVCs**: StatefulSet-style `volumeClaimTemplates` on `Pool` may be a follow-up.
 - **Terminal Pod or container failures**: Recovering Pods that end in `Failed` is out of scope. Existing non-pooled provisioning recovery, including eligible admission failures, is unchanged.
+- **Taskless pooled sandboxes**: A `BatchSandbox` without `spec.taskTemplate` has no task scheduler and therefore no replacement budget, so its Pods are not recreated. A BatchSandbox-level budget may be a follow-up.
 - **Directory cleanup**: Removing per-Pod directories after a sandbox ends stays with the operator.
 - **Connection continuity**: Existing connections are interrupted, and clients that cached a direct Pod IP endpoint must fetch it again.
 - **Fast Sandbox runtime**: This proposal covers the Kubernetes `BatchSandbox` / `Pool` runtime only.
@@ -83,7 +84,7 @@ Operators can already mount a static PVC through `Pool.spec.template`. `pool_sta
 - **Contracts**: Annotation keys and JSON shapes (`alloc-status`, `alloc-release`, `endpoints`) do not change. The only API change is one additive optional `Pool` field.
 - **Identity**: A replacement keeps the reserved name, stays allocated to the same `BatchSandbox` and is never handed to another sandbox. Each task is bound back to its own Pod, also after a controller restart.
 - **Status**: While a replacement is pending, `taskFailed` stays 0 and the task is counted as pending.
-- **Safety**: A Pod is recreated only after it is `NotFound`. Released names, deleting or terminal sandboxes and completed tasks are never recreated or reset.
+- **Safety**: A Pod is recreated only after it is `NotFound`. Released names and deleting or terminal sandboxes are never recreated. Completed tasks are never reset while the controller still holds their outcome; after a controller restart the limit in [§2](#2-stable-task-to-pod-binding) applies.
 - **Capacity**: Replacement creation shares `PoolMax` with buffer replenishment and comes before it.
 - **Bounded**: Attempts and waiting time per Pod are limited. Exhaustion falls back to the existing `releaseMissingPod` path.
 
@@ -99,7 +100,7 @@ metadata:
 spec:
   allocatedPodReplacementPolicy: Recreate   # new, default Never
   recycleStrategy:
-    type: Delete                            # recommended with per-Pod directories
+    type: Delete                            # default; Recreate needs Delete
   template:
     spec:
       volumes:
@@ -146,7 +147,7 @@ The sandbox ID, the reservation and the Pod name stay the same. The Pod UID and 
 - **At-least-once start**: The sandbox task runs again. The root filesystem, `emptyDir` volumes and in-memory state are reset; only volumes outside the Pod persist.
 - **Endpoint change**: The Pod IP changes and the `endpoints` annotation is refreshed. New ingress requests resolve the endpoint from the informer cache and reach the replacement after convergence and task startup. Requests may fail during recovery.
 - **Readiness**: `BatchSandbox.status.ready` counts Ready Pods, and a warm Pod is Ready before dispatch. As on first allocation, Pod readiness does not prove that execd is serving.
-- **Recycle strategy**: With `Restart` or `Noop`, the same Pod, and therefore the same `$(POD_NAME)` directory, is reused by the next sandbox. Pools that keep per-sandbox data in Pod-name directories should use `Delete`.
+- **Recycle strategy**: `Recreate` takes effect only with `recycleStrategy.type: Delete` (the default). With another strategy the Pool behaves as `Never` and emits a `PodReplacementDisabled` Warning event when an allocated Pod goes missing. With `Restart` or `Noop`, the same Pod, and therefore the same `$(POD_NAME)` directory, would be reused by the next sandbox. A replacement stuck in `Unschedulable` or `ImagePullBackOff` would also block the give-up path: `Restart` rejects non-Running Pods, so `alloc-released` is never written, and `Noop` returns the unusable Pod as idle.
 - **Directory cleanup**: A sample CronJob may delete directories with no matching Pod, but it must keep paths still referenced by active or paused sandboxes, including resumed sandboxes whose Pod names differ from the directory name.
 - **Volume access mode**: ReadWriteMany is recommended. ReadWriteOnce volumes can delay the replacement while the volume detaches from the old node.
 - **Auto-assign**: A sandbox created with `poolRef: "*"` follows the policy of the Pool it is assigned to. Callers that need replacement should name the Pool.
@@ -189,7 +190,7 @@ type PoolSpec struct {
 }
 ```
 
-`make manifests generate` regenerates the CRD, DeepCopy and `manifests/charts/base/files/crds.yaml`. RBAC does not change, because the controller can already create Pods.
+`Recreate` takes effect only with the `Delete` recycle strategy, which is also what an omitted `recycleStrategy` means (see [Notes/Constraints/Caveats](#notesconstraintscaveats)). Both controllers check this at runtime instead of through a CRD validation rule, because CEL validation needs Kubernetes 1.25 and the charts support 1.22. `make manifests generate` regenerates the CRD, DeepCopy and `manifests/charts/base/files/crds.yaml`. RBAC does not change, because the controller can already create Pods.
 
 ### 2. Stable task-to-Pod binding
 
@@ -197,7 +198,7 @@ Task names are `<sandbox>-<index>`, and the pooled Pod index comes from the pers
 
 - **Pinned initial assignment**: Today `assignTaskNodes` gives each unassigned task the first free, ready Pod, so with `alloc=[A,B]` and A not yet ready, task 0 takes B. In `Recreate` Pools the initial assignment is pinned as well: task 0 waits for A. `Never` Pools keep first-free assignment.
 - **Policy resolution**: The BatchSandbox controller resolves the policy from the referenced Pool on every reconcile, independently of the fixed-capacity check, and passes it to the scheduler before recovery.
-- **Policy changes**: Rebind mode applies to a sandbox only if every pinned task that is bound already sits on its pinned Pod. Tasks without a pin, such as ones left over from a scale-in, do not count. A sandbox allocated under `Never` whose bindings do not match the index order keeps `Never` semantics, and the controller emits a `PodReplacementDisabled` Warning event. The Pool controller does not see the bindings, so it may still recreate a deleted Pod of such a sandbox; the sandbox then hands the Pod back as under `Never`. Switching a Pool back to `Never` stops further replacements and keeps existing bindings.
+- **Policy changes**: Rebind mode applies to a sandbox only if every pinned task that is bound already sits on its pinned Pod. Tasks without a pin, such as ones left over from a scale-in, do not count. A sandbox allocated under `Never` whose bindings do not match the index order keeps `Never` semantics, and the controller emits a `PodReplacementDisabled` Warning event. The Pool controller does not see the bindings, so it may still recreate a deleted Pod of such a sandbox; the sandbox then hands the Pod back as under `Never`. Switching a Pool back to `Never` stops further replacements and keeps existing bindings. Tasks still waiting for a replacement give up through `releaseMissingPod` on the next reconcile, so they reach the normal release path instead of staying pending.
 
 In rebind mode, when the binding of an unfinished task that is not being deleted and not `releasing` or `released` becomes invalid:
 
@@ -215,6 +216,7 @@ The Pool controller already confirms reservations whose Pods are not listed and 
 1. The reservation belongs to an existing `BatchSandbox` without a deletion timestamp.
 2. The sandbox is not `Pausing`, `Paused`, `Completed`, `Succeed` or `Failed`, and has no terminal Pod failure condition.
 3. The name is not in the sandbox's `alloc-release` or released set.
+4. The sandbox has a `spec.taskTemplate`. Without one there is no task scheduler, and therefore no replacement budget or give-up path.
 
 The controller builds the Pod as `createPoolPod` does, with the same labels, owner reference and current revision, but sets `Name` to the reserved name instead of using `GenerateName`. Today `scalePool` counts allocated Pods from the listed Pods only, so a missing reservation is invisible to it. Replacement candidates are created first, bounded by `PoolMax` only, and then count as not-ready Pods against the buffer's scale concurrency budget. They are not counted as allocated: otherwise surplus idle Pods above `bufferMax` would offset the replacement in the desired count, and neither the replacement nor the scale-in would happen. Reservation accounting (`Status.Allocated`) is unchanged. A successful replacement emits a `PodReplaced` event on the Pool.
 
@@ -241,7 +243,7 @@ This fix applies to every pooled pause, independent of the replacement policy, a
 ### 6. Configuration and documentation
 
 - **feature-flags**: Add `pool-pod-replacement-max-attempts` and `pool-pod-replacement-timeout` to `controller_config.go` with the same hot reload and invalid-value fallback as the pod recovery keys. Expose them as `controller.poolPodReplacement.*` Helm values. The `feature-flags` ConfigMap renders when either `podRecovery` or `poolPodReplacement` is set, and each block is wrapped in its own `with` so that an unset block is never dereferenced.
-- **Docs**: Describe the policy and the RWX plus `subPathExpr` pattern in `docs/architecture/control-plane/operator.md`, add the keys to the `kubernetes/AGENTS.md` ConfigMap contracts, and document the recycle recommendation, cleanup constraints and endpoint re-resolution next to the pod recovery guide.
+- **Docs**: Describe the policy and the RWX plus `subPathExpr` pattern in `docs/architecture/control-plane/operator.md`, add the keys to the `kubernetes/AGENTS.md` ConfigMap contracts, and document the recycle requirement, cleanup constraints and endpoint re-resolution next to the pod recovery guide.
 
 ## Test Plan
 
@@ -249,10 +251,10 @@ This fix applies to every pooled pause, independent of the replacement policy, a
 |---|---|
 | Scheduler unit | In rebind mode an invalid binding returns the task to pending with its pinned name, without `Failed` or `Released`. A task binds only to its pinned Pod, including on initial assignment when an earlier Pod is not ready, and never to a Pod the Pool does not control. With two replicas whose Pods are both deleted, each task gets its own Pod back. Completed tasks keep their outcome. `Never` keeps first-free assignment and the `pod_identity_test.go` and `stale_binding_test.go` behavior. |
 | Status accounting | A pending replacement counts as pending with `taskFailed` 0. A task that gives up after being unbound reaches the release path and `taskFailed`. `Never` counts are unchanged. |
-| Pool controller (envtest) | `Recreate` recreates a deleted allocated Pod under the same name with the current revision. Nothing happens while the Pod is terminating, for released names, or for deleting, paused, completed or terminally failed sandboxes. `AlreadyExists` is handled. Replacement plus buffer creation respects `PoolMax`, and a surplus idle Pod above `bufferMax` neither blocks the replacement nor survives the scale-in. `alloc-status` order stays stable when allocations are appended. `Never` keeps the reservation-preservation test in `pool_controller_test.go`. |
+| Pool controller (envtest) | `Recreate` recreates a deleted allocated Pod under the same name with the current revision. Nothing happens while the Pod is terminating, for released names, for taskless sandboxes, or for deleting, paused, completed or terminally failed sandboxes. With `Restart` or `Noop` recycling, `Recreate` behaves as `Never` and the Pool emits `PodReplacementDisabled`. `AlreadyExists` is handled. Replacement plus buffer creation respects `PoolMax`, and a surplus idle Pod above `bufferMax` neither blocks the replacement nor survives the scale-in. `alloc-status` order stays stable when allocations are appended. `Never` keeps the reservation-preservation test in `pool_controller_test.go`. |
 | Budget | Attempt exhaustion, timeout before Pod readiness and timeout with an unresponsive executor all reach `releaseMissingPod`, write `alloc-release` and stop further recreation. |
-| Policy changes | `Never` to `Recreate` applies rebind mode only when bindings match the index order. `Recreate` to `Never` stops replacement and keeps bindings, including a task already bound to its replacement. A task left over from a scale-in does not disable rebind mode. |
-| Recovery | A controller restart after both Pods of a two-replica sandbox are deleted rebuilds the pinned bindings from `alloc-status` and re-dispatches each task to its own Pod. A pinned Pod that is missing after the restart starts the replacement budget and gives up at the timeout. |
+| Policy changes | `Never` to `Recreate` applies rebind mode only when bindings match the index order. `Recreate` to `Never` stops replacement and keeps bindings, including a task already bound to its replacement, and a task still waiting for its replacement reaches `releaseMissingPod`. A task left over from a scale-in does not disable rebind mode. |
+| Recovery | A controller restart after both Pods of a two-replica sandbox are deleted rebuilds the pinned bindings from `alloc-status` and re-dispatches each task to its own Pod. A pinned Pod that is missing after the restart starts the replacement budget and gives up at the timeout. A completed task whose Pod was deleted before the restart is re-dispatched to the replacement (at-least-once). |
 | Pause | `sourcePodTemplateForPause` sets a literal `subPath` and clears `subPathExpr` for `$(POD_NAME)` in containers and init containers. Env vars stay unchanged. `$$`, other env sources and undefined variables are left as they are. |
 | Helm | `helm template` renders the `feature-flags` ConfigMap correctly with only `podRecovery`, only `poolPodReplacement`, both, and neither set. |
 | E2E (Kind) | Drain the node of an allocated Pod. The same-name Pod returns, execd answers, `taskFailed` stays 0, and a file written under the RWX `$(POD_NAME)` directory is still there. Repeat after pause and resume, and with a concurrent sandbox delete. |
