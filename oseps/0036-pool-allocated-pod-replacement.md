@@ -84,7 +84,7 @@ Operators can already mount a static PVC through `Pool.spec.template`. `pool_sta
 - **Identity**: A replacement keeps the reserved name, stays allocated to the same `BatchSandbox` and is never handed to another sandbox. Each task is bound back to its own Pod, also after a controller restart.
 - **Status**: While a replacement is pending, `taskFailed` stays 0 and the task is counted as pending.
 - **Safety**: A Pod is recreated only after it is `NotFound`. Released names, deleting or terminal sandboxes and completed tasks are never recreated or reset.
-- **Capacity**: Replacement creation shares `PoolMax` and the scale concurrency budget with buffer replenishment.
+- **Capacity**: Replacement creation shares `PoolMax` with buffer replenishment and comes before it.
 - **Bounded**: Attempts and waiting time per Pod are limited. Exhaustion falls back to the existing `releaseMissingPod` path.
 
 ## Proposal
@@ -158,7 +158,8 @@ The sandbox ID, the reservation and the Pod name stay the same. The Pod UID and 
 | A stale informer cache reports `NotFound` while the Pod still exists | Treat `AlreadyExists` on create as success after re-reading the Pod with the uncached reader and checking that the Pool owns it. Track creates with the existing name-keyed scale expectations. |
 | A task binds to another sandbox Pod with a different directory | In rebind mode a task binds only to its pinned Pod name, derived from persisted `alloc-status` order. |
 | Recycle and replacement race on the same reservation | Skip names in `alloc-release` or the released set. In rebind mode the scheduler does not emit `alloc-release` for a missing Pod until it gives up. |
-| Replacement exceeds `PoolMax` while buffer Pods are created | Count replacement candidates as allocated and create them within the same scale budget, before buffer Pods. |
+| Replacement exceeds `PoolMax` while buffer Pods are created | Create replacement candidates first within `PoolMax`, and count them as not-ready Pods against the buffer's scale concurrency budget. |
+| A user creates a Pod under a deleted reserved name | In rebind mode a task binds only to a Pod controlled by the Pool UID, so the task spec never reaches a Pod the Pool does not own. |
 | Endless delete-and-recreate loops, or a replacement that never becomes usable | Attempt and timeout limits per (sandbox, Pod name). Exhaustion uses the existing give-up path. |
 | A request reaches an old IP reused by another Pod | Binding checks keep preventing sends to endpoints already observed as stale. Races after the snapshot check remain possible, as today, until the task-executor gains owner fencing. |
 
@@ -196,36 +197,36 @@ Task names are `<sandbox>-<index>`, and the pooled Pod index comes from the pers
 
 - **Pinned initial assignment**: Today `assignTaskNodes` gives each unassigned task the first free, ready Pod, so with `alloc=[A,B]` and A not yet ready, task 0 takes B. In `Recreate` Pools the initial assignment is pinned as well: task 0 waits for A. `Never` Pools keep first-free assignment.
 - **Policy resolution**: The BatchSandbox controller resolves the policy from the referenced Pool on every reconcile, independently of the fixed-capacity check, and passes it to the scheduler before recovery.
-- **Policy changes**: Rebind mode applies to a sandbox only if every bound task already sits on its pinned Pod. A sandbox allocated under `Never` whose bindings do not match the index order keeps `Never` semantics, and the controller emits an event. Switching a Pool back to `Never` stops further replacements and keeps existing bindings.
+- **Policy changes**: Rebind mode applies to a sandbox only if every pinned task that is bound already sits on its pinned Pod. Tasks without a pin, such as ones left over from a scale-in, do not count. A sandbox allocated under `Never` whose bindings do not match the index order keeps `Never` semantics, and the controller emits a `PodReplacementDisabled` Warning event. The Pool controller does not see the bindings, so it may still recreate a deleted Pod of such a sandbox; the sandbox then hands the Pod back as under `Never`. Switching a Pool back to `Never` stops further replacements and keeps existing bindings.
 
 In rebind mode, when the binding of an unfinished task that is not being deleted and not `releasing` or `released` becomes invalid:
 
 - **Unbind without failing**: Clear `IP` and `PodUID` and keep the pinned Pod name. The task is neither `Failed` nor `Released`, so no `alloc-release` is written and `taskFailed` stays 0.
 - **Status accounting**: `scheduleTasks` checks released and terminal state first, then counts an unbound task (empty `IP`) as pending even though its Pod name is kept. A task that gives up therefore reaches the release path and `taskFailed`. In `Never` mode tasks are never unbound with a kept name, so the counts do not change.
-- **Rebind to the pinned Pod only**: `assignTaskNodes` binds the task only when the Pod with the pinned name has a task endpoint. The normal `setTask` path then dispatches it again.
+- **Rebind to the pinned Pod only**: `assignPinnedTaskNodes` binds the task only when the Pod with the pinned name has a task endpoint and is controlled by the Pool. The normal `setTask` path then dispatches it again.
 - **Keep completed outcomes**: A completed task keeps its result and is never reset, matching `releaseMissingPod`. Lifecycle Server bootstrap tasks do not complete while the sandbox is active. If a completed task's Pod is deleted and the controller then restarts, the outcome is no longer available from any executor, and the task is re-dispatched (at-least-once). This is the same limit noted in the existing recovery code.
 
-Recovery after a restart keeps skipping Pods without task endpoints. In rebind mode, a missing pinned Pod or a pinned Pod whose executor does not answer leaves the task pending instead of failing scheduler creation. In `Never` mode the existing recovery errors are unchanged.
+Recovery after a restart is unchanged: it skips Pods without task endpoints, and an executor that does not answer fails scheduler creation so that the next reconcile retries. In rebind mode, an unbound task whose pinned Pod is missing after recovery, for example because it was deleted while the controller was down, starts the replacement budget as if its binding had just become invalid.
 
 ### 3. Pool controller replacement
 
 The Pool controller already confirms reservations whose Pods are not listed and skips the ones that return `NotFound`. With `Recreate`, a missing Pod becomes a replacement candidate when all of the following hold:
 
 1. The reservation belongs to an existing `BatchSandbox` without a deletion timestamp.
-2. The sandbox is not `Pausing`, `Paused` or `Completed`, and has no terminal Pod failure condition.
+2. The sandbox is not `Pausing`, `Paused`, `Completed`, `Succeed` or `Failed`, and has no terminal Pod failure condition.
 3. The name is not in the sandbox's `alloc-release` or released set.
 
-The controller builds the Pod as `createPoolPod` does, with the same labels, owner reference and current revision, but sets `Name` to the reserved name instead of using `GenerateName`. Today `scalePool` counts allocated Pods from the listed Pods only, so a missing reservation is invisible to it. Replacement candidates are therefore counted as allocated and created first within the same `PoolMax` and scale concurrency budget, before buffer Pods. Reservation accounting (`Status.Allocated`) is unchanged.
+The controller builds the Pod as `createPoolPod` does, with the same labels, owner reference and current revision, but sets `Name` to the reserved name instead of using `GenerateName`. Today `scalePool` counts allocated Pods from the listed Pods only, so a missing reservation is invisible to it. Replacement candidates are created first, bounded by `PoolMax` only, and then count as not-ready Pods against the buffer's scale concurrency budget. They are not counted as allocated: otherwise surplus idle Pods above `bufferMax` would offset the replacement in the desired count, and neither the replacement nor the scale-in would happen. Reservation accounting (`Status.Allocated`) is unchanged. A successful replacement emits a `PodReplaced` event on the Pool.
 
 ### 4. Replacement budget and give-up path
 
-The budget lives in the BatchSandbox controller, which owns the task outcome. Like provisioning recovery, it is in memory and resets when the controller restarts:
+The budget lives in the BatchSandbox controller, which owns the task outcome. Like provisioning recovery, it is in memory and resets when the controller restarts. A task whose pinned Pod is missing after a restart starts a fresh budget, so it cannot stay pending forever:
 
 - **Attempts**: Each transition of a pinned binding from valid to invalid counts one attempt per (sandbox, Pod name), limited by `pool-pod-replacement-max-attempts` (positive int, default 3).
 - **Timeout**: The deadline `pool-pod-replacement-timeout` (duration, default 10m) starts when the binding becomes invalid and stays active until `setTask` succeeds on the replacement. Expiry exhausts the budget. This bounds replacements stuck in `Unschedulable` or `ImagePullBackOff` and replacements whose executor never answers.
 - **Give-up**: On exhaustion the scheduler calls the existing `releaseMissingPod`. The task fails, `alloc-release` is written, and the Pool controller stops recreating because the name is now released. No new signal between the controllers is needed.
 
-The controller emits a Warning event on give-up and exports `opensandbox_pool_pod_replacements_total{result}`.
+Give-up is visible through the existing task failure status and the controller log. A dedicated give-up event and a replacement metric are left to a follow-up.
 
 ### 5. Pause and resume sub-path preservation
 
@@ -246,12 +247,12 @@ This fix applies to every pooled pause, independent of the replacement policy, a
 
 | Area | Cases |
 |---|---|
-| Scheduler unit | In rebind mode an invalid binding returns the task to pending with its pinned name, without `Failed` or `Released`. A task binds only to its pinned Pod, including on initial assignment when an earlier Pod is not ready. With two replicas whose Pods are both deleted, each task gets its own Pod back. Completed tasks keep their outcome. `Never` keeps first-free assignment and the `pod_identity_test.go` and `stale_binding_test.go` behavior. |
+| Scheduler unit | In rebind mode an invalid binding returns the task to pending with its pinned name, without `Failed` or `Released`. A task binds only to its pinned Pod, including on initial assignment when an earlier Pod is not ready, and never to a Pod the Pool does not control. With two replicas whose Pods are both deleted, each task gets its own Pod back. Completed tasks keep their outcome. `Never` keeps first-free assignment and the `pod_identity_test.go` and `stale_binding_test.go` behavior. |
 | Status accounting | A pending replacement counts as pending with `taskFailed` 0. A task that gives up after being unbound reaches the release path and `taskFailed`. `Never` counts are unchanged. |
-| Pool controller (envtest) | `Recreate` recreates a deleted allocated Pod under the same name with the current revision. Nothing happens while the Pod is terminating, for released names, or for deleting, paused, completed or terminally failed sandboxes. `AlreadyExists` is handled. Replacement plus buffer creation respects `PoolMax`. `alloc-status` order stays stable when allocations are appended. `Never` keeps the reservation-preservation test in `pool_controller_test.go`. |
+| Pool controller (envtest) | `Recreate` recreates a deleted allocated Pod under the same name with the current revision. Nothing happens while the Pod is terminating, for released names, or for deleting, paused, completed or terminally failed sandboxes. `AlreadyExists` is handled. Replacement plus buffer creation respects `PoolMax`, and a surplus idle Pod above `bufferMax` neither blocks the replacement nor survives the scale-in. `alloc-status` order stays stable when allocations are appended. `Never` keeps the reservation-preservation test in `pool_controller_test.go`. |
 | Budget | Attempt exhaustion, timeout before Pod readiness and timeout with an unresponsive executor all reach `releaseMissingPod`, write `alloc-release` and stop further recreation. |
-| Policy changes | `Never` to `Recreate` applies rebind mode only when bindings match the index order. `Recreate` to `Never` stops replacement and keeps bindings. |
-| Recovery | A controller restart after both Pods of a two-replica sandbox are deleted rebuilds the pinned bindings from `alloc-status` and re-dispatches each task to its own Pod. In rebind mode an unresponsive pinned executor leaves the task pending; in `Never` mode recovery errors are unchanged. |
+| Policy changes | `Never` to `Recreate` applies rebind mode only when bindings match the index order. `Recreate` to `Never` stops replacement and keeps bindings, including a task already bound to its replacement. A task left over from a scale-in does not disable rebind mode. |
+| Recovery | A controller restart after both Pods of a two-replica sandbox are deleted rebuilds the pinned bindings from `alloc-status` and re-dispatches each task to its own Pod. A pinned Pod that is missing after the restart starts the replacement budget and gives up at the timeout. |
 | Pause | `sourcePodTemplateForPause` sets a literal `subPath` and clears `subPathExpr` for `$(POD_NAME)` in containers and init containers. Env vars stay unchanged. `$$`, other env sources and undefined variables are left as they are. |
 | Helm | `helm template` renders the `feature-flags` ConfigMap correctly with only `podRecovery`, only `poolPodReplacement`, both, and neither set. |
 | E2E (Kind) | Drain the node of an allocated Pod. The same-name Pod returns, execd answers, `taskFailed` stays 0, and a file written under the RWX `$(POD_NAME)` directory is still there. Repeat after pause and resume, and with a concurrent sandbox delete. |
