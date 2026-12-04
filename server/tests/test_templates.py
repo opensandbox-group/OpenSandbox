@@ -24,8 +24,11 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from kubernetes.client import ApiException, CustomObjectsApi, V1APIResource, V1APIResourceList
-from urllib3.exceptions import ConnectTimeoutError, MaxRetryError
+from kubernetes.client import (
+    ApiException, Configuration, CustomObjectsApi, V1APIResource, V1APIResourceList,
+)
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, SSLError
 from unittest.mock import Mock, patch
 
 from opensandbox_server.api import templates as templates_api
@@ -151,6 +154,7 @@ class _FakeTemplateCRs:
         api.list_namespaced_custom_object.side_effect = list_crs
         api.delete_namespaced_custom_object.side_effect = delete_cr
         k8s._custom_objects_api = api
+        k8s._custom_objects_api_without_retries = api
 
     def set_status(self, namespace: str, name: str, status: dict) -> None:
         self.crs[(namespace, name)]["status"] = deepcopy(status)
@@ -607,22 +611,32 @@ def test_create_rejects_env_names_with_trailing_whitespace(service, crs, whitesp
 
 
 def test_create_rolls_back_row_on_crd_conflict(service, crs, repo):
-    crs.crs[("ns-1", "tpl-dup")] = {"metadata": {"name": "tpl-dup", "namespace": "ns-1"}}
+    foreign_cr = {
+        "metadata": {"name": "tpl-dup", "namespace": "ns-1"},
+        "spec": {"indexKey": "different-build"},
+    }
+    crs.crs[("ns-1", "tpl-dup")] = foreign_cr
 
     with patch(
-        "opensandbox_server.services.templates.template_service.uuid.uuid4",
-        return_value=type("U", (), {"__str__": lambda self: "dup"})(),
+        "opensandbox_server.services.templates.template_service.uuid.uuid4", return_value="dup"
     ):
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(HTTPException) as excinfo:
             service.create_template(_create_request())
     assert excinfo.value.status_code == 409
     assert repo.get("tpl-dup", "ns-1") is None
+    assert crs.crs[("ns-1", "tpl-dup")] == foreign_cr
 
 
 @pytest.mark.parametrize(
     "failure",
-    [TimeoutError(), ApiException(status=0), ApiException(status=408), ApiException(status=504)],
-    ids=["read-timeout", "transport", "408", "504"],
+    [
+        TimeoutError(),
+        ApiException(status=0),
+        ApiException(status=408),
+        ApiException(status=409),
+        ApiException(status=504),
+    ],
+    ids=["read-timeout", "transport", "408", "409", "504"],
 )
 def test_template_create_recovers_accepted_build_after_lost_response(client, service, crs, failure):
     k8s = service._kubernetes()
@@ -657,6 +671,25 @@ def test_template_create_recovers_accepted_build_after_lost_response(client, ser
     assert client.get(f"/v1/templates/{template_id}").json()["status"]["phase"] == "Succeeded"
 
 
+def test_template_create_sends_one_post_after_tls_error(repo):
+    service = FastSandboxTemplateService(_config(), repository=repo)
+    cfg = Configuration(host="https://kubernetes.test")
+    cfg.proxy = None
+    with (
+        patch.object(K8sClient, "_load_config"),
+        patch.object(Configuration, "get_default_copy", side_effect=lambda: deepcopy(cfg)),
+        patch.object(WorkloadInformer, "start"),
+        patch.object(HTTPConnectionPool, "_make_request", side_effect=SSLError("TLS EOF")) as send,
+        pytest.raises(HTTPException) as error,
+    ):
+        service.create_template(_create_request())
+
+    assert error.value.status_code == 503
+    methods = [call.args[1] for call in send.call_args_list]
+    assert methods.count("POST") == 1
+    assert methods.count("GET") > 1
+
+
 def test_template_create_does_not_adopt_foreign_build_after_timeout(service, crs):
     crs.crs[("ns-1", "tpl-dup")] = {
         "metadata": {"name": "tpl-dup", "namespace": "ns-1"},
@@ -675,10 +708,15 @@ def test_template_create_does_not_adopt_foreign_build_after_timeout(service, crs
 
 
 @pytest.mark.parametrize("lookup_status", [404, 503])
-def test_template_create_retains_id_when_confirmation_is_inconclusive(service, crs, lookup_status):
+@pytest.mark.parametrize(
+    "create_error", [TimeoutError("response lost"), ApiException(status=409)], ids=["timeout", "409"]
+)
+def test_template_create_retains_id_when_confirmation_is_inconclusive(
+    service, crs, create_error, lookup_status
+):
     api = service._kubernetes().get_custom_objects_api()
     store = api.create_namespaced_custom_object.side_effect
-    api.create_namespaced_custom_object.side_effect = TimeoutError("response lost")
+    api.create_namespaced_custom_object.side_effect = create_error
     api.get_namespaced_custom_object.side_effect = ApiException(status=lookup_status)
 
     with pytest.raises(HTTPException) as error:
