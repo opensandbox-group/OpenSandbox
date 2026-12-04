@@ -47,7 +47,11 @@ type ExecuteCodeRequest struct {
 	Envs     map[string]string `json:"envs"`
 	Uid      *uint32           `json:"uid,omitempty"`
 	Gid      *uint32           `json:"gid,omitempty"`
-	Hooks    ExecuteResultHook
+	// IdempotencyKey, when set, makes a background command create at-most-once
+	// per key. IdempotencyFingerprint identifies the request for that key.
+	IdempotencyKey         string `json:"-"`
+	IdempotencyFingerprint string `json:"-"`
+	Hooks                  ExecuteResultHook
 }
 
 // SetDefaultHooks installs stdout logging fallbacks for unset hooks.
