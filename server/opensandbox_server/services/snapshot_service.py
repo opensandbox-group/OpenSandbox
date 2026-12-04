@@ -265,6 +265,7 @@ class PersistedSnapshotService(SnapshotService):
         try:
             if runtime_status.resource_limits:
                 record.restore_config.limits = dict(runtime_status.resource_limits)
+            record.restore_config.create_source = runtime_status.create_source
             self._snapshot_repository.create(record)
         except Exception as exc:
             logger.warning(
@@ -583,6 +584,7 @@ class PersistedSnapshotService(SnapshotService):
                 record.source_sandbox_id,
                 namespace=record.namespace,
                 mode=record.mode,
+                create_source=record.restore_config.create_source,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
@@ -829,9 +831,12 @@ class PersistedSnapshotService(SnapshotService):
                 restore_config=SnapshotRestoreConfig(
                     image=runtime_status.image,
                     backend=runtime_status.backend or record.restore_config.backend,
-                    # Fill-if-missing: a transient source read at creation may
-                    # have dropped the limits; terminal transition retries.
-                    limits=record.restore_config.limits or runtime_status.resource_limits,
+                    # A bound Full snapshot captures pool defaults as None.
+                    limits=(
+                        record.restore_config.limits
+                        if record.restore_config.create_source is not None
+                        else record.restore_config.limits or runtime_status.resource_limits
+                    ),
                 ),
                 status=SnapshotStatusRecord(
                     state=SnapshotState.READY,

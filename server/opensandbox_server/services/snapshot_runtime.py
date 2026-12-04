@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,7 @@ class SnapshotRuntimeStatus:
     # ("full" | "rootfsOnly"); None when the runtime cannot report one and
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
+    create_source: SnapshotCreateSource | None = None
 
 
 # Public snapshot mode values (wire names; see CreateSnapshotRequest).
@@ -121,6 +122,7 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         """Return a runtime observation; asynchronous backends may still be creating."""
 
@@ -208,6 +210,7 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         raise NotImplementedError(self.create_snapshot_unsupported_message())
 

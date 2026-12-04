@@ -437,6 +437,60 @@ async def test_full_snapshot_retries_after_source_configuration_can_be_confirmed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replaced", [False, True], ids=["same-uid", "recreated-source"])
+async def test_unconfirmed_full_snapshot_retries_with_original_source(
+    snapshot_stack: _SnapshotStack, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    limits = {"cpu": "2", "memory": "1Gi"}
+    source = ("default", SANDBOX_ID)
+    k8s.sandbox_crs[source] = _sandbox_cr("alpine:3.19", resources={"limits": limits})
+    attempts = Mock(wraps=fastpath.create_sandbox_snapshot)
+    monkeypatch.setattr(fastpath, "create_sandbox_snapshot", attempts)
+    fastpath.create_error = FastPathError("UNAVAILABLE", "snapshot submission unavailable")
+    fastpath.get_snapshot_error = FastPathError("UNAVAILABLE", "snapshot lookup unavailable")
+
+    created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+    record = repo.get(created.id)
+    assert record is not None and record.status.state == SnapshotState.CREATING
+    assert record.restore_config.limits == limits
+    assert fastpath.create_requests == []
+
+    fastpath.create_error = None
+    if replaced:
+        fastpath.sandbox_uid = "replacement-uid"
+        k8s.sandbox_crs[source] = _sandbox_cr(
+            "oci://registry.example.com/templates/replacement",
+            uid=fastpath.sandbox_uid,
+            resources={"limits": {"cpu": "1", "memory": "512Mi"}},
+        )
+    else:
+        k8s.sandbox_cr_error = RuntimeError("source CR unavailable during retry")
+    service.recover_unfinished_snapshots()
+
+    assert attempts.call_count == 2
+    initial, retry = (call.args[0] for call in attempts.call_args_list)
+    assert retry == initial
+    assert retry.sandbox.expected_uid == SANDBOX_UID
+    fastpath.get_snapshot_error = None
+    if replaced:
+        assert fastpath.create_requests == []
+        assert service.get_snapshot(created.id).status.state == SnapshotState.FAILED.value
+        return
+
+    assert fastpath.create_requests == [initial]
+    fastpath.get_sandbox_error_after_submit = FastPathNotFound("NOT_FOUND", "source sandbox gone")
+    _publish_full_snapshot(fastpath, created.id)
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    ready = repo.get(created.id)
+    assert ready is not None and ready.restore_config.limits == limits
+    restored = await _restore_snapshot(fastpath, created.id, limits)
+    assert restored.status.state == "Running"
+    restored_limits = fastpath.restore_requests[0].resources.limits
+    assert (restored_limits.cpu, restored_limits.memory) == ("2", "1Gi")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True], ids=["pool-default-source", "legacy-ready"])
 async def test_full_snapshot_without_overrides_restores_with_pool_defaults(
     snapshot_stack: _SnapshotStack, legacy: bool
@@ -457,9 +511,10 @@ async def test_full_snapshot_without_overrides_restores_with_pool_defaults(
                 ('{"image": "legacy-template", "backend": "fsb"}', snapshot_id),
             )
     else:
-        fastpath.get_sandbox_error_after_submit = FastPathNotFound("NOT_FOUND", "source sandbox gone")
         created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
         snapshot_id = created.id
+        fastpath.sandbox_uid = "replacement-uid"
+        fastpath.sandbox_limits = ("2", "1Gi")
         _publish_full_snapshot(fastpath, snapshot_id)
         assert service.get_snapshot(snapshot_id).status.state == SnapshotState.READY.value
 

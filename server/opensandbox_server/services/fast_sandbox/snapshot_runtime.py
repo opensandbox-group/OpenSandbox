@@ -42,7 +42,7 @@ from opensandbox_server.services.k8s.snapshot_runtime import (
     PUBLIC_SNAPSHOT_NAME_PREFIX,
     build_public_snapshot_name,
 )
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
@@ -159,60 +159,63 @@ class FastSandboxSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> SnapshotRuntimeStatus:
         snapshot_name = build_public_snapshot_name(snapshot_id)
         ns = namespace if namespace is not None else self._namespace
         self._ensure_namespace_watch(ns)
 
-        source_cr = self._source_sandbox_cr(ns, sandbox_id)
-        source_spec = source_cr.get("spec")
-        if not isinstance(source_spec, dict):
-            source_spec = {}
-        source_image = source_spec.get("image")
-        if not source_image:
-            # The encoding decides template_name semantics; guessing wrong is
-            # a guaranteed upstream rejection.
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_runtime_create_failed",
-                message=(
-                    f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
-                    "image could not be read to determine the artifact "
-                    "encoding (native vs OCI)."
-                ),
-            )
-
         mode = normalize_snapshot_mode(mode)
-        expected_uid = ""
         resource_limits = None
-        if mode is None:
-            metadata = source_cr.get("metadata")
-            uid = metadata.get("uid") if isinstance(metadata, dict) else None
-            if not isinstance(uid, str) or not uid.strip():
-                return SnapshotRuntimeStatus(
-                    state=SnapshotState.FAILED,
-                    reason="snapshot_runtime_create_failed",
-                    message=f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR UID could not be read.",
-                )
-            # FastPath must snapshot the instance whose configuration we read.
-            expected_uid = uid
-        # Only an omitted resources field confirms that the source uses pool defaults.
-        if mode is None and "resources" in source_spec:
-            resources = source_spec["resources"]
-            limits = resources.get("limits") if isinstance(resources, dict) else None
-            cpu = limits.get("cpu") if isinstance(limits, dict) else None
-            memory = limits.get("memory") if isinstance(limits, dict) else None
-            if not all(type(limit) in (str, int) and str(limit).strip() for limit in (cpu, memory)):
+        if create_source is None:
+            source_cr = self._source_sandbox_cr(ns, sandbox_id)
+            source_spec = source_cr.get("spec")
+            if not isinstance(source_spec, dict):
+                source_spec = {}
+            source_image = source_spec.get("image")
+            if not source_image:
+                # The encoding decides template_name semantics; guessing wrong is
+                # a guaranteed upstream rejection.
                 return SnapshotRuntimeStatus(
                     state=SnapshotState.FAILED,
                     reason="snapshot_runtime_create_failed",
                     message=(
                         f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
-                        "resources must include both CPU and memory limits."
+                        "image could not be read to determine the artifact "
+                        "encoding (native vs OCI)."
                     ),
                 )
-            resource_limits = {"cpu": str(cpu), "memory": str(memory)}
+            if mode is None:
+                metadata = source_cr.get("metadata")
+                uid = metadata.get("uid") if isinstance(metadata, dict) else None
+                if not isinstance(uid, str) or not uid.strip():
+                    return SnapshotRuntimeStatus(
+                        state=SnapshotState.FAILED,
+                        reason="snapshot_runtime_create_failed",
+                        message=f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR UID could not be read.",
+                    )
+                create_source = SnapshotCreateSource(uid=uid, image=str(source_image))
+            # Only an omitted resources field confirms that the source uses pool defaults.
+            if mode is None and "resources" in source_spec:
+                resources = source_spec["resources"]
+                limits = resources.get("limits") if isinstance(resources, dict) else None
+                cpu = limits.get("cpu") if isinstance(limits, dict) else None
+                memory = limits.get("memory") if isinstance(limits, dict) else None
+                if not all(type(limit) in (str, int) and str(limit).strip() for limit in (cpu, memory)):
+                    return SnapshotRuntimeStatus(
+                        state=SnapshotState.FAILED,
+                        reason="snapshot_runtime_create_failed",
+                        message=(
+                            f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
+                            "resources must include both CPU and memory limits."
+                        ),
+                    )
+                resource_limits = {"cpu": str(cpu), "memory": str(memory)}
+        else:
+            # Replay the same request even if the source CR has disappeared or changed.
+            source_image = create_source.image
 
+        expected_uid = create_source.uid if create_source is not None else ""
         request = pb2.CreateSandboxSnapshotRequest(
             request_id=snapshot_name,
             sandbox=namespaced_reference(ns, sandbox_id, expected_uid=expected_uid),
@@ -284,6 +287,7 @@ class FastSandboxSnapshotRuntime:
             backend=_BACKEND_FSB,
             resource_limits=resource_limits,
             mode=mode,
+            create_source=create_source,
         )
 
     def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
