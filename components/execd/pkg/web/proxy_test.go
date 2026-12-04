@@ -188,6 +188,10 @@ func TestProxyMiddlewareAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) 
 		{name: "declared length, 300 KiB unread", header: "Content-Length: 307200", closes: true},
 		{name: "declared length, 100 KiB unread", header: "Content-Length: 102400", sent: strings.Repeat("x", 102400)},
 		{name: "chunked, unfinished", header: "Transfer-Encoding: chunked", sent: "5\r\nhello\r\n", rest: "0\r\n\r\n", closes: true},
+		// The server keeps its own expect-continue reader behind the
+		// wrapper, so a small body it never asked for still closes the
+		// connection once the client has sent it.
+		{name: "100-continue, 10 bytes unread", header: "Expect: 100-continue\r\nContent-Length: 10", rest: "0123456789", closes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, err := net.Dial("tcp", proxyServer.Listener.Addr().String())
