@@ -22,16 +22,18 @@ from opensandbox_server.api import lifecycle
 from opensandbox_server.api.schema import Endpoint
 from opensandbox_server.services.constants import (
     OPEN_SANDBOX_INGRESS_HEADER,
+    OPEN_SANDBOX_ORIGIN_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
 )
+
+_LIFECYCLE_SPEC_PATH = Path(__file__).resolve().parents[2] / "specs" / "sandbox-lifecycle.yml"
 
 
 def test_get_endpoint_openapi_preserves_public_description(client: TestClient) -> None:
     response = client.get("/openapi.json")
     assert response.status_code == 200
     paths = response.json()["paths"]
-    spec_path = Path(__file__).resolve().parents[2] / "specs" / "sandbox-lifecycle.yml"
-    spec = yaml.safe_load(spec_path.read_text())
+    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
     expected = " ".join(
         spec["paths"]["/sandboxes/{sandboxId}/endpoints/{port}"]["get"]["description"].split()
     )
@@ -43,6 +45,34 @@ def test_get_endpoint_openapi_preserves_public_description(client: TestClient) -
         assert "secure_access signing keys" in description
         assert "Invalid or unsupported signed-route expirations are rejected" in description
         assert "rather than returning an unsigned route" in description
+
+
+def test_lifecycle_spec_page_size_bounds_match_the_server(client: TestClient) -> None:
+    server_paths = client.get("/openapi.json").json()["paths"]
+    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
+
+    for path in ("/sandboxes", "/snapshots", "/templates"):
+        spec_schema = next(
+            param["schema"]
+            for param in spec["paths"][path]["get"]["parameters"]
+            if param.get("name") == "pageSize"
+        )
+        server_schema = next(
+            param["schema"]
+            for param in server_paths[f"/v1{path}"]["get"]["parameters"]
+            if param["name"] == "pageSize"
+        )
+        assert (spec_schema.get("minimum"), spec_schema.get("maximum")) == (
+            server_schema.get("minimum"),
+            server_schema.get("maximum"),
+        ), path
+
+
+def test_lifecycle_spec_names_the_origin_header_the_server_sends() -> None:
+    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
+    operation = spec["paths"]["/sandboxes/{sandboxId}/endpoints/{port}"]["get"]
+
+    assert OPEN_SANDBOX_ORIGIN_HEADER in operation["responses"]["200"]["headers"]
 
 
 def test_get_endpoint_returns_service_result(
