@@ -79,6 +79,9 @@ type PoolSpec struct {
 	// AllocatedPodReplacementPolicy controls what happens when an allocated Pod is deleted.
 	// Never (default) fails the sandbox task. Recreate recreates the Pod under its reserved
 	// name and re-dispatches the task, so volumes keyed by the Pod name reconnect.
+	// Recreate takes effect only with the Delete recycle strategy: Restart cannot
+	// recycle a replacement that never ran, and Restart or Noop would hand the
+	// Pod-name-keyed data to the next sandbox. Otherwise the Pool behaves as Never.
 	// +kubebuilder:validation:Enum=Never;Recreate
 	// +kubebuilder:default=Never
 	// +optional

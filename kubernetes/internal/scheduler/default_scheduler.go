@@ -399,14 +399,18 @@ func (sch *defaultTaskScheduler) canAwaitReplacement(tNode *taskNode) bool {
 }
 
 // awaitMissingPinnedPods starts the replacement budget for unbound tasks whose
-// pinned Pod is gone, e.g. deleted while the controller was down.
+// pinned Pod is gone, e.g. deleted while the controller was down. A Pod under
+// the pinned name that the Pool does not control never gets the task, so it
+// counts as gone too.
 func (sch *defaultTaskScheduler) awaitMissingPinnedPods() {
 	if sch.replacement == nil {
 		return
 	}
 	present := make(map[string]bool, len(sch.allPods))
 	for _, pod := range sch.allPods {
-		present[pod.Name] = true
+		if owner := metav1.GetControllerOf(pod); owner != nil && owner.UID == sch.replacement.PoolUID {
+			present[pod.Name] = true
+		}
 	}
 	for _, tNode := range sch.taskNodes {
 		podName := sch.replacement.PinnedPods[tNode.Name]
@@ -527,7 +531,9 @@ func assignTaskNodes(taskNodes []*taskNode, freePods []*corev1.Pod, log logr.Log
 		if len(freePods) == 0 {
 			break
 		}
-		if tNode.IP != "" {
+		// A released task keeps its Pod name for the handback, so it must not
+		// take another Pod.
+		if tNode.IP != "" || tNode.IsResourceReleased() {
 			continue
 		}
 		pod := freePods[0]

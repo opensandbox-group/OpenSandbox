@@ -36,7 +36,10 @@ import (
 
 func replacementTestSandbox(name string, mutate func(*sandboxv1alpha1.BatchSandbox)) *sandboxv1alpha1.BatchSandbox {
 	sbx := &sandboxv1alpha1.BatchSandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Annotations: map[string]string{}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Annotations: map[string]string{
+			annoAllocStatusKey: `{"pods":[],"poolRef":"pool"}`,
+		}},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{}},
 	}
 	if mutate != nil {
 		mutate(sbx)
@@ -74,6 +77,15 @@ func TestReplacementCandidates(t *testing.T) {
 		replacementTestSandbox("unreadable", func(s *sandboxv1alpha1.BatchSandbox) {
 			s.Annotations[annoAllocReleaseKey] = `{`
 		}),
+		replacementTestSandbox("taskless", func(s *sandboxv1alpha1.BatchSandbox) {
+			s.Spec.TaskTemplate = nil
+		}),
+		replacementTestSandbox("moved", func(s *sandboxv1alpha1.BatchSandbox) {
+			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-moved"],"poolRef":"other-pool"}`
+		}),
+		replacementTestSandbox("legacy", func(s *sandboxv1alpha1.BatchSandbox) {
+			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-legacy"]}`
+		}),
 	}
 	allocation := map[string]string{
 		"pod-running":    "running",
@@ -85,8 +97,11 @@ func TestReplacementCandidates(t *testing.T) {
 		"pod-released":   "released",
 		"pod-unreadable": "unreadable",
 		"pod-orphan":     "gone",
+		"pod-taskless":   "taskless",
+		"pod-moved":      "moved",
+		"pod-legacy":     "legacy",
 	}
-	missing := []string{"pod-running", "pod-deleting", "pod-paused", "pod-failed", "pod-succeeded", "pod-releasing", "pod-released", "pod-unreadable", "pod-orphan"}
+	missing := []string{"pod-running", "pod-deleting", "pod-paused", "pod-failed", "pod-succeeded", "pod-releasing", "pod-released", "pod-unreadable", "pod-orphan", "pod-taskless", "pod-moved", "pod-legacy"}
 
 	assert.Equal(t, []string{"pod-running"}, replacementCandidates(recreate, missing, allocation, sandboxes))
 
@@ -202,6 +217,70 @@ func TestScalePoolRecreatesReplacementDespiteSurplusIdlePod(t *testing.T) {
 	assert.ElementsMatch(t, []string{"pool-a", "pool-c"}, names)
 }
 
+// TestScalePoolEvictsIdlePodForDeferredReplacement checks a Pool at PoolMax
+// makes room for a replacement instead of keeping an idle Pod in its place.
+func TestScalePoolEvictsIdlePodForDeferredReplacement(t *testing.T) {
+	poolScaleExpectations = expectations.NewScaleExpectations()
+	t.Cleanup(func() { poolScaleExpectations = expectations.NewScaleExpectations() })
+
+	allocated := stabilityTestPod("pool-c", true, time.Now())
+	idle := stabilityTestPod("pool-b", true, time.Now())
+	r := stabilityTestReconciler(t, allocated, idle)
+	pool := finishedTestPool(t, intstr.FromString("100%"))
+	pool.Spec.CapacitySpec.PoolMax = 2
+	pool.Spec.CapacitySpec.BufferMin = 1
+	pool.Spec.CapacitySpec.BufferMax = 1
+
+	_, err := r.scalePool(context.Background(), pool, &scaleArgs{
+		pods:         []*corev1.Pod{allocated, idle},
+		totalPodCnt:  2,
+		allocatedCnt: 1,
+		idlePods:     []string{"pool-b"},
+		replacePods:  []string{"pool-a"},
+	})
+	require.NoError(t, err)
+
+	var podList corev1.PodList
+	require.NoError(t, r.List(context.Background(), &podList))
+	names := make([]string, 0, len(podList.Items))
+	for _, pod := range podList.Items {
+		names = append(names, pod.Name)
+	}
+	assert.ElementsMatch(t, []string{"pool-c"}, names, "the idle Pod gives its slot to the replacement")
+}
+
+func TestPodReplacementForSkipsAllocationFromAnotherPool(t *testing.T) {
+	pool := finishedTestPool(t, intstr.FromString("100%"))
+	pool.Spec.AllocatedPodReplacementPolicy = sandboxv1alpha1.AllocatedPodReplacementRecreate
+	r := &BatchSandboxReconciler{Client: stabilityTestReconciler(t, pool).Client}
+	specs := []*api.Task{{Name: "sbx-0"}}
+
+	for _, tc := range []struct {
+		name       string
+		allocation string
+		wantPinned bool
+	}{
+		{"same Pool", `{"pods":["pool-a"],"poolRef":"pool"}`, true},
+		{"another Pool", `{"pods":["pool-a"],"poolRef":"other-pool"}`, false},
+		{"legacy record", `{"pods":["pool-a"]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sbx := replacementTestSandbox("sbx", func(s *sandboxv1alpha1.BatchSandbox) {
+				s.Spec.PoolRef = "pool"
+				s.Annotations[annoAllocStatusKey] = tc.allocation
+			})
+			cfg, err := r.podReplacementFor(context.Background(), sbx, specs)
+			require.NoError(t, err)
+			if !tc.wantPinned {
+				assert.Nil(t, cfg)
+				return
+			}
+			require.NotNil(t, cfg)
+			assert.Equal(t, map[string]string{"sbx-0": "pool-a"}, cfg.PinnedPods)
+		})
+	}
+}
+
 func TestCreatePoolPodToleratesExistingReplacementName(t *testing.T) {
 	poolScaleExpectations = expectations.NewScaleExpectations()
 	t.Cleanup(func() { poolScaleExpectations = expectations.NewScaleExpectations() })
@@ -240,4 +319,28 @@ func TestScheduleTasksCountsAwaitingTaskAsPending(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), result.Pending, "a task waiting for its replacement Pod is not running")
 	assert.Equal(t, int32(1), result.Running)
+}
+
+func TestRecreatesAllocatedPodsRequiresDeleteRecycling(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recycle *sandboxv1alpha1.RecycleStrategy
+		want    bool
+	}{
+		{"omitted recycle strategy", nil, true},
+		{"empty type", &sandboxv1alpha1.RecycleStrategy{}, true},
+		{"Delete", &sandboxv1alpha1.RecycleStrategy{Type: sandboxv1alpha1.RecycleTypeDelete}, true},
+		{"Restart", &sandboxv1alpha1.RecycleStrategy{Type: sandboxv1alpha1.RecycleTypeRestart}, false},
+		{"Noop", &sandboxv1alpha1.RecycleStrategy{Type: sandboxv1alpha1.RecycleTypeNoop}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := finishedTestPool(t, intstr.FromString("100%"))
+			pool.Spec.AllocatedPodReplacementPolicy = sandboxv1alpha1.AllocatedPodReplacementRecreate
+			pool.Spec.RecycleStrategy = tc.recycle
+			assert.Equal(t, tc.want, recreatesAllocatedPods(pool))
+			candidates := replacementCandidates(pool, []string{"pod-a"}, map[string]string{"pod-a": "sbx"},
+				[]*sandboxv1alpha1.BatchSandbox{replacementTestSandbox("sbx", nil)})
+			assert.Equal(t, tc.want, len(candidates) == 1)
+		})
+	}
 }

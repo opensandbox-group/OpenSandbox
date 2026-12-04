@@ -1125,6 +1125,10 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	if len(stale) > 0 {
 		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, stale)
 	}
+	if len(missing) > 0 && pool.Spec.AllocatedPodReplacementPolicy == sandboxv1alpha1.AllocatedPodReplacementRecreate && !recreatesAllocatedPods(pool) {
+		r.Recorder.Eventf(pool, corev1.EventTypeWarning, eventReasonPodReplacementDisabled,
+			"allocatedPodReplacementPolicy Recreate requires recycleStrategy.type Delete; deleted allocated pods are not recreated")
+	}
 	result := &scheduleResult{
 		LatestAllocation: latestAllocation,
 		IdlePods:         idlePods,
@@ -1284,7 +1288,10 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// Idle pods above a lowered PoolMax are excess too: scale-up only stops
 	// creating them. Pods already planned for deletion count toward it.
 	planned := int32(len(plannedDeletions(podsByName(pods), toDeletePods)))
-	scaleIn = max(scaleIn, schedulableCnt-planned-pool.Spec.CapacitySpec.PoolMax)
+	// Replacements PoolMax deferred are owed slots too: idle Pods make room for
+	// them, or a full Pool never recreates them before the sandbox gives up.
+	deferredReplaceCnt := int32(len(args.replacePods)) - replaceCnt
+	scaleIn = max(scaleIn, schedulableCnt-planned-(pool.Spec.CapacitySpec.PoolMax-deferredReplaceCnt))
 	if scaleIn > 0 || len(toDeletePods) > 0 || len(finishedPods) > 0 {
 		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, toDeletePods, scaleIn)
 		// maxUnavailable throttles available capacity going away, and a finished pod

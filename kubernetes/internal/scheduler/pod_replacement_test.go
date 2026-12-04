@@ -301,3 +301,43 @@ func TestPodReplacement_StartsBudgetForPodMissingAfterRestart(t *testing.T) {
 	assert.True(t, task.IsResourceReleased())
 	assert.Equal(t, FailedTaskState, task.GetState())
 }
+
+func TestPodReplacement_StartsBudgetForForeignPodUnderPinnedName(t *testing.T) {
+	now := time.Now()
+	original := timeNow
+	timeNow = func() time.Time { return now }
+	defer func() { timeNow = original }()
+
+	// After a restart, the pinned name is taken by a Pod the Pool does not control.
+	foreign := replacementPod("pool-a", "x-1", "10.0.0.9")
+	foreign.OwnerReferences = nil
+	sch := newReplacementTestScheduler(t, newReplacementExecutors(), pinnedReplacement(3, time.Minute), []*corev1.Pod{foreign}, "sbx-0")
+	require.NoError(t, sch.Schedule())
+	task := sch.taskNodeByNameIndex["sbx-0"]
+	require.True(t, task.IsAwaitingPod(), "the foreign Pod must not hold the task unbound without a deadline")
+
+	now = now.Add(2 * time.Minute)
+	require.NoError(t, sch.Schedule())
+
+	assert.True(t, task.IsResourceReleased())
+	assert.Equal(t, "pool-a", task.GetPodName())
+}
+
+func TestPodReplacement_DisabledWhileWaitingKeepsReleasedPodName(t *testing.T) {
+	executors := newReplacementExecutors()
+	sch := newReplacementTestScheduler(t, executors, pinnedReplacement(3, time.Hour), []*corev1.Pod{replacementPod("pool-a", "a-1", "10.0.0.1")}, "sbx-0")
+	require.NoError(t, sch.Schedule())
+	task := sch.taskNodeByNameIndex["sbx-0"]
+	sch.UpdatePods(nil)
+	require.NoError(t, sch.Schedule())
+	require.True(t, task.IsAwaitingPod())
+
+	// Rebind mode is turned off while another allocated Pod is free.
+	sch.SetPodReplacement(nil)
+	sch.UpdatePods([]*corev1.Pod{replacementPod("pool-c", "c-1", "10.0.0.3")})
+	require.NoError(t, sch.Schedule())
+
+	assert.True(t, task.IsResourceReleased())
+	assert.Equal(t, "pool-a", task.GetPodName(), "the released task hands back its own Pod, not the free one")
+	assert.Zero(t, executors.setCount("10.0.0.3"))
+}

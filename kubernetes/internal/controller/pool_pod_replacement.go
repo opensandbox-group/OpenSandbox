@@ -38,6 +38,19 @@ const (
 	eventReasonPodReplaced            = "PodReplaced"
 )
 
+// recreatesAllocatedPods reports whether the Pool recreates deleted allocated
+// Pods. Recreate requires Delete recycling: Restart cannot recycle a
+// replacement that never ran, and Restart or Noop would hand the
+// Pod-name-keyed data to the next sandbox. The check lives in the controllers
+// rather than in a CRD validation rule so that Kubernetes 1.22 stays supported.
+func recreatesAllocatedPods(pool *sandboxv1alpha1.Pool) bool {
+	if pool.Spec.AllocatedPodReplacementPolicy != sandboxv1alpha1.AllocatedPodReplacementRecreate {
+		return false
+	}
+	return pool.Spec.RecycleStrategy == nil || pool.Spec.RecycleStrategy.Type == "" ||
+		pool.Spec.RecycleStrategy.Type == sandboxv1alpha1.RecycleTypeDelete
+}
+
 func (r *BatchSandboxReconciler) poolPodReplacementMaxAttempts() int {
 	if r.FeatureConfig != nil {
 		return r.FeatureConfig.positiveInt(featureConfigKeyPoolPodReplacementMaxAttempts, defaultPoolPodReplacementMaxAttempts)
@@ -66,12 +79,15 @@ func (r *BatchSandboxReconciler) podReplacementFor(ctx context.Context, batchSbx
 		}
 		return nil, fmt.Errorf("failed to get pool %s/%s: %w", batchSbx.Namespace, batchSbx.Spec.PoolRef, err)
 	}
-	if pool.Spec.AllocatedPodReplacementPolicy != sandboxv1alpha1.AllocatedPodReplacementRecreate {
+	if !recreatesAllocatedPods(pool) {
 		return nil, nil
 	}
 	alloc, err := parseSandboxAllocation(batchSbx)
 	if err != nil {
 		return nil, err
+	}
+	if !allocatedFromPool(alloc, pool) {
+		return nil, nil
 	}
 	return &taskscheduler.PodReplacement{
 		PinnedPods:  pinTasksToAllocatedPods(taskSpecs, alloc.Pods),
@@ -122,7 +138,7 @@ func (r *BatchSandboxReconciler) applyPodReplacement(batchSbx *sandboxv1alpha1.B
 // replacementCandidates returns the allocated Pods of the Pool that are gone
 // and must be recreated under the same name for their sandbox.
 func replacementCandidates(pool *sandboxv1alpha1.Pool, missing []string, allocation map[string]string, sandboxes []*sandboxv1alpha1.BatchSandbox) []string {
-	if pool.Spec.AllocatedPodReplacementPolicy != sandboxv1alpha1.AllocatedPodReplacementRecreate {
+	if !recreatesAllocatedPods(pool) {
 		return nil
 	}
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(sandboxes))
@@ -139,13 +155,26 @@ func replacementCandidates(pool *sandboxv1alpha1.Pool, missing []string, allocat
 		if released, err := releasedPodNames(sbx); err != nil || released.Has(podName) {
 			continue
 		}
+		// Allocator recovery keys recorded Pods under the current poolRef, so a
+		// sandbox moved to this Pool can still hold another Pool's Pod names.
+		if alloc, err := parseSandboxAllocation(sbx); err != nil || !allocatedFromPool(alloc, pool) {
+			continue
+		}
 		candidates = append(candidates, podName)
 	}
 	return candidates
 }
 
+// allocatedFromPool reports whether the allocation record names the Pool. A
+// legacy record without poolRef is not trusted until the Pool backfills it.
+func allocatedFromPool(alloc sandboxAllocation, pool *sandboxv1alpha1.Pool) bool {
+	return alloc.PoolRef == pool.Name
+}
+
 func acceptsPodReplacement(sbx *sandboxv1alpha1.BatchSandbox) bool {
-	if sbx.DeletionTimestamp != nil || hasTerminalPodFailureCondition(sbx.Status.Conditions) {
+	// Without a task template there is no task scheduler, and so no replacement
+	// budget or give-up path to bound the recreation.
+	if sbx.Spec.TaskTemplate == nil || sbx.DeletionTimestamp != nil || hasTerminalPodFailureCondition(sbx.Status.Conditions) {
 		return false
 	}
 	switch sbx.Status.Phase {
