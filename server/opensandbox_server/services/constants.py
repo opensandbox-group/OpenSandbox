@@ -26,6 +26,9 @@ SANDBOX_MANUAL_CLEANUP_LABEL = "opensandbox.io/manual-cleanup"
 SANDBOX_PLATFORM_OS_LABEL = "opensandbox.io/platform-os"
 SANDBOX_PLATFORM_ARCH_LABEL = "opensandbox.io/platform-arch"
 SANDBOX_SNAPSHOT_ID_LABEL = "opensandbox.io/snapshot-id"
+# JSON list of the entrypoint from the create request (Kubernetes): the pod
+# command wraps it in bootstrap, and pool workloads have no pod template.
+SANDBOX_ENTRYPOINT_ANNOTATION = "opensandbox.io/entrypoint"
 # JSON list of the user metadata keys set at create (Docker): the container
 # also carries labels inherited from its image, which are not metadata.
 SANDBOX_METADATA_KEYS_LABEL = "opensandbox.io/metadata-keys"

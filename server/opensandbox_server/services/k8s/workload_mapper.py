@@ -26,7 +26,12 @@ from opensandbox_server.api.schema import (
     SandboxStatus,
 )
 from opensandbox_server.extensions import extract_extensions_from_mapping
-from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SANDBOX_SNAPSHOT_ID_LABEL
+from opensandbox_server.services.constants import (
+    SANDBOX_ENTRYPOINT_ANNOTATION,
+    SANDBOX_ID_LABEL,
+    SANDBOX_SNAPSHOT_ID_LABEL,
+)
+from opensandbox_server.services.k8s.provider_common import BOOTSTRAP_PATH
 
 
 def _is_opensandbox_label(label_key: str) -> bool:
@@ -71,6 +76,8 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
         image_uri = container.image or ""
         entrypoint = container.command or []
 
+    entrypoint = _request_entrypoint(annotations, entrypoint)
+
     image_spec = None
     if not snapshot_id:
         image_spec = ImageSpec(uri=image_uri) if image_uri else ImageSpec(uri="unknown")
@@ -96,6 +103,23 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
         platform=platform_spec,
         allocation=allocation,
     )
+
+
+def _request_entrypoint(annotations: Any, container_command: Any) -> list[str]:
+    """Return the entrypoint as given at create, not the pod command that wraps it."""
+    raw = annotations.get(SANDBOX_ENTRYPOINT_ANNOTATION) if isinstance(annotations, dict) else None
+    if raw:
+        try:
+            recorded = json.loads(raw)
+        except ValueError:
+            recorded = None
+        if isinstance(recorded, list) and all(isinstance(arg, str) for arg in recorded):
+            return recorded
+    # Workloads created before the annotation existed: drop the bootstrap wrapper.
+    command = list(container_command or [])
+    if command[:1] == [BOOTSTRAP_PATH]:
+        return command[1:]
+    return command
 
 
 _POD_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$")
