@@ -732,6 +732,10 @@ class ProxyConfig(BaseModel):
 
 
 class KubernetesRuntimeConfig(BaseModel):
+    batch_api_enabled: bool = Field(
+        default=False,
+        description="Enable native Job/CronJob APIs for trusted authenticated callers.",
+    )
     metadata_sync_pods: bool = Field(
         default=False,
         description=(
