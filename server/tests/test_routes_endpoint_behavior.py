@@ -26,14 +26,17 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
 )
 
-_LIFECYCLE_SPEC_PATH = Path(__file__).resolve().parents[2] / "specs" / "sandbox-lifecycle.yml"
+
+def _load_lifecycle_spec() -> dict:
+    spec_path = Path(__file__).resolve().parents[2] / "specs" / "sandbox-lifecycle.yml"
+    return yaml.safe_load(spec_path.read_text())
 
 
 def test_get_endpoint_openapi_preserves_public_description(client: TestClient) -> None:
     response = client.get("/openapi.json")
     assert response.status_code == 200
     paths = response.json()["paths"]
-    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
+    spec = _load_lifecycle_spec()
     expected = " ".join(
         spec["paths"]["/sandboxes/{sandboxId}/endpoints/{port}"]["get"]["description"].split()
     )
@@ -49,7 +52,7 @@ def test_get_endpoint_openapi_preserves_public_description(client: TestClient) -
 
 def test_lifecycle_spec_page_size_bounds_match_the_server(client: TestClient) -> None:
     server_paths = client.get("/openapi.json").json()["paths"]
-    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
+    spec = _load_lifecycle_spec()
 
     for path in ("/sandboxes", "/snapshots", "/templates"):
         spec_schema = next(
@@ -69,7 +72,7 @@ def test_lifecycle_spec_page_size_bounds_match_the_server(client: TestClient) ->
 
 
 def test_lifecycle_spec_names_the_origin_header_the_server_sends() -> None:
-    spec = yaml.safe_load(_LIFECYCLE_SPEC_PATH.read_text())
+    spec = _load_lifecycle_spec()
     operation = spec["paths"]["/sandboxes/{sandboxId}/endpoints/{port}"]["get"]
 
     assert OPEN_SANDBOX_ORIGIN_HEADER in operation["responses"]["200"]["headers"]
