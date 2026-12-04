@@ -62,6 +62,26 @@ A successful foreground `POST /command` ends with `execution_complete` carrying 
 
 A foreground command that fails after execd sends deadline cancellation returns `error.ename: "CommandTimeout"`. Its `evalue` and `exit_code` retain the process failure details. The traceback, failure log and command status error include the requested timeout, for example `command timed out after 100ms: signal: killed`. Other process failures, including external kills and explicit interrupts, retain `CommandExecError`. An independent exit that coincides with deadline cancellation can still be classified as a timeout. This classification applies only to foreground `POST /command` execution. Background startup and persistent Bash sessions keep their existing behavior.
 
+### Safe retries for background commands
+
+If the response to a background `POST /command` is lost, the caller cannot tell whether the command started. To make a retry safe, send an `Idempotency-Key` header. Generate the key before the first attempt, and send the same key on every retry of that request. The key is 1 to 255 printable ASCII characters.
+
+| Request | Response |
+|---|---|
+| First request with a key | Starts the command, as without a key |
+| Same key, same request body | Starts no process. Replays `init` with the original command ID and `execution_complete`, and sets `Idempotency-Key-Replayed: true` |
+| Same key, different request body | `422` with `IDEMPOTENCY_KEY_MISMATCH` |
+| Same key while the first request is still starting | `409` with `IDEMPOTENCY_KEY_IN_PROGRESS`. Retry later |
+| Foreground request with a key | `400` with `NOT_SUPPORTED` |
+
+The replayed response has the same shape as the first response, so current SDKs read the command ID from it without changes. Then use the status and log APIs with that ID.
+
+Limits:
+
+- If no process starts (for example, the `cwd` does not exist), execd releases the key. A retry with the same key runs again.
+- A key expires together with the command record, 24 hours after the command finishes. After that, the same key starts a new command.
+- Keys are kept in memory. After an execd restart, the same key starts a new command. When execd runs as PID 1, the restart also ends the old command. In other modes, for example in pool sandboxes, the old command can still run.
+
 ::: warning Legacy SDK compatibility
 SDKs built before `sandbox-api 1.0.18` do not know the `exit_code` key, and when a consumer classpath resolves an incompatible kotlinx-serialization runtime, decoding the unknown key crashes with `AbstractMethodError` — the command finishes inside the sandbox but the client call never returns and logs nothing. Setting `EXECD_SSE_LEGACY_COMPAT=true` makes execd omit the field from both events for such fleets; successful commands lose nothing because the value is a constant 0 and newer SDKs infer it. The long-term fix is upgrading the sandbox SDK to a build that shades its serialization runtime (`sandbox-api` 1.0.18 or newer), which removes the dependency-conflict hazard for every field added in the future.
 :::
