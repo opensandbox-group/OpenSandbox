@@ -52,6 +52,7 @@ from opensandbox_server.services.constants import SnapshotErrorCodes
 from opensandbox_server.services.helpers import build_pagination_info
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
+    SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
     SNAPSHOT_MODE_FULL,
     SNAPSHOT_MODE_ROOTFS_ONLY,
     NoopSnapshotRuntime,
@@ -843,6 +844,10 @@ class PersistedSnapshotService(SnapshotService):
             )
 
         if runtime_status.state == SnapshotState.FAILED:
+            if runtime_status.reason == SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON:
+                # A replay can be rejected after an earlier attempt stores an
+                # intent. Let inspection converge the existing record.
+                return None
             return SnapshotRecord(
                 id=record.id,
                 source_sandbox_id=record.source_sandbox_id,

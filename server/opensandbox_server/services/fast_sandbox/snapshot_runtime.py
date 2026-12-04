@@ -45,6 +45,7 @@ from opensandbox_server.services.k8s.snapshot_runtime import (
 from opensandbox_server.services.snapshot_models import SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
+    SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
     SNAPSHOT_MODE_FULL,
     SNAPSHOT_MODE_ROOTFS_ONLY,
     SnapshotRuntimePreflightError,
@@ -232,6 +233,18 @@ class FastSandboxSnapshotRuntime:
                 message=f"Failed to create fsb snapshot {snapshot_name}: source sandbox not found: {exc}",
             )
         except FastPathError as exc:
+            if (
+                expected_uid
+                and exc.code == "ABORTED"
+                and exc.message.startswith(f"Sandbox UID changed: expected {expected_uid}, current ")
+            ):
+                # This detail comes from FastPath's reference check before the
+                # intent write. Errors from the Fastlet carry its error code prefix.
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason=SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
+                    message=f"Failed to create fsb snapshot {snapshot_name}: {exc}",
+                )
             if exc.code == "FAILED_PRECONDITION":
                 # Re-entry fence: the sandbox is already held by another
                 # snapshot's dump window. Conflict semantics, not a failure.

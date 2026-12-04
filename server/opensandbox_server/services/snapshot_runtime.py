@@ -76,6 +76,9 @@ def reject_rootfs_only_mode(backend_description: str, mode: Optional[str]) -> No
 # fence). Surfaced as 409 instead of 500 by the synchronous create path.
 SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
 
+# FastPath rejected the source reference before writing a snapshot intent.
+SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON = "snapshot_runtime_create_source_uid_mismatch"
+
 
 class SnapshotRuntimePreflightError(RuntimeError):
     """Snapshot creation cannot safely start for the current source runtime."""
