@@ -148,11 +148,14 @@ def _vault_ack(revision: int = 3) -> bytes:
 
 
 @pytest.fixture
-def vault_fsb(monkeypatch):
+def vault_fsb(monkeypatch, fastpath_tls):
+    ca, key = fastpath_tls
     fake = _FakeFastPathService()
     grpc_server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     pb2_grpc.add_FastPathServiceServicer_to_server(fake, grpc_server)
-    port = grpc_server.add_insecure_port("127.0.0.1:0")
+    port = grpc_server.add_secure_port(
+        "127.0.0.1:0", grpc.ssl_server_credentials([(key.read_bytes(), ca.read_bytes())])
+    )
     grpc_server.start()
 
     config = AppConfig(
@@ -167,7 +170,11 @@ def vault_fsb(monkeypatch):
         ),
         kubernetes=KubernetesRuntimeConfig(namespace="ns-1"),
     )
-    fastpath = FastPathClient(endpoint=f"127.0.0.1:{port}")
+    fastpath = FastPathClient(
+        endpoint=f"127.0.0.1:{port}",
+        token_source=Mock(token=lambda: "test-caller"),
+        tls_ca_file=str(ca),
+    )
     with patch.object(K8sClient, "_load_config"):
         k8s = K8sClient(KubernetesRuntimeConfig())
     api = _FakeCustomObjectsApi()
@@ -177,7 +184,7 @@ def vault_fsb(monkeypatch):
 
     app = FastAPI()
     app.add_middleware(RequestIdMiddleware)
-    # Mirror main.py's request-validation handler so the 422 sanitize
+    # Mirror main.py's request-validation handler so the sanitize
     # assertions exercise the production error shape.
     from fastapi.exceptions import RequestValidationError
     from opensandbox_server.main import request_validation_exception_handler
@@ -345,31 +352,42 @@ def test_public_reads_sanitize_credential_values(vault_fsb):
     assert binding_missing.status_code == 404
 
 
-def test_create_with_exchange_vault_relays_losslessly(vault_fsb):
+@pytest.mark.parametrize("body_digest", [None, "sha256"])
+def test_create_with_exchange_vault_relays_losslessly(vault_fsb, body_digest):
     """OSEP-0025 core acceptance: an exchange source plus a typeless binding
     passes the server shape gate (previously 422) and relays byte-shape
     intact; endpoint semantics stay with the egress."""
     client, fake, _ = vault_fsb
     fake.outcome = (201, _vault_ack(1))
+    binding = {**_TYPELESS_BINDING, "auth": dict(_TYPELESS_BINDING["auth"])}
+    if body_digest:
+        binding["auth"]["bodyDigest"] = body_digest
     response = client.post(
         f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault",
         json={
             "credentials": [_EXCHANGE_CREDENTIAL],
-            "bindings": [_TYPELESS_BINDING],
+            "bindings": [binding],
         },
     )
 
     assert response.status_code == 201, response.text
     body = json.loads(fake.payloads[0])
     assert body["credentials"] == [_EXCHANGE_CREDENTIAL]
-    assert body["bindings"] == [_TYPELESS_BINDING]
+    assert body["bindings"] == [binding]
 
 
-def test_public_reads_sanitize_exchange_vault(vault_fsb):
+@pytest.mark.parametrize("body_digest", [None, "sha256"])
+def test_public_reads_sanitize_exchange_vault(vault_fsb, body_digest):
     """Sanitized reads carry `sourceType: exchange` and the typeless auth
     credential reference, never the endpoint, and never `"type": null`."""
     client, fake, _ = vault_fsb
-    fake.outcome = (200, json.dumps(_exchange_full_revision()).encode())
+    revision = _exchange_full_revision()
+    if body_digest:
+        revision["bindings"][0] = {
+            **_TYPELESS_BINDING,
+            "auth": {**_TYPELESS_BINDING["auth"], "bodyDigest": body_digest},
+        }
+    fake.outcome = (200, json.dumps(revision).encode())
 
     response = client.get(f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault")
     assert response.status_code == 200
@@ -380,7 +398,10 @@ def test_public_reads_sanitize_exchange_vault(vault_fsb):
         {"name": "spi-signer", "sourceType": "exchange", "revision": 2},
         {"name": "tok", "sourceType": "inline", "revision": 2},
     ]
-    assert state["bindings"][0]["auth"] == {"credential": "spi-signer"}
+    expected_auth = {"credential": "spi-signer"}
+    if body_digest:
+        expected_auth["bodyDigest"] = body_digest
+    assert state["bindings"][0]["auth"] == expected_auth
     assert state["bindings"][1]["auth"] == {"type": "apiKey", "name": "X-Api-Key"}
 
 
@@ -519,7 +540,8 @@ def test_exchange_shape_violations_are_422(vault_fsb):
         response = client.post(
             f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault", json=case
         )
-        assert response.status_code == 422, case
+        assert response.status_code == 400, case
+        assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER", case
 
 
 def test_patch_composes_get_merge_put_with_expected_revision(vault_fsb):
@@ -667,9 +689,9 @@ def test_relay_unavailable_maps_to_503(vault_fsb):
 
 
 def test_validation_errors_do_not_echo_submitted_values(vault_fsb):
-    """A 422 must not carry the submitted input back: pydantic error entries
-    contain `input` (the whole body, including write-only credential values),
-    which the request-validation handler strips."""
+    """A validation error must not carry the submitted input back: pydantic
+    error entries contain `input` (the whole body, including write-only
+    credential values), which the request-validation handler drops."""
     client, _, _ = vault_fsb
     response = client.post(
         f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault",
@@ -679,11 +701,9 @@ def test_validation_errors_do_not_echo_submitted_values(vault_fsb):
         },
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert "sekrit" not in response.text
-    for error in response.json()["detail"]:
-        assert "input" not in error
-        assert "ctx" not in error
+    assert set(response.json()) == {"code", "message"}
 
 
 def test_unknown_sandbox_is_404(vault_fsb):
@@ -798,6 +818,25 @@ def test_writer_read_sanitizes_and_delete_carries_token(vault_fsb):
         assert private not in response.text
     assert client.delete(path).status_code == 204
     assert json.loads(fake.payloads[-1])["expectedState"] == internal["token"]
+
+
+@pytest.mark.parametrize("state", ["empty", "deleted"])
+@pytest.mark.parametrize("writer_status", [503, 404])
+def test_writer_delete_uses_ack_status_for_absent_state(vault_fsb, state, writer_status):
+    client, fake, _ = vault_fsb
+    internal = _writer_state(state=state)
+
+    def writer(request):
+        if request.method == "GET":
+            return 200, json.dumps(internal).encode()
+        assert request.method == "DELETE"
+        assert json.loads(request.payload) == {"expectedState": internal["token"], "vault": {}}
+        return writer_status, b"writer result"
+
+    fake.writer = writer
+    path = f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault"
+    assert client.delete(path).status_code == writer_status
+    assert [call[0] for call in fake.calls] == ["GET", "DELETE"]
 
 
 @pytest.mark.parametrize("failure", [503, 412])

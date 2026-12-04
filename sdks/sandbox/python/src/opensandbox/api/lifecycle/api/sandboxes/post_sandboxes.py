@@ -50,7 +50,18 @@ def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
 ) -> CreateSandboxResponse | ErrorResponse | None:
     if response.status_code == 202:
-        response_202 = CreateSandboxResponse.from_dict(response.json())
+        data = response.json()
+        if "entrypoint" not in data:
+            # Older servers omit an inherited entrypoint in a successful pool allocation.
+            from json import loads
+
+            request = loads(response.request.content)
+            if (
+                request.get("extensions", {}).get("poolRef", "").strip()
+                and request.keys().isdisjoint(("image", "snapshotId", "templateId", "entrypoint"))
+            ):
+                data["entrypoint"] = []
+        response_202 = CreateSandboxResponse.from_dict(data)
 
         return response_202
 
@@ -153,7 +164,7 @@ def sync_detailed(
             or a pre-configured pool (via `extensions.poolRef`).
 
             **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-            and `resourceLimits` is required.
+            and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
             When `image` is provided, `entrypoint` is required. When `snapshotId` is
             provided, `entrypoint` is optional. If omitted, the server defaults the
@@ -223,7 +234,7 @@ def sync(
             or a pre-configured pool (via `extensions.poolRef`).
 
             **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-            and `resourceLimits` is required.
+            and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
             When `image` is provided, `entrypoint` is required. When `snapshotId` is
             provided, `entrypoint` is optional. If omitted, the server defaults the
@@ -288,7 +299,7 @@ async def asyncio_detailed(
             or a pre-configured pool (via `extensions.poolRef`).
 
             **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-            and `resourceLimits` is required.
+            and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
             When `image` is provided, `entrypoint` is required. When `snapshotId` is
             provided, `entrypoint` is optional. If omitted, the server defaults the
@@ -356,7 +367,7 @@ async def asyncio(
             or a pre-configured pool (via `extensions.poolRef`).
 
             **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-            and `resourceLimits` is required.
+            and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
             When `image` is provided, `entrypoint` is required. When `snapshotId` is
             provided, `entrypoint` is optional. If omitted, the server defaults the

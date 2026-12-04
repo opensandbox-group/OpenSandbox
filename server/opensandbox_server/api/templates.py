@@ -31,14 +31,13 @@ from opensandbox_server.api.schema import (
     ErrorResponse,
     FsbTemplate,
     ListFsbTemplatesResponse,
-    PaginationInfo,
 )
 from opensandbox_server.config import get_config
 from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.helpers import build_pagination_info
 from opensandbox_server.services.templates.template_service import (
     FastSandboxTemplateService,
     template_to_response,
-    total_pages,
 )
 
 router = APIRouter(tags=["Templates"])
@@ -159,13 +158,7 @@ def list_templates(
     )
     return ListFsbTemplatesResponse(
         items=[template_to_response(record) for record in items],
-        pagination=PaginationInfo(
-            page=page,
-            pageSize=page_size,
-            totalItems=total_items,
-            totalPages=total_pages(total_items, page_size),
-            hasNextPage=page < total_pages(total_items, page_size),
-        ),
+        pagination=build_pagination_info(page, page_size, total_items),
     )
 
 
@@ -181,12 +174,7 @@ def list_templates(
     },
 )
 def get_template(template_id: str) -> FsbTemplate:
-    """
-    Get one template.
-
-    The build status is lazily synced from the SandboxTemplate CRD, so the
-    response reflects the latest fast-sandbox build phase.
-    """
+    """Return the catalog's watcher-synchronized template state."""
     record = _get_template_service().get_template(template_id)
     return template_to_response(record)
 

@@ -261,7 +261,7 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
-Poll status and incremental logs. The command timeout is separate from sandbox TTL.
+Poll status and incremental logs. The command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```ts
 const execution = await sandbox.commands.run(
@@ -277,9 +277,13 @@ while (true) {
     throw new Error("Command did not finish");
   }
   const status = await sandbox.commands.getCommandStatus(execution.id);
-  const logs = await sandbox.commands.getBackgroundCommandLogs(execution.id, cursor);
-  process.stdout.write(logs.content);
-  cursor = logs.cursor ?? cursor;
+  while (true) {
+    const logs = await sandbox.commands.getBackgroundCommandLogs(execution.id, cursor);
+    process.stdout.write(logs.content);
+    const nextCursor = logs.cursor ?? cursor;
+    if (!logs.content || nextCursor === cursor) break;
+    cursor = nextCursor;
+  }
   if (status.running === false) {
     if (status.exitCode !== 0) throw new Error(`Command failed: ${status.exitCode}, ${status.error}`);
     break;
@@ -446,7 +450,7 @@ Poll snapshot status before restoring. Template builds are asynchronous; wait fo
 Snapshot `mode` selects what the snapshot persists:
 
 - `"full"` (default): the most complete capture the runtime supports. On the fast-sandbox backend that includes memory and process state, and restoring resumes the sandbox in place. Docker and Kubernetes snapshots capture the filesystem only — running processes are not restored there.
-- `"rootfsOnly"`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend with OCI-backed sandboxes; other backends reject the mode before any capture starts.
+- `"rootfsOnly"`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend; other backends reject the mode before any capture starts, and an unqualified fast-sandbox node fails the snapshot instead of silently producing a full artifact.
 
 `SnapshotInfo.mode` reports the artifact class of an existing snapshot; snapshots created before the field existed report `"full"`.
 
@@ -552,12 +556,16 @@ const config2 = new ConnectionConfig({
 });
 ```
 
+When `debug` is enabled, the SDK logs each outgoing request with the values of
+`OPEN-SANDBOX-API-KEY` and `X-EXECD-ACCESS-TOKEN` redacted.
+
 #### Redirects and protected headers
 
 The SDK strips OpenSandbox credentials before following a cross-origin redirect.
 Same-origin redirects preserve request headers, while cross-origin redirects remove
 every header whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-`
-(case-insensitive), such as `OPEN-SANDBOX-API-KEY` and `OPENSANDBOX-EGRESS-AUTH`. In
+(case-insensitive), such as `OPEN-SANDBOX-API-KEY` and `OPENSANDBOX-EGRESS-AUTH`,
+as well as the endpoint-issued execd access token `X-EXECD-ACCESS-TOKEN`. In
 addition, the standard credential headers `Authorization`, `Cookie`, and
 `Proxy-Authorization` are removed, matching native `fetch`. An origin is the
 combination of scheme, host, and port, so changing any of those values is
@@ -683,6 +691,12 @@ See [Credential Vault](/guides/credential-vault) for auth types, binding guidanc
 ### 5. Resource Cleanup
 
 Both `Sandbox` and `SandboxManager` own a scoped HTTP agent when running on Node.js so you can safely reuse the same `ConnectionConfig`. Once you are finished interacting with the sandbox or administration APIs, call `sandbox.close()` / `manager.close()` to release the underlying agent.
+
+The companion `@alibaba-group/opensandbox-code-interpreter` SDK also releases each
+code execution response reader when streaming finishes or fails. Leaving a
+`codes.runStream()` loop early cancels its response body; a rejected `codes.run()`
+handler also cancels the body and propagates the handler's error. Use
+`codes.interrupt(executionId)` to request interruption of a running code execution.
 
 ## Browser Notes
 

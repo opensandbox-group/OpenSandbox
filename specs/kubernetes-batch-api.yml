@@ -583,32 +583,9 @@ components:
           type: string
         message:
           type: string
-    ValidationErrorResponse:
-      type: object
-      description: Request validation errors follow the Server's sanitized FastAPI error format; submitted input is omitted.
-      required:
-      - detail
-      properties:
-        detail:
-          type: array
-          items:
-            type: object
-            required:
-            - loc
-            - msg
-            - type
-            properties:
-              loc:
-                type: array
-                items:
-                  type: [string, integer]
-              msg:
-                type: string
-              type:
-                type: string
   responses:
     Error400:
-      description: Invalid request
+      description: Invalid request envelope or parameters, or a bad request rejected by Kubernetes
       content:
         application/json:
           schema:
@@ -638,13 +615,11 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
     Error422:
-      description: Invalid envelope or native Kubernetes spec
+      description: Kubernetes rejected an invalid native resource
       content:
         application/json:
           schema:
-            oneOf:
-            - $ref: '#/components/schemas/ErrorResponse'
-            - $ref: '#/components/schemas/ValidationErrorResponse'
+            $ref: '#/components/schemas/ErrorResponse'
     Error429:
       description: Kubernetes throttled the request
       content:

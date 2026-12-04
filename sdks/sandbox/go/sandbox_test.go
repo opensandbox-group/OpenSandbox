@@ -25,6 +25,30 @@ import (
 	"time"
 )
 
+func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		events     string
+		wantStdout string
+		wantErr    error
+	}{
+		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
+		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tt.events)
+			})
+			sandbox := &Sandbox{execd: client}
+			result, err := sandbox.RunCommandWithOpts(context.Background(), RunCommandRequest{Command: "echo example"}, nil)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.NotNil(t, result)
+			require.Equal(t, tt.wantStdout, result.Text())
+		})
+	}
+}
+
 func TestCreateSandbox_ForwardsLifecycle(t *testing.T) {
 	timeout := 300
 	var received *SandboxLifecycle
@@ -80,6 +104,41 @@ func TestCreateSandbox_ForwardsLifecycle(t *testing.T) {
 	require.Equal(t, 300, *received.PreStart.TimeoutSeconds)
 	require.Len(t, received.Periodic, 1)
 	require.Equal(t, "checkpoint", received.Periodic[0].Name)
+}
+
+func TestCreateSandboxEntrypointOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts SandboxCreateOptions
+		want string
+	}{
+		{"image default", SandboxCreateOptions{Image: "python:3.12"}, `["tail","-f","/dev/null"]`},
+		{"snapshot omitted", SandboxCreateOptions{SnapshotID: "snap"}, ""},
+		{"snapshot empty", SandboxCreateOptions{SnapshotID: "snap", Entrypoint: []string{}}, "[]"},
+		{"snapshot command", SandboxCreateOptions{SnapshotID: "snap", Entrypoint: []string{"python", "app.py"}}, `["python","app.py"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+					jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				if r.URL.Path == "/v1/sandboxes/sbx" {
+					jsonResponse(w, http.StatusOK, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				jsonResponse(w, http.StatusOK, Endpoint{Endpoint: r.Host})
+			}))
+			defer srv.Close()
+			tc.opts.SkipHealthCheck = true
+			_, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, tc.opts)
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.Equal(t, tc.want, string(payload["entrypoint"]))
+		})
+	}
 }
 
 func TestSandbox_Kill(t *testing.T) {

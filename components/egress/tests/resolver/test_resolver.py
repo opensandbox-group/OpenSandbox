@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the OSEP-0025 public test resolver stub."""
-
 from __future__ import annotations
 
 import hashlib
@@ -215,6 +213,24 @@ class ResolverUDSTest(unittest.TestCase):
         self.assertNotEqual(
             first_headers["x-test-signature"], second_headers["x-test-signature"]
         )
+
+    def test_signature_tracks_body_digest_when_present(self) -> None:
+        with _ResolverProcess(build_uds_server(self.socket_path)):
+            signatures = []
+            for body in (b"", b"example"):
+                frame = {
+                    **VALID_REQUEST["request"],
+                    "bodySha256": hashlib.sha256(body).hexdigest(),
+                }
+                status, result = self.post(dumps({**VALID_REQUEST, "request": frame}))
+                self.assertEqual(200, status)
+                signatures.append(json.loads(result)["headers"]["x-test-signature"])
+            invalid = {**VALID_REQUEST["request"], "bodySha256": "bad"}
+            status, _ = self.post(dumps({**VALID_REQUEST, "request": invalid}))
+            self.assertEqual(400, status)
+
+        self.assertNotEqual(*signatures)
+        self.assertNotIn(expected_signature(expected_parts()), signatures)
 
     def test_fixed_service_path_rejects_other_paths_with_404(self) -> None:
         # One fresh connection per request: every response closes the socket.

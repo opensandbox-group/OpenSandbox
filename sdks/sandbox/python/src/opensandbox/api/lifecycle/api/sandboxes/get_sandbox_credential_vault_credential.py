@@ -31,6 +31,7 @@ def _get_kwargs(
     sandbox_id: str,
     credential_name: str,
 ) -> dict[str, Any]:
+
     _kwargs: dict[str, Any] = {
         "method": "get",
         "url": "/sandboxes/{sandbox_id}/credential-vault/credentials/{credential_name}".format(
@@ -73,6 +74,14 @@ def _parse_response(
             return None
 
         return response_404
+
+    if response.status_code == 409:
+        try:
+            response_409 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_409
 
     if response.status_code == 500:
         try:

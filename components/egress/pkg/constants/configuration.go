@@ -51,7 +51,8 @@ const (
 // Fast Sandbox profile: the egress control plane serves N sandboxes
 // sharing one host/network domain; sidecar remains the default profile.
 const (
-	EnvEgressProfile = "OPENSANDBOX_EGRESS_PROFILE"
+	EnvEgressProfile                                 = "OPENSANDBOX_EGRESS_PROFILE"
+	EnvFSBCredentialResolverMaxConcurrencyPerSandbox = "OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX"
 )
 
 const (
@@ -152,7 +153,7 @@ const (
 	// EnvExperimentalRevisionRuntime enables the internal OSEP-0023
 	// per-mitmdump revision bootstrap path. It is not a public interception mode.
 	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
-	// Fast Sandbox operator-owned interception mode: all (default) or credential-bound.
+	// Fast Sandbox operator-owned mode: credential-bound when absent, or explicit all.
 	EnvFSBInterceptionMode = "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"
 	// B3b-1 is deliberately incomplete: handshake admission and dual budgets
 	// only; all decrypted HTTP/H2 requests are denied until B3b-2. Do not enable
@@ -204,7 +205,21 @@ const (
 const (
 	PolicyDnsOnly = "dns"
 	PolicyDnsNft  = "dns+nft"
+	// PolicyForward (OSEP-0030) relays all outbound TCP to the upstream
+	// gateway via CONNECT. Parsed strictly by IsForwardMode, never by
+	// ParseEgressMode, so it cannot fall back to dns-only.
+	PolicyForward = "forward"
 )
+
+// Forward-mode identity env (OSEP-0030), injected only by the server. Sent as
+// OpenSandbox-Sandbox-Namespace / OpenSandbox-Tenant-Name when non-empty.
+const (
+	EnvSandboxNamespace = "OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE"
+	EnvTenantName       = "OPENSANDBOX_EGRESS_TENANT_NAME"
+)
+
+// DefaultForwarderPort is the loopback port the forward-mode forwarder listens on.
+const DefaultForwarderPort = 18082
 
 const (
 	DefaultEgressServerAddr      = ":18080"
@@ -222,6 +237,12 @@ const (
 	DefaultRevisionTLSCapacity         = 1024
 	DefaultRevisionRequestCapacity     = 4096
 	DefaultRevisionDrainTimeoutSeconds = 30
+	// OSEP-0023 Fast Sandbox credential-bound admission budgets. The process
+	// budget is sized from the measured 158-166 KB of egress memory per held
+	// decrypted connection: 32768 connections stay within an 8 GiB egress
+	// container with headroom for the process and other connection state.
+	DefaultFSBTLSCapacity        = 32
+	DefaultFSBProcessTLSCapacity = 32768
 )
 
 func EnvIntOrDefault(key string, defaultVal int) int {
@@ -262,3 +283,23 @@ func IsTruthy(v string) bool {
 
 // EnvMitmproxyPassthroughHosts configures live-only static TLS/443 selectors.
 const EnvMitmproxyPassthroughHosts = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+
+// Scan settings are administrator-injected, never request-forwarded.
+const EnvScanDetection = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+
+func ScanControlMarks() []string {
+	switch strings.TrimSpace(os.Getenv(EnvScanDetection)) {
+	case "quarantine":
+		return []string{"0x8", "0x10"}
+	case "detect":
+		// Ordinary detect mode preserves NET_RAW compatibility; its workload
+		// therefore cannot be trusted not to forge a control mark. Forward
+		// mode already excludes both NET_ADMIN and NET_RAW.
+		if IsForwardMode(os.Getenv(EnvEgressMode)) {
+			return []string{"0x8", "0x10"}
+		}
+		return nil
+	default:
+		return nil
+	}
+}

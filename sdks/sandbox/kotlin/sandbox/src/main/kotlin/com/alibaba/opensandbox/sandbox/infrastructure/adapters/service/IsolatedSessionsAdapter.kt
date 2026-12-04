@@ -179,6 +179,7 @@ private data class HardeningStatusResponse(
     val seccomp: HardeningLayerStateResponse? = null,
     val landlock: HardeningLayerStateResponse? = null,
     val ebpf: HardeningLayerStateResponse? = null,
+    val cgroup_qos: HardeningLayerStateResponse? = null,
 )
 
 @Serializable
@@ -423,13 +424,7 @@ internal class IsolatedSessionsAdapter(
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, null)
                     ExecdEventSupport.eventLines(reader).forEach { line ->
-                        decodeEventLine(line)?.let { eventNode ->
-                            try {
-                                dispatcher.dispatch(eventNode)
-                            } catch (e: Exception) {
-                                logger.error("Failed to dispatch SSE event: {}", eventNode, e)
-                            }
-                        }
+                        decodeEventLine(line)?.let(dispatcher::dispatch)
                     }
                 }
             }
@@ -616,6 +611,7 @@ internal class IsolatedSessionsAdapter(
                                 seccomp = it.seccomp?.toDomain(),
                                 landlock = it.landlock?.toDomain(),
                                 ebpf = it.ebpf?.toDomain(),
+                                cgroupQos = it.cgroup_qos?.toDomain(),
                             )
                         },
                 )

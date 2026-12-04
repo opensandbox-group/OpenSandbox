@@ -9,7 +9,9 @@ transition fences new requests at commit and the drain loop closes decrypted
 transports whose retirement deadline expired. Lifecycle teardown (Unload,
 suspend, receiver failure, owner terminal/close and source reuse before
 Register) closes every proxied client of the old identity, decrypted or
-opaque. Traffic that never reaches mitmproxy is outside this index.
+opaque. A TLS admission deny closes its own exact client through the real
+proxy connection handler as well. Traffic that never reaches mitmproxy is
+outside this index.
 """
 
 from __future__ import annotations
@@ -165,6 +167,8 @@ class SubjectAdmissionRuntime:
         self._connections = {}
         self._tokens = {}
         self._clients = {}
+        self._by_source = {}
+        self._by_target = {}
         self._fenced = {}
         self._fence_all = 0
         self._changed = threading.Condition(self._lock)
@@ -188,9 +192,11 @@ class SubjectAdmissionRuntime:
                 # Lock-free index read under our lock: a lifecycle fence
                 # publishes the revoked index before it takes this lock.
                 dispatch = None if address is None else self.owner.lookup_source(address)
-                self._clients[id(client)] = _Member(
-                    client, address, None if dispatch is None else dispatch.target,
-                    None if dispatch is None else dispatch.registry)
+                member = _Member(client, address, None if dispatch is None else dispatch.target,
+                                 None if dispatch is None else dispatch.registry)
+                self._clients[id(client)] = member
+                self._by_source.setdefault(address, {})[id(client)] = member
+                self._by_target.setdefault(member.target, {})[id(client)] = member
         if rejected:
             # mitmproxy closes a client whose connect hook sets an error.
             client.error = "connection fenced"
@@ -246,6 +252,17 @@ class SubjectAdmissionRuntime:
                 return RequestAdmission("deny", "connection_fenced")
             return item[0].acquire_request(token)
 
+    def resolve_subject_key(self, handle):
+        """Return the admitted connection's subject key without address lookup."""
+        with self._lock:
+            item = self._tokens.get(id(handle.connection))
+            if item is None or item[1] is not handle.connection:
+                raise ValueError("invalid admission")
+            member = self._clients.get(id(item[2]))
+            if member is None or member.doomed or member.target is None:
+                raise ValueError("invalid admission")
+            return member.target.subject_key
+
     def finish_request(self, handle):
         if handle is None:
             return
@@ -267,6 +284,11 @@ class SubjectAdmissionRuntime:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:
                 del self._clients[id(client)]
+                for index, key in ((self._by_source, member.address), (self._by_target, member.target)):
+                    members = index[key]
+                    del members[id(client)]
+                    if not members:
+                        del index[key]
                 self._changed.notify_all()
             item = self._connections.get(id(client))
             if item is None or item[2] is not client:
@@ -285,8 +307,15 @@ class SubjectAdmissionRuntime:
         Called by the owner under its operation lock after it revoked routing.
         """
         with self._lock:
-            members = tuple(member for member in self._clients.values()
-                            if everything or member.target in targets or member.address in addresses)
+            if everything:
+                members = tuple(self._clients.values())
+            else:
+                selected = {}
+                for target in targets:
+                    selected.update(self._by_target.get(target, ()))
+                for address in addresses:
+                    selected.update(self._by_source.get(address, ()))
+                members = tuple(selected.values())
             for member in members:
                 member.doomed = True
             for address in addresses:
@@ -307,7 +336,7 @@ class SubjectAdmissionRuntime:
     def live_members(self, addresses):
         """Live members on these sources, of any identity or none."""
         with self._lock:
-            return sum(member.address in addresses for member in self._clients.values())
+            return sum(len(self._by_source.get(address, ())) for address in set(addresses))
 
     def teardown(self, ticket, timeout=None):
         """Close exact members on the proxy loop; return (closed, remaining).
@@ -361,6 +390,69 @@ class SubjectAdmissionRuntime:
             handler = proxyserver.connections.get(client.id)
             if handler is not None:
                 handler.close_connection(client)
+
+    # -- Handshake deny ------------------------------------------------------
+
+    def terminate_handshake(self, client):
+        """Close exactly this denied handshake's transport (Fast Sandbox).
+
+        A deny decision in the subject TLS hook must reach the real mitmproxy
+        connection handler: the shared fail-closed state fence alone leaves
+        the handler running, and clients observe a handshake timeout instead
+        of a close (measured in the R6 probe). The exact client's handler is
+        closed on the captured proxy loop, never under this runtime's lock
+        and never waiting for the disconnect hook. Indexing a deny dooms the
+        member so the connection cannot re-acquire authority; membership and
+        budget stay untouched until client_disconnected. Returns True only
+        when the real handler close was invoked; every other path keeps the
+        fail-closed state fence below and is reported as not closed.
+        """
+        if client is None:
+            return False
+        self._capture_transport()
+        loop, proxyserver = self._transport
+        # Doom under the lock so an indexed client can never admit later.
+        with self._lock:
+            member = self._clients.get(id(client))
+            if member is not None and member.client is client:
+                member.doomed = True
+        closed = False
+        if loop is not None and proxyserver is not None:
+            try:
+                inline = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                inline = False
+            if inline:
+                # The TLS hook runs on the proxy loop itself: close inline.
+                closed = self._close_denied_in_loop(proxyserver, client)
+            else:
+                # Off-loop callers only get a queued close; the callback
+                # rechecks the exact handler identity so a replaced or gone
+                # handler, a dead loop or a raised error never closes the
+                # wrong transport. Scheduling is not a confirmed close.
+                with suppress(Exception):
+                    loop.call_soon_threadsafe(
+                        self._close_denied_in_loop, proxyserver, client)
+        if not closed:
+            # Fail-closed fence, not a transport close: CLOSED state keeps a
+            # handler-less or errored deny from decrypting; the return value
+            # already says the transport was not closed.
+            from credential_bound import close_connection
+
+            with suppress(Exception):
+                close_connection(client)
+        return closed
+
+    def _close_denied_in_loop(self, proxyserver, client):
+        """Close the exact live handler of one denied client; never raises."""
+        try:
+            handler = proxyserver.connections.get(client.id)
+            if handler is None or handler.client is not client:
+                return False
+            handler.close_connection(client)
+            return True
+        except Exception:  # noqa: BLE001 - an errored close is not closure
+            return False
 
     # -- Drain ---------------------------------------------------------------
 

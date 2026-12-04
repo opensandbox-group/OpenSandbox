@@ -335,21 +335,20 @@ func (c *IsolatedSessionController) Run() {
 			// The session vanished after the probe (e.g. concurrent delete).
 			// SSE headers are already committed, so the failure must go out
 			// as a terminal stream event, not a JSON body.
-			telemetry.RecordIsolatedRun(ctx, "error", durationMs)
+			telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
 			c.writeIsolatedRunError("SessionNotFound", "session not found")
 			return
 		}
-		telemetry.RecordIsolatedRun(ctx, "error", durationMs)
-		ename := "RuntimeError"
-		evalue := err.Error()
-		if strings.HasPrefix(evalue, "command exited with code ") {
-			ename = "ExitError"
-			evalue = strings.TrimPrefix(evalue, "command exited with code ")
+		telemetry.RecordExecutionDuration(ctx, "run_isolated", "failure", durationMs)
+		var exitErr *runtime.ExitCodeError
+		if errors.As(err, &exitErr) {
+			c.writeIsolatedRunError("ExitError", strconv.Itoa(exitErr.Code))
+			return
 		}
-		c.writeIsolatedRunError(ename, evalue)
+		c.writeIsolatedRunError("RuntimeError", err.Error())
 		return
 	}
-	telemetry.RecordIsolatedRun(ctx, "success", durationMs)
+	telemetry.RecordExecutionDuration(ctx, "run_isolated", "success", durationMs)
 	event := model.ServerStreamEvent{
 		Type:      model.StreamEventTypeComplete,
 		Timestamp: time.Now().UnixMilli(),
@@ -506,6 +505,10 @@ func (c *IsolatedSessionController) Capabilities() {
 		Ebpf: &model.HardeningLayerState{
 			State:   hardeningReport.Ebpf.State,
 			Message: hardeningReport.Ebpf.Message,
+		},
+		CgroupQoS: &model.HardeningLayerState{
+			State:   hardeningReport.CgroupQoS.State,
+			Message: hardeningReport.CgroupQoS.Message,
 		},
 	}
 	runtimeInit := &model.RuntimeInitStatus{Version: 1}

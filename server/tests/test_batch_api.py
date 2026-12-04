@@ -150,20 +150,23 @@ def test_create_job_preserves_native_spec_and_applies_ownership(client, auth_hea
     "field,value,expected",
     [
         ("namespace", "other", 403),
-        ("labels", {BATCH_MANAGED_LABEL: "server"}, 422),
-        ("labels", {SANDBOX_TENANT_LABEL: "other"}, 422),
-        ("ownerReferences", [], 422),
-        ("name", "../escape", 422),
+        ("labels", {BATCH_MANAGED_LABEL: "server"}, 400),
+        ("labels", {SANDBOX_TENANT_LABEL: "other"}, 400),
+        ("ownerReferences", [], 400),
+        ("name", "../escape", 400),
     ],
 )
 def test_create_rejects_invalid_envelopes(client, auth_headers, backend, field, value, expected):
     request = deepcopy(JOB)
     request["metadata"][field] = value
+    request["metadata"]["annotations"] = {"note": "sensitive-annotation-value"}
     response = client.post(f"{PREFIX}/jobs", json=request, headers=auth_headers)
     assert response.status_code == expected
-    if expected == 422:
-        assert response.json()["detail"]
-        assert all("input" not in error for error in response.json()["detail"])
+    if expected == 400:
+        assert set(response.json()) == {"code", "message"}
+        assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
+        assert response.json()["message"]
+        assert "sensitive-annotation-value" not in response.text
     backend.api.create_namespaced_job.assert_not_called()
 
 
@@ -200,7 +203,7 @@ def test_cronjob_creation_and_replacement_stamp_child_labels(client, auth_header
 def test_invalid_cronjob_templates(client, auth_headers, backend, template):
     request = deepcopy(CRONJOB)
     request["spec"]["jobTemplate"] = template
-    assert client.post(f"{PREFIX}/cronjobs", json=request, headers=auth_headers).status_code == 422
+    assert client.post(f"{PREFIX}/cronjobs", json=request, headers=auth_headers).status_code == 400
     backend.api.create_namespaced_cron_job.assert_not_called()
 
 
@@ -263,7 +266,7 @@ def test_pod_diagnostics_authorize_owner_and_bound_logs(client, auth_headers, ba
     )
     assert response.text == "archived\n"
     assert backend.core.read_namespaced_pod_log.call_args.kwargs["limit_bytes"] == 1024
-    assert client.get(path + "?tailLines=-1", headers=auth_headers).status_code == 422
+    assert client.get(path + "?tailLines=-1", headers=auth_headers).status_code == 400
     backend.core.read_namespaced_pod.return_value = other
     assert client.get(path, headers=auth_headers).status_code == 404
 

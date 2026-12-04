@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
@@ -56,6 +57,16 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		return fmt.Errorf("resolve cwd: %w", err)
 	}
 
+	var timedOut bool
+	cmd.Cancel = func() error {
+		deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		err := killProcessTree(session, cmd.Process)
+		// Wait joins this callback before reading timedOut. A successful kill
+		// can still coincide with an independent process exit.
+		timedOut = deadline && err == nil
+		return err
+	}
+
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
@@ -82,6 +93,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 
 	kernel := &commandKernel{
 		pid:          cmd.Process.Pid,
+		process:      cmd.Process,
 		stdoutPath:   stdoutPath,
 		stderrPath:   stderrPath,
 		startedAt:    startAt,
@@ -94,38 +106,42 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	err = cmd.Wait()
 	close(done)
 	wg.Wait()
-	if err != nil {
-		var eName, eValue string
-		eCode := 1
-		var exitCodePtr *int
-		var traceback []string
-
-		var exitError *exec.ExitError
-		if errors.As(err, &exitError) {
-			exitCode := exitError.ExitCode()
-			eName = "CommandExecError"
-			eValue = strconv.Itoa(exitCode)
-			eCode = exitCode
-			exitCodePtr = &exitCode
-		} else {
-			eName = "CommandExecError"
-			eValue = err.Error()
-		}
-		traceback = []string{err.Error()}
-
-		request.Hooks.OnExecuteError(&execute.ErrorOutput{
-			EName:     eName,
-			EValue:    eValue,
-			Traceback: traceback,
-			ExitCode:  exitCodePtr,
-		})
-
-		log.ErrorWithCommandID(session, "command: run failed: %v", err)
-		c.markCommandFinished(session, eCode, err.Error())
+	if err == nil {
+		c.markCommandFinished(session, 0, "")
+		request.Hooks.OnExecuteComplete(time.Since(startAt))
 		return nil
 	}
-	c.markCommandFinished(session, 0, "")
-	request.Hooks.OnExecuteComplete(time.Since(startAt))
+
+	var eName, eValue string
+	eCode := 1
+	var exitCodePtr *int
+
+	var exitError *exec.ExitError
+	if errors.As(err, &exitError) {
+		exitCode := exitError.ExitCode()
+		eName = "CommandExecError"
+		eValue = strconv.Itoa(exitCode)
+		eCode = exitCode
+		exitCodePtr = &exitCode
+	} else {
+		eName = "CommandExecError"
+		eValue = err.Error()
+	}
+	errorMessage := err.Error()
+	if timedOut {
+		eName = "CommandTimeout"
+		errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+	}
+
+	request.Hooks.OnExecuteError(&execute.ErrorOutput{
+		EName:     eName,
+		EValue:    eValue,
+		Traceback: []string{errorMessage},
+		ExitCode:  exitCodePtr,
+	})
+
+	log.ErrorWithCommandID(session, "command: run failed: %s", errorMessage)
+	c.markCommandFinished(session, eCode, errorMessage)
 	return nil
 }
 
@@ -154,6 +170,10 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 
 	devNull, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0) // best-effort, ignore error
 	cmd.Stdin = devNull
+	// Wait below calls Cancel when ctx ends.
+	cmd.Cancel = func() error {
+		return killProcessTree(session, cmd.Process)
+	}
 
 	// Start the process synchronously so that the command kernel can be
 	// registered before Execute returns. This lets GetCommandStatus
@@ -168,6 +188,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 
 	kernel := &commandKernel{
 		pid:          cmd.Process.Pid,
+		process:      cmd.Process,
 		content:      request.commandContent(),
 		stdoutPath:   stdoutPath,
 		stderrPath:   stderrPath,
@@ -176,13 +197,6 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		isBackground: true,
 	}
 	c.storeCommandKernel(session, kernel)
-
-	safego.Go(func() {
-		<-ctx.Done()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill() // best-effort
-		}
-	})
 
 	safego.Go(func() {
 		err := cmd.Wait()
@@ -207,6 +221,12 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	return nil
 }
 
+// newShellCommand passes code to cmd.exe unchanged. cmd.exe parses its own
+// command line instead of using CommandLineToArgvW rules, so the backslash
+// escaping that os/exec adds to quotes would reach the command as literal
+// text. With /S, cmd.exe removes only the outer pair of quotes.
 func newShellCommand(ctx context.Context, code string) *exec.Cmd {
-	return exec.CommandContext(ctx, "cmd", "/C", code)
+	cmd := exec.CommandContext(ctx, "cmd")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /S /C "` + code + `"`}
+	return cmd
 }

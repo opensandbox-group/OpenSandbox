@@ -51,12 +51,14 @@ func deleteHeaderFold(headers map[string]string, name string) {
 
 // SandboxCreateOptions configures sandbox creation.
 type SandboxCreateOptions struct {
+	// InheritSnapshotResources omits the SDK defaults for snapshot restores.
+	InheritSnapshotResources bool
 	// Image is the container image URI (required).
 	Image string
 	// SnapshotID restores the sandbox from a previously created snapshot.
 	SnapshotID string
 
-	// Entrypoint is the command to run. Defaults to DefaultEntrypoint.
+	// Entrypoint is the command to run. Image creation defaults to DefaultEntrypoint.
 	Entrypoint []string
 
 	// Resource limits (e.g. {"cpu": "500m", "memory": "256Mi"}).
@@ -162,16 +164,19 @@ func (s *Sandbox) templateBacked() bool {
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
 func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCreateOptions) (*Sandbox, error) {
+	if opts.InheritSnapshotResources && opts.SnapshotID == "" {
+		return nil, &InvalidArgumentError{Field: "InheritSnapshotResources", Message: "requires a snapshot ID"}
+	}
 	if (opts.Image == "") == (opts.SnapshotID == "") {
 		return nil, &InvalidArgumentError{Field: "Image/SnapshotID", Message: "exactly one of image or snapshotID is required"}
 	}
 
 	entrypoint := opts.Entrypoint
-	if len(entrypoint) == 0 {
+	if opts.Image != "" && len(entrypoint) == 0 {
 		entrypoint = DefaultEntrypoint
 	}
 	limits := opts.ResourceLimits
-	if limits == nil {
+	if limits == nil && !(opts.InheritSnapshotResources && opts.SnapshotID != "") {
 		limits = DefaultResourceLimits
 	}
 	var timeout *int

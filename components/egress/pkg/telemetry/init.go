@@ -16,8 +16,10 @@ package telemetry
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 
 	"go.opentelemetry.io/otel/attribute"
 
@@ -29,13 +31,35 @@ import (
 const serviceName = "opensandbox-egress"
 
 func Init(ctx context.Context) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, nil, false)
+}
+
+// InitWithTracing enables OTLP trace export alongside metrics (used by the
+// fast-sandbox Action Handler profile; sidecar profiles have no span producers).
+func InitWithTracing(ctx context.Context) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, nil, true)
+}
+
+func InitWithDialControl(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, custom ...func(context.Context, string, string) (net.Conn, error)) (shutdown func(context.Context) error, err error) {
+	return initWithOptions(ctx, dialControl, false, custom...)
+}
+
+func initWithOptions(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error, enableTracing bool, custom ...func(context.Context, string, string) (net.Conn, error)) (shutdown func(context.Context) error, err error) {
 	var attrs []attribute.KeyValue
 	if id := strings.TrimSpace(os.Getenv(constants.EnvSandboxID)); id != "" {
 		attrs = append(attrs, attribute.String("sandbox_id", id))
+	}
+	var dialContext func(context.Context, string, string) (net.Conn, error)
+	if len(custom) > 0 {
+		dialContext = custom[0]
 	}
 	return inttelemetry.Init(ctx, inttelemetry.Config{
 		ServiceName:        serviceName + "-" + version.Version,
 		ResourceAttributes: attrs,
 		RegisterMetrics:    registerEgressMetrics,
+		DisableDNSFallback: true,
+		EnableTracing:      enableTracing,
+		DialControl:        dialControl,
+		DialContext:        dialContext,
 	})
 }

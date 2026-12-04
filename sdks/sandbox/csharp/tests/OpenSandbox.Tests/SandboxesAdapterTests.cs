@@ -30,16 +30,13 @@ public class SandboxesAdapterTests
     [Fact]
     public async Task GetSandboxEndpointAsync_ShouldIncludeUseServerProxyQueryParam()
     {
-        // Arrange
         var handler = new CaptureHandler();
         var client = new HttpClient(handler);
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
         var adapter = new SandboxesAdapter(wrapper);
 
-        // Act
         _ = await adapter.GetSandboxEndpointAsync("sbx-1", 44772, useServerProxy: true);
 
-        // Assert
         handler.LastRequestUri.Should().NotBeNull();
         handler.LastRequestUri!.PathAndQuery.Should().Contain("/sandboxes/sbx-1/endpoints/44772");
         handler.LastRequestUri!.Query.Should().Contain("use_server_proxy=true");
@@ -48,16 +45,13 @@ public class SandboxesAdapterTests
     [Fact]
     public async Task GetSandboxEndpointAsync_ShouldDefaultUseServerProxyToFalse()
     {
-        // Arrange
         var handler = new CaptureHandler();
         var client = new HttpClient(handler);
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
         var adapter = new SandboxesAdapter(wrapper);
 
-        // Act
         _ = await adapter.GetSandboxEndpointAsync("sbx-2", 44772);
 
-        // Assert
         handler.LastRequestUri.Should().NotBeNull();
         handler.LastRequestUri!.Query.Should().Contain("use_server_proxy=false");
     }
@@ -278,6 +272,53 @@ public class SandboxesAdapterTests
         json.RootElement.GetProperty("old").ValueKind.Should().Be(JsonValueKind.Null);
         result.Metadata.Should().ContainKey("team").WhoseValue.Should().Be("platform");
     }
+
+    public static TheoryData<string, int?, int?, string> InvalidPagination => new()
+    {
+        { "sandboxes", 0, null, "page" },
+        { "sandboxes", null, -1, "pageSize" },
+        { "snapshots", -1, null, "page" },
+        { "snapshots", null, 0, "pageSize" },
+        { "templates", 0, null, "page" },
+        { "templates", null, -5, "pageSize" },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidPagination))]
+    public async Task ListAsync_ShouldRejectNonPositivePaginationBeforeSending(
+        string resource, int? page, int? pageSize, string field)
+    {
+        var handler = new CapturingHandler("""{"items": []}""");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        var act = () => ListAsync(adapter, resource, page, pageSize);
+
+        (await act.Should().ThrowAsync<InvalidArgumentException>())
+            .WithMessage($"{field} must be a positive integer*");
+        handler.PathAndQuery.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("sandboxes")]
+    [InlineData("snapshots")]
+    [InlineData("templates")]
+    public async Task ListAsync_ShouldSendPositivePagination(string resource)
+    {
+        var handler = new CapturingHandler("""{"items": []}""");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        await ListAsync(adapter, resource, page: 1, pageSize: 200);
+
+        handler.PathAndQuery.Should().Be($"/v1/{resource}?page=1&pageSize=200");
+    }
+
+    private static Task ListAsync(SandboxesAdapter adapter, string resource, int? page, int? pageSize) => resource switch
+    {
+        "sandboxes" => adapter.ListSandboxesAsync(new ListSandboxesParams { Page = page, PageSize = pageSize }),
+        "snapshots" => adapter.ListSnapshotsAsync(new ListSnapshotsParams { Page = page, PageSize = pageSize }),
+        "templates" => adapter.ListTemplatesAsync(new ListTemplatesParams { Page = page, PageSize = pageSize }),
+        _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, null),
+    };
 
     [Fact]
     public async Task ListSnapshotsAsync_ShouldIncludeExactNameFilter()

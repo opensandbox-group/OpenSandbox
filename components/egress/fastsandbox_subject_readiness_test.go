@@ -724,7 +724,7 @@ func TestFastSandboxSubjectReadinessRebindPurgeRealState(t *testing.T) {
 			waitLifecycleIdle(t, s, h, 1)
 			require.Same(t, old, latestSubjectSnapshot(t, s, testUID))
 			s.mu.Lock()
-			require.Empty(t, s.subjectDrain.queue, "a refused purge queues neither Unload nor compensating Register")
+			require.Empty(t, s.subjectDrain.queue.contents(), "a refused purge queues neither Unload nor compensating Register")
 			s.mu.Unlock()
 			require.NoError(t, os.WriteFile(path, raw, 0600))
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, vaultAllowPolicy())).Code)

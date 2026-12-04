@@ -58,9 +58,6 @@ def _is_ip_or_cidr(value: str) -> bool:
     except ValueError:
         return False
 
-# ============================================================================
-# Image Specification
-# ============================================================================
 
 class ImageAuth(BaseModel):
     """
@@ -113,9 +110,6 @@ class PlatformSpec(BaseModel):
     )
 
 
-# ============================================================================
-# Resource Limits
-# ============================================================================
 
 class ResourceLimits(RootModel[Dict[str, str]]):
     """
@@ -285,9 +279,7 @@ class CredentialProxyConfig(BaseModel):
     )
 
 
-# ============================================================================
-# Credential Vault (server-routed; mirrors specs/egress-api.yaml sidecar shapes)
-# ============================================================================
+# Server-routed Credential Vault shapes mirror specs/egress-api.yaml.
 
 
 class InlineCredentialSource(BaseModel):
@@ -445,6 +437,9 @@ class ExchangeCredentialAuth(BaseModel):
         min_length=1,
         description="Name of the exchange-sourced credential to resolve per request.",
     )
+    body_digest: Literal["sha256"] | None = Field(
+        default=None, description="Resolve after hashing the buffered request body."
+    )
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -573,7 +568,7 @@ class CredentialVaultMutationRequest(BaseModel):
 
 
 class CredentialAuthMetadata(BaseModel):
-    """Sanitized auth shape; the typeless form carries `credential` only."""
+    """Sanitized auth shape, including the exchange digest mode when configured."""
 
     type: Optional[str] = Field(
         default=None, description="Injected credential shape type."
@@ -584,6 +579,9 @@ class CredentialAuthMetadata(BaseModel):
     credential: Optional[str] = Field(
         default=None,
         description="Exchange-sourced credential name, typeless form only.",
+    )
+    body_digest: Literal["sha256"] | None = Field(
+        default=None, description="Configured digest mode for typeless exchange auth."
     )
 
     model_config = ConfigDict(
@@ -844,9 +842,6 @@ class SandboxLifecycle(BaseModel):
     )
 
 
-# ============================================================================
-# Volume Definitions
-# ============================================================================
 
 
 class Host(BaseModel):
@@ -1063,9 +1058,6 @@ class Volume(BaseModel):
         return self
 
 
-# ============================================================================
-# Sandbox Status
-# ============================================================================
 
 class SandboxStatus(BaseModel):
     """
@@ -1094,9 +1086,6 @@ class SandboxStatus(BaseModel):
     )
 
 
-# ============================================================================
-# Sandbox Models
-# ============================================================================
 
 class CreateSandboxRequest(BaseModel):
     """
@@ -1106,6 +1095,7 @@ class CreateSandboxRequest(BaseModel):
     # Internal routing hint: set by snapshot restore resolution to the backend
     # that produced the snapshot (e.g. "fsb"); never serialized on the wire.
     _resolved_snapshot_backend: Optional[str] = PrivateAttr(default=None)
+    _resolved_rootfs_only: bool = PrivateAttr(default=False)
     # The snapshot's recorded source limits, set by restore resolution.
     _resolved_snapshot_limits: Optional[dict] = PrivateAttr(default=None)
 
@@ -1295,7 +1285,7 @@ class CreateSandboxRequest(BaseModel):
         if self.snapshot_id is not None and not has_snapshot:
             self.snapshot_id = None
 
-        if self.resource_limits is None:
+        if self.resource_limits is None and not has_snapshot:
             raise ValueError("resourceLimits is required when poolRef is not provided.")
 
         return self
@@ -1341,7 +1331,7 @@ class CreateSandboxResponse(BaseModel):
         description="Timestamp when sandbox will auto-terminate. Null when manual cleanup is enabled.",
     )
     created_at: datetime = Field(...,  description="Sandbox creation timestamp")
-    entrypoint: Optional[List[str]] = Field(None, description="Entry process specification from creation request")
+    entrypoint: List[str] = Field(description="Sandbox entrypoint, or an empty list when the command is not reported")
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -1412,9 +1402,6 @@ PatchSandboxMetadataRequest = Dict[str, Optional[str]]
 """Metadata merge-patch body: non-null values add/replace, null values delete, absent keys unchanged."""
 
 
-# ============================================================================
-# Snapshot Models
-# ============================================================================
 
 class SnapshotStatus(BaseModel):
     """
@@ -1463,7 +1450,10 @@ class CreateSnapshotRequest(BaseModel):
             "'rootfsOnly' captures only the writable filesystem; restoring "
             "boots a fresh sandbox from the disk, so the entrypoint re-runs "
             "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
-            "requires the fast-sandbox backend with OCI-backed sandboxes."
+            "requires the fast-sandbox backend; other backends reject it "
+            "before any capture starts, and an unqualified fast-sandbox "
+            "node fails the snapshot instead of silently producing a "
+            "full artifact."
         ),
     )
 
@@ -1553,9 +1543,6 @@ class ListSnapshotsResponse(BaseModel):
     pagination: "PaginationInfo" = Field(..., description="Pagination metadata")
 
 
-# ============================================================================
-# List Sandboxes
-# ============================================================================
 
 class SandboxFilter(BaseModel):
     """
@@ -1625,9 +1612,6 @@ class ListSandboxesResponse(BaseModel):
     pagination: PaginationInfo = Field(..., description="Pagination metadata")
 
 
-# ============================================================================
-# Renew Expiration
-# ============================================================================
 
 class RenewSandboxExpirationRequest(BaseModel):
     """
@@ -1664,9 +1648,6 @@ class RenewSandboxExpirationResponse(BaseModel):
     )
 
 
-# ============================================================================
-# Endpoint
-# ============================================================================
 
 class Endpoint(BaseModel):
     """
@@ -1686,9 +1667,6 @@ class Endpoint(BaseModel):
     )
 
 
-# ============================================================================
-# Error Response
-# ============================================================================
 
 class ErrorResponse(BaseModel):
     """
@@ -1706,9 +1684,6 @@ class ErrorResponse(BaseModel):
     )
 
 
-# ============================================================================
-# Pool Models
-# ============================================================================
 
 class PoolCapacitySpec(BaseModel):
     """
@@ -1812,7 +1787,13 @@ class PoolStatus(BaseModel):
     """
     Observed runtime state of a pool.
     """
-    total: int = Field(..., description="Total number of nodes in the pool.")
+    total: int = Field(
+        ...,
+        description=(
+            "Number of non-terminal, non-terminating pods plus outstanding "
+            "allocations for terminal, terminating, or deleted pods."
+        ),
+    )
     allocated: int = Field(..., description="Number of nodes currently allocated to sandboxes.")
     available: int = Field(..., description="Number of nodes currently available in the pool.")
     revision: str = Field(..., description="Latest revision identifier of the pool.")
@@ -1849,9 +1830,6 @@ class ListPoolsResponse(BaseModel):
     items: List[PoolResponse] = Field(..., description="List of pools.")
 
 
-# ============================================================================
-# Fsb Templates
-# ============================================================================
 
 class FsbTemplateReadiness(BaseModel):
     """
@@ -2014,9 +1992,6 @@ class ListFsbTemplatesResponse(BaseModel):
     pagination: PaginationInfo = Field(..., description="Pagination metadata")
 
 
-# ============================================================================
-# Metrics
-# ============================================================================
 
 class MetricsEvent(BaseModel):
     """

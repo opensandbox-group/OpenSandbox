@@ -357,9 +357,7 @@ public class CredentialSubstitution
 /// <summary>
 /// Credential Vault auth rule. <see cref="Type"/> selects one of the five
 /// static kinds (bearer, basic, apiKey, customHeaders, passthrough); leaving
-/// it null selects the typeless exchange form (OSEP-0025), which carries only
-/// a credential reference to an exchange-sourced credential. The egress
-/// rejects shapes mixing the two.
+/// it null selects the typeless exchange form (OSEP-0025).
 /// </summary>
 public class CredentialAuth
 {
@@ -378,6 +376,13 @@ public class CredentialAuth
     [JsonPropertyName("credential")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Credential { get; set; }
+
+    /// <summary>
+    /// Optional buffered request digest. Exchange auth accepts "sha256".
+    /// </summary>
+    [JsonPropertyName("bodyDigest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BodyDigest { get; set; }
 
     /// <summary>
     /// Gets or sets the API key header or query parameter name.
@@ -492,6 +497,13 @@ public class CredentialAuthMetadata
     [JsonPropertyName("credential")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Credential { get; set; }
+
+    /// <summary>
+    /// Configured request digest mode, for exchange auth only.
+    /// </summary>
+    [JsonPropertyName("bodyDigest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BodyDigest { get; set; }
 }
 
 /// <summary>
@@ -1466,8 +1478,8 @@ public static class SnapshotModes
 
     /// <summary>
     /// Only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint
-    /// re-runs, and resume moves from milliseconds to seconds. Requires the fast-sandbox backend
-    /// with OCI-backed sandboxes; other backends reject the mode before any capture starts.
+    /// re-runs, and resume moves from milliseconds to seconds. Requires the fast-sandbox backend;
+    /// other backends reject the mode before any capture starts.
     /// </summary>
     public const string RootfsOnly = "rootfsOnly";
 }
