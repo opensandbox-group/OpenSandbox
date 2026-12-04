@@ -273,6 +273,11 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
 	allocation.PoolRef = sandbox.Spec.PoolRef
 	allocation.Generation = sandbox.Generation
+	pool := &sandboxv1alpha1.Pool{}
+	if err := syncer.client.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: sandbox.Spec.PoolRef}, pool); err != nil {
+		return fmt.Errorf("failed to get pool %s/%s for allocation: %w", sandbox.Namespace, sandbox.Spec.PoolRef, err)
+	}
+	allocation.PoolUID = string(pool.UID)
 	js, err := json.Marshal(allocation)
 	if err != nil {
 		return err

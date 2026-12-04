@@ -484,6 +484,7 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 	}
 
 	allocation.PoolRef = pool.Name
+	allocation.PoolUID = string(pool.UID)
 	allocation.Generation = sandbox.Generation
 	rawAllocation, err := json.Marshal(allocation)
 	if err != nil {
@@ -515,6 +516,9 @@ func parseLegacySandboxAllocation(sandbox *sandboxv1alpha1.BatchSandbox) (sandbo
 		return sandboxAllocation{}, false
 	}
 	if _, exists := payload["poolRef"]; exists {
+		return sandboxAllocation{}, false
+	}
+	if _, exists := payload["poolUID"]; exists {
 		return sandboxAllocation{}, false
 	}
 	if _, exists := payload["generation"]; exists {

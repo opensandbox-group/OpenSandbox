@@ -40,6 +40,7 @@ var annotationSandboxEndpoints = pkgutils.AnnotationEndpoints
 type sandboxAllocation struct {
 	Pods       []string `json:"pods"`
 	PoolRef    string   `json:"poolRef"`
+	PoolUID    string   `json:"poolUID"`
 	Generation int64    `json:"generation"`
 }
 

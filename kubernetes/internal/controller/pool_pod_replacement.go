@@ -165,10 +165,11 @@ func replacementCandidates(pool *sandboxv1alpha1.Pool, missing []string, allocat
 	return candidates
 }
 
-// allocatedFromPool reports whether the allocation record names the Pool. A
-// legacy record without poolRef is not trusted until the Pool backfills it.
+// allocatedFromPool reports whether the allocation record identifies this Pool
+// incarnation. Records without a UID are not trusted until rewritten or
+// backfilled, because a deleted Pool can be recreated with the same name.
 func allocatedFromPool(alloc sandboxAllocation, pool *sandboxv1alpha1.Pool) bool {
-	return alloc.PoolRef == pool.Name
+	return alloc.PoolRef == pool.Name && alloc.PoolUID != "" && alloc.PoolUID == string(pool.UID)
 }
 
 func acceptsPodReplacement(sbx *sandboxv1alpha1.BatchSandbox) bool {

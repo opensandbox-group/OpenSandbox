@@ -37,7 +37,7 @@ import (
 func replacementTestSandbox(name string, mutate func(*sandboxv1alpha1.BatchSandbox)) *sandboxv1alpha1.BatchSandbox {
 	sbx := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Annotations: map[string]string{
-			annoAllocStatusKey: `{"pods":[],"poolRef":"pool"}`,
+			annoAllocStatusKey: `{"pods":[],"poolRef":"pool","poolUID":"pool-uid"}`,
 		}},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{}},
 	}
@@ -260,7 +260,7 @@ func TestPodReplacementForSkipsAllocationFromAnotherPool(t *testing.T) {
 		allocation string
 		wantPinned bool
 	}{
-		{"same Pool", `{"pods":["pool-a"],"poolRef":"pool"}`, true},
+		{"same Pool incarnation", `{"pods":["pool-a"],"poolRef":"pool","poolUID":"pool-uid"}`, true},
 		{"another Pool", `{"pods":["pool-a"],"poolRef":"other-pool"}`, false},
 		{"legacy record", `{"pods":["pool-a"]}`, false},
 	} {
