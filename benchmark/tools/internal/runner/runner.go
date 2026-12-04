@@ -72,6 +72,16 @@ func LoadKubeClientsWithContext(kubeconfig, kubeContext string) (*KubeClients, e
 	if err != nil {
 		return nil, err
 	}
+	// CLI commands fan out tens of reads per poll (`env status` lists pods for every workload).
+	// client-go's default 5 QPS then spends seconds per poll in the rate limiter and turns any
+	// deadline into "client rate limiter Wait returned an error"; use the same budget as the
+	// in-cluster collector clients.
+	if cfg.QPS == 0 {
+		cfg.QPS = 50
+	}
+	if cfg.Burst == 0 {
+		cfg.Burst = 100
+	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create kubernetes clientset: %w", err)

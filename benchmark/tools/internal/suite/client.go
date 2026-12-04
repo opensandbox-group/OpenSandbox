@@ -58,6 +58,32 @@ type NodeResolver interface {
 	SandboxNode(ctx context.Context, sandboxID string) (string, error)
 }
 
+// RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
+type RolloutTriggerOptions struct {
+	PoolName       string
+	DaemonSetName  string
+	Timeout        time.Duration
+	ColocationHold time.Duration
+	PollInterval   time.Duration
+}
+
+// RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
+type RolloutTriggerResult struct {
+	Scenario         string   `json:"scenario"`
+	Target           string   `json:"target"`
+	TargetNode       string   `json:"target_node,omitempty"`
+	DurationSeconds  float64  `json:"duration_seconds"`
+	AffectedPods     []string `json:"affected_pods,omitempty"`
+	RolloutCompleted bool     `json:"rollout_completed"`
+	Detail           string   `json:"detail,omitempty"`
+}
+
+// RolloutTrigger executes controlled cluster disruption scenarios (SandboxPool rollout,
+// same-node multi-Fastlet co-location, or firecracker-runtime DaemonSet rolling restart).
+type RolloutTrigger interface {
+	TriggerRollout(ctx context.Context, scenario string, opts RolloutTriggerOptions) (*RolloutTriggerResult, error)
+}
+
 // MetricsSnapshotter captures before/after white-box OverlayBD and Prometheus metric deltas.
 type MetricsSnapshotter interface {
 	BeforeSuite(ctx context.Context, suiteName string) error
@@ -113,18 +139,20 @@ func (f StepTelemetrySamplerFunc) Snapshot(ctx context.Context) (*StepTelemetryS
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
-	CacheEvictor          CacheEvictor
-	NodeIsolator          NodeIsolator
-	NodeResolver          NodeResolver
-	MetricsSnapshotter    MetricsSnapshotter
-	SoakLoadSampler       SoakLoadSampler
-	StepTelemetrySampler  StepTelemetrySampler
-	ActiveSandboxReporter func(count int)
-	SoakNodeMemoryMiB     int
-	SoakNodeMemorySource  string
-	RequireNodeMemory     bool
-	WakeResumeCounter     func(ctx context.Context) (int64, error)
-	TemplateID            string
+	CacheEvictor           CacheEvictor
+	NodeIsolator           NodeIsolator
+	NodeResolver           NodeResolver
+	RolloutTrigger         RolloutTrigger
+	MetricsSnapshotter     MetricsSnapshotter
+	SoakLoadSampler        SoakLoadSampler
+	StepTelemetrySampler   StepTelemetrySampler
+	ActiveSandboxReporter  func(count int)
+	SoakNodeMemoryMiB      int
+	SoakNodeMemorySource   string
+	RequireNodeMemory      bool
+	WakeResumeCounter      func(ctx context.Context) (int64, error)
+	WaitForPoolReplenished func(ctx context.Context) error
+	TemplateID             string
 }
 
 type benchHooksContextKey struct{}
@@ -170,6 +198,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.NodeResolver != nil {
 		merged.NodeResolver = cfg.hooks.NodeResolver
+	}
+	if cfg.hooks.RolloutTrigger != nil {
+		merged.RolloutTrigger = cfg.hooks.RolloutTrigger
 	}
 	if cfg.hooks.MetricsSnapshotter != nil {
 		merged.MetricsSnapshotter = cfg.hooks.MetricsSnapshotter
@@ -345,21 +376,29 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 	}
 
 	wantImage := ""
+	wantDiskGiB := 0
 	if prof != nil {
 		wantImage = prof.Stack.Template.BaseImage
+		wantDiskGiB = prof.Stack.Template.DiskGiB
+		if wantDiskGiB <= 0 {
+			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		}
 	}
-	return PickBestSucceededTemplate(resp.Items, wantImage), nil
+	return PickBestSucceededTemplate(resp.Items, wantImage, wantDiskGiB), nil
 }
 
 // PickBestSucceededTemplate selects the highest-priority Succeeded template from items.
-// It prioritizes OverlayBD templates matching preferredImage that were tagged as the
-// golden benchmark template by `opensandbox-bench env up`, then any OverlayBD match,
-// then any Succeeded OverlayBD template, and finally any Succeeded template.
-func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
+// It prioritizes OverlayBD templates matching preferredImage (and wantDiskGiB when > 0)
+// that were tagged as the golden benchmark template by `opensandbox-bench env up`, then
+// any OverlayBD match, then any Succeeded OverlayBD template, and finally any Succeeded template.
+func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
 	bestID := ""
 	bestScore := 0
 	for _, tpl := range items {
 		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || strings.TrimSpace(tpl.TemplateID) == "" {
+			continue
+		}
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		score := scoreTemplateCandidate(tpl, preferredImage)
@@ -372,9 +411,9 @@ func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage 
 }
 
 // PickPendingOverlayBDTemplate returns an in-flight (Pending/Building) OverlayBD template
-// matching preferredImage (preferring golden benchmark templates) so a worker can wait for
-// an already-running `env up` build instead of creating a duplicate template.
-func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
+// matching preferredImage (and wantDiskGiB when > 0, preferring golden benchmark templates)
+// so a worker can wait for an already-running `env up` build instead of creating a duplicate template.
+func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
 	bestID := ""
 	bestScore := 0
 	for _, tpl := range items {
@@ -382,6 +421,9 @@ func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredIma
 			continue
 		}
 		if tpl.Status.Phase != opensandbox.TemplatePhasePending && tpl.Status.Phase != opensandbox.TemplatePhaseBuilding {
+			continue
+		}
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		if preferredImage != "" && !templateImageMatches(tpl.Image, preferredImage) && !isGoldenBenchTemplate(tpl) {

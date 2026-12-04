@@ -1445,6 +1445,14 @@ export interface components {
              *     the pod and carries the kubelet's pull error. The state stays `Pending` because a
              *     failed pull can recover, so this is a progress report, not a failure; it clears
              *     once the image is pulled.
+             *
+             *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+             *     `PodFailed` condition reason, passed through unchanged. Examples include
+             *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
+             *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
+             *     sandbox has been running. If no active `PodFailed` condition provides a reason,
+             *     the API reports `FAILED`. Detect failures with `state == "Failed"` rather than
+             *     matching a specific reason.
              */
             reason?: string;
             /** @description Human-readable message describing the current state or reason for state transition */
@@ -1881,6 +1889,7 @@ export interface components {
              *     - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
              *
              *     **Well-known keys**:
+             *     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
              *     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
              *       string from **300** to **86400** (5 minutes to 24 hours
              *       inclusive). Opts the sandbox into OSEP-0009 renew-on-access and
@@ -2034,6 +2043,12 @@ export interface components {
             /** @description Optional context returned by the sidecar. */
             reason?: string;
             policy?: components["schemas"]["NetworkPolicy"];
+            /**
+             * @description Present when the request set `dropEstablished=true` on a sidecar
+             *     backend. Best-effort count of TCP conntrack flows whose original
+             *     destination the new policy no longer allows.
+             */
+            droppedEstablished?: number;
         };
         /**
          * @description Egress network policy matching the sidecar `/policy` request body.
@@ -2162,11 +2177,16 @@ export interface components {
             match?: components["schemas"]["CredentialMatch"];
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
-        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form. */
+        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form. */
         CredentialAuthMetadata: {
             type?: string;
             name?: string;
             credential?: string;
+            /**
+             * @description Configured digest mode for typeless exchange auth.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
         };
         Credential: {
             name: string;
@@ -2244,7 +2264,7 @@ export interface components {
          *     - `apiKey`: `type: apiKey` plus `name` and `credential`.
          *     - `customHeaders`: `type: customHeaders` plus `headers`.
          *     - `passthrough`: `type: passthrough`, no credential reference.
-         *     - typeless exchange: `type` omitted with only `credential` set. The
+         *     - typeless exchange: `type` omitted with `credential` set. The
          *       referenced credential must be exchange-sourced; egress resolves the
          *       header set per request from the credential's endpoint.
          *
@@ -2271,6 +2291,11 @@ export interface components {
             name?: string;
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
+            /**
+             * @description Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
             /**
              * @description Optional placeholder replacement set. Accepted for the five static
              *     kinds; must be absent for the typeless exchange form.
@@ -2638,6 +2663,18 @@ export interface components {
         };
     };
     parameters: {
+        /**
+         * @description When true, established and related flows to destinations that this
+         *     change removes from the policy are dropped instead of being allowed to
+         *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+         *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+         *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+         *     honor it return `501` without changing the policy: `dns`-only
+         *     enforcement, the experimental revision runtime, and an upstream proxy
+         *     combined with transparent MITM. Fsb sandboxes do not support it and
+         *     ignore the parameter. Omitted means `false`.
+         */
+        DropEstablished: boolean;
         /** @description Unique sandbox identifier */
         SandboxId: string;
         /** @description Unique snapshot identifier */
@@ -2747,7 +2784,20 @@ export interface operations {
     };
     deleteSandboxNetworkPolicyRules: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description When true, established and related flows to destinations that this
+                 *     change removes from the policy are dropped instead of being allowed to
+                 *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+                 *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+                 *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+                 *     honor it return `501` without changing the policy: `dns`-only
+                 *     enforcement, the experimental revision runtime, and an upstream proxy
+                 *     combined with transparent MITM. Fsb sandboxes do not support it and
+                 *     ignore the parameter. Omitted means `false`.
+                 */
+                dropEstablished?: components["parameters"]["DropEstablished"];
+            };
             header?: never;
             path: {
                 /** @description Unique sandbox identifier */
@@ -2777,6 +2827,18 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            /**
+             * @description `dropEstablished=true` was requested but the egress sidecar cannot
+             *     honor it. The policy was not changed.
+             */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
@@ -2790,7 +2852,20 @@ export interface operations {
     };
     patchSandboxNetworkPolicy: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description When true, established and related flows to destinations that this
+                 *     change removes from the policy are dropped instead of being allowed to
+                 *     continue. Forwarded unchanged to the egress sidecar `PATCH`/`DELETE
+                 *     /policy` endpoint and supported only by `dns+nft` enforcement; see
+                 *     `egress-api.yaml` for teardown semantics. Configurations that cannot
+                 *     honor it return `501` without changing the policy: `dns`-only
+                 *     enforcement, the experimental revision runtime, and an upstream proxy
+                 *     combined with transparent MITM. Fsb sandboxes do not support it and
+                 *     ignore the parameter. Omitted means `false`.
+                 */
+                dropEstablished?: components["parameters"]["DropEstablished"];
+            };
             header?: never;
             path: {
                 /** @description Unique sandbox identifier */
@@ -2820,6 +2895,18 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
+            /**
+             * @description `dropEstablished=true` was requested but the egress sidecar cannot
+             *     honor it. The policy was not changed.
+             */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
@@ -2856,6 +2943,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {
@@ -2935,6 +3023,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {
@@ -3016,6 +3105,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {
@@ -3055,6 +3145,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {
@@ -3092,6 +3183,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {
@@ -3131,6 +3223,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {

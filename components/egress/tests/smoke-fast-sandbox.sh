@@ -335,8 +335,11 @@ start_egress() {
   fi
   # env(1) is required: words produced by "${mitm_env[@]}" expansion are NOT
   # treated as environment assignments by bash (they'd be executed as commands).
+  # This suite covers intercept-all compatibility, including insecure TLS and
+  # chained proxies; the credential-bound default has independent validation.
   env \
   OPENSANDBOX_EGRESS_PROFILE=fast-sandbox \
+  OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all \
   OPENSANDBOX_EGRESS_DNS_UPSTREAM="${UPSTREAM_ADDR}" \
   OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE=allow.test \
   OPENSANDBOX_EGRESS_HTTP_ADDR="127.0.0.1:${POLICY_PORT}" \
@@ -456,7 +459,8 @@ pass "DoH-443 blocking installed (doh_block_v4 set + element + drop rule)"
 info "Test 1: SET_BINDING registers deny-first (fail closed before any policy)"
 set_binding a 10.10.0.5 1 runtime-a att-a '{"defaultAction":"deny"}'
 wait_for 15 "subject a deny-first installed" nft_has 'subj_s_a'
-wait_for 10 "subject a dispatch rule" nft_has 'ip saddr 10.10.0.5 jump subj_s_a'
+wait_for 10 "master dispatch vmap rule" nft_has 'ip saddr vmap @dispatch_v4'
+wait_for 10 "subject a dispatch vmap entry" nft_has '10.10.0.5 : jump subj_s_a'
 wait_for 10 "subject a static sets" nft_has 'subj_s_a_allow_v4 {'
 expect_rcode osb-sandbox-a allow.test 3
 pass "deny-first registered (nft + NXDOMAIN, policy pending)"

@@ -17,12 +17,15 @@ package provisioner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log/slog"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -81,8 +84,13 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			},
 			{
 				APIGroups: []string{"apps"},
-				Resources: []string{"deployments", "daemonsets"},
+				Resources: []string{"deployments"},
 				Verbs:     []string{"get", "list", "watch"},
+			},
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"daemonsets"},
+				Verbs:     []string{"get", "list", "watch", "patch"},
 			},
 			{
 				APIGroups: []string{"sandbox.fast.io"},
@@ -279,7 +287,7 @@ func (p *OverlayBDProvisioner) prepareNodes(ctx context.Context, rc *resolvedCli
 		if _, err := rc.kube.BatchV1().Jobs(benchNS).Create(ctx, job, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("create prepare-nodes job %s/%s: %w", benchNS, jobName, err)
 		}
-		if err := p.waitForJobComplete(ctx, rc.kube, benchNS, jobName); err != nil {
+		if err := p.waitForJobComplete(ctx, rc, benchNS, jobName); err != nil {
 			return fmt.Errorf("prepare-nodes on %q: %w", node.Name, err)
 		}
 		_ = rc.kube.BatchV1().Jobs(benchNS).Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &prop})
@@ -353,50 +361,28 @@ nsenter -t 1 -m -u -i -n -- sh -eu -c '
 	}
 }
 
-func (p *OverlayBDProvisioner) waitForJobComplete(ctx context.Context, client kubernetes.Interface, namespace, jobName string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
-	var lastErr error
-	for {
-		job, err := client.BatchV1().Jobs(namespace).Get(waitCtx, jobName, metav1.GetOptions{})
+func (p *OverlayBDProvisioner) waitForJobComplete(ctx context.Context, rc *resolvedClients, namespace, jobName string) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("job %s/%s", namespace, jobName), func(ctx context.Context) (bool, error) {
+		job, err := rc.kube.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
 		if err != nil {
-			if ctx.Err() == nil && isTransientPollError(err) {
-				lastErr = err
-				slog.Default().Warn("transient error polling job; retrying", "namespace", namespace, "job", jobName, "error", err)
-			} else {
-				return fmt.Errorf("poll job %s/%s: %w", namespace, jobName, err)
+			return false, fmt.Errorf("poll job %s/%s: %w", namespace, jobName, err)
+		}
+		for _, cond := range job.Status.Conditions {
+			if cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue {
+				return true, nil
 			}
-		} else {
-			lastErr = nil
-			for _, cond := range job.Status.Conditions {
-				if cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue {
-					return nil
-				}
-				if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-					return fmt.Errorf("job %s/%s failed: %s", namespace, jobName, cond.Message)
-				}
-			}
-			if job.Status.Succeeded > 0 {
-				return nil
-			}
-			if job.Status.Failed > 0 {
-				return fmt.Errorf("job %s/%s failed (%d failed pods)", namespace, jobName, job.Status.Failed)
+			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+				return false, fmt.Errorf("job %s/%s failed: %s", namespace, jobName, cond.Message)
 			}
 		}
-
-		select {
-		case <-waitCtx.Done():
-			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for job %s/%s (last error: %v): %w", namespace, jobName, lastErr, waitCtx.Err())
-			}
-			return fmt.Errorf("timed out waiting for job %s/%s: %w", namespace, jobName, waitCtx.Err())
-		case <-ticker.C:
+		if job.Status.Succeeded > 0 {
+			return true, nil
 		}
-	}
+		if job.Status.Failed > 0 {
+			return false, fmt.Errorf("job %s/%s failed (%d failed pods)", namespace, jobName, job.Status.Failed)
+		}
+		return false, nil
+	})
 }
 
 func ephemeralRegistryHost(benchNS string) string {
@@ -575,7 +561,7 @@ func (p *OverlayBDProvisioner) deployEphemeralRegistry(ctx context.Context, rc *
 		return err
 	}
 
-	return p.waitForDeploymentReady(ctx, rc.kube, benchNS, ephemeralRegistryName)
+	return p.waitForDeploymentReady(ctx, rc, benchNS, ephemeralRegistryName)
 }
 
 func (p *OverlayBDProvisioner) deployRedis(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, benchNS string) error {
@@ -657,24 +643,159 @@ func (p *OverlayBDProvisioner) deployRedis(ctx context.Context, rc *resolvedClie
 		return err
 	}
 
-	return p.waitForDeploymentReady(ctx, rc.kube, benchNS, ephemeralRedisName)
+	return p.waitForDeploymentReady(ctx, rc, benchNS, ephemeralRedisName)
+}
+
+var managedFastSandboxOTelEnvKeys = []string{
+	"OTEL_EXPORTER_OTLP_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_INSECURE",
+	"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+	"OTEL_METRIC_EXPORT_INTERVAL",
+	"OTEL_SDK_DISABLED",
+	"OTEL_SERVICE_NAME",
+	"OTEL_TRACES_SAMPLER",
+	"OTEL_TRACES_SAMPLER_ARG",
+}
+
+func tracingEnabled(prof *profile.BenchmarkProfile) bool {
+	if prof == nil {
+		return false
+	}
+	t := prof.Environment.Tracing
+	return t.InCluster ||
+		strings.TrimSpace(t.Endpoint) != "" ||
+		strings.TrimSpace(t.EndpointGRPC) != "" ||
+		strings.TrimSpace(t.EndpointHTTP) != ""
 }
 
 func otelCollectorOTLPEndpoint() string {
 	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPGRPCPort)
 }
 
-func otelMetricsEnvMaps() []any {
-	return []any{
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_ENDPOINT",
-			"value": otelCollectorOTLPEndpoint(),
-		},
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_PROTOCOL",
-			"value": "grpc",
-		},
+func otelCollectorOTLPHTTPEndpoint() string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPHTTPPort)
+}
+
+// deriveOTLPEndpoint resolves an OTLP endpoint for the requested protocol port
+// (4317 for gRPC, 4318 for HTTP). Explicit protocol-specific fields (endpointGrpc /
+// endpointHttp) take precedence; otherwise a shared environment.tracing.endpoint
+// is normalized and mapped between standard OTLP ports (:4317 <-> :4318).
+func deriveOTLPEndpoint(explicit, shared string, inCluster bool, targetPort int, defaultInCluster string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
 	}
+	raw := strings.TrimSpace(shared)
+	if raw == "" {
+		if inCluster {
+			return defaultInCluster
+		}
+		return ""
+	}
+	parseInput := raw
+	if !strings.Contains(raw, "://") {
+		parseInput = "http://" + raw
+	}
+	u, err := url.Parse(parseInput)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	port := u.Port()
+	if port == "" || port == strconv.Itoa(otelCollectorOTLPGRPCPort) || port == strconv.Itoa(otelCollectorOTLPHTTPPort) {
+		u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(targetPort))
+	}
+	return u.String()
+}
+
+func otelEffectiveGRPCEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointGRPC, t.Endpoint, t.InCluster, otelCollectorOTLPGRPCPort, otelCollectorOTLPEndpoint())
+}
+
+func otelEffectiveHTTPEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointHTTP, t.Endpoint, t.InCluster, otelCollectorOTLPHTTPPort, otelCollectorOTLPHTTPEndpoint())
+}
+
+func otelEndpointIsInsecure(endpoint string) bool {
+	return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "https://")
+}
+
+func otelSamplerEnvPairs(prof *profile.BenchmarkProfile) [][2]string {
+	if prof == nil {
+		return nil
+	}
+	var pairs [][2]string
+	if sampler := strings.TrimSpace(prof.Environment.Tracing.Sampler); sampler != "" {
+		pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER", sampler})
+		if strings.Contains(sampler, "ratio") {
+			pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER_ARG", strconv.FormatFloat(prof.Environment.Tracing.DefaultSamplerArg, 'f', -1, 64)})
+		}
+	}
+	return pairs
+}
+
+// otelGoComponentEnvMaps returns OTLP gRPC tracing and cumulative Prometheus-friendly
+// metrics env vars for OpenSandbox Go components (ingress-gateway, egress).
+func otelGoComponentEnvMaps(prof *profile.BenchmarkProfile) []any {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	out := []any{
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": endpoint},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "grpc"},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_INSECURE", "value": strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "cumulative"},
+		map[string]any{"name": "OTEL_METRIC_EXPORT_INTERVAL", "value": "5000"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+// otelFastSandboxEnvPairs returns OTLP gRPC tracing env vars for fast-sandbox Go components
+// (controller, firecracker-runtime, fastlet; fastlet-proxy inherits OTEL_* from fastlet).
+func otelFastSandboxEnvPairs(prof *profile.BenchmarkProfile, serviceName string) [][2]string {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	pairs := [][2]string{
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
+		{"OTEL_EXPORTER_OTLP_INSECURE", strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+	}
+	if strings.TrimSpace(serviceName) != "" {
+		pairs = append(pairs, [2]string{"OTEL_SERVICE_NAME", serviceName})
+	}
+	pairs = append(pairs, otelSamplerEnvPairs(prof)...)
+	return pairs
+}
+
+func otelFastSandboxEnvMaps(prof *profile.BenchmarkProfile, serviceName string) []any {
+	pairs := otelFastSandboxEnvPairs(prof, serviceName)
+	out := make([]any, 0, len(pairs))
+	for _, kv := range pairs {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+func otelServerEnvMaps(prof *profile.BenchmarkProfile) []any {
+	out := []any{
+		map[string]any{"name": "OTEL_SERVICE_NAME", "value": "opensandbox-server"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
 }
 
 func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile) error {
@@ -775,6 +896,7 @@ func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolved
     protocols:
       grpc:
         endpoint: 0.0.0.0:%d
+        max_recv_msg_size_mib: 32
       http:
         endpoint: 0.0.0.0:%d
 processors:
@@ -782,10 +904,14 @@ processors:
     check_interval: 1s
     limit_mib: 1536
     spike_limit_mib: 384
-  batch: {}
+  batch:
+    send_batch_size: 1024
+    timeout: 1s
 exporters:
   prometheus:
     endpoint: 0.0.0.0:%d
+    resource_to_telemetry_conversion:
+      enabled: true
   otlp/jaeger:
     endpoint: %s:%d
     tls:
@@ -816,6 +942,9 @@ service:
 		return err
 	}
 
+	collectorConfigSum := sha256.Sum256([]byte(collectorConfigYAML))
+	collectorConfigChecksum := hex.EncodeToString(collectorConfigSum[:])
+
 	collectorImage := applyImageMirror(prof, otelCollectorImage)
 	collectorDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -830,6 +959,7 @@ service:
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: collectorLabels,
 					Annotations: map[string]string{
+						"checksum/config":      collectorConfigChecksum,
 						"prometheus.io/scrape": "true",
 						"prometheus.io/port":   fmt.Sprintf("%d", otelCollectorPrometheusPort),
 					},
@@ -922,84 +1052,46 @@ service:
 		return err
 	}
 
-	if err := p.waitForDeploymentReady(ctx, rc.kube, otelObsNamespace, otelJaegerName); err != nil {
+	if err := p.waitForDeploymentReady(ctx, rc, otelObsNamespace, otelJaegerName); err != nil {
 		return err
 	}
-	return p.waitForDeploymentReady(ctx, rc.kube, otelObsNamespace, otelCollectorName)
+	return p.waitForDeploymentReady(ctx, rc, otelObsNamespace, otelCollectorName)
 }
 
-func (p *OverlayBDProvisioner) waitForDeploymentReady(ctx context.Context, client kubernetes.Interface, namespace, name string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
-	var lastErr error
-	for {
-		dep, err := client.AppsV1().Deployments(namespace).Get(waitCtx, name, metav1.GetOptions{})
-		if err == nil {
-			lastErr = nil
-			desired := int32(1)
-			if dep.Spec.Replicas != nil {
-				desired = *dep.Spec.Replicas
-			}
-			if dep.Status.ReadyReplicas >= desired && dep.Status.AvailableReplicas >= desired {
-				return nil
-			}
-		} else if !apierrors.IsNotFound(err) {
-			if ctx.Err() == nil && isTransientPollError(err) {
-				lastErr = err
-				slog.Default().Warn("transient error polling deployment; retrying", "namespace", namespace, "deployment", name, "error", err)
-			} else {
-				return fmt.Errorf("poll deployment %s/%s: %w", namespace, name, err)
-			}
+func (p *OverlayBDProvisioner) waitForDeploymentReady(ctx context.Context, rc *resolvedClients, namespace, name string) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("deployment %s/%s to become Ready", namespace, name), func(ctx context.Context) (bool, error) {
+		dep, err := rc.kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
 		}
-
-		select {
-		case <-waitCtx.Done():
-			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for deployment %s/%s to become Ready (last error: %v): %w", namespace, name, lastErr, waitCtx.Err())
-			}
-			return fmt.Errorf("timed out waiting for deployment %s/%s to become Ready: %w", namespace, name, waitCtx.Err())
-		case <-ticker.C:
+		if err != nil {
+			return false, fmt.Errorf("poll deployment %s/%s: %w", namespace, name, err)
 		}
-	}
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		return dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= desired &&
+			dep.Status.ReadyReplicas >= desired &&
+			dep.Status.AvailableReplicas >= desired, nil
+	})
 }
 
-func (p *OverlayBDProvisioner) waitForDaemonSetReady(ctx context.Context, client kubernetes.Interface, namespace, name string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, p.readyTimeout())
-	defer cancel()
-
-	ticker := time.NewTicker(p.pollInterval())
-	defer ticker.Stop()
-
-	var lastErr error
-	for {
-		ds, err := client.AppsV1().DaemonSets(namespace).Get(waitCtx, name, metav1.GetOptions{})
-		if err == nil {
-			lastErr = nil
-			if ds.Status.DesiredNumberScheduled > 0 && ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled {
-				return nil
-			}
-		} else if !apierrors.IsNotFound(err) {
-			if ctx.Err() == nil && isTransientPollError(err) {
-				lastErr = err
-				slog.Default().Warn("transient error polling daemonset; retrying", "namespace", namespace, "daemonset", name, "error", err)
-			} else {
-				return fmt.Errorf("poll daemonset %s/%s: %w", namespace, name, err)
-			}
+func (p *OverlayBDProvisioner) waitForDaemonSetReady(ctx context.Context, rc *resolvedClients, namespace, name string) error {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("daemonset %s/%s to become Ready", namespace, name), func(ctx context.Context) (bool, error) {
+		ds, err := rc.kube.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
 		}
-
-		select {
-		case <-waitCtx.Done():
-			if lastErr != nil {
-				return fmt.Errorf("timed out waiting for daemonset %s/%s to become Ready (last error: %v): %w", namespace, name, lastErr, waitCtx.Err())
-			}
-			return fmt.Errorf("timed out waiting for daemonset %s/%s to become Ready: %w", namespace, name, waitCtx.Err())
-		case <-ticker.C:
+		if err != nil {
+			return false, fmt.Errorf("poll daemonset %s/%s: %w", namespace, name, err)
 		}
-	}
+		return ds.Status.ObservedGeneration >= ds.Generation &&
+			ds.Status.DesiredNumberScheduled > 0 &&
+			ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled &&
+			ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled, nil
+	})
 }
 
 // ensureFirecrackerKernel stages /usr/local/share/firecracker/vmlinux.bin from
@@ -1074,7 +1166,7 @@ func (p *OverlayBDProvisioner) ensureFirecrackerKernel(ctx context.Context, rc *
 		_ = rc.kube.AppsV1().DaemonSets(benchNS).Delete(context.Background(), dsName, metav1.DeleteOptions{})
 	}()
 
-	if err := p.waitForDaemonSetReady(ctx, rc.kube, benchNS, dsName); err != nil {
+	if err := p.waitForDaemonSetReady(ctx, rc, benchNS, dsName); err != nil {
 		return fmt.Errorf("stage firecracker vmlinux.bin on nodes: %w", err)
 	}
 	rc.logger.Info("firecracker direct-boot kernel staged on nodes", "path", "/opt/fast-sandbox/firecracker/vmlinux.bin")

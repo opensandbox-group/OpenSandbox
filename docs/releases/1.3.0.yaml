@@ -1,0 +1,146 @@
+# Umbrella release BOM — rendered by create-umbrella-release.sh from this
+# template. The BOM is authoritative for image digests. Entries marked
+# PENDING are pinned by the release-umbrella workflow during the
+# build-publish fan-out.
+# Placeholders (written as ${NAME}): VERSION LINE CHANNEL RELEASE_DATE
+#   GIT_COMMIT SPEC_SANDBOX_LIFECYCLE_SHA256 SPEC_EXECD_API_SHA256
+#   SPEC_EGRESS_API_SHA256 SPEC_DIAGNOSTIC_API_SHA256
+apiVersion: opensandbox.io/v1
+kind: UmbrellaRelease
+metadata:
+  version: 1.3.0
+  line: "1.3"
+  channel: stable
+  releaseDate: "2026-11-30"
+  gitCommit: 380db891f9aa135b237a4dcc77fb95cd75394e71
+
+compatibility:
+  kubernetes:
+    minVersion: v1.22
+    maxVersion: v1.34
+  crd:
+    - group: sandbox.opensandbox.io
+      versions: [v1alpha1]
+
+images:
+  server:
+    image: docker.io/opensandbox/server
+    tag: release-1.3.0
+    digest: sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160
+  execd:
+    image: docker.io/opensandbox/execd
+    tag: release-1.3.0
+    digest: sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167
+  ingress:
+    image: docker.io/opensandbox/ingress
+    tag: release-1.3.0
+    digest: sha256:0a141106c6b2e47b264d96ff5dd93a9a6bd4a1867f21e92a896e16d235ecb98a
+  egress:
+    image: docker.io/opensandbox/egress
+    tag: release-1.3.0
+    digest: sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d
+  imageCommitter:
+    image: docker.io/opensandbox/image-committer
+    tag: release-1.3.0
+    digest: sha256:79d93fa20732ea308ab02fd4e326f98725e6f4041fa7c897ba219775afc5bc2a
+  controller:
+    image: docker.io/opensandbox/controller
+    tag: release-1.3.0
+    digest: sha256:753d4a56ea4efe632dcbcc0efc27658ec351014b852a797b16e1e653dd9f9048
+  taskExecutor:
+    image: docker.io/opensandbox/task-executor
+    tag: release-1.3.0
+    digest: sha256:5652142a6a08cf4d60ebce4ac5a5fc9e934eaeb6b8e0ddc64ae8ce78d804b136
+  nodeAgent:
+    image: docker.io/opensandbox/nodeagent
+    tag: release-1.3.0
+    digest: sha256:f9260739e2198263b366ec57ee92f57f201da11500da3d251029c8d27ea7c97e
+  # fast-sandbox runtime family (fsb- prefix, linux/amd64; same mirror set)
+  fsbController:
+    image: docker.io/opensandbox/fsb-controller
+    tag: release-1.3.0
+    digest: sha256:a870807612f7426bb79e37ad7c1f00340abc6c06513d35eda77011270e070c4d
+  fsbFastlet:
+    image: docker.io/opensandbox/fsb-fastlet
+    tag: release-1.3.0
+    digest: sha256:4c321df035488ba934abbd9ec4dfb1b419cf6023d8cb5c451596daba79701508
+  fsbFastletProxy:
+    image: docker.io/opensandbox/fsb-fastlet-proxy
+    tag: release-1.3.0
+    digest: sha256:ec04d172fd99a9a9ceec47d782d5092f7090f7dfda3c6004acfe802c6cadfe48
+  fsbJanitor:
+    image: docker.io/opensandbox/fsb-janitor
+    tag: release-1.3.0
+    digest: sha256:90b4e334486500aaae58557b4504d234ee07980a2cc040bead7e6a1d96104c7f
+  fsbFirecrackerRuntime:
+    image: docker.io/opensandbox/fsb-firecracker-runtime
+    tag: release-1.3.0
+    digest: sha256:85e5b563c1b581bdb42e81d0bb29b322e11f0fd94b2f030604d50eb558f20553
+  fsbSandboxtemplateBuilder:
+    image: docker.io/opensandbox/fsb-sandboxtemplate-builder
+    tag: release-1.3.0
+    digest: sha256:b454fdc85998b31875cf1c430e545cb4c4e47c2f31ee896758c77466fa2379ba
+
+# Charts ship in-repo at the release tag; not published to a chart repo.
+helm:
+  chart: opensandbox
+  version: "1.3.0"
+  appVersion: "1.3.0"
+
+server:
+  pypi: opensandbox-server==1.3.0
+cli:
+  pypi: opensandbox-cli==1.3.0
+sdks:
+  - product: sandbox
+    language: python
+    package: "pypi:opensandbox==1.3.0"
+  - product: code-interpreter
+    language: python
+    package: "pypi:opensandbox-code-interpreter==1.3.0"
+  - product: mcp/sandbox
+    language: python
+    package: "pypi:opensandbox-mcp==1.3.0"
+  - product: sandbox
+    language: javascript
+    package: "npm:@alibaba-group/opensandbox@1.3.0"
+  - product: code-interpreter
+    language: javascript
+    package: "npm:@alibaba-group/opensandbox-code-interpreter@1.3.0"
+  - product: sandbox
+    language: kotlin
+    package: "maven:com.alibaba.opensandbox:sandbox:1.3.0"
+  - product: sandbox-api
+    language: kotlin
+    package: "maven:com.alibaba.opensandbox:sandbox-api:1.3.0"
+  - product: sandbox-bom
+    language: kotlin
+    package: "maven:com.alibaba.opensandbox:sandbox-bom:1.3.0"
+  - product: sandbox-pool-redis
+    language: kotlin
+    package: "maven:com.alibaba.opensandbox:sandbox-pool-redis:1.3.0"
+  - product: code-interpreter
+    language: kotlin
+    package: "maven:com.alibaba.opensandbox:code-interpreter:1.3.0"
+  - product: sandbox
+    language: csharp
+    package: "nuget:Alibaba.OpenSandbox 1.3.0"
+  - product: code-interpreter
+    language: csharp
+    package: "nuget:Alibaba.OpenSandbox.CodeInterpreter 1.3.0"
+  - product: sandbox
+    language: go
+    package: "go:github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.3.0"
+  - product: sandbox-pool-redis
+    language: go
+    package: "go:github.com/alibaba/OpenSandbox/sdks/sandbox/go/poolredis v1.3.0"
+
+specs:
+  - path: specs/sandbox-lifecycle.yml
+    sha256: a95d7efba8806d96452bb379d9e5e43345bea13f3f784023a7dfeb93e6fc42c7
+  - path: specs/execd-api.yaml
+    sha256: a56c822ba396b5bd85ca0b6d65681ca821ab335ec82e3d576c101762daf9a439
+  - path: specs/egress-api.yaml
+    sha256: d140ef6a08d92d81c5a79f62359142f8c505289130a7b90fd1f498819dce242e
+  - path: specs/diagnostic-api.yml
+    sha256: 89cc0818a31911bec49a8b651ae8d7efd8fe37d865fedc04292286c4dbecd0e3

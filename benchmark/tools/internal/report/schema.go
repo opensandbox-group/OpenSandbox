@@ -27,7 +27,7 @@ const SchemaVersion = 2
 // Report is the canonical schema_version=2 JSON output archived under benchmark/reports/.
 type Report struct {
 	SchemaVersion    int                    `json:"schema_version"`
-	TelemetryStatus  string                 `json:"telemetry_status,omitempty"` // ok | degraded
+	TelemetryStatus  string                 `json:"telemetry_status,omitempty"` // ok | degraded | unavailable
 	TelemetryMissing []string               `json:"telemetry_missing,omitempty"`
 	Provenance       Provenance             `json:"provenance"`
 	Environment      EnvironmentFingerprint `json:"environment"`
@@ -211,7 +211,7 @@ type LeakAudit struct {
 	LeakedFirecrackerPIDs  int            `json:"leaked_firecracker_pids"`
 	StateRootFreeHeadroomG float64        `json:"stateroot_free_headroom_gib"`
 	CRConvergenceSeconds   float64           `json:"cr_convergence_seconds,omitempty"`
-	Checks                 map[string]string `json:"checks,omitempty"` // pass | fail | skipped_degraded
+	Checks                 map[string]string `json:"checks,omitempty"` // pass | fail | skipped_degraded | not_evaluated | unknown
 	Warnings               []string          `json:"warnings,omitempty"`
 	Failures               []string          `json:"failures,omitempty"`
 }

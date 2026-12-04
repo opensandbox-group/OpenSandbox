@@ -23,7 +23,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -36,14 +35,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/remotecommand"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
+	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/runner"
 )
 
 const (
@@ -54,6 +54,7 @@ const (
 	defaultUblkdSocketPath   = "/run/fast-sandbox/overlaybd/ublkd.sock"
 	defaultOverlayBDCredPath = "/run/fast-sandbox/overlaybd/cred.json"
 	defaultProbeImage        = "alpine:3.20"
+	defaultChartPath         = "manifests/charts/opensandbox"
 
 	managedByLabelKey            = "app.kubernetes.io/managed-by"
 	managedByLabelValue          = "opensandbox-bench"
@@ -129,20 +130,24 @@ type TemplateCatalogClient interface {
 	DeleteTemplate(ctx context.Context, templateID string) error
 }
 
-// CommandRunner abstracts external CLI invocations (e.g. helm) for unit testing.
+// CommandRunner abstracts external CLI invocations (helm) and keeps stdout separate from
+// stderr so callers can parse a command's stdout even when it emits warnings.
 type CommandRunner interface {
-	Run(ctx context.Context, name string, args ...string) ([]byte, error)
+	Run(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
 }
 
 type execCommandRunner struct{}
 
-func (execCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+func (execCommandRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
 	if err != nil {
-		return out, fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return stdout.Bytes(), stderr.Bytes(),
+			fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(stdout.String()+stderr.String()))
 	}
-	return out, nil
+	return stdout.Bytes(), stderr.Bytes(), nil
 }
 
 // PodExecer abstracts Kubernetes pods/exec commands so runtime probes can be unit tested.
@@ -253,7 +258,7 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	restCfg := opts.RestConfig
 	needRestCfg := restCfg == nil && (kube == nil || dyn == nil || execer == nil)
 	if needRestCfg {
-		cfg, err := loadRestConfig(opts.Kubeconfig, opts.KubeContext)
+		cfg, err := runner.LoadRestConfig(opts.Kubeconfig, opts.KubeContext)
 		if err == nil {
 			restCfg = cfg
 		} else if kube == nil {
@@ -300,21 +305,31 @@ func (p *OverlayBDProvisioner) resolveClients(opts Options) (*resolvedClients, e
 	}, nil
 }
 
-func loadRestConfig(kubeconfig, kubeContext string) (*rest.Config, error) {
-	if kubeconfig == "" && kubeContext == "" && os.Getenv("KUBECONFIG") == "" {
-		if cfg, err := rest.InClusterConfig(); err == nil {
-			return cfg, nil
+// pollUntil polls cond at the provisioner poll interval until it reports done, returns an
+// error, or timeout elapses. Transient Kubernetes API errors are retried until the deadline
+// and surfaced as "last error" when the wait times out; every other error fails fast.
+func (p *OverlayBDProvisioner) pollUntil(ctx context.Context, rc *resolvedClients, timeout time.Duration, what string, cond wait.ConditionWithContextFunc) error {
+	var lastErr error
+	err := wait.PollUntilContextTimeout(ctx, p.pollInterval(), timeout, true, func(ctx context.Context) (bool, error) {
+		done, err := cond(ctx)
+		if err == nil {
+			lastErr = nil
+			return done, nil
 		}
+		if ctx.Err() == nil && isTransientPollError(err) {
+			lastErr = err
+			rc.logger.Warn("transient API error while waiting; retrying", "waiting_for", what, "error", err)
+			return false, nil
+		}
+		return false, err
+	})
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if lastErr != nil {
+			return fmt.Errorf("timed out waiting for %s (last error: %v): %w", what, lastErr, err)
+		}
+		return fmt.Errorf("timed out waiting for %s: %w", what, err)
 	}
-	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	if kubeconfig != "" {
-		loadingRules.ExplicitPath = kubeconfig
-	}
-	overrides := &clientcmd.ConfigOverrides{}
-	if kubeContext != "" {
-		overrides.CurrentContext = kubeContext
-	}
-	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides).ClientConfig()
+	return err
 }
 
 func (p *OverlayBDProvisioner) pollInterval() time.Duration {
@@ -591,6 +606,15 @@ func isPodReady(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// isFastletReady reports whether a fastlet pod can host sandboxes: Running, Ready, and
+// (when the pool runs egress) with its egress sidecar Ready too.
+func isFastletReady(pod *corev1.Pod, egressEnabled bool) bool {
+	if pod.Status.Phase != corev1.PodRunning || !isPodReady(pod) {
+		return false
+	}
+	return !egressEnabled || isContainerReady(pod, "egress")
 }
 
 func isContainerReady(pod *corev1.Pod, containerName string) bool {
