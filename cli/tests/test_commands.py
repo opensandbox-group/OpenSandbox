@@ -536,7 +536,17 @@ class TestSandboxCreate:
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
 
-    def test_create_from_snapshot_calls_sdk(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("flags", "expected_resource_kwargs"),
+        [
+            ([], {}),
+            (["--resource", "cpu=2"], {"resource": {"cpu": "2"}}),
+            (["--inherit-snapshot-resources"], {"inherit_snapshot_resources": True}),
+        ],
+    )
+    def test_create_from_snapshot_calls_sdk(
+        self, runner: CliRunner, flags: list[str], expected_resource_kwargs: dict
+    ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-snap"
 
@@ -547,15 +557,33 @@ class TestSandboxCreate:
             mock_resolve.return_value = mock_ctx.resolved_config
             result = runner.invoke(
                 cli,
-                ["sandbox", "create", "-o", "json", "--snapshot-id", "snap-1", "--timeout", "10m"],
+                ["sandbox", "create", "-o", "json", "--snapshot-id", "snap-1", "--timeout", "10m", *flags],
                 catch_exceptions=False,
             )
 
         assert result.exit_code == 0
-        assert mock_create.call_args.args[0] is None
-        assert mock_create.call_args.kwargs["snapshot_id"] == "snap-1"
+        mock_create.assert_called_once_with(
+            None, snapshot_id="snap-1", timeout=timedelta(minutes=10),
+            connection_config=mock_ctx.connection_config, skip_health_check=False,
+            **expected_resource_kwargs,
+        )
         data = json.loads(result.output)
         assert data["snapshot_id"] == "snap-1"
+
+    @pytest.mark.parametrize(
+        ("flags", "message"),
+        [
+            (["--image", "alpine"], "requires --snapshot-id"),
+            (["--template", "tpl_abc"], "requires --snapshot-id"),
+            (["--snapshot-id", "snap-1", "--resource", "cpu=2"], "and --resource are mutually exclusive"),
+        ],
+    )
+    def test_inherit_snapshot_resources_rejects_conflicts(
+        self, runner: CliRunner, flags: list[str], message: str
+    ) -> None:
+        result = _invoke(runner, ["sandbox", "create", "--inherit-snapshot-resources", *flags])
+        assert result.exit_code != 0
+        assert message in result.output
 
     def test_create_from_file_maps_wire_request(
         self, runner: CliRunner, tmp_path: Path
@@ -692,18 +720,19 @@ class TestSandboxCreate:
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
 
+    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
     def test_create_from_file_rejects_payload_flags(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
         result = _invoke(
             runner,
-            ["sandbox", "create", "-f", str(request_path), "--image", "python:3.11"],
+            ["sandbox", "create", "-f", str(request_path), *flags],
         )
         assert result.exit_code != 0
-        assert "--file cannot be combined with: --image" in result.output
+        assert f"--file cannot be combined with: {flags[0]}" in result.output
 
     def test_create_from_file_applies_default_timeout(
         self, runner: CliRunner, tmp_path: Path
