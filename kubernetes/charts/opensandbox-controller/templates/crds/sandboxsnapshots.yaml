@@ -254,6 +254,13 @@ spec:
               sourcePodUID:
                 description: SourcePodUID is the immutable UID of the source Pod resolved by Controller.
                 type: string
+              restoreWorkloadTemplate:
+                description: |-
+                  RestoreWorkloadTemplate is the source Pod template recorded when the
+                  snapshot was accepted. Warm preparation uses it to build the gated
+                  restore Pod before any restore request exists.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
               workloadProcessArgs:
                 description: WorkloadProcessArgs is the checkpointed workload process
                   command line. A restore Pod runs an already checkpointed process,

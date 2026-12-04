@@ -15,6 +15,7 @@
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -212,6 +213,12 @@ type SandboxSnapshotStatus struct {
 	// without inventing one.
 	// +optional
 	WorkloadProcessArgs []string `json:"workloadProcessArgs,omitempty"`
+
+	// RestoreWorkloadTemplate is the source Pod template recorded when the
+	// snapshot was accepted. Warm preparation uses it to build the gated
+	// restore Pod before any restore request exists.
+	// +optional
+	RestoreWorkloadTemplate *corev1.PodTemplateSpec `json:"restoreWorkloadTemplate,omitempty"`
 
 	// RuntimeFingerprint is the source runtime metadata used for restore matching.
 	// +optional

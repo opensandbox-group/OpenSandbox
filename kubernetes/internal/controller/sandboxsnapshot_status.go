@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -116,6 +117,7 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 	sourcePodName, sourceNodeName string,
 	sourcePodUID string,
 	containers []sandboxv1alpha1.ContainerSnapshot,
+	workloadTemplate *corev1.PodTemplateSpec,
 ) error {
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
@@ -129,6 +131,9 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 		latest.Status.SourceNodeName = sourceNodeName
 		latest.Status.SourcePodUID = sourcePodUID
 		latest.Status.Containers = containers
+		if workloadTemplate != nil {
+			latest.Status.RestoreWorkloadTemplate = workloadTemplate.DeepCopy()
+		}
 		return r.Status().Update(ctx, latest)
 	})
 }

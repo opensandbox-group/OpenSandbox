@@ -514,6 +514,11 @@ func (in *SandboxSnapshotStatus) DeepCopyInto(out *SandboxSnapshotStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.RestoreWorkloadTemplate != nil {
+		in, out := &in.RestoreWorkloadTemplate, &out.RestoreWorkloadTemplate
+		*out = new(v1.PodTemplateSpec)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.RuntimeFingerprint != nil {
 		in, out := &in.RuntimeFingerprint, &out.RuntimeFingerprint
 		*out = new(RuntimeFingerprint)

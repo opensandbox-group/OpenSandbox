@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,7 +31,19 @@ const (
 	defaultRestoreTimeout = 15 * time.Minute
 	defaultExecdPort      = 44772
 	annotationRestorePod  = "sandbox.opensandbox.io/restore-pod"
-	restoreSchedulingGate = "sandbox.opensandbox.io/restore-consumer"
+	// annotationRestorePodName records the name of an adopted warm-prebuilt
+	// Pod. Restore Pods normally use restorePodName(bs.Name), but a prebuilt
+	// Pod was created before the BatchSandbox existed.
+	AnnotationRestorePodName = "sandbox.opensandbox.io/restore-pod-name"
+	restoreSchedulingGate    = "sandbox.opensandbox.io/restore-consumer"
+
+	// LabelPrebuiltRestorePod marks a gated restore Pod created during warm.
+	LabelPrebuiltRestorePod = "sandbox.opensandbox.io/prebuilt-restore-pod"
+	// LabelPrebuiltRestoreSnapshotUID scopes prebuilt Pods to one snapshot.
+	LabelPrebuiltRestoreSnapshotUID = "sandbox.opensandbox.io/prebuilt-restore-snapshot-uid"
+	// AnnotationPrebuiltRestorePod marks a Pod created by warm preparation
+	// before any restore request existed.
+	AnnotationPrebuiltRestorePod = "sandbox.opensandbox.io/prebuilt-restore-pod"
 )
 
 // RestoreHealthProbe is the post-Ready gate for a restored VM. A Kubernetes
@@ -124,7 +137,7 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 		return runtimeGateResult(err)
 	}
 	snapshotCheckFinished := time.Now()
-	podName := restorePodName(bs.Name)
+	podName := restorePodNameFor(bs)
 	pod := &corev1.Pod{}
 	getErr := e.readClient().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: podName}, pod)
 	if apierrors.IsNotFound(getErr) {
@@ -138,59 +151,69 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 		if err := ctx.Err(); err != nil {
 			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
 		}
-		pod = &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      podName,
-				Namespace: bs.Namespace,
-				Labels: map[string]string{
-					LabelBatchSandboxNameKey:     bs.Name,
-					LabelBatchSandboxPodIndexKey: "0",
-				},
-				Annotations: map[string]string{
-					AnnotationRestoreSnapshotUID:        string(snapshot.UID),
-					AnnotationRestoreSnapshotGeneration: strconv.FormatInt(snapshot.Generation, 10),
-					AnnotationRestoreAttempt:            strconv.Itoa(restoreAttempt(bs)),
-					annotationRestorePod:                "true",
-					AnnotationRestoreContinuationTest:   strconv.FormatBool(continuation),
-				},
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))},
-			},
-			Spec: template.Spec,
+		// Warm may have prebuilt this exact Pod. Adopt it instead of creating a
+		// second one; a fresh Pod is only created when nothing compatible exists.
+		adopted, err := e.findOrAdoptRestorePod(ctx, bs, snapshot, template, continuation)
+		if err != nil {
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", err
 		}
-		for key, value := range template.Labels {
-			pod.Labels[key] = value
-		}
-		for key, value := range template.Annotations {
-			pod.Annotations[key] = value
-		}
-		// Template metadata is caller-controlled. Stamp identity last so it
-		// cannot redirect the controller's ownership or snapshot binding.
-		pod.Labels[LabelBatchSandboxNameKey] = bs.Name
-		pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
-		pod.Annotations[AnnotationRestoreSnapshotUID] = string(snapshot.UID)
-		pod.Annotations[AnnotationRestoreSnapshotGeneration] = strconv.FormatInt(snapshot.Generation, 10)
-		pod.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(bs))
-		pod.Annotations[annotationRestorePod] = "true"
-		pod.Annotations[AnnotationRestoreContinuationTest] = strconv.FormatBool(continuation)
-		// A delayed API Create may commit after the consumer has been deleted.
-		// Never make that first write runnable. nodeName bypasses the scheduler;
-		// the validated source-node selector supplies placement instead.
-		pod.Spec.NodeName = ""
-		if !hasRestoreSchedulingGate(pod) {
-			pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: restoreSchedulingGate})
-		}
-		createStarted := time.Now()
-		if err := e.Client.Create(ctx, pod); err != nil {
-			if !apierrors.IsAlreadyExists(err) {
-				return sandboxv1alpha1.BatchSandboxPhasePending, "", err
-			}
+		if adopted != nil {
+			pod, podName, getErr = adopted, adopted.Name, nil
 		} else {
-			logRestoreStage(ctx, bs, pod, "pod_created", createStarted,
-				"snapshotCheckStartedAtUTC", snapshotCheckStarted.UTC().Format(time.RFC3339Nano),
-				"snapshotCheckFinishedAtUTC", snapshotCheckFinished.UTC().Format(time.RFC3339Nano),
-				"snapshotCheckDurationMs", snapshotCheckFinished.Sub(snapshotCheckStarted).Milliseconds())
+			pod = &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      podName,
+					Namespace: bs.Namespace,
+					Labels: map[string]string{
+						LabelBatchSandboxNameKey:     bs.Name,
+						LabelBatchSandboxPodIndexKey: "0",
+					},
+					Annotations: map[string]string{
+						AnnotationRestoreSnapshotUID:        string(snapshot.UID),
+						AnnotationRestoreSnapshotGeneration: strconv.FormatInt(snapshot.Generation, 10),
+						AnnotationRestoreAttempt:            strconv.Itoa(restoreAttempt(bs)),
+						annotationRestorePod:                "true",
+						AnnotationRestoreContinuationTest:   strconv.FormatBool(continuation),
+					},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))},
+				},
+				Spec: template.Spec,
+			}
+			for key, value := range template.Labels {
+				pod.Labels[key] = value
+			}
+			for key, value := range template.Annotations {
+				pod.Annotations[key] = value
+			}
+			// Template metadata is caller-controlled. Stamp identity last so it
+			// cannot redirect the controller's ownership or snapshot binding.
+			pod.Labels[LabelBatchSandboxNameKey] = bs.Name
+			pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
+			pod.Annotations[AnnotationRestoreSnapshotUID] = string(snapshot.UID)
+			pod.Annotations[AnnotationRestoreSnapshotGeneration] = strconv.FormatInt(snapshot.Generation, 10)
+			pod.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(bs))
+			pod.Annotations[annotationRestorePod] = "true"
+			pod.Annotations[AnnotationRestoreContinuationTest] = strconv.FormatBool(continuation)
+			// A delayed API Create may commit after the consumer has been deleted.
+			// Never make that first write runnable. nodeName bypasses the scheduler;
+			// the validated source-node selector supplies placement instead.
+			pod.Spec.NodeName = ""
+			if !hasRestoreSchedulingGate(pod) {
+				pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: restoreSchedulingGate})
+			}
+			createStarted := time.Now()
+			if err := e.Client.Create(ctx, pod); err != nil {
+				if !apierrors.IsAlreadyExists(err) {
+					return sandboxv1alpha1.BatchSandboxPhasePending, "", err
+				}
+			} else {
+				logRestoreStage(ctx, bs, pod, "pod_created", createStarted,
+					"snapshotCheckStartedAtUTC", snapshotCheckStarted.UTC().Format(time.RFC3339Nano),
+					"snapshotCheckFinishedAtUTC", snapshotCheckFinished.UTC().Format(time.RFC3339Nano),
+					"snapshotCheckDurationMs", snapshotCheckFinished.Sub(snapshotCheckStarted).Milliseconds())
+			}
+			return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 		}
-		return sandboxv1alpha1.BatchSandboxPhasePending, "", nil
 	}
 	if getErr != nil {
 		return sandboxv1alpha1.BatchSandboxPhasePending, "", getErr
@@ -470,7 +493,7 @@ func (e *KubernetesRestoreExecutor) cleanupTimedOutRestore(ctx context.Context, 
 		}
 	}
 	pod := &corev1.Pod{}
-	key := types.NamespacedName{Namespace: bs.Namespace, Name: restorePodName(bs.Name)}
+	key := types.NamespacedName{Namespace: bs.Namespace, Name: restorePodNameFor(current)}
 	if err := e.readClient().Get(ctx, key, pod); err != nil {
 		return client.IgnoreNotFound(err)
 	}
@@ -658,12 +681,173 @@ func restorePodMatchesRequest(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox,
 	return true
 }
 
+// findOrAdoptRestorePod looks for a Pod this restore already owns and then for
+// a gated Pod prebuilt during warm. Adoption transfers controller ownership to
+// the BatchSandbox before the Pod is ungated.
+func (e *KubernetesRestoreExecutor) findOrAdoptRestorePod(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, template *corev1.PodTemplateSpec, continuation bool) (*corev1.Pod, error) {
+	pods := &corev1.PodList{}
+	if err := e.readClient().List(ctx, pods, client.InNamespace(bs.Namespace), client.MatchingLabels{LabelBatchSandboxNameKey: bs.Name}); err != nil {
+		return nil, err
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.UID != bs.UID || pod.UID == "" || pod.Annotations[annotationRestorePod] != "true" || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := e.rememberRestorePodName(ctx, bs, pod.Name); err != nil {
+			return nil, err
+		}
+		return pod, nil
+	}
+	if continuation || snapshot.UID == "" || strings.TrimSpace(string(snapshot.UID)) == "" {
+		return nil, nil
+	}
+	candidates := &corev1.PodList{}
+	if err := e.readClient().List(ctx, candidates, client.InNamespace(bs.Namespace), client.MatchingLabels{
+		LabelPrebuiltRestorePod:         "true",
+		LabelPrebuiltRestoreSnapshotUID: string(snapshot.UID),
+	}); err != nil {
+		return nil, err
+	}
+	for i := range candidates.Items {
+		pod := &candidates.Items[i]
+		if pod.Name != prebuiltRestorePodName(string(snapshot.UID)) || !prebuiltRestorePodOwnedBySnapshot(pod, snapshot) || !pod.DeletionTimestamp.IsZero() || pod.Spec.NodeName != "" || !hasRestoreSchedulingGate(pod) {
+			continue
+		}
+		if pod.Annotations[AnnotationPrebuiltRestorePod] != "true" ||
+			pod.Annotations[AnnotationRestoreSnapshotGeneration] != strconv.FormatInt(snapshot.Generation, 10) ||
+			pod.Annotations[AnnotationKataRestoreManifest] != snapshot.Status.RestoreManifestDigest {
+			continue
+		}
+		if !prebuiltRestorePodSpecMatches(pod, template) {
+			continue
+		}
+		if err := e.adoptPrebuiltRestorePod(ctx, bs, snapshot, pod, continuation); err != nil {
+			return nil, err
+		}
+		if err := e.rememberRestorePodName(ctx, bs, pod.Name); err != nil {
+			return nil, err
+		}
+		return pod, nil
+	}
+	return nil, nil
+}
+
+func (e *KubernetesRestoreExecutor) adoptPrebuiltRestorePod(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, pod *corev1.Pod, continuation bool) error {
+	base := pod.DeepCopy()
+	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(bs, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))}
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
+	pod.Labels[LabelBatchSandboxNameKey] = bs.Name
+	pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[AnnotationRestoreSnapshotUID] = string(snapshot.UID)
+	pod.Annotations[AnnotationRestoreSnapshotGeneration] = strconv.FormatInt(snapshot.Generation, 10)
+	pod.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(bs))
+	pod.Annotations[annotationRestorePod] = "true"
+	pod.Annotations[AnnotationRestoreContinuationTest] = strconv.FormatBool(continuation)
+	return e.Client.Patch(ctx, pod, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// rememberRestorePodName records an adopted Pod name so the rest of the
+// controller no longer looks for restorePodName(bs.Name).
+func (e *KubernetesRestoreExecutor) rememberRestorePodName(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, name string) error {
+	if name == restorePodName(bs.Name) {
+		return nil
+	}
+	current := &sandboxv1alpha1.BatchSandbox{}
+	if err := e.readClient().Get(ctx, client.ObjectKeyFromObject(bs), current); err != nil {
+		return err
+	}
+	if current.UID != bs.UID || current.Generation != bs.Generation {
+		return fmt.Errorf("restore request changed before Pod adoption")
+	}
+	if current.Annotations[AnnotationRestorePodName] == name {
+		if bs.Annotations == nil {
+			bs.Annotations = map[string]string{}
+		}
+		bs.Annotations[AnnotationRestorePodName] = name
+		return nil
+	}
+	base := current.DeepCopy()
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[AnnotationRestorePodName] = name
+	if err := e.Client.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	if bs.Annotations == nil {
+		bs.Annotations = map[string]string{}
+	}
+	bs.Annotations[AnnotationRestorePodName] = name
+	return nil
+}
+
 func restorePodName(batchSandboxName string) string {
 	name := strings.TrimSuffix(strings.TrimSpace(batchSandboxName), "-")
 	if name == "" {
 		return "restore-0"
 	}
 	return name + "-0"
+}
+
+// restorePodNameFor returns the name recorded by an adopted prebuilt Pod, or
+// the deterministic name used for Pods created by the restore executor.
+func restorePodNameFor(bs *sandboxv1alpha1.BatchSandbox) string {
+	if bs != nil {
+		if name := strings.TrimSpace(bs.Annotations[AnnotationRestorePodName]); name != "" {
+			return name
+		}
+	}
+	return restorePodName(bs.GetName())
+}
+
+// prebuiltRestorePodSpecMatches verifies that adopting the gated Pod would
+// produce the same runtime shape as the current restore request. Mutable
+// metadata and admission defaults are excluded; resources, command, mounts and
+// scheduling fields are not.
+func prebuiltRestorePodSpecMatches(pod *corev1.Pod, template *corev1.PodTemplateSpec) bool {
+	if pod == nil || template == nil || len(pod.Spec.Containers) != 1 || len(template.Spec.Containers) != 1 {
+		return false
+	}
+	got, want := &pod.Spec, &template.Spec
+	gc, wc := got.Containers[0], want.Containers[0]
+	if gc.Name != wc.Name || gc.Image != wc.Image || gc.ImagePullPolicy != wc.ImagePullPolicy {
+		return false
+	}
+	if !slices.Equal(gc.Command, wc.Command) || !slices.Equal(gc.Args, wc.Args) {
+		return false
+	}
+	if !apiequality.Semantic.DeepEqual(gc.Env, wc.Env) || !apiequality.Semantic.DeepEqual(gc.EnvFrom, wc.EnvFrom) ||
+		!apiequality.Semantic.DeepEqual(gc.Resources, wc.Resources) || !apiequality.Semantic.DeepEqual(gc.SecurityContext, wc.SecurityContext) ||
+		!apiequality.Semantic.DeepEqual(gc.VolumeMounts, wc.VolumeMounts) ||
+		!apiequality.Semantic.DeepEqual(gc.VolumeDevices, wc.VolumeDevices) {
+		return false
+	}
+	if !apiequality.Semantic.DeepEqual(got.RuntimeClassName, want.RuntimeClassName) ||
+		!apiequality.Semantic.DeepEqual(got.NodeSelector, want.NodeSelector) ||
+		!apiequality.Semantic.DeepEqual(got.Tolerations, want.Tolerations) ||
+		!apiequality.Semantic.DeepEqual(got.Affinity, want.Affinity) ||
+		!apiequality.Semantic.DeepEqual(got.Volumes, want.Volumes) ||
+		!apiequality.Semantic.DeepEqual(got.SecurityContext, want.SecurityContext) ||
+		!apiequality.Semantic.DeepEqual(got.AutomountServiceAccountToken, want.AutomountServiceAccountToken) ||
+		got.PriorityClassName != want.PriorityClassName {
+		return false
+	}
+	if got.HostNetwork != want.HostNetwork || got.HostPID != want.HostPID || got.HostIPC != want.HostIPC ||
+		!apiequality.Semantic.DeepEqual(got.ShareProcessNamespace, want.ShareProcessNamespace) {
+		return false
+	}
+	serviceAccount := got.ServiceAccountName
+	if serviceAccount == "default" {
+		serviceAccount = ""
+	}
+	return serviceAccount == want.ServiceAccountName
 }
 
 // ProbeExecdHTTP is the default in-cluster health gate. OpenSandbox execd
