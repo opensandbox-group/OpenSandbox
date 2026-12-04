@@ -16,6 +16,7 @@ package mitmproxy
 
 import (
 	"bytes"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"os"
@@ -29,6 +30,12 @@ func TestExportRootCARejectsSkippedOrHeaderContent(t *testing.T) {
 	ca := generateTestCA(t, "strict-source-ca")
 	certificate, err := parseCertificatePEM(ca.certPEM)
 	require.NoError(t, err)
+	var fields []asn1.RawValue
+	_, err = asn1.Unmarshal(certificate.Raw, &fields)
+	require.NoError(t, err)
+	extra, err := asn1.Marshal(append(fields, asn1.NullRawValue))
+	require.NoError(t, err)
+	extraPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: extra})
 	for _, test := range []struct {
 		name string
 		data []byte
@@ -36,6 +43,7 @@ func TestExportRootCARejectsSkippedOrHeaderContent(t *testing.T) {
 		{name: "unclosed-prefix", data: append([]byte("-----BEGIN CERTIFICATE-----\nDO-NOT-EXPORT\n"), ca.certPEM...)},
 		{name: "invalid-first-block", data: append([]byte("-----BEGIN CERTIFICATE-----\nDO-NOT-EXPORT\n-----END CERTIFICATE-----\n"), ca.certPEM...)},
 		{name: "PEM-headers", data: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Comment": "DO-NOT-EXPORT"}, Bytes: certificate.Raw})},
+		{name: "extra-DER-field-in-second-certificate", data: bytes.Join([][]byte{ca.certPEM, extraPEM}, nil)},
 		{name: "same-line-boundaries", data: append(append([]byte(nil), bytes.TrimSpace(ca.certPEM)...), ca.certPEM...)},
 	} {
 		t.Run(test.name, func(t *testing.T) {

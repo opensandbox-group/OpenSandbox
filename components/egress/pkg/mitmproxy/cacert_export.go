@@ -17,6 +17,7 @@ package mitmproxy
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
@@ -148,6 +149,9 @@ func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse public CA certificate: %w", err)
 		}
+		if !certificateSequenceExhausted(cert) {
+			return nil, fmt.Errorf("invalid public CA certificate: expected exactly three fields in the Certificate sequence")
+		}
 		certificates = append(certificates, cert)
 		remaining = bytes.TrimSpace(remaining[blockEnd:])
 	}
@@ -155,6 +159,18 @@ func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
 		return nil, fmt.Errorf("public CA certificate bundle is empty")
 	}
 	return certificates, nil
+}
+
+// ParseCertificate checks the three fields in RFC 5280 §4.1, but cert.Raw can
+// include unread bytes after signatureValue inside the outer SEQUENCE.
+func certificateSequenceExhausted(cert *x509.Certificate) bool {
+	var field asn1.RawValue
+	_, err := asn1.Unmarshal(cert.Raw, &field)
+	remaining := field.Bytes
+	for i := 0; i < 3 && err == nil; i++ {
+		remaining, err = asn1.Unmarshal(remaining, &field)
+	}
+	return err == nil && len(remaining) == 0
 }
 
 func canonicalCertificateBundle(certificates []*x509.Certificate) ([]byte, error) {
