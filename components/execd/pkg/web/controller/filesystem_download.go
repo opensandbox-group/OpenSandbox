@@ -116,7 +116,6 @@ func (c *FilesystemController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
 
 	request := c.ctx.Request
 	if len(ranges) > 1 {
