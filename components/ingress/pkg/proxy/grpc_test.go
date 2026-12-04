@@ -422,3 +422,36 @@ func TestNewProxyHandlesReplacedDefaultTransport(t *testing.T) {
 		t.Fatalf("grpcTransport = %T, want nil fallback for non-standard default transport", proxy.grpcTransport)
 	}
 }
+
+func TestGRPCTransportUsesHTTP2ForBothSchemes(t *testing.T) {
+	echo := func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Proto) }
+	overTLS := httptest.NewUnstartedServer(http.HandlerFunc(echo))
+	overTLS.EnableHTTP2 = true
+	overTLS.StartTLS()
+	defer overTLS.Close()
+	cleartext := httptest.NewUnstartedServer(http.HandlerFunc(echo))
+	cleartext.Config.Protocols = new(http.Protocols)
+	cleartext.Config.Protocols.SetUnencryptedHTTP2(true)
+	cleartext.Start()
+	defer cleartext.Close()
+
+	transport, ok := newGRPCTransport(nil, nil).(*http.Transport)
+	if !ok {
+		t.Fatal("newGRPCTransport did not return an *http.Transport")
+	}
+	// FastPath may resolve https proxy endpoints, and gRPC needs HTTP/2 there too.
+	transport.TLSClientConfig = overTLS.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	defer transport.CloseIdleConnections()
+	for _, upstream := range []struct{ scheme, url string }{{"https", overTLS.URL}, {"http", cleartext.URL}} {
+		request, _ := http.NewRequest(http.MethodGet, upstream.url, nil)
+		response, err := transport.RoundTrip(request)
+		if err != nil {
+			t.Fatalf("%s upstream: %v", upstream.scheme, err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if response.ProtoMajor != 2 {
+			t.Errorf("%s upstream answered %q; want HTTP/2", upstream.scheme, body)
+		}
+	}
+}
