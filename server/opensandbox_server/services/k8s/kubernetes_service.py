@@ -789,6 +789,24 @@ class KubernetesSandboxService(
                 },
             )
 
+    def _publish_pool_history_shape(self, pool_manifest: dict[str, Any] | None) -> None:
+        """Audit the Pool template. BatchSandbox ignores request image and limits."""
+        if not pool_manifest:
+            return
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+        from opensandbox_server.services.lifecycle_history import (
+            publish_lifecycle_history_shape,
+            shape_from_pool_manifest,
+        )
+
+        if not isinstance(self.workload_provider, BatchSandboxProvider):
+            return
+        shape = shape_from_pool_manifest(pool_manifest)
+        publish_lifecycle_history_shape(
+            image_uri=shape.image_uri,
+            resource_limits=shape.resource_limits,
+        )
+
     def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[str]:
         """
         Ensure that PVC volumes exist before creating the workload.
@@ -1149,11 +1167,12 @@ class KubernetesSandboxService(
             )
             # Delegate provider/pool preflight checks (e.g. poolRef existence and
             # pool-mode field compatibility) before any PVC or CR side effects.
-            await asyncio.to_thread(
+            validated_pool = await asyncio.to_thread(
                 self.workload_provider.validate_create_request,
                 request,
                 self._resolve_namespace(),
             )
+            pool_manifest = validated_pool if isinstance(validated_pool, dict) else None
             self._ensure_network_policy_support(request)
 
             tenant = get_current_tenant()
@@ -1295,6 +1314,12 @@ class KubernetesSandboxService(
                 # the eventual cleanup.
                 managed_pvcs_may_exist = False
                 workload_left_alive = False
+                from opensandbox_server.services.lifecycle_history import (
+                    lifecycle_history_enabled,
+                )
+
+                if lifecycle_history_enabled():
+                    self._publish_pool_history_shape(pool_manifest)
                 return response
 
             except HTTPException as e:

@@ -19,8 +19,9 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
@@ -45,6 +46,18 @@ from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.validators import ensure_metadata_labels
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedTemplateForCreate:
+    """Single catalog read: runnable artifact plus optional history provenance."""
+
+    image_ref: str
+    entrypoint: list[str]
+    machine: dict[str, str]
+    source_image: str | None
+    resource_limits: dict[str, Any] | None
+
 
 GROUP = "sandbox.fast.io"
 VERSION = "v1alpha2"
@@ -450,7 +463,7 @@ class FastSandboxTemplateService:
                 ) from exc
         self._repo().delete(template_id, namespace)
 
-    def resolve_template_artifact(self, template_id: str) -> tuple[str, list[str], dict[str, str]]:
+    def resolve_template_for_create(self, template_id: str) -> ResolvedTemplateForCreate:
         """Resolve a Succeeded template to artifact + entrypoint + machine.
 
         native → the template id (the builder's content-addressed index key);
@@ -472,25 +485,37 @@ class FastSandboxTemplateService:
         entrypoint = list(record.spec.get("entrypoint") or DEFAULT_ENTRYPOINT)
         machine = effective_machine(record.spec)
         if str(record.spec.get("format") or "overlaybd") != "overlaybd":
-            return record.template_id, entrypoint, machine
-        manifest_ref = record.manifest_ref or ""
-        if not re.fullmatch(re.escape(record.publish) + r"@sha256:[0-9a-f]{64}", manifest_ref):
-            # Transient (status not landed) or a legacy overlaybd+S3 row
-            # (rejected upstream). Both 404; the legacy message is
-            # actionable for the owner.
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "code": SandboxErrorCodes.FSB_TEMPLATE_NOT_FOUND,
-                    "message": (
-                        "Template artifact is not runnable: overlaybd "
-                        "templates require an immutable OCI manifestRef in the publish repository from a build "
-                        "against the current fast-sandbox contract; rebuild "
-                        "the template."
-                    ),
-                },
-            )
-        return manifest_ref, entrypoint, machine
+            image_ref = record.template_id
+        else:
+            manifest_ref = record.manifest_ref or ""
+            if not re.fullmatch(re.escape(record.publish) + r"@sha256:[0-9a-f]{64}", manifest_ref):
+                # Transient (status not landed) or a legacy overlaybd+S3 row
+                # (rejected upstream). Both 404; the legacy message is
+                # actionable for the owner.
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": SandboxErrorCodes.FSB_TEMPLATE_NOT_FOUND,
+                        "message": (
+                            "Template artifact is not runnable: overlaybd "
+                            "templates require an immutable OCI manifestRef in the publish repository from a build "
+                            "against the current fast-sandbox contract; rebuild "
+                            "the template."
+                        ),
+                    },
+                )
+            image_ref = manifest_ref
+        return ResolvedTemplateForCreate(
+            image_ref=image_ref,
+            entrypoint=entrypoint,
+            machine=machine,
+            source_image=record.source_image,
+            resource_limits=record.spec.get("resourceLimits"),
+        )
+
+    def resolve_template_artifact(self, template_id: str) -> tuple[str, list[str], dict[str, str]]:
+        resolved = self.resolve_template_for_create(template_id)
+        return resolved.image_ref, resolved.entrypoint, resolved.machine
 
     # -- CRD mapping -----------------------------------------------------------
 
