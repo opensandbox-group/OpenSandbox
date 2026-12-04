@@ -5722,7 +5722,7 @@ case "$ACTION" in
 		fi
 		trap 'on_error up' ERR
 		run_stage "preflight + tooling" preflight
-		run_stage "opensandbox CLI (osb, latest from PyPI)" ensure_osb
+		run_stage "opensandbox CLI (osb, ${OSB_BIN:-$OSB_PACKAGE})" ensure_osb
 		run_stage "sysctl (fs.inotify)" sysctl_set
 		run_stage "fast-sandbox checkout @ pinned commit" ensure_fsb
 		run_stage "OCI registry CA + serving certificate" registry_ca_up
