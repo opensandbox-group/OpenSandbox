@@ -234,9 +234,9 @@ func main() {
 		"Fallback poll interval for active Pending VM restores (200ms to 1s).")
 
 	flag.Parse()
-	if restorePollInterval < controller.MinRestorePollInterval || restorePollInterval > controller.DefaultRestorePollInterval {
+	if restorePollInterval < controller.MinRestorePollInterval || restorePollInterval > controller.MaxRestorePollInterval {
 		fmt.Fprintf(os.Stderr, "--restore-poll-interval must be between %s and %s (got %s)\n",
-			controller.MinRestorePollInterval, controller.DefaultRestorePollInterval, restorePollInterval)
+			controller.MinRestorePollInterval, controller.MaxRestorePollInterval, restorePollInterval)
 		os.Exit(2)
 	}
 

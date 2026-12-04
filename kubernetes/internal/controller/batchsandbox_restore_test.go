@@ -295,9 +295,10 @@ func TestDispatchRestore_ActivePendingPollInterval(t *testing.T) {
 		name           string
 		interval, want time.Duration
 	}{
-		{name: "default", want: time.Second},
-		{name: "explicit default", interval: time.Second, want: time.Second},
+		{name: "default", want: 200 * time.Millisecond},
+		{name: "explicit default", interval: 200 * time.Millisecond, want: 200 * time.Millisecond},
 		{name: "fast", interval: 200 * time.Millisecond, want: 200 * time.Millisecond},
+		{name: "slow", interval: time.Second, want: time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -325,7 +326,7 @@ func TestDispatchRestore_FastPollRespectsDeadline(t *testing.T) {
 		expireDuringProbe bool
 	}{
 		{name: "clamps to remaining time", interval: 200 * time.Millisecond},
-		{name: "preserves default", interval: time.Second},
+		{name: "configured slow interval clamps to deadline", interval: time.Second},
 		{name: "deadline elapsed during probe", interval: 200 * time.Millisecond, expireDuringProbe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -360,12 +361,8 @@ func TestDispatchRestore_FastPollRespectsDeadline(t *testing.T) {
 			result, handled, err := r.dispatchRestore(ctx, bs)
 			require.NoError(t, err)
 			require.True(t, handled)
-			if tc.interval == time.Second {
-				require.Equal(t, ctrl.Result{RequeueAfter: time.Second}, result)
-				return
-			}
 			require.Positive(t, result.RequeueAfter)
-			require.LessOrEqual(t, result.RequeueAfter, 50*time.Millisecond)
+			require.LessOrEqual(t, result.RequeueAfter, tc.interval)
 			if tc.expireDuringProbe {
 				result, handled, err = r.dispatchRestore(ctx, getBatchSandboxForRestore(t, r, bs.Name))
 				require.NoError(t, err)

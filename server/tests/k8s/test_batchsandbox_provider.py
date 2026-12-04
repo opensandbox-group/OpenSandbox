@@ -3009,6 +3009,35 @@ spec:
         assert main["imagePullPolicy"] == "Never"
         assert not any(key in main for key in ("command", "args", "env", "volumeMounts"))
 
+    def test_create_workload_vm_restore_readiness_probes_execd_ping(self, mock_k8s_client):
+        """Pod Ready must already mean execd answers, so the controller's
+        post-Ready /ping probe is a confirmation rather than a second wait."""
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "restore-id", "uid": "restore-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="restore-id",
+            namespace="test-ns",
+            image_spec=None,
+            entrypoint=["/bin/sh"],
+            env={},
+            resource_limits={"cpu": "2", "memory": "4Gi"},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+            restore_from_snapshot="snap-vm-001",
+        )
+
+        main = mock_k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]["template"]["spec"]["containers"][0]
+        assert main["readinessProbe"] == {
+            "httpGet": {"path": "/ping", "port": 44772},
+            "periodSeconds": 1,
+            "timeoutSeconds": 1,
+            "failureThreshold": 30,
+        }
+
     def test_vm_restore_uses_frozen_runtime_class(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         provider.runtime_class = "server-default"

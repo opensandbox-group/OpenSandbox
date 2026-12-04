@@ -237,6 +237,16 @@ class BatchSandboxProvider(WorkloadProvider):
             main_container.volume_mounts = None
         
         containers = [_container_to_dict(main_container)]
+        if restore_from_snapshot:
+            # A restored VM is only usable once execd answers. Making that the
+            # Pod readiness probe means "Pod Ready" already proves the execd
+            # gate, so the controller does not wait for execd after readiness.
+            containers[0]["readinessProbe"] = {
+                "httpGet": {"path": "/ping", "port": 44772},
+                "periodSeconds": 1,
+                "timeoutSeconds": 1,
+                "failureThreshold": 30,
+            }
         if preinstalled_execd:
             ping_probe: Dict[str, Any] = {"path": "/ping", "port": 44772}
             if main_env.get("EXECD_ACCESS_TOKEN"):
