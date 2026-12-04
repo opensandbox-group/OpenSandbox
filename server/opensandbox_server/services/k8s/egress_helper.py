@@ -393,6 +393,23 @@ def apply_egress_to_spec(
     containers.append(sidecar)
 
 
+def reject_quarantine_pause_resume(workload: Dict[str, Any], template_key: str) -> None:
+    # The saved egress mode belongs to this sandbox even after a server config change.
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") != "egress":
+            continue
+        if any(
+            entry.get("name") == "OPENSANDBOX_EGRESS_SCAN_DETECTION" and entry.get("value") == "quarantine"
+            for entry in container.get("env") or []
+        ):
+            raise ValueError(
+                "Cannot pause or resume a sandbox configured for scan quarantine: "
+                "Pod replacement would discard its network containment rules."
+            )
+
+
 def validate_scan_quarantine_pod_spec(
     pod_spec: Dict[str, Any],
     trusted_init_containers: Optional[List[Dict[str, Any]]] = None,

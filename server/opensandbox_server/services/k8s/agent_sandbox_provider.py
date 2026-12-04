@@ -38,6 +38,7 @@ from opensandbox_server.services.validators import ensure_egress_runtime_compati
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
@@ -549,6 +550,7 @@ class AgentSandboxProvider(WorkloadProvider):
         A patch-time 404 (CR deleted between the read and the patch) maps
         to the public not-found error.
         """
+        reject_quarantine_pause_resume(sandbox, "podTemplate")
         try:
             self.k8s_client.patch_custom_object(
                 group=self.group,

@@ -36,6 +36,7 @@ from opensandbox_server.config import (
     EGRESS_MODE_DNS_NFT,
     EGRESS_MODE_FORWARD,
     EgressConfig,
+    EgressScanConfig,
     EgressUpstreamProxyConfig,
     KubernetesRuntimeConfig,
     RuntimeConfig,
@@ -56,6 +57,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_TENANT_NAME,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    SandboxErrorCodes,
 )
 from opensandbox_server.services.fast_sandbox import FastSandboxService
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
@@ -893,3 +895,49 @@ def test_scan_final_admission_after_merge(mock_k8s_client, provider_name, scan_m
             if change == "safe_init" and scan_mode == "quarantine":
                 installer = next(c for c in pod["initContainers"] if c["name"] == "execd-installer")
                 assert installer["securityContext"]["privileged"] is True
+
+
+@pytest.mark.parametrize("provider_class,template_key", [
+    (BatchSandboxProvider, "template"),
+    (AgentSandboxProvider, "podTemplate"),
+])
+@pytest.mark.parametrize("operation", ["pause", "resume"])
+@pytest.mark.parametrize("stored_mode", [None, "off", "detect", "quarantine"], ids=["legacy", "off", "detect", "quarantine"])
+def test_pause_resume_uses_persisted_scan_mode(
+    k8s_service, mock_k8s_client, provider_class, template_key, operation, stored_mode
+):
+    # The service configuration can change between creation and a lifecycle request.
+    current_mode = "off" if stored_mode == "quarantine" else "quarantine"
+    egress = EgressConfig(mode="dns+nft", image="egress:test", scan_detection=EgressScanConfig(mode=current_mode))
+    app = _k8s_app_config(egress=egress)
+    k8s_service.workload_provider = provider_class(mock_k8s_client, app)
+    mode_key = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+    containers = [{"name": "sandbox", "env": [{"name": mode_key, "value": "quarantine"}]}]
+    if stored_mode is not None:
+        containers.append({"name": "egress", "env": [{"name": mode_key, "value": stored_mode}]})
+    pausing = operation == "pause"
+    mock_k8s_client.get_custom_object.return_value = {
+        "metadata": {"name": "test-id"},
+        "spec": {template_key: {"spec": {"containers": containers}}},
+        "status": {
+            "phase": "Succeed" if pausing else "Paused",
+            "conditions": [{"type": "Ready" if pausing else "Suspended", "status": "True"}],
+        },
+    }
+    mock_k8s_client.read_pod.return_value = {"spec": {}, "status": {"phase": "Running"}}
+    invoke = k8s_service.pause_sandbox if pausing else k8s_service.resume_sandbox
+    if stored_mode == "quarantine":
+        with pytest.raises(HTTPException) as exc:
+            invoke("test-id")
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+        assert "quarantine" in exc.value.detail["message"]
+        mock_k8s_client.patch_custom_object.assert_not_called()
+    else:
+        invoke("test-id")
+        mock_k8s_client.patch_custom_object.assert_called_once()
+        spec = mock_k8s_client.patch_custom_object.call_args.kwargs["body"]["spec"]
+        if provider_class is BatchSandboxProvider:
+            assert spec == {"pause": pausing}
+        else:
+            assert spec == {"operatingMode": "Suspended" if pausing else "Running"}

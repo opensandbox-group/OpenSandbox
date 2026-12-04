@@ -65,6 +65,7 @@ from opensandbox_server.services.k8s.client import (
 )
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
@@ -1132,6 +1133,7 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot pause sandbox in phase {phase}")
 
+        reject_quarantine_pause_resume(batchsandbox, "template")
         self._reject_unsupported_pause_runtime(batchsandbox, sandbox_id, namespace)
 
         if pause_failed:
@@ -1213,6 +1215,7 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot resume sandbox in phase {phase}, expected Paused")
 
+        reject_quarantine_pause_resume(batchsandbox, "template")
         if resume_failed:
             self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
             logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
