@@ -2,16 +2,21 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
+	"strconv"
 	"time"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshotuse"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const warmMappingTimeout = 15 * time.Minute
@@ -28,7 +33,9 @@ type WarmMappingReconciler struct {
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=warmmappings,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=warmmappings/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=warmmappings/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;delete;patch
 
 func (r *WarmMappingReconciler) reader() client.Reader {
 	if r.APIReader != nil {
@@ -118,8 +125,97 @@ func (r *WarmMappingReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if !valid {
 		return r.failWarm(ctx, m, "WARM_SOURCE_UNAVAILABLE", "The source snapshot no longer matches this warm request.", claimed)
 	}
+	if m.Status.Phase == sandboxv1alpha1.WarmMappingPhaseReady {
+		// Warm has sealed and verified the node-local artifacts. Prebuild the
+		// gated restore Pod now so restore does not pay object creation and
+		// controller latency on its critical path. Failure here is reported but
+		// never invalidates the warm artifacts themselves.
+		if err := r.ensurePrebuiltRestorePod(ctx, m, source); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to prebuild restore Pod", "warmMapping", m.Name, "snapshot", source.Name)
+		}
+	}
 	// Leave pristine status empty/Pending so the node can claim it atomically.
 	return ctrl.Result{RequeueAfter: warmMappingPollInterval}, nil
+}
+
+// prebuiltRestorePodName is deterministic per snapshot so repeated warm
+// requests and controller retries converge on one gated Pod.
+func prebuiltRestorePodName(snapshotUID string) string {
+	sum := sha256.Sum256([]byte(snapshotUID))
+	return "osb-restore-" + hex.EncodeToString(sum[:])[:32]
+}
+
+// ensurePrebuiltRestorePod creates the gated restore Pod owned by the
+// SandboxSnapshot. The Pod is never scheduled while the restore scheduling
+// gate is present, so no microVM is loaded at warm time.
+func (r *WarmMappingReconciler) ensurePrebuiltRestorePod(ctx context.Context, m *sandboxv1alpha1.WarmMapping, source *sandboxv1alpha1.SandboxSnapshot) error {
+	if source == nil || source.UID == "" || source.Status.RestoreWorkloadTemplate == nil {
+		return nil
+	}
+	template, err := BuildPrebuiltRestorePodTemplate(source.Status.RestoreWorkloadTemplate, source)
+	if err != nil {
+		// Old or incomplete snapshots simply do not get the fast path.
+		return nil
+	}
+	key := client.ObjectKey{Namespace: source.Namespace, Name: prebuiltRestorePodName(string(source.UID))}
+	existing := &corev1.Pod{}
+	switch err := r.reader().Get(ctx, key, existing); {
+	case err == nil:
+		if !prebuiltRestorePodOwnedBySnapshot(existing, source) {
+			return nil
+		}
+		if prebuiltRestorePodSpecMatches(existing, template) {
+			return nil
+		}
+		if existing.DeletionTimestamp.IsZero() {
+			return r.Client.Delete(ctx, existing, client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion})
+		}
+		return nil
+	case !apierrors.IsNotFound(err):
+		return err
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      key.Name,
+			Namespace: key.Namespace,
+			Labels: map[string]string{
+				LabelPrebuiltRestorePod:         "true",
+				LabelPrebuiltRestoreSnapshotUID: string(source.UID),
+			},
+			Annotations: map[string]string{
+				// Consumer identity is stamped only at adoption. Marking the
+				// prebuilt Pod as a restore consumer now would block snapshot
+				// deletion until the owner-reference GC ran, which cannot
+				// happen while deletion is blocked.
+				AnnotationPrebuiltRestorePod:        "true",
+				AnnotationRestoreSnapshotGeneration: strconv.FormatInt(source.Generation, 10),
+			},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(source, sandboxv1alpha1.GroupVersion.WithKind("SandboxSnapshot"))},
+		},
+		Spec: template.Spec,
+	}
+	for label, value := range template.Labels {
+		if _, reserved := pod.Labels[label]; !reserved {
+			pod.Labels[label] = value
+		}
+	}
+	for annotation, value := range template.Annotations {
+		if _, reserved := pod.Annotations[annotation]; !reserved {
+			pod.Annotations[annotation] = value
+		}
+	}
+	if !hasRestoreSchedulingGate(pod) {
+		pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: restoreSchedulingGate})
+	}
+	if err := r.Client.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return nil
+}
+
+func prebuiltRestorePodOwnedBySnapshot(pod *corev1.Pod, snapshot *sandboxv1alpha1.SandboxSnapshot) bool {
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.UID == snapshot.UID && owner.Name == snapshot.Name && owner.Kind == "SandboxSnapshot" && owner.APIVersion == sandboxv1alpha1.GroupVersion.String()
 }
 
 func (r *WarmMappingReconciler) failWarm(ctx context.Context, m *sandboxv1alpha1.WarmMapping, code, message string, pending bool) (ctrl.Result, error) {

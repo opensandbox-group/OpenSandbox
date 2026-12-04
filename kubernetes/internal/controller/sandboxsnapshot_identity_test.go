@@ -32,7 +32,7 @@ func TestSnapshotStatusWritersRejectChangedIdentity(t *testing.T) {
 			return r.ackGeneration(ctx, observed)
 		},
 		"source binding": func(ctx context.Context, r *SandboxSnapshotReconciler, observed *sandboxv1alpha1.SandboxSnapshot) error {
-			return r.persistResolvedData(ctx, observed, "old-pod", "old-node", "old-uid", []sandboxv1alpha1.ContainerSnapshot{{ContainerName: "old-container", ImageURI: "old-image"}})
+			return r.persistResolvedData(ctx, observed, "old-pod", "old-node", "old-uid", []sandboxv1alpha1.ContainerSnapshot{{ContainerName: "old-container", ImageURI: "old-image"}}, nil)
 		},
 		"phase result": func(ctx context.Context, r *SandboxSnapshotReconciler, observed *sandboxv1alpha1.SandboxSnapshot) error {
 			return r.updateSnapshotStatus(ctx, observed, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "OldFailure", "old operation")

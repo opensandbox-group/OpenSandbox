@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,6 +83,33 @@ func BuildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandbox
 	if bs == nil || snapshot == nil || bs.Spec.Template == nil {
 		return nil, fmt.Errorf("restore Pod template and snapshot are required")
 	}
+	sourceNode := strings.TrimSpace(snapshot.Status.SourceNodeName)
+	if node := bs.Spec.Template.Spec.NodeName; node != "" && node != sourceNode {
+		return nil, fmt.Errorf("restore nodeName conflicts with the source node")
+	}
+	if node := bs.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]; node != "" && node != sourceNode {
+		return nil, fmt.Errorf("restore node selector conflicts with the source node")
+	}
+	return canonicalizeRestorePodTemplate(bs.Spec.Template, snapshot)
+}
+
+// BuildPrebuiltRestorePodTemplate builds the same trusted restore template
+// from the source workload template recorded on a SandboxSnapshot. Warm
+// preparation uses it to create the gated Pod before a restore request exists.
+// The recorded source template is canonicalized to the restore contract:
+// exactly one workload container with no init containers, volumes, mounts or
+// captured environment.
+func BuildPrebuiltRestorePodTemplate(source *corev1.PodTemplateSpec, snapshot *sandboxv1alpha1.SandboxSnapshot) (*corev1.PodTemplateSpec, error) {
+	if source == nil || snapshot == nil {
+		return nil, fmt.Errorf("restore Pod template and snapshot are required")
+	}
+	return canonicalizeRestorePodTemplate(source, snapshot)
+}
+
+func canonicalizeRestorePodTemplate(base *corev1.PodTemplateSpec, snapshot *sandboxv1alpha1.SandboxSnapshot) (*corev1.PodTemplateSpec, error) {
+	if base == nil || snapshot == nil {
+		return nil, fmt.Errorf("restore Pod template and snapshot are required")
+	}
 	if !restoreManifestDigestPattern.MatchString(snapshot.Status.RestoreManifestDigest) || strings.TrimSpace(snapshot.Status.RestoreImageRef) == "" {
 		return nil, fmt.Errorf("snapshot restore manifest and image reference are required")
 	}
@@ -91,16 +119,10 @@ func BuildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandbox
 	if sourceNode == "" {
 		return nil, fmt.Errorf("node-local restore requires a source node")
 	}
-	if node := bs.Spec.Template.Spec.NodeName; node != "" && node != sourceNode {
-		return nil, fmt.Errorf("restore nodeName conflicts with the source node")
-	}
-	if node := bs.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]; node != "" && node != sourceNode {
-		return nil, fmt.Errorf("restore node selector conflicts with the source node")
-	}
-	if len(bs.Spec.Template.Spec.Containers) != 1 {
+	if len(base.Spec.Containers) != 1 {
 		return nil, fmt.Errorf("restore requires exactly one workload container")
 	}
-	template := bs.Spec.Template.DeepCopy()
+	template := base.DeepCopy()
 	if template.Annotations == nil {
 		template.Annotations = map[string]string{}
 	}
@@ -114,6 +136,17 @@ func BuildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandbox
 		template.Spec.NodeSelector = map[string]string{}
 	}
 	template.Spec.NodeSelector["kubernetes.io/hostname"] = sourceNode
+	// A restored VM carries the checkpointed process. Init containers, extra
+	// volumes, captured environment and mounts belong to the source lifecycle
+	// and must not be replayed by the restore Pod.
+	template.Spec.NodeName = ""
+	template.Spec.InitContainers = nil
+	template.Spec.EphemeralContainers = nil
+	template.Spec.Volumes = nil
+	template.Spec.Containers[0].Env = nil
+	template.Spec.Containers[0].EnvFrom = nil
+	template.Spec.Containers[0].VolumeMounts = nil
+	template.Spec.Containers[0].VolumeDevices = nil
 	template.Spec.Containers[0].Image = snapshot.Status.RestoreImageRef
 	template.Spec.Containers[0].ImagePullPolicy = corev1.PullNever
 	// The restored container runs the checkpointed process: the checkpoint image
@@ -129,7 +162,45 @@ func BuildRestorePodTemplate(bs *sandboxv1alpha1.BatchSandbox, snapshot *sandbox
 			template.Spec.Containers[0].Args = append([]string(nil), args[1:]...)
 		}
 	}
+	// Readiness must prove execd answers, so the controller's post-Ready probe
+	// is a confirmation rather than a second serial wait.
+	template.Spec.Containers[0].ReadinessProbe = restoreExecdReadinessProbe(template.Spec.Containers[0].ReadinessProbe)
 	return template, nil
+}
+
+// restoreExecdReadinessProbe returns a probe that only succeeds when execd's
+// /ping endpoint answers. Caller-provided headers are preserved; the endpoint
+// itself is fixed to the in-sandbox execd contract.
+func restoreExecdReadinessProbe(existing *corev1.Probe) *corev1.Probe {
+	probe := &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+			Path: "/ping",
+			Port: intstr.FromInt32(defaultExecdPort),
+		}},
+		PeriodSeconds:    1,
+		TimeoutSeconds:   1,
+		FailureThreshold: 30,
+	}
+	if existing == nil {
+		return probe
+	}
+	if existing.HTTPGet != nil {
+		probe.HTTPGet.HTTPHeaders = append([]corev1.HTTPHeader(nil), existing.HTTPGet.HTTPHeaders...)
+		probe.HTTPGet.Scheme = existing.HTTPGet.Scheme
+	}
+	if existing.PeriodSeconds > 0 {
+		probe.PeriodSeconds = existing.PeriodSeconds
+	}
+	if existing.TimeoutSeconds > 0 {
+		probe.TimeoutSeconds = existing.TimeoutSeconds
+	}
+	if existing.FailureThreshold > 0 {
+		probe.FailureThreshold = existing.FailureThreshold
+	}
+	if existing.SuccessThreshold > 0 {
+		probe.SuccessThreshold = existing.SuccessThreshold
+	}
+	return probe
 }
 
 // BuildRestoreContinuationPodTemplate prepares a normal runnable Pod for the
@@ -232,8 +303,15 @@ func (m *MockRestoreExecutor) Execute(_ context.Context, bs *sandboxv1alpha1.Bat
 }
 
 const (
-	DefaultRestorePollInterval = time.Second
+	// DefaultRestorePollInterval is the active-Pending cadence between the
+	// scheduling-gate release and Pod readiness. The OSEP-0015 restore-speed
+	// budget depends on detecting Pod Ready without waiting for a watch event.
+	DefaultRestorePollInterval = 200 * time.Millisecond
 	MinRestorePollInterval     = 200 * time.Millisecond
+	MaxRestorePollInterval     = time.Second
+	// slowRestorePollInterval is used when the restore is waiting on a
+	// non-active dependency (snapshot publication, terminal cleanup, ...).
+	slowRestorePollInterval = time.Second
 )
 
 // dispatchRestore routes BatchSandboxes carrying spec.restoreFromSnapshot to
@@ -255,9 +333,14 @@ func (r *BatchSandboxReconciler) dispatchRestore(ctx context.Context, bs *sandbo
 		return ctrl.Result{}, true, nil
 	}
 
-	interval := DefaultRestorePollInterval
-	if activePending && r.RestorePollInterval >= MinRestorePollInterval && r.RestorePollInterval < interval {
-		interval = r.RestorePollInterval
+	interval := slowRestorePollInterval
+	if activePending {
+		// Short-cycle the de-gate -> Ready window instead of waiting solely
+		// for Pod/BatchSandbox watch events.
+		interval = DefaultRestorePollInterval
+		if r.RestorePollInterval >= MinRestorePollInterval && r.RestorePollInterval <= MaxRestorePollInterval {
+			interval = r.RestorePollInterval
+		}
 		if deadline, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(bs.Annotations[AnnotationRestoreDeadline])); err == nil && !deadline.IsZero() {
 			// A positive delay lets the next reconcile run the existing timeout path.
 			interval = min(interval, max(time.Millisecond, time.Until(deadline)))
@@ -400,7 +483,7 @@ func (r *BatchSandboxReconciler) rearmRestoreAttempt(ctx context.Context, bs *sa
 
 func (r *BatchSandboxReconciler) deleteRestoreAttemptPod(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, attempt int) error {
 	pod := &corev1.Pod{}
-	key := types.NamespacedName{Namespace: bs.Namespace, Name: restorePodName(bs.Name)}
+	key := types.NamespacedName{Namespace: bs.Namespace, Name: restorePodNameFor(bs)}
 	if err := r.Get(ctx, key, pod); err != nil {
 		return client.IgnoreNotFound(err)
 	}

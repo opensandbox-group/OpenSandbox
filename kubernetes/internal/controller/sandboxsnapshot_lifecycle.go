@@ -198,7 +198,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		}
 	}
 
-	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), containers); err != nil {
+	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), containers, bs.Spec.Template); err != nil {
 		return ctrl.Result{}, err
 	}
 	snapshot.Status.SourcePodName = sourcePodName
