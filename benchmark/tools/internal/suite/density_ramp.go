@@ -186,6 +186,8 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		pingSampledTotal  int
 		pingFailuresTotal int
 		distinctNodes     []string
+		finalLive         []densityActiveSandbox
+		finalPlacements   map[string]string
 	)
 
 	for _, stepTarget := range steps {
@@ -363,6 +365,7 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 		memoryNodes := slices.Sorted(maps.Keys(nodeCounts))
 		distinctNodes = memoryNodes
+		finalLive, finalPlacements = liveSnapshot, placements
 		var stepSnap *StepTelemetrySnapshot
 		if hooks.StepTelemetrySampler != nil {
 			var snapErr error
@@ -400,11 +403,11 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		stepResults = append(stepResults, stepRes)
 	}
 
-	if len(distinctNodes) == 0 {
-		activeMu.Lock()
-		finalLive := append([]densityActiveSandbox(nil), active...)
-		activeMu.Unlock()
-		distinctNodes = resolveSampledDensityNodes(ctx, hooks.NodeResolver, finalLive, make(map[string]string), 64)
+	if len(finalPlacements) < len(finalLive) {
+		summaryNodes := resolveSampledDensityNodes(ctx, hooks.NodeResolver, finalLive, finalPlacements, 64)
+		distinctNodes = append(distinctNodes, summaryNodes...)
+		slices.Sort(distinctNodes)
+		distinctNodes = slices.Compact(distinctNodes)
 	}
 	placementScope := "unknown"
 	switch {

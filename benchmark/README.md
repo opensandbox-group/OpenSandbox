@@ -37,6 +37,8 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 
 Each `density-ramp` stage reports `memory_delta_covered_sandboxes` alongside `live_sandboxes`. A sandbox is covered when its node is known and that node has valid `MemAvailable`, `Slab`, and `SUnreclaim` readings at both baseline and the stage. Coverage uses placements from the batch lookup and successful GET requests for unresolved sandboxes in the stage's telemetry sample of up to 32 sandboxes. The three per-sandbox delta fields (`delta_mem_available_mib_per_sbx`, `delta_slab_mib_per_sbx`, and `delta_sunreclaim_mib_per_sbx`) are present only when every live sandbox is covered and at least one is live. A reported `0` is a valid delta. When a delta is missing, Markdown and HTML reports show `N/A (covered/total)` where coverage is available.
 
+If any final sandbox placements are unknown, the placement summary merges the known nodes with GET results for unresolved sandboxes in a sample of up to 64 live sandboxes.
+
 ## Quick Start (`opensandbox-bench`)
 
 Build locally, validate profiles, and compare or plot archived bundles:
