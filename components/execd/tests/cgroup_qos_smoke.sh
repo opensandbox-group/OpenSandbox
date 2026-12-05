@@ -22,7 +22,7 @@
 #   4. POST /command atomic placement into 0::/opensandbox-workload (CLONE_INTO_CGROUP)
 #   5. /ping responsiveness under 8-worker 1-vCPU contention
 #   6. Workload-contained OOM kill leaving execd healthy
-#   7. CPU throttling counters for base and workload quotas
+#   7. CPU throttling counters for base and workload quotas, including partial QoS setup
 #
 # Prerequisites: docker (with cgroup v2), go
 #
@@ -258,7 +258,11 @@ cat >"${TMP_DIR}/verify-throttling.sh" <<'EOF'
 #!/bin/sh
 set -eu
 
-echo "=== Verify base and workload CPU throttling attribution ==="
+echo "=== Verify CPU throttling attribution (${QOS_SMOKE_MODE}) ==="
+if [ "${QOS_SMOKE_MODE}" = degraded ]; then
+  printf '1\n' >/sys/fs/cgroup/cgroup.max.descendants
+fi
+
 cat >/tmp/isolation-throttling.toml <<'TOML'
 [qos]
 entrypoint = "high"
@@ -271,10 +275,12 @@ TOML
 EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-throttling.toml \
   /usr/local/bin/execd --init --port 44774 -- /bin/sleep 300 >/tmp/execd-throttling.log 2>&1 &
 EXECD_PID=$!
+export EXECD_PID
 trap 'kill "${EXECD_PID}" 2>/dev/null || true' EXIT
 
 if ! python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -287,12 +293,16 @@ base = Path("/sys/fs/cgroup")
 system = base / "opensandbox-system"
 workload = base / "opensandbox-workload"
 burn = "import time\nend = time.monotonic() + 3\nwhile time.monotonic() < end: pass"
-keys = {
+base_keys = {
     "cpu_nr_throttled": (base, "nr_throttled"),
     "cpu_throttled_usec": (base, "throttled_usec"),
+}
+workload_keys = {
     "workload_cpu_nr_throttled": (workload, "nr_throttled"),
     "workload_cpu_throttled_usec": (workload, "throttled_usec"),
 }
+degraded = os.environ["QOS_SMOKE_MODE"] == "degraded"
+keys = base_keys if degraded else base_keys | workload_keys
 
 def get_metrics():
     with urllib.request.urlopen(url + "/metrics", timeout=2) as response:
@@ -301,7 +311,7 @@ def get_metrics():
 def raw_counters():
     levels = {
         path: {k: int(v) for k, v in (line.split() for line in (path / "cpu.stat").read_text().splitlines())}
-        for path in (base, workload)
+        for path in ((base,) if degraded else (base, workload))
     }
     return {field: levels[path][key] for field, (path, key) in keys.items()}
 
@@ -312,6 +322,8 @@ def stable_snapshot():
         raw = raw_counters()
         metrics = get_metrics()
         assert all(key in metrics for key in keys), metrics
+        if degraded:
+            assert not metrics.keys() & workload_keys.keys(), metrics
         sample = {key: metrics[key] for key in keys}
         timestamp = metrics["timestamp"]
         # Require matching values across distinct sampling rounds with no
@@ -348,12 +360,19 @@ for _ in range(50):
 else:
     raise AssertionError("execd metrics did not become ready")
 
-assert (workload / "cpu.max").read_text().split() == ["50000", "100000"]
+if degraded:
+    assert not workload.exists()
+    assert os.environ["EXECD_PID"] in (system / "cgroup.procs").read_text().split()
+else:
+    assert (workload / "cpu.max").read_text().split() == ["50000", "100000"]
 (base / "cpu.max").write_text("25000 100000")
 before = stable_snapshot()
 assert all(value == 0 for key, value in before[1].items() if key.startswith("workload_")), before
-subprocess.run([sys.executable, "-c", burn], preexec_fn=join_system, check=True, timeout=8)
+subprocess.run([sys.executable, "-c", burn], preexec_fn=None if degraded else join_system, check=True, timeout=8)
 assert_deltas(before, stable_snapshot(), "cpu_")
+
+if degraded:
+    sys.exit(0)
 
 (base / "cpu.max").write_text("100000 100000")
 (workload / "cpu.max").write_text("20000 100000")
@@ -389,14 +408,17 @@ docker run --rm \
   -v "${TMP_DIR}/verify.sh:/verify.sh:ro" \
   "${SMOKE_IMAGE}" /verify.sh
 
-echo ">> Running CPU throttling attribution container (${SMOKE_IMAGE})..."
-docker run --rm \
-  --cgroupns=private \
-  --privileged \
-  --cpus=1 \
-  --memory=256m \
-  --memory-swap=256m \
-  --pids-limit=256 \
-  -v "${TMP_DIR}/execd:/usr/local/bin/execd:ro" \
-  -v "${TMP_DIR}/verify-throttling.sh:/verify.sh:ro" \
-  "${SMOKE_IMAGE}" /verify.sh
+for mode in active degraded; do
+  echo ">> Running CPU throttling attribution container (${SMOKE_IMAGE}, ${mode})..."
+  docker run --rm \
+    --cgroupns=private \
+    --privileged \
+    --cpus=1 \
+    --memory=256m \
+    --memory-swap=256m \
+    --pids-limit=256 \
+    -e QOS_SMOKE_MODE="${mode}" \
+    -v "${TMP_DIR}/execd:/usr/local/bin/execd:ro" \
+    -v "${TMP_DIR}/verify-throttling.sh:/verify.sh:ro" \
+    "${SMOKE_IMAGE}" /verify.sh
+done

@@ -141,6 +141,28 @@ func TestInitCgroupQoS_HappyPath(t *testing.T) {
 	assert.Nil(t, skippedCmd.SysProcAttr)
 }
 
+func TestInitCgroupQoS_PreservesBaseWhenWorkloadCreationFails(t *testing.T) {
+	baseDir := setupFakeCgroupV2Env(t, "cpu memory pids")
+	workloadDir := filepath.Join(baseDir, cgroupWorkloadDirName)
+	require.NoError(t, os.WriteFile(workloadDir, nil, 0o644))
+
+	cfg := isolation.DefaultConfig()
+	cfg.QoS.Cgroup.Enabled = true
+	cfg.QoS.Cgroup.WorkloadCPUMaxPercent = 50
+	require.NoError(t, InitCgroupQoS(cfg, true, false))
+	require.False(t, cgroupQoS.enabled.Load())
+	require.Equal(t, "degraded", cgroupQoS.layerState.Load().State)
+	moved, err := os.ReadFile(filepath.Join(baseDir, cgroupSystemDirName, "cgroup.procs"))
+	require.NoError(t, err)
+	require.Equal(t, "4242", string(moved))
+
+	scope, ok := cgroupfs.GetSandboxV2Scope()
+	require.True(t, ok)
+	require.Equal(t, baseDir, scope.BaseDir)
+	require.Empty(t, scope.WorkloadDir)
+	require.False(t, scope.WorkloadCPUQuotaConfigured)
+}
+
 func TestInitCgroupQoS_AutoMount(t *testing.T) {
 	baseDir := setupFakeCgroupV2Env(t, "cpu memory pids")
 	cgroupQoSScanV2Mount = func() (string, error) { return "", errors.New("not mounted") }

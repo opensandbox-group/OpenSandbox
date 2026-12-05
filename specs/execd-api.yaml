@@ -2891,6 +2891,7 @@ components:
 
     Metrics:
       type: object
+      x-kotlin-metrics-legacy-overloads: true
       description: |
         System resource usage metrics. Optional CPU throttling counters are relative to
         the first valid reading for the current sandbox allocation. Unavailable counters

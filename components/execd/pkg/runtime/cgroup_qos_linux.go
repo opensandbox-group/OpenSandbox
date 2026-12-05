@@ -215,6 +215,17 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 			return nil
 		}
 	}
+	// Keep the base identifiable even if moving processes or setting up
+	// the workload child fails after execd has left the base.
+	scope := cgroupfs.SandboxV2Scope{
+		Mount:       mount,
+		BaseRelPath: baseRel,
+		BaseDir:     baseDir,
+		SystemDir:   systemDir,
+		ExternalDir: externalDir,
+	}
+	cgroupfs.SetSandboxV2Scope(scope)
+
 	if err := moveExistingBaseProcs(baseDir, systemDir, externalDir); err != nil {
 		msg := fmt.Sprintf("cannot move execd into %s: %v", systemDir, err)
 		log.Warn("qos.cgroup: %s (continuing without cgroup isolation)", msg)
@@ -231,18 +242,6 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	// Register the sandbox scope only after workloadDir exists so consumers
-	// (resources, OOM watcher, eBPF) never observe a dangling path.
-	cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{
-		Mount:                      mount,
-		BaseRelPath:                baseRel,
-		BaseDir:                    baseDir,
-		SystemDir:                  systemDir,
-		WorkloadDir:                workloadDir,
-		ExternalDir:                externalDir,
-		WorkloadCPUQuotaConfigured: cc.WorkloadCPUMaxPercent > 0,
-	})
-
 	if slices.Contains(activeCtrls, "cpu") {
 		warnings = append(warnings, applyCPULimits(baseDir, systemDir, workloadDir, cc)...)
 	}
@@ -252,6 +251,9 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 	if slices.Contains(activeCtrls, "pids") {
 		warnings = append(warnings, applyPIDsLimits(baseDir, workloadDir, cc)...)
 	}
+	scope.WorkloadDir = workloadDir
+	scope.WorkloadCPUQuotaConfigured = cc.WorkloadCPUMaxPercent > 0
+	cgroupfs.SetSandboxV2Scope(scope)
 
 	fd, fdErr := unix.Open(workloadDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if fdErr != nil {

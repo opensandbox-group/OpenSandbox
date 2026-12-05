@@ -1,0 +1,54 @@
+{{>licenseInfo}}
+{{! Keep the default model dispatch in sync with the pinned Kotlin generator. }}
+package {{modelPackage}}
+
+{{#imports}}import {{import}}
+{{/imports}}
+
+{{#models}}
+{{#model}}
+{{^vendorExtensions.x-kotlin-metrics-legacy-overloads}}
+{{^generateOneOfAnyOfWrappers}}
+{{#isEnum}}{{>enum_class}}{{/isEnum}}{{^isEnum}}{{#isAlias}}typealias {{classname}} = {{{dataType}}}{{/isAlias}}{{^isAlias}}{{>data_class}}{{/isAlias}}{{/isEnum}}
+{{/generateOneOfAnyOfWrappers}}
+{{#generateOneOfAnyOfWrappers}}
+{{#isEnum}}{{>enum_class}}{{/isEnum}}{{^isEnum}}{{#isAlias}}typealias {{classname}} = {{{dataType}}}{{/isAlias}}{{^isAlias}}{{#oneOf}}{{#-first}}{{>oneof_class}}{{/-first}}{{/oneOf}}{{#anyOf}}{{#-first}}{{>anyof_class}}{{/-first}}{{/anyOf}}{{^oneOf}}{{^anyOf}}{{>data_class}}{{/anyOf}}{{/oneOf}}{{/isAlias}}{{/isEnum}}
+{{/generateOneOfAnyOfWrappers}}
+{{/vendorExtensions.x-kotlin-metrics-legacy-overloads}}
+{{#vendorExtensions.x-kotlin-metrics-legacy-overloads}}
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/**
+ * {{{description}}}
+ *
+{{#allVars}}
+ * @param {{{name}}} {{{description}}}
+{{/allVars}}
+ */
+@Serializable
+data class {{classname}}(
+{{#allVars}}
+{{#required}}{{>data_class_req_var}}{{/required}}{{^required}}{{>data_class_opt_var}}{{/required}}{{^-last}},{{/-last}}
+
+{{/allVars}}
+) {
+    // Keep the JVM descriptors already published by sandbox-api, including copy$default.
+    constructor(cpuCount: Float, cpuUsedPct: Float, memTotalMib: Float, memUsedMib: Float, timestamp: Long) :
+        this(cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp, null, null, null, null)
+
+    fun copy(
+        cpuCount: Float = this.cpuCount,
+        cpuUsedPct: Float = this.cpuUsedPct,
+        memTotalMib: Float = this.memTotalMib,
+        memUsedMib: Float = this.memUsedMib,
+        timestamp: Long = this.timestamp,
+    ): {{classname}} =
+        {{classname}}(
+            cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp,
+            cpuNrThrottled, cpuThrottledUsec, workloadCpuNrThrottled, workloadCpuThrottledUsec,
+        )
+}
+{{/vendorExtensions.x-kotlin-metrics-legacy-overloads}}
+{{/model}}
+{{/models}}

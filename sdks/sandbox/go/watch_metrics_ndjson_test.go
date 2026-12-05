@@ -47,9 +47,9 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 	defer cancel()
 
 	errDone := errors.New("got three snapshots")
-	var got []Metrics
+	var got []MetricsWithThrottling
 	err := client.WatchMetrics(ctx, func(event StreamEvent) error {
-		var m Metrics
+		var m MetricsWithThrottling
 		if err := json.Unmarshal([]byte(event.Data), &m); err != nil {
 			return err
 		}
@@ -64,19 +64,16 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 		t.Fatalf("WatchMetrics returned %v after %d snapshots, want 3 snapshots", err, len(got))
 	}
 	zero, basePeriods, baseTime, workloadPeriods, workloadTime := int64(0), int64(7), int64(900), int64(11), int64(2800)
-	require.Equal(t, Metrics{CPUCount: 1, MemTotalMB: 100, Timestamp: 1,
-		CPUNrThrottled:           nil,
-		CPUThrottledUsec:         nil,
-		WorkloadCPUNrThrottled:   nil,
-		WorkloadCPUThrottledUsec: nil,
-	}, got[0])
-	require.Equal(t, Metrics{CPUCount: 2, MemTotalMB: 100, Timestamp: 2,
+	require.Equal(t, MetricsWithThrottling{Metrics: Metrics{CPUCount: 1, MemTotalMB: 100, Timestamp: 1}}, got[0])
+	require.Equal(t, MetricsWithThrottling{
+		Metrics:                  Metrics{CPUCount: 2, MemTotalMB: 100, Timestamp: 2},
 		CPUNrThrottled:           &zero,
 		CPUThrottledUsec:         &zero,
 		WorkloadCPUNrThrottled:   &zero,
 		WorkloadCPUThrottledUsec: &zero,
 	}, got[1])
-	require.Equal(t, Metrics{CPUCount: 3, MemTotalMB: 100, Timestamp: 3,
+	require.Equal(t, MetricsWithThrottling{
+		Metrics:                  Metrics{CPUCount: 3, MemTotalMB: 100, Timestamp: 3},
 		CPUNrThrottled:           &basePeriods,
 		CPUThrottledUsec:         &baseTime,
 		WorkloadCPUNrThrottled:   &workloadPeriods,
