@@ -24,8 +24,11 @@ type compiledDomainRule struct {
 
 // compiledDomainIndex: exact map + wildcard suffix map; order in Evaluate follows merged egress order.
 type compiledDomainIndex struct {
-	exact    map[string]compiledDomainRule
-	wildcard map[string]compiledDomainRule
+	exact          map[string]compiledDomainRule
+	wildcard       map[string]compiledDomainRule
+	scoped         []EgressRule // all declarations, including invalid scopes, for validation
+	scopedExact    map[string][]int
+	scopedWildcard map[string][]int
 }
 
 func compileDomainIndex(egress []EgressRule) *compiledDomainIndex {
@@ -35,6 +38,13 @@ func compileDomainIndex(egress []EgressRule) *compiledDomainIndex {
 	}
 	for i, r := range egress {
 		if r.targetKind != targetDomain {
+			continue
+		}
+		if len(r.Ports) != 0 {
+			idx.scoped = append(idx.scoped, r)
+			if r.Action == ActionAllow {
+				idx.indexScoped(normalizeDomainPattern(r.Target))
+			}
 			continue
 		}
 		pattern := normalizeDomainPattern(r.Target)
@@ -74,6 +84,9 @@ func (idx *compiledDomainIndex) match(domain string) (string, bool) {
 		best = rule
 		matched = true
 	}
+	if len(idx.wildcard) == 0 {
+		return best.action, matched
+	}
 
 	for cursor := domain; ; {
 		dot := strings.IndexByte(cursor, '.')
@@ -97,4 +110,71 @@ func (idx *compiledDomainIndex) match(domain string) (string, bool) {
 		return "", false
 	}
 	return best.action, true
+}
+
+func (idx *compiledDomainIndex) indexScoped(pattern string) {
+	if pattern == "" {
+		return
+	}
+	groups := &idx.scopedExact
+	if strings.HasPrefix(pattern, "*.") {
+		groups = &idx.scopedWildcard
+		pattern = pattern[1:]
+	}
+	if *groups == nil {
+		*groups = make(map[string][]int)
+	}
+	(*groups)[pattern] = append((*groups)[pattern], len(idx.scoped)-1)
+}
+
+// Merge only the heads of the matching, ordered buckets. The scratch space
+// depends on the number of matching suffixes, not the number of matching
+// declarations. Advancing a bucket only changes its local slice header.
+func (idx *compiledDomainIndex) scopedPermissions(domain string, collectPorts bool) DomainPermissions {
+	var local [4][]int
+	buckets := local[:0]
+	if exact := idx.scopedExact[domain]; len(exact) != 0 {
+		if !collectPorts {
+			return DomainPermissions{Allowed: true}
+		}
+		buckets = append(buckets, exact)
+	}
+	if len(idx.scopedWildcard) != 0 {
+		for cursor := domain; ; {
+			dot := strings.IndexByte(cursor, '.')
+			if dot < 0 {
+				break
+			}
+			if group := idx.scopedWildcard[cursor[dot:]]; len(group) != 0 {
+				if !collectPorts {
+					return DomainPermissions{Allowed: true}
+				}
+				buckets = append(buckets, group)
+			}
+			cursor = cursor[dot+1:]
+		}
+	}
+	var ports domainPortUnion
+	for len(buckets) > 1 {
+		minIdx := 0
+		for i := 1; i < len(buckets); i++ {
+			if buckets[i][0] < buckets[minIdx][0] {
+				minIdx = i
+			}
+		}
+		head := buckets[minIdx]
+		ports.add(idx.scoped[head[0]].Ports)
+		if len(head) > 1 {
+			buckets[minIdx] = head[1:]
+		} else {
+			last := len(buckets) - 1
+			buckets[minIdx], buckets = buckets[last], buckets[:last]
+		}
+	}
+	if len(buckets) == 1 {
+		for _, i := range buckets[0] {
+			ports.add(idx.scoped[i].Ports)
+		}
+	}
+	return DomainPermissions{Allowed: len(ports.ports) != 0, AllowPorts: ports.ports}
 }
