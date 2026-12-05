@@ -670,14 +670,12 @@ func (r *SandboxSnapshotReconciler) activeUnpauseRecoveryContext(
 	ctx context.Context,
 	snapshot *sandboxv1alpha1.SandboxSnapshot,
 ) (bool, string, string, error) {
-	if snapshot.Annotations != nil {
-		if _, hasFailedAttempts := snapshot.Annotations[annotationUnpauseFailedAttempts]; hasFailedAttempts {
-			msg := snapshot.Annotations[annotationUnpauseFailureMessage]
-			if msg == "" {
-				msg = "Commit job failed"
-			}
-			return true, snapshot.Annotations[annotationUnpauseSourcePodUID], msg, nil
+	if hasUnpauseRecoveryMarker(snapshot) {
+		msg := snapshot.Annotations[annotationUnpauseFailureMessage]
+		if msg == "" {
+			msg = "Commit job failed"
 		}
+		return true, snapshot.Annotations[annotationUnpauseSourcePodUID], msg, nil
 	}
 
 	unpauseJob := &batchv1.Job{}
@@ -706,6 +704,11 @@ func (r *SandboxSnapshotReconciler) completeFailedCommitWithRecovery(
 	log := logf.FromContext(ctx)
 	if failureMessage == "" {
 		failureMessage = "Commit job failed"
+	}
+
+	if err := r.ensureUnpauseRecoveryContext(ctx, snapshot, sourcePodUID, failureMessage); err != nil {
+		log.Error(err, "Failed to persist source unpause recovery context", "snapshot", snapshot.Name)
+		return ctrl.Result{}, err
 	}
 
 	settled, err := r.reconcileUnpauseRecovery(ctx, snapshot, sourcePodUID, failureMessage)
@@ -795,6 +798,9 @@ func (r *SandboxSnapshotReconciler) reconcileUnpauseRecovery(
 				return true, nil
 			}
 			return false, buildErr
+		}
+		if err := r.ensureUnpauseRecoveryContext(ctx, snapshot, sourcePodUID, failureMessage); err != nil {
+			return false, err
 		}
 		if createErr := r.Create(ctx, job); createErr != nil {
 			if errors.IsAlreadyExists(createErr) {
@@ -910,7 +916,37 @@ func (r *SandboxSnapshotReconciler) deleteUnpauseJobIfPresent(ctx context.Contex
 	return nil
 }
 
+func hasUnpauseRecoveryMarker(snapshot *sandboxv1alpha1.SandboxSnapshot) bool {
+	if snapshot == nil || snapshot.Annotations == nil {
+		return false
+	}
+	_, exists := snapshot.Annotations[annotationUnpauseFailedAttempts]
+	return exists
+}
+
+func (r *SandboxSnapshotReconciler) ensureUnpauseRecoveryContext(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	sourcePodUID string,
+	failureMessage string,
+) error {
+	if hasUnpauseRecoveryMarker(snapshot) {
+		return nil
+	}
+	return r.persistUnpauseRecoveryState(ctx, snapshot, 0, sourcePodUID, failureMessage)
+}
+
 func (r *SandboxSnapshotReconciler) recordFailedUnpauseAttempt(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	failedAttempt int,
+	sourcePodUID string,
+	failureMessage string,
+) error {
+	return r.persistUnpauseRecoveryState(ctx, snapshot, failedAttempt, sourcePodUID, failureMessage)
+}
+
+func (r *SandboxSnapshotReconciler) persistUnpauseRecoveryState(
 	ctx context.Context,
 	snapshot *sandboxv1alpha1.SandboxSnapshot,
 	failedAttempt int,
@@ -923,7 +959,7 @@ func (r *SandboxSnapshotReconciler) recordFailedUnpauseAttempt(
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
 			return err
 		}
-		if parseUnpauseFailedAttempts(latest) >= failedAttempt {
+		if hasUnpauseRecoveryMarker(latest) && parseUnpauseFailedAttempts(latest) >= failedAttempt {
 			updated = latest.DeepCopy()
 			return nil
 		}

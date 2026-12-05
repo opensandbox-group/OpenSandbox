@@ -1031,6 +1031,114 @@ func TestSandboxSnapshotUnpauseRecovery_ControllerRestartAndCommitJobTTLExpiry(t
 	assert.Equal(t, "commit worker killed by OOM after freezing container", failedCond.Message)
 }
 
+func TestSandboxSnapshotUnpauseRecovery_BothCommitAndAttemptOneJobsTTLDeletedDuringOutage(t *testing.T) {
+	for _, attempt1SucceededBeforeTTL := range []bool{true, false} {
+		name := "attempt1_failed_before_ttl"
+		if attempt1SucceededBeforeTTL {
+			name = "attempt1_succeeded_before_ttl"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-dual-ttl")
+			sourcePod.Labels = map[string]string{labelBatchSandboxNameKey: "test-bs"}
+			// Include a valid BatchSandbox and SnapshotRegistry so any accidental
+			// fallthrough to handlePending would succeed in launching a second commit Job.
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test-bs",
+					Namespace:  "default",
+					Generation: 3,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "python:3.11"}},
+						},
+					},
+				},
+			}
+
+			initial := newTestSnapshotReconciler(bs, snapshot, sourcePod, commitJob)
+			sharedClient := initial.Client
+			scheme := initial.Scheme
+
+			newLeader := func() *SandboxSnapshotReconciler {
+				return &SandboxSnapshotReconciler{
+					Client:           sharedClient,
+					APIReader:        sharedClient,
+					Scheme:           scheme,
+					Recorder:         record.NewFakeRecorder(16),
+					SnapshotRegistry: "registry.example/snapshots",
+				}
+			}
+
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+			// Step 1: Leader 1 observes commit JobFailed, persists durable recovery context
+			// (failed-attempts="0", source UID, failure message) BEFORE creating attempt 1, and creates attempt 1.
+			res, err := newLeader().Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+			persistedAfterCreate := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, sharedClient.Get(ctx, req.NamespacedName, persistedAfterCreate))
+			assert.Equal(t, "0", persistedAfterCreate.Annotations[annotationUnpauseFailedAttempts],
+				"recovery marker must be durably persisted on SandboxSnapshot before attempt 1 can expire via TTL")
+			assert.Equal(t, "source-pod-uid-1", persistedAfterCreate.Annotations[annotationUnpauseSourcePodUID])
+			assert.Equal(t, "commit worker killed by OOM after freezing container", persistedAfterCreate.Annotations[annotationUnpauseFailureMessage])
+
+			attempt1Job := &batchv1.Job{}
+			require.NoError(t, sharedClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-dual-ttl-unpause"}, attempt1Job))
+			if attempt1SucceededBeforeTTL {
+				attempt1Job.Status.Succeeded = 1
+			} else {
+				attempt1Job.Status.Conditions = []batchv1.JobCondition{{
+					Type:    batchv1.JobFailed,
+					Status:  corev1.ConditionTrue,
+					Reason:  "BackoffLimitExceeded",
+					Message: "node transient failure during outage",
+				}}
+			}
+			require.NoError(t, sharedClient.Status().Update(ctx, attempt1Job))
+
+			// Step 2: Controller is unavailable > 300s; K8s TTL controller deletes BOTH
+			// the failed commit Job AND the finished attempt-1 unpause Job!
+			require.NoError(t, sharedClient.Delete(ctx, commitJob))
+			require.NoError(t, sharedClient.Delete(ctx, attempt1Job))
+
+			// Step 3: Leader 2 restarts after > 300s. It MUST NOT fall through to handlePending
+			// or create a second commit Job against the live source Pod!
+			res, err = newLeader().Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+			err = sharedClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-dual-ttl-commit"}, &batchv1.Job{})
+			assert.Error(t, err, "must NEVER re-create commit Job after commit Job and attempt-1 unpause Job were TTL-collected")
+
+			recoveryJob := &batchv1.Job{}
+			require.NoError(t, sharedClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-dual-ttl-unpause"}, recoveryJob))
+			assert.Contains(t, recoveryJob.Spec.Template.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "source-pod-uid-1"})
+
+			// Idempotent unpause succeeds and snapshot converges cleanly to Failed with original failure message.
+			recoveryJob.Status.Succeeded = 1
+			require.NoError(t, sharedClient.Status().Update(ctx, recoveryJob))
+
+			res, err = newLeader().Reconcile(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, res)
+
+			finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, sharedClient.Get(ctx, req.NamespacedName, finalSnap))
+			assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+			failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+			require.NotNil(t, failedCond)
+			assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+			assert.Equal(t, "commit worker killed by OOM after freezing container", failedCond.Message)
+		})
+	}
+}
+
 func TestSandboxSnapshotUnpauseRecovery_QEMUContractBuildAndInvalidContract(t *testing.T) {
 	t.Run("valid QEMU pod runs recover-qemu job and settles Failed", func(t *testing.T) {
 		ctx := context.Background()
