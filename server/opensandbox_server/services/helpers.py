@@ -24,9 +24,13 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Any, Dict, Optional
+
+from pydantic import TypeAdapter
 
 from opensandbox_server.api.schema import (
     Endpoint,
@@ -211,6 +215,45 @@ def normalize_external_endpoint_url(endpoint: str, default_scheme: str = "https"
     return f"{default_scheme}://{endpoint}"
 
 
+_DATETIME_ADAPTER: TypeAdapter[datetime] = TypeAdapter(datetime)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_EPOCH_NAIVE = datetime(1970, 1, 1)
+
+
+@dataclass(slots=True)
+class SandboxListCandidate:
+    """Lightweight sandbox projection used to sort and paginate before model hydration."""
+
+    sandbox_id: str
+    created_at: Optional[datetime]
+    hydrate: Callable[[], Sandbox]
+
+
+def parse_candidate_created_at(raw_created_at: Any) -> Optional[datetime]:
+    """Normalize a raw timestamp using Pydantic's datetime rules without building a Sandbox."""
+    if raw_created_at is None or isinstance(raw_created_at, datetime):
+        return raw_created_at
+    return _DATETIME_ADAPTER.validate_python(raw_created_at)
+
+
+def normalize_desired_states(filter_: Optional[SandboxFilter]) -> Optional[set[str]]:
+    """Lowercase state filter set, or None when state filtering is inactive."""
+    if not filter_ or not filter_.state:
+        return None
+    return {state.lower() for state in filter_.state}
+
+
+def _created_at_desc_sort_key(created_at: Optional[datetime]) -> tuple[int, int]:
+    dt = created_at or datetime.min
+    if dt.tzinfo is not None and dt.utcoffset() is not None:
+        td = dt - _EPOCH_UTC
+        micros = (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
+        return (-1, -micros)
+    td = dt - _EPOCH_NAIVE
+    micros = (td.days * 86400 + td.seconds) * 1_000_000 + td.microseconds
+    return (0, -micros)
+
+
 def matches_filter(sandbox: Sandbox, filter_: SandboxFilter) -> bool:
     """Apply state/metadata filters to a sandbox instance."""
     if not filter_:
@@ -228,6 +271,22 @@ def matches_filter(sandbox: Sandbox, filter_: SandboxFilter) -> bool:
     return True
 
 
+def candidates_from_sandboxes(
+    sandboxes: list[Sandbox],
+    filter_: Optional[SandboxFilter],
+) -> list[SandboxListCandidate]:
+    """Wrap already-hydrated Sandbox instances (e.g. test doubles) as list candidates."""
+    return [
+        SandboxListCandidate(
+            sandbox_id=sandbox.id,
+            created_at=sandbox.created_at,
+            hydrate=lambda s=sandbox: s,
+        )
+        for sandbox in sandboxes
+        if not filter_ or matches_filter(sandbox, filter_)
+    ]
+
+
 def build_pagination_info(page: int, page_size: int, total_items: int) -> PaginationInfo:
     """Pagination metadata for one page of a list response."""
     total_pages = math.ceil(total_items / page_size) if page_size > 0 else 0
@@ -237,6 +296,30 @@ def build_pagination_info(page: int, page_size: int, total_items: int) -> Pagina
         total_items=total_items,
         total_pages=total_pages,
         has_next_page=page < total_pages,
+    )
+
+
+def paginate_sandbox_candidates(
+    candidates: list[SandboxListCandidate],
+    request: ListSandboxesRequest,
+    *,
+    tie_break_by_id: bool = False,
+) -> ListSandboxesResponse:
+    """Sort pre-filtered lightweight candidates, slice the requested page, and hydrate winners."""
+    if tie_break_by_id:
+        candidates.sort(
+            key=lambda c: (*_created_at_desc_sort_key(c.created_at), c.sandbox_id)
+        )
+    else:
+        candidates.sort(key=lambda c: _created_at_desc_sort_key(c.created_at))
+    pagination = request.pagination or PaginationRequest.model_validate({})
+    start = (pagination.page - 1) * pagination.page_size
+    winners = candidates[start : start + pagination.page_size]
+    return ListSandboxesResponse(
+        items=[candidate.hydrate() for candidate in winners],
+        pagination=build_pagination_info(
+            pagination.page, pagination.page_size, len(candidates)
+        ),
     )
 
 
