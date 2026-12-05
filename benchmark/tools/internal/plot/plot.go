@@ -87,19 +87,19 @@ type HostMemoryBaseline struct {
 }
 
 type HostMemorySnapshot struct {
-	Label                              string  `json:"label"`
-	FirecrackerCount                   int     `json:"firecracker_count"`
-	MemAvailableMiB                    float64 `json:"mem_available_mib"`
-	HostMemAvailableDeltaMiB           float64 `json:"host_mem_available_delta_mib"`
-	HostMemAvailableDeltaMiBPerSandbox float64 `json:"host_mem_available_delta_mib_per_sandbox"`
-	SlabDeltaMiB                       float64 `json:"slab_delta_mib"`
-	FirecrackerRSSMiBPerSandbox        float64 `json:"firecracker_rss_mib_per_sandbox"`
-	FirecrackerPSSMiBPerSandbox        float64 `json:"firecracker_pss_mib_per_sandbox"`
-	FirecrackerPrivateDirtyMiBPerSbx   float64 `json:"firecracker_private_dirty_mib_per_sandbox"`
-	FastletRSSMiB                      float64 `json:"fastlet_rss_mib"`
-	EgressRSSMiB                       float64 `json:"egress_rss_mib"`
-	OverlayBDUblkdRSSMiB               float64 `json:"overlaybd_ublkd_rss_mib"`
-	FastletProxyRSSMiB                 float64 `json:"fastlet_proxy_rss_mib"`
+	Label                              string   `json:"label"`
+	FirecrackerCount                   int      `json:"firecracker_count"`
+	MemAvailableMiB                    float64  `json:"mem_available_mib"`
+	HostMemAvailableDeltaMiB           float64  `json:"host_mem_available_delta_mib"`
+	HostMemAvailableDeltaMiBPerSandbox *float64 `json:"host_mem_available_delta_mib_per_sandbox"`
+	SlabDeltaMiB                       float64  `json:"slab_delta_mib"`
+	FirecrackerRSSMiBPerSandbox        float64  `json:"firecracker_rss_mib_per_sandbox"`
+	FirecrackerPSSMiBPerSandbox        float64  `json:"firecracker_pss_mib_per_sandbox"`
+	FirecrackerPrivateDirtyMiBPerSbx   float64  `json:"firecracker_private_dirty_mib_per_sandbox"`
+	FastletRSSMiB                      float64  `json:"fastlet_rss_mib"`
+	EgressRSSMiB                       float64  `json:"egress_rss_mib"`
+	OverlayBDUblkdRSSMiB               float64  `json:"overlaybd_ublkd_rss_mib"`
+	FastletProxyRSSMiB                 float64  `json:"fastlet_proxy_rss_mib"`
 }
 
 // LoadHostMemoryProfile reads a host-memory-profile.json file from disk.
@@ -350,7 +350,7 @@ func (st densityStepData) hostMemoryLabel(unit string) string {
 
 func (st densityStepData) withHostMemorySnapshot(snap *HostMemorySnapshot) densityStepData {
 	st.MemoryDeltaCoveredSandboxes = nil
-	st.DeltaMemAvailableMiBPerSbx = &snap.HostMemAvailableDeltaMiBPerSandbox
+	st.DeltaMemAvailableMiBPerSbx = snap.HostMemAvailableDeltaMiBPerSandbox
 	st.FCPssMiBPerSbx = snap.FirecrackerPSSMiBPerSandbox
 	return st
 }
@@ -709,11 +709,11 @@ func renderSummarySection(secNum int, rep *report.Report, hostMem *HostMemoryPro
 	}
 
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
-		pk := hostMem.PeakSnapshot
+		peak := densityStepData{}.withHostMemorySnapshot(hostMem.PeakSnapshot)
 		rows = append(rows, summaryRow{
 			Metric:  "Per-Sandbox Memory Footprint",
-			Value:   fmt.Sprintf("%.2f MiB/sbx", pk.HostMemAvailableDeltaMiBPerSandbox),
-			Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerCount),
+			Value:   peak.hostMemoryLabel(" MiB/sbx"),
+			Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", peak.FCPssMiBPerSbx, peak.LiveSandboxes),
 		})
 	} else if dr, ok := rep.Suites["density-ramp"]; ok {
 		if peak := peakDensityStep(extractDensitySteps(dr.Extra)); peak != nil {
@@ -1485,9 +1485,10 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	}
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
 		pk := hostMem.PeakSnapshot
+		peak := densityStepData{}.withHostMemorySnapshot(pk)
 		extraTable.WriteString("<table class=\"booktabs\"><thead><tr><th>Target Node</th><th class=\"num\">Peak VMs</th><th class=\"num\">Host ΔMemAvail (MiB/sbx)</th><th class=\"num\">Firecracker PSS (MiB/sbx)</th><th class=\"num\">Firecracker RSS (MiB/sbx)</th></tr></thead><tbody>")
-		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
-			html.EscapeString(hostMem.TargetNode), pk.FirecrackerCount, pk.HostMemAvailableDeltaMiBPerSandbox, pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerRSSMiBPerSandbox))
+		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%s</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
+			html.EscapeString(hostMem.TargetNode), pk.FirecrackerCount, peak.hostMemoryLabel(""), pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerRSSMiBPerSandbox))
 		extraTable.WriteString("</tbody></table>")
 	}
 
