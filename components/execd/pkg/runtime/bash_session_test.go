@@ -20,6 +20,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -191,6 +192,16 @@ func TestParseExportLine_BashAndShFormats(t *testing.T) {
 		{name: "sh lone quote dash style", line: `export FOO=''"'"`, wantName: "FOO", wantValue: "'", wantOK: true},
 		{name: "empty", line: `export FOO=""`, wantName: "FOO", wantValue: "", wantOK: true},
 		{name: "lone quote", line: `export FOO='`, wantName: "FOO", wantValue: "'", wantOK: true},
+		// bash writes values holding control characters in ANSI-C quoting.
+		{name: "bash ansi-c newline", line: `declare -x FOO=$'line1\nline2'`, wantName: "FOO", wantValue: "line1\nline2", wantOK: true},
+		{name: "bash ansi-c escapes", line: `declare -x FOO=$'a\tb\rc\001d\\e\'f\E'`, wantName: "FOO", wantValue: "a\tb\rc\x01d\\e'f\x1b", wantOK: true},
+		{name: "bash ansi-c trailing newline", line: `declare -x FOO=$'end\n'`, wantName: "FOO", wantValue: "end\n", wantOK: true},
+		{name: "bash ansi-c octal and raw utf-8", line: `declare -x FOO=$'\377\0010\101é'`, wantName: "FOO", wantValue: "\xff\x010Aé", wantOK: true},
+		{name: "bash ansi-c unknown escape kept", line: `declare -x FOO=$'\q'`, wantName: "FOO", wantValue: `\q`, wantOK: true},
+		{name: "bash ansi-c unterminated", line: `declare -x FOO=$'abc`, wantName: "FOO", wantValue: "$'abc", wantOK: true},
+		{name: "dollar outside ansi-c", line: `export FOO='$'"'"'x'`, wantName: "FOO", wantValue: "$'x", wantOK: true},
+		// bash 3.2 prints bytes that are not UTF-8 raw inside double quotes.
+		{name: "bash 3.2 invalid utf-8", line: "declare -x FOO=\"\xff\xfe\\\\\"", wantName: "FOO", wantValue: "\xff\xfe\\", wantOK: true},
 	}
 
 	for _, tt := range tests {
@@ -267,6 +278,49 @@ func TestParseExportLine_DashFormatRoundTrip(t *testing.T) {
 			require.Equal(t, v, got, "line %q", line)
 		})
 	}
+}
+
+// dash and BusyBox ash print a value holding a newline verbatim, so its
+// record spans several export -p lines; bash 3.2 does the same inside double
+// quotes.
+func TestParseExportDump_MultilineValues(t *testing.T) {
+	values := []string{
+		"line1\nline2",
+		"end\n",
+		"\n",
+		"\n\nmiddle\n\n",
+		"a\r\nb",
+		"it's\n'quoted'\n",
+		"x'\nexport INJECTED=1\n'",
+		"x\ndeclare -x INJECTED=1",
+	}
+	for _, v := range values {
+		t.Run(fmt.Sprintf("%q", v), func(t *testing.T) {
+			for _, record := range []string{
+				"export FOO=" + dashExportEscape(v),
+				`declare -x FOO="` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(v) + `"`,
+			} {
+				dump := "export BEFORE='b'\n" + record + "\nexport AFTER='a'"
+				env := parseExportDump(strings.Split(dump, "\n"))
+				require.Equal(t, map[string]string{"BEFORE": "b", "FOO": v, "AFTER": "a"}, env, "dump %q", dump)
+			}
+		})
+	}
+
+	// A quote that never closes is not a shell's output; read the lines one
+	// by one as before rather than swallowing the rest of the dump.
+	env := parseExportDump([]string{"export A='a", "b'", "export FOO='open", "export BAR=bar", "export BAZ=baz"})
+	require.Equal(t, map[string]string{"A": "a\nb", "FOO": "'open", "BAR": "bar", "BAZ": "baz"}, env)
+
+	// bash 3.2 prints other attributes too, e.g. readonly as declare -rx. Such a
+	// record is not restored, but its lines must not be read as other records.
+	env = parseExportDump([]string{"export BEFORE='b'", `declare -rx RO="x`, `export INJECTED=1\"y"`, `declare -x AFTER="a"`})
+	require.Equal(t, map[string]string{"BEFORE": "b", "AFTER": "a"}, env)
+
+	// A line that is not a record (a background job's output) stands alone,
+	// even with an unbalanced quote.
+	env = parseExportDump([]string{"export A='a'", "it's a log line", "export B='b'", "export C='multi", "line'"})
+	require.Equal(t, map[string]string{"A": "a", "B": "b", "C": "multi\nline"}, env)
 }
 
 // shellEscape → parseExportLine must round-trip so env persistence survives
@@ -1096,6 +1150,308 @@ func TestBashSession_EnvValueWithCRPersists(t *testing.T) {
 		},
 	}))
 	require.Equal(t, []string{"a\r", "b"}, got, "CR inside the persisted env value was lost")
+}
+
+// On the sh fallback (dash, BusyBox ash) a multi-line value spans several
+// export -p lines; it must still reach the next run byte-exact, even when one
+// of its lines looks like a line the wrapper prints, and the variables after
+// it in the dump must survive too.
+func TestBashSession_MultilineEnvValuePersistsOnShFallback(t *testing.T) {
+	useShOnlyPath(t)
+
+	values := []string{
+		"-----BEGIN KEY-----\nAAAA\n-----END KEY-----\nexport INJECTED=1\n",
+		"x\n__ENV_DUMP_END__\ny",
+		"x\n__PWD__:/etc\ny",
+		"x\n__EXIT_CODE__:7\ny",
+		"x__ENV_DUMP_START__\ny",
+	}
+	for _, value := range values {
+		t.Run(fmt.Sprintf("%q", value), func(t *testing.T) {
+			session := newBashSession("", nil)
+			t.Cleanup(func() { _ = session.close() })
+			require.NoError(t, session.start())
+
+			var stdout strings.Builder
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    fmt.Sprintf(`ML_VALUE=%s; export ML_VALUE; export ZZ_AFTER=kept`, shellEscape(value)),
+				Timeout: 5 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(fragment string) { stdout.WriteString(fragment) },
+				},
+			}))
+			require.Empty(t, stdout.String(), "env dump leaked into stdout")
+
+			var got strings.Builder
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    `printf '%s|%s|%s' "$ML_VALUE" "${ZZ_AFTER-unset}" "${INJECTED-unset}"`,
+				Timeout: 5 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+				},
+			}))
+			require.Equal(t, value+"|kept|unset", got.String())
+		})
+	}
+}
+
+// forEachSessionShell runs fn on the bash path and on the sh fallback.
+func forEachSessionShell(t *testing.T, fn func(t *testing.T)) {
+	t.Run("bash", func(t *testing.T) {
+		requireBash(t)
+		fn(t)
+	})
+	t.Run("sh", func(t *testing.T) {
+		useShOnlyPath(t)
+		fn(t)
+	})
+}
+
+// User output is passed through byte-exact even when it holds text that looks
+// like the wrapper's protocol lines; only this run's markers are protocol.
+func TestBashSession_MarkerLikeOutputIsForwarded(t *testing.T) {
+	forEachSessionShell(t, func(t *testing.T) {
+		dir := t.TempDir()
+		session := newBashSession(dir, nil)
+		t.Cleanup(func() { _ = session.close() })
+		require.NoError(t, session.start())
+
+		const output = "__PWD__:/etc\n__EXIT_CODE__:7\nx__ENV_DUMP_START__\nexport INJECTED=1\n__ENV_DUMP_END__\n__ENV_DUMP_START__\n"
+		var (
+			stdout   strings.Builder
+			complete bool
+		)
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    fmt.Sprintf(`printf '%%s' %s`, shellEscape(output)),
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout:   func(fragment string) { stdout.WriteString(fragment) },
+				OnExecuteError:    func(err *execute.ErrorOutput) { t.Errorf("unexpected error %+v", err) },
+				OnExecuteComplete: func(time.Duration) { complete = true },
+			},
+		}))
+		require.Equal(t, output, stdout.String())
+		require.True(t, complete)
+
+		var got strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    `printf '%s|%s' "$(pwd)" "${INJECTED-unset}"`,
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+			},
+		}))
+		wantDir, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		gotDir, _, _ := strings.Cut(got.String(), "|")
+		gotDir, err = filepath.EvalSymlinks(gotDir)
+		require.NoError(t, err)
+		require.Equal(t, wantDir, gotDir)
+		require.True(t, strings.HasSuffix(got.String(), "|unset"), "got %q", got.String())
+	})
+}
+
+// A working directory whose name holds a newline or CR is printed over
+// several lines; the next run must still start in it.
+func TestBashSession_CwdWithNewlinePersists(t *testing.T) {
+	forEachSessionShell(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "a\nb\rc")
+		require.NoError(t, os.Mkdir(dir, 0o755))
+		session := newBashSession("", nil)
+		t.Cleanup(func() { _ = session.close() })
+		require.NoError(t, session.start())
+
+		var stdout strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    "cd " + shellEscape(dir),
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(fragment string) { stdout.WriteString(fragment) },
+			},
+		}))
+		require.Empty(t, stdout.String())
+
+		var got strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    `printf '%s' "$(pwd)"`,
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+			},
+		}))
+		want, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		gotDir, err := filepath.EvalSymlinks(got.String())
+		require.NoError(t, err, "pwd %q", got.String())
+		require.Equal(t, want, gotDir)
+	})
+}
+
+// randomEnvValue builds a value from protocol marker text, export -p record
+// prefixes, quoting characters, line endings and other control bytes. \001
+// and \177 are left out: bash 3.2 (macOS /bin/sh) prints an extra \001 before
+// them inside double quotes, which parseExportLine does not undo.
+func randomEnvValue(r *rand.Rand) string {
+	pieces := []string{
+		"__ENV_DUMP_START__", "__ENV_DUMP_END__", "__PWD__:", "__EXIT_CODE__:", "/etc", "7",
+		"export ", "declare -x ", "declare -rx ", "INJ_X=1", "=",
+		"'", `"`, `'"'"'`, `'\''`, "$'", "$", "\\", "`", "(", " ", "x", "é",
+		"\n", "\n", "\r", "\r\n", "\t", "\x02", "\x1b", "\x1f", "\xff",
+	}
+	var b strings.Builder
+	for range r.IntN(12) {
+		b.WriteString(pieces[r.IntN(len(pieces))])
+	}
+	return b.String()
+}
+
+// Random values that mix marker text with newlines, quotes and control bytes
+// must survive a run on both the bash path and the sh fallback: each reaches
+// the next run byte-exact and no variable is lost or invented.
+func TestBashSession_RandomEnvValuesRoundTrip(t *testing.T) {
+	forEachSessionShell(t, func(t *testing.T) {
+		seed := uint64(time.Now().UnixNano())
+		r := rand.New(rand.NewPCG(seed, 0))
+		t.Logf("seed %d", seed)
+
+		session := newBashSession("", nil)
+		t.Cleanup(func() { _ = session.close() })
+		require.NoError(t, session.start())
+
+		const vars = 20
+		want := map[string]string{}
+		for round := range 10 {
+			var code, read strings.Builder
+			names := make([]string, 0, vars)
+			for i := range vars {
+				name := fmt.Sprintf("RT_%d_%d", round, i)
+				value := randomEnvValue(r)
+				want[name] = value
+				names = append(names, name)
+				fmt.Fprintf(&code, "%s=%s; export %s\n", name, shellEscape(value), name)
+				fmt.Fprintf(&read, `printf '%%s\0' "$%s"; `, name)
+			}
+			var stdout strings.Builder
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    code.String(),
+				Timeout: 10 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(fragment string) { stdout.WriteString(fragment) },
+				},
+			}))
+			require.Empty(t, stdout.String(), "seed %d: env dump leaked into stdout", seed)
+
+			session.mu.Lock()
+			env := copyEnvMap(session.env)
+			session.mu.Unlock()
+			for name, value := range want {
+				require.Contains(t, env, name, "seed %d: %s lost", seed, name)
+				require.Equal(t, value, env[name], "seed %d: %s changed", seed, name)
+			}
+			for name := range env {
+				require.False(t, strings.HasPrefix(name, "INJ_"), "seed %d: invented variable %s", seed, name)
+			}
+
+			var got strings.Builder
+			require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+				Code:    read.String(),
+				Timeout: 10 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+				},
+			}))
+			gotValues := strings.Split(strings.TrimSuffix(got.String(), "\x00"), "\x00")
+			require.Len(t, gotValues, len(names), "seed %d", seed)
+			for i, name := range names {
+				require.Equal(t, want[name], gotValues[i], "seed %d: %s read back wrong", seed, name)
+			}
+		}
+	})
+}
+
+// bash's export -p prints values with control characters as $'...'; they
+// must reach the next run byte-exact (multi-line PEM keys, JSON, CRLF text).
+func TestBashSession_EnvValueWithControlCharsPersists(t *testing.T) {
+	requireBash(t)
+
+	session := newBashSession("", nil)
+	t.Cleanup(func() { _ = session.close() })
+	require.NoError(t, session.start())
+
+	values := map[string]string{
+		"ML_VALUE":    "-----BEGIN KEY-----\nAAAA\n-----END KEY-----",
+		"TAB_VALUE":   "x\ty",
+		"CRLF_VALUE":  "a\r\nb",
+		"TRAIL_VALUE": "end\n",
+		"CTL_VALUE":   "\x02z\x1b[0m",
+		"MIXED_VALUE": "it's \"q\" $HOME \\n é\n",
+	}
+	for name, value := range values {
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    fmt.Sprintf(`export %s="$(printf '%%s_' %s)"; %s="${%s%%_}"`, name, shellEscape(value), name, name),
+			Timeout: 5 * time.Second,
+		}))
+	}
+	for name, want := range values {
+		var got strings.Builder
+		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
+			Code:    fmt.Sprintf(`printf '%%s' "$%s"`, name),
+			Timeout: 5 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(fragment string) { got.WriteString(fragment) },
+			},
+		}))
+		require.Equal(t, want, got.String(), "%s changed between session runs", name)
+	}
+}
+
+// The markers are found wherever other output puts them on a line: bytes a
+// background job writes next to them reach the user, and the dump, the pwd and
+// the exit code are still read.
+func TestRunOutput_SplitsProtocolFromOutput(t *testing.T) {
+	m := newRunMarkers()
+	start, end := m.envStart+"\n", m.envEnd+"\n"
+	const dump = "export A='1'\nexport B='x\n__ENV_DUMP_END__\n__PWD__:/etc\ny'\n"
+	wantEnv := []string{"export A='1'", "export B='x", "__ENV_DUMP_END__", "__PWD__:/etc", "y'"}
+	trailer := func(pwd, code string) string { return m.pwd + pwd + m.exitCode + code + "\n" }
+
+	tests := []struct {
+		name    string
+		stream  string
+		wantOut string
+		wantPwd string
+	}{
+		{name: "plain", stream: "hi\n" + start + dump + end + trailer("/w", "3"), wantOut: "hi\n", wantPwd: "/w"},
+		{name: "output without trailing newline", stream: "hi" + start + dump + end + trailer("/w", "3"), wantOut: "hi", wantPwd: "/w"},
+		{name: "partial line before the end marker", stream: start + dump + "." + end + trailer("/w", "3"), wantOut: ".", wantPwd: "/w"},
+		{name: "progress output before the end marker", stream: start + dump + "50%\r" + end + trailer("/w", "3"), wantOut: "50%\r", wantPwd: "/w"},
+		{name: "line before the pwd", stream: start + dump + end + "bg\n" + trailer("/w", "3"), wantOut: "bg\n", wantPwd: "/w"},
+		{name: "partial line before the pwd", stream: start + dump + end + "." + trailer("/w", "3"), wantOut: ".", wantPwd: "/w"},
+		{name: "pwd with newline and CR", stream: start + dump + end + trailer("/a\nb\rc", "3"), wantPwd: "/a\nb\rc"},
+		{name: "output after the exit code", stream: start + dump + end + trailer("/w", "3") + "late\n", wantOut: "late\n", wantPwd: "/w"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out strings.Builder
+			o := &runOutput{markers: m, emit: func(fragment string) { out.WriteString(fragment) }}
+			require.NoError(t, scanLineFragments(strings.NewReader(tt.stream), func(fragment string, _ bool) {
+				o.handleFragment(fragment)
+			}))
+			require.Equal(t, tt.wantOut, out.String())
+			require.Equal(t, wantEnv, o.envLines)
+			require.Equal(t, tt.wantPwd, o.pwd)
+			require.NotNil(t, o.exitCode)
+			require.Equal(t, 3, *o.exitCode)
+		})
+	}
+
+	// A dump cut short is not complete, so run() keeps the previous env.
+	o := &runOutput{markers: m, emit: func(string) {}}
+	require.NoError(t, scanLineFragments(strings.NewReader(start+dump), func(fragment string, _ bool) {
+		o.handleFragment(fragment)
+	}))
+	require.Equal(t, phaseEnvDump, o.phase)
+	require.Nil(t, o.exitCode)
 }
 
 func TestNewBashSessionEnvOverlaysFileAndKeepsBlacklist(t *testing.T) {
