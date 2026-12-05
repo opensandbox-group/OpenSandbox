@@ -333,7 +333,7 @@ test("Sandbox.connect detects template-backed sandboxes from the endpoint origin
   });
 });
 
-test("Sandbox.connect keeps the sidecar egress for non-template sandboxes", async () => {
+test("Sandbox.connect keeps lazy sidecar egress for non-template sandboxes", async () => {
   const { adapterFactory, calls } = createTemplateFactory();
   const connectionConfig = new ConnectionConfig({ domain: "http://127.0.0.1:8080" });
   connectionConfig.withTransportIfMissing = () => connectionConfig;
@@ -346,9 +346,15 @@ test("Sandbox.connect keeps the sidecar egress for non-template sandboxes", asyn
   });
 
   assert.equal(sandbox.origin, SandboxOrigin.UNKNOWN);
+  assert.equal(
+    calls.some(([method]) => method === "createEgressStack"),
+    false,
+    "sidecar egress stack must stay deferred until first policy call",
+  );
+  await sandbox.getEgressPolicy();
   assert.ok(
     calls.some(([method]) => method === "createEgressStack"),
-    "expected the sidecar egress stack to be created",
+    "expected the sidecar egress stack to be created on first policy call",
   );
 });
 

@@ -23,6 +23,7 @@ import pytest
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
+    SandboxInternalException,
     SandboxReadyTimeoutException,
 )
 from opensandbox.models.diagnostics import DiagnosticContent
@@ -268,11 +269,16 @@ def test_sync_get_diagnostics_uses_injected_diagnostics_service() -> None:
     ]
 
 
-def test_sync_create_resolves_egress_endpoint_and_builds_service(
+def test_sync_create_defers_egress_endpoint_until_first_policy_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
     egress_service = _EgressServiceStub()
     factory_calls: list[SandboxEndpoint] = []
+    lock = threading.Lock()
+    egress_attempts = 0
 
     class _CreateResponse:
         id = "sync-created"
@@ -285,7 +291,13 @@ def test_sync_create_resolves_egress_endpoint_and_builds_service(
             return _CreateResponse()
 
         def get_sandbox_endpoint(self, sandbox_id, port: int, use_server_proxy: bool = False) -> SandboxEndpoint:
-            self.endpoint_calls.append((sandbox_id, port, use_server_proxy))
+            nonlocal egress_attempts
+            with lock:
+                self.endpoint_calls.append((sandbox_id, port, use_server_proxy))
+                if port == DEFAULT_EGRESS_PORT:
+                    egress_attempts += 1
+                    if egress_attempts == 1:
+                        raise RuntimeError("transient sidecar lookup failure")
             return SandboxEndpoint(endpoint=f"sync-egress:{port}", headers={"X-Port": str(port)})
 
         def kill_sandbox(self, _sandbox_id: str) -> None:
@@ -323,7 +335,7 @@ def test_sync_create_resolves_egress_endpoint_and_builds_service(
     sandbox_service = _SandboxServiceCreateStub()
     monkeypatch.setattr("opensandbox.sync.sandbox.AdapterFactorySync", _FactoryStub)
 
-    SandboxSync.create(
+    sbx = SandboxSync.create(
         "python:3.11",
         connection_config=ConnectionConfigSync(use_server_proxy=False),
         health_check=lambda _sbx: True,
@@ -331,15 +343,130 @@ def test_sync_create_resolves_egress_endpoint_and_builds_service(
 
     assert sandbox_service.endpoint_calls == [
         ("sync-created", DEFAULT_EXECD_PORT, False),
+    ]
+    assert factory_calls == []
+
+    with pytest.raises(SandboxInternalException):
+        sbx.get_egress_policy()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: sbx.get_egress_policy(), range(8)))
+    assert len(results) == 8
+
+    assert sandbox_service.endpoint_calls == [
+        ("sync-created", DEFAULT_EXECD_PORT, False),
+        ("sync-created", DEFAULT_EGRESS_PORT, False),
         ("sync-created", DEFAULT_EGRESS_PORT, False),
     ]
-    assert len(factory_calls) == 1
     assert factory_calls == [
         SandboxEndpoint(
             endpoint=f"sync-egress:{DEFAULT_EGRESS_PORT}",
             headers={"X-Port": str(DEFAULT_EGRESS_PORT)},
         )
     ]
+    sbx.close()
+
+
+def test_sync_lazy_egress_vault_and_delete_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    class _VaultSyncStub(_EgressServiceStub):
+        def delete_rules(self, targets: list[str]) -> None:
+            calls.append(f"delete_rules:{','.join(targets)}")
+
+        def create(self, *, credentials, bindings):
+            del credentials, bindings
+            calls.append("create")
+            return _Noop()
+
+        def get(self):
+            calls.append("get")
+            return _Noop()
+
+        def patch(self, *, expected_revision=None, credentials=None, bindings=None):
+            del expected_revision, credentials, bindings
+            calls.append("patch")
+            return _Noop()
+
+        def delete(self) -> None:
+            calls.append("delete")
+
+        def list_credentials(self):
+            calls.append("list_credentials")
+            return []
+
+        def get_credential(self, name: str):
+            calls.append(f"get_credential:{name}")
+            return _Noop()
+
+        def list_bindings(self):
+            calls.append("list_bindings")
+            return []
+
+        def get_binding(self, name: str):
+            calls.append(f"get_binding:{name}")
+            return _Noop()
+
+    class _SandboxServiceStub:
+        def get_sandbox_endpoint(
+            self, _sandbox_id, port: int, _use_server_proxy: bool = False
+        ) -> SandboxEndpoint:
+            return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
+
+    class _FactoryStub:
+        def __init__(self, _connection_config: ConnectionConfigSync) -> None:
+            pass
+
+        def create_sandbox_service(self):
+            return _SandboxServiceStub()
+
+        def create_filesystem_service(self, _endpoint):
+            return _Noop()
+
+        def create_command_service(self, _endpoint):
+            return _Noop()
+
+        def create_health_service(self, _endpoint):
+            return _Noop()
+
+        def create_metrics_service(self, _endpoint):
+            return _Noop()
+
+        def create_egress_service(self, _endpoint):
+            return _VaultSyncStub()
+
+        def create_diagnostics_service(self):
+            return _DiagnosticsServiceStub()
+
+        def create_isolated_session_service(self, endpoint):
+            return _Noop()
+
+    monkeypatch.setattr("opensandbox.sync.sandbox.AdapterFactorySync", _FactoryStub)
+    sbx = SandboxSync.connect("sbx-sync-vault", skip_health_check=True)
+    sbx.patch_egress_rules([NetworkRule(action="allow", target="pypi.org")])
+    sbx.delete_egress_rules(["pypi.org"])
+    sbx.credential_vault.create(credentials=[], bindings=[])
+    sbx.credential_vault.get()
+    sbx.credential_vault.patch(expected_revision=1)
+    sbx.credential_vault.list_credentials()
+    sbx.credential_vault.get_credential("c1")
+    sbx.credential_vault.list_bindings()
+    sbx.credential_vault.get_binding("b1")
+    sbx.credential_vault.delete()
+    assert calls == [
+        "delete_rules:pypi.org",
+        "create",
+        "get",
+        "patch",
+        "list_credentials",
+        "get_credential:c1",
+        "list_bindings",
+        "get_binding:b1",
+        "delete",
+    ]
+    sbx.close()
 
 
 def test_sync_create_passes_new_signature_keywords_even_when_unused(

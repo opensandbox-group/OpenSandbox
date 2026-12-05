@@ -58,7 +58,7 @@ for (const result of [true, false, new Error("late custom failure")]) {
   });
 }
 
-test("connect/resume retry only unresolved endpoint and keep fresh headers", async () => {
+test("connect/resume retry only unresolved execd endpoint and keep fresh headers", async () => {
   for (const resume of [false, true]) {
     const calls = [];
     let failures = 2;
@@ -68,19 +68,29 @@ test("connect/resume retry only unresolved endpoint and keep fresh headers", asy
       return { endpoint: "localhost:44772", headers: { token: "new" } };
     });
     const sb = await (resume ? Sandbox.resume(opts) : Sandbox.connect(opts));
-    assert.equal(calls.length, 4);
-    assert.equal(calls.filter(port => port !== 44772).length, 1);
+    assert.deepEqual(calls, [44772, 44772, 44772]);
     await sb.close();
   }
 });
 
-test("connect retries a transient egress endpoint failure within the budget", async () => {
+test("connect succeeds when egress endpoint is down and lazy policy lookup retries after failure", async () => {
   let egressCalls = 0;
   const opts = options(async (_, port) => {
-    if (port === 18080 && ++egressCalls === 1) throw unavailable();
-    return { endpoint: "localhost:44772", headers: { token: "new" } };
+    if (port === 18080 && ++egressCalls === 1) throw unavailable("EGRESS_DOWN", 503);
+    return { endpoint: `localhost:${port}`, headers: { token: "new" } };
+  });
+  opts.adapterFactory.createEgressStack = () => ({
+    egress: {
+      getPolicy: async () => ({ defaultAction: "deny", egress: [] }),
+      patchRules: async () => {},
+      deleteRules: async () => {},
+    },
   });
   const sb = await Sandbox.connect(opts);
+  assert.equal(egressCalls, 0);
+  await assert.rejects(() => sb.getEgressPolicy(), (e) => e.statusCode === 503);
+  assert.equal(egressCalls, 1);
+  assert.deepEqual(await sb.getEgressPolicy(), { defaultAction: "deny", egress: [] });
   assert.equal(egressCalls, 2);
   await sb.close();
 });

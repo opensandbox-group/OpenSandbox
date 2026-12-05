@@ -356,27 +356,23 @@ function toImageSpec(
 }
 
 /**
- * Resolve the egress stack for a sandbox.
+ * Build the egress and Credential Vault facades for a sandbox.
  *
  * Template-backed sandboxes (origin `template`) have no sandbox-side egress
  * sidecar: policy operations go through the lifecycle control plane, and the
- * egress sidecar endpoint is never resolved. For any other origin the
- * sandbox-side egress sidecar endpoint is resolved and used; when a
- * `ReadinessBudget` is supplied (connect/resume), the lookup shares the execd
- * endpoint's budget so transient failures are retried within the remaining
- * `readyTimeoutSeconds`.
+ * egress sidecar endpoint is never resolved. For any other origin, sidecar
+ * endpoint resolution (`DEFAULT_EGRESS_PORT`) and stack construction are
+ * deferred until the first egress policy or Credential Vault call, coalescing
+ * concurrent callers onto a single in-flight lookup.
  */
-async function resolveEgressStack(
+function createEgressServices(
   adapterFactory: AdapterFactory,
   sandboxes: Sandboxes,
   connectionConfig: ConnectionConfig,
   lifecycleBaseUrl: string,
   sandboxId: SandboxId,
   endpointOrigin: string | undefined,
-  budget?: ReadinessBudget,
-  interval?: number,
-  signal?: AbortSignal,
-): Promise<{ egress: Egress; credentialVault?: CredentialVault; origin: SandboxOrigin }> {
+): { egress: Egress; credentialVault: CredentialVault; origin: SandboxOrigin } {
   if (endpointOrigin === SandboxOrigin.TEMPLATE) {
     const stack = adapterFactory.createNetworkPolicyStack?.({
       connectionConfig,
@@ -396,23 +392,80 @@ async function resolveEgressStack(
       origin: SandboxOrigin.TEMPLATE,
     };
   }
-  const fetchEgressEndpoint = (fetchSignal?: AbortSignal) => sandboxes.getSandboxEndpoint(
-    sandboxId,
-    DEFAULT_EGRESS_PORT,
-    connectionConfig.useServerProxy,
-    fetchSignal,
-  );
-  const egressEndpoint = budget && interval !== undefined
-    ? await budget.endpoint(fetchEgressEndpoint, interval)
-    : await fetchEgressEndpoint(signal);
-  const stack = adapterFactory.createEgressStack({
-    connectionConfig,
-    egressBaseUrl: `${connectionConfig.protocol}://${egressEndpoint.endpoint}`,
-    endpointHeaders: egressEndpoint.headers,
-  });
+
+  let resolved: { egress: Egress; credentialVault: CredentialVault } | undefined;
+  let inflight: Promise<{ egress: Egress; credentialVault: CredentialVault }> | undefined;
+
+  const ensureStack = (): Promise<{ egress: Egress; credentialVault: CredentialVault }> => {
+    if (resolved) {
+      return Promise.resolve(resolved);
+    }
+    inflight ??= (async () => {
+      const egressEndpoint = await sandboxes.getSandboxEndpoint(
+        sandboxId,
+        DEFAULT_EGRESS_PORT,
+        connectionConfig.useServerProxy,
+      );
+      const stack = adapterFactory.createEgressStack({
+        connectionConfig,
+        egressBaseUrl: `${connectionConfig.protocol}://${egressEndpoint.endpoint}`,
+        endpointHeaders: egressEndpoint.headers,
+      });
+      const credentialVault =
+        stack.credentialVault ??
+        (isCredentialVault(stack.egress)
+          ? stack.egress
+          : unavailableCredentialVault());
+      resolved = { egress: stack.egress, credentialVault };
+      return resolved;
+    })().finally(() => {
+      inflight = undefined;
+    });
+    return inflight;
+  };
+
+  const egress: Egress = {
+    async getPolicy() {
+      return await (await ensureStack()).egress.getPolicy();
+    },
+    async patchRules(rules) {
+      await (await ensureStack()).egress.patchRules(rules);
+    },
+    async deleteRules(targets) {
+      await (await ensureStack()).egress.deleteRules(targets);
+    },
+  };
+
+  const credentialVault: CredentialVault = {
+    async create(request) {
+      return await (await ensureStack()).credentialVault.create(request);
+    },
+    async get() {
+      return await (await ensureStack()).credentialVault.get();
+    },
+    async patch(request) {
+      return await (await ensureStack()).credentialVault.patch(request);
+    },
+    async delete() {
+      await (await ensureStack()).credentialVault.delete();
+    },
+    async listCredentials() {
+      return await (await ensureStack()).credentialVault.listCredentials();
+    },
+    async getCredential(name) {
+      return await (await ensureStack()).credentialVault.getCredential(name);
+    },
+    async listBindings() {
+      return await (await ensureStack()).credentialVault.listBindings();
+    },
+    async getBinding(name) {
+      return await (await ensureStack()).credentialVault.getBinding(name);
+    },
+  };
+
   return {
-    egress: stack.egress,
-    credentialVault: stack.credentialVault,
+    egress,
+    credentialVault,
     origin: SandboxOrigin.UNKNOWN,
   };
 }
@@ -666,17 +719,15 @@ export class Sandbox {
       // The server is authoritative about the runtime backing: for fsb
       // template-backed sandboxes (including snapshot restores of a template)
       // it reports origin `template` and there is no sidecar endpoint, so the
-      // egress stack is routed through the lifecycle control plane.
-      const egressStack = await resolveEgressStack(
+      // egress stack is routed through the lifecycle control plane. Sidecar
+      // sandboxes resolve port 18080 lazily on the first policy or vault call.
+      const egressStack = createEgressServices(
         adapterFactory,
         sandboxes,
         connectionConfig,
         lifecycleBaseUrl,
         sandboxId,
         endpoint.origin,
-        undefined,
-        undefined,
-        opts.signal,
       );
 
       const execdStack =
@@ -851,16 +902,13 @@ export class Sandbox {
 
       // Template-backed sandboxes have no sandbox-side egress sidecar:
       // policy operations go through the lifecycle control plane.
-      const egressStack = await resolveEgressStack(
+      const egressStack = createEgressServices(
         adapterFactory,
         sandboxes,
         connectionConfig,
         lifecycleBaseUrl,
         sandboxId,
         SandboxOrigin.TEMPLATE,
-        undefined,
-        undefined,
-        opts.signal,
       );
 
       const execdStack =
@@ -987,20 +1035,15 @@ export class Sandbox {
       // The server is authoritative about the runtime backing: template-backed
       // sandboxes (origin `template`) have no sandbox-side egress sidecar, so
       // policy operations go through the lifecycle control plane and the
-      // egress sidecar endpoint is never resolved.
-      const egressStack = await resolveEgressStack(
+      // egress sidecar endpoint is never resolved. Sidecar sandboxes defer
+      // resolving port 18080 until the first policy or Credential Vault call.
+      const egressStack = createEgressServices(
         adapterFactory,
         sandboxes,
         connectionConfig,
         lifecycleBaseUrl,
         opts.sandboxId,
         endpoint.origin,
-        // Same readiness budget as the execd lookup: transient 404
-        // POD_IP_NOT_AVAILABLE is retried and slow lookups stay bounded by
-        // the remaining readyTimeoutSeconds.
-        budget,
-        interval,
-        opts.signal,
       );
 
       const execdStack =

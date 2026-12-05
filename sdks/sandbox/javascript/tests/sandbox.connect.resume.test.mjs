@@ -100,14 +100,25 @@ test("Sandbox.connect wires execd and egress stacks and getEndpointUrl uses prot
       .map((entry) => entry.args.slice(0, 2)),
     [
       ["sbx-1", DEFAULT_EXECD_PORT],
-      ["sbx-1", DEFAULT_EGRESS_PORT],
       ["sbx-1", 8080],
     ],
   );
-  assert.equal(calls[2].method, "createEgressStack");
-  assert.equal(calls[3].method, "createExecdStack");
-  assert.equal(calls[3].args[0].execdBaseUrl, `https://sandbox.internal:${DEFAULT_EXECD_PORT}`);
-  assert.deepEqual(calls[3].args[0].endpointHeaders, { "x-port": String(DEFAULT_EXECD_PORT) });
+  assert.equal(calls[1].method, "createExecdStack");
+  assert.equal(calls[1].args[0].execdBaseUrl, `https://sandbox.internal:${DEFAULT_EXECD_PORT}`);
+  assert.deepEqual(calls[1].args[0].endpointHeaders, { "x-port": String(DEFAULT_EXECD_PORT) });
+
+  await sandbox.getEgressPolicy();
+  assert.deepEqual(
+    calls
+      .filter((entry) => entry.method === "getSandboxEndpoint")
+      .map((entry) => entry.args.slice(0, 2)),
+    [
+      ["sbx-1", DEFAULT_EXECD_PORT],
+      ["sbx-1", 8080],
+      ["sbx-1", DEFAULT_EGRESS_PORT],
+    ],
+  );
+  assert.equal(calls.at(-1).method, "createEgressStack");
 });
 
 test("Sandbox.resume refreshes endpoints through connect after resuming lifecycle", async () => {
@@ -134,7 +145,6 @@ test("Sandbox.resume refreshes endpoints through connect after resuming lifecycl
       .map((entry) => entry.args.slice(0, 2)),
     [
       ["sbx-2", DEFAULT_EXECD_PORT],
-      ["sbx-2", DEFAULT_EGRESS_PORT],
     ],
   );
 });

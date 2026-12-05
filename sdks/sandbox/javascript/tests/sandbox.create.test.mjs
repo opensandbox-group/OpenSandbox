@@ -434,7 +434,7 @@ for (const [name, createCall, missingField] of [
   });
 }
 
-test("Sandbox creates and reuses egress service during sandbox lifecycle", async () => {
+test("Sandbox defers egress endpoint lookup until first policy call and reuses stack", async () => {
   const { adapterFactory, endpointCalls, egressStackCalls } = createAdapterFactory();
 
   const sandbox = await Sandbox.create({
@@ -444,8 +444,14 @@ test("Sandbox creates and reuses egress service during sandbox lifecycle", async
     skipHealthCheck: true,
   });
 
-  await sandbox.getEgressPolicy();
-  await sandbox.patchEgressRules([{ action: "allow", target: "www.github.com" }]);
+  assert.deepEqual(endpointCalls, [DEFAULT_EXECD_PORT]);
+  assert.equal(egressStackCalls.length, 0);
+
+  await Promise.all([
+    sandbox.getEgressPolicy(),
+    sandbox.patchEgressRules([{ action: "allow", target: "www.github.com" }]),
+    sandbox.credentialVault.get(),
+  ]);
   const vaultState = await sandbox.credentialVault.get();
 
   assert.deepEqual(endpointCalls, [DEFAULT_EXECD_PORT, DEFAULT_EGRESS_PORT]);
