@@ -991,7 +991,7 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
-        obj.output.print_model(m, title="Sandbox Metrics")
+        obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()
 
@@ -1073,7 +1073,7 @@ def _render_stream_metric(obj: ClientContext, metric: SandboxMetrics) -> None:
         return
 
     if obj.output.fmt == "json":
-        click.echo(json.dumps(metric.model_dump(mode="json"), default=str))
+        click.echo(json.dumps(metric.model_dump(mode="json", exclude_none=True), default=str))
         return
 
-    obj.output.print_model(metric)
+    obj.output.print_dict(metric.model_dump(mode="json", exclude_none=True))

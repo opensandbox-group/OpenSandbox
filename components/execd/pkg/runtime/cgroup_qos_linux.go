@@ -37,6 +37,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/resources"
 )
 
 const (
@@ -215,6 +216,8 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 			return nil
 		}
 	}
+	resources.SetQoSCPUThrottlingBaseDir(baseDir)
+
 	if err := moveExistingBaseProcs(baseDir, systemDir, externalDir); err != nil {
 		msg := fmt.Sprintf("cannot move execd into %s: %v", systemDir, err)
 		log.Warn("qos.cgroup: %s (continuing without cgroup isolation)", msg)
@@ -231,17 +234,6 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	// Register the sandbox scope only after workloadDir exists so consumers
-	// (resources, OOM watcher, eBPF) never observe a dangling path.
-	cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{
-		Mount:       mount,
-		BaseRelPath: baseRel,
-		BaseDir:     baseDir,
-		SystemDir:   systemDir,
-		WorkloadDir: workloadDir,
-		ExternalDir: externalDir,
-	})
-
 	if slices.Contains(activeCtrls, "cpu") {
 		warnings = append(warnings, applyCPULimits(baseDir, systemDir, workloadDir, cc)...)
 	}
@@ -251,6 +243,15 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 	if slices.Contains(activeCtrls, "pids") {
 		warnings = append(warnings, applyPIDsLimits(baseDir, workloadDir, cc)...)
 	}
+	cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{
+		Mount:                      mount,
+		BaseRelPath:                baseRel,
+		BaseDir:                    baseDir,
+		SystemDir:                  systemDir,
+		WorkloadDir:                workloadDir,
+		ExternalDir:                externalDir,
+		WorkloadCPUQuotaConfigured: cc.WorkloadCPUMaxPercent > 0,
+	})
 
 	fd, fdErr := unix.Open(workloadDir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if fdErr != nil {
@@ -331,6 +332,7 @@ func (s *cgroupQoSState) reset() {
 	s.workloadProcsPath = ""
 	s.mu.Unlock()
 	cgroupfs.ResetSandboxV2Scope()
+	resources.SetQoSCPUThrottlingBaseDir("")
 }
 
 func (s *cgroupQoSState) setState(st LayerState) {
