@@ -63,7 +63,8 @@ class ServerState:
     killing: dict[str, int] = field(default_factory=dict)
     killed_at: dict[str, int] = field(default_factory=dict)
     _seq: int = 0
-    _active_ops: int = 0
+    _active_id_seqs: dict[str, dict[int, int]] = field(default_factory=dict)
+    _active_create_seqs: dict[int, int] = field(default_factory=dict)
 
     def _is_fenced_unlocked(self, sandbox_id: str, start_seq: int) -> bool:
         return (
@@ -72,17 +73,59 @@ class ServerState:
         )
 
     def _cleanup_fence_unlocked(self) -> None:
-        if self._active_ops == 0 and not self.killing:
-            self.killed_at.clear()
+        min_create_seq = (
+            min(self._active_create_seqs) if self._active_create_seqs else None
+        )
+        stale_ids = [
+            sid
+            for sid, killed_seq in self.killed_at.items()
+            if sid not in self.killing
+            and (min_create_seq is None or killed_seq <= min_create_seq)
+            and (
+                sid not in self._active_id_seqs
+                or killed_seq <= min(self._active_id_seqs[sid])
+            )
+        ]
+        for sid in stale_ids:
+            self.killed_at.pop(sid, None)
 
-    async def begin_op(self) -> int:
-        async with self.lock:
-            self._active_ops += 1
-            return self._seq
+    def _begin_id_op_unlocked(self, sandbox_id: str) -> int:
+        seq = self._seq
+        bucket = self._active_id_seqs.setdefault(sandbox_id, {})
+        bucket[seq] = bucket.get(seq, 0) + 1
+        return seq
 
-    async def finish_op(self) -> None:
+    def _finish_id_op_unlocked(self, sandbox_id: str, start_seq: int) -> None:
+        bucket = self._active_id_seqs.get(sandbox_id)
+        if bucket is not None:
+            remaining = bucket.get(start_seq, 0) - 1
+            if remaining > 0:
+                bucket[start_seq] = remaining
+            else:
+                bucket.pop(start_seq, None)
+            if not bucket:
+                self._active_id_seqs.pop(sandbox_id, None)
+        self._cleanup_fence_unlocked()
+
+    async def finish_id_op(self, sandbox_id: str, start_seq: int) -> None:
         async with self.lock:
-            self._active_ops -= 1
+            self._finish_id_op_unlocked(sandbox_id, start_seq)
+
+    async def begin_create_op(self) -> int:
+        async with self.lock:
+            seq = self._seq
+            self._active_create_seqs[seq] = (
+                self._active_create_seqs.get(seq, 0) + 1
+            )
+            return seq
+
+    async def finish_create_op(self, start_seq: int) -> None:
+        async with self.lock:
+            remaining = self._active_create_seqs.get(start_seq, 0) - 1
+            if remaining > 0:
+                self._active_create_seqs[start_seq] = remaining
+            else:
+                self._active_create_seqs.pop(start_seq, None)
             self._cleanup_fence_unlocked()
 
     async def is_fenced(self, sandbox_id: str, start_seq: int) -> bool:
@@ -266,10 +309,10 @@ def register_tools(
                     skip_health_check=bool(skip_health_check),
                 )
         except Exception as exc:
-            await state.finish_op()
+            await state.finish_id_op(sandbox_id, start_seq)
             return exc
         except BaseException:
-            await state.finish_op()
+            await state.finish_id_op(sandbox_id, start_seq)
             raise
 
         try:
@@ -277,7 +320,7 @@ def register_tools(
                 sandbox_id, sandbox, start_seq
             )
         finally:
-            await state.finish_op()
+            await state.finish_id_op(sandbox_id, start_seq)
 
         if stale_or_replaced is not None:
             await stale_or_replaced.close()
@@ -287,23 +330,12 @@ def register_tools(
             )
         return sandbox
 
-    def _spawn_connect_locked(
+    def _spawn_default_connect_locked(
         sandbox_id: str,
-        *,
-        connect_timeout: timedelta | None = None,
-        health_check_polling_interval: timedelta | None = None,
-        skip_health_check: bool | None = None,
     ) -> asyncio.Task[Sandbox | Exception]:
-        start_seq = state._seq
-        state._active_ops += 1
+        start_seq = state._begin_id_op_unlocked(sandbox_id)
         task = asyncio.ensure_future(
-            _connect_and_register(
-                sandbox_id,
-                start_seq,
-                connect_timeout=connect_timeout,
-                health_check_polling_interval=health_check_polling_interval,
-                skip_health_check=skip_health_check,
-            )
+            _connect_and_register(sandbox_id, start_seq)
         )
         state.connecting[sandbox_id] = task
         task.add_done_callback(
@@ -332,7 +364,7 @@ def register_tools(
                         "Sandbox not found in local registry. Call sandbox_connect or "
                         "set connect_if_missing=True with connection parameters."
                     )
-                task = _spawn_connect_locked(sandbox_id)
+                task = _spawn_default_connect_locked(sandbox_id)
         # Other tool calls may be waiting on the same task, so cancelling this
         # call (e.g. the client cancelled the request) must not cancel it.
         result = await asyncio.shield(task)
@@ -419,7 +451,7 @@ def register_tools(
         await _report_progress_best_effort(
             ctx, progress=0.3, total=1.0, message="Creating sandbox"
         )
-        create_seq = await state.begin_op()
+        create_seq = await state.begin_create_op()
         try:
             sandbox = await Sandbox.create(
                 image_spec,
@@ -463,6 +495,10 @@ def register_tools(
                 await _report_progress_best_effort(
                     ctx, progress=1.0, total=1.0, message="Done"
                 )
+                if await state.is_fenced(sandbox.id, create_seq):
+                    raise ToolError(
+                        f"Sandbox {sandbox.id} was terminated during creation."
+                    ) from exc
                 return SandboxInfoResponse(
                     sandbox_id=sandbox.id,
                     info=None,
@@ -475,9 +511,13 @@ def register_tools(
             await _report_progress_best_effort(
                 ctx, progress=1.0, total=1.0, message="Done"
             )
+            if await state.is_fenced(sandbox.id, create_seq):
+                raise ToolError(
+                    f"Sandbox {sandbox.id} was terminated during creation."
+                )
             return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
         finally:
-            await state.finish_op()
+            await state.finish_create_op(create_seq)
 
     @tool()
     async def sandbox_connect(
@@ -506,23 +546,37 @@ def register_tools(
         Example:
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
+        uses_default_connect = (
+            connect_timeout_seconds == 30
+            and health_check_polling_interval_ms == 200
+            and not skip_health_check
+        )
+        task: asyncio.Task[Sandbox | Exception] | None = None
+        custom_connect_seq: int | None = None
         async with state.lock:
             if state.killing.get(sandbox_id, 0) > 0:
                 raise ToolError(f"Sandbox {sandbox_id} is being terminated.")
-            call_seq = state._seq
-            state._active_ops += 1
-            task = state.connecting.get(sandbox_id)
-            if task is None:
-                task = _spawn_connect_locked(
+            call_seq = state._begin_id_op_unlocked(sandbox_id)
+            if uses_default_connect:
+                task = state.connecting.get(sandbox_id)
+                if task is None:
+                    task = _spawn_default_connect_locked(sandbox_id)
+            else:
+                custom_connect_seq = state._begin_id_op_unlocked(sandbox_id)
+        try:
+            if task is not None:
+                result = await asyncio.shield(task)
+            else:
+                assert custom_connect_seq is not None
+                result = await _connect_and_register(
                     sandbox_id,
+                    custom_connect_seq,
                     connect_timeout=timedelta(seconds=connect_timeout_seconds),
                     health_check_polling_interval=timedelta(
                         milliseconds=health_check_polling_interval_ms
                     ),
                     skip_health_check=skip_health_check,
                 )
-        try:
-            result = await asyncio.shield(task)
             if isinstance(result, Exception):
                 raise result
             info = await result.get_info()
@@ -532,7 +586,7 @@ def register_tools(
                 )
             return SandboxInfoResponse(sandbox_id=result.id, info=info)
         finally:
-            await state.finish_op()
+            await state.finish_id_op(sandbox_id, call_seq)
 
     @tool()
     async def sandbox_kill(

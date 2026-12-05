@@ -335,11 +335,12 @@ async def test_schedule_b_explicit_sandbox_connect_interleaved_with_kill(
     monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
 
     connect_task = asyncio.create_task(
-        fake.tools["sandbox_connect"]("sbx-b1", skip_health_check=True)  # type: ignore[operator]
+        fake.tools["sandbox_connect"]("sbx-b1")  # type: ignore[operator]
     )
     await asyncio.wait_for(connect_entered.wait(), timeout=1)
 
-    # Implicit connect while sandbox_connect is in flight coalesces onto the same task.
+    # Default sandbox_connect and implicit connect share identical readiness semantics
+    # and coalesce onto the same task.
     implicit_waiter = asyncio.create_task(
         fake.tools["sandbox_get_metrics"]("sbx-b1", connect_if_missing=True)  # type: ignore[operator]
     )
@@ -694,4 +695,194 @@ async def test_concurrent_kills_and_explicit_connect_during_kill(
     await asyncio.gather(k1, k2)
     assert state.killing == {}
     assert state.killed_at == {}
+
+
+async def test_sandbox_create_fenced_during_final_report_progress_await(
+    harness: tuple[_FakeMCP, ServerState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If sandbox_kill runs while sandbox_create awaits the final progress=1.0
+    notification (both normal and warning paths), sandbox_create must raise ToolError
+    instead of returning a killed SandboxInfoResponse."""
+    fake, state = harness
+
+    for sbx_id, fail_info in [("sbx-final-ok", False), ("sbx-final-warn", True)]:
+        final_progress_entered = asyncio.Event()
+        final_progress_release = asyncio.Event()
+        created: list[_BarrierSandbox] = []
+
+        class _PausingProgressCtx:
+            def __init__(
+                self,
+                entered: asyncio.Event = final_progress_entered,
+                release: asyncio.Event = final_progress_release,
+            ) -> None:
+                self._entered = entered
+                self._release = release
+
+            async def report_progress(
+                self, *, progress: float, total: float, message: str
+            ) -> None:
+                if progress == 1.0:
+                    self._entered.set()
+                    await self._release.wait()
+
+        class _FakeSandboxFinalRace:
+            @staticmethod
+            async def create(
+                image_spec,
+                _id: str = sbx_id,
+                _fail: bool = fail_info,
+                _created: list[_BarrierSandbox] = created,
+                **kwargs,
+            ):
+                sbx = _BarrierSandbox(_id)
+                if _fail:
+                    sbx.info_error = SandboxApiException(
+                        "503 Service Unavailable", status_code=503
+                    )
+                _created.append(sbx)
+                return sbx
+
+        monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxFinalRace)
+
+        create_task = asyncio.create_task(
+            fake.tools["sandbox_create"](  # type: ignore[operator]
+                "python:3.11", ctx=_PausingProgressCtx()
+            )
+        )
+        await asyncio.wait_for(final_progress_entered.wait(), timeout=1)
+
+        await fake.tools["sandbox_kill"](sbx_id)  # type: ignore[operator]
+        final_progress_release.set()
+
+        with pytest.raises(ToolError, match="terminated during creation"):
+            await asyncio.wait_for(create_task, timeout=1)
+        assert created[0].closed is True
+        assert sbx_id not in state.sandboxes
+        assert state.killed_at == {}
+
+
+async def test_custom_connect_options_do_not_coalesce_with_default_connect(
+    harness: tuple[_FakeMCP, ServerState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom sandbox_connect options must neither wait behind a slow 30s default
+    connect nor cause an implicit readiness-requiring connect to skip health checks."""
+    fake, state = harness
+    default_entered = asyncio.Event()
+    default_release = asyncio.Event()
+    skip_entered = asyncio.Event()
+    skip_release = asyncio.Event()
+    recorded_calls: list[tuple[str, dict]] = []
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            recorded_calls.append((sandbox_id, dict(kwargs)))
+            if sandbox_id == "sbx-fast-override" and not kwargs.get("skip_health_check"):
+                default_entered.set()
+                await default_release.wait()
+            if sandbox_id == "sbx-no-skip-leak" and kwargs.get("skip_health_check"):
+                skip_entered.set()
+                await skip_release.wait()
+            return _BarrierSandbox(sandbox_id)
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    # 1. Slow default connect is stuck; explicit connect_timeout_seconds=1 + skip_health_check=True
+    #    runs directly with its own parameters without waiting on default_release.
+    slow_default = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"](  # type: ignore[operator]
+            "sbx-fast-override", connect_if_missing=True
+        )
+    )
+    await asyncio.wait_for(default_entered.wait(), timeout=1)
+
+    fast_res = await asyncio.wait_for(
+        fake.tools["sandbox_connect"](  # type: ignore[operator]
+            "sbx-fast-override",
+            connect_timeout_seconds=1,
+            skip_health_check=True,
+        ),
+        timeout=1,
+    )
+    assert fast_res.sandbox_id == "sbx-fast-override"
+    default_release.set()
+    assert await asyncio.wait_for(slow_default, timeout=1) == "metrics:sbx-fast-override"
+
+    # 2. Explicit skip_health_check=True connect is in flight; implicit connect_if_missing=True
+    #    must NOT coalesce onto the unverified connect and instead runs its own health-checked connect.
+    unverified_connect = asyncio.create_task(
+        fake.tools["sandbox_connect"](  # type: ignore[operator]
+            "sbx-no-skip-leak", skip_health_check=True
+        )
+    )
+    await asyncio.wait_for(skip_entered.wait(), timeout=1)
+    assert "sbx-no-skip-leak" not in state.connecting
+
+    verified_metrics = await asyncio.wait_for(
+        fake.tools["sandbox_get_metrics"](  # type: ignore[operator]
+            "sbx-no-skip-leak", connect_if_missing=True
+        ),
+        timeout=1,
+    )
+    assert verified_metrics == "metrics:sbx-no-skip-leak"
+    skip_release.set()
+    await asyncio.wait_for(unverified_connect, timeout=1)
+
+    no_skip_calls = [
+        kw for sid, kw in recorded_calls if sid == "sbx-no-skip-leak"
+    ]
+    assert len(no_skip_calls) == 2
+    assert no_skip_calls[0].get("skip_health_check") is True
+    assert "skip_health_check" not in no_skip_calls[1]
+
+
+async def test_killed_at_watermarks_pruned_while_unrelated_and_rolling_ops_run(
+    harness: tuple[_FakeMCP, ServerState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """killed_at entries for killed sandboxes are pruned immediately even while an
+    unrelated connect hangs indefinitely or rolling create operations overlap."""
+    fake, state = harness
+    hung_entered = asyncio.Event()
+    hung_release = asyncio.Event()
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            if sandbox_id == "sbx-hung":
+                hung_entered.set()
+                await hung_release.wait()
+            return _BarrierSandbox(sandbox_id)
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    hung_task = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"]("sbx-hung", connect_if_missing=True)  # type: ignore[operator]
+    )
+    await asyncio.wait_for(hung_entered.wait(), timeout=1)
+
+    # Kill 10 unrelated sandboxes while sbx-hung remains stuck at start_seq=0.
+    for i in range(10):
+        await fake.tools["sandbox_kill"](f"sbx-ephemeral-{i}")  # type: ignore[operator]
+
+    # None of those 10 unrelated IDs are retained in killed_at!
+    assert state.killed_at == {}
+
+    # Now test rolling create operations: c1 starts, sbx-roll is killed, c2 starts, c1 finishes -> pruned!
+    c1_seq = await state.begin_create_op()
+    await fake.tools["sandbox_kill"]("sbx-roll")  # type: ignore[operator]
+    assert "sbx-roll" in state.killed_at
+    c2_seq = await state.begin_create_op()
+    await state.finish_create_op(c1_seq)
+    # min_create_seq advanced to c2_seq >= killed_at["sbx-roll"], so sbx-roll is pruned while c2 is still active!
+    assert state.killed_at == {}
+    await state.finish_create_op(c2_seq)
+
+    hung_release.set()
+    assert await asyncio.wait_for(hung_task, timeout=1) == "metrics:sbx-hung"
+    assert state._active_id_seqs == {}
+
 
