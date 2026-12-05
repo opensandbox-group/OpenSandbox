@@ -4036,7 +4036,7 @@ class TestSharedNamespaceTenantIsolation:
             self._clear_tenant(previous)
 
 
-@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("ErrImagePull", 202)])
+@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("PodDisrupted", 409), ("ErrImagePull", 202)])
 def test_resume_failed_batchsandbox_http_response(
     k8s_service, client, auth_headers, monkeypatch, reason, expected_status
 ):

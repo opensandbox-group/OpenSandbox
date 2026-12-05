@@ -73,7 +73,6 @@ from opensandbox_server.services.k8s.workload_mapper import (
 )
 from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.runtime_class import (
-    BATCHSANDBOX_NAME_LABEL,
     RuntimeClassLookupError,
     is_gvisor_handler,
     source_pod_runtime,
@@ -1196,7 +1195,7 @@ class BatchSandboxProvider(WorkloadProvider):
             condition.get("type") == "PodFailed"
             and condition.get("status") == "True"
             # Match the controller's terminal Pod failure reasons.
-            and condition.get("reason") in {"PodFailed", "ContainerFailed", "InitContainerFailed"}
+            and condition.get("reason") in {"PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"}
             for condition in conditions
         ):
             raise ValueError("Cannot resume: sandbox is not available after a terminal Pod failure")

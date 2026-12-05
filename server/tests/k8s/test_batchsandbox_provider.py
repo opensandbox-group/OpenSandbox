@@ -3061,7 +3061,7 @@ spec:
         assert first_patch == {"spec": {"pause": None}}
         assert second_patch == {"spec": {"pause": False}}
 
-    @pytest.mark.parametrize("reason", ["PodFailed", "ContainerFailed", "InitContainerFailed"])
+    @pytest.mark.parametrize("reason", ["PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"])
     def test_resume_sandbox_rejects_terminal_pod_failure(self, mock_k8s_client, reason):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {
