@@ -400,6 +400,8 @@ An explicit HTTP binding on Fast Sandbox also needs the transparent connection's
 
 At connection acceptance, pin the original address to an already observed, unexpired and unambiguous name. Each credentialed request must still match that pin, the strictly parsed HTTP authority and the current subject revision and binding. Revoke the evidence scope when its owner or decision changes. Overlapping names at one address suspend authorization until the ambiguous evidence expires. Each scope holds at most 128 addresses. Exhausting this budget invalidates existing pins and suspends authorization until discarded evidence expires.
 
+Fast Sandbox selects a DNS evidence scope only for an acknowledged credential-bound snapshot with an explicit HTTP binding. It checks the live source attachment, registration, decision and effective network policy before giving that scope to the DNS query. Replacing the child, retiring the subject, publishing a new decision or applying an always-rule overlay revokes earlier scopes. DNS queries overlapping a control-plane mutation can still resolve normally while withholding a new origin observation.
+
 This foundation supplies DNS evidence to a trusted caller. Enabling HTTP credential injection also requires connection ownership, original-destination capture and per-request admission in the transparent proxy. Plain HTTP provides no server authentication.
 
 ### Sidecar and Fast Sandbox Profiles
