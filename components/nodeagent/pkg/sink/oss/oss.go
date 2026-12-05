@@ -663,6 +663,33 @@ func (s *ossSink) streamLock(streamRef string) *sync.Mutex {
 	return &s.streamLocks[hash%streamLockCount]
 }
 
+func isVMConsoleStream(streamRef api.StreamRef) bool {
+	if streamRef.Kind != api.RecordKindVMConsole {
+		return false
+	}
+	uid, ok := strings.CutPrefix(streamRef.ID, api.SourceNameVMConsole+"/")
+	return ok && uid != "" && !strings.ContainsAny(uid, `/\`)
+}
+
+func isReservedIdentityMetadataKey(key string) bool {
+	switch key {
+	case "nodeagent-writer-id",
+		"nodeagent-target-id",
+		"nodeagent-stream-ref",
+		"nodeagent-generation",
+		"sandbox-id",
+		"k8s-cluster-name",
+		"k8s-namespace-name",
+		"k8s-pod-name",
+		"k8s-pod-uid",
+		"k8s-container-name",
+		"k8s-node-name":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *ossSink) validateResource(streamRef api.StreamRef, resource api.Resource, streamMetadata api.StreamMetadata, format streamformat.Format) error {
 	if resource.ClusterName != s.cfg.ClusterID {
 		return api.Permanent(fmt.Errorf("resource cluster %q does not match configured cluster %q", resource.ClusterName, s.cfg.ClusterID))
@@ -674,18 +701,26 @@ func (s *ossSink) validateResource(streamRef api.StreamRef, resource api.Resourc
 	if err != nil {
 		return err
 	}
-	for _, field := range []struct{ name, value string }{
-		{name: "sandbox ID", value: resource.SandboxID},
-		{name: "cluster name", value: resource.ClusterName},
-		{name: "namespace", value: resource.Namespace},
-		{name: "Pod name", value: resource.PodName},
-		{name: "Pod UID", value: resource.PodUID},
-		{name: "node name", value: resource.NodeName},
-		{name: "container name", value: resource.Container},
+	vmStream := isVMConsoleStream(streamRef)
+	for _, field := range []struct {
+		name     string
+		value    string
+		required bool
+	}{
+		{name: "sandbox ID", value: resource.SandboxID, required: true},
+		{name: "cluster name", value: resource.ClusterName, required: true},
+		{name: "namespace", value: resource.Namespace, required: true},
+		{name: "Pod name", value: resource.PodName, required: !vmStream},
+		{name: "Pod UID", value: resource.PodUID, required: !vmStream},
+		{name: "node name", value: resource.NodeName, required: true},
+		{name: "container name", value: resource.Container, required: !vmStream},
 	} {
 		name, value := field.name, field.value
 		if value == "" {
-			return api.Permanent(fmt.Errorf("OSS metadata resource field %s is empty", name))
+			if field.required {
+				return api.Permanent(fmt.Errorf("OSS metadata resource field %s is empty", name))
+			}
+			continue
 		}
 		for i := 0; i < len(value); i++ {
 			if value[i] < 0x20 || value[i] > 0x7e {
@@ -796,8 +831,15 @@ func (s *ossSink) validateObjectIdentity(metadata objectMetadata, stream state.S
 		return err
 	}
 	for key, value := range expected {
-		if metadata.Metadata[key] != value {
+		if actual, ok := metadata.Metadata[key]; !ok || actual != value {
 			return api.Permanent(fmt.Errorf("OSS object metadata %s does not match stream identity", key))
+		}
+	}
+	for _, optionalKey := range []string{"k8s-pod-name", "k8s-pod-uid", "k8s-container-name"} {
+		if _, expectedPresent := expected[optionalKey]; !expectedPresent {
+			if _, actualPresent := metadata.Metadata[optionalKey]; actualPresent {
+				return api.Permanent(fmt.Errorf("OSS object metadata %s does not match stream identity", optionalKey))
+			}
 		}
 	}
 	return nil
@@ -812,10 +854,17 @@ func (s *ossSink) objectIdentityMetadata(streamRef api.StreamRef, resource api.R
 		"sandbox-id":           resource.SandboxID,
 		"k8s-cluster-name":     resource.ClusterName,
 		"k8s-namespace-name":   resource.Namespace,
-		"k8s-pod-name":         resource.PodName,
-		"k8s-pod-uid":          resource.PodUID,
-		"k8s-container-name":   resource.Container,
 		"k8s-node-name":        resource.NodeName,
+	}
+	vmStream := isVMConsoleStream(streamRef)
+	if !vmStream || resource.PodName != "" {
+		expected["k8s-pod-name"] = resource.PodName
+	}
+	if !vmStream || resource.PodUID != "" {
+		expected["k8s-pod-uid"] = resource.PodUID
+	}
+	if !vmStream || resource.Container != "" {
+		expected["k8s-container-name"] = resource.Container
 	}
 	formatMetadata, err := format.ObjectMetadata(resource, streamMetadata)
 	if err != nil {
@@ -825,9 +874,6 @@ func (s *ossSink) objectIdentityMetadata(streamRef api.StreamRef, resource api.R
 		return nil, api.Permanent(err)
 	}
 	for key, value := range formatMetadata {
-		if _, reserved := expected[key]; reserved {
-			return nil, api.Permanent(fmt.Errorf("stream format metadata overrides reserved key %q", key))
-		}
 		expected[key] = value
 	}
 	return expected, nil
@@ -835,6 +881,9 @@ func (s *ossSink) objectIdentityMetadata(streamRef api.StreamRef, resource api.R
 
 func validateFormatMetadata(metadata map[string]string) error {
 	for key, value := range metadata {
+		if isReservedIdentityMetadataKey(key) {
+			return fmt.Errorf("stream format metadata overrides reserved key %q", key)
+		}
 		if key == "" || strings.HasPrefix(key, "x-oss-") {
 			return fmt.Errorf("invalid stream format metadata key %q", key)
 		}
