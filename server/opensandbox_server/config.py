@@ -1276,6 +1276,26 @@ class EgressConfig(BaseModel):
             "If both are unset, the resources block is omitted (namespace LimitRange defaults may apply)."
         ),
     )
+    mesh_compat: bool = Field(
+        default=False,
+        description=(
+            "Let the egress sidecar coexist with a service-mesh sidecar (Istio/Envoy) "
+            "in the same pod (issue #3348). Injected as OPENSANDBOX_EGRESS_MESH_COMPAT: "
+            "the sidecar installs its traffic redirects in an early-priority nft chain "
+            "that evaluates before istio-init's iptables-legacy nat rules and exempts "
+            "the mesh proxy UID from interception. Server-side only."
+        ),
+    )
+    mesh_proxy_uid: int = Field(
+        default=1337,
+        ge=0,
+        le=2**32 - 1,
+        description=(
+            "UID the mesh proxy (Envoy) runs as, exempted from egress interception "
+            "when mesh_compat is enabled. Injected as OPENSANDBOX_EGRESS_MESH_PROXY_UID. "
+            "Default 1337 (Istio's conventional sidecar proxy UID)."
+        ),
+    )
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = Field(
         default=None,
         description=(

@@ -202,6 +202,20 @@ const (
 	EnvDNSUpstreamProbeIntervalSec = "OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE_INTERVAL_SEC"
 )
 
+// Mesh-compat mode (upstream issue #3348, change 1): lets the egress sidecar
+// coexist with an Istio/Envoy sidecar in the same Pod. The egress redirects
+// are additionally installed in an early-priority nft chain that evaluates
+// before istio-init's iptables-legacy nat rules (legacy nat is pinned at
+// priority -100), and the mesh proxy UID is exempted from interception so
+// Envoy's re-originated upstream dials are not re-captured.
+const (
+	EnvEgressMeshCompat   = "OPENSANDBOX_EGRESS_MESH_COMPAT"
+	EnvEgressMeshProxyUID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
+)
+
+// DefaultMeshProxyUID is Istio's conventional sidecar proxy UID.
+const DefaultMeshProxyUID = 1337
+
 const (
 	PolicyDnsOnly = "dns"
 	PolicyDnsNft  = "dns+nft"

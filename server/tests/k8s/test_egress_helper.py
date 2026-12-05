@@ -66,6 +66,8 @@ def _egress_settings(
     resource_limits: Optional[dict[str, str]] = None,
     otlp_endpoint: Optional[str] = None,
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = None,
+    mesh_compat: bool = False,
+    mesh_proxy_uid: int = 1337,
 ) -> EgressWorkloadSettings:
     return EgressWorkloadSettings(
         network_policy=network_policy,
@@ -79,6 +81,8 @@ def _egress_settings(
         resource_limits=resource_limits,
         otlp_endpoint=otlp_endpoint,
         upstream_proxy=upstream_proxy,
+        mesh_compat=mesh_compat,
+        mesh_proxy_uid=mesh_proxy_uid,
     )
 
 
@@ -110,6 +114,30 @@ def _egress_container(
 
 
 class TestEgressSidecarViaApply:
+    def test_mesh_compat_injects_env(self):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="pypi.org")],
+        )
+        containers: list = []
+        apply_egress_to_spec(
+            containers,
+            _egress_settings(network_policy, mesh_compat=True, mesh_proxy_uid=1500),
+        )
+        env = {e["name"]: e["value"] for e in containers[0]["env"]}
+        assert env["OPENSANDBOX_EGRESS_MESH_COMPAT"] == "true"
+        assert env["OPENSANDBOX_EGRESS_MESH_PROXY_UID"] == "1500"
+
+    def test_mesh_compat_disabled_injects_nothing(self):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="pypi.org")],
+        )
+        container = _egress_container("opensandbox/egress:v1.1.7", network_policy)
+        names = {e["name"] for e in container["env"]}
+        assert "OPENSANDBOX_EGRESS_MESH_COMPAT" not in names
+        assert "OPENSANDBOX_EGRESS_MESH_PROXY_UID" not in names
+
     def test_builds_container_with_basic_config(self):
         egress_image = "opensandbox/egress:v1.1.7"
         network_policy = NetworkPolicy(
