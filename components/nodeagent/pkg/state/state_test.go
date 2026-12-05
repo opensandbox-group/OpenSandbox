@@ -39,7 +39,7 @@ func putFileCheckpointForTest(db *DB, checkpoint FileCheckpoint) error {
 		return err
 	}
 	return db.db.Update(func(tx *bolt.Tx) error {
-		return putFileCheckpoint(tx.Bucket(bucketSource), tx.Bucket(bucketSourceFileIndex), checkpoint, raw)
+		return putFileCheckpoint(tx.Bucket(bucketSource), tx.Bucket(bucketSourceFileIndex), tx.Bucket(bucketStreamIndex), checkpoint, raw)
 	})
 }
 
