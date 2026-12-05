@@ -182,9 +182,19 @@ func (c *IsolatedSessionController) DownloadFile() {
 		return
 	}
 
+	stream, size, prefix, err := probeStreamDownload(f, fileInfo)
+	if err != nil {
+		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+		return
+	}
+	if stream {
+		c.serveStreamDownload(f, filePath, rangeHeader, prefix)
+		return
+	}
+
 	var ranges []httpRange
 	if rangeHeader != "" {
-		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
+		ranges, err = ParseRange(rangeHeader, size)
 		if err != nil {
 			c.RespondError(http.StatusRequestedRangeNotSatisfiable, model.ErrorCodeUnknown,
 				fmt.Sprintf("invalid Range header: %s", rangeHeader))
@@ -194,12 +204,12 @@ func (c *IsolatedSessionController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(filePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
+	c.ctx.Header("Content-Length", strconv.FormatInt(size, 10))
 
 	if len(ranges) == 1 {
 		r := ranges[0]
 		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
+		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, size))
 		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
 
 		_, _ = f.Seek(r.start, io.SeekStart)

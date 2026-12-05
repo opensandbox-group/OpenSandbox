@@ -44,3 +44,24 @@ func getFileCreateTime(filePath string, fileInfo os.FileInfo) time.Time {
 	// Inode change time is not creation time and can change after metadata updates.
 	return time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)
 }
+
+// isVirtualFS reports whether file resides on a Linux pseudo-filesystem whose
+// stat size (commonly 0 on procfs or a page size on sysfs) does not reflect
+// the readable byte count and whose entries may not support seeking.
+func isVirtualFS(file *os.File) bool {
+	var statfs unix.Statfs_t
+	if err := unix.Fstatfs(int(file.Fd()), &statfs); err != nil {
+		return false
+	}
+	switch statfs.Type {
+	case unix.PROC_SUPER_MAGIC,
+		unix.SYSFS_MAGIC,
+		unix.DEBUGFS_MAGIC,
+		unix.TRACEFS_MAGIC,
+		unix.CGROUP_SUPER_MAGIC,
+		unix.CGROUP2_SUPER_MAGIC:
+		return true
+	default:
+		return false
+	}
+}
