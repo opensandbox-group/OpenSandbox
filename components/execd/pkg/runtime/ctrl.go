@@ -57,24 +57,43 @@ type jupyterKernelClient interface {
 	IsConnected() bool
 	ConnectToKernel(kernelID string) error
 	DisconnectFromKernel()
+	// ExecuteCodeStream sends output on resultChan, then at most one terminal
+	// result (an error, or a completion with its execution time), and then
+	// closes resultChan. runJupyterCode relies on the close following the
+	// terminal result.
 	ExecuteCodeStream(kernelID, code string, resultChan chan *execute.ExecutionResult) error
 	InterruptKernel(kernelID string) error
 	DeleteSession(sessionID string) error
 }
 
 type jupyterKernel struct {
-	mu       sync.Mutex
-	closeMu  sync.Mutex
-	inUse    bool
-	deleted  bool
-	kernelID string
-	client   jupyterKernelClient
-	language Language
+	mu      sync.Mutex
+	closeMu sync.Mutex
+	inUse   bool
+	deleted bool
+	// deletedCh is closed when the context is deleted, so an execution that
+	// is still running can stop waiting for a kernel that Jupyter shut down.
+	deletedCh chan struct{}
+	kernelID  string
+	client    jupyterKernelClient
+	language  Language
+}
+
+// deletedSignal returns the channel closed by markDeletedAndDisconnect.
+// The caller must hold closeMu.
+func (k *jupyterKernel) deletedSignal() chan struct{} {
+	if k.deletedCh == nil {
+		k.deletedCh = make(chan struct{})
+	}
+	return k.deletedCh
 }
 
 func (k *jupyterKernel) markDeletedAndDisconnect() {
 	k.closeMu.Lock()
-	k.deleted = true
+	if !k.deleted {
+		k.deleted = true
+		close(k.deletedSignal())
+	}
 	busy := k.inUse
 	k.closeMu.Unlock()
 	if !busy && k.client != nil {
