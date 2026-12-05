@@ -38,7 +38,7 @@ func TestConfig(t *testing.T) {
 	c, e := Parse(func(string) string { return "" })
 	require.NoError(t, e)
 	require.Equal(t, DefaultConfig(), c)
-	for _, tc := range []struct{ key, value string }{{EnvMode, "bad"}, {EnvRate, "20/second; drop"}, {EnvRate, "4294967296/second"}, {EnvPoll, "0s"}, {EnvPoll, "nonsense"}} {
+	for _, tc := range []struct{ key, value string }{{EnvMode, "bad"}} {
 		t.Run(tc.key+tc.value, func(t *testing.T) {
 			_, e := Parse(func(k string) string {
 				if k == tc.key {
@@ -144,7 +144,7 @@ func TestProbeFallbackOrder(t *testing.T) {
 func TestParseCounters(t *testing.T) {
 	counts, e := ParseCounters([]byte(`{"nftables":[{"metainfo":{}},{"counter":{"name":"deny_set","packets":9}},{"counter":{"name":"osb_123_subject_input_deny","packets":3}},{"counter":{"name":"other","packets":4}}]}`))
 	require.NoError(t, e)
-	require.Equal(t, map[string]uint64{"deny_set": 9, "osb_123_subject_input_deny": 3}, counts)
+	require.Equal(t, map[string]uint64{"deny_set": 9}, counts)
 	_, e = ParseCounters([]byte("bad"))
 	require.Error(t, e)
 }
@@ -152,14 +152,14 @@ func TestInstrumentOwnershipAndUnmapped(t *testing.T) {
 	c := DefaultConfig()
 	c.Mode = Sample
 	s := "add table inet test\nadd chain inet test subj_a\nadd rule inet test subj_a drop\n"
-	got, e := Instrument(s, c, func(string) Reason { return DefaultDeny })
+	got, e := Instrument(s, "test", c, func(string) Reason { return DefaultDeny })
 	require.NoError(t, e)
-	require.Equal(t, len(reasons)*2, strings.Count(got, "add counter"))
-	require.Contains(t, got, "counter name \"osb_")
-	got, e = Instrument("flush chain inet test subj_a\nadd rule inet test subj_a drop\n", c, func(string) Reason { return DefaultDeny })
+	require.Equal(t, len(reasons), strings.Count(got, "add counter"))
+	require.Contains(t, got, "counter name \"default_deny\"")
+	got, e = Instrument("flush chain inet test subj_a\nadd rule inet test subj_a drop\n", "test", c, func(string) Reason { return DefaultDeny })
 	require.NoError(t, e)
 	require.NotContains(t, got, "add counter")
-	_, e = Instrument(s, c, func(string) Reason { return "" })
+	_, e = Instrument(s, "test", c, func(string) Reason { return "" })
 	require.ErrorContains(t, e, "unmapped drop rule")
 }
 
@@ -219,7 +219,7 @@ func TestPreReplacementReadHasIndependentDeadline(t *testing.T) {
 func TestInstrumentTableFlagsDeclaresCounters(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Mode = Counter
-	got, err := Instrument("add table inet test { flags owner; }\nadd chain inet test egress\nadd rule inet test egress drop\n", cfg, func(string) Reason { return DefaultDeny })
+	got, err := Instrument("add table inet test { flags owner; }\nadd chain inet test egress\nadd rule inet test egress drop\n", "test", cfg, func(string) Reason { return DefaultDeny })
 	require.NoError(t, err)
 	require.Equal(t, len(reasons), strings.Count(got, "add counter inet test"))
 	require.Less(t, strings.Index(got, "add counter"), strings.Index(got, "add rule"))
@@ -413,7 +413,7 @@ func TestRateDerivesBurst(t *testing.T) {
 	for _, tc := range []struct {
 		rate  string
 		burst uint32
-	}{{"20/second", 40}, {"1/day", 2}, {"500/second", 1000}, {"4294967295/second", 1000}} {
+	}{{"20/second", 40}, {"1/day", 2}, {"500/second", 1000}, {"86400000/day", 1000}} {
 		t.Run(tc.rate, func(t *testing.T) {
 			c, err := Parse(func(key string) string {
 				switch key {
@@ -429,5 +429,223 @@ func TestRateDerivesBurst(t *testing.T) {
 			require.Equal(t, tc.burst, c.Burst)
 			require.EqualValues(t, 3085, c.Group)
 		})
+	}
+}
+
+func TestTuningBudgetsAndWhitespace(t *testing.T) {
+	for _, rate := range []string{"1000/second", "60000/minute", "3600000/hour", "86400000/day"} {
+		cfg, err := Parse(func(k string) string {
+			if k == EnvMode {
+				return " SAMPLE "
+			}
+			if k == EnvRate {
+				return " " + rate + " "
+			}
+			if k == EnvPoll {
+				return " 1h "
+			}
+			return ""
+		})
+		require.NoError(t, err)
+		require.Equal(t, Sample, cfg.Mode)
+		require.Equal(t, rate, cfg.Rate)
+		require.Equal(t, time.Hour, cfg.Poll)
+	}
+	for _, rate := range []string{"1001/second", "60001/minute", "3600001/hour", "86400001/day", "4294967295/second", "1/second; drop", "bad"} {
+		cfg, err := Parse(func(k string) string {
+			if k == EnvMode {
+				return "sample"
+			}
+			if k == EnvRate {
+				return rate
+			}
+			return ""
+		})
+		require.NoError(t, err)
+		require.Equal(t, DefaultConfig().Rate, cfg.Rate)
+		require.Equal(t, DefaultConfig().Burst, cfg.Burst)
+	}
+	for _, poll := range []string{"1ns", "1ms", "999ms", "1h1ns", "-1s", "bad"} {
+		cfg, err := Parse(func(k string) string {
+			if k == EnvMode {
+				return "counter"
+			}
+			if k == EnvPoll {
+				return poll
+			}
+			return ""
+		})
+		require.NoError(t, err)
+		require.Equal(t, DefaultConfig().Poll, cfg.Poll)
+	}
+	cfg, err := Parse(func(k string) string {
+		if k == EnvMode {
+			return "sample"
+		}
+		if k == EnvPoll {
+			return " 1s "
+		}
+		return ""
+	})
+	require.NoError(t, err)
+	require.Equal(t, time.Second, cfg.Poll)
+	_, err = Parse(func(k string) string { require.Equal(t, EnvMode, k); return " OFF " })
+	require.NoError(t, err)
+}
+
+func TestElementsOnlyBypassAccounting(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = Counter
+	r := New(cfg, "test")
+	r.last["deny_set"] = 7
+	r.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Wrap(func(context.Context, string) ([]byte, error) { return nil, nil }, nil)(context.Background(), "add element inet test dyn { 192.0.2.1 timeout 5s }\n")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		r.mu.Unlock()
+		<-done
+		t.Fatal("element update waited for accounting")
+	}
+	require.EqualValues(t, 7, r.last["deny_set"])
+	r.mu.Unlock()
+	for _, script := range []string{"add element inet test dyn { 192.0.2.1 }; delete table inet test", "add element inet test dyn { 192.0.2.1 }\ndelete table inet test", "add counter inet test deny_set", "flush table inet test"} {
+		require.False(t, counterPreserving(script), script)
+	}
+}
+
+func TestInstrumentIgnoresForeignTables(t *testing.T) {
+	foreign := "add table inet other\nadd chain inet other subj_foreign\nadd rule inet other subj_foreign meta mark 123 drop\n"
+	for _, mode := range []Mode{Counter, Sample} {
+		cfg := DefaultConfig()
+		cfg.Mode = mode
+		script := "add table inet test\nadd chain inet test subj_a\nadd rule inet test subj_a drop\n" + foreign
+		got, err := Instrument(script, "test", cfg, func(line string) Reason { require.NotContains(t, line, "other"); return DefaultDeny })
+		require.NoError(t, err)
+		require.True(t, strings.HasSuffix(got, foreign))
+		require.Equal(t, len(reasons), strings.Count(got, "add counter"))
+	}
+}
+
+func TestRemovalBypassesReplacementLock(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = Counter
+	r := New(cfg, "test")
+	r.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Wrap(func(context.Context, string) ([]byte, error) { return nil, nil }, nil)(context.Background(), "delete element inet test dispatch { 10.0.0.5 }\nflush chain inet test subj_a\ndelete chain inet test subj_a\ndelete set inet test dyn\n")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		r.mu.Unlock()
+		<-done
+		t.Fatal("incremental removal waited for replacement lock")
+	}
+	r.mu.Unlock()
+}
+
+func TestReplacementBaselineOnReadAndApplyFailures(t *testing.T) {
+	for _, readFails := range []bool{false, true} {
+		for _, outcome := range []string{"success", "failure", "canceled"} {
+			t.Run(fmt.Sprint(readFails)+"/"+outcome, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.Mode = Counter
+				r := New(cfg, "test")
+				var total uint64
+				r.record = func(_ Reason, n uint64) { total += n }
+				r.read = func(context.Context) (map[string]uint64, error) { return map[string]uint64{"deny_set": 10}, nil }
+				r.Poll(context.Background())
+				r.read = func(context.Context) (map[string]uint64, error) {
+					if readFails {
+						return nil, errors.New("read failed")
+					}
+					return map[string]uint64{"deny_set": 20}, nil
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				guarded, finish := r.BeginReplacement(ctx)
+				run := r.Wrap(func(context.Context, string) ([]byte, error) {
+					if outcome == "canceled" {
+						cancel()
+						return nil, ctx.Err()
+					}
+					if outcome == "failure" {
+						return nil, errors.New("apply failed")
+					}
+					return nil, nil
+				}, nil)
+				_, err := run(guarded, "delete table inet test\nadd table inet test\n")
+				finish()
+				if outcome == "success" {
+					require.NoError(t, err)
+					require.Empty(t, r.last)
+				} else {
+					require.Error(t, err)
+					want := uint64(20)
+					if readFails {
+						want = 10
+					}
+					require.Equal(t, want, r.last["deny_set"])
+				}
+				before := total
+				next := uint64(25)
+				if outcome == "success" {
+					next = 3
+				}
+				r.read = func(context.Context) (map[string]uint64, error) { return map[string]uint64{"deny_set": next}, nil }
+				r.Poll(context.Background())
+				r.Poll(context.Background())
+				if outcome == "success" {
+					require.Equal(t, before+3, total)
+				} else {
+					require.EqualValues(t, 25, total)
+				}
+			})
+		}
+	}
+}
+
+func TestSamplingCallbacksRequireProbeSuccess(t *testing.T) {
+	for _, success := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Mode = Sample
+		cfg.Poll = time.Hour
+		runtime := New(cfg, "opensandbox")
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		var deliver func(Packet)
+		bind := func(_ context.Context, _ Config, onPacket func(Packet), _ func(error)) (func(), error) {
+			deliver = onPacket
+			deliver(Packet{}) // The receiver can run before the ruleset probe finishes.
+			return func() { deliver(Packet{}) }, nil
+		}
+		run := func(context.Context, string) ([]byte, error) {
+			deliver(Packet{})
+			if !success {
+				return nil, errors.New("probe failed")
+			}
+			return nil, nil
+		}
+		stop := runtime.Start(ctx, run, bind, func(Packet) { calls++ })
+		require.Zero(t, calls)
+		deliver(Packet{})
+		expected := 0
+		if success {
+			expected = 1
+		}
+		require.Equal(t, expected, calls)
+		stop()
+		deliver(Packet{})
+		require.Equal(t, expected, calls, "stopped or degraded sampling must not feed detection")
+		cancel()
 	}
 }

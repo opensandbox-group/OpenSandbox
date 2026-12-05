@@ -111,6 +111,25 @@ def test_parse_memory_limit_handles_units():
     assert parse_memory_limit("invalid") is None
 
 
+def test_parse_memory_limit_accepts_decimal_quantities():
+    # Kubernetes quantities allow a decimal amount, and the Kubernetes runtime
+    # passes them through, so Docker must accept the same requests.
+    assert parse_memory_limit("1.5Gi") == 1536 * 1024**2
+    assert parse_memory_limit("0.5Gi") == 512 * 1024**2
+    assert parse_memory_limit(".5Gi") == 512 * 1024**2
+    assert parse_memory_limit("2.5G") == 2_500_000_000
+    assert parse_memory_limit("1.25ki") == 1280
+    # Fractional bytes round up, as Kubernetes does.
+    assert parse_memory_limit("1.5") == 2
+    assert parse_memory_limit("1.") is None
+    assert parse_memory_limit("1.5.5Gi") is None
+    assert parse_memory_limit("8191.99999999999999999Gi") == 8192 * 1024**3
+    # Exact arithmetic: a tiny fraction beyond 28 significant digits still rounds up.
+    assert parse_memory_limit("1.000000000000000000000000000001Gi") == 1024**3 + 1
+    # Just above int64 only because of the fraction.
+    assert parse_memory_limit("8589934591.9999999999Gi") is None
+
+
 def test_parse_memory_limit_rejects_values_above_int64():
     assert parse_memory_limit("9223372036854775807") == (1 << 63) - 1
     assert parse_memory_limit("8192Gi") == 8192 * 1024**3
@@ -298,6 +317,7 @@ async def test_create_sandbox_applies_config_sandbox_env_and_binds(mock_docker):
         ({"disk": "10G"}, None, None, None, 10_000_000_000),
         ({"ephemeral-storage": "512M"}, None, None, None, 512_000_000),
         ({"memory": "512Mi", "cpu": "500m", "gpu": "all", "disk": "1Gi"}, 512 * 1024**2, 500_000_000, -1, 1024**3),
+        ({"memory": "1.5Gi", "disk": "0.5Gi"}, 1536 * 1024**2, None, None, 512 * 1024**2),
     ],
 )
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -359,7 +379,7 @@ async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memor
 @pytest.mark.parametrize(
     "key, value",
     [(key, value) for key in ("memory", "cpu", "gpu", "disk") for value in ("", " ", "0", "-1", "invalid")]
-    + [("memory", "0Mi"), ("memory", "9" * 5000)]
+    + [("memory", "0Mi"), ("memory", "0.0Gi"), ("memory", "1."), ("memory", "9" * 5000)]
     + [("cpu", value) for value in ("nan", "inf", "-inf", "1e10", "1e308", "1e309", "0.0000000001")]
     + [("gpu", "1.5")]
     + [("disk", "10GBx")]
@@ -2098,6 +2118,63 @@ def test_egress_sidecar_forwards_credential_resolver_env(mock_docker):
     sidecar_env = mock_client.api.create_container.call_args.kwargs["environment"]
     assert "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT=5" in sidecar_env
     assert "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY=8" in sidecar_env
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_egress_sidecar_forwards_drop_telemetry_env(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+
+    def host_cfg_side_effect(**kwargs):
+        return kwargs
+
+    mock_client.api.create_host_config.side_effect = host_cfg_side_effect
+    mock_client.api.create_container.return_value = {"Id": "sidecar-id"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="egress:latest", disable_ipv6=False)
+    service = DockerSandboxService(config=cfg)
+
+    from opensandbox_server.services.helpers import split_egress_env
+
+    from opensandbox_server.services.constants import ALLOWED_EGRESS_ENV_VARS
+
+    for suffix in ("GROUP", "BURST"):
+        assert (
+            f"OPENSANDBOX_EGRESS_DROP_LOG_{suffix}"
+            not in ALLOWED_EGRESS_ENV_VARS
+        )
+
+    requested_env = {
+        "OPENSANDBOX_EGRESS_DROP_TELEMETRY": "sample",
+        "OPENSANDBOX_EGRESS_DROP_LOG_RATE": "20/second",
+        "OPENSANDBOX_EGRESS_DROP_COUNTER_POLL": "15s",
+    }
+    sandbox_env, egress_env = split_egress_env(requested_env)
+    assert sandbox_env == {}
+    assert egress_env == requested_env
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_docker_operation") as mock_op,
+    ):
+        mock_op.return_value.__enter__.return_value = None
+        mock_op.return_value.__exit__.return_value = None
+        service._start_egress_sidecar(
+            "sbx-abc123",
+            NetworkPolicy(defaultAction="deny", egress=[]),
+            egress_token="egress-token",
+            host_execd_port=44772,
+            host_http_port=8080,
+            extra_env=egress_env,
+        )
+
+    sidecar_env = mock_client.api.create_container.call_args.kwargs["environment"]
+    for key, value in requested_env.items():
+        assert f"{key}={value}" in sidecar_env
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -4890,6 +4967,72 @@ class TestDockerVolumeValidation:
 
         mock_run.assert_not_called()
         assert mount_key not in service._ossfs_mount_ref_counts
+
+    def test_ensure_waits_for_a_release_that_is_unmounting(self, mock_docker):
+        # A create that needs the path while the last user is being deleted
+        # must not reuse the mount that is about to go away.
+        mount_key = "/mnt/ossfs/bucket-test-3/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[mount_key] = 1
+        mounted = {mount_key: True}
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+
+        def unmount(cmd, **_kwargs):
+            # Let the create run while the unmount is in progress.
+            creator.start()
+            creator.join(timeout=0.2)
+            mounted[cmd[-1]] = False
+            return MagicMock(returncode=0, stderr="")
+
+        def mount(_volume, backend_path):
+            mounted[backend_path] = True
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(mount_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path", side_effect=mount),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: mounted.get(path, False),
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(mount_key)
+            creator.join(timeout=5)
+
+        assert not creator.is_alive()
+        assert service._ossfs_mount_ref_counts[mount_key] == 1
+        assert mounted[mount_key] is True
+
+    def test_unmounting_one_path_does_not_block_another(self, mock_docker):
+        released_key = "/mnt/ossfs/bucket-a/task-001"
+        other_key = "/mnt/ossfs/bucket-b/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[released_key] = 1
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+        blocked_during_unmount = []
+
+        def unmount(_cmd, **_kwargs):
+            creator.start()
+            creator.join(timeout=5)
+            blocked_during_unmount.append(creator.is_alive())
+            return MagicMock(returncode=0, stderr="")
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(other_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path"),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: path == released_key,
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(released_key)
+            creator.join(timeout=5)
+
+        assert blocked_during_unmount == [False]
+        assert service._ossfs_mount_ref_counts == {other_key: 1}
 
     def test_restore_existing_sandboxes_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-test-3/task-001"

@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 )
@@ -51,17 +52,83 @@ type RuntimeBinding struct {
 	TelemetryAttrs map[string]string
 }
 
-var current atomic.Pointer[RuntimeBinding]
+// Snapshot identifies one publication of a runtime binding, including a
+// rollback that restores a previously used binding.
+type Snapshot struct {
+	binding           *RuntimeBinding
+	allocation        *allocation
+	telemetryRevision uint64
+}
+
+// Distinct allocations need distinct addresses, including when their bindings match.
+type allocation struct{ _ byte }
+
+var current atomic.Pointer[Snapshot]
+
+// CurrentSnapshot returns the binding and both identities from one load.
+func CurrentSnapshot() *Snapshot {
+	return current.Load()
+}
+
+// Binding returns the runtime binding for this snapshot, if any.
+func (s *Snapshot) Binding() *RuntimeBinding {
+	if s == nil {
+		return nil
+	}
+	return s.binding
+}
+
+// SameAllocation reports whether both snapshots describe the same allocation.
+func (s *Snapshot) SameAllocation(other *Snapshot) bool {
+	if s == nil || other == nil {
+		return s == other
+	}
+	return s.allocation == other.allocation
+}
+
+// TelemetryRevision identifies an uninterrupted period of telemetry attribution.
+func (s *Snapshot) TelemetryRevision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.telemetryRevision
+}
 
 // Current returns the active binding, or nil before the first /internal/init.
 func Current() *RuntimeBinding {
-	return current.Load()
+	return CurrentSnapshot().Binding()
 }
 
 // Apply atomically replaces the active binding and returns the previous one
 // (nil on first apply).
 func Apply(b *RuntimeBinding) *RuntimeBinding {
-	return current.Swap(b)
+	return apply(b, false)
+}
+
+// ApplyPreservingRuntime replaces the binding, keeping the allocation for the
+// same sandbox and the telemetry revision if its attribution also stays the same.
+func ApplyPreservingRuntime(b *RuntimeBinding) {
+	apply(b, true)
+}
+
+func apply(b *RuntimeBinding, preserveRuntime bool) *RuntimeBinding {
+	newAllocation := new(allocation)
+	next := &Snapshot{binding: b}
+	for {
+		previous := current.Load()
+		old := previous.Binding()
+		next.allocation = newAllocation
+		next.telemetryRevision = previous.TelemetryRevision() + 1
+		if preserveRuntime && old != nil && b != nil && old.SandboxID == b.SandboxID {
+			next.allocation = previous.allocation
+			if old.Generation == b.Generation && maps.Equal(old.TelemetryAttrs, b.TelemetryAttrs) {
+				next.telemetryRevision = previous.TelemetryRevision()
+			}
+		}
+		if current.CompareAndSwap(previous, next) {
+			return old
+		}
+	}
 }
 
 // ParseAccessTokenHash decodes a "sha256:<hex>" digest into 32 bytes.

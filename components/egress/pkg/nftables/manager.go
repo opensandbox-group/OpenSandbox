@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,13 +30,17 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 )
 
+// TableName is the sidecar-owned nftables policy table.
+const TableName = "opensandbox"
+
 const (
-	tableName                        = "opensandbox"
+	tableName                        = TableName
 	chainName                        = "egress"
 	allowV4Set                       = "allow_v4"
 	allowV6Set                       = "allow_v6"
@@ -49,6 +54,13 @@ const (
 type runner func(ctx context.Context, script string) ([]byte, error)
 
 type Options struct {
+	ControlTraffic bool // Trusted sidecar scan notification and telemetry sockets.
+	// ContainmentIngressPorts admits only replies to inbound TCP connections
+	// on administrator-owned containment ports, before established teardown.
+	// It is effective only with ControlTraffic; callers enable it for quarantine.
+	ContainmentIngressPorts []uint16
+	DropTelemetry           *droptelemetry.Runtime
+
 	// QuiesceOnApplyFailure freezes runtime writes on an unknown static effect.
 	// Explicit Quiesce calls always take effect, regardless of this option.
 	QuiesceOnApplyFailure bool
@@ -116,11 +128,12 @@ func NewManagerWithOptions(opts Options) *Manager {
 }
 
 func newManager(r runner, opts Options) *Manager {
+	opts.ContainmentIngressPorts = slices.Clone(opts.ContainmentIngressPorts)
 	if opts.ConnectionRefreshInterval <= 0 {
 		opts.ConnectionRefreshInterval = defaultConnectionRefreshInterval
 	}
 	return &Manager{
-		run:     r,
+		run:     runner(opts.DropTelemetry.Wrap(droptelemetry.Runner(r), dropReason)),
 		opts:    opts,
 		tracker: newConnectionTracker(),
 		domains: make(map[string]*resolvedDomain),
@@ -241,6 +254,8 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	if p == nil {
 		p = policy.DefaultDenyPolicy()
 	}
+	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	plan, err := m.prepareStaticApplyLocked(ctx, p, buildDrops, true)
 	if err != nil {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
@@ -523,6 +538,8 @@ func (m *Manager) StartConnectionRefresh(ctx context.Context) {
 func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	script := fmt.Sprintf("delete table inet %s\n", tableName)
 	_, err := m.run(ctx, script)
 	if err != nil {
@@ -604,6 +621,21 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	// catch them: DNS replies from the :15353 redirect (ct established, daddr
 	// the sandbox's own address), loopback TCP, marked proxy upstream flows,
 	// IPv6 ND and the upstream-proxy dial are all accepted before any drop.
+	if opts.ControlTraffic {
+		if len(opts.ContainmentIngressPorts) > 64 {
+			return "", errors.New("at most 64 containment ingress ports")
+		}
+		ports := slices.Clone(opts.ContainmentIngressPorts)
+		slices.Sort(ports)
+		for _, port := range slices.Compact(ports) {
+			if port == 0 {
+				return "", errors.New("invalid containment ingress port")
+			}
+			fmt.Fprintf(&b, "add rule inet %s %s meta l4proto tcp ct direction reply ct original proto-dst %d accept\n", tableName, chainName, port)
+		}
+		fmt.Fprintf(&b, "add rule inet %s %s meta mark 0x10 accept\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s meta mark 0x8 accept\n", tableName, chainName)
+	}
 	fmt.Fprintf(&b, "add rule inet %s %s meta mark %s accept\n", tableName, chainName, constants.MarkHex)
 	fmt.Fprintf(&b, "add rule inet %s %s oifname \"lo\" accept\n", tableName, chainName)
 	// IPv6 neighbor discovery is locally generated ICMPv6 that never matches an allow set: without

@@ -662,7 +662,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: chmodFiles
       tags:
         - Filesystem
@@ -1212,7 +1212,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: identityChmodFiles
       tags:
         - FilesystemIdentity
@@ -1757,9 +1757,9 @@ paths:
     get:
       summary: Get system metrics
       description: |
-        Retrieves current system resource metrics including CPU usage percentage,
-        CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-        of system resource utilization at the time of request.
+        Returns the latest collected snapshot of system resource metrics, including
+        CPU usage percentage, CPU core count, total memory, and used memory. The
+        timestamp records when the snapshot was collected.
       operationId: getMetrics
       tags:
         - Metric
@@ -2824,11 +2824,11 @@ components:
           example: 2025-11-16T14:30:45Z
         owner:
           type: string
-          description: File owner username
+          description: File owner name, or a decimal UID string if unmapped on Unix
           example: admin
         group:
           type: string
-          description: File group name
+          description: File group name, or a decimal GID string if unmapped on Unix
           example: admin
         mode:
           type: integer
@@ -2842,11 +2842,11 @@ components:
       properties:
         owner:
           type: string
-          description: Owner username
+          description: Owner name or decimal UID string on ordinary Unix filesystem routes
           example: root
         group:
           type: string
-          description: Group name
+          description: Group name or decimal GID string on ordinary Unix filesystem routes
           example: root
         mode:
           type: integer
@@ -2865,11 +2865,11 @@ components:
           example: /workspace/upload.txt
         owner:
           type: string
-          description: File owner
+          description: File owner name or decimal UID string on ordinary Unix filesystem routes
           example: admin
         group:
           type: string
-          description: File group
+          description: File group name or decimal GID string on ordinary Unix filesystem routes
           example: admin
         mode:
           type: integer
@@ -3425,6 +3425,10 @@ components:
             ebpf:
               $ref: "#/components/schemas/HardeningLayerState"
               description: eBPF exec/connect/privilege observation.
+            cgroup_qos:
+              $ref: "#/components/schemas/HardeningLayerState"
+              description: >-
+                Cgroup v2 system/workload QoS isolation (OSEP-0031 Phase 2).
 
     HardeningLayerState:
       type: object

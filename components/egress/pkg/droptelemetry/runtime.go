@@ -143,6 +143,10 @@ func (r *Runtime) Wrap(run Runner, reasonFor func(string) Reason) Runner {
 		return run
 	}
 	return func(ctx context.Context, script string) ([]byte, error) {
+		// Element updates and subject removal retain shared counters; owners serialize table writes.
+		if counterPreserving(script) {
+			return run(ctx, script)
+		}
 		if ctx.Value(replacementContextKey{}) != r {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -150,9 +154,9 @@ func (r *Runtime) Wrap(run Runner, reasonFor func(string) Reason) Runner {
 		if r.config.Mode == Off || r.config.Mode == "" {
 			return run(ctx, script)
 		}
-		rendered, err := Instrument(script, r.config, reasonFor)
+		rendered, err := Instrument(script, r.table, r.config, reasonFor)
 		if err != nil {
-			return nil, err
+			return nil, &InstrumentError{Err: err}
 		}
 		replace := hasTableStatement(script, "delete", r.table)
 		create := hasTableStatement(script, "add", r.table)
@@ -178,14 +182,18 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 	}
 	stop := func() {}
 	stopped := false
+	samplingReady := false
 	if cfg.Mode == Sample {
 		closeNF, err := bind(ctx, cfg, func(p Packet) {
 			r.mu.Lock()
-			if !stopped && r.config.Mode == Sample && ctx.Err() == nil {
+			active := samplingReady && !stopped && r.config.Mode == Sample && ctx.Err() == nil
+			if active {
 				telemetry.SetDropSampler(true, "")
 			}
 			r.mu.Unlock()
-			onPacket(p)
+			if active {
+				onPacket(p)
+			}
 		}, func(err error) {
 			telemetry.SetDropSampler(false, "receive")
 			log.Warnf("drop telemetry receiver: %v", err)
@@ -208,6 +216,9 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 			telemetry.SetDropSampler(false, cause)
 			log.Warnf("drop telemetry: sampling disabled (cause=%s): %v", cause, err)
 		} else {
+			r.mu.Lock()
+			samplingReady = true
+			r.mu.Unlock()
 			stop = closeNF
 			telemetry.SetDropSampler(true, "")
 		}
@@ -253,4 +264,30 @@ func hasTableStatement(script, verb, table string) bool {
 		}
 	}
 	return false
+}
+
+// InstrumentError identifies a rendering rejection before the runner was invoked.
+type InstrumentError struct{ Err error }
+
+func (e *InstrumentError) Error() string { return e.Err.Error() }
+func (e *InstrumentError) Unwrap() error { return e.Err }
+
+func counterPreserving(script string) bool {
+	found := false
+	for _, line := range strings.Split(script, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if len(f) < 5 || strings.ContainsAny(line, ";#") {
+			return false
+		}
+		if !(f[1] == "element" && (f[0] == "add" || f[0] == "delete")) &&
+			!(f[1] == "chain" && (f[0] == "delete" || f[0] == "flush")) &&
+			!(f[0] == "delete" && f[1] == "set") {
+			return false
+		}
+		found = true
+	}
+	return found
 }

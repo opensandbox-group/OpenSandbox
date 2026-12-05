@@ -106,7 +106,11 @@ func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMo
 	var conn *grpc.ClientConn
 	var tokens *fastPathTokenSource
 	if auth.Disabled {
-		conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
 	} else {
 		tokens, err = newFastPathTokenSource(auth)
 		if err != nil {
@@ -116,7 +120,12 @@ func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMo
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
-		conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(transport), grpc.WithPerRPCCredentials(tokens))
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(transport),
+			grpc.WithPerRPCCredentials(tokens),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("create FastPath client: %w", err)
@@ -288,6 +297,22 @@ func (p *FastSandboxProvider) Invalidate(target EndpointTarget) {
 	p.mu.Lock()
 	delete(p.cache, target)
 	p.mu.Unlock()
+}
+
+// InvalidateIfCurrent retires the cached route only when it still matches the
+// endpoint observed by the failed request.
+func (p *FastSandboxProvider) InvalidateIfCurrent(target EndpointTarget, expected EndpointInfo) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current, ok := p.cache[target]
+	if ok && sameEndpointRoute(current, expected) {
+		delete(p.cache, target)
+	}
+}
+
+func sameEndpointRoute(current, expected EndpointInfo) bool {
+	return current.UpstreamURL == expected.UpstreamURL &&
+		current.UpstreamHeaders.Get(FastSandboxCredential) == expected.UpstreamHeaders.Get(FastSandboxCredential)
 }
 
 func (p *FastSandboxProvider) cached(target EndpointTarget) (EndpointInfo, bool) {

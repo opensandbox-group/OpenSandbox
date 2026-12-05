@@ -1011,7 +1011,7 @@ class Sandbox internal constructor(
         /**
          * Sandbox entrypoint
          */
-        private var entrypoint: List<String> = listOf("tail", "-f", "/dev/null")
+        private var entrypoint: List<String>? = null
 
         /**
          * Resource limits config
@@ -1549,7 +1549,7 @@ class Sandbox internal constructor(
             return create(
                 imageSpec = spec,
                 snapshotId = snapshotId,
-                entrypoint = entrypoint,
+                entrypoint = entrypoint ?: spec?.let { listOf("tail", "-f", "/dev/null") },
                 env = env,
                 metadata = metadata,
                 timeout = timeout,

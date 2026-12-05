@@ -241,6 +241,30 @@ func TestServeHTTPAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) {
 	}
 }
 
+func TestServeHTTPKeepsHTTP2ConnectionOpenWhenRequestBodyIsLeftUnread(t *testing.T) {
+	// On HTTP/2 net/http turns "Connection: close" into a GOAWAY that tears the
+	// client's connection down, so only HTTP/1.1 responses may announce it.
+	for _, protoMajor := range []int{1, 2} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "http://gateway/", nil)
+		request.ProtoMajor, request.ProtoMinor, request.Proto = protoMajor, 0, "HTTP/1.1"
+		if protoMajor == 2 {
+			request.Proto = "HTTP/2.0"
+		}
+		request.Body = io.NopCloser(strings.NewReader("x"))
+		request.ContentLength = 300 << 10
+
+		NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil).ServeHTTP(recorder, request)
+
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+		if protoMajor == 1 {
+			require.Equal(t, "close", recorder.Header().Get("Connection"))
+		} else {
+			require.Empty(t, recorder.Header().Get("Connection"))
+		}
+	}
+}
+
 func TestGetClientIP(t *testing.T) {
 	proxy := &Proxy{}
 
@@ -250,28 +274,28 @@ func TestGetClientIP(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
-	req.Header.Set(XRealIP, "203.0.113.5")
+	req.Header.Set(xRealIP, "203.0.113.5")
 	assert.Equal(t, "203.0.113.5", proxy.getClientIP(req))
 
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
-	req.Header.Set(XForwardedFor, "10.0.0.1, 198.51.100.2")
+	req.Header.Set(xForwardedFor, "10.0.0.1, 198.51.100.2")
 	assert.Equal(t, "10.0.0.1", proxy.getClientIP(req))
 
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
-	req.Header.Set(XForwardedFor, "10.0.0.1,198.51.100.2")
+	req.Header.Set(xForwardedFor, "10.0.0.1,198.51.100.2")
 	assert.Equal(t, "10.0.0.1", proxy.getClientIP(req))
 
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
-	req.Header.Set(XForwardedFor, " 10.0.0.1 ")
+	req.Header.Set(xForwardedFor, " 10.0.0.1 ")
 	assert.Equal(t, "10.0.0.1", proxy.getClientIP(req))
 
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
-	req.Header.Set(XForwardedFor, ", 198.51.100.2")
-	req.Header.Set(XRealIP, "203.0.113.5")
+	req.Header.Set(xForwardedFor, ", 198.51.100.2")
+	req.Header.Set(xRealIP, "203.0.113.5")
 	assert.Equal(t, "203.0.113.5", proxy.getClientIP(req))
 }
 
