@@ -40,8 +40,10 @@ import (
 )
 
 const (
-	disappearanceGrace = 30 * time.Second
-	maxInFlightChunks  = 8
+	disappearanceGrace  = 30 * time.Second
+	readChunkBytes      = 8 << 10
+	chunkBudgetOverhead = 1024
+	maxInFlightChunks   = config.InternalBatchMaxItems
 )
 
 var errIrregularFile = errors.New("VM console path is not a regular file")
@@ -84,7 +86,7 @@ type streamRuntime struct {
 	file               *os.File
 	pending            string
 	inflight           []pendingChunk
-	recentCommitted    [16]int64
+	recentCommitted    [maxInFlightChunks * 2]int64
 	recentCommittedSeq uint64
 	recentCommittedPos int
 	ending             bool
@@ -115,7 +117,7 @@ func (st *streamRuntime) inflightBytes() int64 {
 
 func (st *streamRuntime) recordCommittedOffset(seq uint64, offset int64) {
 	if st.recentCommittedSeq != seq {
-		st.recentCommitted = [16]int64{}
+		st.recentCommitted = [maxInFlightChunks * 2]int64{}
 		st.recentCommittedSeq = seq
 		st.recentCommittedPos = 0
 	}
@@ -259,7 +261,7 @@ func (s *source) takeDirty() []*streamRuntime {
 }
 
 func (s *source) inFlightWindow(chunkSize int64) (int, int64) {
-	perChunkBudget := chunkSize + 1024
+	perChunkBudget := chunkSize + chunkBudgetOverhead
 	if perChunkBudget <= 0 || s.cfg.PerSandboxQueueBytes <= perChunkBudget {
 		return 1, max(perChunkBudget, s.cfg.PerSandboxQueueBytes)
 	}
@@ -882,13 +884,13 @@ func (s *source) readPipelinedLocked(st *streamRuntime) (*api.SourceEvent, error
 		st.mu.Unlock()
 		return nil, nil
 	}
-	chunkSize := min(int64(64<<10), s.cfg.PerSandboxQueueBytes-1024)
+	chunkSize := min(int64(readChunkBytes), s.cfg.PerSandboxQueueBytes-chunkBudgetOverhead)
 	if chunkSize <= 0 {
 		st.mu.Unlock()
 		return nil, errors.New("VM console queue budget is too small")
 	}
 	maxChunks, maxBudget := s.inFlightWindow(chunkSize)
-	if len(st.inflight) >= maxChunks || st.inflightBytes()+chunkSize+1024 > maxBudget {
+	if len(st.inflight) >= maxChunks || st.inflightBytes()+chunkSize+chunkBudgetOverhead > maxBudget {
 		st.mu.Unlock()
 		return nil, nil
 	}
@@ -941,7 +943,7 @@ func (s *source) readPipelinedLocked(st *streamRuntime) (*api.SourceEvent, error
 		sequence:    seq,
 		startOffset: cursor,
 		endOffset:   cursor + int64(n),
-		bytes:       int64(n) + 1024,
+		bytes:       int64(n) + chunkBudgetOverhead,
 	})
 	st.syncPending()
 	return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: resource, Body: body[:n]}, StreamRef: streamRef(uid), Metadata: meta, RecordID: id, AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: id, StreamRef: streamRef(uid), Value: value}}}, nil
@@ -1011,7 +1013,7 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 		}
 
 		if info.Size() > st.Offset {
-			chunkSize := min(int64(64<<10), s.cfg.PerSandboxQueueBytes-1024)
+			chunkSize := min(int64(readChunkBytes), s.cfg.PerSandboxQueueBytes-chunkBudgetOverhead)
 			if chunkSize <= 0 {
 				return nil, errors.New("VM console queue budget is too small")
 			}
@@ -1029,7 +1031,7 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 					sequence:    st.Sequence,
 					startOffset: st.Offset,
 					endOffset:   st.Offset + int64(n),
-					bytes:       int64(n) + 1024,
+					bytes:       int64(n) + chunkBudgetOverhead,
 				}}
 				st.pending = id
 				return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: st.Resource, Body: body[:n]}, StreamRef: streamRef(st.UID), Metadata: metadata(st), RecordID: id, AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: id, StreamRef: streamRef(st.UID), Value: value}}}, nil

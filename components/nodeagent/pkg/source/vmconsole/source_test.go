@@ -24,12 +24,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/pipeline"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 )
@@ -475,14 +478,21 @@ func TestReplacementDrainsBeforeSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			acknowledge(t, s, first)
-			tail, err := s.read(st, tc.ended)
-			if err != nil {
-				t.Fatal(err)
+			drained := append([]byte(nil), first.Delivery.Record.Body...)
+			for len(drained) < len(payload) {
+				tail, err := s.read(st, tc.ended)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tail == nil || tail.Delivery == nil || len(tail.Delivery.Record.Body) == 0 {
+					t.Fatalf("replacement discarded readable old tail after %d/%d bytes", len(drained), len(payload))
+				}
+				drained = append(drained, tail.Delivery.Record.Body...)
+				acknowledge(t, s, tail)
 			}
-			if tail == nil || !bytes.Equal(tail.Delivery.Record.Body, payload[len(first.Delivery.Record.Body):]) {
-				t.Fatal("replacement discarded readable old tail")
+			if !bytes.Equal(drained, payload) {
+				t.Fatal("replacement corrupted readable old tail")
 			}
-			acknowledge(t, s, tail)
 			if _, err := s.read(st, tc.ended); err != nil {
 				t.Fatal(err)
 			}
@@ -1013,5 +1023,161 @@ func BenchmarkVMConsole100IdlePlusActive4MiB(b *testing.B) {
 		cancel()
 		_ = s.Stop(context.Background())
 		_ = db.Close()
+	}
+}
+
+type pipelineCaptureSink struct {
+	mu      sync.Mutex
+	payload []byte
+	batches int
+	done    chan struct{}
+	target  int
+}
+
+func (s *pipelineCaptureSink) Capabilities() api.Capabilities {
+	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindVMConsole}}
+}
+
+func (s *pipelineCaptureSink) Guarantee() api.DeliveryGuarantee {
+	return api.GuaranteeDurable
+}
+
+func (s *pipelineCaptureSink) Consume(_ context.Context, batch api.Batch) error {
+	s.mu.Lock()
+	for _, item := range batch.Items {
+		s.payload = append(s.payload, item.Record.Body...)
+	}
+	s.batches++
+	reached := len(s.payload) >= s.target
+	s.mu.Unlock()
+	if reached {
+		select {
+		case <-s.done:
+		default:
+			close(s.done)
+		}
+	}
+	return nil
+}
+
+func (s *pipelineCaptureSink) Finalize(context.Context, api.FinalizeRequest) error { return nil }
+func (s *pipelineCaptureSink) Close(context.Context) error                         { return nil }
+
+func TestVMConsoleInFlightWindowTriggersPipelineBatchFlushWithoutTimerWait(t *testing.T) {
+	requireFileIdentity(t)
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "vmconsole-pipeline", 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	private, err := db.SourceState(api.SourceNameVMConsole)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const totalBytes = 4 << 20 // 4 MiB = 512 chunks of 8 KiB = 2 full 256-item batches
+	want := make([]byte, totalBytes)
+	for i := range want {
+		want[i] = byte('a' + (i % 26))
+	}
+	uid := "vm-throughput-4mib"
+	logPath := filepath.Join(root, "sandboxes", uid, "firecracker.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeMetadata(t, logPath, &streamRuntime{stream: stream{UID: uid, Resource: api.Resource{SandboxID: "sb-4mib", Namespace: "ns"}}}, 1)
+	if err := os.WriteFile(logPath, want, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &source{
+		cfg:     config.Config{VMConsoleRoot: root, PerSandboxQueueBytes: 4 << 20, NodeName: "node-a", ClusterID: "test"},
+		state:   private,
+		streams: make(map[string]*streamRuntime),
+		dirty:   make(map[string]struct{}),
+		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+	}
+	sink := &pipelineCaptureSink{
+		payload: make([]byte, 0, totalBytes),
+		done:    make(chan struct{}),
+		target:  totalBytes,
+	}
+	log := logger.MustNew(logger.Config{Level: "error"})
+	pipe, err := pipeline.New(pipeline.Config{
+		BatchMaxItems:        config.InternalBatchMaxItems,
+		FlushInterval:        config.InternalBatchFlushInterval,
+		SinkTimeout:          5 * time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    16 << 20,
+		PerSandboxQueueBytes: 4 << 20,
+		DropPolicy:           "block",
+	}, src, sink, db, "vmconsole-pipeline", log, func(err error) {
+		t.Errorf("unexpected pipeline error: %v", err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan api.SourceEvent, 32)
+	runCtx, cancel := context.WithCancel(context.Background())
+	pipeDone := make(chan error, 1)
+	started := time.Now()
+	if err := src.Start(runCtx, events); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		pipeDone <- pipe.Run(runCtx, events)
+	}()
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		_ = src.Stop(stopCtx)
+		<-pipeDone
+		_ = pipe.Close(stopCtx)
+	}()
+
+	select {
+	case <-sink.done:
+	case <-time.After(2 * time.Second):
+		sink.mu.Lock()
+		gotLen := len(sink.payload)
+		sink.mu.Unlock()
+		t.Fatalf("timed out waiting for 4 MiB pipeline flush: got %d/%d bytes", gotLen, totalBytes)
+	}
+
+	// Wait for the final batch ACK to advance st.Offset in vmconsole to 4 MiB.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		st := src.lookup(uid)
+		if st != nil {
+			st.mu.Lock()
+			ackedOffset := st.Offset
+			st.mu.Unlock()
+			if ackedOffset == totalBytes {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for 4 MiB ACK to commit in vmconsole")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	elapsed := time.Since(started)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("4 MiB VM console stream took %v (>= 500ms); item-count batch flush did not bypass 1s FlushInterval", elapsed)
+	}
+
+	sink.mu.Lock()
+	gotPayload := slices.Clone(sink.payload)
+	batches := sink.batches
+	sink.mu.Unlock()
+	if !bytes.Equal(gotPayload, want) {
+		t.Fatal("4 MiB VM console payload corrupted through pipeline")
+	}
+	if batches < 2 {
+		t.Fatalf("expected >= 2 full 256-item batches for 4 MiB, got %d", batches)
 	}
 }
