@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -140,17 +141,28 @@ func (q *eventQueue) signal() {
 	}
 }
 
-func (q *eventQueue) grow() {
-	newCap := 16
-	if len(q.buf) > 0 {
-		newCap = len(q.buf) * 2
+func nextQueueCap(minCap int) int {
+	if minCap <= 16 {
+		return 16
 	}
+	return 1 << bits.Len(uint(minCap-1))
+}
+
+func (q *eventQueue) resize(newCap int) {
 	next := make([]admittedEvent, newCap)
 	for i := 0; i < q.size; i++ {
 		next[i] = q.buf[(q.head+i)%len(q.buf)]
 	}
 	q.buf = next
 	q.head = 0
+}
+
+func (q *eventQueue) grow() {
+	newCap := 16
+	if len(q.buf) > 0 {
+		newCap = len(q.buf) * 2
+	}
+	q.resize(newCap)
 }
 
 func (q *eventQueue) push(item admittedEvent) bool {
@@ -186,9 +198,11 @@ func (q *eventQueue) pop() (admittedEvent, bool, bool) {
 	q.size--
 	if q.size == 0 {
 		q.head = 0
-		if len(q.buf) > 64 {
+		if len(q.buf) > 16 {
 			q.buf = nil
 		}
+	} else if len(q.buf) > 64 && q.size*4 <= len(q.buf) {
+		q.resize(nextQueueCap(q.size * 2))
 	}
 	hasMore := q.size > 0 || q.closed
 	q.mu.Unlock()

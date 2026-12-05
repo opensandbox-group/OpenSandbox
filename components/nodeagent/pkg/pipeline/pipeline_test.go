@@ -2831,3 +2831,105 @@ func BenchmarkPipelineSlowNeighborIsolation(b *testing.B) {
 	defer closeCancel()
 	_ = p.Close(closeCtx)
 }
+
+func TestEventQueueShrinksPartiallyDrainedBurstWithoutLosingFIFO(t *testing.T) {
+	q := newEventQueue()
+	const burstItems = 4096
+
+	makeEvent := func(seq int) admittedEvent {
+		id := fmt.Sprintf("ev-%d", seq)
+		return admittedEvent{
+			event: api.SourceEvent{
+				Delivery: &api.Delivery{
+					RecordID: id,
+					Record:   api.Record{Kind: api.RecordKindContainerLog, Body: []byte(id)},
+				},
+			},
+			bytes:     64,
+			sandboxID: "sb-shrink",
+		}
+	}
+
+	nextPush := 0
+	nextPop := 0
+	for range burstItems {
+		if !q.push(makeEvent(nextPush)) {
+			t.Fatalf("push(%d) failed on open queue", nextPush)
+		}
+		nextPush++
+	}
+	if len(q.buf) < burstItems {
+		t.Fatalf("peak len(q.buf)=%d, want >= %d", len(q.buf), burstItems)
+	}
+
+	// Drain down to 2 live items (never hitting q.size == 0).
+	for q.size > 2 {
+		got, ok, closed := q.pop()
+		if !ok || closed {
+			t.Fatalf("pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+		}
+		wantID := fmt.Sprintf("ev-%d", nextPop)
+		if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+			t.Fatalf("pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+		}
+		nextPop++
+	}
+	if q.size != 2 {
+		t.Fatalf("q.size=%d, want 2", q.size)
+	}
+	if len(q.buf) > 64 || cap(q.buf) > 64 {
+		t.Fatalf("partially drained queue retained oversized buffer: len=%d cap=%d, want <= 64", len(q.buf), cap(q.buf))
+	}
+
+	// Maintain a steady trickle oscillating between 1 and 3 live items across multiple ring wraparounds.
+	for step := range 256 {
+		if step%2 == 0 {
+			if !q.push(makeEvent(nextPush)) {
+				t.Fatalf("trickle push(%d) failed", nextPush)
+			}
+			nextPush++
+		} else {
+			// Pop twice, push twice so size visits 3 -> 2 -> 1 -> 2 -> 3 without ever reaching 0.
+			for range 2 {
+				got, ok, closed := q.pop()
+				if !ok || closed {
+					t.Fatalf("trickle pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+				}
+				wantID := fmt.Sprintf("ev-%d", nextPop)
+				if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+					t.Fatalf("trickle pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+				}
+				nextPop++
+			}
+			if q.size == 0 {
+				t.Fatal("queue unexpectedly hit size 0 during trickle phase")
+			}
+			if !q.push(makeEvent(nextPush)) {
+				t.Fatalf("trickle refill push(%d) failed", nextPush)
+			}
+			nextPush++
+		}
+		if q.size < 1 || q.size > 3 {
+			t.Fatalf("step %d: q.size=%d, want in [1, 3]", step, q.size)
+		}
+		if len(q.buf) > 64 || cap(q.buf) > 64 {
+			t.Fatalf("step %d: len(q.buf)=%d cap(q.buf)=%d, want <= 64", step, len(q.buf), cap(q.buf))
+		}
+	}
+
+	// Drain remaining live items and verify exact FIFO completion.
+	for q.size > 0 {
+		got, ok, closed := q.pop()
+		if !ok || closed {
+			t.Fatalf("final pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+		}
+		wantID := fmt.Sprintf("ev-%d", nextPop)
+		if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+			t.Fatalf("final pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+		}
+		nextPop++
+	}
+	if nextPop != nextPush {
+		t.Fatalf("popped %d events, pushed %d", nextPop, nextPush)
+	}
+}
