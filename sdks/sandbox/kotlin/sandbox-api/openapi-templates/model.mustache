@@ -27,13 +27,14 @@ import kotlinx.serialization.Serializable
 {{/allVars}}
  */
 @Serializable
-data class {{classname}}(
+@ConsistentCopyVisibility
+data class {{classname}} private constructor(
 {{#allVars}}
 {{#required}}{{>data_class_req_var}}{{/required}}{{^required}}{{>data_class_opt_var}}{{/required}}{{^-last}},{{/-last}}
 
 {{/allVars}}
 ) {
-    // Keep the JVM descriptors already published by sandbox-api, including copy$default.
+    // Keep the five-parameter public constructor and copy for callable references and existing JVM callers.
     constructor(cpuCount: Float, cpuUsedPct: Float, memTotalMib: Float, memUsedMib: Float, timestamp: Long) :
         this(cpuCount, cpuUsedPct, memTotalMib, memUsedMib, timestamp, null, null, null, null)
 

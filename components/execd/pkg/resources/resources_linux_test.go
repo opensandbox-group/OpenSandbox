@@ -159,6 +159,33 @@ func TestWorkloadThrottlingWithHostUsage(t *testing.T) {
 	require.Empty(t, got.workload)
 }
 
+func TestPartialQoSSavesBaseForThrottlingOnly(t *testing.T) {
+	mount := t.TempDir()
+	base := filepath.Join(mount, "sandbox")
+	system := filepath.Join(base, "opensandbox-system")
+	writeFile(t, filepath.Join(mount, "cgroup.controllers"), "cpu memory\n")
+	writeFile(t, filepath.Join(base, "cpu.stat"), "nr_throttled 12\nthrottled_usec 897\n")
+	writeFile(t, filepath.Join(system, "cpu.stat"), "usage_usec 100\nnr_throttled 0\n")
+	writeFile(t, filepath.Join(system, "cpu.max"), "50000 100000\n")
+	writeFile(t, filepath.Join(system, "memory.current"), "256\n")
+	writeFile(t, filepath.Join(system, "memory.max"), "4096\n")
+	overridePaths(t, "0::/sandbox/opensandbox-system\n", mount, "", nil, nil)
+	SetQoSCPUThrottlingBaseDir(base)
+	t.Cleanup(func() { SetQoSCPUThrottlingBaseDir("") })
+
+	source, err := newCgroupBackend()
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(system, "cpu.stat"), source.usagePath)
+	stats, err := source.memoryStats()
+	require.NoError(t, err)
+	require.Equal(t, MemoryUsage{UsedBytes: 256, TotalBytes: 4096}, stats)
+
+	_, counters, err := source.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(897))}, counters.base)
+	require.Empty(t, counters.workload)
+}
+
 func TestNewCgroupBackendV1(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "memory", "sandbox", "memory.usage_in_bytes"), "104857600\n")

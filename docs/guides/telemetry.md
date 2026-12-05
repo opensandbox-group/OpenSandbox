@@ -245,7 +245,7 @@ Both endpoints report the same background snapshot. When a CPU throttling field 
 | `workload_cpu_nr_throttled` | Workload throttled periods |
 | `workload_cpu_throttled_usec` | Workload throttled time in microseconds |
 
-Execd finds the base `cpu.stat` independently of the CPU and memory usage backend. On hybrid hosts it follows the hierarchy that owns the CPU controller. For a v1 CPU controller, it converts throttled time from nanoseconds to microseconds. For v2 QoS, execd keeps reading the base cgroup after moving into the system child, including when workload setup fails. It reports workload fields only when it can confirm a configured, active workload CPU quota.
+Execd finds the base `cpu.stat` independently of the CPU and memory usage backend. On hybrid hosts it follows the hierarchy that owns the CPU controller. For a v1 CPU controller, it converts throttled time from nanoseconds to microseconds. If v2 QoS workload setup fails after execd moves into the system child, CPU throttling sampling still reads the base cgroup and the OOM watcher follows execd's current cgroup. Execd reports workload fields only when it can confirm a configured, active workload CPU quota.
 
 Each counter starts at zero on its first valid sample for the allocation. Renewing the binding for the same allocation preserves its baseline. An unavailable counter is omitted, while a valid zero is reported as `0`. If a counter goes backwards, execd omits that counter for one sample and uses the lower reading as its new baseline.
 

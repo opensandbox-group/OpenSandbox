@@ -22,7 +22,8 @@
 #   4. POST /command atomic placement into 0::/opensandbox-workload (CLONE_INTO_CGROUP)
 #   5. /ping responsiveness under 8-worker 1-vCPU contention
 #   6. Workload-contained OOM kill leaving execd healthy
-#   7. CPU throttling counters for base and workload quotas, including partial QoS setup
+#   7. CPU throttling counters for base and workload quotas
+#   8. Base throttling and system OOM detection after partial QoS setup
 #
 # Prerequisites: docker (with cgroup v2), go
 #
@@ -259,9 +260,17 @@ cat >"${TMP_DIR}/verify-throttling.sh" <<'EOF'
 set -eu
 
 echo "=== Verify CPU throttling attribution (${QOS_SMOKE_MODE}) ==="
+CGROUP_BASE=/sys/fs/cgroup
 if [ "${QOS_SMOKE_MODE}" = degraded ]; then
-  printf '1\n' >/sys/fs/cgroup/cgroup.max.descendants
+  mkdir "${CGROUP_BASE}/runner" "${CGROUP_BASE}/sandbox"
+  printf '0\n' >"${CGROUP_BASE}/runner/cgroup.procs"
+  printf '+cpu +memory +pids\n' >"${CGROUP_BASE}/cgroup.subtree_control"
+  CGROUP_BASE="${CGROUP_BASE}/sandbox"
+  printf '1\n' >"${CGROUP_BASE}/cgroup.max.descendants"
+  # Emulate memory_localevents for the base in this mount namespace.
+  mount --bind "${CGROUP_BASE}/memory.events.local" "${CGROUP_BASE}/memory.events"
 fi
+export CGROUP_BASE
 
 cat >/tmp/isolation-throttling.toml <<'TOML'
 [qos]
@@ -272,8 +281,13 @@ enabled = true
 workload_cpu_max_percent = 50
 TOML
 
-EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-throttling.toml \
-  /usr/local/bin/execd --init --port 44774 -- /bin/sleep 300 >/tmp/execd-throttling.log 2>&1 &
+(
+  if [ "${QOS_SMOKE_MODE}" = degraded ]; then
+    printf '0\n' >"${CGROUP_BASE}/cgroup.procs"
+  fi
+  EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-throttling.toml \
+    exec /usr/local/bin/execd --init --port 44774 -- /bin/sleep 300
+) >/tmp/execd-throttling.log 2>&1 &
 EXECD_PID=$!
 export EXECD_PID
 trap 'kill "${EXECD_PID}" 2>/dev/null || true' EXIT
@@ -282,6 +296,7 @@ if ! python3 - <<'PY'
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -289,7 +304,7 @@ import urllib.error
 import urllib.request
 
 url = "http://127.0.0.1:44774"
-base = Path("/sys/fs/cgroup")
+base = Path(os.environ["CGROUP_BASE"])
 system = base / "opensandbox-system"
 workload = base / "opensandbox-workload"
 burn = "import time\nend = time.monotonic() + 3\nwhile time.monotonic() < end: pass"
@@ -351,6 +366,9 @@ def assert_deltas(before, after, prefix):
 def join_system():
     (system / "cgroup.procs").write_text("0")
 
+def oom_kills(group):
+    return int(dict(line.split() for line in (group / "memory.events").read_text().splitlines())["oom_kill"])
+
 for _ in range(50):
     try:
         get_metrics()
@@ -368,10 +386,27 @@ else:
 (base / "cpu.max").write_text("25000 100000")
 before = stable_snapshot()
 assert all(value == 0 for key, value in before[1].items() if key.startswith("workload_")), before
-subprocess.run([sys.executable, "-c", burn], preexec_fn=None if degraded else join_system, check=True, timeout=8)
+subprocess.run([sys.executable, "-c", burn], preexec_fn=join_system, check=True, timeout=8)
 assert_deltas(before, stable_snapshot(), "cpu_")
 
 if degraded:
+    log = Path("/tmp/execd-throttling.log")
+    (system / "memory.max").write_text(str(96 * 1024 * 1024))
+    base_kills, system_kills = oom_kills(base), oom_kills(system)
+    allocate = "from pathlib import Path\nPath('/proc/self/oom_score_adj').write_text('1000')\nbytearray(128 * 1024 * 1024)"
+    victim = subprocess.run([sys.executable, "-c", allocate], preexec_fn=join_system, timeout=12)
+    assert victim.returncode == -signal.SIGKILL, victim.returncode
+    assert oom_kills(system) == system_kills + 1
+    assert oom_kills(base) == base_kills
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if any("detected 1 OOM kill(s)" in line and "cgroup=/sandbox/opensandbox-system" in line
+               for line in log.read_text().splitlines()):
+            print("OK: system OOM detected with local-only base events", flush=True)
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("system OOM was missing from execd's watcher output")
     sys.exit(0)
 
 (base / "cpu.max").write_text("100000 100000")
