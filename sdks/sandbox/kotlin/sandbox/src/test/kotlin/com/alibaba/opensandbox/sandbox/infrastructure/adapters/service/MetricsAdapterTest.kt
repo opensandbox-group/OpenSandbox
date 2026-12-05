@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.api.models.execd.Metrics
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxMetrics
+import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -106,12 +107,23 @@ class MetricsAdapterTest {
         val legacy = type.getConstructor(*parameters).newInstance(*args)
         assertNull(legacy.cpuNrThrottled)
 
-        val measured = legacy.copy(cpuNrThrottled = 0L, workloadCpuThrottledUsec = 80L)
+        val payload =
+            """{"cpu_count":2.0,"cpu_used_pct":12.5,"mem_total_mib":1024.0,"mem_used_mib":300.0,"timestamp":100,"cpu_nr_throttled":0,"workload_cpu_throttled_usec":80}"""
+        val measured = Json.decodeFromString(Metrics.serializer(), payload)
+        assertEquals(Json.parseToJsonElement(payload), Json.encodeToJsonElement(Metrics.serializer(), measured))
         val copied = type.getMethod("copy", *parameters).invoke(measured, *args)
         assertEquals(measured, copied)
 
         val copyDefault =
             type.getMethod("copy\$default", type, *parameters, java.lang.Integer.TYPE, Any::class.java)
         assertEquals(measured.copy(timestamp = 200L), copyDefault.invoke(null, measured, 0f, 0f, 0f, 0f, 200L, 15, null))
+    }
+
+    @Test
+    fun `generated Metrics callable references keep their original arity`() {
+        val factory = ::Metrics
+        val duplicate = Metrics::copy
+        val metrics = factory(2f, 12.5f, 1024f, 300f, 100L)
+        assertEquals(200L, duplicate(metrics, 2f, 12.5f, 1024f, 300f, 200L).timestamp)
     }
 }

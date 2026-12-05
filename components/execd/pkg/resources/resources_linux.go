@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
@@ -42,6 +43,14 @@ var (
 // errNoLimitedCgroup: no visible cgroup carries a configured resource limit,
 // so the cgroup cannot describe a sandbox resource boundary.
 var errNoLimitedCgroup = errors.New("no sandbox cgroup with configured resource limits")
+
+var qosCPUThrottlingBaseDir atomic.Value
+
+// SetQoSCPUThrottlingBaseDir records the v2 base before QoS moves execd into
+// a child. It is consulted only for base throttling when QoS setup is incomplete.
+func SetQoSCPUThrottlingBaseDir(dir string) {
+	qosCPUThrottlingBaseDir.Store(dir)
+}
 
 // newBackend prefers the sandbox cgroup and falls back to the host view:
 // without a configured limit the cgroup does not represent the sandbox
@@ -78,8 +87,7 @@ func newCgroupBackend() (*cgroupBackend, error) {
 	unifiedRel := cgroupfs.UnifiedRelPath(entries)
 	b := &cgroupBackend{}
 	var v2Mount string
-	// Usage switches to the QoS base only after the workload child is set up.
-	if scoped && scope.WorkloadDir != "" {
+	if scoped {
 		b = newCgroupV2BackendAtDir(baseDir)
 		if scope.WorkloadCPUQuotaConfigured {
 			b.workloadDir = scope.WorkloadDir
@@ -96,6 +104,7 @@ func newCgroupBackend() (*cgroupBackend, error) {
 
 	// The CPU controller's hierarchy and the original QoS base determine
 	// throttling attribution independently of where CPU and memory usage come from.
+	savedBaseDir, _ := qosCPUThrottlingBaseDir.Load().(string)
 	switch {
 	case cpuRel != "":
 		if cpuDir != "" {
@@ -104,6 +113,8 @@ func newCgroupBackend() (*cgroupBackend, error) {
 		}
 	case scoped:
 		b.baseCPUStatPath = filepath.Join(baseDir, "cpu.stat")
+	case savedBaseDir != "":
+		b.baseCPUStatPath = filepath.Join(savedBaseDir, "cpu.stat")
 	case v2Mount != "":
 		b.baseCPUStatPath = filepath.Join(cgroupfs.Dir(mountinfo, v2Mount, unifiedRel), "cpu.stat")
 	}

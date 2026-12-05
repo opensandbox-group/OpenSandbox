@@ -141,7 +141,7 @@ func TestInitCgroupQoS_HappyPath(t *testing.T) {
 	assert.Nil(t, skippedCmd.SysProcAttr)
 }
 
-func TestInitCgroupQoS_PreservesBaseWhenWorkloadCreationFails(t *testing.T) {
+func TestInitCgroupQoS_DoesNotRegisterScopeWhenWorkloadCreationFails(t *testing.T) {
 	baseDir := setupFakeCgroupV2Env(t, "cpu memory pids")
 	workloadDir := filepath.Join(baseDir, cgroupWorkloadDirName)
 	require.NoError(t, os.WriteFile(workloadDir, nil, 0o644))
@@ -156,11 +156,8 @@ func TestInitCgroupQoS_PreservesBaseWhenWorkloadCreationFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "4242", string(moved))
 
-	scope, ok := cgroupfs.GetSandboxV2Scope()
-	require.True(t, ok)
-	require.Equal(t, baseDir, scope.BaseDir)
-	require.Empty(t, scope.WorkloadDir)
-	require.False(t, scope.WorkloadCPUQuotaConfigured)
+	_, registered := cgroupfs.GetSandboxV2Scope()
+	require.False(t, registered)
 }
 
 func TestInitCgroupQoS_AutoMount(t *testing.T) {
