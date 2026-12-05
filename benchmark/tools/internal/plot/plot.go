@@ -355,6 +355,10 @@ func (st densityStepData) withHostMemorySnapshot(snap *HostMemorySnapshot) densi
 	return st
 }
 
+func (snap *HostMemorySnapshot) densityStep() densityStepData {
+	return densityStepData{LiveSandboxes: snap.FirecrackerCount}.withHostMemorySnapshot(snap)
+}
+
 func densityMemorySteps(steps []densityStepData, hostMem *HostMemoryProfile) []densityStepData {
 	if hostMem == nil || len(hostMem.StepSnapshots) == 0 {
 		return steps
@@ -362,9 +366,7 @@ func densityMemorySteps(steps []densityStepData, hostMem *HostMemoryProfile) []d
 	if len(steps) == 0 {
 		out := make([]densityStepData, 0, len(hostMem.StepSnapshots))
 		for i := range hostMem.StepSnapshots {
-			snap := &hostMem.StepSnapshots[i]
-			st := densityStepData{LiveSandboxes: snap.FirecrackerCount}
-			out = append(out, st.withHostMemorySnapshot(snap))
+			out = append(out, hostMem.StepSnapshots[i].densityStep())
 		}
 		return out
 	}
@@ -709,7 +711,7 @@ func renderSummarySection(secNum int, rep *report.Report, hostMem *HostMemoryPro
 	}
 
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
-		peak := densityStepData{}.withHostMemorySnapshot(hostMem.PeakSnapshot)
+		peak := hostMem.PeakSnapshot.densityStep()
 		rows = append(rows, summaryRow{
 			Metric:  "Per-Sandbox Memory Footprint",
 			Value:   peak.hostMemoryLabel(" MiB/sbx"),
@@ -1349,7 +1351,11 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 			hasAnyMem = true
 			maxMem = math.Max(maxMem, *p.DeltaMemAvailableMiBPerSbx)
 		} else {
-			missingStages = append(missingStages, fmt.Sprintf("target %d, %s", p.TargetCount, p.hostMemoryLabel("")))
+			stage := fmt.Sprintf("target %d", p.TargetCount)
+			if len(steps) == 0 {
+				stage = fmt.Sprintf("%d live VMs", p.LiveSandboxes)
+			}
+			missingStages = append(missingStages, fmt.Sprintf("%s, %s", stage, p.hostMemoryLabel("")))
 		}
 		if p.FCPssMiBPerSbx > 0 {
 			hasAnyMem = true
@@ -1485,10 +1491,10 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	}
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
 		pk := hostMem.PeakSnapshot
-		peak := densityStepData{}.withHostMemorySnapshot(pk)
+		peak := pk.densityStep()
 		extraTable.WriteString("<table class=\"booktabs\"><thead><tr><th>Target Node</th><th class=\"num\">Peak VMs</th><th class=\"num\">Host ΔMemAvail (MiB/sbx)</th><th class=\"num\">Firecracker PSS (MiB/sbx)</th><th class=\"num\">Firecracker RSS (MiB/sbx)</th></tr></thead><tbody>")
 		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%s</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
-			html.EscapeString(hostMem.TargetNode), pk.FirecrackerCount, peak.hostMemoryLabel(""), pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerRSSMiBPerSandbox))
+			html.EscapeString(hostMem.TargetNode), peak.LiveSandboxes, peak.hostMemoryLabel(""), peak.FCPssMiBPerSbx, pk.FirecrackerRSSMiBPerSandbox))
 		extraTable.WriteString("</tbody></table>")
 	}
 
