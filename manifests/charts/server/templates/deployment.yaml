@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+{{- include "opensandbox-server.validateServerPort" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,7 +77,7 @@ spec:
             - "/etc/opensandbox/config.toml"
           ports:
             - name: http
-              containerPort: 80
+              containerPort: {{ .Values.server.port }}
               protocol: TCP
           env:
             - name: SANDBOX_CONFIG_PATH

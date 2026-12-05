@@ -62,6 +62,10 @@ server:
   nodeSelector: {}
   # -- Pod-level security context for the server pod.
   podSecurityContext: {}
+  # -- Port the server container listens on. Must match [server].port in configToml.
+  # Set both to an unprivileged port such as 8080 when port 80 is unavailable
+  # (for example under OpenShift's restricted security profile).
+  port: 80
   # -- Container-level security context for the server container.
   containerSecurityContext: {}
   # -- Extra annotations for the server pod.
