@@ -119,6 +119,7 @@ func TestNewCgroupBackendV2UnlimitedFallsBackToHost(t *testing.T) {
 func TestWorkloadThrottlingWithHostUsage(t *testing.T) {
 	base := t.TempDir()
 	workload := filepath.Join(base, "workload")
+	overridePaths(t, "0::/\n", base, "", nil, nil)
 	writeFile(t, filepath.Join(base, "cpu.stat"), "usage_usec 100\n")
 	writeFile(t, filepath.Join(base, "memory.max"), "max\n")
 	writeFile(t, filepath.Join(base, "memory.current"), "123\n")
@@ -334,15 +335,58 @@ func TestHybridCgroupV2MemoryAndV1Throttling(t *testing.T) {
 	writeFile(t, filepath.Join(cpu, "sandbox", "cpu.stat"), "nr_throttled 12\nthrottled_time 5000\n")
 	overridePaths(t, "0::/sandbox\n3:cpu:/sandbox\n", v2, "", nil, []string{cpu})
 
-	source := newBackend()
-	memory, err := source.memoryStats()
+	assertCounters := func(t *testing.T) {
+		t.Helper()
+		source := newBackend()
+		memory, err := source.memoryStats()
+		require.NoError(t, err)
+		require.Equal(t, MemoryUsage{UsedBytes: 256, TotalBytes: 4096}, memory)
+
+		_, got, err := source.sampleCPU(t.Context(), time.Millisecond)
+		require.NoError(t, err)
+		require.True(t, got.baseV1)
+		require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(5000))}, got.base)
+		require.Empty(t, got.workload)
+	}
+	t.Run("without QoS", assertCounters)
+	t.Run("with QoS", func(t *testing.T) {
+		base := filepath.Join(v2, "sandbox")
+		cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{
+			BaseRelPath: "/sandbox", BaseDir: base, WorkloadDir: filepath.Join(base, "workload"),
+		})
+		t.Cleanup(cgroupfs.ResetSandboxV2Scope)
+		assertCounters(t)
+	})
+}
+
+func TestHybridCgroupV1MemoryAndV2Throttling(t *testing.T) {
+	root := t.TempDir()
+	v2 := filepath.Join(root, "unified")
+	memory := filepath.Join(root, "memory")
+	writeFile(t, filepath.Join(v2, "cgroup.controllers"), "cpu\n")
+	writeFile(t, filepath.Join(v2, "cpu.stat"), "usage_usec 100\nnr_throttled 0\nthrottled_usec 570\n")
+	writeFile(t, filepath.Join(v2, "cpu.max"), "50000 100000\n")
+	writeFile(t, filepath.Join(memory, "sandbox", "memory.usage_in_bytes"), "256\n")
+	writeFile(t, filepath.Join(memory, "sandbox", "memory.limit_in_bytes"), "4096\n")
+	mountinfo := filepath.Join(root, "mountinfo")
+	writeFile(t, mountinfo, "29 23 0:26 /sandbox "+v2+" rw - cgroup2 cgroup rw\n")
+	originalMountinfo := procSelfMountinfo
+	procSelfMountinfo = mountinfo
+	t.Cleanup(func() { procSelfMountinfo = originalMountinfo })
+	overridePaths(t, "0::/sandbox\n3:memory:/sandbox\n", v2, memory, nil, nil)
+
+	source, err := newCgroupBackend()
 	require.NoError(t, err)
-	require.Equal(t, MemoryUsage{UsedBytes: 256, TotalBytes: 4096}, memory)
+	require.Empty(t, source.usagePath)
+	require.Zero(t, source.quotaCores)
+	stats, err := source.memoryStats()
+	require.NoError(t, err)
+	require.Equal(t, MemoryUsage{UsedBytes: 256, TotalBytes: 4096}, stats)
 
 	_, got, err := source.sampleCPU(t.Context(), time.Millisecond)
 	require.NoError(t, err)
-	require.True(t, got.baseV1)
-	require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(5000))}, got.base)
+	require.Equal(t, cpuStatThrottling{new(uint64(0)), new(uint64(570))}, got.base)
+	require.False(t, got.baseV1)
 	require.Empty(t, got.workload)
 }
 

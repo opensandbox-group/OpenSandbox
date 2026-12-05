@@ -101,16 +101,18 @@ func ParseEntries(data []byte) []Entry {
 	return entries
 }
 
-// V2RelPath returns the sandbox's unified-hierarchy path. Hybrid hosts (v1
-// controllers alongside a unified hierarchy) return "": there the "0::"
-// entry is degenerate — memory accounting lives on the v1 hierarchy, and
-// reading the unified path would attribute the wrong scope.
+// V2RelPath returns the unified path if memory is not on a v1 hierarchy.
 func V2RelPath(entries []Entry) string {
 	for _, entry := range entries {
 		if slices.Contains(entry.Controllers, "memory") {
 			return ""
 		}
 	}
+	return UnifiedRelPath(entries)
+}
+
+// UnifiedRelPath returns the unified hierarchy path even on hybrid hosts.
+func UnifiedRelPath(entries []Entry) string {
 	for _, entry := range entries {
 		if len(entry.Controllers) == 0 {
 			return entry.Path

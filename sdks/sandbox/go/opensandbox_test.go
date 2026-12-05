@@ -1123,25 +1123,31 @@ func TestGetMetrics(t *testing.T) {
 		assert.Fail(t, fmt.Sprintf("MemTotalMB = %f, want 8192", got.MemTotalMB))
 	}
 	require.Equal(t, want, *got)
+}
 
-	for _, values := range [][]int64{{0, 0, 0, 0}, {7, 900, 11, 2800}} {
-		t.Run(fmt.Sprint(values), func(t *testing.T) {
-			want := want
-			want.CPUNrThrottled = &values[0]
-			want.CPUThrottledUsec = &values[1]
-			want.WorkloadCPUNrThrottled = &values[2]
-			want.WorkloadCPUThrottledUsec = &values[3]
-			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/metrics" {
-					t.Errorf("got path %q, want /metrics", r.URL.Path)
-				}
-				jsonResponse(w, http.StatusOK, want)
-			})
-			got, err := client.GetMetrics(context.Background())
-			require.NoError(t, err)
-			require.Equal(t, want, *got)
-		})
-	}
+func TestGetMetricsWithThrottling(t *testing.T) {
+	// Keep an unkeyed literal to catch changes to the original Metrics shape.
+	want := Metrics{4, 25.5, 8192, 4096, 123}
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			t.Errorf("got path %q, want /metrics", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"cpu_count":4,"cpu_used_pct":25.5,"mem_total_mib":8192,"mem_used_mib":4096,"timestamp":123,"cpu_nr_throttled":0,"workload_cpu_throttled_usec":2800}`))
+	})
+	legacy, err := client.GetMetrics(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, want, *legacy)
+
+	sandbox := &Sandbox{execd: client}
+	got, err := sandbox.GetMetricsWithThrottling(context.Background())
+	require.NoError(t, err)
+	var basePeriods int64
+	workloadTime := int64(2800)
+	require.Equal(t, MetricsWithThrottling{
+		Metrics:                  want,
+		CPUNrThrottled:           &basePeriods,
+		WorkloadCPUThrottledUsec: &workloadTime,
+	}, *got)
 }
 
 func TestStreamSSE(t *testing.T) {

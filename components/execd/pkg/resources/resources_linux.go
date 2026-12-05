@@ -54,7 +54,7 @@ func newBackend() backend {
 		return b
 	}
 	log.Warn("resources: sandbox cgroup usage unavailable, using host /proc stats: %v", err)
-	if b != nil && b.baseCPUStatPath != "" {
+	if b.baseCPUStatPath != "" || b.workloadDir != "" {
 		return &cgroupBackend{
 			baseCPUStatPath: b.baseCPUStatPath,
 			workloadDir:     b.workloadDir,
@@ -65,58 +65,68 @@ func newBackend() backend {
 }
 
 func newCgroupBackend() (*cgroupBackend, error) {
-	if scope, ok := cgroupfs.GetSandboxV2Scope(); ok {
-		dir := scope.BaseDir
-		if dir == "" {
-			dir = filepath.Join(scope.Mount, filepath.FromSlash(scope.BaseRelPath))
-		}
-		b := newCgroupV2BackendAtDir(dir)
+	scope, scoped := cgroupfs.GetSandboxV2Scope()
+	baseDir := scope.BaseDir
+	if scoped && baseDir == "" {
+		baseDir = filepath.Join(scope.Mount, filepath.FromSlash(scope.BaseRelPath))
+	}
+	data, err := os.ReadFile(procSelfCgroupFile)
+	entries := cgroupfs.ParseEntries(data)
+	mountinfo, _ := os.ReadFile(procSelfMountinfo)
+	cpuRel := cgroupfs.V1RelPath(entries, "cpu")
+	cpuDir := cgroupV1CPUDir(mountinfo, cpuRel)
+	unifiedRel := cgroupfs.UnifiedRelPath(entries)
+	b := &cgroupBackend{}
+	var v2Mount string
+	// Usage switches to the QoS base only after the workload child is set up.
+	if scoped && scope.WorkloadDir != "" {
+		b = newCgroupV2BackendAtDir(baseDir)
 		if scope.WorkloadCPUQuotaConfigured {
 			b.workloadDir = scope.WorkloadDir
 		}
-		if err := b.validate(); err != nil {
-			return b, err
+		if err = b.validate(); err == nil {
+			log.Info("resources: reading sandbox stats from cgroup v2 %s", scope.BaseRelPath)
 		}
-		log.Info("resources: reading sandbox stats from cgroup v2 %s", scope.BaseRelPath)
-		return b, nil
+	} else if err == nil {
+		if unifiedRel != "" {
+			v2Mount, _ = cgroupV2Mount()
+		}
+		b, err = selectUsageBackend(entries, mountinfo, cpuDir, v2Mount)
 	}
-	data, err := os.ReadFile(procSelfCgroupFile)
-	if err != nil {
-		return nil, err
+
+	// The CPU controller's hierarchy and the original QoS base determine
+	// throttling attribution independently of where CPU and memory usage come from.
+	switch {
+	case cpuRel != "":
+		if cpuDir != "" {
+			b.baseCPUStatPath = filepath.Join(cpuDir, "cpu.stat")
+			b.baseV1 = true
+		}
+	case scoped:
+		b.baseCPUStatPath = filepath.Join(baseDir, "cpu.stat")
+	case v2Mount != "":
+		b.baseCPUStatPath = filepath.Join(cgroupfs.Dir(mountinfo, v2Mount, unifiedRel), "cpu.stat")
 	}
-	entries := cgroupfs.ParseEntries(data)
-	cpuRel := cgroupfs.V1RelPath(entries, "cpu")
-	var v2 *cgroupBackend
-	if rel := cgroupfs.V2RelPath(entries); rel != "" {
-		if mount, err := cgroupV2Mount(); err == nil {
-			v2 = newCgroupV2BackendAtDir(filepath.Join(mount, filepath.FromSlash(rel)))
-			if v2.validate() == nil {
-				// On hybrid hosts a v2 memory limit can select v2 usage
-				// while the CPU controller and its counters live in v1.
-				if cpuRel != "" {
-					mountinfo, _ := os.ReadFile(procSelfMountinfo)
-					if dir := cgroupV1CPUDir(mountinfo, cpuRel); dir != "" {
-						v2.baseCPUStatPath = filepath.Join(dir, "cpu.stat")
-						v2.baseV1 = true
-					}
-				}
-				log.Info("resources: reading sandbox stats from cgroup v2 %s", rel)
-				return v2, nil
-			}
+	return b, err
+}
+
+func selectUsageBackend(entries []cgroupfs.Entry, mountinfo []byte, cpuDir, v2Mount string) (*cgroupBackend, error) {
+	if rel := cgroupfs.V2RelPath(entries); rel != "" && v2Mount != "" {
+		v2 := newCgroupV2BackendAtDir(filepath.Join(v2Mount, filepath.FromSlash(rel)))
+		if v2.validate() == nil {
+			log.Info("resources: reading sandbox stats from cgroup v2 %s", rel)
+			return v2, nil
 		}
 	}
 	memRel := cgroupfs.V1RelPath(entries, "memory")
 	cpuacctRel := cgroupfs.V1RelPath(entries, "cpuacct")
-	v1 := newCgroupV1Backend(memRel, cpuRel, cpuacctRel)
+	v1 := newCgroupV1Backend(mountinfo, memRel, cpuDir, cpuacctRel)
 	if v1.validate() == nil {
 		log.Info("resources: reading sandbox stats from cgroup v1 (memory=%q cpu=%q cpuacct=%q)",
-			memRel, cpuRel, cpuacctRel)
+			memRel, cpuDir, cpuacctRel)
 		return v1, nil
 	}
-	if v1.baseCPUStatPath != "" {
-		return v1, errNoLimitedCgroup
-	}
-	return v2, errNoLimitedCgroup
+	return v1, errNoLimitedCgroup
 }
 
 // cgroupBackend reads the sandbox's own cgroup interface files: the sandbox
@@ -138,10 +148,10 @@ type cgroupBackend struct {
 }
 
 func newCgroupV2BackendAtDir(dir string) *cgroupBackend {
-	b := &cgroupBackend{baseCPUStatPath: filepath.Join(dir, "cpu.stat")}
+	b := &cgroupBackend{}
 
 	// CPU side: cpu.stat is the usage source, cpu.max carries the quota.
-	usagePath := b.baseCPUStatPath
+	usagePath := filepath.Join(dir, "cpu.stat")
 	if fileExists(usagePath) {
 		if quotaData, err := os.ReadFile(filepath.Join(dir, "cpu.max")); err == nil {
 			if quota, period, limited, ok := parseCPUMax(quotaData); ok {
@@ -166,10 +176,8 @@ func newCgroupV2BackendAtDir(dir string) *cgroupBackend {
 	return b
 }
 
-func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) *cgroupBackend {
-	b := &cgroupBackend{baseV1: true}
-	// Unreadable mountinfo keeps the plain mount point + cgroup path join.
-	mountinfo, _ := os.ReadFile(procSelfMountinfo)
+func newCgroupV1Backend(mountinfo []byte, memRel, cpuDir, cpuacctRel string) *cgroupBackend {
+	b := &cgroupBackend{}
 
 	if memRel != "" {
 		if dir, err := cgroupV1MountDir([]string{cgroupV1MemoryDir}, "memory"); err == nil {
@@ -186,10 +194,6 @@ func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) *cgroupBackend {
 	}
 
 	// The quota and accounting controllers can be mounted separately.
-	cpuDir := cgroupV1CPUDir(mountinfo, cpuRel)
-	if cpuDir != "" {
-		b.baseCPUStatPath = filepath.Join(cpuDir, "cpu.stat")
-	}
 	if cpuacctRel != "" {
 		if dir, err := cgroupV1MountDir(cgroupV1CPUAcctDirs, "cpuacct"); err == nil {
 			usagePath := filepath.Join(cgroupfs.Dir(mountinfo, dir, cpuacctRel), "cpuacct.usage")

@@ -17,6 +17,7 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.api.models.execd.Metrics
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxMetrics
@@ -88,5 +89,29 @@ class MetricsAdapterTest {
         assertNull(metrics.cpuThrottledUsec)
         assertNull(metrics.workloadCpuNrThrottled)
         assertNull(metrics.workloadCpuThrottledUsec)
+    }
+
+    @Test
+    fun `generated Metrics preserves legacy JVM constructor and copy signatures`() {
+        val type = Metrics::class.java
+        val parameters =
+            arrayOf(
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Long.TYPE,
+            )
+        val args = arrayOf(2f, 12.5f, 1024f, 300f, 100L)
+        val legacy = type.getConstructor(*parameters).newInstance(*args)
+        assertNull(legacy.cpuNrThrottled)
+
+        val measured = legacy.copy(cpuNrThrottled = 0L, workloadCpuThrottledUsec = 80L)
+        val copied = type.getMethod("copy", *parameters).invoke(measured, *args)
+        assertEquals(measured, copied)
+
+        val copyDefault =
+            type.getMethod("copy\$default", type, *parameters, java.lang.Integer.TYPE, Any::class.java)
+        assertEquals(measured.copy(timestamp = 200L), copyDefault.invoke(null, measured, 0f, 0f, 0f, 0f, 200L, 15, null))
     }
 }
