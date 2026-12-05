@@ -34,9 +34,9 @@ The following describes [`SandboxSync`](https://github.com/opensandbox-group/Ope
 
 | Flow | Endpoint resolution before the health check |
 | --- | --- |
-| `create()` from an image or snapshot | Resolves execd port `44772`, then egress port `18080`. If the execd endpoint reports template origin, policy operations use the lifecycle service, but this create path has already resolved the egress endpoint. |
+| `create()` from an image or snapshot | Resolves execd port `44772` and reads the endpoint response's `OPEN-SANDBOX-ORIGIN` header. Template origin selects lifecycle network-policy operations without resolving `18080`; other origins defer resolving egress port `18080` until the first egress policy or Credential Vault call. |
 | `create_from_template()` | Resolves `44772`; uses lifecycle network-policy operations without resolving `18080`. |
-| `connect()` | Resolves `44772` and reads the endpoint response's `OPEN-SANDBOX-ORIGIN` header. Template origin selects lifecycle network policy; other origins also resolve `18080`. |
+| `connect()` | Resolves `44772` and reads the endpoint response's `OPEN-SANDBOX-ORIGIN` header. Template origin selects lifecycle network policy; other origins defer resolving `18080` until the first egress policy or Credential Vault call. |
 
 A custom `health_check` replaces the default execd `/ping` readiness probe. It does **not** remove these endpoint lookups or the construction of SDK service adapters. `skip_health_check=True` also still waits for endpoint publication. This explains why the AIO example's custom health check does not make it a lifecycle-only SDK client. Resolving an endpoint is distinct from invoking its API: service adapters are constructed before the application chooses operations.
 
