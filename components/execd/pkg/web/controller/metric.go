@@ -61,6 +61,7 @@ func (c *MetricController) GetMetrics() {
 
 func (c *MetricController) WatchMetrics() {
 	c.setupSSEResponse()
+	defer c.finishSSEResponse()
 
 	ctx := c.ctx.Request.Context()
 	ticker := time.NewTicker(time.Second)
@@ -70,6 +71,9 @@ func (c *MetricController) WatchMetrics() {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if c.sseWriteBroken.Load() {
+				return
+			}
 			metrics, err := c.readMetrics()
 			if ctx.Err() != nil {
 				return
@@ -82,12 +86,9 @@ func (c *MetricController) WatchMetrics() {
 				frame = map[string]string{"error": err.Error()}
 			}
 			msg, _ := json.Marshal(frame) //nolint:errchkjson
-			if _, err := c.ctx.Writer.Write(append(msg, '\n')); err != nil {
+			if err := c.writeSSEPayloadWithDeadline(append(msg, '\n')); err != nil {
 				log.Error("metrics: write %s: %v", string(msg), err)
 				return
-			}
-			if flusher, ok := c.ctx.Writer.(http.Flusher); ok {
-				flusher.Flush()
 			}
 		}
 	}

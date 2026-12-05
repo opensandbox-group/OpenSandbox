@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 
@@ -26,9 +27,12 @@ import (
 )
 
 type basicController struct {
-	ctx          *gin.Context
-	sseSetupOnce sync.Once
-	chunkWriter  sync.Mutex
+	ctx            *gin.Context
+	sseSetupOnce   sync.Once
+	chunkWriter    sync.Mutex
+	sseWriteBroken atomic.Bool
+	sseBrokenMu    sync.Mutex
+	sseBrokenCh    chan struct{}
 	// Assigned once before all command callbacks/goroutines; immutable thereafter.
 	commandID string
 }
