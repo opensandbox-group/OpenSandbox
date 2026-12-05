@@ -886,3 +886,162 @@ async def test_killed_at_watermarks_pruned_while_unrelated_and_rolling_ops_run(
     assert state._active_id_seqs == {}
 
 
+async def test_resolved_create_promotes_to_per_id_tracking_while_get_info_hangs(
+    harness: tuple[_FakeMCP, ServerState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once Sandbox.create() returns a sandbox ID, its sequence must transfer out of
+    _active_create_seqs into _active_id_seqs[sandbox.id] before awaiting get_info() or
+    progress notifications so unrelated kills prune killed_at immediately."""
+    fake, state = harness
+    info_entered = asyncio.Event()
+    info_release = asyncio.Event()
+    created: list[_BarrierSandbox] = []
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def create(image_spec, **kwargs):
+            sbx = _BarrierSandbox("sbx-resolved-create")
+            sbx.info_entered = info_entered
+            sbx.info_release = info_release
+            created.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    create_task = asyncio.create_task(
+        fake.tools["sandbox_create"]("python:3.11")  # type: ignore[operator]
+    )
+    await asyncio.wait_for(info_entered.wait(), timeout=1)
+
+    # Sequence was promoted out of _active_create_seqs into _active_id_seqs["sbx-resolved-create"].
+    assert state._active_create_seqs == {}
+    assert "sbx-resolved-create" in state._active_id_seqs
+
+    # Unrelated kills are pruned immediately even while get_info() hangs indefinitely.
+    for i in range(10):
+        await fake.tools["sandbox_kill"](f"sbx-unrelated-{i}")  # type: ignore[operator]
+    assert state.killed_at == {}
+
+    # Killing the created sandbox itself still fences sandbox_create and cleans up on exit.
+    await fake.tools["sandbox_kill"]("sbx-resolved-create")  # type: ignore[operator]
+    assert "sbx-resolved-create" in state.killed_at
+
+    info_release.set()
+    with pytest.raises(ToolError, match="terminated during creation"):
+        await asyncio.wait_for(create_task, timeout=1)
+
+    assert created[0].closed is True
+    assert "sbx-resolved-create" not in state.sandboxes
+    assert state._active_create_seqs == {}
+    assert state._active_id_seqs == {}
+    assert state.killed_at == {}
+
+
+@pytest.mark.parametrize(
+    ("sbx_id", "fail_info"),
+    [("sbx-mcp-final-ok", False), ("sbx-mcp-final-warn", True)],
+)
+async def test_mcp_protocol_create_fenced_during_final_progress_callback(
+    monkeypatch: pytest.MonkeyPatch,
+    sbx_id: str,
+    fail_info: bool,
+) -> None:
+    """Over a real MCP ClientSession, a concurrent sandbox_kill arriving while
+    sandbox_create awaits the final progress=1.0 notification fails sandbox_create
+    on both the normal path and the get_info warning path."""
+    from mcp.server.mcpserver import Context
+
+    _ControllableManager.reset()
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _ControllableManager)
+    created: list[_BarrierSandbox] = []
+    final_progress_entered = asyncio.Event()
+    final_progress_release = asyncio.Event()
+    orig_report_progress = Context.report_progress
+
+    async def _pausing_report_progress(
+        self: Context[None, None],
+        progress: float,
+        total: float | None = None,
+        message: str | None = None,
+    ) -> None:
+        await orig_report_progress(self, progress=progress, total=total, message=message)
+        if progress == 1.0:
+            final_progress_entered.set()
+            await final_progress_release.wait()
+
+    monkeypatch.setattr(Context, "report_progress", _pausing_report_progress)
+
+    class _FakeSandboxProto:
+        @staticmethod
+        async def create(image_spec, **kwargs):
+            sbx = _BarrierSandbox(sbx_id)
+            if fail_info:
+                sbx.info_error = SandboxApiException(
+                    "503 Service Unavailable", status_code=503
+                )
+            created.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxProto)
+
+    seen_progress: list[float] = []
+
+    async def _on_progress(
+        progress: float, total: float | None, message: str | None
+    ) -> None:
+        seen_progress.append(progress)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        create_task = asyncio.create_task(
+            mcp_session.call_tool(
+                "sandbox_create",
+                {"image": "python:3.11"},
+                progress_callback=_on_progress,
+            )
+        )
+        await asyncio.wait_for(final_progress_entered.wait(), timeout=1)
+        kill_res = await mcp_session.call_tool(
+            "sandbox_kill", {"sandbox_id": sbx_id}
+        )
+        assert kill_res.is_error is False
+        final_progress_release.set()
+        create_res = await asyncio.wait_for(create_task, timeout=1)
+
+    assert 1.0 in seen_progress
+    assert create_res.is_error is True
+    assert created[0].closed is True
+
+
+@pytest.mark.parametrize(
+    ("connect_timeout_seconds", "polling_ms"),
+    [
+        (1e20, 200),
+        (float("inf"), 200),
+        (float("nan"), 200),
+        (30, 10**20),
+    ],
+)
+async def test_sandbox_connect_invalid_duration_does_not_leak_active_id_seqs(
+    harness: tuple[_FakeMCP, ServerState],
+    connect_timeout_seconds: float,
+    polling_ms: int,
+) -> None:
+    """Out-of-range or non-finite custom connect durations raise ToolError before
+    allocating sequences, leaving _active_id_seqs empty and future kills prunable."""
+    fake, state = harness
+
+    with pytest.raises(ToolError, match="Invalid connection duration parameter"):
+        await fake.tools["sandbox_connect"](  # type: ignore[operator]
+            "sbx-overflow",
+            connect_timeout_seconds=connect_timeout_seconds,
+            health_check_polling_interval_ms=polling_ms,
+        )
+
+    assert state._active_id_seqs == {}
+    await fake.tools["sandbox_kill"]("sbx-overflow")  # type: ignore[operator]
+    assert state.killed_at == {}
+
+
+
