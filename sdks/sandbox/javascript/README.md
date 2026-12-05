@@ -283,8 +283,8 @@ const rootfsSnapshot = await manager.createSnapshot(sandboxId, {
 // List all snapshots
 const page = await manager.listSnapshots();
 
-// Restore: create a new sandbox FROM a snapshot (exactly one of
-// image / snapshotId must be provided)
+// Restore: create a new sandbox FROM a snapshot (mutually exclusive with
+// image and extensions.poolRef)
 const restored = await Sandbox.create({
   connectionConfig: config,
   snapshotId: snapshot.id,
@@ -449,10 +449,10 @@ const config2 = new ConnectionConfig({
 
 | Parameter                    | Description                                      | Default                      |
 | ---------------------------- | ------------------------------------------------ | ---------------------------- |
-| `image`                      | Docker image to use                              | Required                     |
+| `image`                      | Docker image to use                              | Optional for snapshot restore or pool-only allocation |
 | `timeoutSeconds`             | Automatic termination timeout (server-side TTL)  | 10 minutes                   |
-| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`  |
-| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}` |
+| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `env`                        | Environment variables                            | `{}`                         |
 | `metadata`                   | Custom metadata tags                             | `{}`                         |
 | `networkPolicy`              | Optional outbound network policy (egress)        | -                            |

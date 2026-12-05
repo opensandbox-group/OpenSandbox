@@ -44,6 +44,7 @@ public class SandboxCreateOptions
     /// <summary>
     /// Gets or sets the container image URI (e.g., "python:3.11").
     /// Can also be an ImageSpec object with authentication.
+    /// Optional for snapshot restore or pool-only allocation.
     /// </summary>
     public string? Image { get; set; }
 
@@ -54,12 +55,13 @@ public class SandboxCreateOptions
 
     /// <summary>
     /// Gets or sets the snapshot identifier to restore from.
+    /// Mutually exclusive with Image and extensions.poolRef.
     /// </summary>
     public string? SnapshotId { get; set; }
 
     /// <summary>
     /// Gets or sets the entrypoint command for the sandbox.
-    /// Defaults to ["tail", "-f", "/dev/null"].
+    /// Defaults to ["tail", "-f", "/dev/null"] for image creation; omitted for pool-only allocation.
     /// </summary>
     public IReadOnlyList<string>? Entrypoint { get; set; }
 

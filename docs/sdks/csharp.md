@@ -602,10 +602,10 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `Image` | Docker image to use | One of image or snapshot ID |
+| `Image` | Docker image to use | Optional for snapshot restore or pool-only allocation |
 | `TimeoutSeconds` | Automatic termination timeout (server-side TTL) | 10 minutes |
-| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]` |
-| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}` |
+| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `Env` | Environment variables | `{}` |
 | `Metadata` | Custom metadata tags | `{}` |
 | `NetworkPolicy` | Optional outbound network policy (egress) | - |
@@ -622,6 +622,21 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 | `Platform` | OS/architecture constraint | - |
 | `SecureAccess` | Require endpoint access credentials | `false` |
 | `ManualCleanup` | Disable TTL expiration for image/snapshot creation | `false` |
+
+With a provider that supports pool-only allocation, pass `Extensions` with `"poolRef"` to `Sandbox.CreateAsync()`.
+
+```csharp
+await using var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
+{
+    ConnectionConfig = config,
+    Extensions = new Dictionary<string, string>
+    {
+        ["poolRef"] = "python-pool"
+    }
+});
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
