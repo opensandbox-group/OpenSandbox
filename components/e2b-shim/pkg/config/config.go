@@ -28,7 +28,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // HealthPath is the only management path served by the scaffold.
@@ -279,9 +282,13 @@ func decodeTemplates(field string, data []byte, dst *[]TemplateMapping) error {
 	return nil
 }
 
-// strictUnmarshal rejects unknown fields and trailing data. Returned errors
-// carry a position or field name, never the offending input.
+// strictUnmarshal rejects unknown fields, noncanonical field spellings and
+// trailing data. Returned errors carry a position or field name, never the
+// offending input.
 func strictUnmarshal(data []byte, dst any) error {
+	if err := rejectNoncanonicalFields(data, dst); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -289,6 +296,39 @@ func strictUnmarshal(data []byte, dst any) error {
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("unexpected data after JSON value")
+	}
+	return nil
+}
+
+// rejectNoncanonicalFields rejects object keys that match a struct field only
+// case-insensitively. encoding/json accepts such keys, so a later
+// case-sensitive lookup, such as the explicit-null checks, could disagree with
+// the decoded value. Non-object input is left for the decoder to report.
+func rejectNoncanonicalFields(data []byte, dst any) error {
+	t := reflect.TypeOf(dst)
+	if t == nil || t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for i := range t.Elem().NumField() {
+		name, _, _ := strings.Cut(t.Elem().Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			allowed[name] = true
+		}
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !allowed[k] {
+			return fmt.Errorf("json: unknown field %q", k)
+		}
 	}
 	return nil
 }

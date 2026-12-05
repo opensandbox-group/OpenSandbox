@@ -35,7 +35,7 @@ make build
 
 ## Configuration file
 
-The file must contain a JSON object. The loader rejects unknown fields, trailing data, and `null` for top-level fields. Secret fields accept references only. The loader decodes file-based secret references even when an environment override is present. Scalar settings are decoded after applying overrides. Decode and secret-resolution errors precede semantic validation errors.
+The file must contain a JSON object. The loader rejects unknown fields, trailing data, and `null` for top-level fields. Field names match exactly, including inside template entries and secret references; a key that differs only in case is an unknown field. Secret fields accept references only. The loader decodes file-based secret references even when an environment override is present. Scalar settings are decoded after applying overrides. Decode and secret-resolution errors precede semantic validation errors.
 
 ```json
 {
