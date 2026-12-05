@@ -112,6 +112,10 @@ var ErrLeaseRejected = fmt.Errorf("fastsandboxnft: DNS lease rejected by the ins
 // PortFloorDenyRanges at runtime.
 type Options struct {
 	DropTelemetry *droptelemetry.Runtime
+	// SubjectQuarantine enables persistent early hooks; state is loaded before reset.
+	SubjectQuarantine bool
+	Quarantined       map[subject.Subject]netip.Addr
+	QuarantineStatus  func(subject.Subject) (bool, error)
 
 	// BlockDoH443 drops TCP 443 to the DoH blocklist (or all TCP 443 when
 	// no blocklist is provided — strict mode). Same semantics as the sidecar
@@ -153,11 +157,12 @@ type installedSubject struct {
 // Applier applies per-subject rules to table TableName. All methods are safe
 // for concurrent use; each operation is one atomic nft transaction.
 type Applier struct {
-	mu         sync.Mutex
-	run        Runner
-	opts       Options
-	tableReady bool
-	subjects   map[subject.Subject]installedSubject
+	mu          sync.Mutex
+	run         Runner
+	opts        Options
+	tableReady  bool
+	subjects    map[subject.Subject]installedSubject
+	quarantined map[subject.Subject]netip.Addr
 
 	// Per-subject dynamic-lease mirror used by the connection refresh loop
 	// (refresh.go): which IPs each subject's dyn sets currently authorize and
@@ -200,6 +205,10 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 	}
 	if len(opts) > 0 {
 		a.opts = opts[0]
+	}
+	a.quarantined = make(map[subject.Subject]netip.Addr)
+	for subj, ip := range a.opts.Quarantined {
+		a.quarantined[subj] = ip.Unmap()
 	}
 	if a.opts.DropTelemetry != nil {
 		a.run = func(ctx context.Context, script string) ([]byte, error) {
@@ -317,6 +326,30 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 			return err
 		}
 	}
+	quarantined := false
+	if a.opts.SubjectQuarantine {
+		if err := a.checkQuarantineOwner(s, att.IP); err != nil {
+			return err
+		}
+		_, quarantined = a.quarantined[s]
+		if a.opts.QuarantineStatus != nil {
+			persisted, err := a.opts.QuarantineStatus(s)
+			if err != nil {
+				return err
+			}
+			// Rebinding cannot release an existing fence; only retirement can.
+			if quarantined && !persisted {
+				return fmt.Errorf("quarantine status missing for isolated subject %s", s)
+			}
+			quarantined = persisted
+		}
+		if old, ok := a.quarantined[s]; ok && old != att.IP {
+			writeQuarantineElement(&b, "delete", old)
+		}
+		if quarantined {
+			writeQuarantineElement(&b, "add", att.IP)
+		}
+	}
 	if extraScript != "" {
 		b.WriteString(extraScript)
 	}
@@ -328,6 +361,11 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 	}
 	a.tableReady = true
 	a.subjects[s] = installedSubject{att: att}
+	if quarantined {
+		a.quarantined[s] = att.IP
+	} else {
+		delete(a.quarantined, s)
+	}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
 	a.recordRuleCountLocked()
 	telemetry.RecordNftablesUpdate()
@@ -382,6 +420,9 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 	// Serialized with ApplyAlwaysRulesReload; inst.pol carries the always
 	// overlay and Evaluate is what the DNS selector used at query time.
 	// Deny-first subjects admit no leases.
+	if _, quarantined := a.quarantined[s]; quarantined {
+		return ErrLeaseRejected
+	}
 	if inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
 		return ErrLeaseRejected
 	}
@@ -437,11 +478,17 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
-	if !ok {
+	qip, quarantined := a.quarantined[s]
+	if !ok && !quarantined {
 		return nil
 	}
 	var b strings.Builder
-	writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
+	if ok {
+		writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
+	}
+	if quarantined {
+		writeQuarantineElement(&b, "delete", qip)
+	}
 	if _, err := a.run(ctx, b.String()); err != nil {
 		if ctx.Err() != nil {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
@@ -454,6 +501,7 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 		}
 	}
 	delete(a.subjects, s)
+	delete(a.quarantined, s)
 	delete(a.states, s)
 	a.tableReady = true
 	a.recordRuleCountLocked()
@@ -470,6 +518,9 @@ func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subje
 	var b strings.Builder
 	if err := a.writeTableHeader(&b); err != nil {
 		return err
+	}
+	if ip, ok := a.quarantined[exclude]; ok {
+		writeQuarantineElement(&b, "delete", ip)
 	}
 	now := a.now()
 	for subj, inst := range a.subjects {
@@ -568,6 +619,11 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
+	if a.opts.SubjectQuarantine {
+		if err := a.writeQuarantineHeader(b); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, dispatchV6Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, markingV4Map)
