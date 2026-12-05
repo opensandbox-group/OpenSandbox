@@ -654,6 +654,283 @@ func TestAddResolvedDomain_BatchEdgeCasesCoveredSkipAllCancelAndQuiescePending(t
 	})
 }
 
+func TestAddResolvedDomain_DefaultAllowQueuedGrantRevalidatesOnPolicyTighten(t *testing.T) {
+	allowDefault, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
+	require.NoError(t, err)
+	tightDeny, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.example.com"},{"action":"allow","target":"*.cap.example.com"}]}`)
+	require.NoError(t, err)
+
+	t.Run("revoked_rejected_and_allowed_switches_to_tracked_domain", func(t *testing.T) {
+		batch1Entered := make(chan struct{})
+		releaseBatch1 := make(chan struct{})
+		var scriptsMu sync.Mutex
+		var scripts []string
+
+		m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+			scriptsMu.Lock()
+			scripts = append(scripts, script)
+			isFirstDynamic := len(scripts) == 2 && strings.HasPrefix(script, "add element")
+			scriptsMu.Unlock()
+			if isFirstDynamic {
+				close(batch1Entered)
+				<-releaseBatch1
+			}
+			return nil, nil
+		})
+		ctx := context.Background()
+		require.NoError(t, m.ApplyStatic(ctx, allowDefault))
+
+		batch1Done := make(chan error, 1)
+		go func() {
+			batch1Done <- m.AddResolvedDomain(ctx, "seed.example.com", []ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.10"), TTL: time.Minute}})
+		}()
+		<-batch1Entered
+
+		revokedIP := netip.MustParseAddr("198.51.100.81")
+		allowedIP := netip.MustParseAddr("198.51.100.82")
+		revokedDone := make(chan error, 1)
+		allowedDone := make(chan error, 1)
+		go func() {
+			revokedDone <- m.AddResolvedDomain(ctx, "revoked.example.com", []ResolvedIP{{Addr: revokedIP, TTL: time.Minute}})
+		}()
+		go func() {
+			allowedDone <- m.AddResolvedDomain(ctx, "allowed.example.com", []ResolvedIP{{Addr: allowedIP, TTL: time.Minute}})
+		}()
+		require.Eventually(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return len(m.pendingGrants) == 2
+		}, time.Second, time.Millisecond)
+
+		applyDone := make(chan error, 1)
+		go func() {
+			applyDone <- m.ApplyStatic(ctx, tightDeny)
+		}()
+		require.Eventually(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.exclusiveWaiters == 1
+		}, time.Second, time.Millisecond)
+
+		close(releaseBatch1)
+		require.NoError(t, <-batch1Done)
+		require.NoError(t, <-applyDone)
+		require.ErrorContains(t, <-revokedDone, "no longer allowed")
+		require.NoError(t, <-allowedDone)
+
+		scriptsMu.Lock()
+		require.Len(t, scripts, 4)
+		require.NotContains(t, scripts[3], revokedIP.String(), "revoked default-allow domain IP must not be installed in nftables")
+		require.Contains(t, scripts[3], allowedIP.String())
+		scriptsMu.Unlock()
+
+		require.Equal(t, map[string][]netip.Addr{"allowed.example.com": {allowedIP}}, m.SnapshotResolvedDomains())
+		m.mu.Lock()
+		_, revokedTracked := m.tracker.dynamicIPs[revokedIP]
+		_, revokedDirect := m.tracker.directIPs[revokedIP]
+		_, allowedDirect := m.tracker.directIPs[allowedIP]
+		m.mu.Unlock()
+		require.False(t, revokedTracked, "revoked domain IP must not enter dynamicIPs")
+		require.False(t, revokedDirect, "revoked domain IP must not enter directIPs")
+		require.False(t, allowedDirect, "domain grant promoted to default-deny must not be marked direct")
+	})
+
+	t.Run("enforces_domain_capacity_when_tightened_to_default_deny", func(t *testing.T) {
+		batch1Entered := make(chan struct{})
+		releaseBatch1 := make(chan struct{})
+		var scriptsMu sync.Mutex
+		var scripts []string
+		var first sync.Once
+
+		m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+			scriptsMu.Lock()
+			scripts = append(scripts, script)
+			scriptsMu.Unlock()
+			if strings.HasPrefix(script, "add element") {
+				first.Do(func() {
+					close(batch1Entered)
+					<-releaseBatch1
+				})
+			}
+			return nil, nil
+		})
+		ctx := context.Background()
+		require.NoError(t, m.ApplyStatic(ctx, allowDefault))
+
+		batch1Done := make(chan error, 1)
+		go func() {
+			batch1Done <- m.AddResolvedDomain(ctx, "seed.example.com", []ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}})
+		}()
+		<-batch1Entered
+
+		const totalQueued = maxResolvedDomains + 1
+		doneChs := make([]chan error, totalQueued)
+		overflowIP := netip.MustParseAddr("198.51.100.254")
+		for i := range totalQueued {
+			ch := make(chan error, 1)
+			doneChs[i] = ch
+			domain := fmt.Sprintf("d-%d.cap.example.com", i)
+			ip := netip.AddrFrom4([4]byte{10, 60, byte(i / 250), byte((i % 250) + 1)})
+			if i == totalQueued-1 {
+				ip = overflowIP
+			}
+			go func(d string, addr netip.Addr) {
+				ch <- m.AddResolvedDomain(ctx, d, []ResolvedIP{{Addr: addr, TTL: time.Minute}})
+			}(domain, ip)
+			require.Eventually(t, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return len(m.pendingGrants) == i+1
+			}, time.Second, time.Millisecond)
+		}
+
+		applyDone := make(chan error, 1)
+		go func() {
+			applyDone <- m.ApplyStatic(ctx, tightDeny)
+		}()
+		require.Eventually(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.exclusiveWaiters == 1
+		}, time.Second, time.Millisecond)
+
+		close(releaseBatch1)
+		require.NoError(t, <-batch1Done)
+		require.NoError(t, <-applyDone)
+
+		for i := range maxResolvedDomains {
+			require.NoError(t, <-doneChs[i], "caller %d", i)
+		}
+		require.ErrorContains(t, <-doneChs[maxResolvedDomains], "no expired DNS domain slot")
+		require.Len(t, m.SnapshotResolvedDomains(), maxResolvedDomains)
+
+		scriptsMu.Lock()
+		lastScript := scripts[len(scripts)-1]
+		scriptsMu.Unlock()
+		require.NotContains(t, lastScript, overflowIP.String(), "over-capacity domain IP must not be installed in nftables")
+	})
+}
+
+func TestAddResolvedDomain_SameBatchVictimRefreshRejectsOverCapacityNewDomain(t *testing.T) {
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+
+	for _, coveredVictimIP := range []bool{false, true} {
+		name := "uncovered_victim_ip"
+		if coveredVictimIP {
+			name = "covered_victim_ip"
+		}
+		t.Run(name, func(t *testing.T) {
+			var blockNextDynamic atomic.Bool
+			batch1Entered := make(chan struct{})
+			releaseBatch1 := make(chan struct{})
+			var dynamicScriptsMu sync.Mutex
+			var dynamicScripts []string
+
+			m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+				if strings.HasPrefix(script, "add element") {
+					if blockNextDynamic.CompareAndSwap(true, false) {
+						close(batch1Entered)
+						<-releaseBatch1
+					} else {
+						dynamicScriptsMu.Lock()
+						dynamicScripts = append(dynamicScripts, script)
+						dynamicScriptsMu.Unlock()
+					}
+				}
+				return nil, nil
+			})
+			ctx := context.Background()
+			now := time.Unix(50_000, 0)
+			var nowMu sync.Mutex
+			m.tracker.now = func() time.Time {
+				nowMu.Lock()
+				defer nowMu.Unlock()
+				return now
+			}
+			require.NoError(t, m.ApplyStatic(ctx, pol))
+
+			// Fill m.domains to maxResolvedDomains: d0 gets short TTL (1s -> 61s), d1..d127 get long TTL (300s -> 360s).
+			sharedCoveredAddr := netip.MustParseAddr("198.51.100.10")
+			require.NoError(t, m.AddResolvedDomain(ctx, "d0.example.com", []ResolvedIP{{Addr: sharedCoveredAddr, TTL: time.Second}}))
+			for i := 1; i < maxResolvedDomains; i++ {
+				addr := sharedCoveredAddr
+				if !coveredVictimIP {
+					addr = netip.AddrFrom4([4]byte{10, 70, byte(i / 250), byte((i % 250) + 1)})
+				}
+				require.NoError(t, m.AddResolvedDomain(ctx, fmt.Sprintf("d%d.example.com", i), []ResolvedIP{{Addr: addr, TTL: 5 * time.Minute}}))
+			}
+			require.Len(t, m.SnapshotResolvedDomains(), maxResolvedDomains)
+
+			// Advance past d0's 61s lease so d0 is the single expired domain while d1..d127 remain live.
+			nowMu.Lock()
+			now = now.Add(62 * time.Second)
+			nowMu.Unlock()
+
+			dynamicScriptsMu.Lock()
+			dynamicScripts = nil
+			dynamicScriptsMu.Unlock()
+
+			// Block Batch 1 on an unrelated plain IP grant.
+			blockNextDynamic.Store(true)
+			blockerDone := make(chan error, 1)
+			go func() {
+				blockerDone <- m.AddResolvedIPs(ctx, []ResolvedIP{{Addr: netip.MustParseAddr("203.0.113.1"), TTL: time.Minute}})
+			}()
+			<-batch1Entered
+
+			// Enqueue new-domain first (tentatively eyeing d0's expired slot), then d0 itself into Batch 2.
+			newDomainIP := netip.MustParseAddr("203.0.113.99")
+			victimRefreshIP := netip.MustParseAddr("203.0.113.50")
+			if coveredVictimIP {
+				victimRefreshIP = sharedCoveredAddr
+			}
+			newDone := make(chan error, 1)
+			go func() {
+				newDone <- m.AddResolvedDomain(ctx, "new-domain.example.com", []ResolvedIP{{Addr: newDomainIP, TTL: time.Minute}})
+			}()
+			require.Eventually(t, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return len(m.pendingGrants) == 1
+			}, time.Second, time.Millisecond)
+
+			d0Done := make(chan error, 1)
+			go func() {
+				d0Done <- m.AddResolvedDomain(ctx, "d0.example.com", []ResolvedIP{{Addr: victimRefreshIP, TTL: 2 * time.Minute}})
+			}()
+			require.Eventually(t, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return len(m.pendingGrants) == 2
+			}, time.Second, time.Millisecond)
+
+			close(releaseBatch1)
+			require.NoError(t, <-blockerDone)
+			require.NoError(t, <-d0Done, "existing domain d0 refresh in Batch 2 must succeed")
+			require.ErrorContains(t, <-newDone, "no expired DNS domain slot", "new-domain must fail pre-commit capacity check")
+
+			m.mu.Lock()
+			totalDomains := len(m.domains)
+			_, hasNew := m.domains["new-domain.example.com"]
+			_, hasD0 := m.domains["d0.example.com"]
+			_, hasNewDynamicIP := m.tracker.dynamicIPs[newDomainIP]
+			m.mu.Unlock()
+
+			require.Equal(t, maxResolvedDomains, totalDomains, "m.domains must never exceed maxResolvedDomains")
+			require.True(t, hasD0)
+			require.False(t, hasNew)
+			require.False(t, hasNewDynamicIP, "rejected new-domain IP must not be recorded in dynamicIPs")
+
+			dynamicScriptsMu.Lock()
+			for _, s := range dynamicScripts {
+				require.NotContains(t, s, newDomainIP.String(), "nft must never install rejected over-capacity domain IP")
+			}
+			dynamicScriptsMu.Unlock()
+		})
+	}
+}
+
 func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 	const (
 		nftExecLatency = 3 * time.Millisecond
