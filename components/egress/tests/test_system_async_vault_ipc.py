@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -753,6 +754,281 @@ class AsyncVaultIPCTest(unittest.TestCase):
                                 await srv.stop()
 
                     asyncio.run(scenario())
+
+    def test_fast_sandbox_single_ip_404_tombstone_survives_concurrent_third_flow(
+        self,
+    ) -> None:
+        """A 3rd flow starting when _vault_cache_by_ip is empty must not wipe a 404 tombstone."""
+
+        for third_flow_ip in ("10.0.0.2", "10.0.0.3"):
+            with self.subTest(third_flow_ip=third_flow_ip):
+
+                async def scenario(flow3_ip: str = third_flow_ip) -> None:
+                    with tempfile.TemporaryDirectory(prefix="async-vault-") as tmp:
+                        sock_path = os.path.join(tmp, "active.sock")
+                        os.environ["OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"] = sock_path
+                        os.environ["OPENSANDBOX_EGRESS_PROFILE"] = "fast-sandbox"
+                        addon = _load_async_system_module()
+
+                        phase = "warm"
+                        flow1_entered = asyncio.Event()
+                        release_flow1 = asyncio.Event()
+                        flow3_entered = asyncio.Event()
+                        release_flow3 = asyncio.Event()
+
+                        async def handler(
+                            target: str, headers: dict[str, str]
+                        ) -> tuple[int, dict[str, str], bytes, bool]:
+                            if phase == "warm":
+                                return (
+                                    200,
+                                    {"ETag": '"v1"'},
+                                    _vault_payload(1, "warm-secret"),
+                                    False,
+                                )
+                            if phase == "flow1_delayed":
+                                flow1_entered.set()
+                                await release_flow1.wait()
+                                return (
+                                    200,
+                                    {"ETag": '"v2"'},
+                                    _vault_payload(2, "stale-revoked-secret"),
+                                    False,
+                                )
+                            if phase == "flow3_hold" and f"clientIp={flow3_ip}" in target and not flow3_entered.is_set():
+                                flow3_entered.set()
+                                await release_flow3.wait()
+                                return 404, {}, b"", False
+                            return 404, {}, b"", False
+
+                        srv = _AsyncVaultHTTPServer(sock_path, handler)
+                        await srv.start()
+                        try:
+                            # Make 10.0.0.2 the ONLY entry in _vault_cache_by_ip.
+                            warm_flow = _make_flow("10.0.0.2")
+                            await addon.requestheaders(warm_flow)
+                            self.assertEqual(
+                                ["10.0.0.2"], list(addon._vault_cache_by_ip.keys())
+                            )
+
+                            # Flow 1 starts lookup for 10.0.0.2 and pauses with stale 200 in flight.
+                            phase = "flow1_delayed"
+                            flow1 = _make_flow("10.0.0.2")
+                            task1 = asyncio.create_task(addon.requestheaders(flow1))
+                            await flow1_entered.wait()
+
+                            # Flow 2 receives 404, deleting the sole entry in _vault_cache_by_ip.
+                            phase = "revoked"
+                            flow2 = _make_flow("10.0.0.2")
+                            await addon.requestheaders(flow2)
+                            self.assertEqual({}, addon._vault_cache_by_ip)
+                            self.assertIn("10.0.0.2", addon._vault_cache_meta_by_ip)
+
+                            # Flow 3 starts and enters await while _vault_cache_by_ip is empty,
+                            # BEFORE Flow 1's delayed stale 200 finishes.
+                            phase = "flow3_hold"
+                            flow3 = _make_flow(flow3_ip)
+                            task3 = asyncio.create_task(addon.requestheaders(flow3))
+                            await flow3_entered.wait()
+                            self.assertIn("10.0.0.2", addon._vault_cache_meta_by_ip)
+
+                            # Release Flow 1's stale 200; tombstone must block cache repopulation.
+                            phase = "revoked"
+                            release_flow1.set()
+                            await task1
+                            self.assertNotIn("10.0.0.2", addon._vault_cache_by_ip)
+                            self.assertNotIn(
+                                "Private-Token", flow1.request.headers
+                            )
+
+                            release_flow3.set()
+                            await task3
+                            self.assertEqual({}, addon._vault_cache_by_ip)
+                            self.assertNotIn(
+                                "Private-Token", flow3.request.headers
+                            )
+                        finally:
+                            addon.done()
+                            await srv.stop()
+
+                asyncio.run(scenario())
+
+    def test_recreated_vault_lower_revision_never_overwritten_by_stale_higher_revision(
+        self,
+    ) -> None:
+        """Delayed old incarnation (rev=7, etag='old') never overwrites recreated (rev=1, etag='new')."""
+
+        for fast_sandbox in (False, True):
+            for via_404 in (False, True):
+                with self.subTest(fast_sandbox=fast_sandbox, via_404=via_404):
+
+                    async def scenario(
+                        use_fast_sandbox: bool = fast_sandbox,
+                        observe_404: bool = via_404,
+                    ) -> None:
+                        with tempfile.TemporaryDirectory(prefix="async-vault-") as tmp:
+                            sock_path = os.path.join(tmp, "active.sock")
+                            os.environ["OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"] = sock_path
+                            if use_fast_sandbox:
+                                os.environ["OPENSANDBOX_EGRESS_PROFILE"] = "fast-sandbox"
+                            else:
+                                os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                            addon = _load_async_system_module()
+
+                            old_entered = asyncio.Event()
+                            release_old = asyncio.Event()
+                            mode = "old_delayed"
+
+                            async def handler(
+                                _target: str, headers: dict[str, str]
+                            ) -> tuple[int, dict[str, str], bytes, bool]:
+                                if mode == "old_delayed":
+                                    old_entered.set()
+                                    await release_old.wait()
+                                    return (
+                                        200,
+                                        {"ETag": '"old"'},
+                                        _vault_payload(7, "deleted-r7-secret"),
+                                        False,
+                                    )
+                                if mode == "404":
+                                    return 404, {}, b"", False
+                                if headers.get("if-none-match") == '"new"':
+                                    return 304, {"ETag": '"new"'}, b"", False
+                                return (
+                                    200,
+                                    {"ETag": '"new"'},
+                                    _vault_payload(1, "recreated-r1-secret"),
+                                    False,
+                                )
+
+                            srv = _AsyncVaultHTTPServer(sock_path, handler)
+                            await srv.start()
+                            try:
+                                flow_old = _make_flow("10.40.0.1")
+                                task_old = asyncio.create_task(
+                                    addon.requestheaders(flow_old)
+                                )
+                                await old_entered.wait()
+
+                                if observe_404:
+                                    mode = "404"
+                                    flow_del = _make_flow("10.40.0.1")
+                                    await addon.requestheaders(flow_del)
+                                    self.assertNotIn(
+                                        "Private-Token", flow_del.request.headers
+                                    )
+
+                                mode = "recreated"
+                                flow_new = _make_flow("10.40.0.1")
+                                await addon.requestheaders(flow_new)
+                                self.assertEqual(
+                                    "recreated-r1-secret",
+                                    flow_new.request.headers.get("Private-Token"),
+                                )
+
+                                release_old.set()
+                                await task_old
+
+                                # Recreated revision=1, etag="new" must be preserved, never overwritten by revision=7.
+                                cached = (
+                                    addon._vault_cache_by_ip.get("10.40.0.1")
+                                    if use_fast_sandbox
+                                    else addon._vault_cache
+                                )
+                                self.assertIsNotNone(cached)
+                                self.assertEqual(1, cached.revision)
+                                self.assertEqual('"new"', cached.etag)
+                                self.assertEqual(
+                                    "recreated-r1-secret",
+                                    flow_old.request.headers.get("Private-Token"),
+                                )
+                            finally:
+                                addon.done()
+                                await srv.stop()
+
+                    asyncio.run(scenario())
+
+    def test_large_rendered_active_vault_snapshot_above_16mib_succeeds(self) -> None:
+        """Valid rendered snapshots > 16 MiB (e.g. 18 custom headers x ~950 KiB) succeed."""
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="async-vault-") as tmp:
+                sock_path = os.path.join(tmp, "active.sock")
+                os.environ["OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"] = sock_path
+                os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                os.environ.pop(
+                    "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_RESPONSE_BYTES", None
+                )
+                addon = _load_async_system_module()
+
+                large_secret = "S" * (950 * 1024)
+                rendered_headers = [
+                    {"name": f"X-Cred-{idx}", "value": large_secret}
+                    for idx in range(18)
+                ]
+                large_payload = json.dumps(
+                    {
+                        "revision": 1,
+                        "bindings": [
+                            {
+                                "name": "multi-header-large",
+                                "match": {
+                                    "schemes": ["https"],
+                                    "hosts": ["code.example.com"],
+                                    "methods": ["GET"],
+                                    "paths": ["/*"],
+                                },
+                                "headers": rendered_headers,
+                            }
+                        ],
+                        "redactions": [large_secret],
+                    }
+                ).encode("utf-8")
+                self.assertGreater(len(large_payload), 16 * 1024 * 1024)
+
+                async def handler(
+                    _target: str, headers: dict[str, str]
+                ) -> tuple[int, dict[str, str], bytes, bool]:
+                    if headers.get("if-none-match") == '"large-v1"':
+                        return 304, {"ETag": '"large-v1"'}, b"", False
+                    return 200, {"ETag": '"large-v1"'}, large_payload, False
+
+                srv = _AsyncVaultHTTPServer(sock_path, handler)
+                await srv.start()
+                try:
+                    # Allow generous socket budget on busy CI runners while verifying >16 MiB cap.
+                    addon.ACTIVE_VAULT_TIMEOUT_SECONDS = 2.0
+                    flow = _make_flow()
+                    await addon.requestheaders(flow)
+                    self.assertIsNone(flow.response)
+                    self.assertFalse(flow.killed)
+                    self.assertEqual(large_secret, flow.request.headers.get("X-Cred-0"))
+                    self.assertEqual(
+                        large_secret, flow.request.headers.get("X-Cred-17")
+                    )
+                    self.assertIsNotNone(addon._vault_cache)
+                    self.assertEqual('"large-v1"', addon._vault_cache.etag)
+
+                    # Lowering max response cap via env var still bounds runaway responses fail-closed.
+                    addon._vault_cache = None
+                    os.environ[
+                        "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_RESPONSE_BYTES"
+                    ] = str(1024 * 1024)
+                    try:
+                        capped_flow = _make_flow()
+                        await addon.requestheaders(capped_flow)
+                        self.assertIsNotNone(capped_flow.response)
+                        self.assertEqual(503, capped_flow.response.status_code)
+                    finally:
+                        os.environ.pop(
+                            "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_RESPONSE_BYTES", None
+                        )
+                finally:
+                    addon.done()
+                    await srv.stop()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

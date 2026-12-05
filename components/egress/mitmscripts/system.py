@@ -94,7 +94,11 @@ DEFAULT_CREDENTIAL_PROXY_SOCKET = "/run/opensandbox/credential-proxy/active.sock
 ACTIVE_VAULT_PATH = "/credential-vault/_active"
 ACTIVE_VAULT_SUBJECT_HEADER = "X-OpenSandbox-Subject"
 ACTIVE_VAULT_TIMEOUT_SECONDS = 0.25
-_ACTIVE_VAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+ACTIVE_VAULT_MAX_RESPONSE_BYTES_ENV = (
+    "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_RESPONSE_BYTES"
+)
+_ACTIVE_VAULT_MAX_RESPONSE_BYTES = 128 * 1024 * 1024
+_ACTIVE_VAULT_MAX_RESPONSE_BYTES_BOUNDS = (1024 * 1024, 1024 * 1024 * 1024)
 _ACTIVE_VAULT_MAX_HEADER_LINE_BYTES = 16 * 1024
 _ACTIVE_VAULT_MAX_HEADERS = 100
 _ACTIVE_VAULT_POOL_MAX_IDLE = 64
@@ -733,13 +737,14 @@ async def _async_unix_http_get(
             else:
                 keep_alive = "keep-alive" in conn_tokens
 
+            max_response_bytes = _active_vault_max_response_bytes()
             if status in (204, 304) or 100 <= status < 200:
                 body = b""
             elif "transfer-encoding" in resp_headers:
                 if resp_headers["transfer-encoding"].strip().lower() != "chunked":
                     raise ValueError("unsupported Transfer-Encoding")
                 body = await _read_chunked_body(
-                    conn_reader, _ACTIVE_VAULT_MAX_RESPONSE_BYTES
+                    conn_reader, max_response_bytes
                 )
             elif "content-length" in resp_headers:
                 if content_length_count != 1:
@@ -748,13 +753,13 @@ async def _async_unix_http_get(
                 if not cl_str.isascii() or not cl_str.isdigit():
                     raise ValueError("invalid Content-Length header")
                 cl = int(cl_str)
-                if cl > _ACTIVE_VAULT_MAX_RESPONSE_BYTES:
+                if cl > max_response_bytes:
                     raise ValueError("active vault response exceeds maximum size")
                 body = await conn_reader.readexactly(cl) if cl > 0 else b""
             else:
                 keep_alive = False
-                body = await conn_reader.read(_ACTIVE_VAULT_MAX_RESPONSE_BYTES + 1)
-                if len(body) > _ACTIVE_VAULT_MAX_RESPONSE_BYTES:
+                body = await conn_reader.read(max_response_bytes + 1)
+                if len(body) > max_response_bytes:
                     raise ValueError("active vault response exceeds maximum size")
             return status, resp_headers, body, keep_alive
 
@@ -1076,25 +1081,36 @@ def _load_active_vault(client_ip: str | None = None) -> ActiveVault | None:
 
 def _load_active_vault_shared() -> ActiveVault | None:
     global _vault_cache, _vault_cache_epoch, _vault_cache_invalidated_epoch
-    cached = _vault_cache
-    try:
-        vault = _fetch_active_vault(None, cached)
-    except ActiveVaultLookupError:
-        # Never retain a potentially revoked plaintext snapshot after the
-        # proxy can no longer confirm its opaque tag.
-        _vault_cache = None
-        _vault_cache_epoch += 1
-        _vault_cache_invalidated_epoch = _vault_cache_epoch
-        raise
-    if vault is None:
-        _vault_cache = None
-        _vault_cache_epoch += 1
-        _vault_cache_invalidated_epoch = _vault_cache_epoch
-        return None
-    if vault is not cached:
-        _vault_cache = vault
-        _vault_cache_epoch += 1
-    return vault
+    for _ in range(3):
+        cached = _vault_cache
+        epoch_at_start = _vault_cache_epoch
+        try:
+            vault = _fetch_active_vault(None, cached)
+        except ActiveVaultLookupError:
+            # Never retain a potentially revoked plaintext snapshot after the
+            # proxy can no longer confirm its opaque tag.
+            _vault_cache = None
+            _vault_cache_epoch += 1
+            _vault_cache_invalidated_epoch = _vault_cache_epoch
+            raise
+        if vault is None:
+            _vault_cache = None
+            _vault_cache_epoch += 1
+            _vault_cache_invalidated_epoch = _vault_cache_epoch
+            return None
+        if epoch_at_start < _vault_cache_invalidated_epoch:
+            continue
+        if _vault_cache_epoch == epoch_at_start:
+            if vault is not cached:
+                _vault_cache = vault
+                _vault_cache_epoch += 1
+            return vault
+        if _vault_cache is not None:
+            return _vault_cache
+    _vault_cache = None
+    _vault_cache_epoch += 1
+    _vault_cache_invalidated_epoch = _vault_cache_epoch
+    raise ActiveVaultLookupError("active vault invalidated concurrently during lookup")
 
 
 def _reset_vault_ip_caches() -> None:
@@ -1122,32 +1138,52 @@ def _load_active_vault_for_ip(client_ip: str | None) -> ActiveVault | None:
     global _vault_ip_seq
     if not client_ip:
         raise ActiveVaultLookupError("fast-sandbox vault lookup requires a client IP")
-    if not _vault_cache_by_ip and _vault_cache_meta_by_ip:
-        _vault_cache_meta_by_ip.clear()
-    if client_ip not in _vault_cache_by_ip and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS:
-        _reset_vault_ip_caches()
-    cached = _vault_cache_by_ip.get(client_ip)
-    try:
-        vault = _fetch_active_vault(client_ip, cached)
-    except ActiveVaultLookupError:
-        _record_vault_ip_invalidation(client_ip)
-        raise
-    if vault is None:
-        _record_vault_ip_invalidation(client_ip)
-    else:
-        if vault is not cached:
-            if (
-                client_ip not in _vault_cache_meta_by_ip
-                and len(_vault_cache_meta_by_ip) >= _VAULT_CACHE_MAX_IPS
-            ):
-                _vault_cache_meta_by_ip.clear()
-            _vault_ip_seq += 1
-            _, prev_invalidated = _vault_cache_meta_by_ip.get(
-                client_ip, (_vault_ip_floor_epoch, _vault_ip_floor_epoch)
-            )
-            _vault_cache_meta_by_ip[client_ip] = (_vault_ip_seq, prev_invalidated)
-        _vault_cache_by_ip[client_ip] = vault
-    return vault
+    for _ in range(3):
+        if (
+            client_ip not in _vault_cache_by_ip
+            and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+        ):
+            _reset_vault_ip_caches()
+        cached = _vault_cache_by_ip.get(client_ip)
+        epoch_at_start, _ = _vault_cache_meta_by_ip.get(
+            client_ip, (_vault_ip_floor_epoch, _vault_ip_floor_epoch)
+        )
+        try:
+            vault = _fetch_active_vault(client_ip, cached)
+        except ActiveVaultLookupError:
+            _record_vault_ip_invalidation(client_ip)
+            raise
+        if vault is None:
+            _record_vault_ip_invalidation(client_ip)
+            return None
+        cur_epoch, invalidated_epoch = _vault_cache_meta_by_ip.get(
+            client_ip, (_vault_ip_floor_epoch, _vault_ip_floor_epoch)
+        )
+        if epoch_at_start < invalidated_epoch:
+            continue
+        if cur_epoch == epoch_at_start:
+            if vault is not cached:
+                if (
+                    (
+                        client_ip not in _vault_cache_by_ip
+                        and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+                    )
+                    or (
+                        client_ip not in _vault_cache_meta_by_ip
+                        and len(_vault_cache_meta_by_ip) >= _VAULT_CACHE_MAX_IPS
+                    )
+                ):
+                    _reset_vault_ip_caches()
+                    invalidated_epoch = _vault_ip_floor_epoch
+                _vault_ip_seq += 1
+                _vault_cache_meta_by_ip[client_ip] = (_vault_ip_seq, invalidated_epoch)
+                _vault_cache_by_ip[client_ip] = vault
+            return vault
+        current_cached = _vault_cache_by_ip.get(client_ip)
+        if current_cached is not None:
+            return current_cached
+    _record_vault_ip_invalidation(client_ip)
+    raise ActiveVaultLookupError("active vault invalidated concurrently during lookup")
 
 
 def _active_vault_request_params(
@@ -1283,14 +1319,12 @@ async def _load_active_vault_shared_async() -> ActiveVault | None:
             if vault is not cached:
                 _vault_cache = vault
                 _vault_cache_epoch += 1
-        elif (
-            _vault_cache is not None
-            and vault.etag != _vault_cache.etag
-            and vault.revision > _vault_cache.revision
-        ):
-            _vault_cache = vault
-            _vault_cache_epoch += 1
-        return vault
+            return vault
+        # A newer epoch completed while this lookup was in flight. Never order
+        # opaque snapshot tags by revision (recreate resets revision to 1) or
+        # let an older-epoch response overwrite newer cached state.
+        if _vault_cache is not None:
+            return _vault_cache
     _vault_cache = None
     _vault_cache_epoch += 1
     _vault_cache_invalidated_epoch = _vault_cache_epoch
@@ -1303,8 +1337,6 @@ async def _load_active_vault_for_ip_async(
     global _vault_ip_seq
     if not client_ip:
         raise ActiveVaultLookupError("fast-sandbox vault lookup requires a client IP")
-    if not _vault_cache_by_ip and _vault_cache_meta_by_ip:
-        _vault_cache_meta_by_ip.clear()
     for _ in range(3):
         if (
             client_ip not in _vault_cache_by_ip
@@ -1331,24 +1363,24 @@ async def _load_active_vault_for_ip_async(
         if cur_epoch == epoch_at_start:
             if vault is not cached:
                 if (
-                    client_ip not in _vault_cache_by_ip
-                    and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+                    (
+                        client_ip not in _vault_cache_by_ip
+                        and len(_vault_cache_by_ip) >= _VAULT_CACHE_MAX_IPS
+                    )
+                    or (
+                        client_ip not in _vault_cache_meta_by_ip
+                        and len(_vault_cache_meta_by_ip) >= _VAULT_CACHE_MAX_IPS
+                    )
                 ):
                     _reset_vault_ip_caches()
+                    invalidated_epoch = _vault_ip_floor_epoch
                 _vault_ip_seq += 1
                 _vault_cache_meta_by_ip[client_ip] = (_vault_ip_seq, invalidated_epoch)
                 _vault_cache_by_ip[client_ip] = vault
-        else:
-            current_cached = _vault_cache_by_ip.get(client_ip)
-            if (
-                current_cached is not None
-                and vault.etag != current_cached.etag
-                and vault.revision > current_cached.revision
-            ):
-                _vault_ip_seq += 1
-                _vault_cache_meta_by_ip[client_ip] = (_vault_ip_seq, invalidated_epoch)
-                _vault_cache_by_ip[client_ip] = vault
-        return vault
+            return vault
+        current_cached = _vault_cache_by_ip.get(client_ip)
+        if current_cached is not None:
+            return current_cached
     _record_vault_ip_invalidation(client_ip)
     raise ActiveVaultLookupError("active vault invalidated concurrently during lookup")
 
@@ -1722,6 +1754,14 @@ def _env_int_range(name: str, default: int, bounds: tuple[int, int]) -> int:
     if not bounds[0] <= value <= bounds[1]:
         return default
     return value
+
+
+def _active_vault_max_response_bytes() -> int:
+    return _env_int_range(
+        ACTIVE_VAULT_MAX_RESPONSE_BYTES_ENV,
+        _ACTIVE_VAULT_MAX_RESPONSE_BYTES,
+        _ACTIVE_VAULT_MAX_RESPONSE_BYTES_BOUNDS,
+    )
 
 
 def _resolve_budget_seconds() -> float:
