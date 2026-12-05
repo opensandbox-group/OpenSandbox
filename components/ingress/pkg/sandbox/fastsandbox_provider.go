@@ -375,6 +375,7 @@ func (p *FastSandboxProvider) Invalidate(target EndpointTarget) {
 	delete(p.cache, target)
 	if f := p.inflight[target]; f != nil {
 		f.invalidated = true
+		delete(p.inflight, target)
 	}
 	p.mu.Unlock()
 }

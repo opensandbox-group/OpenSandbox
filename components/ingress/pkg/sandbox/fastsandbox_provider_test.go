@@ -766,6 +766,119 @@ func TestFastSandboxProviderInvalidateDuringFlightSkipsStaleCacheWrite(t *testin
 	require.Equal(t, "cred-2", info.UpstreamHeaders.Get(FastSandboxCredential))
 }
 
+func TestFastSandboxProviderInvalidateStartsFreshFlightWhileStaleFlightRetires(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		staleFinishesFirst bool
+	}{
+		{name: "stale_flight_finishes_before_fresh_flight", staleFinishesFirst: true},
+		{name: "fresh_flight_caches_before_stale_flight_retires", staleFinishesFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(2_000_000_000, 0)
+			var rpcCalls atomic.Int32
+			rpc1Entered := make(chan struct{})
+			releaseRPC1 := make(chan struct{})
+			rpc2Entered := make(chan struct{})
+			releaseRPC2 := make(chan struct{})
+
+			resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+				switch rpcCalls.Add(1) {
+				case 1:
+					close(rpc1Entered)
+					<-releaseRPC1
+					return &fastpathv2.ResolveEndpointResponse{
+						ProxyEndpoint:        "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh",
+						RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-stale"},
+						ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+					}, nil
+				case 2:
+					close(rpc2Entered)
+					<-releaseRPC2
+					return &fastpathv2.ResolveEndpointResponse{
+						ProxyEndpoint:        "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh",
+						RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-fresh"},
+						ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+					}, nil
+				default:
+					t.Fatal("unexpected third ResolveEndpoint RPC")
+					return nil, nil
+				}
+			})
+
+			provider := NewFastSandboxProviderWithResolver(resolver, 5*time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+			provider.now = func() time.Time { return now }
+			target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-inv-fresh", Port: 8080}
+
+			type result struct {
+				info *EndpointInfo
+				err  error
+			}
+			firstCh := make(chan result, 1)
+			go func() {
+				info, err := provider.ResolveEndpoint(context.Background(), target)
+				firstCh <- result{info: info, err: err}
+			}()
+			<-rpc1Entered
+
+			// Invalidate detaches flight #1 immediately while RPC #1 is still blocked.
+			provider.Invalidate(target)
+
+			secondCh := make(chan result, 1)
+			go func() {
+				info, err := provider.ResolveEndpoint(context.Background(), target)
+				secondCh <- result{info: info, err: err}
+			}()
+			// ResolveEndpoint #2 must start its own fresh RPC immediately without waiting on #1.
+			select {
+			case <-rpc2Entered:
+			case <-time.After(time.Second):
+				t.Fatal("post-invalidation ResolveEndpoint did not start a fresh flight")
+			}
+
+			if tc.staleFinishesFirst {
+				close(releaseRPC1)
+				res1 := <-firstCh
+				require.NoError(t, res1.err)
+				require.Equal(t, "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh", res1.info.UpstreamURL)
+				// Retiring flight #1 must not evict replacement flight #2 from p.inflight.
+				require.Equal(t, 1, inflightWaiters(provider, target))
+
+				close(releaseRPC2)
+				res2 := <-secondCh
+				require.NoError(t, res2.err)
+				require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", res2.info.UpstreamURL)
+			} else {
+				close(releaseRPC2)
+				res2 := <-secondCh
+				require.NoError(t, res2.err)
+				require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", res2.info.UpstreamURL)
+
+				close(releaseRPC1)
+				res1 := <-firstCh
+				require.NoError(t, res1.err)
+				require.Equal(t, "http://10.0.0.1:5780/v1/sandboxes/sb-inv-fresh", res1.info.UpstreamURL)
+			}
+
+			require.Equal(t, int32(2), rpcCalls.Load())
+			provider.mu.RLock()
+			cached, ok := provider.cache[target]
+			_, stillInflight := provider.inflight[target]
+			provider.mu.RUnlock()
+			require.True(t, ok)
+			require.False(t, stillInflight)
+			require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", cached.UpstreamURL)
+			require.Equal(t, "cred-fresh", cached.UpstreamHeaders.Get(FastSandboxCredential))
+
+			// Subsequent call is served from cache with 10.0.0.2 (no extra RPC).
+			info3, err := provider.ResolveEndpoint(context.Background(), target)
+			require.NoError(t, err)
+			require.Equal(t, "http://10.0.0.2:5780/v1/sandboxes/sb-inv-fresh", info3.UpstreamURL)
+			require.Equal(t, int32(2), rpcCalls.Load())
+		})
+	}
+}
+
 type benchFastPathServer struct {
 	fastpathv2.UnimplementedFastPathServiceServer
 	latency  time.Duration
