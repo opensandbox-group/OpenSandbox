@@ -241,6 +241,10 @@ export default withMermaid(defineConfig({
             { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
             { text: "In-Sandbox Privilege Reduction", link: "/guides/privilege-reduction" },
             { text: "Pause & Resume", link: "/guides/pause-resume" },
+            {
+              text: "Rootfs-Only Snapshots",
+              link: "/guides/rootfs-only-snapshots",
+            },
             { text: "OCI Templates", link: "/guides/oci-templates" },
             {
               text: "Auto-Pause & Wake-on-Access",
