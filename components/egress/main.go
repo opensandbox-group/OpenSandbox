@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -105,6 +106,11 @@ func main() {
 	upstreamSpec, err := upstreamProxySpecForProfile(profile)
 	if err != nil {
 		log.Fatalf("invalid upstream proxy configuration: %v", err)
+	}
+
+	meshCompat, meshProxyUID, err := meshCompatFromEnv()
+	if err != nil {
+		log.Fatalf("invalid mesh compat configuration: %v", err)
 	}
 
 	// Fast Sandbox profile: multi-sandbox control plane driven by the
@@ -269,11 +275,42 @@ func main() {
 		mitm.watchMitmproxy(ctx, mitmGate)
 	}
 
+	// Mesh compat (#3348): the normal redirect installs above stay unchanged —
+	// this early (-101) nat chain evaluates before istio-init's legacy nat
+	// (-100) and wins the dst-NAT decision for new flows, so the normal rules
+	// become no-ops for them rather than conflicts.
+	if meshCompat {
+		meshCfg := iptables.MeshCompatConfig{DNSPort: 15353, MeshProxyUID: meshProxyUID}
+		if mitm != nil {
+			meshCfg.MitmPort, meshCfg.MitmUID, meshCfg.MitmDports = mitm.port, mitm.uid, mitm.dports
+		}
+		if err := iptables.SetupMeshCompat(meshCfg); err != nil {
+			log.Fatalf("mesh compat redirect: %v", err)
+		}
+	}
+
 	if err := startup.RunPost(ctx); err != nil {
 		log.Errorf("startup hooks (post) error: %v", err)
 	}
 
-	waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+	waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, meshCompat, policyHandler)
+}
+
+// meshCompatFromEnv parses OPENSANDBOX_EGRESS_MESH_COMPAT and the mesh proxy
+// UID exemption (default 1337, Istio's conventional proxy UID).
+func meshCompatFromEnv() (bool, uint32, error) {
+	if !constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		return false, 0, nil
+	}
+	uid := uint32(constants.DefaultMeshProxyUID)
+	if raw := strings.TrimSpace(os.Getenv(constants.EnvEgressMeshProxyUID)); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return false, 0, fmt.Errorf("invalid %s=%q: must be an unsigned integer UID", constants.EnvEgressMeshProxyUID, raw)
+		}
+		uid = uint32(v)
+	}
+	return true, uid, nil
 }
 
 // validateRevisionRuntimeStartup runs before profile dispatch or network setup.

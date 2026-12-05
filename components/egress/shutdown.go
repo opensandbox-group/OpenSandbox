@@ -35,7 +35,7 @@ const (
 	defaultMitmShutdownTimeout   = 5 * time.Second
 )
 
-func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, exemptDst []netip.Addr, applier nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, owners ...*policyServer) {
+func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, exemptDst []netip.Addr, applier nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, meshCompat bool, owners ...*policyServer) {
 	<-ctx.Done()
 	log.Infof("received shutdown signal; beginning graceful shutdown")
 	// Retain ordinary enforcement for the experimental runtime owner even on
@@ -77,6 +77,9 @@ func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http
 	if retainEnforcement {
 		log.Infof("experimental runtime shutdown: retaining enforcement; no restart/recovery guarantee")
 		return
+	}
+	if meshCompat {
+		iptables.RemoveMeshCompat()
 	}
 	iptables.RemoveRedirect(15353, exemptDst)
 

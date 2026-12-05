@@ -108,6 +108,12 @@ OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA = (
 # admin-only, not in ALLOWED_EGRESS_ENV_VARS. Must match
 # components/egress/pkg/constants/configuration.go EnvDNSUpstream.
 OPENSANDBOX_EGRESS_DNS_UPSTREAM = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
+# Server-injected from [egress] mesh_compat / mesh_proxy_uid (issue #3348);
+# admin-only, deliberately not in ALLOWED_EGRESS_ENV_VARS so request env
+# cannot set them. Must match components/egress/pkg/constants/configuration.go
+# EnvEgressMeshCompat and EnvEgressMeshProxyUID.
+OPENSANDBOX_EGRESS_MESH_COMPAT = "OPENSANDBOX_EGRESS_MESH_COMPAT"
+OPENSANDBOX_EGRESS_MESH_PROXY_UID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
 # Fixed in-sidecar mount point shared by the Docker bind and the Kubernetes
 # Secret projection.
 EGRESS_UPSTREAM_EXTRA_CA_PATH = (
@@ -273,6 +279,8 @@ __all__ = [
     "OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH",
     "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA",
     "OPENSANDBOX_EGRESS_DNS_UPSTREAM",
+    "OPENSANDBOX_EGRESS_MESH_COMPAT",
+    "OPENSANDBOX_EGRESS_MESH_PROXY_UID",
     "EGRESS_UPSTREAM_EXTRA_CA_PATH",
     "EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME",
     "EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY",

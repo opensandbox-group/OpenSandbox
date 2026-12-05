@@ -36,6 +36,8 @@ from opensandbox_server.services.constants import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
+    OPENSANDBOX_EGRESS_MESH_COMPAT,
+    OPENSANDBOX_EGRESS_MESH_PROXY_UID,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
@@ -296,6 +298,14 @@ def apply_egress_to_spec(
         )
     if egress_settings.credential_proxy_enabled:
         env.append({"name": OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "value": "true"})
+    if egress_settings.mesh_compat:
+        env.append({"name": OPENSANDBOX_EGRESS_MESH_COMPAT, "value": "true"})
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_MESH_PROXY_UID,
+                "value": str(egress_settings.mesh_proxy_uid),
+            }
+        )
     if egress_settings.auth_token:
         env.append({"name": OPENSANDBOX_EGRESS_TOKEN, "value": egress_settings.auth_token})
     upstream_proxy = egress_settings.upstream_proxy

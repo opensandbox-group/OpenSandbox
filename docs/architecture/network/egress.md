@@ -164,11 +164,11 @@ With transparent TLS interception enabled, the sidecar can inject credentials in
 
 ## Service Mesh Compatibility
 
-::: warning Not supported with transparent mesh sidecars
-Egress is designed to be the only transparent outbound interception layer in the sandbox's network namespace. Deployments that inject a service-mesh sidecar (Istio/Envoy and similar) into the same pod are not currently supported for egress features.
-:::
+Both layers rewrite outbound traffic in the same network namespace, so composing them needs an explicit ordering: with `[egress] mesh_compat = true` the egress sidecar additionally installs its redirects in an early-priority nft chain (nat output priority -101) that evaluates before istio-init's iptables-legacy nat rules (pinned at -100), and exempts the mesh proxy UID (`mesh_proxy_uid`, default 1337) from interception so Envoy's re-originated upstream dials are not re-captured. The resulting traffic chain is workload → egress redirect (DNS proxy / transparent MITM) → mesh sidecar → destination: egress sees and enforces on the original traffic first, and its upstream dials then flow through the mesh like any other workload traffic.
 
-Both layers rewrite outbound traffic in the same namespace, so per-sandbox policy, transparent MITM, and Credential Vault cannot be relied on alongside mesh injection. Prefer excluding sandbox pods from mesh injection, or enforce outbound policy with a CNI-level mechanism. The same constraint applies to gVisor — use Kata, which provides comparable isolation and full egress support (see the [compatibility matrix](/guides/secure-container#compatibility-matrix)).
+Mesh-compat deployments must also exclude the egress sidecar's local ports from mesh capture via pod annotations: `traffic.sidecar.istio.io/excludeInboundPorts` for the policy API (`18080`), and `traffic.sidecar.istio.io/excludeOutboundPorts` for the transparent MITM port (`18081` by default) and the DNS proxy port (`15353`), so loopback-redirected flows never enter Envoy.
+
+Credential Vault still requires `mode = "dns+nft"` alongside a mesh sidecar until change 2 of [#3348](https://github.com/opensandbox-group/OpenSandbox/issues/3348) lands. Without `mesh_compat`, injecting a service-mesh sidecar into a sandbox pod remains unsupported — prefer excluding sandbox pods from mesh injection, or enforce outbound policy with a CNI-level mechanism. The same constraint applies to gVisor — use Kata, which provides comparable isolation and full egress support (see the [compatibility matrix](/guides/secure-container#compatibility-matrix)).
 
 ## Shutdown
 
