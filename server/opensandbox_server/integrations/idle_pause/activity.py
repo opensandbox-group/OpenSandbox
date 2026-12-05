@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from opensandbox_server.integrations.idle_pause.constants import (
     ACTIVITY_KEY_PREFIX,
+    DEFAULT_MGET_SANDBOX_CHUNK_SIZE,
     UNKNOWN_TOMBSTONE_PREFIX,
 )
 
@@ -58,9 +59,18 @@ def unknown_tombstone_key(sandbox_id: str) -> str:
 class ActivityRegistry:
     """Async Redis access to activity observations and unknown-state tombstones."""
 
-    def __init__(self, client: "Redis", *, activity_ttl_seconds: int):
+    def __init__(
+        self,
+        client: "Redis",
+        *,
+        activity_ttl_seconds: int,
+        mget_chunk_size: int = DEFAULT_MGET_SANDBOX_CHUNK_SIZE,
+    ):
+        if mget_chunk_size < 1:
+            raise ValueError("mget_chunk_size must be >= 1")
         self._client = client
         self._ttl = int(activity_ttl_seconds)
+        self._mget_chunk_size = int(mget_chunk_size)
         self._max_script = self._client.register_script(_MONOTONIC_MAX_SCRIPT)
 
     async def ping(self) -> None:
@@ -82,15 +92,22 @@ class ActivityRegistry:
     async def read_many_with_tombstones(
         self, sandbox_ids: list[str]
     ) -> tuple[dict[str, Optional[int]], dict[str, Optional[int]]]:
-        """Batch-read activity keys and their tombstones in one MGET."""
+        """Batch-read activity keys and their tombstones in bounded MGET chunks."""
         if not sandbox_ids:
             return {}, {}
-        n = len(sandbox_ids)
-        keys = [activity_key(sid) for sid in sandbox_ids]
-        keys += [unknown_tombstone_key(sid) for sid in sandbox_ids]
-        values = await self._client.mget(keys)
-        activity = {sid: _parse_ms(v) for sid, v in zip(sandbox_ids, values[:n])}
-        tombstones = {sid: _parse_ms(v) for sid, v in zip(sandbox_ids, values[n:])}
+        activity: dict[str, Optional[int]] = {}
+        tombstones: dict[str, Optional[int]] = {}
+        chunk_size = self._mget_chunk_size
+        for start in range(0, len(sandbox_ids), chunk_size):
+            chunk = sandbox_ids[start : start + chunk_size]
+            n = len(chunk)
+            keys = [activity_key(sid) for sid in chunk]
+            keys.extend(unknown_tombstone_key(sid) for sid in chunk)
+            values = await self._client.mget(keys)
+            for sid, val in zip(chunk, values[:n]):
+                activity[sid] = _parse_ms(val)
+            for sid, val in zip(chunk, values[n:]):
+                tombstones[sid] = _parse_ms(val)
         return activity, tombstones
 
     async def ensure_tombstone(
