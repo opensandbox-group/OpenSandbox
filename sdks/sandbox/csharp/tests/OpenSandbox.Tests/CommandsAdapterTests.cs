@@ -726,6 +726,79 @@ data: {"type":"error","error":{"ename":"CommandExecError","evalue":"7","tracebac
     }
 
     [Fact]
+    public async Task RunInSessionAsync_RejectsEofWithoutTerminalEvent()
+    {
+        var cases = new (string Sse, string[] ExpectedStdout)[]
+        {
+            ("", Array.Empty<string>()),
+            ("data: {\"type\":\"init\",\"text\":\"sess-init\",\"timestamp\":1}\n\n", Array.Empty<string>()),
+            (
+                "data: {\"type\":\"init\",\"text\":\"sess-part\",\"timestamp\":1}\n\n" +
+                "data: {\"type\":\"stdout\",\"text\":\"part-1\",\"timestamp\":2}\n\n" +
+                "data: {\"type\":\"stdout\",\"text\":\"part-2\",\"timestamp\":3}\n\n",
+                new[] { "part-1", "part-2" }
+            )
+        };
+
+        foreach (var (sse, expectedStdout) in cases)
+        {
+            var handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+                }));
+            var adapter = CreateAdapter(handler);
+            var seenStdout = new List<string>();
+            var handlers = new ExecutionHandlers
+            {
+                OnStdout = msg =>
+                {
+                    seenStdout.Add(msg.Text);
+                    return Task.CompletedTask;
+                }
+            };
+
+            var error = await Assert.ThrowsAsync<SandboxException>(() =>
+                adapter.RunInSessionAsync("sess-incomplete", "export X=1", handlers: handlers));
+
+            error.Error.Code.Should().Be(SandboxErrorCodes.CommandStreamIncomplete);
+            seenStdout.Should().Equal(expectedStdout);
+            handler.RequestUris.Should().ContainSingle();
+        }
+    }
+
+    [Fact]
+    public async Task RunInSessionAsync_PropagatesMidStreamTransportReadError()
+    {
+        const string sse =
+            "data: {\"type\":\"init\",\"text\":\"sess-drop\",\"timestamp\":1}\n\n" +
+            "data: {\"type\":\"stdout\",\"text\":\"partial\",\"timestamp\":2}\n\n";
+        using var stream = new CommandEventStream(sse, failAtEnd: true);
+        var handler = new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(stream)
+            }));
+        var adapter = CreateAdapter(handler);
+        var seenStdout = new List<string>();
+        var handlers = new ExecutionHandlers
+        {
+            OnStdout = msg =>
+            {
+                seenStdout.Add(msg.Text);
+                return Task.CompletedTask;
+            }
+        };
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            adapter.RunInSessionAsync("sess-drop", "export X=1", handlers: handlers));
+
+        seenStdout.Should().Equal("partial");
+        handler.RequestUris.Should().ContainSingle();
+        stream.Disposed.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task RunInSessionAsync_ShouldThrow_WhenSessionIdEmpty()
     {
         var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) => throw new InvalidOperationException("Should not be called")));

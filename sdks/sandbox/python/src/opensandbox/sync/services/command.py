@@ -165,6 +165,11 @@ class CommandsSync(Protocol):
             working_directory: Optional working directory override for this run.
             timeout: Optional max execution time for this session run.
             handlers: Optional sync handlers for streaming events.
+
+        Raises:
+            SandboxException: If the operation fails.
+            SandboxInternalException: If the session stream ends normally without a
+                completion or execution error event. Handlers may have received partial output.
         """
         ...
 

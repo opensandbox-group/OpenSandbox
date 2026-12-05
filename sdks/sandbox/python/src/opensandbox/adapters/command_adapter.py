@@ -377,7 +377,7 @@ class CommandsAdapter(Commands):
             self.RUN_IN_SESSION_PATH.format(session_id=session_id)
         )
         try:
-            return await self._execute_streaming_request(
+            execution = await self._execute_streaming_request(
                 url=url,
                 json_body=body.to_dict(),
                 handlers=handlers,
@@ -386,6 +386,8 @@ class CommandsAdapter(Commands):
             )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
+        require_command_terminal(execution)
+        return execution
 
     async def delete_session(self, session_id: str) -> None:
         if not (session_id and session_id.strip()):
