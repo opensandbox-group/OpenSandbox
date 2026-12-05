@@ -129,6 +129,45 @@ func TestMkdirAllNoFollowSyncsNewParentEntriesAndRetriesEINTR(t *testing.T) {
 	}
 }
 
+func TestMkdirAllNoFollowRetriesParentSyncAfterEIO(t *testing.T) {
+	base := t.TempDir()
+	var baseStat unix.Stat_t
+	if err := unix.Stat(base, &baseStat); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "first", "second")
+	failParentSync := true
+	parentSyncCalls := 0
+	syncFn := func(fd int) error {
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			return err
+		}
+		if stat.Dev == baseStat.Dev && stat.Ino == baseStat.Ino {
+			parentSyncCalls++
+			if failParentSync {
+				return unix.EIO
+			}
+		}
+		return nil
+	}
+
+	if err := mkdirAllNoFollowWithSync(path, 0o700, syncFn); !errors.Is(err, unix.EIO) {
+		t.Fatalf("first mkdir error=%v, want EIO", err)
+	}
+	// Retry while EIO persists: "first" already exists (EEXIST), yet parent sync must still run and fail.
+	if err := mkdirAllNoFollowWithSync(path, 0o700, syncFn); !errors.Is(err, unix.EIO) {
+		t.Fatalf("second mkdir error=%v, want EIO on unsynced parent retry", err)
+	}
+	failParentSync = false
+	if err := mkdirAllNoFollowWithSync(path, 0o700, syncFn); err != nil {
+		t.Fatalf("recovered mkdir error=%v", err)
+	}
+	if parentSyncCalls != 3 {
+		t.Fatalf("parent sync calls=%d, want 3 across initial create + failed retry + successful retry", parentSyncCalls)
+	}
+}
+
 func TestRenameNoReplaceRejectsSymlinkedParent(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "marker.tmp")
