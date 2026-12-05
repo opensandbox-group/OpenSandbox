@@ -27,12 +27,13 @@ import (
 )
 
 type basicController struct {
-	ctx            *gin.Context
-	sseSetupOnce   sync.Once
-	chunkWriter    sync.Mutex
-	sseWriteBroken atomic.Bool
-	sseBrokenMu    sync.Mutex
-	sseBrokenCh    chan struct{}
+	ctx             *gin.Context
+	sseSetupOnce    sync.Once
+	chunkWriter     sync.Mutex
+	sseWriteBroken  atomic.Bool
+	sseBrokenMu     sync.Mutex
+	sseBrokenCh     chan struct{}
+	sseBrokenClosed bool
 	// Assigned once before all command callbacks/goroutines; immutable thereafter.
 	commandID string
 }

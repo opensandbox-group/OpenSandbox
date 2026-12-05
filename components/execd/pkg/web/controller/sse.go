@@ -67,9 +67,10 @@ func (c *basicController) sseBrokenDone() <-chan struct{} {
 	defer c.sseBrokenMu.Unlock()
 	if c.sseBrokenCh == nil {
 		c.sseBrokenCh = make(chan struct{})
-		if c.sseWriteBroken.Load() {
-			close(c.sseBrokenCh)
-		}
+	}
+	if c.sseWriteBroken.Load() && !c.sseBrokenClosed {
+		c.sseBrokenClosed = true
+		close(c.sseBrokenCh)
 	}
 	return c.sseBrokenCh
 }
@@ -80,7 +81,10 @@ func (c *basicController) markSSEWriteBroken() {
 		if c.sseBrokenCh == nil {
 			c.sseBrokenCh = make(chan struct{})
 		}
-		close(c.sseBrokenCh)
+		if !c.sseBrokenClosed {
+			c.sseBrokenClosed = true
+			close(c.sseBrokenCh)
+		}
 		c.sseBrokenMu.Unlock()
 	}
 	// Keep an expired write deadline on the underlying connection so net/http's

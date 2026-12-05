@@ -463,6 +463,55 @@ func TestSSECustomResponseWriterUnsupportedWriteDeadlineIsIgnored(t *testing.T) 
 	require.True(t, sawComplete)
 }
 
+func TestSSEBrokenChannelConcurrentInitAndMarkNeverDoubleCloses(t *testing.T) {
+	const (
+		controllers = 5000
+		markers     = 3
+		watchers    = 3
+	)
+
+	// Use a bounded worker pool that processes fresh basicController instances
+	// in lockstep barriers so markSSEWriteBroken and sseBrokenDone contend right
+	// across the atomic CAS -> mutex handoff window without panicking or racing.
+	for i := 0; i < controllers; i++ {
+		c := &basicController{}
+		start := make(chan struct{})
+		doneChs := make([]<-chan struct{}, watchers)
+
+		var wg sync.WaitGroup
+		wg.Add(markers + watchers)
+		for m := 0; m < markers; m++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				c.markSSEWriteBroken()
+			}()
+		}
+		for w := 0; w < watchers; w++ {
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				doneChs[idx] = c.sseBrokenDone()
+			}(w)
+		}
+
+		close(start)
+		wg.Wait()
+
+		require.True(t, c.sseWriteBroken.Load())
+		expectedCh := c.sseBrokenDone()
+		require.NotNil(t, expectedCh)
+		for w := 0; w < watchers; w++ {
+			require.Equal(t, expectedCh, doneChs[w])
+			select {
+			case <-doneChs[w]:
+			default:
+				t.Fatalf("controller %d: sseBrokenDone channel was not closed", i)
+			}
+		}
+	}
+}
+
 func BenchmarkSSEStalledClientTeardown(b *testing.B) {
 	gin.SetMode(gin.TestMode)
 	configureSSEDeadlinesForTest(b, 100*time.Millisecond, 25*time.Millisecond)
