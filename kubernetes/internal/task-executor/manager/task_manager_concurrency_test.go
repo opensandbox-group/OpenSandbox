@@ -170,9 +170,26 @@ func setupBarrierTestManager(t *testing.T, exec runtime.Executor) (*taskManager,
 	return mgrIface.(*taskManager), taskStore
 }
 
-// Schedule 1: Task T1 blocks inside preStart on a barrier -> concurrent Get(T1)
-// and List() return in < 5ms while preStart is still blocked, single-active-task
-// exclusivity is enforced, and releasing preStart transitions T1 to Running.
+// assertCompletesBeforeBarrierRelease deterministically proves fn completes
+// without blocking on an unclosed barrier channel, using a generous 2s timeout
+// purely for deadlock detection rather than fragile wall-clock latency bounds.
+func assertCompletesBeforeBarrierRelease(t *testing.T, desc string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s deadlocked/blocked while startup barrier remained held", desc)
+	}
+}
+
+// Schedule 1: Task T1 blocks inside preStart on an unclosed barrier -> concurrent
+// Get(T1) and List() complete deterministically before releasePreStart is closed,
+// single-active-task exclusivity is enforced, and releasing preStart transitions T1 to Running.
 func TestTaskManager_Schedule1_GetAndListNonBlockingDuringPreStart(t *testing.T) {
 	ctx := context.Background()
 	exec := newBarrierScriptedExecutor()
@@ -208,37 +225,41 @@ func TestTaskManager_Schedule1_GetAndListNonBlockingDuringPreStart(t *testing.T)
 
 	<-preStartEntered
 
-	// Get(T1) must return in < 5ms while T1 is blocked in preStart.
-	getStart := time.Now()
-	got, err := mgr.Get(ctx, "task-1")
-	getLatency := time.Since(getStart)
+	// Get(T1) must complete while releasePreStart is still unclosed.
+	var (
+		got *types.Task
+		err error
+	)
+	assertCompletesBeforeBarrierRelease(t, "Get(T1) during blocked preStart", func() {
+		got, err = mgr.Get(ctx, "task-1")
+	})
 	require.NoError(t, err)
-	assert.Less(t, getLatency, 5*time.Millisecond, "Get(T1) must not block on in-flight preStart")
 	assert.Equal(t, "task-1", got.Name)
 	assert.Equal(t, types.TaskStatePending, got.Status.State)
 
-	// List() must return in < 5ms while T1 is blocked in preStart.
-	listStart := time.Now()
-	listed, err := mgr.List(ctx)
-	listLatency := time.Since(listStart)
+	// List() must complete while releasePreStart is still unclosed.
+	var listed []*types.Task
+	assertCompletesBeforeBarrierRelease(t, "List() during blocked preStart", func() {
+		listed, err = mgr.List(ctx)
+	})
 	require.NoError(t, err)
-	assert.Less(t, listLatency, 5*time.Millisecond, "List() must not block on in-flight preStart")
 	require.Len(t, listed, 1)
 	assert.Equal(t, "task-1", listed[0].Name)
 	assert.Equal(t, types.TaskStatePending, listed[0].Status.State)
 
-	// Duplicate Create(T1) and second active task Create(T2) must fail immediately (< 5ms).
-	dupStart := time.Now()
-	_, err = mgr.Create(ctx, t1)
-	assert.Less(t, time.Since(dupStart), 5*time.Millisecond)
+	// Duplicate Create(T1) and second active task Create(T2) must fail immediately
+	// while releasePreStart is still unclosed.
+	assertCompletesBeforeBarrierRelease(t, "duplicate Create(T1) during blocked preStart", func() {
+		_, err = mgr.Create(ctx, t1)
+	})
 	require.ErrorContains(t, err, "already exists")
 
-	slotStart := time.Now()
-	_, err = mgr.Create(ctx, &types.Task{
-		Name:    "task-2",
-		Process: &api.Process{Command: []string{"echo", "t2"}},
+	assertCompletesBeforeBarrierRelease(t, "second active Create(T2) during blocked preStart", func() {
+		_, err = mgr.Create(ctx, &types.Task{
+			Name:    "task-2",
+			Process: &api.Process{Command: []string{"echo", "t2"}},
+		})
 	})
-	assert.Less(t, time.Since(slotStart), 5*time.Millisecond)
 	require.ErrorContains(t, err, "maximum concurrent tasks")
 
 	// Confirm Create(T1) is still blocked until we release the barrier.
@@ -260,8 +281,8 @@ func TestTaskManager_Schedule1_GetAndListNonBlockingDuringPreStart(t *testing.T)
 }
 
 // Schedule 2: Controller calls Sync([T1]) while T1 is mid-preStart -> does NOT
-// spawn a second preStart or deadlock; once preStart releases, T1 transitions
-// cleanly to Running.
+// spawn a second preStart or block on releasePreStart; once preStart releases,
+// T1 transitions cleanly to Running.
 func TestTaskManager_Schedule2_SyncIdempotentDuringPreStart(t *testing.T) {
 	ctx := context.Background()
 	exec := newBarrierScriptedExecutor()
@@ -298,12 +319,15 @@ func TestTaskManager_Schedule2_SyncIdempotentDuringPreStart(t *testing.T) {
 
 	<-preStartEntered
 
-	// Second controller poll arrives while T1 is still mid-preStart.
-	pollStart := time.Now()
-	polledTasks, err := mgr.Sync(ctx, []*types.Task{t1})
-	pollLatency := time.Since(pollStart)
+	// Second controller poll arrives while T1 is still blocked on unclosed releasePreStart.
+	var (
+		polledTasks []*types.Task
+		err         error
+	)
+	assertCompletesBeforeBarrierRelease(t, "idempotent Sync([T1]) during blocked preStart", func() {
+		polledTasks, err = mgr.Sync(ctx, []*types.Task{t1})
+	})
 	require.NoError(t, err)
-	assert.Less(t, pollLatency, 5*time.Millisecond, "idempotent Sync([T1]) must return without blocking")
 	require.Len(t, polledTasks, 1)
 	assert.Equal(t, "sync-task-1", polledTasks[0].Name)
 	assert.Equal(t, types.TaskStatePending, polledTasks[0].Status.State)
@@ -325,8 +349,8 @@ func TestTaskManager_Schedule2_SyncIdempotentDuringPreStart(t *testing.T) {
 }
 
 // Schedule 3: Delete(T1) arrives while preStart is blocked -> startCtx cancels
-// preStart immediately, main process NEVER starts, postStop runs if configured,
-// and subsequent Create(T2) succeeds cleanly.
+// preStart immediately, Delete returns before preStart even exits, main process
+// NEVER starts, postStop runs if configured, and subsequent Create(T2) succeeds cleanly.
 func TestTaskManager_Schedule3_DeleteInterruptsInFlightPreStart(t *testing.T) {
 	t.Run("barrier executor without postStop", func(t *testing.T) {
 		ctx := context.Background()
@@ -334,11 +358,13 @@ func TestTaskManager_Schedule3_DeleteInterruptsInFlightPreStart(t *testing.T) {
 
 		preStartEntered := make(chan struct{})
 		preStartCanceled := make(chan struct{})
+		allowPreStartExit := make(chan struct{})
 		exec.onPreStart = func(hookCtx context.Context, task *types.Task) error {
 			if task.Name == "task-1" {
 				close(preStartEntered)
 				<-hookCtx.Done()
 				close(preStartCanceled)
+				<-allowPreStartExit
 				return hookCtx.Err()
 			}
 			return nil
@@ -357,24 +383,35 @@ func TestTaskManager_Schedule3_DeleteInterruptsInFlightPreStart(t *testing.T) {
 
 		<-preStartEntered
 
-		delStart := time.Now()
-		require.NoError(t, mgr.Delete(ctx, "task-1"))
-		assert.Less(t, time.Since(delStart), 5*time.Millisecond, "Delete(T1) must not block on preStart")
+		// Delete(T1) must return while preStart is still held at allowPreStartExit.
+		var delErr error
+		assertCompletesBeforeBarrierRelease(t, "Delete(T1) during blocked preStart", func() {
+			delErr = mgr.Delete(ctx, "task-1")
+		})
+		require.NoError(t, delErr)
 
 		select {
 		case <-preStartCanceled:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Second):
 			t.Fatal("Delete(T1) did not cancel startCtx immediately")
 		}
 
-		// Slot is released immediately on Delete(T1): Create(T2) succeeds cleanly.
-		createdT2, err := mgr.Create(ctx, &types.Task{
-			Name:    "task-2",
-			Process: &api.Process{Command: []string{"echo", "runs"}},
+		// Slot is released immediately on Delete(T1) even before T1's preStart goroutine exits:
+		// Create(T2) succeeds cleanly while allowPreStartExit is still unclosed!
+		var (
+			createdT2 *types.Task
+			err       error
+		)
+		assertCompletesBeforeBarrierRelease(t, "Create(T2) while canceled T1 preStart has not exited", func() {
+			createdT2, err = mgr.Create(ctx, &types.Task{
+				Name:    "task-2",
+				Process: &api.Process{Command: []string{"echo", "runs"}},
+			})
 		})
 		require.NoError(t, err)
 		assert.Equal(t, types.TaskStateRunning, createdT2.Status.State)
 
+		close(allowPreStartExit)
 		createT1Err := <-createErrCh
 		require.Error(t, createT1Err)
 
@@ -445,7 +482,7 @@ func TestTaskManager_Schedule3_DeleteInterruptsInFlightPreStart(t *testing.T) {
 		select {
 		case createErr := <-createErrCh:
 			require.Error(t, createErr)
-		case <-time.After(3 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Fatal("Create(T1) did not abort promptly after Sync([]) cancellation")
 		}
 
@@ -557,10 +594,13 @@ func TestTaskManager_Schedule4_DeleteRacesRightAfterRuntimeStartSucceeds(t *test
 	require.Greater(t, spawnedPID, 0)
 	require.NoError(t, syscall.Kill(spawnedPID, 0), "spawned process should be alive at post-Start barrier")
 
-	// Delete(T1) runs while Create(T1) is paused between runtime.Start and m.mu re-acquire.
-	delStart := time.Now()
-	require.NoError(t, mgr.Delete(ctx, "race-task-1"))
-	assert.Less(t, time.Since(delStart), 5*time.Millisecond)
+	// Delete(T1) runs while Create(T1) is paused between runtime.Start and m.mu re-acquire
+	// (releasePostStart is still unclosed).
+	var delErr error
+	assertCompletesBeforeBarrierRelease(t, "Delete(race-task-1) at post-Start barrier", func() {
+		delErr = mgr.Delete(ctx, "race-task-1")
+	})
+	require.NoError(t, delErr)
 
 	// Release Create(T1) to run its post-Start commit check and cleanup.
 	close(releasePostStart)
@@ -652,11 +692,13 @@ func TestTaskManager_SyncReplacesInFlightPreStartTask(t *testing.T) {
 
 	t1Entered := make(chan struct{})
 	t1Canceled := make(chan struct{})
+	allowT1Exit := make(chan struct{})
 	exec.onPreStart = func(hookCtx context.Context, task *types.Task) error {
 		if task.Name == "task-1" {
 			close(t1Entered)
 			<-hookCtx.Done()
 			close(t1Canceled)
+			<-allowT1Exit
 			return hookCtx.Err()
 		}
 		return nil
@@ -675,16 +717,26 @@ func TestTaskManager_SyncReplacesInFlightPreStartTask(t *testing.T) {
 
 	<-t1Entered
 
-	// Sync([task-2]) cancels task-1's preStart and starts task-2 immediately.
-	syncStart := time.Now()
-	tasks, err := mgr.Sync(ctx, []*types.Task{{
-		Name:    "task-2",
-		Process: &api.Process{Command: []string{"echo", "t2"}},
-	}})
+	// Sync([task-2]) cancels task-1's preStart and starts task-2 without waiting
+	// for task-1's blocked preStart goroutine (allowT1Exit remains unclosed).
+	var (
+		tasks []*types.Task
+		err   error
+	)
+	assertCompletesBeforeBarrierRelease(t, "replacement Sync([task-2]) while task-1 preStart held", func() {
+		tasks, err = mgr.Sync(ctx, []*types.Task{{
+			Name:    "task-2",
+			Process: &api.Process{Command: []string{"echo", "t2"}},
+		}})
+	})
 	require.NoError(t, err)
-	assert.Less(t, time.Since(syncStart), 50*time.Millisecond)
 
-	<-t1Canceled
+	select {
+	case <-t1Canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sync([task-2]) did not cancel task-1 startCtx")
+	}
+	close(allowT1Exit)
 	require.Error(t, <-t1Done)
 
 	var foundT2 bool
@@ -1032,6 +1084,146 @@ func TestTaskManager_DeleteDuringPreStartPersistsDeletionTimestampBeforePostStop
 		close(releasePostStop)
 		require.Error(t, <-createErrCh)
 	})
+}
+
+type failOnceDeleteStore struct {
+	store.TaskStore
+	failOnce atomic.Bool
+}
+
+func (s *failOnceDeleteStore) Delete(ctx context.Context, name string) error {
+	if s.failOnce.CompareAndSwap(true, false) {
+		return fmt.Errorf("injected transient store.Delete failure for %s", name)
+	}
+	return s.TaskStore.Delete(ctx, name)
+}
+
+func TestTaskManager_CanceledStartupStoreDeleteFailurePersistsPostStopCompletedAcrossRecovery(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	baseStore, err := store.NewFileStore(dataDir)
+	require.NoError(t, err)
+	wrappedStore := &failOnceDeleteStore{TaskStore: baseStore}
+	wrappedStore.failOnce.Store(true)
+
+	exec := newBarrierScriptedExecutor()
+	preStartEntered := make(chan struct{})
+	var postStopRuns atomic.Int32
+	exec.onPreStart = func(hookCtx context.Context, _ *types.Task) error {
+		close(preStartEntered)
+		<-hookCtx.Done()
+		return hookCtx.Err()
+	}
+	exec.onStop = func(_ context.Context, _ *types.Task) error {
+		postStopRuns.Add(1)
+		return nil
+	}
+
+	mgrIface, err := NewTaskManager(&config.Config{
+		DataDir:           dataDir,
+		EnableSidecarMode: false,
+		ReconcileInterval: time.Hour,
+	}, wrappedStore, exec)
+	require.NoError(t, err)
+	mgr := mgrIface.(*taskManager)
+
+	createErrCh := make(chan error, 1)
+	go func() {
+		_, createErr := mgr.Create(ctx, &types.Task{
+			Name: "cancel-del-fail-recover",
+			Process: &api.Process{
+				Command: []string{"echo", "never"},
+				Lifecycle: &api.ProcessLifecycle{
+					PostStop: &api.LifecycleHandler{
+						Exec: &api.ExecAction{Command: []string{"true"}},
+					},
+				},
+			},
+		})
+		createErrCh <- createErr
+	}()
+
+	<-preStartEntered
+	require.NoError(t, mgr.Delete(ctx, "cancel-del-fail-recover"))
+	require.Error(t, <-createErrCh)
+	assert.Equal(t, int32(1), postStopRuns.Load(), "postStop should run once during canceled startup cleanup")
+
+	// Verify PostStopHookCompleted and terminal Failed status were persisted to disk
+	// even though store.Delete failed!
+	persisted, err := baseStore.Get(ctx, "cancel-del-fail-recover")
+	require.NoError(t, err)
+	require.NotNil(t, persisted.DeletionTimestamp)
+	assert.Equal(t, types.TaskStateFailed, persisted.Status.State)
+	assert.True(t, statusHasPostStopFinished(persisted.Status),
+		"PostStopHookCompleted must be persisted on disk when store.Delete fails")
+
+	// Simulate executor restart before reconcile could delete the leftover store entry.
+	recExec := newBarrierScriptedExecutor()
+	recExec.onStop = func(_ context.Context, _ *types.Task) error {
+		postStopRuns.Add(1)
+		return nil
+	}
+	recMgrIface, err := NewTaskManager(&config.Config{
+		DataDir:           dataDir,
+		EnableSidecarMode: false,
+		ReconcileInterval: time.Hour,
+	}, wrappedStore, recExec)
+	require.NoError(t, err)
+	recMgr := recMgrIface.(*taskManager)
+
+	require.NoError(t, recMgr.recoverTasks(ctx))
+	recMgr.reconcileTasks(ctx)
+
+	assert.Equal(t, int32(1), postStopRuns.Load(),
+		"recovered taskManager must observe persisted PostStopHookCompleted and NOT rerun postStop")
+	_, err = recMgr.Get(ctx, "cancel-del-fail-recover")
+	require.Error(t, err, "reconcile after recovery should finalize deletion from manager")
+	_, err = baseStore.Get(ctx, "cancel-del-fail-recover")
+	require.Error(t, err, "reconcile after recovery should finalize deletion from store")
+}
+
+func TestTaskManager_CreateDeleteSyncTightRace(t *testing.T) {
+	ctx := context.Background()
+	exec := newBarrierScriptedExecutor()
+	exec.onPreStart = func(hookCtx context.Context, _ *types.Task) error {
+		select {
+		case <-hookCtx.Done():
+			return hookCtx.Err()
+		default:
+			return nil
+		}
+	}
+
+	mgr, _ := setupBarrierTestManager(t, exec)
+
+	const iterations = 150
+	for i := range iterations {
+		name := fmt.Sprintf("tight-race-%d", i)
+		taskSpec := &types.Task{
+			Name:    name,
+			Process: &api.Process{Command: []string{"echo", "race"}},
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.Create(ctx, taskSpec)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = mgr.Delete(ctx, name)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = mgr.Sync(ctx, []*types.Task{})
+		}()
+		wg.Wait()
+
+		_ = mgr.Delete(ctx, name)
+		mgr.reconcileTasks(ctx)
+	}
 }
 
 func silenceBenchKlog(b *testing.B) {

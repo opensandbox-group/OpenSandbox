@@ -38,7 +38,9 @@ const (
 
 type startAttempt struct {
 	id        uint64
+	name      string
 	task      *types.Task
+	workTask  *types.Task
 	startCtx  context.Context
 	cancel    context.CancelFunc
 	persisted bool
@@ -197,8 +199,8 @@ func (m *taskManager) Sync(ctx context.Context, desired []*types.Task) ([]*types
 
 	for _, attempt := range startAttempts {
 		if _, err := m.executeStartAttempt(ctx, attempt); err != nil {
-			klog.ErrorS(err, "failed to create task during sync", "name", attempt.task.Name)
-			syncErrors = append(syncErrors, fmt.Errorf("failed to create task %s: %w", attempt.task.Name, err))
+			klog.ErrorS(err, "failed to create task during sync", "name", attempt.name)
+			syncErrors = append(syncErrors, fmt.Errorf("failed to create task %s: %w", attempt.name, err))
 		}
 	}
 
@@ -347,12 +349,15 @@ func (m *taskManager) reserveTaskLocked(ctx context.Context, task *types.Task) (
 	reserved.Status = types.Status{
 		State: types.TaskStatePending,
 	}
+	workTask := cloneTask(reserved)
 
 	startCtx, startCancel := context.WithCancel(ctx)
 	m.nextStart++
 	attempt := &startAttempt{
 		id:       m.nextStart,
+		name:     reserved.Name,
 		task:     reserved,
+		workTask: workTask,
 		startCtx: startCtx,
 		cancel:   startCancel,
 	}
@@ -379,8 +384,8 @@ func (m *taskManager) abortUnpersistedAttempt(name string, attempt *startAttempt
 func (m *taskManager) executeStartAttempt(ctx context.Context, attempt *startAttempt) (*types.Task, error) {
 	defer attempt.cancel()
 
-	name := attempt.task.Name
-	workTask := cloneTask(attempt.task)
+	name := attempt.name
+	workTask := attempt.workTask
 	storeCtx := context.WithoutCancel(ctx)
 
 	if m.isAttemptDeleted(name, attempt) {
@@ -626,14 +631,15 @@ func (m *taskManager) cleanupCanceledStartAttempt(
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.starting[name] != attempt {
+		m.mu.Unlock()
 		return
 	}
 	delete(m.starting, name)
 	if storeDelErr == nil {
 		delete(m.tasks, name)
 		delete(m.stopping, name)
+		m.mu.Unlock()
 		klog.InfoS("task deleted after canceled startup", "name", name)
 		return
 	}
@@ -646,6 +652,21 @@ func (m *taskManager) cleanupCanceledStartAttempt(
 			FinishedAt: &now,
 		})
 	}
+	persistSnap := cloneTask(attempt.task)
+	m.persisting[name]++
+	m.mu.Unlock()
+
+	if updateErr := m.store.Update(storeCtx, persistSnap); updateErr != nil {
+		klog.ErrorS(updateErr, "failed to persist terminal status after store delete failure", "name", name)
+	}
+
+	m.mu.Lock()
+	m.persisting[name]--
+	if m.persisting[name] <= 0 {
+		delete(m.persisting, name)
+		m.persistCond.Broadcast()
+	}
+	m.mu.Unlock()
 }
 
 // listTasksLocked returns cloned snapshots of all tasks without acquiring the lock
