@@ -255,7 +255,7 @@ func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err er
 	parked = true
 	telemetry.RecordParkDelta(1)
 	deadline := start.Add(w.cfg.ParkBudget)
-	return w.parkAndAwait(ctx, target, probe.CheckpointID, deadline)
+	return w.parkAndAwait(ctx, target, probe, deadline)
 }
 
 func classifyPreParkProbe(probe sandbox.SandboxProbe) (error, bool) {
@@ -271,8 +271,8 @@ func classifyPreParkProbe(probe sandbox.SandboxProbe) (error, bool) {
 	}
 }
 
-func (w *Waker) parkAndAwait(ctx context.Context, target sandbox.EndpointTarget, checkpointID string, deadline time.Time) error {
-	f, joined, err := w.acquireFlight(ctx, target, checkpointID, deadline)
+func (w *Waker) parkAndAwait(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, deadline time.Time) error {
+	f, joined, err := w.acquireFlight(ctx, target, probe, deadline)
 	if err != nil {
 		return err
 	}
@@ -280,7 +280,7 @@ func (w *Waker) parkAndAwait(ctx context.Context, target sandbox.EndpointTarget,
 		logFor(target).Debugf("wake flight joined")
 	} else {
 		logFor(target).With(
-			slogger.Field{Key: "checkpoint_id", Value: checkpointID},
+			slogger.Field{Key: "checkpoint_id", Value: probe.CheckpointID},
 			slogger.Field{Key: fieldEpoch, Value: f.epoch},
 		).Infof("wake flight started")
 	}
@@ -302,11 +302,12 @@ func (w *Waker) waitOrSuccessor(ctx context.Context, target sandbox.EndpointTarg
 	if remaining <= 0 {
 		return ErrBudgetExhausted
 	}
-	probeCtx, cancel := w.clock.WithTimeout(ctx, remaining)
-	probe, probeErr := w.probeSingleflight(probeCtx, target)
-	cancel()
+	parkCtx, cancel := w.clock.WithTimeout(ctx, remaining)
+	defer cancel()
+
+	probe, probeErr := w.probeSingleflight(parkCtx, target)
 	if probeErr != nil {
-		if ctx.Err() == nil && errors.Is(probeErr, context.DeadlineExceeded) {
+		if ctx.Err() == nil && (errors.Is(probeErr, context.DeadlineExceeded) || parkCtx.Err() != nil) {
 			return ErrBudgetExhausted
 		}
 		return probeErr
@@ -314,10 +315,48 @@ func (w *Waker) waitOrSuccessor(ctx context.Context, target sandbox.EndpointTarg
 	if nonWakeErr, done := classifyPreParkProbe(probe); done {
 		return nonWakeErr
 	}
-	if !w.policy.WakeAllowed(ctx, target.Namespace, target.SandboxID) {
+	allowed, policyErr := w.wakeAllowedWithinPark(ctx, parkCtx, target)
+	if policyErr != nil {
+		return policyErr
+	}
+	if !allowed {
 		return fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady)
 	}
-	return w.parkAndAwait(ctx, target, probe.CheckpointID, deadline)
+	return w.parkAndAwait(ctx, target, probe, deadline)
+}
+
+// wakeAllowedWithinPark bounds the successor policy lookup by parkCtx even when
+// PolicySource detaches caller cancellation (e.g. CRPolicySource's 2s
+// context.WithoutCancel read), mapping park-deadline expiry to
+// ErrBudgetExhausted so the gateway preserves the wake-expired retry marker.
+func (w *Waker) wakeAllowedWithinPark(ctx, parkCtx context.Context, target sandbox.EndpointTarget) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if parkCtx.Err() != nil {
+		return false, ErrBudgetExhausted
+	}
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- w.policy.WakeAllowed(parkCtx, target.Namespace, target.SandboxID)
+	}()
+	select {
+	case allowed := <-resCh:
+		if !allowed {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if parkCtx.Err() != nil {
+				return false, ErrBudgetExhausted
+			}
+		}
+		return allowed, nil
+	case <-parkCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, ErrBudgetExhausted
+	}
 }
 
 func (w *Waker) probeSingleflight(ctx context.Context, target sandbox.EndpointTarget) (sandbox.SandboxProbe, error) {
@@ -385,7 +424,7 @@ func (w *Waker) runProbeFlight(probeCtx context.Context, key flightKey, target s
 // acquireFlight returns the active flight, creating it under a restore
 // permit when none is running; a queued starter is bounded by its own
 // deadline, and joiners take no permit.
-func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, checkpointID string, deadline time.Time) (*flight, bool, error) {
+func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, deadline time.Time) (*flight, bool, error) {
 	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
 	existing, notifyCh := w.flights.lookupOrWatch(key)
 	if existing != nil {
@@ -425,7 +464,7 @@ func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget
 			// context so budget exhaustion or disconnect never cancels the
 			// resume, and FastPath ResumeSandbox/GetSandbox stay on one trace.
 			traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
-			go f.run(traceCtx, checkpointID)
+			go f.run(traceCtx, probe)
 			return f, false, nil
 		case <-ctx.Done():
 			stopRecheck()

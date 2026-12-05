@@ -60,7 +60,7 @@ Relevant flags and defaults:
 | `--activity-min-interval` | `5s` | Per-sandbox write coalescing |
 | `--activity-ttl-seconds` | `1800` | Key TTL — keep equal to the server's `activity_ttl_seconds` |
 | `--wake-enabled` | `false` | Resume + request parking |
-| `--wake-park-budget` | `5s` | Park budget **Y** (operator-owned latency policy) |
+| `--wake-park-budget` | `5s` | Per-request park budget **Y** while waiting on a shared wake flight (operator-owned latency policy) |
 | `--wake-park-max` | `1024` | Parking-lot capacity (held requests) |
 | `--wake-restore-max` | `256` | Concurrent restore permits (must be ≤ `--wake-park-max`) |
 | `--wake-retry-interval` | `50ms` | First poll interval |

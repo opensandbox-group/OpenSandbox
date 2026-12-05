@@ -27,6 +27,7 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
@@ -119,7 +120,7 @@ func (f *flight) finish(err error) {
 // context: never canceled by budget, disconnect, or slot release, so the
 // permit it holds bounds actual restores. MaxFlightLifetime caps the whole
 // phase so a stuck restore frees its permit instead of holding it forever.
-func (f *flight) run(parentCtx context.Context, checkpointID string) {
+func (f *flight) run(parentCtx context.Context, initialProbe sandbox.SandboxProbe) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -157,11 +158,31 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 	defer cancel()
 	w := f.waker
 	backoff := newBackoff(w.cfg)
-
-	if !f.establishResume(ctx, backoff, &checkpointID) {
-		return
+	pausing := initialProbe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+	checkpointID := initialProbe.CheckpointID
+	if pausing {
+		checkpointID = ""
 	}
-	f.pollUntilReady(ctx, backoff)
+
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			f.finish(errFlightLifetimeExpired)
+			return
+		}
+		if !f.establishResume(ctx, backoff, &checkpointID, &pausing, &attempt) {
+			return
+		}
+		backoff = newBackoff(w.cfg)
+		if !f.pollUntilReady(ctx, backoff, &checkpointID, &pausing) {
+			return
+		}
+		logFor(f.target).With(
+			slogger.Field{Key: fieldEpoch, Value: f.epoch},
+			slogger.Field{Key: "checkpoint_id", Value: checkpointID},
+		).Infof("sandbox re-paused during wake poll, re-establishing resume")
+		backoff = newBackoff(w.cfg)
+	}
 }
 
 func flightOutcome(err error) string {
@@ -182,12 +203,11 @@ func flightOutcome(err error) string {
 // establishResume submits the resume intent, restarting on the checkpoint
 // fence until it is accepted, joined, or the flight ends. It reports false
 // when the flight finished without reaching the poll phase.
-func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string) bool {
+func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string, pausing *bool, attempt *int) bool {
 	w := f.waker
-	attempt := 0
 	for {
-		attempt++
-		requestID := f.requestID(attempt)
+		*attempt++
+		requestID := f.requestID(*attempt)
 		outcome, err := w.lifecycle.ResumeSandbox(ctx, f.target, *checkpointID, requestID)
 
 		// With an empty fence, "not paused" may also mean the pause is
@@ -199,7 +219,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 		if err == nil && !needsReprobe {
 			logFor(f.target).With(
 				slogger.Field{Key: fieldEpoch, Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+				slogger.Field{Key: "attempt", Value: *attempt},
 				slogger.Field{Key: "request_id", Value: requestID},
 			).Infof("ResumeSandbox accepted")
 			return true
@@ -207,7 +227,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 		if needsReprobe {
 			logFor(f.target).With(
 				slogger.Field{Key: fieldEpoch, Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+				slogger.Field{Key: "attempt", Value: *attempt},
 			).Warnf("resume fence conflict or ambiguous join, re-probing")
 		}
 		if err != nil {
@@ -229,9 +249,19 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			case probeErr == nil && probe.Phase != sandbox.SandboxPhaseWakeable:
 				f.finish(phaseOutcome(probe.Phase))
 				return false
-			case probeErr == nil:
+			case probeErr == nil && probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING:
 				*checkpointID = probe.CheckpointID
-			case errors.Is(probeErr, sandbox.ErrSandboxNotFound):
+				*pausing = false
+				return true
+			case probeErr == nil:
+				*pausing = probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+				if *pausing {
+					*checkpointID = ""
+				} else {
+					*checkpointID = probe.CheckpointID
+				}
+			case errors.Is(probeErr, sandbox.ErrSandboxNotFound),
+				errors.Is(probeErr, sandbox.ErrSandboxLifecycleRejected):
 				f.finish(probeErr)
 				return false
 			default:
@@ -247,32 +277,85 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 }
 
 // pollUntilReady polls until Ready or terminal; the park budget bounds the
-// waiters, never this loop.
-func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
+// waiters, never this loop. It reports true when an unobserved Ready -> pause
+// transition is detected so run re-submits ResumeSandbox instead of polling a
+// newly paused sandbox until MaxFlightLifetime.
+func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff, checkpointID *string, pausing *bool) bool {
 	w := f.waker
+	sawProgress := false
 	for {
 		probe, err := w.lifecycle.ProbeSandbox(ctx, f.target)
-		if err == nil {
-			switch probe.Phase {
-			case sandbox.SandboxPhaseReady:
-				if w.activity != nil {
-					w.activity.Record(f.target.Namespace, f.target.SandboxID)
-				}
-				f.finish(nil)
-				return
-			case sandbox.SandboxPhaseTerminal:
-				f.finish(fmt.Errorf("%w: sandbox became terminal while resuming", sandbox.ErrSandboxNotFound))
-				return
+		switch {
+		case err == nil:
+			done, reResume := f.handlePollProbe(probe, checkpointID, pausing, &sawProgress)
+			if done || reResume {
+				return reResume
 			}
-		} else if errors.Is(err, sandbox.ErrSandboxNotFound) || errors.Is(err, sandbox.ErrSandboxLifecycleRejected) {
+		case errors.Is(err, sandbox.ErrSandboxNotFound), errors.Is(err, sandbox.ErrSandboxLifecycleRejected):
 			f.finish(err)
-			return
+			return false
 		}
 		if !sleepBackoff(ctx, w.clock, backoff) {
 			f.finish(errFlightLifetimeExpired)
-			return
+			return false
 		}
 	}
+}
+
+func (f *flight) handlePollProbe(probe sandbox.SandboxProbe, checkpointID *string, pausing, sawProgress *bool) (done, reResume bool) {
+	switch probe.Phase {
+	case sandbox.SandboxPhaseReady:
+		if f.waker.activity != nil {
+			f.waker.activity.Record(f.target.Namespace, f.target.SandboxID)
+		}
+		f.finish(nil)
+		return true, false
+	case sandbox.SandboxPhaseTerminal:
+		f.finish(fmt.Errorf("%w: sandbox became terminal while resuming", sandbox.ErrSandboxNotFound))
+		return true, false
+	case sandbox.SandboxPhaseNotReady:
+		if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY {
+			*sawProgress = true
+		}
+		return false, false
+	case sandbox.SandboxPhaseWakeable:
+		if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+			*sawProgress = true
+			*pausing = false
+			if probe.CheckpointID != "" {
+				*checkpointID = probe.CheckpointID
+			}
+			return false, false
+		}
+		if !needsReResume(probe, *checkpointID, *pausing, *sawProgress) {
+			return false, false
+		}
+		*pausing = probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+		if *pausing {
+			*checkpointID = ""
+		} else {
+			*checkpointID = probe.CheckpointID
+		}
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func needsReResume(probe sandbox.SandboxProbe, resumedCheckpointID string, resumedPausing, sawProgress bool) bool {
+	if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+		return false
+	}
+	if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING {
+		return !resumedPausing || sawProgress
+	}
+	if resumedPausing {
+		return probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED || probe.CheckpointID != ""
+	}
+	if probe.CheckpointID != "" && probe.CheckpointID != resumedCheckpointID {
+		return true
+	}
+	return sawProgress && probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED
 }
 
 func phaseOutcome(phase sandbox.SandboxPhase) error {

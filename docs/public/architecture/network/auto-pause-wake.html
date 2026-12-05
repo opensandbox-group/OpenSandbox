@@ -5273,7 +5273,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <rect x="1129.8" y="411" width="318.8" height="16" rx="3" class="c-mask"/>
           <text x="1289.2" y="421" class="t-backend" font-size="9" text-anchor="middle">ResumeSandbox (expected_checkpoint_id fence, desired state)</text>
         </g>
-        <text data-detail="fine" x="1182.4" y="449" class="t-dim" font-size="7">singleflight join-or-start: acquire parking slot + restore permit first; concurrent requests join one flight, sharing the remaining budget</text>
+        <text data-detail="fine" x="1182.4" y="449" class="t-dim" font-size="7">singleflight join-or-start: acquire parking slot + restore permit first; concurrent requests join one flight with per-request budget Y</text>
         </g>
 
         <g data-edge-from="ingress" data-edge-to="fastpath" data-edge-label="poll GetSandbox until Ready (backoff, ≤ budget Y)" data-edge-key="10" data-edge-id="poll">
