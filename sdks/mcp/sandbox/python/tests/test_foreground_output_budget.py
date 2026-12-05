@@ -388,6 +388,45 @@ async def test_timeout_seconds_forwarded_for_foreground_and_background(
     assert sandbox.commands.last_handlers is None
 
 
+@pytest.mark.parametrize("tiny_timeout", [1e-7, 5e-324, 0.0004, 0.001])
+async def test_sub_millisecond_positive_timeout_seconds_rounds_up_to_nonzero_execd_timeout(
+    harness: tuple[_FakeMCP, ServerState, _FakeSandbox],
+    tiny_timeout: float,
+) -> None:
+    """Positive sub-millisecond timeout_seconds must never round to timedelta(0) /
+    timeout=0 (which execd Controller.Execute treats as no deadline)."""
+    from opensandbox.adapters.converter.execution_converter import ExecutionConverter
+
+    fake, _, sandbox = harness
+    sandbox.commands.events = [
+        EventNode(type="init", text="exec-subms", timestamp=1),
+        EventNode(type="execution_complete", timestamp=2, execution_time=1),
+    ]
+
+    await fake.tools["command_run"](  # type: ignore[operator]
+        "sbx-1", "true", timeout_seconds=tiny_timeout
+    )
+
+    assert sandbox.commands.last_opts is not None
+    assert sandbox.commands.last_opts.timeout == timedelta(milliseconds=1)
+    api_req = ExecutionConverter.to_api_run_command_request(
+        "true", sandbox.commands.last_opts
+    )
+    assert api_req.timeout == 1
+
+
+@pytest.mark.parametrize("huge_timeout", [1e20, 10**20])
+async def test_overflow_timeout_seconds_raises_tool_error(
+    harness: tuple[_FakeMCP, ServerState, _FakeSandbox],
+    huge_timeout: float,
+) -> None:
+    fake, _, _ = harness
+    with pytest.raises(ToolError, match="timeout_seconds is out of supported range"):
+        await fake.tools["command_run"](  # type: ignore[operator]
+            "sbx-1", "sleep 1", timeout_seconds=huge_timeout
+        )
+
+
 async def test_mcp2_command_run_schema_and_truncated_round_trip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

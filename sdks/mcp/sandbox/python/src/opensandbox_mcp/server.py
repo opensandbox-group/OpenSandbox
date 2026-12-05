@@ -527,15 +527,22 @@ def register_tools(
         Example:
             result = await command_run("sbx_123", "ls -la", working_directory="/")
         """
-        if (
-            timeout_seconds is not None
-            and (
+        timeout_delta: timedelta | None = None
+        if timeout_seconds is not None:
+            if (
                 isinstance(timeout_seconds, bool)
                 or not math.isfinite(timeout_seconds)
                 or timeout_seconds <= 0
-            )
-        ):
-            raise ToolError("timeout_seconds must be a positive finite number.")
+            ):
+                raise ToolError("timeout_seconds must be a positive finite number.")
+            try:
+                timeout_delta = timedelta(seconds=timeout_seconds)
+            except (OverflowError, ValueError) as exc:
+                raise ToolError(
+                    "timeout_seconds is out of supported range."
+                ) from exc
+            if timeout_delta < timedelta(milliseconds=1):
+                timeout_delta = timedelta(milliseconds=1)
         if (
             isinstance(max_output_bytes, bool)
             or max_output_bytes < 1
@@ -552,11 +559,7 @@ def register_tools(
         opts = RunCommandOpts(
             background=background,
             working_directory=working_directory,
-            timeout=(
-                timedelta(seconds=timeout_seconds)
-                if timeout_seconds is not None
-                else None
-            ),
+            timeout=timeout_delta,
         )
         if background:
             execution = await sandbox.commands.run(command, opts=opts)
