@@ -183,7 +183,7 @@ public class SandboxPoolRefCreateTests
                 }
                 """);
             using var httpClient = new HttpClient(handler);
-            var options = CreateBaseOptions(handler, httpClient);
+            var options = CreateBaseOptions(httpClient);
             configure(options);
 
             Func<Task> act = () => Sandbox.CreateAsync(options);

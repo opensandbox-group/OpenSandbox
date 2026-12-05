@@ -144,13 +144,13 @@ func TestCreateSandboxEntrypointOnWire(t *testing.T) {
 func TestCreateSandboxPoolRef(t *testing.T) {
 	t.Run("valid pool configurations and legacy 202 response", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			opts            SandboxCreateOptions
-			wantImage       bool
-			wantSnapshot    bool
-			wantEntrypoint  string
-			wantLimits      string
-			includeRespCmd  bool
+			name           string
+			opts           SandboxCreateOptions
+			wantImage      bool
+			wantSnapshot   bool
+			wantEntrypoint string
+			wantLimits     string
+			includeRespCmd bool
 		}{
 			{
 				name:           "pool-only",
