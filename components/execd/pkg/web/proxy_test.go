@@ -169,6 +169,52 @@ func TestProxyMiddlewareStreamsResponseWhileRequestBodyIsSent(t *testing.T) {
 	require.Equal(t, "received "+head+tail+"\n", string(rest))
 }
 
+func TestProxyMiddlewareStreamsResponseBeforeReadingBodyOfDeclaredLength(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const started = "started\n"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Answer before reading any of the body, then echo it: without full
+		// duplex the proxy's first response write consumes the unread body
+		// the Transport is still sending upstream, and the response is cut.
+		controller := http.NewResponseController(w)
+		if err := controller.EnableFullDuplex(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, started)
+		if err := controller.Flush(); err != nil {
+			return
+		}
+		_, _ = io.Copy(w, r.Body)
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(backendURL.Host)
+	require.NoError(t, err)
+
+	router := gin.New()
+	router.Use(ProxyMiddleware())
+	proxyServer := httptest.NewServer(router)
+	defer proxyServer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A body of declared length, as the SDKs send it.
+	payload := strings.Repeat("x", 100*1024)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxyServer.URL+"/proxy/"+port+"/run", strings.NewReader(payload))
+	require.NoError(t, err)
+	require.Equal(t, int64(len(payload)), req.ContentLength)
+
+	resp, err := proxyServer.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err, "the response must not be cut while the request body is sent")
+	require.Equal(t, started+payload, string(got))
+}
+
 func TestProxyMiddlewareAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
