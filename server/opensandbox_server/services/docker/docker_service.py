@@ -109,6 +109,7 @@ from opensandbox_server.services.helpers import (
     matches_filter,
     parse_timestamp,
     split_egress_env,
+    validate_scan_docker_host_config,
     validate_upstream_proxy_request,
 )
 from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
@@ -772,12 +773,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         # Forward mode (OSEP-0030) attaches egress to every sandbox, with or
         # without networkPolicy; the request cannot opt out.
         forward_mode = is_egress_forward_mode(self.app_config.egress)
-        if forward_mode and requested_windows_profile:
+        scan_quarantine = self.app_config.egress is not None and self.app_config.egress.scan_detection.mode == "quarantine"
+        if (forward_mode or scan_quarantine) and requested_windows_profile:
+            reason = 'egress.mode = "forward"' if forward_mode else "scan quarantine is enabled"
             raise ValueError(
-                'Windows sandbox profile is not supported when egress.mode = "forward": '
+                f"Windows sandbox profile is not supported when {reason}: "
                 "it requires NET_ADMIN and NET_RAW"
             )
         attach_egress = bool(request.network_policy) or forward_mode
+        if self.app_config.egress is not None and self.app_config.egress.scan_detection.mode != "off" and not attach_egress:
+            raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
 
         if egress_env and not attach_egress:
             dropped_keys = sorted(egress_env.keys())
@@ -893,7 +898,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Drop NET_ADMIN for the main container; only the sidecar should keep it
                 cap_drop = set(host_config_kwargs.get("cap_drop") or [])
                 cap_drop.add("NET_ADMIN")
-                if forward_mode:
+                if forward_mode or scan_quarantine:
                     # Without NET_RAW too, the workload cannot set the
                     # forwarder's SO_MARK and bypass capture (OSEP-0030 R8).
                     cap_drop.add("NET_RAW")
@@ -968,6 +973,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "apparmor/seccomp/system paths unconfined + tmpfs for bwrap isolation "
                     "(bootstrap.execd.isolation=enable)"
                 )
+
+            if scan_quarantine and attach_egress:
+                validate_scan_docker_host_config(host_config_kwargs)
 
             if self.network_mode != HOST_NETWORK_MODE and not attach_egress:
                 for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS):

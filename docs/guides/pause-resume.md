@@ -83,6 +83,8 @@ For `rootfs-v1` snapshots, `Succeed` is published only after the commit Job repo
 
 Pause/resume is currently single-replica only. The internal pause snapshot records one source Pod's container images and does not store per-replica state, so the Kubernetes controller rejects pause requests unless `BatchSandbox.spec.replicas=1`.
 
+The lifecycle API returns HTTP 409 for pause and resume of BatchSandbox and agent-sandbox instances created in [scan quarantine mode](/guides/scan-detection#quarantine-behavior-and-prerequisites). This applies even before a scan triggers isolation.
+
 See [Credential Vault](/guides/credential-vault#persistence-across-pause-and-resume) for the required post-resume credential re-injection procedure.
 
 ### Durability and abnormal termination

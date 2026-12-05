@@ -50,8 +50,10 @@ from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
 )
+from opensandbox_server.config import AppConfig
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
+    scan_detection_egress_env,
     upstream_proxy_egress_env,
 )
 from opensandbox_server.services.validators import (
@@ -126,6 +128,8 @@ EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
 
 class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
+
+    app_config: AppConfig
 
 
     def _is_user_defined_network(self) -> bool:
@@ -595,6 +599,11 @@ class DockerNetworkingMixin:
                 if key not in skip_keys and value is not None:
                     sidecar_env.append(f"{key}={value}")
 
+        scan_env = scan_detection_egress_env(self.app_config.egress)
+        if scan_env:
+            sidecar_env = [entry for entry in sidecar_env if entry.split("=", 1)[0] not in scan_env]
+            sidecar_env.extend(f"{key}={value}" for key, value in scan_env.items())
+
         publish_host = self.app_config.docker.publish_host
         sidecar_port_bindings: dict[str, tuple[str, int]] = {
             "44772": (publish_host, host_execd_port),
@@ -728,7 +737,10 @@ class DockerNetworkingMixin:
         timeout_seconds: float,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
-        url = f"http://{self._resolve_proxy_host()}:{host_port}/healthz"
+        path = "/healthz"
+        if self.app_config.egress and self.app_config.egress.scan_detection.mode != "off":
+            path = "/scan/ready/" + self.app_config.egress.scan_detection.mode
+        url = f"http://{self._resolve_proxy_host()}:{host_port}{path}"
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             request = urllib.request.Request(
