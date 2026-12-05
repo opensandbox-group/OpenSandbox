@@ -31,27 +31,31 @@ import (
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
 
+// errFlightLifetimeExpired marks a flight whose MaxFlightLifetime elapsed.
+// Wrapping ErrBudgetExhausted keeps flightOutcome as "timeout" while allowing
+// a late joiner with remaining ParkBudget to hand off to a successor flight.
+var errFlightLifetimeExpired = fmt.Errorf("%w: max flight lifetime elapsed", ErrBudgetExhausted)
+
 type flightKey struct {
 	namespace string
 	sandboxID string
 }
 
-// flight is one per-sandbox resume attempt: while its budget is live it is
-// the only flight for the sandbox on this replica, and all parked requests
-// share its outcome and remaining budget. A flight past its budget may
-// still be polling toward terminal (permit held) alongside a newer one.
+// flight is the single per-sandbox recovery attempt on this replica. It stays
+// joinable in the registry until it reaches a terminal outcome (Ready,
+// non-wakeable failure, or MaxFlightLifetime), while each parked caller
+// enforces its own independent ParkBudget.
 type flight struct {
-	key      flightKey
-	target   sandbox.EndpointTarget
-	epoch    uint64
-	deadline time.Time
-	started  time.Time
-	done     chan struct{}
-	err      error
+	key        flightKey
+	target     sandbox.EndpointTarget
+	epoch      uint64
+	started    time.Time
+	done       chan struct{}
+	err        error
+	finished   bool
+	finishOnce sync.Once
 
 	waker *Waker
-
-	removeOnce sync.Once
 }
 
 func (f *flight) requestID(attempt int) string {
@@ -61,37 +65,53 @@ func (f *flight) requestID(attempt int) string {
 		f.target.Namespace, f.target.SandboxID, f.waker.processUnique, f.epoch, attempt)
 }
 
-// wait blocks until the flight finishes, the caller's context is done, or
-// the shared budget or the caller's own deadline elapses. The flight keeps
-// running in every case.
+// wait blocks until the flight finishes, the caller's context is done, or the
+// caller's own park deadline elapses. The flight keeps running in every case.
 func (f *flight) wait(ctx context.Context, deadline time.Time) error {
-	if f.deadline.Before(deadline) {
-		deadline = f.deadline
+	select {
+	case <-f.done:
+		return f.err
+	default:
 	}
-	remaining := time.Until(deadline)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := deadline.Sub(f.waker.clock.Now())
 	if remaining <= 0 {
 		return ErrBudgetExhausted
 	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
+	timerCh, stopTimer := f.waker.clock.After(remaining)
+	defer stopTimer()
 	select {
 	case <-f.done:
 		return f.err
 	case <-ctx.Done():
 		// The client is gone; distinct from budget exhaustion.
 		return ctx.Err()
-	case <-timer.C:
-		return ErrBudgetExhausted
+	case <-timerCh:
+		select {
+		case <-f.done:
+			return f.err
+		default:
+			return ErrBudgetExhausted
+		}
 	}
 }
 
-// finish records the outcome and detaches the flight from the registry so
-// later requests start a fresh one.
+// finish records the terminal outcome and atomically detaches the flight from
+// the registry before waking waiters so later requests never join a finished
+// flight.
 func (f *flight) finish(err error) {
-	f.err = err
-	close(f.done)
-	f.removeOnce.Do(func() {
-		f.waker.flights.remove(f)
+	f.finishOnce.Do(func() {
+		r := &f.waker.flights
+		r.mu.Lock()
+		f.err = err
+		f.finished = true
+		if current, ok := r.flights[f.key]; ok && current == f {
+			delete(r.flights, f.key)
+		}
+		close(f.done)
+		r.mu.Unlock()
 	})
 }
 
@@ -114,6 +134,7 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 		),
 	)
 	defer func() {
+		f.finish(errFlightLifetimeExpired)
 		outcome := flightOutcome(f.err)
 		span.SetAttributes(attribute.String("wake.outcome", outcome))
 		if f.err != nil {
@@ -121,19 +142,18 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 			span.SetStatus(otelcodes.Error, f.err.Error())
 		}
 		span.End()
-		telemetry.RecordWakeDuration(outcome, time.Since(f.started))
-		Logger.With(
-			slogger.Field{Key: "namespace", Value: f.target.Namespace},
-			slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-			slogger.Field{Key: "epoch", Value: f.epoch},
+		elapsed := f.waker.clock.Now().Sub(f.started)
+		telemetry.RecordWakeDuration(outcome, elapsed)
+		logFor(f.target).With(
+			slogger.Field{Key: fieldEpoch, Value: f.epoch},
 			slogger.Field{Key: "outcome", Value: outcome},
-			slogger.Field{Key: "waited_seconds", Value: time.Since(f.started).Seconds()},
+			slogger.Field{Key: "waited_seconds", Value: elapsed.Seconds()},
 		).Infof("wake flight finished")
 		f.waker.releasePermit()
 		telemetry.RecordRestoreDelta(-1)
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, f.waker.cfg.MaxFlightLifetime)
+	ctx, cancel := f.waker.clock.WithTimeout(ctx, f.waker.cfg.MaxFlightLifetime)
 	defer cancel()
 	w := f.waker
 	backoff := newBackoff(w.cfg)
@@ -177,20 +197,16 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			(outcome == sandbox.ResumeAlreadyRunning && *checkpointID == "")
 
 		if err == nil && !needsReprobe {
-			Logger.With(
-				slogger.Field{Key: "namespace", Value: f.target.Namespace},
-				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-				slogger.Field{Key: "epoch", Value: f.epoch},
+			logFor(f.target).With(
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
 				slogger.Field{Key: "attempt", Value: attempt},
 				slogger.Field{Key: "request_id", Value: requestID},
 			).Infof("ResumeSandbox accepted")
 			return true
 		}
 		if needsReprobe {
-			Logger.With(
-				slogger.Field{Key: "namespace", Value: f.target.Namespace},
-				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-				slogger.Field{Key: "epoch", Value: f.epoch},
+			logFor(f.target).With(
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
 				slogger.Field{Key: "attempt", Value: attempt},
 			).Warnf("resume fence conflict or ambiguous join, re-probing")
 		}
@@ -202,7 +218,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				f.finish(err)
 				return false
 			default:
-				// Transient RPC failure: retry within the remaining budget.
+				// Transient RPC failure: retry within the flight lifetime.
 			}
 		} else {
 			// Fence conflict or ambiguous join: re-probe and restart with
@@ -223,8 +239,8 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				// the fence fires again and the re-probe repeats.
 			}
 		}
-		if !sleepBackoff(ctx, backoff) {
-			f.finish(ctx.Err())
+		if !sleepBackoff(ctx, w.clock, backoff) {
+			f.finish(errFlightLifetimeExpired)
 			return false
 		}
 	}
@@ -252,8 +268,8 @@ func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
 			f.finish(err)
 			return
 		}
-		if !sleepBackoff(ctx, backoff) {
-			f.finish(ctx.Err())
+		if !sleepBackoff(ctx, w.clock, backoff) {
+			f.finish(errFlightLifetimeExpired)
 			return
 		}
 	}
@@ -276,29 +292,48 @@ func phaseOutcome(phase sandbox.SandboxPhase) error {
 type flightRegistry struct {
 	mu      sync.Mutex
 	flights map[flightKey]*flight
+	notify  chan struct{}
 }
 
-// lookup returns the flight that may absorb a new arrival, or nil: a
-// flight whose budget elapsed no longer absorbs joiners.
+// lookup returns the active flight that may absorb a new arrival, or nil.
 func (r *flightRegistry) lookup(key flightKey) *flight {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.active(key)
 }
 
-// active returns the flight for key if it still has wait budget left.
+func (r *flightRegistry) lookupOrWatch(key flightKey) (*flight, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.active(key); existing != nil {
+		return existing, nil
+	}
+	if r.notify == nil {
+		r.notify = make(chan struct{})
+	}
+	return nil, r.notify
+}
+
+func (r *flightRegistry) getOrCreate(key flightKey, build func() *flight) (*flight, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.active(key); existing != nil {
+		return existing, true
+	}
+	f := build()
+	r.flights[key] = f
+	if r.notify != nil {
+		close(r.notify)
+	}
+	r.notify = make(chan struct{})
+	return f, false
+}
+
+// active returns the flight for key while it has not reached a terminal state.
 // Callers must hold r.mu.
 func (r *flightRegistry) active(key flightKey) *flight {
-	if existing, ok := r.flights[key]; ok && time.Until(existing.deadline) > 0 {
+	if existing, ok := r.flights[key]; ok && !existing.finished {
 		return existing
 	}
 	return nil
-}
-
-func (r *flightRegistry) remove(f *flight) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if current, ok := r.flights[f.key]; ok && current == f {
-		delete(r.flights, f.key)
-	}
 }

@@ -495,33 +495,35 @@ func TestWakeEndsImmediatelyOnPermanentRejection(t *testing.T) {
 	require.Equal(t, 1, resumeCalls) // no retry churn
 }
 
-func TestWakeJoinerSharesRemainingBudget(t *testing.T) {
-	ownerStart := time.Now()
+func TestWakeJoinerUsesIndependentParkBudgetOnSharedFlight(t *testing.T) {
 	ownerReleased := make(chan struct{})
 	lifecycle := &scriptedLifecycle{
-		probes:     []probeCall{pausedProbe("ckpt-1")},
+		probes:     []probeCall{pausedProbe("ckpt-1"), readyProbe()},
 		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
 		resumeErrs: []error{nil},
 	}
 	lifecycle.resumeHook = func() {
 		<-ownerReleased
 	}
-	waker, _ := newTestWaker(t, Config{ParkBudget: 400 * time.Millisecond, ParkMax: 8, RetryInterval: time.Millisecond}, lifecycle)
+	waker, scripted := newTestWaker(t, Config{ParkBudget: 150 * time.Millisecond, ParkMax: 8, RestoreMax: 2, RetryInterval: time.Millisecond}, lifecycle)
 
-	ownerErr := make(chan error, 1)
-	go func() {
-		ownerErr <- waker.Wake(context.Background(), wakeTarget)
-	}()
-	time.Sleep(200 * time.Millisecond) // joiner arrives mid-flight
+	// Owner starts the flight and exhausts its own 150ms ParkBudget while the
+	// background restore remains in flight.
+	require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+	require.Len(t, waker.permits, 1)
 
+	// A subsequent arrival after the owner's budget elapsed joins the same
+	// in-flight restore with its own independent 150ms ParkBudget instead of
+	// acquiring a second permit or issuing a duplicate ResumeSandbox RPC.
+	joinerStart := time.Now()
 	joinerErr := waker.Wake(context.Background(), wakeTarget)
 	require.ErrorIs(t, joinerErr, ErrBudgetExhausted)
-	// The joiner's wait is bounded by the OWNER's budget (~400ms from owner
-	// start), not its own arrival plus the full budget.
-	require.Less(t, time.Since(ownerStart), 600*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(joinerStart), 120*time.Millisecond)
+	require.Len(t, waker.permits, 1)
+	resumeCalls, _ := scripted.snapshot()
+	require.Equal(t, 1, resumeCalls)
 
 	close(ownerReleased)
-	require.ErrorIs(t, <-ownerErr, ErrBudgetExhausted)
 }
 
 func TestWakeCancelsWhenClientLeaves(t *testing.T) {
@@ -586,9 +588,8 @@ func TestAcquireFlightJoinsWhileQueuedOnPermit(t *testing.T) {
 
 	// A flight for the same sandbox appears while it waits.
 	live := &flight{
-		key:      flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
-		deadline: time.Now().Add(5 * time.Second),
-		done:     make(chan struct{}),
+		key:  flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
+		done: make(chan struct{}),
 	}
 	close(live.done)
 	waker.flights.mu.Lock()
