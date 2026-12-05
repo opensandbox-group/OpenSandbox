@@ -349,13 +349,24 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 			DurationSeconds:  time.Since(stepStart).Seconds(),
 		}
 
-		placements, nodeCounts, memoryNodes := resolveDensityPlacement(ctx, hooks.NodeResolver, liveSnapshot)
+		placements := resolveDensityPlacements(ctx, hooks.NodeResolver, liveSnapshot)
+		scoped, hasScopedSampler := hooks.StepTelemetrySampler.(ScopedStepTelemetrySampler)
+		var telemetryNodes []string
+		if hasScopedSampler {
+			telemetryNodes = resolveSampledDensityNodes(ctx, hooks.NodeResolver, liveSnapshot, placements, 32)
+		}
+		nodeCounts := make(map[string]int)
+		for _, sbx := range liveSnapshot {
+			if node := strings.TrimSpace(placements[sbx.id]); node != "" {
+				nodeCounts[node]++
+			}
+		}
+		memoryNodes := slices.Sorted(maps.Keys(nodeCounts))
 		distinctNodes = memoryNodes
 		var stepSnap *StepTelemetrySnapshot
 		if hooks.StepTelemetrySampler != nil {
 			var snapErr error
-			if scoped, ok := hooks.StepTelemetrySampler.(ScopedStepTelemetrySampler); ok {
-				telemetryNodes := resolveSampledDensityNodes(ctx, hooks.NodeResolver, liveSnapshot, placements, 32)
+			if hasScopedSampler {
 				stepSnap, snapErr = scoped.SnapshotNodes(ctx, telemetryNodes, memoryNodes)
 			} else {
 				stepSnap, snapErr = hooks.StepTelemetrySampler.Snapshot(ctx)
@@ -393,7 +404,7 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		activeMu.Lock()
 		finalLive := append([]densityActiveSandbox(nil), active...)
 		activeMu.Unlock()
-		distinctNodes = resolveSampledDensityNodes(ctx, hooks.NodeResolver, finalLive, nil, 64)
+		distinctNodes = resolveSampledDensityNodes(ctx, hooks.NodeResolver, finalLive, make(map[string]string), 64)
 	}
 	placementScope := "unknown"
 	switch {
@@ -571,9 +582,9 @@ func (s *DensityRampSuite) deleteAllBestEffort(client *scaleClient, sandboxes []
 	wg.Wait()
 }
 
-func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox) (map[string]string, map[string]int, []string) {
+func resolveDensityPlacements(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox) map[string]string {
 	if resolver == nil || len(live) == 0 {
-		return nil, nil, nil
+		return nil
 	}
 	ids := make([]string, 0, len(live))
 	for _, sbx := range live {
@@ -583,13 +594,10 @@ func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []
 	if err != nil {
 		slog.WarnContext(ctx, "density-ramp sandbox placement lookup incomplete", "error", err)
 	}
-	counts := make(map[string]int)
-	for _, id := range ids {
-		if node := strings.TrimSpace(placements[id]); node != "" {
-			counts[node]++
-		}
+	if placements == nil {
+		placements = make(map[string]string)
 	}
-	return placements, counts, slices.Sorted(maps.Keys(counts))
+	return placements
 }
 
 func resolveSampledDensityNodes(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox, placements map[string]string, maxSample int) []string {
@@ -609,6 +617,9 @@ func resolveSampledDensityNodes(ctx context.Context, resolver NodeResolver, live
 				continue
 			}
 			node = strings.TrimSpace(resolved)
+			if node != "" {
+				placements[sbx.id] = node
+			}
 		}
 		if node != "" {
 			nodes[node] = struct{}{}

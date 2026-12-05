@@ -386,7 +386,7 @@ func overallSuccessPct(r *report.Report) float64 {
 
 func extractPeakPerSandboxMem(r *report.Report, hm *HostMemoryProfile) (densityStepData, bool) {
 	if hm != nil && hm.PeakSnapshot != nil {
-		return (densityStepData{LiveSandboxes: hm.PeakSnapshot.FirecrackerCount}).withHostMemorySnapshot(hm.PeakSnapshot), true
+		return hm.PeakSnapshot.densityStep(), true
 	}
 	steps := extractDensitySteps(suiteExtra(r, "density-ramp"))
 	peak := peakDensityStep(steps)
