@@ -15,10 +15,14 @@
 package fastsandboxnft
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"io"
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -30,7 +34,19 @@ import (
 
 // connectionRefreshInterval is how often active TCP connections renew their
 // dynamic set leases (matches the sidecar profile's default).
-const connectionRefreshInterval = 30 * time.Second
+const (
+	connectionRefreshInterval = 30 * time.Second
+	defaultConntrackPath      = "/proc/net/nf_conntrack"
+	conntrackScannerInitBytes = 64 * 1024
+	conntrackScannerMaxBytes  = 1024 * 1024
+)
+
+var conntrackBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, conntrackScannerInitBytes)
+		return &buf
+	},
+}
 
 // conntrackEntry is one Pod-netns conntrack flow in its ORIGINAL direction
 // (src = the sandbox's own IP, which REDIRECT preserves).
@@ -50,16 +66,15 @@ type refreshState struct {
 	pending map[netip.Addr]struct{}
 }
 
-// readConntrack reads the Pod netns conntrack table. The forward hook
-// traverses every sandbox flow, so the table holds each sandbox's
-// connections keyed by source IP — one read serves all subjects (the OSEP's
-// bucketed-per-subject refresh).
-func readConntrack(ctx context.Context) ([]conntrackEntry, error) {
-	data, err := os.ReadFile("/proc/net/nf_conntrack")
-	if err != nil {
-		return nil, err
-	}
-	return parseConntrackTCPEntries(data), nil
+type refreshTarget struct {
+	subj subject.Subject
+	ip   netip.Addr
+	gen  uint64
+}
+
+func (a *Applier) allocSubjectGenLocked() uint64 {
+	a.nextSubjectGen++
+	return a.nextSubjectGen
 }
 
 // parseConntrackTCPEntries parses /proc/net/nf_conntrack lines. Only TCP
@@ -68,31 +83,71 @@ func readConntrack(ctx context.Context) ([]conntrackEntry, error) {
 // direction follows for NAT'd flows).
 func parseConntrackTCPEntries(data []byte) []conntrackEntry {
 	var out []conntrackEntry
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 6 || f[2] != "tcp" {
-			continue
+	for len(data) > 0 {
+		var line []byte
+		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+			line = data[:nl]
+			data = data[nl+1:]
+		} else {
+			line = data
+			data = nil
 		}
-		var e conntrackEntry
-		e.state = f[5]
-		for _, tok := range f[6:] {
-			if v, ok := strings.CutPrefix(tok, "src="); ok && !e.src.IsValid() {
-				if a, err := netip.ParseAddr(v); err == nil {
-					e.src = a
-				}
-				continue
-			}
-			if v, ok := strings.CutPrefix(tok, "dst="); ok && !e.dst.IsValid() {
-				if a, err := netip.ParseAddr(v); err == nil {
-					e.dst = a
-				}
-			}
-		}
-		if e.src.IsValid() && e.dst.IsValid() {
+		if e, ok := parseConntrackTCPLineBytes(line); ok {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+func parseConntrackTCPLineBytes(line []byte) (conntrackEntry, bool) {
+	_, rest, ok := nextConntrackField(line) // l3proto
+	if !ok {
+		return conntrackEntry{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // l3num
+	if !ok {
+		return conntrackEntry{}, false
+	}
+	proto, rest, ok := nextConntrackField(rest)
+	if !ok || len(proto) != 3 || proto[0] != 't' || proto[1] != 'c' || proto[2] != 'p' {
+		return conntrackEntry{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // l4num
+	if !ok {
+		return conntrackEntry{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // timeout
+	if !ok {
+		return conntrackEntry{}, false
+	}
+	stateTok, rest, ok := nextConntrackField(rest)
+	if !ok {
+		return conntrackEntry{}, false
+	}
+	var e conntrackEntry
+	for len(rest) > 0 && (!e.src.IsValid() || !e.dst.IsValid()) {
+		var tok []byte
+		tok, rest, ok = nextConntrackField(rest)
+		if !ok {
+			break
+		}
+		if !e.src.IsValid() && len(tok) > 4 && tok[0] == 's' && tok[1] == 'r' && tok[2] == 'c' && tok[3] == '=' {
+			if a, addrOK := parseAddrFastBytes(tok[4:]); addrOK {
+				e.src = a
+			}
+			continue
+		}
+		if !e.dst.IsValid() && len(tok) > 4 && tok[0] == 'd' && tok[1] == 's' && tok[2] == 't' && tok[3] == '=' {
+			if a, addrOK := parseAddrFastBytes(tok[4:]); addrOK {
+				e.dst = a
+			}
+		}
+	}
+	if !e.src.IsValid() || !e.dst.IsValid() {
+		return conntrackEntry{}, false
+	}
+	e.state = string(stateTok)
+	return e, true
 }
 
 // activeConntrackTCPState reports whether a conntrack TCP state represents
@@ -106,6 +161,223 @@ func activeConntrackTCPState(state string) bool {
 	default:
 		return false
 	}
+}
+
+func activeConntrackTCPStateBytes(state []byte) bool {
+	switch len(state) {
+	case 11:
+		return string(state) == "ESTABLISHED"
+	case 8:
+		s := string(state)
+		return s == "SYN_SENT" || s == "SYN_RECV" || s == "FIN_WAIT" || s == "LAST_ACK"
+	case 10:
+		return string(state) == "CLOSE_WAIT"
+	case 7:
+		return string(state) == "CLOSING"
+	default:
+		return false
+	}
+}
+
+func nextConntrackField(b []byte) (tok, rest []byte, ok bool) {
+	i := 0
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') {
+		i++
+	}
+	if i >= len(b) {
+		return nil, nil, false
+	}
+	j := i + 1
+	for j < len(b) && b[j] != ' ' && b[j] != '\t' && b[j] != '\r' {
+		j++
+	}
+	return b[i:j], b[j:], true
+}
+
+type srcLookupIndex struct {
+	byString  map[string]int
+	byAddr    map[netip.Addr]int
+	hasV6Slot bool
+}
+
+func buildSrcLookupIndex(targets []refreshTarget) srcLookupIndex {
+	idx := srcLookupIndex{
+		byString: make(map[string]int, len(targets)),
+		byAddr:   make(map[netip.Addr]int, len(targets)),
+	}
+	for i, t := range targets {
+		idx.byString[t.ip.String()] = i
+		idx.byAddr[t.ip] = i
+		if t.ip.Is6() {
+			idx.hasV6Slot = true
+		}
+	}
+	return idx
+}
+
+func (idx srcLookupIndex) lookupBytes(raw []byte) (int, bool) {
+	if targetIdx, ok := idx.byString[string(raw)]; ok {
+		return targetIdx, true
+	}
+	if idx.hasV6Slot && bytes.IndexByte(raw, ':') >= 0 {
+		if parsed, ok := parseAddrFastBytes(raw); ok {
+			targetIdx, exists := idx.byAddr[parsed]
+			return targetIdx, exists
+		}
+	}
+	return 0, false
+}
+
+// parseAddrFastBytes parses canonical dotted-quad IPv4 without heap allocation,
+// falling back to netip.Addr.UnmarshalText for IPv6 or non-standard forms.
+func parseAddrFastBytes(b []byte) (netip.Addr, bool) {
+	if len(b) >= 7 && len(b) <= 15 {
+		var octets [4]byte
+		octetIdx := 0
+		val := 0
+		digits := 0
+		validV4 := true
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c >= '0' && c <= '9' {
+				if digits > 0 && val == 0 {
+					validV4 = false
+					break
+				}
+				val = val*10 + int(c-'0')
+				digits++
+				if digits > 3 || val > 255 {
+					validV4 = false
+					break
+				}
+			} else if c == '.' {
+				if digits == 0 || octetIdx >= 3 {
+					validV4 = false
+					break
+				}
+				octets[octetIdx] = byte(val)
+				octetIdx++
+				val = 0
+				digits = 0
+			} else {
+				validV4 = false
+				break
+			}
+		}
+		if validV4 && octetIdx == 3 && digits > 0 {
+			octets[3] = byte(val)
+			return netip.AddrFrom4(octets), true
+		}
+	}
+	var addr netip.Addr
+	if addr.UnmarshalText(b) != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// scanConntrackStream streams /proc/net/nf_conntrack line-by-line without
+// holding a.mu, filtering for active TCP flows whose original-direction
+// source IP belongs to srcIndex before allocating destination sets.
+func scanConntrackStream(ctx context.Context, r io.Reader, srcIndex srcLookupIndex, activeByTarget []map[netip.Addr]struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bufPtr := conntrackBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	defer func() {
+		if cap(buf) <= 4*conntrackScannerInitBytes {
+			*bufPtr = buf[:0]
+			conntrackBufPool.Put(bufPtr)
+		}
+	}()
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(buf, conntrackScannerMaxBytes)
+	doneCh := ctx.Done()
+	for scanner.Scan() {
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+				return ctx.Err()
+			default:
+			}
+		}
+		targetIdx, dst, matched := matchActiveConntrackLine(scanner.Bytes(), srcIndex)
+		if !matched {
+			continue
+		}
+		m := activeByTarget[targetIdx]
+		if m == nil {
+			m = make(map[netip.Addr]struct{})
+			activeByTarget[targetIdx] = m
+		}
+		m[dst] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func matchActiveConntrackLine(line []byte, srcIndex srcLookupIndex) (targetIdx int, dst netip.Addr, matched bool) {
+	_, rest, ok := nextConntrackField(line) // l3proto
+	if !ok {
+		return 0, netip.Addr{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // l3num
+	if !ok {
+		return 0, netip.Addr{}, false
+	}
+	proto, rest, ok := nextConntrackField(rest)
+	if !ok || len(proto) != 3 || proto[0] != 't' || proto[1] != 'c' || proto[2] != 'p' {
+		return 0, netip.Addr{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // l4num
+	if !ok {
+		return 0, netip.Addr{}, false
+	}
+	_, rest, ok = nextConntrackField(rest) // timeout
+	if !ok {
+		return 0, netip.Addr{}, false
+	}
+	state, rest, ok := nextConntrackField(rest)
+	if !ok || !activeConntrackTCPStateBytes(state) {
+		return 0, netip.Addr{}, false
+	}
+
+	var hasSrc, hasDst bool
+	for len(rest) > 0 {
+		var tok []byte
+		tok, rest, ok = nextConntrackField(rest)
+		if !ok {
+			break
+		}
+		if !hasSrc && len(tok) > 4 && tok[0] == 's' && tok[1] == 'r' && tok[2] == 'c' && tok[3] == '=' {
+			idx, exists := srcIndex.lookupBytes(tok[4:])
+			if !exists {
+				return 0, netip.Addr{}, false
+			}
+			targetIdx = idx
+			hasSrc = true
+			if hasDst {
+				return targetIdx, dst, true
+			}
+			continue
+		}
+		if !hasDst && len(tok) > 4 && tok[0] == 'd' && tok[1] == 's' && tok[2] == 't' && tok[3] == '=' {
+			var parsedOK bool
+			dst, parsedOK = parseAddrFastBytes(tok[4:])
+			if !parsedOK {
+				return 0, netip.Addr{}, false
+			}
+			hasDst = true
+			if hasSrc {
+				return targetIdx, dst, true
+			}
+		}
+	}
+	return 0, netip.Addr{}, false
 }
 
 // StartConnectionRefresh keeps each subject's DNS-learned IPs authorized
@@ -148,41 +420,105 @@ func (a *Applier) StartConnectionRefresh(ctx context.Context, sandboxMir func(co
 	})
 }
 
-// refreshTick performs one refresh pass: bucket the Pod-netns conntrack table
-// by source IP, compute each subject's refresh plan, and apply ALL subjects
-// in ONE nft transaction — the applier lock is held only for the planning
-// (one conntrack read + one exec), never across per-subject exec chains, so
-// a slow tick cannot stall policy operations. The sandbox mirror runs after
-// the lock is released; a mirror failure marks the IPs pending redelivery.
+// refreshTick snapshots subjects carrying active dynamic leases or pending
+// redeliveries under a.mu, streams /proc/net/nf_conntrack outside a.mu so
+// policy and DNS control operations never stall on conntrack scans, and then
+// re-verifies each subject's source IP and incarnation fence under a.mu before
+// applying all subject updates in one nft transaction.
 func (a *Applier) refreshTick(ctx context.Context) {
 	type subjectPlan struct {
 		s   subject.Subject
+		gen uint64
 		ips []nftables.ResolvedIP
 	}
-	var plans []subjectPlan
 
 	a.mu.Lock()
-	entries, err := a.conntrack(ctx)
-	if err != nil {
-		// No trustworthy activity data: drop the previous-activity set so no
-		// stale "was active" state keeps leases alive beyond their expiry.
-		for _, st := range a.states {
-			st.prev = make(map[netip.Addr]struct{})
+	var targets []refreshTarget
+	for s, st := range a.states {
+		if st == nil || (len(st.dyn) == 0 && len(st.prev) == 0 && len(st.pending) == 0) {
+			continue
 		}
+		inst, ok := a.subjects[s]
+		if !ok {
+			continue
+		}
+		if targets == nil {
+			targets = make([]refreshTarget, 0, len(a.states))
+		}
+		targets = append(targets, refreshTarget{
+			subj: s,
+			ip:   inst.att.IP.Unmap(),
+			gen:  inst.gen,
+		})
+	}
+	if len(targets) == 0 {
 		a.mu.Unlock()
-		log.Warnf("fastsandboxnft: conntrack read failed, skipping refresh: %v", err)
 		return
 	}
-	srcIdx := a.buildSrcIndexLocked()
-	activeBySubject := bucketActive(entries, srcIdx)
+	srcIndex := buildSrcLookupIndex(targets)
+	conntrackFn := a.conntrack
+	openFn := a.conntrackOpen
+	conntrackPath := a.conntrackPath
+	a.mu.Unlock()
+
+	activeByTarget := make([]map[netip.Addr]struct{}, len(targets))
+	var scanErr error
+	if conntrackFn != nil {
+		entries, err := conntrackFn(ctx)
+		if err != nil {
+			scanErr = err
+		} else {
+			bucketActiveTargets(entries, srcIndex.byAddr, activeByTarget)
+		}
+	} else {
+		var rc io.ReadCloser
+		if openFn != nil {
+			rc, scanErr = openFn()
+		} else {
+			rc, scanErr = os.Open(conntrackPath)
+		}
+		if scanErr == nil {
+			scanErr = scanConntrackStream(ctx, rc, srcIndex, activeByTarget)
+			_ = rc.Close()
+		}
+	}
+
+	a.mu.Lock()
+	if scanErr != nil {
+		// Clear previous-activity state only for subjects whose registration
+		// generation matches the pre-scan snapshot.
+		for _, t := range targets {
+			inst, ok := a.subjects[t.subj]
+			if !ok || inst.gen != t.gen || inst.att.IP.Unmap() != t.ip {
+				continue
+			}
+			if st := a.states[t.subj]; st != nil {
+				st.prev = make(map[netip.Addr]struct{})
+			}
+		}
+		a.mu.Unlock()
+		log.Warnf("fastsandboxnft: conntrack read failed, skipping refresh: %v", scanErr)
+		return
+	}
+
+	var plans []subjectPlan
 	var b strings.Builder
-	for s, st := range a.states {
-		ips := st.plan(activeBySubject[s], a.now())
+	now := a.now()
+	for i, t := range targets {
+		inst, ok := a.subjects[t.subj]
+		if !ok || inst.gen != t.gen || inst.att.IP.Unmap() != t.ip {
+			continue
+		}
+		st := a.states[t.subj]
+		if st == nil {
+			continue
+		}
+		ips := st.plan(activeByTarget[i], now)
 		if len(ips) == 0 {
 			continue
 		}
-		plans = append(plans, subjectPlan{s: s, ips: ips})
-		writeResolvedIPsFragment(&b, s, ips)
+		plans = append(plans, subjectPlan{s: t.subj, gen: t.gen, ips: ips})
+		writeResolvedIPsFragment(&b, t.subj, ips)
 	}
 	if b.Len() > 0 {
 		if _, err := a.run(ctx, b.String()); err != nil {
@@ -190,7 +526,7 @@ func (a *Applier) refreshTick(ctx context.Context) {
 			// every planned IP pending so the next tick redelivers
 			// unconditionally (self-healing, no self-lock).
 			for _, p := range plans {
-				a.markPendingLocked(p.s, p.ips)
+				a.markPendingLocked(p.s, p.gen, p.ips)
 			}
 			a.mu.Unlock()
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
@@ -199,65 +535,52 @@ func (a *Applier) refreshTick(ctx context.Context) {
 		}
 		telemetry.RecordNftablesUpdate()
 	}
+	mirrorFn := a.sandboxMir
 	a.mu.Unlock()
 
 	for _, p := range plans {
-		if a.sandboxMir == nil {
+		if mirrorFn == nil {
 			continue
 		}
-		if err := a.sandboxMir(ctx, p.s, p.ips); err != nil {
+		if err := mirrorFn(ctx, p.s, p.ips); err != nil {
 			log.Warnf("fastsandboxnft: sandbox mirror refresh for subject %s failed: %v", p.s, err)
-			a.markPendingRedelivery(p.s, p.ips)
+			a.markPendingRedelivery(p.s, p.gen, p.ips)
 			continue
 		}
-		a.clearPending(p.s, p.ips)
+		a.clearPending(p.s, p.gen, p.ips)
 	}
 }
 
-// buildSrcIndexLocked maps each installed subject's source IP to its subject
-// (built once per tick instead of scanning the subject map per conntrack
-// entry).
-func (a *Applier) buildSrcIndexLocked() map[netip.Addr]subject.Subject {
-	idx := make(map[netip.Addr]subject.Subject, len(a.subjects))
-	for s, inst := range a.subjects {
-		idx[inst.att.IP] = s
-	}
-	return idx
-}
-
-// bucketActive groups the active conntrack flows by subject, keyed on the
-// source IP (the dispatch key; REDIRECT preserves it).
-func bucketActive(entries []conntrackEntry, srcIdx map[netip.Addr]subject.Subject) map[subject.Subject]map[netip.Addr]struct{} {
-	out := make(map[subject.Subject]map[netip.Addr]struct{})
+func bucketActiveTargets(entries []conntrackEntry, srcIndex map[netip.Addr]int, activeByTarget []map[netip.Addr]struct{}) {
 	for _, e := range entries {
 		if !activeConntrackTCPState(e.state) {
 			continue
 		}
-		s, ok := srcIdx[e.src.Unmap()]
+		idx, ok := srcIndex[e.src.Unmap()]
 		if !ok {
 			continue
 		}
-		m := out[s]
+		m := activeByTarget[idx]
 		if m == nil {
 			m = make(map[netip.Addr]struct{})
-			out[s] = m
+			activeByTarget[idx] = m
 		}
 		m[e.dst.Unmap()] = struct{}{}
 	}
-	return out
 }
 
 // markPendingRedelivery records IPs whose sandbox mirror delivery failed, so
 // the next tick re-adds them unconditionally.
-func (a *Applier) markPendingRedelivery(s subject.Subject, ips []nftables.ResolvedIP) {
+func (a *Applier) markPendingRedelivery(s subject.Subject, gen uint64, ips []nftables.ResolvedIP) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.markPendingLocked(s, ips)
+	a.markPendingLocked(s, gen, ips)
 }
 
-func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP) {
-	if _, ok := a.subjects[s]; !ok {
-		return // subject unloaded meanwhile: nothing to redeliver
+func (a *Applier) markPendingLocked(s subject.Subject, gen uint64, ips []nftables.ResolvedIP) {
+	inst, ok := a.subjects[s]
+	if !ok || inst.gen != gen {
+		return // subject unloaded or rebound meanwhile: nothing to redeliver
 	}
 	st := a.states[s]
 	if st == nil {
@@ -274,9 +597,13 @@ func (a *Applier) markPendingLocked(s subject.Subject, ips []nftables.ResolvedIP
 
 // clearPending drops IPs from the pending set after their mirror delivery
 // succeeded.
-func (a *Applier) clearPending(s subject.Subject, ips []nftables.ResolvedIP) {
+func (a *Applier) clearPending(s subject.Subject, gen uint64, ips []nftables.ResolvedIP) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	inst, ok := a.subjects[s]
+	if !ok || inst.gen != gen {
+		return
+	}
 	st := a.states[s]
 	if st == nil || len(st.pending) == 0 {
 		return
