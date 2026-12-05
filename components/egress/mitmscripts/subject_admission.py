@@ -167,6 +167,8 @@ class SubjectAdmissionRuntime:
         self._connections = {}
         self._tokens = {}
         self._clients = {}
+        self._by_source = {}
+        self._by_target = {}
         self._fenced = {}
         self._fence_all = 0
         self._changed = threading.Condition(self._lock)
@@ -190,9 +192,11 @@ class SubjectAdmissionRuntime:
                 # Lock-free index read under our lock: a lifecycle fence
                 # publishes the revoked index before it takes this lock.
                 dispatch = None if address is None else self.owner.lookup_source(address)
-                self._clients[id(client)] = _Member(
-                    client, address, None if dispatch is None else dispatch.target,
-                    None if dispatch is None else dispatch.registry)
+                member = _Member(client, address, None if dispatch is None else dispatch.target,
+                                 None if dispatch is None else dispatch.registry)
+                self._clients[id(client)] = member
+                self._by_source.setdefault(address, {})[id(client)] = member
+                self._by_target.setdefault(member.target, {})[id(client)] = member
         if rejected:
             # mitmproxy closes a client whose connect hook sets an error.
             client.error = "connection fenced"
@@ -280,6 +284,11 @@ class SubjectAdmissionRuntime:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:
                 del self._clients[id(client)]
+                for index, key in ((self._by_source, member.address), (self._by_target, member.target)):
+                    members = index[key]
+                    del members[id(client)]
+                    if not members:
+                        del index[key]
                 self._changed.notify_all()
             item = self._connections.get(id(client))
             if item is None or item[2] is not client:
@@ -298,8 +307,15 @@ class SubjectAdmissionRuntime:
         Called by the owner under its operation lock after it revoked routing.
         """
         with self._lock:
-            members = tuple(member for member in self._clients.values()
-                            if everything or member.target in targets or member.address in addresses)
+            if everything:
+                members = tuple(self._clients.values())
+            else:
+                selected = {}
+                for target in targets:
+                    selected.update(self._by_target.get(target, ()))
+                for address in addresses:
+                    selected.update(self._by_source.get(address, ()))
+                members = tuple(selected.values())
             for member in members:
                 member.doomed = True
             for address in addresses:
@@ -320,7 +336,7 @@ class SubjectAdmissionRuntime:
     def live_members(self, addresses):
         """Live members on these sources, of any identity or none."""
         with self._lock:
-            return sum(member.address in addresses for member in self._clients.values())
+            return sum(len(self._by_source.get(address, ())) for address in set(addresses))
 
     def teardown(self, ticket, timeout=None):
         """Close exact members on the proxy loop; return (closed, remaining).

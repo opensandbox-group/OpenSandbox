@@ -18,7 +18,7 @@ import "testing"
 
 // Keep the User-Agent version aligned with the released module tag.
 func TestVersion_MatchesReleasedTag(t *testing.T) {
-	const want = "1.2.1"
+	const want = "1.3.0"
 	if Version != want {
 		t.Fatalf("Version = %q, want %q; bump this together with the release tag", Version, want)
 	}

@@ -21,7 +21,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/collector"
@@ -39,6 +39,8 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/suite"
 )
+
+const defaultInterSuiteCooldown = 15 * time.Second
 
 type workerRunOptions struct {
 	ProfilePath            string
@@ -49,14 +51,78 @@ type workerRunOptions struct {
 	APIKeyFile             string
 	RunID                  string
 	Cycles                 int
+	Warmup                 int
+	TemplateID             string
+	NoLeakAudit            bool
 	LeakAuditGrace         time.Duration
 	LeakAuditGraceSet      bool
+	InterSuiteCooldown     time.Duration
+	InterSuiteCooldownSet  bool
 	AllowDegradedTelemetry bool
+	AsJSON                 bool
 	OpenSandboxCommit      string
 	OpenSandboxTag         string
 	FastSandboxCommit      string
 	FastSandboxTag         string
 	BenchGitCommit         string
+}
+
+type suiteRunSummary struct {
+	Status          string  `json:"status"`
+	TotalOps        int     `json:"total_ops"`
+	SucceededOps    int     `json:"succeeded_ops"`
+	FailedOps       int     `json:"failed_ops"`
+	DurationSeconds float64 `json:"duration_seconds"`
+}
+
+type leakAuditSummary struct {
+	Skipped    bool `json:"skipped,omitempty"`
+	Passed     bool `json:"passed"`
+	Incomplete bool `json:"incomplete,omitempty"`
+}
+
+type cyclesSummary struct {
+	Total  int `json:"total"`
+	Passed int `json:"passed"`
+	Failed int `json:"failed"`
+}
+
+// workerRunSummary is the single JSON line `worker run --json` prints on stdout. The
+// bundle on disk keeps the full detail; this is what an agent needs to branch on.
+type workerRunSummary struct {
+	Type            string                     `json:"type"` // always "worker_run": the JSON Lines `type` consumers dispatch on
+	RunID           string                     `json:"run_id"`
+	Status          string                     `json:"status"` // passed | failed
+	Error           string                     `json:"error,omitempty"`
+	OutputDir       string                     `json:"output_dir,omitempty"`
+	TemplateID      string                     `json:"template_id,omitempty"`
+	TemplateAction  string                     `json:"template_action"`
+	TelemetryStatus string                     `json:"telemetry_status,omitempty"`
+	LeakAudit       *leakAuditSummary          `json:"leak_audit"`
+	Suites          map[string]suiteRunSummary `json:"suites,omitempty"`
+	Cycles          *cyclesSummary             `json:"cycles,omitempty"`
+}
+
+func (s *workerRunSummary) addReport(rep *report.Report) {
+	if rep == nil {
+		return
+	}
+	s.Suites = make(map[string]suiteRunSummary, len(rep.Suites))
+	for name, sr := range rep.Suites {
+		s.Suites[name] = suiteRunSummary{
+			Status:          sr.Status,
+			TotalOps:        sr.TotalOps,
+			SucceededOps:    sr.SucceededOps,
+			FailedOps:       sr.FailedOps,
+			DurationSeconds: sr.DurationSeconds,
+		}
+	}
+	if rep.LeakAudit == nil {
+		// No audit ran (no telemetry clients); say so instead of reporting a bogus failure.
+		s.LeakAudit = &leakAuditSummary{Skipped: true}
+		return
+	}
+	s.LeakAudit = &leakAuditSummary{Passed: rep.LeakAudit.Passed, Incomplete: rep.LeakAudit.Incomplete}
 }
 
 func defaultInClusterCollectorClients(log *slog.Logger) (*collector.Clients, error) {
@@ -67,18 +133,24 @@ func defaultInClusterCollectorClients(log *slog.Logger) (*collector.Clients, err
 	return collector.NewClientsFromConfig(restCfg, log)
 }
 
-func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
+// runWorker executes the selected suites (once per cycle) against the in-cluster server.
+// Verification failures (suite, telemetry preflight, leak audit) return exit code 2 so
+// callers can tell them apart from infrastructure errors.
+func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunSummary, error) {
 	cycles := opts.Cycles
 	if cycles == 0 {
 		cycles = 1
 	}
 	if cycles < 1 {
-		return fmt.Errorf("--cycles must be >= 1, got %d", cycles)
+		return nil, fmt.Errorf("--cycles must be >= 1, got %d", cycles)
+	}
+	if opts.Warmup < 0 {
+		return nil, fmt.Errorf("--warmup must be >= 0, got %d", opts.Warmup)
 	}
 
 	prof, err := profile.Load(opts.ProfilePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	gracePeriod := opts.LeakAuditGrace
@@ -90,21 +162,17 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 		}
 	}
 	if gracePeriod < 0 {
-		return fmt.Errorf("--leak-audit-grace must be >= 0, got %s", gracePeriod)
+		return nil, fmt.Errorf("--leak-audit-grace must be >= 0, got %s", gracePeriod)
 	}
 
 	selected, err := a.Suites.Resolve(splitCSV(opts.SuitesFlag), prof.Runtime)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	resolvedAPIKey := opts.APIKey
-	if opts.APIKeyFile != "" {
-		rawKey, err := os.ReadFile(opts.APIKeyFile)
-		if err != nil {
-			return fmt.Errorf("read api-key-file %q: %w", opts.APIKeyFile, err)
-		}
-		resolvedAPIKey = strings.TrimSpace(string(rawKey))
+	resolvedAPIKey, err := resolveAPIKey(opts.APIKey, opts.APIKeyFile)
+	if err != nil {
+		return nil, err
 	}
 
 	resolvedServer := opts.ServerDomain
@@ -115,6 +183,14 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 	runID := opts.RunID
 	if strings.TrimSpace(runID) == "" {
 		runID = fmt.Sprintf("bench-%s", time.Now().UTC().Format("20060102-150405"))
+	}
+
+	summary := &workerRunSummary{
+		Type:           "worker_run",
+		Status:         "failed", // flipped to passed only when every cycle completes cleanly
+		RunID:          runID,
+		OutputDir:      opts.OutputDir,
+		TemplateAction: "none",
 	}
 
 	var (
@@ -132,12 +208,23 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 	baseEnv := report.EnvironmentFingerprint{
 		PoolMode:        prof.Stack.FastSandbox.Pool.Mode,
 		ReadinessPollMs: 10,
+		OverlayBD: map[string]any{
+			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
+			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
+			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
+			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
+			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+			"template_disk_gib":    prof.Stack.Template.DiskGiB,
+			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
+			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
+		},
 	}
 
 	if a.NewCollectorClients != nil {
 		c, cErr := a.NewCollectorClients()
 		if cErr != nil {
 			a.Logger.Info("in-cluster kubernetes client unavailable; running in SDK-only mode", "reason", cErr)
+			telemetryStatus = collector.TelemetryStatusUnavailable
 		} else if c != nil {
 			clients = c
 			collCfg = collector.ConfigFromProfile(prof)
@@ -149,8 +236,8 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 			telemetryMissing = preflight.Missing
 			if !preflight.OK() {
 				if !opts.AllowDegradedTelemetry {
-					return fmt.Errorf("telemetry preflight failed (%s); provision opensandbox-bench-runner RBAC and ensure firecracker-runtime pods are running, or pass --allow-degraded-telemetry to proceed in degraded mode",
-						strings.Join(preflight.Missing, "; "))
+					return summary, VerificationError(fmt.Errorf("telemetry preflight failed (%s); provision opensandbox-bench-runner RBAC and ensure firecracker-runtime pods are running, or pass --allow-degraded-telemetry to proceed in degraded mode",
+						strings.Join(preflight.Missing, "; ")))
 				}
 				a.Logger.Warn("telemetry preflight degraded; continuing due to --allow-degraded-telemetry", "missing", preflight.Missing)
 			}
@@ -164,6 +251,8 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 			hooks = buildClusterBenchHooks(ctx, collCfg, clients, clusterOps, promScraper)
 		}
 	}
+	summary.TelemetryStatus = telemetryStatus
+	summary.LeakAudit = &leakAuditSummary{Skipped: opts.NoLeakAudit || clients == nil}
 
 	sdkCfg := opensandbox.ConnectionConfig{
 		Domain:   resolvedServer,
@@ -172,17 +261,19 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 	}
 
 	if prof.Runtime == profile.RuntimeFastSandboxOverlayBD {
-		tplID, tplErr := ensureWorkerTemplate(ctx, prof, sdkCfg, a.Logger, 2*time.Second)
+		resolution, tplErr := resolveWorkerTemplate(ctx, prof, sdkCfg, opts.TemplateID, a.Logger, 2*time.Second)
+		summary.TemplateID, summary.TemplateAction = resolution.TemplateID, resolution.Action
 		if tplErr != nil {
-			return fmt.Errorf("ensure overlaybd template in server catalog: %w", tplErr)
+			return summary, fmt.Errorf("ensure overlaybd template in server catalog: %w", tplErr)
 		}
-		if tplID != "" {
-			hooks.TemplateID = tplID
+		summary.TemplateID, summary.TemplateAction = resolution.TemplateID, resolution.Action
+		if resolution.TemplateID != "" {
+			hooks.TemplateID = resolution.TemplateID
 			if prof.Extensions == nil {
 				prof.Extensions = make(map[string]any)
 			}
-			prof.Extensions["templateId"] = tplID
-			a.Logger.Info("using server catalog template for benchmark suites", "templateId", tplID)
+			prof.Extensions["templateId"] = resolution.TemplateID
+			a.Logger.Info("using server catalog template for benchmark suites", "templateId", resolution.TemplateID)
 		}
 	}
 
@@ -203,7 +294,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 		rep.TelemetryMissing = telemetryMissing
 
 		var leakBaseline collector.LeakAuditBaseline
-		if leakAuditor != nil {
+		if !opts.NoLeakAudit && leakAuditor != nil {
 			baseCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			leakBaseline = leakAuditor.CaptureFullBaseline(baseCtx)
 			cancel()
@@ -215,15 +306,41 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 			SDKConfig:  sdkCfg,
 			Logger:     a.Logger,
 			OutputDir:  cycleOutDir,
-			WarmupRuns: 2,
+			WarmupRuns: opts.Warmup,
 		}
 
 		var (
-			firstErr          error
+			firstErr           error
 			cyclePeakSandboxes int
 		)
 		for idx, s := range selected {
 			suiteName := s.Name()
+			if idx > 0 {
+				if clusterOps != nil {
+					waitStart := time.Now()
+					a.Logger.Info("waiting for pool drain and slot replenishment before next suite", "nextSuite", suiteName)
+					if wErr := clusterOps.WaitForPoolReplenished(ctx, 120*time.Second); wErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						a.Logger.Warn("inter-suite pool replenishment did not fully converge; proceeding", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()), "error", wErr)
+					} else {
+						a.Logger.Info("pool replenished before next suite", "nextSuite", suiteName, "elapsedSeconds", fmt.Sprintf("%.2f", time.Since(waitStart).Seconds()))
+					}
+				}
+				cooldown := defaultInterSuiteCooldown
+				if opts.InterSuiteCooldownSet {
+					cooldown = opts.InterSuiteCooldown
+				}
+				if cooldown > 0 {
+					a.Logger.Info("waiting inter-suite cooldown", "nextSuite", suiteName, "cooldown", cooldown.String())
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(cooldown):
+					}
+				}
+			}
 			suiteStart := time.Now().UTC()
 			a.Logger.Info("starting benchmark suite", "suite", suiteName, "index", idx+1, "total", len(selected))
 
@@ -343,49 +460,52 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 		}
 
 		degradedRun := telemetryStatus == collector.TelemetryStatusDegraded
-		if clients != nil && leakAuditor != nil {
-			var minStateRootFreeGiB float64
-			if prof != nil && prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
-				minStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
-			}
-			effectiveGrace := collector.AdaptiveLeakAuditGrace(gracePeriod, cyclePeakSandboxes)
-			auditTimeout := effectiveGrace + 45*time.Second
-			auditCtx, cancel := context.WithTimeout(context.Background(), auditTimeout)
-			audit, auditErr := leakAuditor.Audit(auditCtx, collector.LeakAuditOptions{
-				MinStateRootFreeGiB:    minStateRootFreeGiB,
-				BaselineHostOOMKills:   leakBaseline.HostOOMKills,
-				BaselineCgroupOOMKills: leakBaseline.CgroupOOMKills,
-				BaselineCleanSlots:     leakBaseline.CleanSlots,
-				BaselineNonIdleUblk:    leakBaseline.BaselineNonIdleUblk,
-				GracePeriod:            effectiveGrace,
-				DegradedTelemetry:      degradedRun,
-			})
-			cancel()
-			if auditErr != nil {
-				a.Logger.Warn("post-run leak audit encountered an error", "error", auditErr)
-				if firstErr == nil {
-					firstErr = fmt.Errorf("post-run leak audit: %w", auditErr)
+		if !opts.NoLeakAudit {
+			switch {
+			case clients != nil && leakAuditor != nil:
+				var minStateRootFreeGiB float64
+				if prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
 				}
-			} else if audit != nil {
-				rep.LeakAudit = audit
-				if !audit.Passed && firstErr == nil && !(opts.AllowDegradedTelemetry && degradedRun && audit.Incomplete && !hasObservedLeak(audit)) {
-					firstErr = fmt.Errorf("post-run leak audit failed (%d failure(s))", len(audit.Failures))
+				effectiveGrace := collector.AdaptiveLeakAuditGrace(gracePeriod, cyclePeakSandboxes)
+				auditTimeout := effectiveGrace + 45*time.Second
+				auditCtx, cancel := context.WithTimeout(context.Background(), auditTimeout)
+				audit, auditErr := leakAuditor.Audit(auditCtx, collector.LeakAuditOptions{
+					MinStateRootFreeGiB:    minStateRootFreeGiB,
+					BaselineHostOOMKills:   leakBaseline.HostOOMKills,
+					BaselineCgroupOOMKills: leakBaseline.CgroupOOMKills,
+					BaselineCleanSlots:     leakBaseline.CleanSlots,
+					BaselineNonIdleUblk:    leakBaseline.BaselineNonIdleUblk,
+					GracePeriod:            effectiveGrace,
+					DegradedTelemetry:      degradedRun,
+				})
+				cancel()
+				if auditErr != nil {
+					a.Logger.Warn("post-run leak audit encountered an error", "error", auditErr)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("post-run leak audit: %w", auditErr)
+					}
+				} else if audit != nil {
+					rep.LeakAudit = audit
+					if !audit.Passed && firstErr == nil && !(opts.AllowDegradedTelemetry && degradedRun && audit.Incomplete && !hasObservedLeak(audit)) {
+						firstErr = fmt.Errorf("post-run leak audit failed (%d failure(s))", len(audit.Failures))
+					}
 				}
+			case degradedRun:
+				rep.LeakAudit = collector.EvaluateLeakAudit(collector.LeakAuditMeasurements{
+					DegradedTelemetry: true,
+					Checks: map[string]string{
+						"sandbox_crs":        "skipped_degraded",
+						"snapshot_crs":       "skipped_degraded",
+						"admission_slots":    "skipped_degraded",
+						"host_oom":           "skipped_degraded",
+						"pod_cgroup_oom":     "skipped_degraded",
+						"ublk_devices":       "skipped_degraded",
+						"firecracker_pids":   "skipped_degraded",
+						"stateroot_headroom": "skipped_degraded",
+					},
+				}, 0)
 			}
-		} else if degradedRun {
-			rep.LeakAudit = collector.EvaluateLeakAudit(collector.LeakAuditMeasurements{
-				DegradedTelemetry: true,
-				Checks: map[string]string{
-					"sandbox_crs":        "skipped_degraded",
-					"snapshot_crs":       "skipped_degraded",
-					"admission_slots":    "skipped_degraded",
-					"host_oom":           "skipped_degraded",
-					"pod_cgroup_oom":     "skipped_degraded",
-					"ublk_devices":       "skipped_degraded",
-					"firecracker_pids":   "skipped_degraded",
-					"stateroot_headroom": "skipped_degraded",
-				},
-			}, 0)
 		}
 
 		if cycleOutDir != "" {
@@ -401,8 +521,14 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 	}
 
 	if cycles == 1 {
-		_, err := runCycle(runID, opts.OutputDir)
-		return err
+		rep, cycleErr := runCycle(runID, opts.OutputDir)
+		summary.addReport(rep)
+		if cycleErr != nil {
+			summary.Status = "failed"
+			return summary, VerificationError(cycleErr)
+		}
+		summary.Status = "passed"
+		return summary, nil
 	}
 
 	cycleInputs := make([]report.CycleRunInput, 0, cycles)
@@ -438,20 +564,34 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) error {
 	if opts.OutputDir != "" {
 		if writeErr := agg.WriteBundle(opts.OutputDir); writeErr != nil {
 			if firstCycleErr == nil {
-				return writeErr
+				return summary, writeErr
 			}
 			a.Logger.Warn("failed to write multi-cycle aggregate bundle", "outputDir", opts.OutputDir, "error", writeErr)
 		}
 	}
-	if failedCycles > 0 {
-		return fmt.Errorf("%d of %d cycles failed: %w", failedCycles, len(cycleInputs), firstCycleErr)
+	summary.Cycles = &cyclesSummary{Total: len(cycleInputs), Passed: len(cycleInputs) - failedCycles, Failed: failedCycles}
+	if summary.LeakAudit != nil && !summary.LeakAudit.Skipped {
+		// Multi-cycle runs audit per cycle; summarize them as one verdict.
+		audited, allPassed := false, true
+		for _, in := range cycleInputs {
+			if in.Report != nil && in.Report.LeakAudit != nil {
+				audited = true
+				allPassed = allPassed && in.Report.LeakAudit.Passed
+			}
+		}
+		summary.LeakAudit = &leakAuditSummary{Passed: allPassed, Skipped: !audited}
 	}
-	return nil
+	if failedCycles > 0 {
+		summary.Status = "failed"
+		return summary, VerificationError(fmt.Errorf("%d of %d cycles failed: %w", failedCycles, len(cycleInputs), firstCycleErr))
+	}
+	summary.Status = "passed"
+	return summary, nil
 }
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption":
 		return true
 	default:
 		return false
@@ -572,9 +712,10 @@ func buildClusterBenchHooks(
 	scraper *collector.PrometheusScraper,
 ) suite.BenchHooks {
 	hooks := suite.BenchHooks{
-		CacheEvictor: &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
-		NodeIsolator: &collectorNodeIsolator{ops: ops},
-		NodeResolver: &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
+		NodeIsolator:   &collectorNodeIsolator{ops: ops},
+		NodeResolver:   &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -592,6 +733,9 @@ func buildClusterBenchHooks(
 		SoakNodeMemoryMiB:    detectSoakNodeMemoryMiB(ctx, clients),
 		SoakNodeMemorySource: "k8s_node_allocatable",
 		RequireNodeMemory:    true,
+		WaitForPoolReplenished: func(rCtx context.Context) error {
+			return ops.WaitForPoolReplenished(rCtx, 120*time.Second)
+		},
 	}
 	return hooks
 }
@@ -649,6 +793,32 @@ func (i *collectorNodeIsolator) IsolateNodeFastlets(ctx context.Context, nodeNam
 	return func(restoreCtx context.Context) error {
 		return i.ops.RestoreFastletNode(restoreCtx, nodeName)
 	}, nil
+}
+
+type collectorRolloutTrigger struct {
+	ops *collector.ClusterOps
+}
+
+func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
+	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
+		PoolName:       opts.PoolName,
+		DaemonSetName:  opts.DaemonSetName,
+		Timeout:        opts.Timeout,
+		ColocationHold: opts.ColocationHold,
+		PollInterval:   opts.PollInterval,
+	})
+	if res == nil {
+		return nil, err
+	}
+	return &suite.RolloutTriggerResult{
+		Scenario:         res.Scenario,
+		Target:           res.Target,
+		TargetNode:       res.TargetNode,
+		DurationSeconds:  res.DurationSeconds,
+		AffectedPods:     res.AffectedPods,
+		RolloutCompleted: res.RolloutCompleted,
+		Detail:           res.Detail,
+	}, err
 }
 
 type collectorNodeResolver struct {
@@ -902,6 +1072,84 @@ func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.
 	})
 }
 
+// templateResolution records how the golden template used by a worker run was obtained.
+type templateResolution struct {
+	TemplateID string `json:"template_id"`
+	// Action is one of: explicit, profile, reused, adopted_pending, created, unsupported
+	// (server without /v1/templates), unavailable (catalog unreachable; Err is set), none.
+	// Error carries the detail for the unsupported / unavailable outcomes.
+	Action      string `json:"action"`
+	Image       string `json:"image,omitempty"`
+	ManifestRef string `json:"manifest_ref,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// resolveWorkerTemplate honors an explicit --template-id (verifying it when the catalog is
+// reachable) and otherwise resolves the golden template from the server catalog.
+func resolveWorkerTemplate(
+	ctx context.Context,
+	prof *profile.BenchmarkProfile,
+	sdkCfg opensandbox.ConnectionConfig,
+	explicitID string,
+	log *slog.Logger,
+	pollInterval time.Duration,
+) (templateResolution, error) {
+	if prof == nil {
+		return templateResolution{Action: "none"}, nil
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	if explicitID != "" {
+		res := templateResolution{TemplateID: explicitID, Action: "explicit", Image: prof.Stack.Template.BaseImage}
+		lc := newWorkerTemplateClient(sdkCfg)
+		info, err := lc.GetTemplate(ctx, explicitID)
+		switch {
+		case err == nil:
+			if info == nil {
+				return res, fmt.Errorf("template %q: server returned an empty response", explicitID)
+			}
+			res.ManifestRef = info.Status.ManifestRef
+			if info.Status.Phase != opensandbox.TemplatePhaseSucceeded {
+				return res, fmt.Errorf("template %q is in phase %s, not Succeeded", explicitID, info.Status.Phase)
+			}
+		case isUnsupportedTemplateAPI(err):
+			// 404/405/501 is ambiguous: the catalog API may be absent, or the ID may be unknown.
+			// Only a server that answers ListTemplates can vouch that the catalog exists.
+			_, listErr := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 1})
+			switch {
+			case listErr == nil:
+				return res, fmt.Errorf("template %q not found in the server catalog", explicitID)
+			case isUnsupportedTemplateAPI(listErr):
+				log.Warn("server does not expose /v1/templates; using --template-id without verification",
+					"templateId", explicitID, "error", err)
+			default:
+				return res, fmt.Errorf("verify template %q: %w", explicitID, listErr)
+			}
+		default:
+			return res, fmt.Errorf("get template %q: %w", explicitID, err)
+		}
+		return res, nil
+	}
+	return ensureWorkerTemplate(ctx, prof, sdkCfg, log, pollInterval)
+}
+
+func newWorkerTemplateClient(sdkCfg opensandbox.ConnectionConfig) *opensandbox.LifecycleClient {
+	baseURL := sdkCfg.GetBaseURL() + "/" + opensandbox.APIVersion
+	var opts []opensandbox.Option
+	if sdkCfg.HTTPClient != nil {
+		opts = append(opts, opensandbox.WithHTTPClient(sdkCfg.HTTPClient))
+	}
+	return opensandbox.NewLifecycleClient(baseURL, sdkCfg.GetAPIKey(), opts...)
+}
+
+func isUnsupportedTemplateAPI(err error) bool {
+	var apiErr *opensandbox.APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound ||
+		apiErr.StatusCode == http.StatusMethodNotAllowed ||
+		apiErr.StatusCode == http.StatusNotImplemented)
+}
+
 // ensureWorkerTemplate resolves a Succeeded OverlayBD template from opensandbox-server's
 // catalog (honoring prof.Extensions["templateId"] when already set). If the server is
 // reachable and has no Succeeded template yet, it creates one via POST /v1/templates and
@@ -913,43 +1161,57 @@ func ensureWorkerTemplate(
 	sdkCfg opensandbox.ConnectionConfig,
 	log *slog.Logger,
 	pollInterval time.Duration,
-) (string, error) {
-	if prof == nil {
-		return "", nil
-	}
+) (templateResolution, error) {
 	if log == nil {
 		log = slog.Default()
 	}
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
 	}
+	res := templateResolution{Action: "none", Image: prof.Stack.Template.BaseImage}
 	if prof.Extensions != nil {
 		if existing, ok := prof.Extensions["templateId"].(string); ok && strings.TrimSpace(existing) != "" {
-			return strings.TrimSpace(existing), nil
+			res.TemplateID, res.Action = strings.TrimSpace(existing), "profile"
+			return res, nil
 		}
 	}
 
-	baseURL := sdkCfg.GetBaseURL() + "/" + opensandbox.APIVersion
-	var opts []opensandbox.Option
-	if sdkCfg.HTTPClient != nil {
-		opts = append(opts, opensandbox.WithHTTPClient(sdkCfg.HTTPClient))
-	}
-	lc := opensandbox.NewLifecycleClient(baseURL, sdkCfg.GetAPIKey(), opts...)
+	lc := newWorkerTemplateClient(sdkCfg)
 
-	listResp, err := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 50})
+	allTemplates, err := listAllServerTemplates(ctx, lc)
 	if err != nil {
-		var apiErr *opensandbox.APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed) {
-			log.Info("server does not expose /v1/templates; skipping automatic template resolution", "status", apiErr.StatusCode)
-			return "", nil
+		if isUnsupportedTemplateAPI(err) {
+			log.Info("server does not expose /v1/templates; skipping automatic template resolution")
+			res.Action, res.Error = "unsupported", err.Error()
+			return res, nil
 		}
-		// Degrade gracefully when running offline/unit tests without a live server.
-		log.Warn("failed to list server templates; skipping automatic template creation", "error", err)
-		return "", nil
+		// Every other failure (unreachable server, 5xx, RBAC) means the catalog could not be
+		// consulted; continuing without a template would only move the failure into the suites.
+		res.Action, res.Error = "unavailable", err.Error()
+		return res, fmt.Errorf("list server templates: %w", err)
 	}
 
-	if id := pickSucceededTemplate(listResp.Items, prof.Stack.Template.BaseImage); id != "" {
-		return id, nil
+	wantDiskGiB := prof.Stack.Template.DiskGiB
+	if wantDiskGiB <= 0 {
+		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+	}
+	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); id != "" {
+		log.Info("reusing existing Succeeded template from server catalog",
+			"templateId", id, "image", prof.Stack.Template.BaseImage, "diskGiB", wantDiskGiB)
+		res.TemplateID, res.Action = id, "reused"
+		return res, nil
+	}
+
+	if pendingID := suite.PickPendingOverlayBDTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); pendingID != "" {
+		log.Info("found in-progress OverlayBD template in server catalog; waiting for completion instead of creating duplicate",
+			"templateId", pendingID, "image", prof.Stack.Template.BaseImage)
+		if info, waitErr := waitForServerTemplate(ctx, lc, pendingID, pollInterval, log); waitErr == nil {
+			res.TemplateID, res.Action, res.ManifestRef = info.TemplateID, "adopted_pending", info.Status.ManifestRef
+			return res, nil
+		} else {
+			log.Warn("in-progress catalog template did not succeed; falling back to creating a fresh template",
+				"templateId", pendingID, "error", waitErr)
+		}
 	}
 
 	publish := strings.TrimSpace(prof.Stack.Template.Publish)
@@ -986,7 +1248,8 @@ func ensureWorkerTemplate(
 			"disk":   fmt.Sprintf("%dGi", diskGiB),
 		},
 		Metadata: map[string]string{
-			"app.kubernetes.io/managed-by": "opensandbox-bench",
+			suite.TemplateManagedByKey: suite.TemplateManagedByValue,
+			suite.TemplateRoleKey:      suite.TemplateRoleGolden,
 		},
 	}
 
@@ -994,62 +1257,73 @@ func ensureWorkerTemplate(
 		"image", req.Image, "publish", req.Publish)
 	created, err := lc.CreateTemplate(ctx, req)
 	if err != nil {
-		var apiErr *opensandbox.APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusMethodNotAllowed) {
-			log.Info("server does not support POST /v1/templates; skipping", "status", apiErr.StatusCode)
-			return "", nil
+		if isUnsupportedTemplateAPI(err) {
+			log.Info("server does not support POST /v1/templates; skipping")
+			res.Action, res.Error = "unsupported", err.Error()
+			return res, nil
 		}
-		return "", fmt.Errorf("create template: %w", err)
+		return res, fmt.Errorf("create template: %w", err)
 	}
+	res.TemplateID, res.Action = created.TemplateID, "created"
 	if created.Status.Phase == opensandbox.TemplatePhaseSucceeded {
-		return created.TemplateID, nil
+		res.ManifestRef = created.Status.ManifestRef
+		return res, nil
 	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-waitCtx.Done():
-			return "", fmt.Errorf("timed out waiting for template %q to reach Succeeded: %w", created.TemplateID, waitCtx.Err())
-		case <-ticker.C:
-			info, gErr := lc.GetTemplate(waitCtx, created.TemplateID)
-			if gErr != nil {
-				continue
-			}
-			switch info.Status.Phase {
-			case opensandbox.TemplatePhaseSucceeded:
-				log.Info("server catalog template build succeeded", "templateId", info.TemplateID, "manifestRef", info.Status.ManifestRef)
-				return info.TemplateID, nil
-			case opensandbox.TemplatePhaseFailed:
-				return "", fmt.Errorf("template %q build failed: %s", info.TemplateID, info.Status.Message)
-			}
-		}
+	info, err := waitForServerTemplate(ctx, lc, created.TemplateID, pollInterval, log)
+	if err != nil {
+		res.Error = err.Error()
+		return res, err
 	}
+	res.ManifestRef = info.Status.ManifestRef
+	return res, nil
 }
 
-func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string) string {
-	var fallbackOverlayBD, fallbackAny string
-	for _, tpl := range items {
-		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || tpl.TemplateID == "" {
-			continue
+func listAllServerTemplates(ctx context.Context, lc *opensandbox.LifecycleClient) ([]opensandbox.TemplateInfo, error) {
+	const (
+		pageSize = 200
+		maxPages = 10
+	)
+	var all []opensandbox.TemplateInfo
+	for page := 1; page <= maxPages; page++ {
+		resp, err := lc.ListTemplates(ctx, opensandbox.ListTemplatesOptions{
+			Page:     page,
+			PageSize: pageSize,
+		})
+		if err != nil {
+			return nil, err
 		}
-		if tpl.Format == opensandbox.TemplateFormatOverlayBD {
-			if preferredImage != "" && tpl.Image == preferredImage {
-				return tpl.TemplateID
-			}
-			if fallbackOverlayBD == "" {
-				fallbackOverlayBD = tpl.TemplateID
-			}
-		}
-		if fallbackAny == "" {
-			fallbackAny = tpl.TemplateID
+		all = append(all, resp.Items...)
+		if !resp.Pagination.HasNextPage || len(resp.Items) == 0 {
+			break
 		}
 	}
-	if fallbackOverlayBD != "" {
-		return fallbackOverlayBD
+	return all, nil
+}
+
+func waitForServerTemplate(ctx context.Context, lc *opensandbox.LifecycleClient, templateID string, pollInterval time.Duration, log *slog.Logger) (*opensandbox.TemplateInfo, error) {
+	var ready *opensandbox.TemplateInfo
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 10*time.Minute, false, func(ctx context.Context) (bool, error) {
+		info, err := lc.GetTemplate(ctx, templateID)
+		if err != nil {
+			// Transient catalog errors keep polling until the deadline.
+			return false, nil
+		}
+		switch info.Status.Phase {
+		case opensandbox.TemplatePhaseSucceeded:
+			log.Info("server catalog template build succeeded", "templateId", info.TemplateID, "manifestRef", info.Status.ManifestRef)
+			ready = info
+			return true, nil
+		case opensandbox.TemplatePhaseFailed:
+			return false, fmt.Errorf("template %q build failed: %s", info.TemplateID, info.Status.Message)
+		}
+		return false, nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return nil, fmt.Errorf("timed out waiting for template %q to reach Succeeded: %w", templateID, err)
 	}
-	return fallbackAny
+	return ready, err
+}
+
+func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
+	return suite.PickBestSucceededTemplate(items, preferredImage, wantDiskGiB)
 }

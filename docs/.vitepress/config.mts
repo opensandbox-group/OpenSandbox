@@ -226,6 +226,7 @@ export default withMermaid(defineConfig({
               text: "Kernel Drop Telemetry",
               link: "/guides/egress-drop-telemetry",
             },
+            { text: "Scan Detection and Quarantine", link: "/guides/scan-detection" },
             { text: "Secure Access", link: "/guides/secure-access" },
             {
               text: "Fast Sandbox System Authentication",

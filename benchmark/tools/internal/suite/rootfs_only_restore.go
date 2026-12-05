@@ -31,8 +31,10 @@ import (
 )
 
 const (
-	rootfsSourceProbeInterval = 20 * time.Millisecond
-	rootfsSourceProbeTimeout  = 5 * time.Second
+	rootfsSourceProbeInterval     = 20 * time.Millisecond
+	rootfsSourceProbeTimeout      = 5 * time.Second
+	rootfsSourceExecProbeInterval = 250 * time.Millisecond
+	rootfsSourceExecProbeTimeout  = 5 * time.Second
 )
 
 // CacheEvictorFunc evicts OverlayBD and local OCI caches on a target node before
@@ -115,11 +117,66 @@ type rootfsRestoreOutcome struct {
 	err            error
 }
 
+type sourceHealthWindow struct {
+	StartOffsetMs float64 `json:"start_offset_ms"`
+	EndOffsetMs   float64 `json:"end_offset_ms"`
+	DurationMs    float64 `json:"duration_ms"`
+	FailedProbes  int     `json:"failed_probes"`
+}
+
+type sourceExecProbeMeasurement struct {
+	Probes          int                  `json:"probes"`
+	OKProbes        int                  `json:"ok_probes"`
+	FailedProbes    int                  `json:"failed_probes"`
+	P50LatencyMs    float64              `json:"p50_latency_ms"`
+	P99LatencyMs    float64              `json:"p99_latency_ms"`
+	MaxLatencyMs    float64              `json:"max_latency_ms"`
+	MaxDowntimeMs   float64              `json:"max_downtime_ms"`
+	TotalDowntimeMs float64              `json:"total_downtime_ms"`
+	DowntimeWindows []sourceHealthWindow `json:"downtime_windows,omitempty"`
+	Errors          map[string]int       `json:"errors,omitempty"`
+}
+
 type sourceStallMeasurement struct {
-	maxStallMs     float64
-	baselinePingMs float64
-	probes         int
-	failedProbes   int
+	maxStallMs      float64
+	baselinePingMs  float64
+	probes          int
+	okProbes        int
+	failedProbes    int
+	elevatedProbes  int
+	pingSamples     []float64
+	maxDowntimeMs   float64
+	totalDowntimeMs float64
+	downtimeWindows []sourceHealthWindow
+	pingErrors      map[string]int
+	execProbe       sourceExecProbeMeasurement
+}
+
+func (m sourceStallMeasurement) toHealthSummary() map[string]any {
+	pingDist := report.ComputeLatencyDist(m.pingSamples)
+	out := map[string]any{
+		"healthy_throughout": m.probes > 0 && m.failedProbes == 0 && m.maxDowntimeMs == 0 && m.execProbe.Probes > 0 && m.execProbe.FailedProbes == 0 && m.execProbe.MaxDowntimeMs == 0,
+		"baseline_ping_ms":   m.baselinePingMs,
+		"ping_probes":        m.probes,
+		"ping_ok":            m.okProbes,
+		"ping_failed":        m.failedProbes,
+		"ping_elevated":      m.elevatedProbes,
+		"ping_p50_ms":        pingDist.P50Ms,
+		"ping_p95_ms":        pingDist.P95Ms,
+		"ping_p99_ms":        pingDist.P99Ms,
+		"ping_max_ms":        pingDist.MaxMs,
+		"max_stall_ms":       m.maxStallMs,
+		"max_downtime_ms":    m.maxDowntimeMs,
+		"total_downtime_ms":  m.totalDowntimeMs,
+		"exec":               m.execProbe,
+	}
+	if len(m.downtimeWindows) > 0 {
+		out["downtime_windows"] = m.downtimeWindows
+	}
+	if len(m.pingErrors) > 0 {
+		out["ping_errors"] = m.pingErrors
+	}
+	return out
 }
 
 func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
@@ -215,14 +272,19 @@ func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*repor
 		} else {
 			writeCmd = writeCmd + " && sync"
 		}
-		if _, err := client.runCommand(ctx, baseEP, baseHeaders, writeCmd); err != nil {
+		writeTimeout := 60 * time.Second
+		if dirtyMiB >= 1024 {
+			writeTimeout = 5 * time.Minute
+		}
+		_, writeErr := client.runCommandWithTimeout(ctx, baseEP, baseHeaders, writeCmd, writeTimeout)
+		if writeErr != nil {
 			deleteBase()
 			rec.recordOp(OperationSample{
 				Operation:  fmt.Sprintf("rootfs_write_state_%dmib", dirtyMiB),
 				SandboxID:  baseID,
 				Status:     "error",
-				ErrorCode:  scaleErrorCode(err),
-				StderrHead: scaleErrorStderrHead(err, 200),
+				ErrorCode:  scaleErrorCode(writeErr),
+				StderrHead: scaleErrorStderrHead(writeErr, 200),
 			})
 			continue
 		}
@@ -270,7 +332,11 @@ func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*repor
 		}
 		snapID := snapInfo.ID
 
-		snapCtx, snapCancel := context.WithTimeout(ctx, scaleDefaultSnapTimeout)
+		snapTimeout := scaleDefaultSnapTimeout
+		if dirtyMiB >= 1024 {
+			snapTimeout = 6 * time.Minute
+		}
+		snapCtx, snapCancel := context.WithTimeout(ctx, snapTimeout)
 		_, err = client.waitSnapshotReady(snapCtx, snapID, s.pollInterval)
 		snapCancel()
 		snapMs := scaleElapsedMs(snapStart)
@@ -464,6 +530,7 @@ func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*repor
 			"source_node":            beforeNode,
 			"snapshot_create_ms":     snapMs,
 			"source_pause_stall_ms":  stallMeas.maxStallMs,
+			"source_health":          stallMeas.toHealthSummary(),
 			"post_capture_source_ok": postCaptureOK,
 			"warm_node":              warmOut.node,
 			"warm_first_ping_ms":     warmOut.pingMs,
@@ -689,20 +756,140 @@ func startSourceStallProbe(
 	}
 
 	probeCtx, cancel := context.WithCancel(ctx)
+	probeStartedAt := time.Now()
 	done := make(chan sourceStallMeasurement, 1)
+	execDone := make(chan sourceExecProbeMeasurement, 1)
+
+	// Concurrent execd /command health probe to verify command execution
+	// availability (not just in-memory /ping) throughout RootfsOnly snapshot capture.
+	go func() {
+		var (
+			execMeas   sourceExecProbeMeasurement
+			samples    []float64
+			inDown     bool
+			downStart  time.Time
+			downFailed int
+			errCounts  = map[string]int{}
+		)
+		closeWindow := func(end time.Time) {
+			if !inDown {
+				return
+			}
+			dur := end.Sub(downStart).Seconds() * 1000.0
+			if dur > execMeas.MaxDowntimeMs {
+				execMeas.MaxDowntimeMs = dur
+			}
+			execMeas.TotalDowntimeMs += dur
+			execMeas.DowntimeWindows = append(execMeas.DowntimeWindows, sourceHealthWindow{
+				StartOffsetMs: downStart.Sub(probeStartedAt).Seconds() * 1000.0,
+				EndOffsetMs:   end.Sub(probeStartedAt).Seconds() * 1000.0,
+				DurationMs:    dur,
+				FailedProbes:  downFailed,
+			})
+			inDown = false
+			downFailed = 0
+		}
+
+		finishExec := func() {
+			closeWindow(time.Now())
+			if len(samples) > 0 {
+				d := report.ComputeLatencyDist(samples)
+				execMeas.P50LatencyMs = d.P50Ms
+				execMeas.P99LatencyMs = d.P99Ms
+				execMeas.MaxLatencyMs = d.MaxMs
+			}
+			if len(errCounts) > 0 {
+				execMeas.Errors = errCounts
+			}
+			execDone <- execMeas
+		}
+		runExecOnce := func() bool {
+			eCtx, eCancel := context.WithTimeout(probeCtx, rootfsSourceExecProbeTimeout)
+			reqStart := time.Now()
+			out, err := client.runCommand(eCtx, endpointURL, headers, "echo health-ok")
+			elapsedMs := scaleElapsedMs(reqStart)
+			eCancel()
+			if probeCtx.Err() != nil {
+				finishExec()
+				return false
+			}
+			execMeas.Probes++
+			if err == nil && strings.TrimSpace(out) == "health-ok" {
+				execMeas.OKProbes++
+				samples = append(samples, elapsedMs)
+				closeWindow(time.Now())
+			} else {
+				execMeas.FailedProbes++
+				if err != nil {
+					errCounts[scaleErrorCode(err)]++
+				} else {
+					errCounts["unexpected_output"]++
+				}
+				if !inDown {
+					inDown = true
+					downStart = reqStart
+				}
+				downFailed++
+			}
+			return true
+		}
+
+		// Fire an immediate /command probe before waiting for the first ticker
+		// so fast captures still observe command-path health.
+		if !runExecOnce() {
+			return
+		}
+
+		ticker := time.NewTicker(rootfsSourceExecProbeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-probeCtx.Done():
+				finishExec()
+				return
+			case <-ticker.C:
+				if !runExecOnce() {
+					return
+				}
+			}
+		}
+	}()
 
 	go func() {
-		meas := sourceStallMeasurement{baselinePingMs: baselineMs}
+		meas := sourceStallMeasurement{
+			baselinePingMs: baselineMs,
+			pingErrors:     map[string]int{},
+		}
 		var (
-			inStall    bool
-			stallStart time.Time
-			refBaseMs  = baselineMs
-			haveRef    = hasBaseline
+			inStall     bool
+			stallStart  time.Time
+			stallFailed int
+			refBaseMs   = baselineMs
+			haveRef     = hasBaseline
 		)
 		recordStall := func(ms float64) {
 			if ms > meas.maxStallMs {
 				meas.maxStallMs = ms
 			}
+		}
+		closeDowntime := func(end time.Time) {
+			if !inStall {
+				return
+			}
+			dur := end.Sub(stallStart).Seconds() * 1000.0
+			recordStall(dur)
+			if dur > meas.maxDowntimeMs {
+				meas.maxDowntimeMs = dur
+			}
+			meas.totalDowntimeMs += dur
+			meas.downtimeWindows = append(meas.downtimeWindows, sourceHealthWindow{
+				StartOffsetMs: stallStart.Sub(probeStartedAt).Seconds() * 1000.0,
+				EndOffsetMs:   end.Sub(probeStartedAt).Seconds() * 1000.0,
+				DurationMs:    dur,
+				FailedProbes:  stallFailed,
+			})
+			inStall = false
+			stallFailed = 0
 		}
 
 		ticker := time.NewTicker(interval)
@@ -711,9 +898,7 @@ func startSourceStallProbe(
 		for {
 			select {
 			case <-probeCtx.Done():
-				if inStall {
-					recordStall(scaleElapsedMs(stallStart))
-				}
+				closeDowntime(time.Now())
 				done <- meas
 				return
 			case <-ticker.C:
@@ -723,7 +908,7 @@ func startSourceStallProbe(
 				pCancel()
 				if probeCtx.Err() != nil {
 					if inStall {
-						recordStall(scaleElapsedMs(stallStart))
+						closeDowntime(time.Now())
 					} else {
 						// Account for an in-flight probe only when it had already been
 						// blocked past the noise floor (a real VM freeze), not a routine
@@ -737,6 +922,11 @@ func startSourceStallProbe(
 							meas.probes++
 							if err != nil || status != http.StatusOK {
 								meas.failedProbes++
+								if err != nil {
+									meas.pingErrors[scaleErrorCode(err)]++
+								} else {
+									meas.pingErrors[fmt.Sprintf("http_%d", status)]++
+								}
 							}
 							if delta := inFlightMs - refBaseMs; delta > 0 {
 								recordStall(delta)
@@ -750,10 +940,9 @@ func startSourceStallProbe(
 				}
 				meas.probes++
 				if err == nil && status == http.StatusOK {
-					if inStall {
-						recordStall(scaleElapsedMs(stallStart))
-						inStall = false
-					}
+					meas.okProbes++
+					meas.pingSamples = append(meas.pingSamples, elapsedMs)
+					closeDowntime(time.Now())
 					// If initial baseline probes all failed, establish a reference floor
 					// from the minimum observed healthy RTT before attributing stalls.
 					if !haveRef {
@@ -773,16 +962,23 @@ func startSourceStallProbe(
 						noiseFloorMs = 20.0
 					}
 					if elapsedMs >= noiseFloorMs {
+						meas.elevatedProbes++
 						if delta := elapsedMs - refBaseMs; delta > 0 {
 							recordStall(delta)
 						}
 					}
 				} else {
 					meas.failedProbes++
+					if err != nil {
+						meas.pingErrors[scaleErrorCode(err)]++
+					} else {
+						meas.pingErrors[fmt.Sprintf("http_%d", status)]++
+					}
 					if !inStall {
 						inStall = true
 						stallStart = reqStart
 					}
+					stallFailed++
 				}
 			}
 		}
@@ -790,7 +986,9 @@ func startSourceStallProbe(
 
 	return func() sourceStallMeasurement {
 		cancel()
-		return <-done
+		meas := <-done
+		meas.execProbe = <-execDone
+		return meas
 	}
 }
 

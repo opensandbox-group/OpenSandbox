@@ -24,6 +24,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/builder"
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/profile"
@@ -33,6 +34,7 @@ import (
 func (a *App) newBuildCmd() *cobra.Command {
 	var (
 		kubeconfig       string
+		kubeContext      string
 		profilePath      string
 		namespace        string
 		registry         string
@@ -46,6 +48,7 @@ func (a *App) newBuildCmd() *cobra.Command {
 		registrySecretNS string
 		buildkitImage    string
 		cacheHostPath    string
+		cacheMemory      bool
 		ociToolsImage    string
 		goProxy          string
 		pipIndexURL      string
@@ -57,6 +60,10 @@ func (a *App) newBuildCmd() *cobra.Command {
 		verbose          bool
 		writeManifest    string
 		writeValues      string
+		baseValues       string
+		tolerationSpecs  []string
+		imagePullSecrets []string
+		asJSON           bool
 	)
 
 	cmd := &cobra.Command{
@@ -77,6 +84,10 @@ Prerequisites:
   - Local OpenSandbox (--opensandbox-dir) and/or fast-sandbox (--fast-sandbox-dir)
     source checkouts matching the selected --components.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cacheMemory && strings.TrimSpace(cacheHostPath) != "" {
+				return fmt.Errorf("--cache-memory and --cache-host-path are mutually exclusive")
+			}
+
 			selected := splitCSV(componentsFlag)
 			plan, err := builder.ResolveComponents(selected, ociToolsImage)
 			if err != nil {
@@ -84,8 +95,6 @@ Prerequisites:
 			}
 
 			if listOnly {
-				tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-				fmt.Fprintln(tw, "COMPONENT\tREPO\tDOCKERFILE\tCONTEXT\tIMAGE")
 				previewReg := registry
 				if previewReg == "" {
 					previewReg = "<auto-from-secret>"
@@ -94,10 +103,20 @@ Prerequisites:
 				if previewTag == "" {
 					previewTag = "<bench-commit>"
 				}
+				rows := make([]buildPlanRow, 0, len(plan))
 				for _, c := range plan {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-						c.Name, c.Repo, c.Dockerfile, c.ContextDir,
-						builder.FullImageRef(previewReg, repoPrefix, c.Name, previewTag))
+					rows = append(rows, buildPlanRow{
+						Component: c.Name, Repo: string(c.Repo), Dockerfile: c.Dockerfile, ContextDir: c.ContextDir,
+						Image: builder.FullImageRef(previewReg, repoPrefix, c.Name, previewTag),
+					})
+				}
+				if asJSON {
+					return writeJSON(cmd.OutOrStdout(), rows)
+				}
+				tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+				fmt.Fprintln(tw, "COMPONENT\tREPO\tDOCKERFILE\tCONTEXT\tIMAGE")
+				for _, row := range rows {
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", row.Component, row.Repo, row.Dockerfile, row.ContextDir, row.Image)
 				}
 				return tw.Flush()
 			}
@@ -130,7 +149,16 @@ Prerequisites:
 				fsbDir = detectFastSandboxRepoDir(osbDir)
 			}
 
-			kc, err := runner.LoadKubeClients(kubeconfig)
+			tolerations := make([]corev1.Toleration, 0, len(tolerationSpecs))
+			for _, spec := range tolerationSpecs {
+				tol, err := builder.ParseToleration(spec)
+				if err != nil {
+					return fmt.Errorf("invalid --toleration %q: %w", spec, err)
+				}
+				tolerations = append(tolerations, tol)
+			}
+
+			kc, err := runner.LoadKubeClientsWithContext(kubeconfig, kubeContext)
 			if err != nil {
 				return err
 			}
@@ -149,6 +177,7 @@ Prerequisites:
 				RegistrySecretNamespace: registrySecretNS,
 				BuildKitImage:           buildkitImage,
 				CacheHostPath:           cacheHostPath,
+				CacheMemory:             cacheMemory,
 				OCIToolsImageOverride:   ociToolsImage,
 				GoProxy:                 goProxy,
 				PipIndexURL:             pipIndexURL,
@@ -156,34 +185,51 @@ Prerequisites:
 				KeepBuilder:             keepBuilder,
 				NoPush:                  noPush,
 				PlainHTTP:               plainHTTP,
+				Tolerations:             tolerations,
 			}
 			if verbose {
 				opts.ProgressWriter = cmd.ErrOrStderr()
 			}
 
-			manifest, err := bk.Run(cmd.Context(), opts)
-			if err != nil {
-				return err
+			// main.go already cancels cmd.Context() on SIGINT/SIGTERM.
+			manifest, runErr := bk.Run(cmd.Context(), opts)
+			if manifest != nil && len(manifest.Images) > 0 && writeManifest != "" {
+				if err := writeBuildManifestFile(writeManifest, manifest); err != nil {
+					if runErr == nil {
+						return err
+					}
+					a.Logger.Warn("failed to write partial build manifest after build error", "path", writeManifest, "error", err)
+				}
 			}
-
-			if writeManifest != "" {
-				if err := os.MkdirAll(filepath.Dir(writeManifest), 0o755); err != nil {
-					return fmt.Errorf("create manifest parent dir: %w", err)
-				}
-				raw, err := json.MarshalIndent(manifest, "", "  ")
-				if err != nil {
-					return fmt.Errorf("marshal build manifest: %w", err)
-				}
-				if err := os.WriteFile(writeManifest, append(raw, '\n'), 0o644); err != nil {
-					return fmt.Errorf("write build manifest %s: %w", writeManifest, err)
-				}
+			if runErr != nil {
+				return runErr
 			}
 
 			if writeValues != "" {
 				if err := os.MkdirAll(filepath.Dir(writeValues), 0o755); err != nil {
 					return fmt.Errorf("create values parent dir: %w", err)
 				}
-				overrides := builder.BuildHelmOverrides(manifest.Registry, manifest.RepoPrefix, manifest.Tag, manifest.Images)
+				var baseConfigToml string
+				if strings.TrimSpace(baseValues) != "" {
+					baseConfigToml, err = readServerConfigTomlFromValues(baseValues)
+					if err != nil {
+						return err
+					}
+				}
+				pullSecrets := imagePullSecrets
+				if len(pullSecrets) == 0 && manifest.RegistrySecret != "" {
+					pullSecrets = []string{manifest.RegistrySecret}
+				}
+				overrides := builder.BuildHelmOverridesWithOptions(
+					manifest.Registry,
+					manifest.RepoPrefix,
+					manifest.Tag,
+					manifest.Images,
+					builder.HelmOverrideOptions{
+						ImagePullSecrets:     pullSecrets,
+						BaseServerConfigToml: baseConfigToml,
+					},
+				)
 				raw, err := yaml.Marshal(overrides)
 				if err != nil {
 					return fmt.Errorf("marshal helm override values: %w", err)
@@ -193,6 +239,9 @@ Prerequisites:
 				}
 			}
 
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), manifest)
+			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
 			fmt.Fprintln(tw, "COMPONENT\tIMAGE\tDIGEST\tDURATION")
 			for _, img := range manifest.Images {
@@ -205,8 +254,10 @@ Prerequisites:
 			return tw.Flush()
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the build manifest (or plan with --list) as JSON on stdout")
 
 	cmd.Flags().StringVar(&kubeconfig, "kubeconfig", "", "Path to kubeconfig file")
+	cmd.Flags().StringVar(&kubeContext, "context", "", "Kubeconfig context to use (defaults to current-context)")
 	cmd.Flags().StringVar(&profilePath, "profile", "", "Optional BenchmarkProfile YAML (used to default build namespace)")
 	cmd.Flags().StringVar(&namespace, "namespace", "", "Kubernetes namespace for temporary BuildKit pod (default opensandbox-bench-run)")
 	cmd.Flags().StringVar(&registry, "registry", "", "Target OCI registry host (auto-detected from --registry-secret when omitted)")
@@ -220,6 +271,7 @@ Prerequisites:
 	cmd.Flags().StringVar(&registrySecretNS, "registry-secret-namespace", "", "Namespace of --registry-secret (auto-searches build namespace, opensandbox-system, opensandbox-dataplane, default)")
 	cmd.Flags().StringVar(&buildkitImage, "buildkit-image", builder.DefaultBuildKitImage, "BuildKit container image run inside the cluster")
 	cmd.Flags().StringVar(&cacheHostPath, "cache-host-path", "", "Optional node hostPath mounted at /var/lib/buildkit for cross-run BuildKit layer cache")
+	cmd.Flags().BoolVar(&cacheMemory, "cache-memory", false, "Back /var/lib/buildkit with an in-memory EmptyDir (tmpfs) to avoid node DiskPressure evictions (mutually exclusive with --cache-host-path)")
 	cmd.Flags().StringVar(&ociToolsImage, "oci-tools-image", "", "Optional pre-built oci-tools image ref (skips building oci-tools)")
 	cmd.Flags().StringVar(&goProxy, "go-proxy", "", "Optional GOPROXY build arg forwarded to Go builds")
 	cmd.Flags().StringVar(&pipIndexURL, "pip-index-url", "", "Optional PIP_INDEX_URL build arg forwarded to egress build")
@@ -231,8 +283,54 @@ Prerequisites:
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Stream live buildctl progress logs to stderr")
 	cmd.Flags().StringVar(&writeManifest, "write-manifest", "", "Optional file path to write JSON build manifest with image digests")
 	cmd.Flags().StringVar(&writeValues, "write-values", "", "Optional file path to write Helm values override YAML for built images")
+	cmd.Flags().StringVar(&baseValues, "base-values", "", "Optional existing Helm values YAML whose opensandbox-server.configToml is patched in-place with built execd/egress images for --write-values")
+	cmd.Flags().StringArrayVar(&tolerationSpecs, "toleration", nil, "Repeatable BuildKit pod toleration (key=value:Effect, key:Effect, key, or :Effect)")
+	cmd.Flags().StringArrayVar(&imagePullSecrets, "image-pull-secret", nil, "Repeatable imagePullSecrets name to emit in --write-values (defaults to --registry-secret for authenticated pushes)")
 
 	return cmd
+}
+
+// buildPlanRow is one entry of the `build --list` matrix.
+type buildPlanRow struct {
+	Component  string `json:"component"`
+	Repo       string `json:"repo"`
+	Dockerfile string `json:"dockerfile"`
+	ContextDir string `json:"context_dir"`
+	Image      string `json:"image"`
+}
+
+func readServerConfigTomlFromValues(valuesPath string) (string, error) {
+	raw, err := os.ReadFile(valuesPath)
+	if err != nil {
+		return "", fmt.Errorf("read --base-values %s: %w", valuesPath, err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("parse --base-values %s: %w", valuesPath, err)
+	}
+	if srv, ok := parsed["opensandbox-server"].(map[string]any); ok {
+		if toml, ok := srv["configToml"].(string); ok {
+			return toml, nil
+		}
+	}
+	if toml, ok := parsed["configToml"].(string); ok {
+		return toml, nil
+	}
+	return "", fmt.Errorf("--base-values %s does not contain opensandbox-server.configToml", valuesPath)
+}
+
+func writeBuildManifestFile(path string, manifest *builder.BuildManifest) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create manifest parent dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal build manifest: %w", err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write build manifest %s: %w", path, err)
+	}
+	return nil
 }
 
 func detectOpenSandboxRepoDir() string {

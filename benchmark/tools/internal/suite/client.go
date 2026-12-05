@@ -58,6 +58,32 @@ type NodeResolver interface {
 	SandboxNode(ctx context.Context, sandboxID string) (string, error)
 }
 
+// RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
+type RolloutTriggerOptions struct {
+	PoolName       string
+	DaemonSetName  string
+	Timeout        time.Duration
+	ColocationHold time.Duration
+	PollInterval   time.Duration
+}
+
+// RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
+type RolloutTriggerResult struct {
+	Scenario         string   `json:"scenario"`
+	Target           string   `json:"target"`
+	TargetNode       string   `json:"target_node,omitempty"`
+	DurationSeconds  float64  `json:"duration_seconds"`
+	AffectedPods     []string `json:"affected_pods,omitempty"`
+	RolloutCompleted bool     `json:"rollout_completed"`
+	Detail           string   `json:"detail,omitempty"`
+}
+
+// RolloutTrigger executes controlled cluster disruption scenarios (SandboxPool rollout,
+// same-node multi-Fastlet co-location, or firecracker-runtime DaemonSet rolling restart).
+type RolloutTrigger interface {
+	TriggerRollout(ctx context.Context, scenario string, opts RolloutTriggerOptions) (*RolloutTriggerResult, error)
+}
+
 // MetricsSnapshotter captures before/after white-box OverlayBD and Prometheus metric deltas.
 type MetricsSnapshotter interface {
 	BeforeSuite(ctx context.Context, suiteName string) error
@@ -67,22 +93,22 @@ type MetricsSnapshotter interface {
 // StepTelemetrySnapshot holds a synchronized point-in-time host memory,
 // Firecracker smaps_rollup PSS/RSS, daemon RSS, and CPU/Load snapshot.
 type StepTelemetrySnapshot struct {
-	MemTotalMiB          float64 `json:"mem_total_mib,omitempty"`
-	MemAvailableMiB      float64 `json:"mem_available_mib,omitempty"`
-	CachedMiB            float64 `json:"cached_mib,omitempty"`
-	BuffersMiB           float64 `json:"buffers_mib,omitempty"`
-	SlabMiB              float64 `json:"slab_mib,omitempty"`
-	SReclaimableMiB      float64 `json:"sreclaimable_mib,omitempty"`
-	SUnreclaimMiB        float64 `json:"sunreclaim_mib,omitempty"`
-	FCPIDCount           int     `json:"fc_pid_count,omitempty"`
-	FCPssAvgMiB          float64 `json:"fc_pss_avg_mib,omitempty"`
-	FCRssAvgMiB          float64 `json:"fc_rss_avg_mib,omitempty"`
-	FastletRSSMiB        float64 `json:"fastlet_rss_mib,omitempty"`
-	EgressRSSMiB         float64 `json:"egress_rss_mib,omitempty"`
-	UblkdRSSMiB          float64 `json:"ublkd_rss_mib,omitempty"`
-	ProxyRSSMiB          float64 `json:"proxy_rss_mib,omitempty"`
-	CPUUtilPct           float64 `json:"cpu_util_pct,omitempty"`
-	Load1m               float64 `json:"load_1m,omitempty"`
+	MemTotalMiB            float64            `json:"mem_total_mib,omitempty"`
+	MemAvailableMiB        float64            `json:"mem_available_mib,omitempty"`
+	CachedMiB              float64            `json:"cached_mib,omitempty"`
+	BuffersMiB             float64            `json:"buffers_mib,omitempty"`
+	SlabMiB                float64            `json:"slab_mib,omitempty"`
+	SReclaimableMiB        float64            `json:"sreclaimable_mib,omitempty"`
+	SUnreclaimMiB          float64            `json:"sunreclaim_mib,omitempty"`
+	FCPIDCount             int                `json:"fc_pid_count,omitempty"`
+	FCPssAvgMiB            float64            `json:"fc_pss_avg_mib,omitempty"`
+	FCRssAvgMiB            float64            `json:"fc_rss_avg_mib,omitempty"`
+	FastletRSSMiB          float64            `json:"fastlet_rss_mib,omitempty"`
+	EgressRSSMiB           float64            `json:"egress_rss_mib,omitempty"`
+	UblkdRSSMiB            float64            `json:"ublkd_rss_mib,omitempty"`
+	ProxyRSSMiB            float64            `json:"proxy_rss_mib,omitempty"`
+	CPUUtilPct             float64            `json:"cpu_util_pct,omitempty"`
+	Load1m                 float64            `json:"load_1m,omitempty"`
 	CPUPressureSomeAvg60   float64            `json:"cpu_psi_some_avg60,omitempty"`
 	MemPressureFullAvg60   float64            `json:"mem_psi_full_avg60,omitempty"`
 	PerNodeMemAvailableMiB map[string]float64 `json:"per_node_mem_available_mib,omitempty"`
@@ -113,18 +139,20 @@ func (f StepTelemetrySamplerFunc) Snapshot(ctx context.Context) (*StepTelemetryS
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
-	CacheEvictor          CacheEvictor
-	NodeIsolator          NodeIsolator
-	NodeResolver          NodeResolver
-	MetricsSnapshotter    MetricsSnapshotter
-	SoakLoadSampler       SoakLoadSampler
-	StepTelemetrySampler  StepTelemetrySampler
-	ActiveSandboxReporter func(count int)
-	SoakNodeMemoryMiB     int
-	SoakNodeMemorySource  string
-	RequireNodeMemory     bool
-	WakeResumeCounter     func(ctx context.Context) (int64, error)
-	TemplateID            string
+	CacheEvictor           CacheEvictor
+	NodeIsolator           NodeIsolator
+	NodeResolver           NodeResolver
+	RolloutTrigger         RolloutTrigger
+	MetricsSnapshotter     MetricsSnapshotter
+	SoakLoadSampler        SoakLoadSampler
+	StepTelemetrySampler   StepTelemetrySampler
+	ActiveSandboxReporter  func(count int)
+	SoakNodeMemoryMiB      int
+	SoakNodeMemorySource   string
+	RequireNodeMemory      bool
+	WakeResumeCounter      func(ctx context.Context) (int64, error)
+	WaitForPoolReplenished func(ctx context.Context) error
+	TemplateID             string
 }
 
 type benchHooksContextKey struct{}
@@ -170,6 +198,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.NodeResolver != nil {
 		merged.NodeResolver = cfg.hooks.NodeResolver
+	}
+	if cfg.hooks.RolloutTrigger != nil {
+		merged.RolloutTrigger = cfg.hooks.RolloutTrigger
 	}
 	if cfg.hooks.MetricsSnapshotter != nil {
 		merged.MetricsSnapshotter = cfg.hooks.MetricsSnapshotter
@@ -311,10 +342,19 @@ type ResumeResult struct {
 	Execd       *opensandbox.ExecdClient
 }
 
+const (
+	// Template metadata keys shared between `opensandbox-bench env up` and `worker run`
+	// so `opensandbox-bench run` reliably adopts the pre-built golden template.
+	TemplateManagedByKey   = "app.kubernetes.io/managed-by"
+	TemplateManagedByValue = "opensandbox-bench"
+	TemplateRoleKey        = "bench.opensandbox.io/role"
+	TemplateRoleGolden     = "golden"
+)
+
 // ResolveTemplateID determines the golden template ID to use for sandbox creation.
-// Priority: BenchHooks.TemplateID -> profile.Extensions["templateId"] -> first Succeeded
-// template from GET /v1/templates (preferring a baseImage match). Returns "" if none exists
-// so callers can fall back to direct image creation.
+// Priority: BenchHooks.TemplateID -> profile.Extensions["templateId"] -> best Succeeded
+// template from GET /v1/templates (preferring env up's golden OverlayBD template matching baseImage).
+// Returns "" if none exists so callers can fall back to direct image creation.
 func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.BenchmarkProfile) (string, error) {
 	if c.hooks.TemplateID != "" {
 		return c.hooks.TemplateID, nil
@@ -325,7 +365,7 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		}
 	}
 
-	resp, err := c.lifecycle.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 50})
+	resp, err := c.lifecycle.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
 	if err != nil {
 		// Servers without /v1/templates or direct-image test servers may return 404/405.
 		var apiErr *opensandbox.APIError
@@ -335,23 +375,108 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		return "", err
 	}
 
-	var fallback string
 	wantImage := ""
+	wantDiskGiB := 0
 	if prof != nil {
 		wantImage = prof.Stack.Template.BaseImage
+		wantDiskGiB = prof.Stack.Template.DiskGiB
+		if wantDiskGiB <= 0 {
+			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		}
 	}
-	for _, tpl := range resp.Items {
-		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded {
+	return PickBestSucceededTemplate(resp.Items, wantImage, wantDiskGiB), nil
+}
+
+// PickBestSucceededTemplate selects the highest-priority Succeeded template from items.
+// It prioritizes OverlayBD templates matching preferredImage (and wantDiskGiB when > 0)
+// that were tagged as the golden benchmark template by `opensandbox-bench env up`, then
+// any OverlayBD match, then any Succeeded OverlayBD template, and finally any Succeeded template.
+func PickBestSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
+	bestID := ""
+	bestScore := 0
+	for _, tpl := range items {
+		if tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded || strings.TrimSpace(tpl.TemplateID) == "" {
 			continue
 		}
-		if wantImage != "" && tpl.Image == wantImage {
-			return tpl.TemplateID, nil
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
+			continue
 		}
-		if fallback == "" {
-			fallback = tpl.TemplateID
+		score := scoreTemplateCandidate(tpl, preferredImage)
+		if score > bestScore {
+			bestScore = score
+			bestID = tpl.TemplateID
 		}
 	}
-	return fallback, nil
+	return bestID
+}
+
+// PickPendingOverlayBDTemplate returns an in-flight (Pending/Building) OverlayBD template
+// matching preferredImage (and wantDiskGiB when > 0, preferring golden benchmark templates)
+// so a worker can wait for an already-running `env up` build instead of creating a duplicate template.
+func PickPendingOverlayBDTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
+	bestID := ""
+	bestScore := 0
+	for _, tpl := range items {
+		if tpl.Format != opensandbox.TemplateFormatOverlayBD || strings.TrimSpace(tpl.TemplateID) == "" {
+			continue
+		}
+		if tpl.Status.Phase != opensandbox.TemplatePhasePending && tpl.Status.Phase != opensandbox.TemplatePhaseBuilding {
+			continue
+		}
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
+			continue
+		}
+		if preferredImage != "" && !templateImageMatches(tpl.Image, preferredImage) && !isGoldenBenchTemplate(tpl) {
+			continue
+		}
+		score := scoreTemplateCandidate(tpl, preferredImage)
+		if score > bestScore {
+			bestScore = score
+			bestID = tpl.TemplateID
+		}
+	}
+	return bestID
+}
+
+func scoreTemplateCandidate(tpl opensandbox.TemplateInfo, preferredImage string) int {
+	isOverlayBD := tpl.Format == opensandbox.TemplateFormatOverlayBD
+	if !isOverlayBD {
+		return 1
+	}
+	imgMatch := preferredImage != "" && templateImageMatches(tpl.Image, preferredImage)
+	golden := isGoldenBenchTemplate(tpl)
+	managed := tpl.Metadata[TemplateManagedByKey] == TemplateManagedByValue
+
+	switch {
+	case imgMatch && golden:
+		return 6
+	case imgMatch && managed:
+		return 5
+	case imgMatch:
+		return 4
+	case golden:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func isGoldenBenchTemplate(tpl opensandbox.TemplateInfo) bool {
+	return tpl.Metadata[TemplateRoleKey] == TemplateRoleGolden &&
+		tpl.Metadata[TemplateManagedByKey] == TemplateManagedByValue
+}
+
+func templateImageMatches(actual, preferred string) bool {
+	actual = strings.TrimSpace(actual)
+	preferred = strings.TrimSpace(preferred)
+	if actual == "" || preferred == "" {
+		return false
+	}
+	if actual == preferred {
+		return true
+	}
+	// Handle mirror-prefixed image references (e.g. registry.example.com/python:3.12-bookworm vs python:3.12-bookworm).
+	return strings.HasSuffix(actual, "/"+preferred)
 }
 
 // CreateSandbox executes POST /v1/sandboxes, records exact t_api_ack and Running/Pending

@@ -73,6 +73,16 @@ var (
 		Version:  "v1alpha1",
 		Resource: "sandboxsnapshots",
 	}
+	SandboxPoolGVRV1Alpha2 = schema.GroupVersionResource{
+		Group:    FastSandboxCRDGroup,
+		Version:  "v1alpha2",
+		Resource: "sandboxpools",
+	}
+	SandboxPoolGVRV1Alpha1 = schema.GroupVersionResource{
+		Group:    FastSandboxCRDGroup,
+		Version:  "v1alpha1",
+		Resource: "sandboxpools",
+	}
 )
 
 // HTTPDoer abstracts http.Client for unit testing Prometheus and HTTP probes.
@@ -163,7 +173,10 @@ type Clients struct {
 	DynamicClient dynamic.Interface
 	Execer        runner.PodExecer
 	HTTPClient    HTTPDoer
-	Logger        *slog.Logger
+	// PodProxyGet optionally overrides Kubernetes API server pod proxy GET requests
+	// (/api/v1/namespaces/<ns>/pods/http:<pod>:<port>/proxy<path>) for unit tests.
+	PodProxyGet func(ctx context.Context, namespace, podName string, port int, path string) ([]byte, error)
+	Logger      *slog.Logger
 }
 
 // NewClientsFromConfig builds production Clients from a Kubernetes rest.Config.

@@ -20,11 +20,18 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
+)
+
+const (
+	ephemeralRegistryUsername = "bench"
+	ephemeralRegistryPassword = "bench"
 )
 
 // RegistryCertBundle holds the benchmark-scoped self-signed CA and server TLS
@@ -120,15 +127,87 @@ func randomSerial() (*big.Int, error) {
 	return n, nil
 }
 
-// buildDockerConfigJSON builds a .dockerconfigjson payload for anonymous access
-// to the benchmark ephemeral registry (per docs/guides/oci-templates.md).
-func buildDockerConfigJSON(registryHost string) ([]byte, error) {
-	payload := map[string]any{
-		"auths": map[string]any{
-			registryHost: map[string]any{},
-		},
+func ephemeralRegistryAuthEntry() map[string]any {
+	auth := base64.StdEncoding.EncodeToString([]byte(ephemeralRegistryUsername + ":" + ephemeralRegistryPassword))
+	return map[string]any{
+		"username": ephemeralRegistryUsername,
+		"password": ephemeralRegistryPassword,
+		"auth":     auth,
 	}
-	return json.Marshal(payload)
+}
+
+// buildDockerConfigJSON builds a .dockerconfigjson payload with a non-empty auth
+// entry for the benchmark ephemeral in-cluster registry:2 service so
+// fast-sandbox-controller's SandboxPool RegistryReady check succeeds.
+func buildDockerConfigJSON(registryHost string) ([]byte, error) {
+	return mergeDockerConfigJSON(nil, registryHost)
+}
+
+// mergeDockerConfigJSON merges the ephemeral registry entry into any existing
+// .dockerconfigjson payload while preserving all pre-existing registry credentials
+// (e.g., private ACR credentials) and top-level Docker config fields.
+func mergeDockerConfigJSON(existingRaw []byte, registryHost string) ([]byte, error) {
+	cfg := make(map[string]any)
+	if len(strings.TrimSpace(string(existingRaw))) > 0 {
+		var parsed map[string]any
+		if err := json.Unmarshal(existingRaw, &parsed); err == nil && parsed != nil {
+			cfg = parsed
+		}
+	}
+	auths, ok := cfg["auths"].(map[string]any)
+	if !ok || auths == nil {
+		auths = make(map[string]any)
+	}
+	auths[registryHost] = ephemeralRegistryAuthEntry()
+	cfg["auths"] = auths
+	return json.Marshal(cfg)
+}
+
+// stripRegistryFromDockerConfigJSON removes registryHost from a .dockerconfigjson
+// payload. It reports whether any other registry auth entries remain so env down
+// preserves pre-existing private registry credentials instead of deleting the Secret.
+func stripRegistryFromDockerConfigJSON(existingRaw []byte, registryHost string) ([]byte, bool, error) {
+	if len(strings.TrimSpace(string(existingRaw))) == 0 {
+		return nil, false, nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(existingRaw, &cfg); err != nil || cfg == nil {
+		return nil, false, err
+	}
+	auths, ok := cfg["auths"].(map[string]any)
+	if !ok || len(auths) == 0 {
+		return nil, false, nil
+	}
+	delete(auths, registryHost)
+	if len(auths) == 0 {
+		return nil, false, nil
+	}
+	cfg["auths"] = auths
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, true, err
+	}
+	return out, true, nil
+}
+
+// hasNonEphemeralRegistryAuth reports whether a .dockerconfigjson payload contains
+// at least one registry entry other than the ephemeral in-cluster registryHost.
+func hasNonEphemeralRegistryAuth(raw []byte, ephemeralHost string) bool {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return false
+	}
+	var cfg struct {
+		Auths map[string]any `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return false
+	}
+	for host := range cfg.Auths {
+		if strings.TrimSpace(host) != "" && host != ephemeralHost {
+			return true
+		}
+	}
+	return false
 }
 
 // buildAgentRegistryJSON builds the fast-sandbox-agent-registry registry.json payload.

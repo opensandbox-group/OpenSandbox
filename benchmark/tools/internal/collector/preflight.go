@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	TelemetryStatusOK       = "ok"
-	TelemetryStatusDegraded = "degraded"
+	TelemetryStatusOK          = "ok"
+	TelemetryStatusDegraded    = "degraded"
+	TelemetryStatusUnavailable = "unavailable"
 )
 
 // TelemetryPreflightResult summarizes whether the in-cluster worker has the

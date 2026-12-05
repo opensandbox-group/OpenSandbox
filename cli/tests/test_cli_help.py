@@ -54,6 +54,11 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_lists_snapshot_resource_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "--inherit-snapshot-resources" in result.output
+
     def test_sandbox_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "--help"])
         assert result.exit_code == 0

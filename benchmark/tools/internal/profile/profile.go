@@ -21,9 +21,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/profiles"
 )
@@ -36,10 +38,14 @@ const (
 	PoolModeResourceAware       = "ResourceAware"
 	PoolModeLegacySlot          = "LegacySlot"
 
-	DefaultProfileName      = "fast-sandbox-overlaybd-ref"
-	DefaultRegistryHostPath = "/var/lib/opensandbox-bench/registry"
-	DefaultPoolNetworkCIDR  = "172.16.0.0/20"
+	DefaultProfileName        = "fast-sandbox-overlaybd-ref"
+	DefaultRegistryHostPath   = "/var/lib/opensandbox-bench/registry"
+	DefaultPoolNetworkCIDR    = "172.16.0.0/20"
+	DefaultMaxSandboxesPerPod = 1000
 )
+
+// SupportedRuntimes lists every runtime a BenchmarkProfile may declare; Validate rejects others.
+var SupportedRuntimes = []string{RuntimeFastSandboxOverlayBD}
 
 // BenchmarkProfile defines the full-stack environment, runtime configuration,
 // and workload suite parameters for an opensandbox-bench run.
@@ -60,13 +66,13 @@ type Metadata struct {
 }
 
 type EnvironmentSpec struct {
-	SystemNamespace     string       `yaml:"systemNamespace" json:"systemNamespace"`
-	ResourceNamespace   string       `yaml:"resourceNamespace" json:"resourceNamespace"`
-	BenchNamespace      string       `yaml:"benchNamespace" json:"benchNamespace"`
-	PrepareNodes        bool         `yaml:"prepareNodes" json:"prepareNodes"`
-	Runner              RunnerSpec   `yaml:"runner" json:"runner"`
-	ImageRegistryMirror string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
-	Registry            RegistrySpec `yaml:"registry" json:"registry"`
+	SystemNamespace       string       `yaml:"systemNamespace" json:"systemNamespace"`
+	ResourceNamespace     string       `yaml:"resourceNamespace" json:"resourceNamespace"`
+	BenchNamespace        string       `yaml:"benchNamespace" json:"benchNamespace"`
+	PrepareNodes          bool         `yaml:"prepareNodes" json:"prepareNodes"`
+	Runner                RunnerSpec   `yaml:"runner" json:"runner"`
+	ImageRegistryMirror   string       `yaml:"imageRegistryMirror,omitempty" json:"imageRegistryMirror,omitempty"`
+	Registry              RegistrySpec `yaml:"registry" json:"registry"`
 	Redis                 RedisSpec    `yaml:"redis" json:"redis"`
 	Tracing               TracingSpec  `yaml:"tracing" json:"tracing"`
 	LeakAuditGraceSeconds *int         `yaml:"leakAuditGraceSeconds,omitempty" json:"leakAuditGraceSeconds,omitempty"`
@@ -94,6 +100,8 @@ type TracingSpec struct {
 	InCluster         bool    `yaml:"inCluster" json:"inCluster"`
 	Backend           string  `yaml:"backend" json:"backend"` // jaeger | tempo
 	Endpoint          string  `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	EndpointGRPC      string  `yaml:"endpointGrpc,omitempty" json:"endpointGrpc,omitempty"`
+	EndpointHTTP      string  `yaml:"endpointHttp,omitempty" json:"endpointHttp,omitempty"`
 	Sampler           string  `yaml:"sampler" json:"sampler"`
 	DefaultSamplerArg float64 `yaml:"defaultSamplerArg" json:"defaultSamplerArg"`
 }
@@ -175,6 +183,7 @@ type SuitesSpec struct {
 	DensityRamp         *DensityRampSuiteSpec         `yaml:"densityRamp,omitempty" json:"densityRamp,omitempty"`
 	DataplaneMicrobench *DataplaneMicrobenchSuiteSpec `yaml:"dataplaneMicrobench,omitempty" json:"dataplaneMicrobench,omitempty"`
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
+	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -268,6 +277,21 @@ type NoisyNeighborSuiteSpec struct {
 	TraceSamplerArg       *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
+type RolloutDisruptionSuiteSpec struct {
+	Scenarios               []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+	TargetRPS               float64  `yaml:"targetRps,omitempty" json:"targetRps,omitempty"`
+	BaselineSeconds         int      `yaml:"baselineSeconds,omitempty" json:"baselineSeconds,omitempty"`
+	PostRolloutSeconds      int      `yaml:"postRolloutSeconds,omitempty" json:"postRolloutSeconds,omitempty"`
+	RolloutTimeoutSeconds   int      `yaml:"rolloutTimeoutSeconds,omitempty" json:"rolloutTimeoutSeconds,omitempty"`
+	ColocationHoldSeconds   int      `yaml:"colocationHoldSeconds,omitempty" json:"colocationHoldSeconds,omitempty"`
+	SurvivorCount           int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
+	SurvivorProbeIntervalMs int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
+	PoolName                string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
+	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
+	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
 // Load reads and validates a BenchmarkProfile from a file path.
 // If path is empty, it loads the embedded default reference profile.
 func Load(path string) (*BenchmarkProfile, error) {
@@ -330,7 +354,7 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			pool.Mode = PoolModeResourceAware
 		}
 		if pool.MaxSandboxesPerPod == 0 {
-			pool.MaxSandboxesPerPod = 500
+			pool.MaxSandboxesPerPod = DefaultMaxSandboxesPerPod
 		}
 		if pool.OvercommitRatio.CPU == 0 {
 			pool.OvercommitRatio.CPU = 1
@@ -429,6 +453,39 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 			p.Suites.NoisyNeighbor.ReadinessPollMs = 10
 		}
 	}
+	if p.Suites.RolloutDisruption != nil {
+		rd := p.Suites.RolloutDisruption
+		if len(rd.Scenarios) == 0 {
+			rd.Scenarios = []string{"pool_rollout", "multi_fastlet_colocation", "daemonset_rollout"}
+		}
+		if rd.TargetRPS == 0 {
+			rd.TargetRPS = 2.0
+		}
+		if rd.BaselineSeconds == 0 {
+			rd.BaselineSeconds = 10
+		}
+		if rd.PostRolloutSeconds == 0 {
+			rd.PostRolloutSeconds = 10
+		}
+		if rd.RolloutTimeoutSeconds == 0 {
+			rd.RolloutTimeoutSeconds = 180
+		}
+		if rd.ColocationHoldSeconds == 0 {
+			rd.ColocationHoldSeconds = 10
+		}
+		if rd.SurvivorCount == 0 {
+			rd.SurvivorCount = 4
+		}
+		if rd.SurvivorProbeIntervalMs == 0 {
+			rd.SurvivorProbeIntervalMs = 500
+		}
+		if strings.TrimSpace(rd.DaemonSetName) == "" {
+			rd.DaemonSetName = "firecracker-runtime"
+		}
+		if rd.ReadinessPollMs == 0 {
+			rd.ReadinessPollMs = 10
+		}
+	}
 }
 
 // Validate enforces fail-fast profile invariants from OSEP-0034.
@@ -443,6 +500,9 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 	if strings.TrimSpace(p.Metadata.Name) == "" {
 		errs = append(errs, errors.New("metadata.name must be non-empty"))
+	}
+	if !slices.Contains(SupportedRuntimes, p.Runtime) {
+		errs = append(errs, fmt.Errorf("unsupported runtime %q (supported: %s)", p.Runtime, strings.Join(SupportedRuntimes, ", ")))
 	}
 
 	if p.Environment.Tracing.DefaultSamplerArg < 0 || p.Environment.Tracing.DefaultSamplerArg > 1 {
@@ -580,6 +640,41 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 		}
 	}
+	if p.Suites.RolloutDisruption != nil {
+		rd := p.Suites.RolloutDisruption
+		validateSampler("rolloutDisruption", rd.TraceSamplerArg)
+		if rd.TargetRPS < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.targetRps must be >= 0, got %v", rd.TargetRPS))
+		}
+		if rd.BaselineSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.baselineSeconds must be >= 0, got %d", rd.BaselineSeconds))
+		}
+		if rd.PostRolloutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.postRolloutSeconds must be >= 0, got %d", rd.PostRolloutSeconds))
+		}
+		if rd.RolloutTimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.rolloutTimeoutSeconds must be >= 0, got %d", rd.RolloutTimeoutSeconds))
+		}
+		if rd.ColocationHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.colocationHoldSeconds must be >= 0, got %d", rd.ColocationHoldSeconds))
+		}
+		if rd.SurvivorCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCount must be >= 0, got %d", rd.SurvivorCount))
+		}
+		if rd.SurvivorProbeIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorProbeIntervalMs must be >= 0, got %d", rd.SurvivorProbeIntervalMs))
+		}
+		if rd.ReadinessPollMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.readinessPollMs must be >= 0, got %d", rd.ReadinessPollMs))
+		}
+		for _, sc := range rd.Scenarios {
+			switch sc {
+			case "pool_rollout", "multi_fastlet_colocation", "daemonset_rollout":
+			default:
+				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected pool_rollout, multi_fastlet_colocation, or daemonset_rollout)", sc))
+			}
+		}
+	}
 
 	return errors.Join(errs...)
 }
@@ -623,6 +718,29 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 		if p.Suites.NoisyNeighbor != nil && p.Suites.NoisyNeighbor.TraceSamplerArg != nil {
 			return *p.Suites.NoisyNeighbor.TraceSamplerArg
 		}
+	case "rollout-disruption":
+		if p.Suites.RolloutDisruption != nil && p.Suites.RolloutDisruption.TraceSamplerArg != nil {
+			return *p.Suites.RolloutDisruption.TraceSamplerArg
+		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg
+}
+
+// TemplateDiskMatches reports whether a template's disk resource limit equals
+// wantDiskGiB (comparing parsed Kubernetes quantities so equivalent forms like
+// "20Gi" and "20480Mi" match). When wantDiskGiB <= 0, any disk limit matches.
+func TemplateDiskMatches(diskLimit string, wantDiskGiB int) bool {
+	if wantDiskGiB <= 0 {
+		return true
+	}
+	raw := strings.TrimSpace(diskLimit)
+	if raw == "" {
+		return false
+	}
+	got, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return false
+	}
+	want := resource.MustParse(fmt.Sprintf("%dGi", wantDiskGiB))
+	return got.Cmp(want) == 0
 }

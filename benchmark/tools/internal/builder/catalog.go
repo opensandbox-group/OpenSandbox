@@ -310,15 +310,37 @@ type BuildManifest struct {
 	Registry          string                 `json:"registry"`
 	RepoPrefix        string                 `json:"repo_prefix"`
 	Tag               string                 `json:"tag"`
+	RegistrySecret    string                 `json:"registry_secret,omitempty"`
 	OpenSandboxCommit string                 `json:"opensandbox_commit,omitempty"`
 	FastSandboxCommit string                 `json:"fast_sandbox_commit,omitempty"`
 	Images            []ComponentBuildResult `json:"images"`
+}
+
+// HelmOverrideOptions customizes Helm override values generated for built images.
+type HelmOverrideOptions struct {
+	// ImagePullSecrets lists existing Kubernetes dockerconfigjson secret names
+	// to attach to each emitted subchart's imagePullSecrets field.
+	ImagePullSecrets []string
+	// BaseServerConfigToml, when non-empty, supplies the existing
+	// opensandbox-server.configToml string so built execd/egress images can be
+	// patched in-place without clobbering cluster-specific server settings.
+	// When empty, opensandbox-server.configToml is intentionally omitted so
+	// layering `helm upgrade -f current-values.yaml -f generated-values.yaml`
+	// never overwrites an existing cluster configToml.
+	BaseServerConfigToml string
 }
 
 // BuildHelmOverrides constructs a Helm values map compatible with
 // manifests/charts/opensandbox (matching provisioner.BuildHelmValues keys)
 // so built images can be deployed immediately via `helm upgrade -f ...` or BenchmarkProfile.
 func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBuildResult) map[string]any {
+	return BuildHelmOverridesWithOptions(registry, repoPrefix, tag, results, HelmOverrideOptions{})
+}
+
+// BuildHelmOverridesWithOptions constructs a Helm values map compatible with
+// manifests/charts/opensandbox with optional imagePullSecrets propagation and
+// opt-in in-place patching of opensandbox-server.configToml.
+func BuildHelmOverridesWithOptions(registry, repoPrefix, tag string, results []ComponentBuildResult, opts HelmOverrideOptions) map[string]any {
 	built := make(map[string]ComponentBuildResult, len(results))
 	for _, r := range results {
 		built[r.Component] = r
@@ -332,20 +354,52 @@ func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBui
 		}
 		return FullImageRef(registry, repoPrefix, comp, tag)
 	}
+	pullSecrets := buildHelmImagePullSecrets(opts.ImagePullSecrets)
+	clonePullSecrets := func() []map[string]any {
+		if len(pullSecrets) == 0 {
+			return nil
+		}
+		out := make([]map[string]any, len(pullSecrets))
+		for i, s := range pullSecrets {
+			out[i] = map[string]any{"name": s["name"]}
+		}
+		return out
+	}
 
 	values := make(map[string]any)
-	if _, ok := built["server"]; ok {
-		values["opensandbox-server"] = map[string]any{
-			"server": map[string]any{
+
+	_, hasServer := built["server"]
+	_, hasExecd := built["execd"]
+	_, hasEgress := built["egress"]
+	patchConfigToml := strings.TrimSpace(opts.BaseServerConfigToml) != "" && (hasExecd || hasEgress)
+	if hasServer || patchConfigToml {
+		serverChart := make(map[string]any)
+		if hasServer {
+			serverChart["server"] = map[string]any{
 				"image": map[string]any{
 					"repository": repoOf("server"),
 					"tag":        tag,
 				},
-			},
+			}
 		}
+		if patchConfigToml {
+			execdRef := ""
+			if hasExecd {
+				execdRef = refOf("execd")
+			}
+			egressRef := ""
+			if hasEgress {
+				egressRef = refOf("egress")
+			}
+			serverChart["configToml"] = patchServerConfigToml(opts.BaseServerConfigToml, execdRef, egressRef)
+		}
+		if ps := clonePullSecrets(); len(ps) > 0 {
+			serverChart["imagePullSecrets"] = ps
+		}
+		values["opensandbox-server"] = serverChart
 	}
 	if _, ok := built["controller"]; ok {
-		values["opensandbox-controller"] = map[string]any{
+		ctrlChart := map[string]any{
 			"controller": map[string]any{
 				"image": map[string]any{
 					"repository": repoOf("controller"),
@@ -353,9 +407,13 @@ func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBui
 				},
 			},
 		}
+		if ps := clonePullSecrets(); len(ps) > 0 {
+			ctrlChart["imagePullSecrets"] = ps
+		}
+		values["opensandbox-controller"] = ctrlChart
 	}
 	if _, ok := built["ingress"]; ok {
-		values["ingress-gateway"] = map[string]any{
+		igChart := map[string]any{
 			"enabled": true,
 			"gateway": map[string]any{
 				"image": map[string]any{
@@ -364,6 +422,10 @@ func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBui
 				},
 			},
 		}
+		if ps := clonePullSecrets(); len(ps) > 0 {
+			igChart["imagePullSecrets"] = ps
+		}
+		values["ingress-gateway"] = igChart
 	}
 
 	fsb := make(map[string]any)
@@ -401,12 +463,16 @@ func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBui
 	}
 	if len(fsb) > 0 {
 		fsb["enabled"] = true
+		if ps := clonePullSecrets(); len(ps) > 0 {
+			fsb["imagePullSecrets"] = ps
+		}
 		values["fast-sandbox"] = fsb
 	}
 
-	// BenchmarkProfile-level runtime images (execd, egress, fsb-fastlet) are configured
-	// via server configToml / SandboxTemplate / SandboxPool; expose them under a top-level
-	// helper block for easy copy-paste or automated consumption.
+	// BenchmarkProfile-level runtime images (execd, egress, fsb-fastlet).
+	// execd/egress live in opensandbox-server.configToml (a scalar string in Helm,
+	// so only patched when BaseServerConfigToml is explicitly provided);
+	// fsb-fastlet is configured on SandboxPool.spec.fastletTemplate (not a Helm chart value).
 	profileRefs := make(map[string]any)
 	for _, comp := range []string{"execd", "egress", "fsb-fastlet"} {
 		if _, ok := built[comp]; ok {
@@ -417,4 +483,85 @@ func BuildHelmOverrides(registry, repoPrefix, tag string, results []ComponentBui
 		values["benchmarkProfileImages"] = profileRefs
 	}
 	return values
+}
+
+func buildHelmImagePullSecrets(names []string) []map[string]any {
+	seen := make(map[string]bool, len(names))
+	out := make([]map[string]any, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, map[string]any{"name": name})
+	}
+	return out
+}
+
+// patchServerConfigToml updates [runtime].execd_image and/or [egress].image
+// inside an existing opensandbox-server config.toml string while preserving
+// all other sections, keys, and comments verbatim.
+func patchServerConfigToml(baseToml, execdImage, egressImage string) string {
+	lines := strings.Split(baseToml, "\n")
+	var (
+		section            string
+		replacedExecd      bool
+		replacedEgress     bool
+		runtimeSectionLine = -1
+		egressSectionLine  = -1
+	)
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
+			section = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			if section == "runtime" {
+				runtimeSectionLine = i
+			} else if section == "egress" {
+				egressSectionLine = i
+			}
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		eq := strings.Index(trimmed, "=")
+		if eq < 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eq])
+		indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+		if section == "runtime" && key == "execd_image" && execdImage != "" {
+			lines[i] = fmt.Sprintf("%sexecd_image = %q", indent, execdImage)
+			replacedExecd = true
+		} else if section == "egress" && key == "image" && egressImage != "" {
+			lines[i] = fmt.Sprintf("%simage = %q", indent, egressImage)
+			replacedEgress = true
+		}
+	}
+
+	insertAfter := func(idx int, newLine string) {
+		lines = append(lines[:idx+1], append([]string{newLine}, lines[idx+1:]...)...)
+	}
+
+	if execdImage != "" && !replacedExecd {
+		if runtimeSectionLine >= 0 {
+			insertAfter(runtimeSectionLine, fmt.Sprintf("execd_image = %q", execdImage))
+			if egressSectionLine > runtimeSectionLine {
+				egressSectionLine++
+			}
+		} else {
+			lines = append(lines, "", "[runtime]", fmt.Sprintf("execd_image = %q", execdImage))
+		}
+	}
+	if egressImage != "" && !replacedEgress {
+		if egressSectionLine >= 0 {
+			insertAfter(egressSectionLine, fmt.Sprintf("image = %q", egressImage))
+		} else {
+			lines = append(lines, "", "[egress]", fmt.Sprintf("image = %q", egressImage))
+		}
+	}
+
+	return strings.Join(lines, "\n")
 }
