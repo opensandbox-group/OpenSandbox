@@ -22,8 +22,9 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
+from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
@@ -40,7 +41,14 @@ from opensandbox.internal.readiness import (
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
+    Credential,
+    CredentialBinding,
+    CredentialBindingMetadata,
+    CredentialBindingMutationSet,
+    CredentialMetadata,
+    CredentialMutationSet,
     CredentialProxyConfig,
+    CredentialVaultState,
     IdlePolicy,
     NetworkPolicy,
     NetworkRule,
@@ -70,32 +78,128 @@ from opensandbox.services import (
 
 logger = logging.getLogger(__name__)
 
-_T = TypeVar("_T")
 
+class _LazyEgressService(Egress):
+    """Defers sidecar egress endpoint resolution until the first policy or vault call."""
 
-async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
-    """Await concurrent coroutines, cancelling the rest once one fails.
+    def __init__(
+        self,
+        sandbox_id: str,
+        sandbox_service: Sandboxes,
+        factory: AdapterFactory,
+        *,
+        use_server_proxy: bool,
+    ) -> None:
+        self._sandbox_id = sandbox_id
+        self._sandbox_service = sandbox_service
+        self._factory = factory
+        self._use_server_proxy = use_server_proxy
+        self._service: Egress | None = None
+        self._inflight: asyncio.Task[Egress] | None = None
+        self._waiters = 0
 
-    ``asyncio.gather`` propagates the first exception without cancelling the
-    sibling coroutines, so a permanently failing endpoint lookup (401/403 or a
-    non-retryable 404) would leave the sibling endpoint's retry loop polling
-    until the shared readiness deadline, issuing requests against a sandbox
-    that ``create`` is about to clean up. Cancel and await the remaining
-    tasks on the first failure (including cancellation of this task), then
-    let the original exception propagate. Python 3.10 compatible; no
-    ``asyncio.TaskGroup`` (3.11+).
-    """
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        for task in tasks:
-            if not task.done():
+    async def _init_once(self) -> Egress:
+        try:
+            endpoint = await self._sandbox_service.get_sandbox_endpoint(
+                self._sandbox_id, DEFAULT_EGRESS_PORT, self._use_server_proxy
+            )
+            service = self._factory.create_egress_service(endpoint)
+            self._service = service
+            return service
+        except Exception as e:
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+        finally:
+            self._inflight = None
+
+    async def _resolve(self) -> Egress:
+        if self._service is not None:
+            return self._service
+        task = self._inflight
+        if task is None:
+            task = asyncio.create_task(self._init_once())
+            self._inflight = task
+        self._waiters += 1
+        cancelled = False
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            self._waiters -= 1
+            if cancelled and self._waiters == 0 and not task.done():
                 task.cancel()
-        # return_exceptions suppresses the siblings' CancelledError (and any
-        # concurrent failure) so the original exception is the one re-raised.
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+                task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
+
+    async def create(
+        self,
+        *,
+        credentials: list[Credential | dict[str, object]],
+        bindings: list[CredentialBinding | dict[str, object]],
+    ) -> CredentialVaultState:
+        return await (await self._resolve()).create(
+            credentials=credentials, bindings=bindings
+        )
+
+    async def get(self) -> CredentialVaultState:
+        return await (await self._resolve()).get()
+
+    async def patch(
+        self,
+        *,
+        expected_revision: int | None = None,
+        credentials: CredentialMutationSet | dict[str, object] | None = None,
+        bindings: CredentialBindingMutationSet | dict[str, object] | None = None,
+    ) -> CredentialVaultState:
+        return await (await self._resolve()).patch(
+            expected_revision=expected_revision,
+            credentials=credentials,
+            bindings=bindings,
+        )
+
+    async def delete(self) -> None:
+        await (await self._resolve()).delete()
+
+    async def list_credentials(self) -> list[CredentialMetadata]:
+        return await (await self._resolve()).list_credentials()
+
+    async def get_credential(self, name: str) -> CredentialMetadata:
+        return await (await self._resolve()).get_credential(name)
+
+    async def list_bindings(self) -> list[CredentialBindingMetadata]:
+        return await (await self._resolve()).list_bindings()
+
+    async def get_binding(self, name: str) -> CredentialBindingMetadata:
+        return await (await self._resolve()).get_binding(name)
+
+    async def get_policy(self) -> NetworkPolicy:
+        return await (await self._resolve()).get_policy()
+
+    async def patch_rules(self, rules: list[NetworkRule]) -> None:
+        await (await self._resolve()).patch_rules(rules)
+
+    async def delete_rules(self, targets: list[str]) -> None:
+        await (await self._resolve()).delete_rules(targets)
+
+
+def _build_egress_service(
+    sandbox_id: str,
+    origin: str,
+    sandbox_service: Sandboxes,
+    factory: AdapterFactory,
+    *,
+    use_server_proxy: bool,
+) -> Egress:
+    if origin == SandboxOrigin.TEMPLATE:
+        return factory.create_network_policy_service(sandbox_id)
+    return _LazyEgressService(
+        sandbox_id,
+        sandbox_service,
+        factory,
+        use_server_proxy=use_server_proxy,
+    )
 
 
 class Sandbox:
@@ -727,43 +831,35 @@ class Sandbox:
             sandbox_id = response.id
 
             budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
-            if origin == SandboxOrigin.TEMPLATE:
-                # Template-backed (fsb) sandboxes have no sandbox-side egress
-                # sidecar: policy operations go through the lifecycle control
-                # plane.
-                execd_endpoint = await budget.endpoint(
-                    lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
-                    )
+            execd_endpoint = await budget.endpoint(
+                lambda: sandbox_service.get_sandbox_endpoint(
+                    response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
                 )
-                egress_service = factory.create_network_policy_service(response.id)
-            else:
-                execd_endpoint, egress_endpoint = await _gather_fail_fast(
-                    budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
-                    )),
-                    budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                    )),
+            )
+            # The server is authoritative about the runtime backing: for fsb-
+            # prefixed sandboxes it reports `template` even when the create
+            # used a snapshotId (a restore boots the template's published
+            # artifact set). Template-backed sandboxes route policy through the
+            # lifecycle control plane; sidecar sandboxes resolve port 18080
+            # lazily on the first policy or Credential Vault call.
+            resolved_origin = execd_endpoint.origin or origin
+            if (
+                resolved_origin == SandboxOrigin.TEMPLATE
+                and origin != SandboxOrigin.TEMPLATE
+            ):
+                logger.info(
+                    "server reported origin=template for %s; routing "
+                    "egress policy through the lifecycle control plane",
+                    response.id,
                 )
-                # The server is authoritative about the runtime backing: for
-                # fsb- prefixed sandboxes it reports `template` even when the
-                # create used a snapshotId (a restore boots the template's
-                # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
-                origin = execd_endpoint.origin or origin
-                if origin == SandboxOrigin.TEMPLATE:
-                    logger.info(
-                        "server reported origin=template for %s; routing "
-                        "egress policy through the lifecycle control plane",
-                        response.id,
-                    )
-                    egress_service = factory.create_network_policy_service(
-                        response.id
-                    )
-                else:
-                    egress_service = factory.create_egress_service(egress_endpoint)
+            origin = resolved_origin
+            egress_service = _build_egress_service(
+                response.id,
+                origin,
+                sandbox_service,
+                factory,
+                use_server_proxy=config.use_server_proxy,
+            )
 
             sandbox = cls(
                 sandbox_id=response.id,
@@ -875,16 +971,13 @@ class Sandbox:
                 sandbox_id, DEFAULT_EXECD_PORT, config.use_server_proxy
             ))
             origin = execd_endpoint.origin or SandboxOrigin.UNKNOWN
-            if origin == SandboxOrigin.TEMPLATE:
-                # Template-backed (fsb) sandboxes have no sandbox-side egress
-                # sidecar: policy operations go through the lifecycle control
-                # plane, and the egress sidecar endpoint is never resolved.
-                egress_service = factory.create_network_policy_service(sandbox_id)
-            else:
-                egress_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                    sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                ))
-                egress_service = factory.create_egress_service(egress_endpoint)
+            egress_service = _build_egress_service(
+                sandbox_id,
+                origin,
+                sandbox_service,
+                factory,
+                use_server_proxy=config.use_server_proxy,
+            )
 
             sandbox = cls(
                 sandbox_id=sandbox_id,
@@ -963,16 +1056,13 @@ class Sandbox:
                 sandbox_id, DEFAULT_EXECD_PORT, config.use_server_proxy
             ))
             origin = execd_endpoint.origin or SandboxOrigin.UNKNOWN
-            if origin == SandboxOrigin.TEMPLATE:
-                # Template-backed (fsb) sandboxes have no sandbox-side egress
-                # sidecar: policy operations go through the lifecycle control
-                # plane, and the egress sidecar endpoint is never resolved.
-                egress_service = factory.create_network_policy_service(sandbox_id)
-            else:
-                egress_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
-                    sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                ))
-                egress_service = factory.create_egress_service(egress_endpoint)
+            egress_service = _build_egress_service(
+                sandbox_id,
+                origin,
+                sandbox_service,
+                factory,
+                use_server_proxy=config.use_server_proxy,
+            )
 
             sandbox = cls(
                 sandbox_id=sandbox_id,

@@ -115,5 +115,5 @@ test("Sandbox.create ignores the polling interval when the health check is skipp
     healthCheckPollingInterval: -1,
   });
 
-  assert.deepEqual(calls, ["createSandbox", "getSandboxEndpoint", "getSandboxEndpoint"]);
+  assert.deepEqual(calls, ["createSandbox", "getSandboxEndpoint"]);
 });

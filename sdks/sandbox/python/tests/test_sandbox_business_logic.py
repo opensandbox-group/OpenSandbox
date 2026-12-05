@@ -319,7 +319,7 @@ async def test_get_diagnostics_uses_injected_diagnostics_service() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_resolves_egress_endpoint_and_builds_service(
+async def test_create_defers_egress_endpoint_until_first_policy_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     egress_service = _EgressServiceStub()
@@ -377,7 +377,7 @@ async def test_create_resolves_egress_endpoint_and_builds_service(
     async def _healthy(_sbx: Sandbox) -> bool:
         return True
 
-    await Sandbox.create(
+    sbx = await Sandbox.create(
         "python:3.11",
         connection_config=ConnectionConfig(use_server_proxy=False),
         health_check=_healthy,
@@ -385,66 +385,43 @@ async def test_create_resolves_egress_endpoint_and_builds_service(
 
     assert sandbox_service.endpoint_calls == [
         ("sbx-created", DEFAULT_EXECD_PORT, False),
+    ]
+    assert factory_calls == []
+
+    policy = await sbx.get_egress_policy()
+    assert policy.default_action == "deny"
+    await sbx.patch_egress_rules([NetworkRule(action="allow", target="pypi.org")])
+
+    assert sandbox_service.endpoint_calls == [
+        ("sbx-created", DEFAULT_EXECD_PORT, False),
         ("sbx-created", DEFAULT_EGRESS_PORT, False),
     ]
-    assert len(factory_calls) == 1
     assert factory_calls == [
         SandboxEndpoint(
             endpoint=f"sbx.internal:{DEFAULT_EGRESS_PORT}",
             headers={"X-Port": str(DEFAULT_EGRESS_PORT)},
         )
     ]
-
-
-class _GatedEndpointServiceStub:
-    """get_sandbox_endpoint that blocks the execd request until released.
-
-    Detects serial endpoint resolution: when the two endpoint requests are
-    awaited sequentially, the egress request cannot start while the execd
-    request is still blocked.
-    """
-
-    def __init__(self) -> None:
-        self.execd_entered = asyncio.Event()
-        self.egress_entered = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def get_sandbox_endpoint(
-        self, _sandbox_id, port: int, _use_server_proxy: bool = False
-    ) -> SandboxEndpoint:
-        if port == DEFAULT_EXECD_PORT:
-            self.execd_entered.set()
-            await self.release.wait()
-        else:
-            self.egress_entered.set()
-        return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
-
-
-async def _assert_parallel_endpoint_resolution(
-    gate: _GatedEndpointServiceStub, op
-) -> None:
-    task = asyncio.create_task(op())
-    await asyncio.wait_for(gate.execd_entered.wait(), timeout=1)
-    try:
-        # Fails if the egress endpoint is requested only after the execd
-        # endpoint request has completed.
-        await asyncio.wait_for(gate.egress_entered.wait(), timeout=1)
-    finally:
-        gate.release.set()
-        await task
+    await sbx.close()
 
 
 @pytest.mark.parametrize("flow", ["create", "connect", "resume"])
 @pytest.mark.asyncio
-async def test_sandbox_endpoint_resolution_order(
+async def test_lazy_egress_singleflight_and_retry_after_failure(
     monkeypatch: pytest.MonkeyPatch, flow: str
 ) -> None:
-    gate = _GatedEndpointServiceStub()
+    egress_service = _EgressServiceStub()
+    egress_attempts = 0
+    egress_entered = asyncio.Event()
+    egress_release = asyncio.Event()
 
     class _CreateResponse:
         id = "sbx-1"
 
     class _SandboxServiceStub:
+        def __init__(self) -> None:
+            self.endpoint_ports: list[int] = []
+
         async def create_sandbox(self, *_args, **_kwargs):
             return _CreateResponse()
 
@@ -455,9 +432,17 @@ async def test_sandbox_endpoint_resolution_order(
             return None
 
         async def get_sandbox_endpoint(
-            self, sandbox_id, port: int, use_server_proxy: bool = False
+            self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ) -> SandboxEndpoint:
-            return await gate.get_sandbox_endpoint(sandbox_id, port, use_server_proxy)
+            nonlocal egress_attempts
+            self.endpoint_ports.append(port)
+            if port == DEFAULT_EGRESS_PORT:
+                egress_attempts += 1
+                if egress_attempts == 1:
+                    raise RuntimeError("transient sidecar lookup failure")
+                egress_entered.set()
+                await egress_release.wait()
+            return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
 
     class _FactoryStub:
         def __init__(self, _connection_config: ConnectionConfig) -> None:
@@ -479,7 +464,7 @@ async def test_sandbox_endpoint_resolution_order(
             return _Noop()
 
         def create_egress_service(self, _endpoint: SandboxEndpoint):
-            return _EgressServiceStub()
+            return egress_service
 
         def create_diagnostics_service(self):
             return _DiagnosticsServiceStub()
@@ -490,45 +475,57 @@ async def test_sandbox_endpoint_resolution_order(
     sandbox_service = _SandboxServiceStub()
     monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", _FactoryStub)
 
-    async def _op() -> Sandbox:
-        if flow == "create":
-            return await Sandbox.create(
-                "python:3.11",
-                skip_health_check=True,
-                connection_config=ConnectionConfig(),
-            )
-        if flow == "connect":
-            return await Sandbox.connect(
-                "sbx-1",
-                skip_health_check=True,
-                connection_config=ConnectionConfig(),
-            )
-        return await Sandbox.resume(
+    if flow == "create":
+        sandbox = await Sandbox.create(
+            "python:3.11",
+            skip_health_check=True,
+            connection_config=ConnectionConfig(),
+        )
+    elif flow == "connect":
+        sandbox = await Sandbox.connect(
+            "sbx-1",
+            skip_health_check=True,
+            connection_config=ConnectionConfig(),
+        )
+    else:
+        sandbox = await Sandbox.resume(
             "sbx-1",
             skip_health_check=True,
             connection_config=ConnectionConfig(),
         )
 
-    if flow == "create":
-        await _assert_parallel_endpoint_resolution(gate, _op)
-    else:
-        task = asyncio.create_task(_op())
-        await asyncio.wait_for(gate.execd_entered.wait(), timeout=1)
-        try:
-            assert not gate.egress_entered.is_set()
-        finally:
-            gate.release.set()
-        sandbox = await asyncio.wait_for(task, timeout=1)
-        assert gate.egress_entered.is_set()
-        await sandbox.close()
+    assert sandbox_service.endpoint_ports == [DEFAULT_EXECD_PORT]
 
+    # First policy lookup fails and must not poison subsequent calls.
+    with pytest.raises(SandboxInternalException):
+        await sandbox.get_egress_policy()
+    assert egress_attempts == 1
+
+    # Concurrent callers coalesce onto a single in-flight lookup; cancelling one
+    # waiter does not cancel its siblings.
+    cancelled_waiter = asyncio.create_task(sandbox.get_egress_policy())
+    siblings = [asyncio.create_task(sandbox.get_egress_policy()) for _ in range(10)]
+    await asyncio.wait_for(egress_entered.wait(), timeout=1)
+    cancelled_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_waiter
+
+    egress_release.set()
+    policies = await asyncio.gather(*siblings)
+    assert len(policies) == 10
+    assert egress_attempts == 2
+    assert sandbox_service.endpoint_ports == [
+        DEFAULT_EXECD_PORT,
+        DEFAULT_EGRESS_PORT,
+        DEFAULT_EGRESS_PORT,
+    ]
+    await sandbox.close()
 
 
 @pytest.mark.parametrize("flow", ["create", "connect", "resume"])
-@pytest.mark.parametrize("failing_port", [DEFAULT_EXECD_PORT, DEFAULT_EGRESS_PORT])
 @pytest.mark.asyncio
-async def test_sandbox_errors_when_either_endpoint_resolution_fails(
-    monkeypatch: pytest.MonkeyPatch, flow: str, failing_port: int
+async def test_sandbox_errors_when_execd_endpoint_resolution_fails(
+    monkeypatch: pytest.MonkeyPatch, flow: str
 ) -> None:
     class _CreateResponse:
         id = "sbx-1"
@@ -546,7 +543,7 @@ async def test_sandbox_errors_when_either_endpoint_resolution_fails(
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ) -> SandboxEndpoint:
-            if port == failing_port:
+            if port == DEFAULT_EXECD_PORT:
                 raise RuntimeError(f"endpoint resolution failed for port {port}")
             return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
 
@@ -1180,6 +1177,9 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
         id = "fsb-restored"
 
     class _SandboxServiceCreateStub:
+        def __init__(self) -> None:
+            self.endpoint_ports: list[int] = []
+
         async def create_sandbox(self, **kwargs):
             assert kwargs["snapshot_id"] == "snap-1"
             return _CreateResponse()
@@ -1187,6 +1187,7 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            self.endpoint_ports.append(port)
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}", origin=SandboxOrigin.TEMPLATE
             )
@@ -1235,4 +1236,126 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
     )
 
     assert sandbox.origin == SandboxOrigin.TEMPLATE
+    assert factory.service.endpoint_ports == [DEFAULT_EXECD_PORT]
     assert factory.policy_service_ids == ["fsb-restored"]
+
+
+@pytest.mark.asyncio
+async def test_lazy_egress_sole_waiter_cancellation_and_vault_delegation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    allow_lookup = False
+    vault_calls: list[str] = []
+
+    class _VaultEgressStub(_EgressServiceStub):
+        async def delete_rules(self, targets: list[str]) -> None:
+            vault_calls.append(f"delete_rules:{','.join(targets)}")
+
+        async def create(self, *, credentials, bindings):
+            del credentials, bindings
+            vault_calls.append("create")
+            return _Noop()
+
+        async def get(self):
+            vault_calls.append("get")
+            return _Noop()
+
+        async def patch(self, *, expected_revision=None, credentials=None, bindings=None):
+            del expected_revision, credentials, bindings
+            vault_calls.append("patch")
+            return _Noop()
+
+        async def delete(self) -> None:
+            vault_calls.append("delete")
+
+        async def list_credentials(self):
+            vault_calls.append("list_credentials")
+            return []
+
+        async def get_credential(self, name: str):
+            vault_calls.append(f"get_credential:{name}")
+            return _Noop()
+
+        async def list_bindings(self):
+            vault_calls.append("list_bindings")
+            return []
+
+        async def get_binding(self, name: str):
+            vault_calls.append(f"get_binding:{name}")
+            return _Noop()
+
+    class _SandboxServiceStub:
+        async def get_sandbox_endpoint(
+            self, _sandbox_id, port: int, _use_server_proxy: bool = False
+        ) -> SandboxEndpoint:
+            if port == DEFAULT_EGRESS_PORT and not allow_lookup:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
+
+    class _FactoryStub:
+        def __init__(self, _connection_config: ConnectionConfig) -> None:
+            pass
+
+        def create_sandbox_service(self):
+            return _SandboxServiceStub()
+
+        def create_filesystem_service(self, _endpoint):
+            return _Noop()
+
+        def create_command_service(self, _endpoint):
+            return _Noop()
+
+        def create_health_service(self, _endpoint):
+            return _Noop()
+
+        def create_metrics_service(self, _endpoint):
+            return _Noop()
+
+        def create_egress_service(self, _endpoint):
+            return _VaultEgressStub()
+
+        def create_diagnostics_service(self):
+            return _DiagnosticsServiceStub()
+
+        def create_isolated_session_service(self, endpoint: SandboxEndpoint):
+            return _Noop()
+
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", _FactoryStub)
+    sbx = await Sandbox.connect("sbx-vault", skip_health_check=True)
+
+    sole_waiter = asyncio.create_task(sbx.get_egress_policy())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    sole_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sole_waiter
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+
+    allow_lookup = True
+    await sbx.delete_egress_rules(["pypi.org"])
+    await sbx.credential_vault.create(credentials=[], bindings=[])
+    await sbx.credential_vault.get()
+    await sbx.credential_vault.patch(expected_revision=1)
+    await sbx.credential_vault.list_credentials()
+    await sbx.credential_vault.get_credential("c1")
+    await sbx.credential_vault.list_bindings()
+    await sbx.credential_vault.get_binding("b1")
+    await sbx.credential_vault.delete()
+    assert vault_calls == [
+        "delete_rules:pypi.org",
+        "create",
+        "get",
+        "patch",
+        "list_credentials",
+        "get_credential:c1",
+        "list_bindings",
+        "get_binding:b1",
+        "delete",
+    ]
+    await sbx.close()
