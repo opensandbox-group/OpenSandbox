@@ -104,6 +104,15 @@ type SuiteResult struct {
 	Extra              map[string]any            `json:"extra,omitempty"`
 }
 
+// DensityRampMemoryDeltas is embedded in each density-ramp step. Nil coverage
+// denotes a legacy report, and nil deltas distinguish missing data from zero.
+type DensityRampMemoryDeltas struct {
+	MemoryDeltaCoveredSandboxes *int     `json:"memory_delta_covered_sandboxes,omitempty"`
+	DeltaMemAvailableMiBPerSbx  *float64 `json:"delta_mem_available_mib_per_sbx,omitempty"`
+	DeltaSlabMiBPerSbx          *float64 `json:"delta_slab_mib_per_sbx,omitempty"`
+	DeltaSUnreclaimMiBPerSbx    *float64 `json:"delta_sunreclaim_mib_per_sbx,omitempty"`
+}
+
 // LatencyDist uses nearest-rank percentiles matching OSEP-0034 §4.
 type LatencyDist struct {
 	Count  int     `json:"count"`
