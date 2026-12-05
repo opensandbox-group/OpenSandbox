@@ -1,0 +1,146 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fastsandboxnft
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/subject"
+	"github.com/stretchr/testify/require"
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+func TestSubjectQuarantineHooksDropByAddress(t *testing.T) {
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true})
+	require.NoError(t, a.ApplyReset(context.Background()))
+	for _, chain := range []string{"quarantine_in", "quarantine_fwd", "quarantine_out"} {
+		prefix := "add rule inet " + TableName + " " + chain + " "
+		var rules []string
+		for _, line := range strings.Split(r.last(), "\n") {
+			if rule, ok := strings.CutPrefix(line, prefix); ok {
+				rules = append(rules, rule)
+			}
+		}
+		require.ElementsMatch(t, []string{
+			`ip saddr @quarantined_v4 counter drop comment "subject quarantine"`,
+			`ip daddr @quarantined_v4 counter drop comment "subject quarantine"`,
+			`ip6 saddr @quarantined_v6 counter drop comment "subject quarantine"`,
+			`ip6 daddr @quarantined_v6 counter drop comment "subject quarantine"`,
+		}, rules)
+	}
+}
+
+func TestSubjectQuarantineRebindRequiresConsistentStatus(t *testing.T) {
+	ctx := context.Background()
+	r := &fakeRunner{}
+	s := subject.FromSandboxUID("a")
+	att := testSlot("a", "10.0.0.5")
+	persisted := true
+	a := NewApplier(r.Run, Options{
+		SubjectQuarantine: true,
+		QuarantineStatus:  func(subject.Subject) (bool, error) { return persisted, nil },
+	})
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, att))
+	persisted = false
+	writes := r.count()
+	for _, next := range []string{"10.0.0.5", "10.0.0.9"} {
+		require.Error(t, a.ApplyDenyFirst(ctx, s, testSlot("a", next)))
+		require.Equal(t, writes, r.count())
+		require.Equal(t, att.IP, a.quarantined[s])
+		require.Equal(t, att.IP, a.subjects[s].att.IP)
+	}
+	persisted = true
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, att))
+	require.NoError(t, a.Remove(ctx, s))
+	require.Contains(t, r.last(), "delete element inet "+TableName+" quarantined_v4 { 10.0.0.5 }")
+}
+
+func TestSubjectQuarantineLifecycle(t *testing.T) {
+	for _, mitm := range []int{0, 18000} {
+		for _, ip := range []string{"10.0.0.5", "fd00::5"} {
+			t.Run(fmt.Sprintf("mitm=%d/%s", mitm, ip), func(t *testing.T) {
+				ctx := context.Background()
+				r := &fakeRunner{}
+				s := subject.FromSandboxUID("a")
+				other := subject.FromSandboxUID("b")
+				persisted := map[subject.Subject]bool{}
+				a := NewApplier(r.Run, Options{SubjectQuarantine: true, MitmRedirectPort: mitm, QuarantineStatus: func(s subject.Subject) (bool, error) { return persisted[s], nil }})
+				require.NoError(t, a.ApplyReset(ctx))
+				for _, hook := range []string{"input", "forward", "output"} {
+					require.Contains(t, r.last(), "hook "+hook+" priority -150")
+				}
+				require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("a", ip)))
+				require.NoError(t, a.ApplyDenyFirst(ctx, other, testSlot("b", "10.0.0.6")))
+				require.NoError(t, a.ApplyPolicy(ctx, s, &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}))
+				persisted[s] = true
+				r.fail = func(string) error { return errors.New("rejected") }
+				require.Error(t, a.Quarantine(ctx, s))
+				require.Empty(t, a.quarantined)
+				r.fail = nil
+				require.NoError(t, a.Quarantine(ctx, s))
+				require.Contains(t, r.last(), "add element inet "+TableName+" "+quarantineSet(netip.MustParseAddr(ip))+" { "+ip+" }")
+				require.Contains(t, r.last(), "flush set inet "+TableName+" "+dynSetName(s, "v4"))
+				require.NotContains(t, r.last(), string(other))
+				require.ErrorIs(t, a.AddResolvedIPs(ctx, s, "example.com", []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1")}}), ErrLeaseRejected)
+				require.NoError(t, a.Quarantine(ctx, s)) // retry: add element is idempotent
+				require.NoError(t, a.ApplyAlwaysRulesReload(ctx, nil, map[subject.Subject]*policy.NetworkPolicy{s: &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}}))
+				require.Contains(t, r.last(), "{ "+ip+" }")
+				require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("a", "10.0.0.9")))
+				require.Contains(t, r.last(), "delete element inet "+TableName+" "+quarantineSet(netip.MustParseAddr(ip))+" { "+ip+" }")
+				require.Equal(t, netip.MustParseAddr("10.0.0.9"), a.quarantined[s])
+				require.NoError(t, a.Remove(ctx, s))
+				require.NotContains(t, a.quarantined, s)
+				require.Contains(t, r.last(), "delete element inet "+TableName+" quarantined_v4 { 10.0.0.9 }")
+				require.Contains(t, a.subjects, other)
+			})
+		}
+	}
+}
+func TestSubjectQuarantineRestoredBeforeBinding(t *testing.T) {
+	s := subject.FromSandboxUID("old")
+	ip := netip.MustParseAddr("10.0.0.5")
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true, Quarantined: map[subject.Subject]netip.Addr{s: ip}})
+	require.NoError(t, a.ApplyReset(context.Background()))
+	require.Contains(t, r.last(), "quarantined_v4 { 10.0.0.5 }")
+	require.NoError(t, a.Remove(context.Background(), s))
+	require.Empty(t, a.quarantined)
+	require.Contains(t, r.last(), "delete element inet "+TableName+" quarantined_v4 { 10.0.0.5 }")
+}
+func TestSubjectQuarantineOff(t *testing.T) {
+	r := &fakeRunner{}
+	a := NewApplier(r.Run)
+	require.NoError(t, a.ApplyReset(context.Background()))
+	require.NotContains(t, r.last(), "quarantin")
+	require.Error(t, a.Quarantine(context.Background(), "s-a"))
+}
+
+func TestSubjectQuarantineSampleInstrumentation(t *testing.T) {
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true, MitmRedirectPort: 18000})
+	require.NoError(t, a.ApplyReset(context.Background()))
+	cfg := droptelemetry.Config{Mode: droptelemetry.Sample, Rate: "20/second", Burst: 40, Group: 3085}
+	rendered, err := droptelemetry.Instrument(r.last(), TableName, cfg, dropReasons(r.last()))
+	require.NoError(t, err)
+	require.Contains(t, rendered, `counter drop comment "subject quarantine"`)
+	require.NotContains(t, rendered, `prefix "osb:quarantin`)
+}

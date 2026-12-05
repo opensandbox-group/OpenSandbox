@@ -55,6 +55,12 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 		}
 		if p, ok := ParsePacket(*a.Payload); ok {
 			p.Reason = reason
+			if a.Hook != nil {
+				p.Hook, p.HookKnown = *a.Hook, true
+			}
+			if a.Timestamp != nil {
+				p.SampledAt = *a.Timestamp
+			}
 			onPacket(p)
 		}
 		return 0
