@@ -860,8 +860,12 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Resume a paused sandbox
-         * @description Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+         * Resume a sandbox
+         * @description Resume execution of a paused sandbox. An explicit retry is also accepted
+         *     for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+         *     is True and no terminal Pod failure was recorded. Other Failed sandboxes
+         *     return 409 Conflict.
+         *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
          */
         post: {
             parameters: {
@@ -878,7 +882,8 @@ export interface paths {
                 /**
                  * @description Resume operation accepted.
                  *
-                 *     Sandbox will transition from Paused → Resuming → Running.
+                 *     A successful resume transitions from Paused through Resuming to Running.
+                 *     An eligible retry starts from Failed and follows the same path through Resuming.
                  *     Poll GET /sandboxes/{sandboxId} to track progress.
                  */
                 202: {
@@ -1355,6 +1360,7 @@ export interface components {
          *     - Running → Pausing (when pause is requested)
          *     - Pausing → Paused (pause operation completes)
          *     - Paused → Resuming (when resume is requested)
+         *     - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
          *     - Resuming → Running (when resume operation completes)
          *     - Running/Paused → Stopping (when kill is requested or TTL expires)
          *     - Stopping → Terminated (kill/timeout operation completes)
