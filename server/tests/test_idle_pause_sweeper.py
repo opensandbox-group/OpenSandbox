@@ -789,3 +789,279 @@ async def test_stop_leaves_injected_prober_open():
 
     assert len(executor.calls) == 1
     assert prober.closed is False  # injected probers stay their caller's
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [16, 4])
+async def test_simulation_multi_tenant_slow_probe_fairness_and_bounded_concurrency(
+    concurrency: int,
+):
+    """
+    Deterministic multi-tenant simulation:
+    - Tenant A has 32 candidates whose ``activeProbe`` blocks on an ``asyncio.Event``.
+    - Tenant B has 8 ready-to-pause ``activeProbe`` candidates.
+    - Even when ``concurrency`` is smaller than Tenant A's backlog (e.g., 4 vs 32),
+      Tenant B's 8 candidates are probed and paused promptly WITHOUT waiting for
+      Tenant A's slow probes to unblock, and peak concurrent in-flight probes never
+      exceeds ``concurrency``.
+    """
+    import asyncio
+
+    probe_spec = ActivityProbe(port=8080, path="/active", timeout_seconds=2)
+    policy = _policy(active_probe=probe_spec)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    tenant_a_candidates = [
+        SandboxCandidate(
+            sandbox_id=f"fsb_a_{i}",
+            namespace="tenant-a",
+            uid=f"uid-a-{i}",
+            generation=1,
+            state="Running",
+            expires_at=expires_at,
+            policy=policy,
+        )
+        for i in range(32)
+    ]
+    tenant_b_candidates = [
+        SandboxCandidate(
+            sandbox_id=f"fsb_b_{i}",
+            namespace="tenant-b",
+            uid=f"uid-b-{i}",
+            generation=1,
+            state="Running",
+            expires_at=expires_at,
+            policy=policy,
+        )
+        for i in range(8)
+    ]
+
+    class _MultiTenantInventory:
+        def snapshot(self, namespace: str) -> list[SandboxCandidate]:
+            if namespace == "tenant-a":
+                return list(tenant_a_candidates)
+            if namespace == "tenant-b":
+                return list(tenant_b_candidates)
+            return []
+
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    for c in tenant_a_candidates + tenant_b_candidates:
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 30) * 1000)
+
+    release_tenant_a = asyncio.Event()
+    tenant_b_all_paused = asyncio.Event()
+
+    class _GatedExecutor(FakeExecutor):
+        def pause(self, candidate: SandboxCandidate) -> PauseOutcome:
+            res = super().pause(candidate)
+            if sum(1 for c in self.calls if c.namespace == "tenant-b") == 8:
+                tenant_b_all_paused.set()
+            return res
+
+    class _MultiTenantProber:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.peak_in_flight = 0
+
+        async def probe(self, candidate: SandboxCandidate):
+            from opensandbox_server.integrations.idle_pause.probe import ProbeVerdict
+
+            self.in_flight += 1
+            self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+            try:
+                if candidate.namespace == "tenant-a":
+                    await release_tenant_a.wait()
+                else:
+                    await asyncio.sleep(0)
+                return ProbeVerdict(PROBE_OUTCOME_NOT_ACTIVE)
+            finally:
+                self.in_flight -= 1
+
+        async def aclose(self) -> None:
+            pass
+
+    executor = _GatedExecutor()
+    prober = _MultiTenantProber()
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["tenant-a", "tenant-b"],
+        inventory=_MultiTenantInventory(),
+        activity=registry,
+        locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=executor,  # type: ignore[arg-type]
+        sweep_interval_seconds=15,
+        clock=lambda: NOW_MS,
+        prober=prober,  # type: ignore[arg-type]
+        max_concurrency=concurrency,
+    )
+
+    sweep_task = asyncio.create_task(sweeper.sweep_once())
+    try:
+        # All 8 of Tenant B's candidates finish BEFORE Tenant A's slow probes unblock!
+        await asyncio.wait_for(tenant_b_all_paused.wait(), timeout=2.0)
+        assert [c.namespace for c in executor.calls] == ["tenant-b"] * 8
+        assert prober.peak_in_flight <= concurrency
+
+        # Now unblock Tenant A -> remaining 32 candidates complete cleanly
+        release_tenant_a.set()
+        stats = await asyncio.wait_for(sweep_task, timeout=2.0)
+    finally:
+        release_tenant_a.set()
+        if not sweep_task.done():
+            sweep_task.cancel()
+        await sweeper.stop()
+
+    assert stats.paused == 40
+    assert len(executor.calls) == 40
+    assert prober.peak_in_flight <= concurrency
+
+
+@pytest.mark.asyncio
+async def test_chunked_mget_partial_failure_skips_affected_namespace_fail_safe():
+    """
+    If any MGET chunk in a large namespace fails (e.g., 2nd chunk of 1,200 candidates),
+    the sweeper skips pausing ALL candidates in that namespace (fail-safe: never pauses
+    on partial Redis state) while healthy namespaces still proceed.
+    """
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    policy = _policy()
+
+    ns_large = [
+        SandboxCandidate(
+            sandbox_id=f"fsb_large_{i}",
+            namespace="ns-large",
+            uid=f"uid-l-{i}",
+            generation=1,
+            state="Running",
+            expires_at=expires_at,
+            policy=policy,
+        )
+        for i in range(1200)
+    ]
+    ns_healthy = [
+        SandboxCandidate(
+            sandbox_id=f"fsb_ok_{i}",
+            namespace="ns-ok",
+            uid=f"uid-ok-{i}",
+            generation=1,
+            state="Running",
+            expires_at=expires_at,
+            policy=policy,
+        )
+        for i in range(3)
+    ]
+
+    class _TwoNsInventory:
+        def snapshot(self, namespace: str) -> list[SandboxCandidate]:
+            if namespace == "ns-large":
+                return list(ns_large)
+            return list(ns_healthy)
+
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    for c in ns_large + ns_healthy:
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+
+    # Fail on the 2nd MGET call (middle of ns-large's 3 chunks); 3rd MGET (ns-ok) succeeds!
+    redis.fail_on_mget_call = 2
+    executor = FakeExecutor()
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["ns-large", "ns-ok"],
+        inventory=_TwoNsInventory(),
+        activity=registry,
+        locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=executor,  # type: ignore[arg-type]
+        sweep_interval_seconds=15,
+        clock=lambda: NOW_MS,
+    )
+
+    stats = await sweeper.sweep_once()
+
+    assert [len(b) for b in redis.mget_batches] == [1000, 1000, 6]
+    # Zero pauses in ns-large despite chunk 1 succeeding; all 3 in ns-ok paused!
+    assert {c.namespace for c in executor.calls} == {"ns-ok"}
+    assert stats.paused == 3
+
+
+def test_sweeper_rejects_invalid_max_concurrency():
+    redis = FakeAsyncRedis()
+    with pytest.raises(ValueError, match="max_concurrency"):
+        IdlePauseSweeper(
+            namespace_resolver=lambda: ["ns"],
+            inventory=FakeInventory([]),
+            activity=ActivityRegistry(redis, activity_ttl_seconds=1800),  # type: ignore[arg-type]
+            locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+            executor=FakeExecutor(),  # type: ignore[arg-type]
+            max_concurrency=0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_worker_fault_isolation_and_cancellation_cleanup():
+    import asyncio
+
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    c_boom = _candidate("fsb_boom", policy=_policy())
+    c_ok = _candidate("fsb_ok", policy=_policy())
+    for c in (c_boom, c_ok):
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+
+    class _ExplodingExecutor(FakeExecutor):
+        def pause(self, candidate: SandboxCandidate) -> PauseOutcome:
+            if candidate.sandbox_id == "fsb_boom":
+                raise RuntimeError("unexpected bug")
+            return super().pause(candidate)
+
+    executor = _ExplodingExecutor()
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["ns"],
+        inventory=FakeInventory([c_boom, c_ok]),
+        activity=registry,
+        locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=executor,  # type: ignore[arg-type]
+        clock=lambda: NOW_MS,
+        max_concurrency=2,
+    )
+    stats = await sweeper.sweep_once()
+    assert stats.failed == 1
+    assert stats.paused == 1
+
+    # Cancellation while multiple workers are in-flight cleans up all child tasks
+    probe_spec = ActivityProbe(port=8080, path="/active", timeout_seconds=2)
+    blocked_candidates = [
+        _candidate(f"fsb_cancel_{i}", policy=_policy(active_probe=probe_spec))
+        for i in range(4)
+    ]
+    for c in blocked_candidates:
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    class _BlockingProber:
+        def __init__(self) -> None:
+            self.active_tasks = 0
+
+        async def probe(self, candidate: SandboxCandidate):
+            self.active_tasks += 1
+            if self.active_tasks >= 2:
+                started.set()
+            try:
+                await never.wait()
+            finally:
+                self.active_tasks -= 1
+
+        async def aclose(self) -> None:
+            pass
+
+    blocking_prober = _BlockingProber()
+    cancel_sweeper = _sweeper(
+        blocked_candidates, redis, FakeExecutor(), prober=blocking_prober
+    )
+    task = asyncio.create_task(cancel_sweeper.sweep_once())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert blocking_prober.active_tasks == 0
