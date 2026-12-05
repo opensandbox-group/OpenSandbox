@@ -106,6 +106,13 @@ type stubNft struct {
 
 func (s *stubNft) Quiesce() { s.quiesces++ }
 
+func (s *stubNft) VerifyDeny(context.Context) error {
+	if s.applied == nil || s.applied.DefaultAction != policy.ActionDeny || len(s.applied.Egress) != 0 {
+		return errors.New("stub nft policy is not deny-all")
+	}
+	return nil
+}
+
 func (s *stubNft) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) error {
 	s.calls++
 	s.applied = p

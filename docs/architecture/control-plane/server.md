@@ -43,6 +43,8 @@ For Docker sandboxes, the creation response's `createdAt` is preserved in the `o
 
 For Kubernetes BatchSandbox workloads, `DELETE /sandboxes/{id}` returns `204` and SDK `kill()` returns when deletion is accepted. Poll `GET /sandboxes/{id}`: it reports `Stopping` while cleanup finishes, then returns `404`. Under normal managed deletion, non-pooled sandboxes and pools using the default `Delete` strategy wait for pods to disappear; pool `Noop` preserves processes, so its `404` does not confirm runtime termination.
 
+For Docker sandboxes with egress, both explicit DELETE and TTL expiration call the sidecar's private teardown route before stopping the workload. The sidecar fences subsequent Vault and policy writes, revokes the Vault, and applies default deny; established-flow drops are attempted when supported. The server records incomplete steps and continues the existing cleanup, while the public DELETE response remains 204. See [OSEP-0036](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0036-docker-sandbox-teardown-revocation.md) for the ordering and upgrade boundary.
+
 ### Endpoint resolution is part of the contract
 
 Clients never guess how to reach a sandbox service. `GET /sandboxes/{id}/endpoints/{port}` returns a reachable address in one of two forms, chosen by runtime and deployment topology: a direct address (Docker host mapping or pod IP) or an ingress gateway route.

@@ -116,6 +116,7 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
                 /**
@@ -196,6 +197,7 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
                 /**
@@ -303,6 +305,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         options?: never;
@@ -784,7 +787,10 @@ export interface components {
                 "text/plain": string;
             };
         };
-        /** @description The request conflicts with the current Credential Vault revision. */
+        /**
+         * @description The request conflicts with the current Credential Vault revision, or
+         *     sandbox teardown has begun and further policy/Vault mutations are fenced.
+         */
         Conflict: {
             headers: {
                 [name: string]: unknown;

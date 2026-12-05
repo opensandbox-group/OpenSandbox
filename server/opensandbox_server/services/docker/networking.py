@@ -35,9 +35,13 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
+    OPENSANDBOX_EGRESS_TEARDOWN_TOKEN,
+    OPEN_SANDBOX_EGRESS_TEARDOWN_AUTH_HEADER,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL,
+    SANDBOX_EGRESS_API_PORT_LABEL,
     SANDBOX_EMBEDDING_PROXY_PORT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
     SandboxErrorCodes,
@@ -130,6 +134,49 @@ class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
 
     app_config: AppConfig
+
+
+    def _teardown_egress_sidecar(self, sandbox_id: str, labels: dict[str, str]) -> None:
+        """Fence sidecar writes and revoke access before the workload is stopped."""
+        token = labels.get(SANDBOX_EGRESS_TEARDOWN_TOKEN_LABEL)
+        port = labels.get(SANDBOX_EGRESS_API_PORT_LABEL)
+        if not labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY):
+            return
+        if not token or not port:
+            logger.warning("sandbox=%s | egress teardown unavailable: missing management endpoint", sandbox_id)
+            return
+        try:
+            request = urllib.request.Request(
+                f"http://{self._resolve_proxy_host()}:{int(port)}/teardown",
+                headers={OPEN_SANDBOX_EGRESS_TEARDOWN_AUTH_HEADER: token},
+                method="POST",
+            )
+            # Never send the private teardown token through an HTTP proxy from the server environment.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=35.0) as response:  # nosec B310 - server-local sandbox endpoint
+                outcome = json.load(response)
+            http_status = 200
+        except urllib.error.HTTPError as exc:
+            try:
+                outcome = json.load(exc)
+            except (OSError, ValueError):
+                logger.warning("sandbox=%s | egress teardown failed: %s", sandbox_id, exc)
+                return
+            http_status = exc.code
+        except (HTTPException, OSError, ValueError, urllib.error.URLError) as exc:
+            logger.warning("sandbox=%s | egress teardown failed: %s", sandbox_id, exc)
+            return
+        if http_status != 200 or not isinstance(outcome, dict) or not all(
+            outcome.get(step) is True for step in ("vaultRevoked", "policyDenied", "dropEstablished")
+        ):
+            logger.warning(
+                "sandbox=%s | egress teardown incomplete: status=%s vaultRevoked=%s policyDenied=%s dropEstablished=%s",
+                sandbox_id,
+                http_status,
+                isinstance(outcome, dict) and outcome.get("vaultRevoked") is True,
+                isinstance(outcome, dict) and outcome.get("policyDenied") is True,
+                isinstance(outcome, dict) and outcome.get("dropEstablished") is True,
+            )
 
 
     def _is_user_defined_network(self) -> bool:
@@ -549,6 +596,7 @@ class DockerNetworkingMixin:
         egress_token: str,
         host_execd_port: int,
         host_http_port: int,
+        teardown_token: str = "",
         extra_port_bindings: Optional[dict[str, tuple[str, int]]] = None,
         egress_api_host_port: Optional[int] = None,
         runtime_volume_name: Optional[str] = None,
@@ -574,6 +622,8 @@ class DockerNetworkingMixin:
             f"{OPENSANDBOX_EGRESS_TOKEN}={egress_token}",
             f"{OPENSANDBOX_EGRESS_SANDBOX_ID}={sandbox_id}",
         ]
+        if teardown_token:
+            sidecar_env.append(f"{OPENSANDBOX_EGRESS_TEARDOWN_TOKEN}={teardown_token}")
         # Forward mode carries no local policy (OSEP-0030).
         if network_policy is not None:
             policy_payload = json.dumps(network_policy.model_dump(by_alias=True, exclude_none=True))
@@ -592,9 +642,9 @@ class DockerNetworkingMixin:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
         if extra_env:
-            skip_keys = (
-                {OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT} if credential_proxy_enabled else set()
-            )
+            skip_keys = {OPENSANDBOX_EGRESS_TEARDOWN_TOKEN}
+            if credential_proxy_enabled:
+                skip_keys.add(OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT)
             for key, value in extra_env.items():
                 if key not in skip_keys and value is not None:
                     sidecar_env.append(f"{key}={value}")
