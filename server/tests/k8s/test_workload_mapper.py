@@ -330,8 +330,20 @@ class TestExtractPlatformFromWorkload:
         assert _extract_platform_from_workload(workload) is None
 
 
-def _allocation_workload(**annotations: str) -> dict:
-    return {"metadata": {"annotations": annotations}}
+_UNSET_SPEC: object = object()
+
+
+def _allocation_workload(
+    *,
+    spec: object = _UNSET_SPEC,
+    **annotations: str,
+) -> dict:
+    workload: dict = {"metadata": {"annotations": annotations}}
+    if spec is _UNSET_SPEC:
+        workload["spec"] = {"poolRef": "pool-a"}
+    elif spec is not None or "spec" not in workload:
+        workload["spec"] = spec
+    return workload
 
 
 @pytest.mark.parametrize(
@@ -379,3 +391,119 @@ def test_allocated_pod_names(annotations: dict, expected: list[str]) -> None:
 def test_allocated_pod_names_ignores_non_dict_workloads() -> None:
     assert allocated_pod_names(None) == []
     assert allocated_pod_names(object()) == []
+
+
+@pytest.mark.parametrize(
+    ("workload",),
+    [
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": (
+                            '{"pods":["pool-pod-0"],"poolRef":"pool-a","generation":1}'
+                        )
+                    }
+                },
+                "spec": {"template": {"spec": {"containers": [{"name": "sandbox"}]}}},
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": (
+                            '{"pods":["pool-pod-0"],"poolRef":"pool-a","generation":1}'
+                        )
+                    }
+                },
+                "spec": {
+                    "poolRef": "",
+                    "template": {"spec": {"containers": [{"name": "sandbox"}]}},
+                },
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": (
+                            '{"pods":["pool-pod-0"],"poolRef":"pool-a"}'
+                        )
+                    }
+                },
+                "spec": {
+                    "poolRef": "pool-a",
+                    "template": {"spec": {"containers": [{"name": "sandbox"}]}},
+                },
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": '{"pods":["pool-pod-0"]}'
+                    }
+                },
+                "spec": {"poolRef": "*"},
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": (
+                            '{"pods":["pool-pod-0"],"poolRef":"pool-a"}'
+                        )
+                    }
+                },
+                "spec": {"poolRef": "pool-b"},
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": (
+                            '{"pods":["pool-pod-0"],"poolRef":""}'
+                        )
+                    }
+                },
+                "spec": {"poolRef": "pool-a"},
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": '{"pods":["pool-pod-0"]}'
+                    }
+                },
+                "spec": None,
+            },
+        ),
+        (
+            {
+                "metadata": {
+                    "annotations": {
+                        "sandbox.opensandbox.io/alloc-status": '{"pods":["pool-pod-0"]}'
+                    }
+                },
+            },
+        ),
+    ],
+    ids=[
+        "detached-after-pause-omitted-poolref",
+        "detached-after-pause-empty-poolref",
+        "solidified-template-with-stale-poolref",
+        "auto-assign-sentinel",
+        "mismatched-poolref",
+        "empty-annotation-poolref",
+        "null-spec",
+        "missing-spec",
+    ],
+)
+def test_allocated_pod_names_ignores_detached_or_mismatched_pool_workloads(
+    workload: dict,
+) -> None:
+    assert allocated_pod_names(workload) == []
