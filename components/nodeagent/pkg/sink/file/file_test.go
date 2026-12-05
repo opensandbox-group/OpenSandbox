@@ -1008,3 +1008,121 @@ func familyDir(root string, resource api.Resource) (string, error) {
 	}
 	return filepath.Join(root, filepath.FromSlash(family.Directory())), nil
 }
+
+type ambiguousCommittedCheckpointStore struct {
+	*state.DB
+	failFinalPutAndGet bool
+}
+
+func (s *ambiguousCommittedCheckpointStore) PutSinkStream(sinkName string, stream state.SinkStream) error {
+	if err := s.DB.PutSinkStream(sinkName, stream); err != nil {
+		return err
+	}
+	if s.failFinalPutAndGet && stream.AppendIntent == nil && stream.Position > 0 {
+		return errors.New("injected post-commit PutSinkStream failure")
+	}
+	return nil
+}
+
+func (s *ambiguousCommittedCheckpointStore) GetSinkStream(sinkName, streamRef string) (state.SinkStream, bool, error) {
+	if s.failFinalPutAndGet {
+		return state.SinkStream{}, false, errors.New("injected GetSinkStream reconciliation failure")
+	}
+	return s.DB.GetSinkStream(sinkName, streamRef)
+}
+
+func TestDurableFileAmbiguousCommittedAppendDeduplicatesAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: 1 << 20, MaxFiles: 4, MaxTotalBytes: 1 << 24}
+	store := &ambiguousCommittedCheckpointStore{DB: db}
+	first, err := newFileSink(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resource := api.Resource{SandboxID: "sb", ClusterName: "prod-a", Namespace: "ns", PodName: "pod", PodUID: "uid-amb", NodeName: "node", Container: "sandbox"}
+	streamRef := api.StreamRef{ID: "container-logs/uid-amb/sandbox", Kind: api.RecordKindContainerLog}
+	prefixBatch := api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: "rec-0", Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC), Body: []byte("prefix"), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+	if err := first.Consume(context.Background(), prefixBatch); err != nil {
+		t.Fatal(err)
+	}
+
+	batch := api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: "rec-1", Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: time.Date(2026, 7, 23, 10, 0, 1, 0, time.UTC), Body: []byte("ambiguous-across-restart"), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+	store.failFinalPutAndGet = true
+	if err := first.Consume(context.Background(), batch); err == nil {
+		t.Fatal("expected injected post-commit checkpoint error")
+	}
+	// Simulate process crash/restart: discard the first Sink instance and construct a brand-new Sink.
+	_ = first.Close(context.Background())
+	store.failFinalPutAndGet = false
+
+	recovered, err := newFileSink(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recovered.Close(context.Background()) }()
+	if err := recovered.Consume(context.Background(), batch); err != nil {
+		t.Fatalf("replay Consume after restart failed: %v", err)
+	}
+
+	path := filepath.Join(root, "prod-a", "ns", "sb", "uid-amb", "sandbox.log")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(lineBytes(prefixBatch), lineBytes(batch)...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("output file duplicated batch across restart: got %d bytes (%q), want %d bytes (%q)", len(raw), raw, len(want), want)
+	}
+}
+
+func TestDurableFileIdenticalPayloadDistinctRecordIDAppendsAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	cfg := fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: 1 << 20, MaxFiles: 4, MaxTotalBytes: 1 << 24}
+	resource := api.Resource{SandboxID: "sb", ClusterName: "prod-a", Namespace: "ns", PodName: "pod", PodUID: "uid-ident", NodeName: "node", Container: "sandbox"}
+	streamRef := api.StreamRef{ID: "container-logs/uid-ident/sandbox", Kind: api.RecordKindContainerLog}
+	ts := time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC)
+
+	first, err := newFileSink(cfg, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: "rec-1", Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: ts, Body: []byte("identical"), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+	if err := first.Consume(context.Background(), b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := newFileSink(cfg, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close(context.Background()) }()
+	b2 := api.Batch{StreamRef: streamRef, Metadata: testContainerLogMetadata(), Items: []api.BatchItem{{RecordID: "rec-2", Record: api.Record{Kind: api.RecordKindContainerLog, Timestamp: ts, Body: []byte("identical"), Resource: resource, Attributes: map[string]string{"stream": "stdout"}}}}}
+	if err := second.Consume(context.Background(), b2); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(root, "prod-a", "ns", "sb", "uid-ident", "sandbox.log")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(lineBytes(b1), lineBytes(b2)...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("identical payload with distinct RecordID was falsely deduplicated: got %d bytes (%q), want %d bytes (%q)", len(raw), raw, len(want), want)
+	}
+}

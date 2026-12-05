@@ -2418,3 +2418,120 @@ func BenchmarkConcurrentConsumeDuringMultiGenFinalize(b *testing.B) {
 		b.ReportMetric(float64(finRuns.Load()), "fin_runs")
 	}
 }
+
+func TestSimFSAmbiguousCommittedAppendDeduplicatesAcrossRestart(t *testing.T) {
+	baseTime := time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC)
+	root := filepath.Join(t.TempDir(), "durable")
+	fs := newSimFS(root)
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	store := &simStateStore{DB: db}
+	cfg := fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: 1 << 20, MaxFiles: 4, MaxTotalBytes: 1 << 24}
+
+	first, err := newFileSinkWithFS(cfg, store, fs.ops())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b0 := dstBatch("u-amb-restart", "rec-0", "prefix", baseTime)
+	if err := first.Consume(context.Background(), b0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject post-commit PutSinkStream failure + GetSinkStream failure so Consume returns an error
+	// even though Position = P + L, AppendIntent = nil was committed in bbolt!
+	b1 := dstBatch("u-amb-restart", "rec-1", "ambiguous-batch", baseTime.Add(time.Second))
+	store.setPutHook(func(_ string, st state.SinkStream, commit func() error) error {
+		if err := commit(); err != nil {
+			return err
+		}
+		if st.AppendIntent == nil && st.Position > int64(len(dstEncodedBytes(b0))) {
+			return errInjectedIO
+		}
+		return nil
+	})
+	store.setGetHook(func(string, string) error {
+		return errInjectedIO
+	})
+	if err := first.Consume(context.Background(), b1); !errors.Is(err, errInjectedIO) {
+		t.Fatalf("Consume error=%v, want errInjectedIO", err)
+	}
+
+	// Simulate sudden process crash (do NOT call store.Crash because bbolt DID commit Position=P+L to disk!).
+	_ = first.Close(context.Background())
+	if err := fs.Crash(nil); err != nil {
+		t.Fatal(err)
+	}
+	store.setPutHook(nil)
+	store.setGetHook(nil)
+
+	recovered, err := newFileSinkWithFS(cfg, store, fs.ops())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recovered.Close(context.Background()) }()
+
+	// Replay the exact same batch after restart: must succeed idempotently without duplicating bytes!
+	if err := recovered.Consume(context.Background(), b1); err != nil {
+		t.Fatalf("replay Consume after restart failed: %v", err)
+	}
+
+	path := filepath.Join(fs.root, "prod-a", "team-a", "sb-u-amb-restart", "u-amb-restart", "sandbox.log")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(dstEncodedBytes(b0), dstEncodedBytes(b1)...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("replayed batch duplicated across restart: got %d bytes (%q), want %d bytes (%q)", len(raw), raw, len(want), want)
+	}
+	if err := recovered.Finalize(context.Background(), dstFinalizeRequest("u-amb-restart", 1, baseTime)); err != nil {
+		t.Fatalf("Finalize after deduplicated replay failed: %v", err)
+	}
+}
+
+func TestSimFSIdenticalPayloadDistinctRecordIDAppendsAcrossRestart(t *testing.T) {
+	baseTime := time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC)
+	root := filepath.Join(t.TempDir(), "durable")
+	fs := newSimFS(root)
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	cfg := fileConfig{Root: root, ClusterID: "prod-a", MaxFileBytes: 1 << 20, MaxFiles: 4, MaxTotalBytes: 1 << 24}
+
+	first, err := newFileSinkWithFS(cfg, db, fs.ops())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := dstBatch("u-ident-restart", "rec-1", "identical", baseTime)
+	if err := first.Consume(context.Background(), b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := newFileSinkWithFS(cfg, db, fs.ops())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close(context.Background()) }()
+	b2 := dstBatch("u-ident-restart", "rec-2", "identical", baseTime)
+	if err := second.Consume(context.Background(), b2); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(fs.root, "prod-a", "team-a", "sb-u-ident-restart", "u-ident-restart", "sandbox.log")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(dstEncodedBytes(b1), dstEncodedBytes(b2)...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("identical payload with distinct RecordID was falsely deduplicated: got %d bytes (%q), want %d bytes (%q)", len(raw), raw, len(want), want)
+	}
+}

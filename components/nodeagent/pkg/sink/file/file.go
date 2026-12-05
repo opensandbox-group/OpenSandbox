@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -44,9 +45,21 @@ import (
 )
 
 const (
-	name            = "file"
-	streamLockCount = 64
+	name              = "file"
+	streamLockCount   = 64
+	receiptsDirName   = ".receipts"
+	appendReceiptSize = 128
 )
+
+var appendReceiptMagic = [8]byte{'N', 'A', 'R', 'C', '0', '0', '0', '1'}
+
+type appendReceipt struct {
+	generation    uint64
+	fromPos       int64
+	toPos         int64
+	payloadSHA256 [sha256.Size]byte
+	batchDigest   [sha256.Size]byte
+}
 
 func init() {
 	registry.RegisterSink(name, func(cfg config.Config) (string, error) {
@@ -105,10 +118,11 @@ func defaultFSOps() fsOps {
 }
 
 type ambiguousAppend struct {
-	generation uint64
-	fromPos    int64
-	toPos      int64
-	digest     [sha256.Size]byte
+	generation   uint64
+	fromPos      int64
+	toPos        int64
+	digest       [sha256.Size]byte
+	recordDigest [sha256.Size]byte
 }
 
 type fileSink struct {
@@ -173,9 +187,15 @@ func (s *fileSink) deleteWriter(streamID string) {
 }
 
 func (s *fileSink) evictWriter(streamID string, w *writer) {
-	if w != nil && w.file != nil {
-		_ = w.file.Close()
-		w.file = nil
+	if w != nil {
+		if w.file != nil {
+			_ = w.file.Close()
+			w.file = nil
+		}
+		if w.receiptFile != nil {
+			_ = w.receiptFile.Close()
+			w.receiptFile = nil
+		}
 	}
 	s.deleteWriter(streamID)
 }
@@ -206,13 +226,15 @@ func (s *fileSink) clearAmbiguousAppend(streamID string) {
 }
 
 type writer struct {
-	stream   state.SinkStream
-	kind     api.RecordKind
-	resource api.Resource
-	metadata api.StreamMetadata
-	family   objectlayout.Family
-	file     *os.File
-	crc      hash.Hash64
+	stream          state.SinkStream
+	kind            api.RecordKind
+	resource        api.Resource
+	metadata        api.StreamMetadata
+	family          objectlayout.Family
+	file            *os.File
+	receiptFile     *os.File
+	restoredReceipt *appendReceipt
+	crc             hash.Hash64
 }
 
 type capacityExhaustedError struct {
@@ -354,6 +376,7 @@ func (s *fileSink) Consume(_ context.Context, batch api.Batch) error {
 	defer streamLock.Unlock()
 
 	digest := sha256.Sum256(data)
+	recordDigest := batchRecordDigest(batch)
 	amb, hasAmb := s.getAmbiguousAppend(batch.StreamRef.ID)
 	w, err := s.getWriter(batch.StreamRef, resource, batch.Metadata, format)
 	if err != nil {
@@ -363,8 +386,26 @@ func (s *fileSink) Consume(_ context.Context, batch api.Batch) error {
 		s.clearAmbiguousAppend(batch.StreamRef.ID)
 		if !w.stream.CurrentClosed && w.stream.AppendIntent == nil &&
 			w.stream.Generation == amb.generation && w.stream.Position == amb.toPos &&
-			int64(len(data)) == amb.toPos-amb.fromPos && digest == amb.digest {
+			int64(len(data)) == amb.toPos-amb.fromPos &&
+			digest == amb.digest && recordDigest == amb.recordDigest {
+			w.restoredReceipt = nil
 			return nil
+		}
+	}
+	if rec := w.restoredReceipt; rec != nil {
+		w.restoredReceipt = nil
+		if !w.stream.CurrentClosed && w.stream.AppendIntent == nil &&
+			w.stream.Generation == rec.generation && w.stream.Position == rec.toPos &&
+			int64(len(data)) == rec.toPos-rec.fromPos &&
+			digest == rec.payloadSHA256 && recordDigest == rec.batchDigest {
+			matchedDisk, verifyErr := verifyCommittedTail(w.file, rec.fromPos, int64(len(data)), digest)
+			if verifyErr != nil {
+				s.evictWriter(batch.StreamRef.ID, w)
+				return verifyErr
+			}
+			if matchedDisk {
+				return nil
+			}
 		}
 	}
 	if w.stream.AppendIntent != nil {
@@ -431,6 +472,9 @@ func (s *fileSink) Consume(_ context.Context, batch api.Batch) error {
 	if err != nil {
 		return s.recoverFailedAppend(w, &ticket, err)
 	}
+	if err := s.writeAppendReceipt(w, next.Generation, fromPos, next.Position, digest, recordDigest); err != nil {
+		return s.recoverFailedAppend(w, &ticket, err)
+	}
 	next.AppendIntent = nil
 	if putErr := s.state.PutSinkStream(name, next); putErr != nil {
 		var syncErr error
@@ -454,10 +498,11 @@ func (s *fileSink) Consume(_ context.Context, batch api.Batch) error {
 		// DB state is unreadable, unsynced, or ambiguous: do not truncate synced
 		// bytes and do not acknowledge until a checkpoint sync succeeds.
 		s.setAmbiguousAppend(batch.StreamRef.ID, ambiguousAppend{
-			generation: next.Generation,
-			fromPos:    fromPos,
-			toPos:      next.Position,
-			digest:     digest,
+			generation:   next.Generation,
+			fromPos:      fromPos,
+			toPos:        next.Position,
+			digest:       digest,
+			recordDigest: recordDigest,
 		})
 		s.evictWriter(batch.StreamRef.ID, w)
 		ticket.invalidate(s)
@@ -781,6 +826,10 @@ func (s *fileSink) discardEmptyOpenGeneration(w *writer) (state.SinkStream, erro
 		next.GenerationTransition = nil
 		next.CurrentClosed = true
 	}
+	if w.receiptFile != nil {
+		_ = w.receiptFile.Close()
+		w.receiptFile = nil
+	}
 	if w.file != nil {
 		closeErr := w.file.Close()
 		w.file = nil
@@ -927,6 +976,10 @@ func (s *fileSink) Close(_ context.Context) error {
 			errs = append(errs, writer.file.Close())
 			writer.file = nil
 		}
+		if writer.receiptFile != nil {
+			errs = append(errs, writer.receiptFile.Close())
+			writer.receiptFile = nil
+		}
 		delete(s.writers, id)
 	}
 	clear(s.ambiguousAppends)
@@ -1062,6 +1115,9 @@ func (s *fileSink) collectExpiredStream(ctx context.Context, now time.Time, sour
 	if stream.CleanupPhase != "deleted" {
 		return api.Permanent(fmt.Errorf("unknown durable-file cleanup phase %q", stream.CleanupPhase))
 	}
+	if err := s.removeStreamReceipt(source.StreamRef); err != nil {
+		return err
+	}
 	s.deleteWriter(source.StreamRef)
 	s.clearAmbiguousAppend(source.StreamRef)
 	return s.state.DeleteStream(source.StreamRef)
@@ -1162,7 +1218,8 @@ func (s *fileSink) getWriter(streamRef api.StreamRef, resource api.Resource, met
 	stream.Device = device
 	stream.Inode = inode
 	actualSize := info.Size()
-	if found && stream.AppendIntent != nil {
+	hadAppendIntent := found && stream.AppendIntent != nil
+	if hadAppendIntent {
 		intent := stream.AppendIntent
 		if intent.Device != 0 && (intent.Device != device || intent.Inode != inode) {
 			_ = f.Close()
@@ -1220,7 +1277,18 @@ func (s *fileSink) getWriter(streamRef api.StreamRef, resource api.Resource, met
 			return nil, err
 		}
 	}
-	w := &writer{stream: stream, kind: streamRef.Kind, resource: resource, metadata: metadata.Clone(), family: family, file: f, crc: crc}
+	var restoredReceipt *appendReceipt
+	if found && !hadAppendIntent && !stream.CurrentClosed && stream.Position > 0 {
+		rec, hasRec, recErr := s.readAppendReceipt(streamRef.ID)
+		if recErr != nil {
+			_ = f.Close()
+			return nil, recErr
+		}
+		if hasRec {
+			restoredReceipt = &rec
+		}
+	}
+	w := &writer{stream: stream, kind: streamRef.Kind, resource: resource, metadata: metadata.Clone(), family: family, file: f, restoredReceipt: restoredReceipt, crc: crc}
 	s.storeWriter(streamRef.ID, w)
 	if err := fs.syncDir(dir); err != nil {
 		_ = f.Close()
@@ -1317,6 +1385,11 @@ func (s *fileSink) startNextGeneration(w *writer) error {
 }
 
 func (s *fileSink) closeGeneration(w *writer) error {
+	if w.receiptFile != nil {
+		_ = w.receiptFile.Close()
+		w.receiptFile = nil
+	}
+	w.restoredReceipt = nil
 	if w.file == nil {
 		return nil
 	}
@@ -1379,6 +1452,10 @@ func fileAppendIntent(stream state.SinkStream, length int64, digest [sha256.Size
 }
 
 func (s *fileSink) recoverAppend(w *writer) error {
+	if w.receiptFile != nil {
+		_ = w.receiptFile.Close()
+		w.receiptFile = nil
+	}
 	intent := w.stream.AppendIntent
 	if intent == nil {
 		return nil
@@ -1509,9 +1586,13 @@ func (s *fileSink) reserveCapacity(additional int64) (capacityTicket, error) {
 
 func measureCapacity(root string) (int64, error) {
 	var used int64
-	err := filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
+	receiptsDir := filepath.Join(root, receiptsDirName)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if entry.IsDir() && path == receiptsDir {
+			return filepath.SkipDir
 		}
 		if !entry.Type().IsRegular() {
 			return nil
@@ -1683,4 +1764,191 @@ func quarantineOrphanWithFS(fs fsOps, root, path string) error {
 		return err
 	}
 	return fs.syncDir(dir)
+}
+
+func batchRecordDigest(batch api.Batch) [sha256.Size]byte {
+	h := sha256.New()
+	var num [8]byte
+	binary.LittleEndian.PutUint64(num[:], uint64(len(batch.Items)))
+	_, _ = h.Write(num[:])
+	for _, item := range batch.Items {
+		binary.LittleEndian.PutUint64(num[:], uint64(len(item.RecordID)))
+		_, _ = h.Write(num[:])
+		_, _ = h.Write([]byte(item.RecordID))
+		binary.LittleEndian.PutUint64(num[:], uint64(item.Record.Timestamp.UTC().UnixNano()))
+		_, _ = h.Write(num[:])
+		binary.LittleEndian.PutUint64(num[:], uint64(len(item.Record.Body)))
+		_, _ = h.Write(num[:])
+		_, _ = h.Write(item.Record.Body)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func encodeAppendReceipt(rec appendReceipt) [appendReceiptSize]byte {
+	var raw [appendReceiptSize]byte
+	copy(raw[0:8], appendReceiptMagic[:])
+	binary.LittleEndian.PutUint64(raw[8:16], rec.generation)
+	binary.LittleEndian.PutUint64(raw[16:24], uint64(rec.fromPos))
+	binary.LittleEndian.PutUint64(raw[24:32], uint64(rec.toPos))
+	copy(raw[32:64], rec.payloadSHA256[:])
+	copy(raw[64:96], rec.batchDigest[:])
+	checksum := sha256.Sum256(raw[0:96])
+	copy(raw[96:128], checksum[:])
+	return raw
+}
+
+func decodeAppendReceipt(raw []byte) (appendReceipt, bool) {
+	if len(raw) != appendReceiptSize || !bytes.Equal(raw[0:8], appendReceiptMagic[:]) {
+		return appendReceipt{}, false
+	}
+	checksum := sha256.Sum256(raw[0:96])
+	if !bytes.Equal(checksum[:], raw[96:128]) {
+		return appendReceipt{}, false
+	}
+	fromPos := int64(binary.LittleEndian.Uint64(raw[16:24]))
+	toPos := int64(binary.LittleEndian.Uint64(raw[24:32]))
+	if fromPos < 0 || toPos < fromPos {
+		return appendReceipt{}, false
+	}
+	var rec appendReceipt
+	rec.generation = binary.LittleEndian.Uint64(raw[8:16])
+	rec.fromPos = fromPos
+	rec.toPos = toPos
+	copy(rec.payloadSHA256[:], raw[32:64])
+	copy(rec.batchDigest[:], raw[64:96])
+	return rec, true
+}
+
+func (s *fileSink) streamReceiptPath(streamRef string) string {
+	sum := sha256.Sum256([]byte(streamRef))
+	return filepath.Join(s.cfg.Root, receiptsDirName, hex.EncodeToString(sum[:])+".bin")
+}
+
+func (s *fileSink) ensureReceiptFile(w *writer) (*os.File, error) {
+	if w.receiptFile != nil {
+		return w.receiptFile, nil
+	}
+	fs := s.fsOps()
+	receiptPath := s.streamReceiptPath(w.stream.StreamRef)
+	receiptDir := filepath.Dir(receiptPath)
+	rf, err := fs.openNoFollowExisting(receiptPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := fs.mkdirAllNoFollow(receiptDir, 0o700); err != nil {
+			return nil, err
+		}
+		cf, createErr := fs.createNoFollowExclusive(receiptPath)
+		if createErr == nil {
+			if closeErr := cf.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+		} else if !errors.Is(createErr, os.ErrExist) {
+			return nil, createErr
+		}
+		rf, err = fs.openNoFollowExisting(receiptPath)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := fs.syncDir(receiptDir); err != nil {
+		_ = rf.Close()
+		return nil, err
+	}
+	w.receiptFile = rf
+	return rf, nil
+}
+
+func (s *fileSink) writeAppendReceipt(w *writer, generation uint64, fromPos, toPos int64, payloadSHA256, batchDigest [sha256.Size]byte) error {
+	rf, err := s.ensureReceiptFile(w)
+	if err != nil {
+		return err
+	}
+	raw := encodeAppendReceipt(appendReceipt{
+		generation:    generation,
+		fromPos:       fromPos,
+		toPos:         toPos,
+		payloadSHA256: payloadSHA256,
+		batchDigest:   batchDigest,
+	})
+	if _, err := rf.Seek(0, io.SeekStart); err != nil {
+		_ = rf.Close()
+		w.receiptFile = nil
+		return err
+	}
+	if err := writeFull(rf, raw[:]); err != nil {
+		_ = rf.Close()
+		w.receiptFile = nil
+		return err
+	}
+	if err := rf.Truncate(appendReceiptSize); err != nil {
+		_ = rf.Close()
+		w.receiptFile = nil
+		return err
+	}
+	if err := s.fsOps().syncData(rf); err != nil {
+		_ = rf.Close()
+		w.receiptFile = nil
+		return err
+	}
+	return nil
+}
+
+func (s *fileSink) readAppendReceipt(streamRef string) (appendReceipt, bool, error) {
+	if s.cfg.Root == "" {
+		return appendReceipt{}, false, nil
+	}
+	fs := s.fsOps()
+	f, err := fs.openNoFollowRead(s.streamReceiptPath(streamRef))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return appendReceipt{}, false, nil
+		}
+		return appendReceipt{}, false, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, appendReceiptSize+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return appendReceipt{}, false, readErr
+	}
+	if closeErr != nil {
+		return appendReceipt{}, false, closeErr
+	}
+	rec, ok := decodeAppendReceipt(raw)
+	return rec, ok, nil
+}
+
+func (s *fileSink) removeStreamReceipt(streamRef string) error {
+	if s.cfg.Root == "" {
+		return nil
+	}
+	fs := s.fsOps()
+	receiptPath := s.streamReceiptPath(streamRef)
+	if err := fs.removeFile(receiptPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if err := fs.syncDir(filepath.Dir(receiptPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func verifyCommittedTail(f *os.File, fromPos, length int64, want [sha256.Size]byte) (bool, error) {
+	if f == nil || fromPos < 0 || length < 0 {
+		return false, nil
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.NewSectionReader(f, fromPos, length))
+	if err != nil {
+		return false, err
+	}
+	if n != length {
+		return false, nil
+	}
+	var got [sha256.Size]byte
+	h.Sum(got[:0])
+	return got == want, nil
 }
