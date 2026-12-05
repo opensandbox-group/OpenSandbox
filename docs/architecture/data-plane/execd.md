@@ -53,7 +53,7 @@ Commands can be submitted in two forms:
 
 Execution modes:
 
-- **Foreground** returns the output as a live Server-Sent-Events stream while the command runs.
+- **Foreground** returns the output as a live Server-Sent-Events stream while the command runs. If the client disconnects or cancels the request before the command finishes, execd kills the command's process group, so start work that must outlive the request in background mode.
 - **Background** returns immediately; you poll status and retrieve incremental logs. Completed background output stays retrievable for 24 hours, and running commands are never cleaned up. Log polling is paged: the `cursor` is a byte offset into the combined output, and a single read returns at most 16 MiB, so use the cursor returned with each response to fetch the remainder.
 
 Foreground `stdout` and `stderr` event text preserves the command's line endings (`\n`, `\r`, or `\r\n`). Concatenate event text for each stream to reconstruct its output; the last event may be an unterminated fragment. A line longer than 16 MiB is split across several events, and only the last of them ends with the line ending.
@@ -73,6 +73,8 @@ Sessions use Bash when the image provides it and fall back to POSIX `sh` on mini
 ## Code execution
 
 Code contexts are persistent Jupyter kernels managed by execd. You execute code in a context and receive streamed results — standard output, execution results, and errors — across multiple calls that share state, exactly like a notebook.
+
+If the client disconnects or cancels the request while code is executing, execd interrupts the kernel. The context and its state stay available for the next call.
 
 The official [code-interpreter image](https://github.com/opensandbox-group/sandbox-images) ships Python, Java, Node.js, and Go runtimes with matching Jupyter kernels — see the [Code Interpreter example](/examples/code-interpreter). Code execution is available through the plain sandbox SDKs and the raw API.
 

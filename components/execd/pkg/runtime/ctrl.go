@@ -107,12 +107,21 @@ func NewController(baseURL, token string) *Controller {
 
 // Execute dispatches a request to the correct backend.
 func (c *Controller) Execute(request *ExecuteCodeRequest) error {
+	return c.ExecuteContext(context.Background(), request)
+}
+
+// ExecuteContext is Execute for a request made on behalf of ctx. A foreground
+// run stops when ctx is done, as when the client of the request has
+// disconnected; a background command outlives it.
+func (c *Controller) ExecuteContext(ctx context.Context, request *ExecuteCodeRequest) error {
+	if request.Language == BackgroundCommand {
+		ctx = context.WithoutCancel(ctx)
+	}
 	var cancel context.CancelFunc
-	var ctx context.Context
 	if request.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), request.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, request.Timeout)
 	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(ctx)
 	}
 
 	switch request.Language {
