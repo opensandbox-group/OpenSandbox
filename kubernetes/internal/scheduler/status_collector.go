@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -36,6 +37,7 @@ func newTaskStatusCollector(creator taskClientCreator, logger logr.Logger) taskS
 		creator:        creator,
 		logger:         logger,
 		maxConcurrency: defaultMaxConcurrentCollects,
+		timeout:        defaultTimeout,
 	}
 }
 
@@ -48,6 +50,7 @@ type defaultTaskStatusCollector struct {
 	creator        taskClientCreator
 	logger         logr.Logger
 	maxConcurrency int
+	timeout        time.Duration
 }
 
 func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []string) (map[string]*api.Task, error) {
@@ -76,6 +79,17 @@ func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []strin
 		workers = len(uniqueIPs)
 	}
 
+	collectCtx := ctx
+	var cancel context.CancelFunc
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	if timeout > 0 {
+		collectCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
 	ret := make(map[string]*api.Task, len(uniqueIPs))
 	var (
 		mu      sync.Mutex
@@ -89,21 +103,18 @@ func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []strin
 		go func() {
 			defer wg.Done()
 			for {
-				if ctx.Err() != nil {
+				if collectCtx.Err() != nil {
 					return
 				}
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(uniqueIPs) {
 					return
 				}
-				if ctx.Err() != nil {
+				if collectCtx.Err() != nil {
 					return
 				}
 				ip := uniqueIPs[idx]
-				reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
-				client := s.creator(ip)
-				task, err := client.Get(reqCtx)
-				cancel()
+				task, err := s.collectOne(collectCtx, ip)
 				if err != nil {
 					s.logger.Error(err, "failed to GetTask", "ip", ip)
 					mu.Lock()
@@ -121,7 +132,7 @@ func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []strin
 	}
 	wg.Wait()
 
-	if err := ctx.Err(); err != nil && len(ret)+len(errs) < len(uniqueIPs) {
+	if err := collectCtx.Err(); err != nil && len(ret)+len(errs) < len(uniqueIPs) {
 		errs = append(errs, err)
 	}
 
@@ -130,4 +141,9 @@ func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []strin
 		verboseLog.Info("Collect task status", "result", utils.DumpJSON(ret))
 	}
 	return ret, errors.Join(errs...)
+}
+
+func (s *defaultTaskStatusCollector) collectOne(ctx context.Context, ip string) (*api.Task, error) {
+	client := s.creator(ip)
+	return client.Get(ctx)
 }

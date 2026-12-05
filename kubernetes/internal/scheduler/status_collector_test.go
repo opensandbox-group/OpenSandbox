@@ -348,6 +348,69 @@ func TestDefaultTaskStatusCollector_EmptyInput(t *testing.T) {
 	}
 }
 
+func TestDefaultTaskStatusCollector_CollectionWideDeadlineBoundsTotalDuration(t *testing.T) {
+	const (
+		totalBlackholed = 128
+		workers         = 8
+		collectTimeout  = 100 * time.Millisecond
+		// Without a collection-wide deadline, 16 sequential waves of 8 hanging workers
+		// would stall Collect(context.Background(), ips) for 16 * 100ms = 1.6s.
+		maxAllowedElapsed = 600 * time.Millisecond
+	)
+
+	ips := make([]string, totalBlackholed)
+	for i := range totalBlackholed {
+		ips[i] = fmt.Sprintf("10.40.%d.%d", i/256, i%256)
+	}
+
+	var (
+		inFlight     atomic.Int64
+		peakInFlight atomic.Int64
+		creatorCalls atomic.Int64
+		getCalls     atomic.Int64
+	)
+
+	collector := &defaultTaskStatusCollector{
+		maxConcurrency: workers,
+		timeout:        collectTimeout,
+		logger:         testLogger,
+		creator: func(ip string) taskClient {
+			creatorCalls.Add(1)
+			return &barrierTaskClient{
+				ip:           ip,
+				inFlight:     &inFlight,
+				peakInFlight: &peakInFlight,
+				getCalls:     &getCalls,
+				onEnter: func(reqCtx context.Context, _ int64) error {
+					<-reqCtx.Done()
+					return reqCtx.Err()
+				},
+			}
+		},
+	}
+
+	start := time.Now()
+	tasks, err := collector.Collect(context.Background(), ips)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Collect() error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= maxAllowedElapsed {
+		t.Fatalf("Collect() took %v across %d hanging endpoints (workers=%d, timeout=%v); want bounded by single %v deadline (< %v, not %v)",
+			elapsed, totalBlackholed, workers, collectTimeout, collectTimeout, maxAllowedElapsed, (totalBlackholed/workers)*collectTimeout)
+	}
+	if got := getCalls.Load(); got != workers {
+		t.Fatalf("HTTP Get calls = %d, want %d (queued waves must not be dispatched after collection deadline)", got, workers)
+	}
+	if got := creatorCalls.Load(); got != workers {
+		t.Fatalf("creator calls = %d, want %d (queued waves must not instantiate clients after collection deadline)", got, workers)
+	}
+	if len(tasks) != 0 {
+		t.Fatalf("len(tasks) = %d, want 0 (timed-out and unqueried IPs must be omitted)", len(tasks))
+	}
+}
+
 type rttBenchTaskClient struct {
 	rtt          time.Duration
 	task         *api.Task
