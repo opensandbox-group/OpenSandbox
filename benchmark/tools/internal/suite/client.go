@@ -125,11 +125,11 @@ type StepTelemetrySampler interface {
 	Snapshot(ctx context.Context) (*StepTelemetrySnapshot, error)
 }
 
-// ScopedStepTelemetrySampler is an optional extension of StepTelemetrySampler
-// that scopes host memory/process probing to a specific set of Kubernetes nodes.
+// ScopedStepTelemetrySampler collects telemetry on targetNodes and includes
+// per-node memory readings from any additional memoryNodes.
 type ScopedStepTelemetrySampler interface {
 	StepTelemetrySampler
-	SnapshotNodes(ctx context.Context, targetNodes []string) (*StepTelemetrySnapshot, error)
+	SnapshotNodes(ctx context.Context, targetNodes, memoryNodes []string) (*StepTelemetrySnapshot, error)
 }
 
 // StepTelemetrySamplerFunc adapts a function to StepTelemetrySampler.

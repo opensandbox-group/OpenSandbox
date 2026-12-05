@@ -18,9 +18,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -348,13 +349,14 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 			DurationSeconds:  time.Since(stepStart).Seconds(),
 		}
 
-		nodeCounts, stepNodes := resolveDensityPlacement(ctx, hooks.NodeResolver, liveSnapshot)
-		distinctNodes = stepNodes
+		placements, nodeCounts, memoryNodes := resolveDensityPlacement(ctx, hooks.NodeResolver, liveSnapshot)
+		distinctNodes = memoryNodes
 		var stepSnap *StepTelemetrySnapshot
 		if hooks.StepTelemetrySampler != nil {
 			var snapErr error
-			if scoped, ok := hooks.StepTelemetrySampler.(ScopedStepTelemetrySampler); ok && len(stepNodes) > 0 {
-				stepSnap, snapErr = scoped.SnapshotNodes(ctx, stepNodes)
+			if scoped, ok := hooks.StepTelemetrySampler.(ScopedStepTelemetrySampler); ok {
+				telemetryNodes := resolveSampledDensityNodes(ctx, hooks.NodeResolver, liveSnapshot, placements, 32)
+				stepSnap, snapErr = scoped.SnapshotNodes(ctx, telemetryNodes, memoryNodes)
 			} else {
 				stepSnap, snapErr = hooks.StepTelemetrySampler.Snapshot(ctx)
 			}
@@ -373,7 +375,7 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 				stepRes.MemAvailableMiB = stepSnap.MemAvailableMiB
 			}
 		}
-		stepRes.DensityRampMemoryDeltas = densityRampMemoryDeltas(baselineSnap, stepSnap, nodeCounts, stepNodes, stepRes.LiveSandboxes)
+		stepRes.DensityRampMemoryDeltas = densityRampMemoryDeltas(baselineSnap, stepSnap, nodeCounts, memoryNodes, stepRes.LiveSandboxes)
 
 		if delta > 0 && failRate > maxFailureRate {
 			stepRes.StoppedEarly = true
@@ -387,6 +389,12 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		stepResults = append(stepResults, stepRes)
 	}
 
+	if len(distinctNodes) == 0 {
+		activeMu.Lock()
+		finalLive := append([]densityActiveSandbox(nil), active...)
+		activeMu.Unlock()
+		distinctNodes = resolveSampledDensityNodes(ctx, hooks.NodeResolver, finalLive, nil, 64)
+	}
 	placementScope := "unknown"
 	switch {
 	case len(distinctNodes) == 1:
@@ -563,9 +571,9 @@ func (s *DensityRampSuite) deleteAllBestEffort(client *scaleClient, sandboxes []
 	wg.Wait()
 }
 
-func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox) (map[string]int, []string) {
+func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox) (map[string]string, map[string]int, []string) {
 	if resolver == nil || len(live) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ids := make([]string, 0, len(live))
 	for _, sbx := range live {
@@ -581,12 +589,32 @@ func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []
 			counts[node]++
 		}
 	}
-	nodes := make([]string, 0, len(counts))
-	for node := range counts {
-		nodes = append(nodes, node)
+	return placements, counts, slices.Sorted(maps.Keys(counts))
+}
+
+func resolveSampledDensityNodes(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox, placements map[string]string, maxSample int) []string {
+	if resolver == nil {
+		return nil
 	}
-	sort.Strings(nodes)
-	return counts, nodes
+	nodes := make(map[string]struct{})
+	for _, sbx := range pickEvenlySpaced(live, maxSample) {
+		if ctx.Err() != nil {
+			break
+		}
+		node := strings.TrimSpace(placements[sbx.id])
+		if node == "" {
+			// A degraded runner may still have GET access when LIST is denied.
+			resolved, err := resolver.SandboxNode(ctx, sbx.id)
+			if err != nil {
+				continue
+			}
+			node = strings.TrimSpace(resolved)
+		}
+		if node != "" {
+			nodes[node] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(nodes))
 }
 
 func densityRampMemoryDeltas(base, step *StepTelemetrySnapshot, counts map[string]int, nodes []string, live int) report.DensityRampMemoryDeltas {

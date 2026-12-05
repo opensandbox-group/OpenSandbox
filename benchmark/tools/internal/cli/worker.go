@@ -1017,11 +1017,11 @@ type collectorStepTelemetrySampler struct {
 }
 
 func (c *collectorStepTelemetrySampler) Snapshot(ctx context.Context) (*suite.StepTelemetrySnapshot, error) {
-	return c.SnapshotNodes(ctx, nil)
+	return c.SnapshotNodes(ctx, nil, nil)
 }
 
-func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targetNodes []string) (*suite.StepTelemetrySnapshot, error) {
-	snap, err := c.sampler.TakeHostMemoryAndProcessSnapshot(ctx, targetNodes...)
+func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targetNodes, memoryNodes []string) (*suite.StepTelemetrySnapshot, error) {
+	snap, err := c.sampler.TakeHostMemoryAndProcessSnapshot(ctx, targetNodes, memoryNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -1088,7 +1088,7 @@ func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.
 		}
 		out.OOMKills += int(sampler.LatestPodCgroupOOMDelta())
 
-		if snap, err := sampler.TakeHostMemoryAndProcessSnapshot(sampleCtx); err == nil && snap != nil {
+		if snap, err := sampler.TakeHostMemoryAndProcessSnapshot(sampleCtx, nil, nil); err == nil && snap != nil {
 			if snap.MemAvailableMiB > 0 {
 				out.MemAvailableMiB = snap.MemAvailableMiB
 				if baseMem <= 0 {
