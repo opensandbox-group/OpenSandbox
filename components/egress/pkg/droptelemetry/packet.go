@@ -16,14 +16,48 @@ package droptelemetry
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
+	"strings"
 )
 
+var errDecodePacket = errors.New("drop telemetry: malformed packet payload")
+
+type terminalReceiveError struct{ err error }
+
+func (e terminalReceiveError) Error() string { return e.err.Error() }
+func (e terminalReceiveError) Unwrap() error { return e.err }
+
+func isTerminalReceiveError(err error) bool {
+	var target terminalReceiveError
+	return errors.As(err, &target)
+}
+
 type Packet struct {
-	SrcIP, DstIP netip.Addr
-	DstPort      uint16
-	Proto        string
-	Reason       Reason
+	SrcIP, DstIP     netip.Addr
+	SrcPort, DstPort uint16
+	Proto            string
+	Reason           Reason
+}
+
+// DecodeNFLOG parses an OpenSandbox NFLOG prefix and IP payload into a Packet.
+// matched is true when the prefix identifies a recognized OpenSandbox drop reason,
+// allowing callers to count decode failures on OpenSandbox samples separately from
+// unrelated NFLOG traffic.
+func DecodeNFLOG(prefix string, payload []byte) (p Packet, matched bool, ok bool) {
+	if !strings.HasPrefix(prefix, "osb:") {
+		return p, false, false
+	}
+	reason := Reason(strings.TrimSuffix(strings.TrimPrefix(prefix, "osb:"), "\x00"))
+	if !ValidReason(reason) {
+		return p, false, false
+	}
+	p, ok = ParsePacket(payload)
+	if !ok {
+		return p, true, false
+	}
+	p.Reason = reason
+	return p, true, true
 }
 
 // ParsePacket accepts only complete transport headers from first fragments.
@@ -98,6 +132,7 @@ func ParsePacket(b []byte) (Packet, bool) {
 			return p, false
 		}
 	}
+	p.SrcPort = binary.BigEndian.Uint16(b[off : off+2])
 	p.DstPort = binary.BigEndian.Uint16(b[off+2 : off+4])
 	return p, true
 }

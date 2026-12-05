@@ -21,13 +21,10 @@ import (
 	"errors"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	"github.com/florianl/go-nflog/v2"
 )
 
@@ -43,38 +40,24 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 	err = nf.RegisterWithErrorFunc(receiveCtx, func(a nflog.Attribute) int {
 		signalStopped()
 		if receiveCtx.Err() != nil {
-			telemetry.SetDropSampler(false, "disabled")
 			return 1
 		}
-		if a.Payload == nil || a.Prefix == nil || !strings.HasPrefix(*a.Prefix, "osb:") {
-			return 0
-		}
-		reason := Reason(strings.TrimSuffix(strings.TrimPrefix(*a.Prefix, "osb:"), "\x00"))
-		if !ValidReason(reason) {
-			return 0
-		}
-		if p, ok := ParsePacket(*a.Payload); ok {
-			p.Reason = reason
-			onPacket(p)
-		}
+		dispatchNFLOGAttribute(a, onPacket, onError)
 		return 0
 	}, func(e error) int {
 		signalStopped()
-		if receiveCtx.Err() != nil || errors.Is(e, net.ErrClosed) || errors.Is(e, os.ErrClosed) || errors.Is(e, syscall.EBADF) {
-			cause := "receive"
-			if receiveCtx.Err() != nil {
-				cause = "disabled"
-			}
-			telemetry.SetDropSampler(false, cause)
+		if receiveCtx.Err() != nil {
+			cancel()
+			return 1
+		}
+		var netErr net.Error
+		if errors.Is(e, net.ErrClosed) || errors.Is(e, os.ErrClosed) || errors.Is(e, syscall.EBADF) ||
+			errors.Is(e, os.ErrDeadlineExceeded) || (errors.As(e, &netErr) && netErr.Timeout()) {
+			onError(terminalReceiveError{err: e})
 			cancel()
 			return 1
 		}
 		onError(e)
-		var netErr net.Error
-		if errors.Is(e, os.ErrDeadlineExceeded) || errors.As(e, &netErr) && netErr.Timeout() {
-			cancel()
-			return 1
-		}
 		return 0
 	})
 	if err != nil {
@@ -86,17 +69,38 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 	return func() {
 		once.Do(func() {
 			cancel()
-			telemetry.SetDropSampler(false, "disabled")
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
 			// Callbacks follow go-nflog's background WaitGroup.Add, ordering it before Close's Wait.
-			// The timeout lacks that ordering; a deferred unbind after Close may also log a harmless error.
+			// The timeout lacks that ordering; avoid sink I/O here so a wedged logger cannot block Close.
 			select {
 			case <-stopped:
 			case <-timer.C:
-				log.Debugf("drop telemetry: receiver close timed out waiting for a callback")
 			}
 			_ = nf.Close()
 		})
 	}, nil
+}
+
+func dispatchNFLOGAttribute(a nflog.Attribute, onPacket func(Packet), onError func(error)) {
+	if a.Prefix == nil {
+		return
+	}
+	var payload []byte
+	if a.Payload != nil {
+		payload = *a.Payload
+	}
+	p, matched, ok := DecodeNFLOG(*a.Prefix, payload)
+	if !matched {
+		return
+	}
+	if !ok {
+		onError(errDecodePacket)
+		return
+	}
+	onPacket(p)
+}
+
+func isOverrunError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS)
 }

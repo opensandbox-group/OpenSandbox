@@ -17,7 +17,9 @@ package subject
 import (
 	"errors"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -362,4 +364,109 @@ func TestRegistryUnsetPolicyReturnsToDenyFirst(t *testing.T) {
 
 func parsePolicy(raw string) (*policy.NetworkPolicy, error) {
 	return policy.ParsePolicy(raw)
+}
+
+func assertSourceIP(t *testing.T, reg *MemoryRegistry, ip netip.Addr, want Subject, wantOK bool) {
+	t.Helper()
+	var s Subject
+	var ok bool
+	done := make(chan struct{})
+	go func() {
+		s, ok = reg.ResolveSourceIP(ip)
+		close(done)
+	}()
+	select {
+	case <-done:
+		assert.True(t, ok == wantOK && (!wantOK || s == want), "ResolveSourceIP(%s): got (%q,%v) want (%q,%v)", ip, s, ok, want, wantOK)
+	case <-time.After(time.Second):
+		t.Fatalf("ResolveSourceIP(%s) blocked while write lock held", ip)
+	}
+}
+
+func TestResolveSourceIPTakeoverAndUnregister(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	ip0, ip1, ip2, preHiddenIP := netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("10.0.0.6"), netip.MustParseAddr("10.0.0.7"), netip.MustParseAddr("10.0.0.8")
+	oldSubj, newSubj, key0 := FromSandboxUID("old"), FromSandboxUID("new"), SubjectKey{SourceIP: ip0}
+	reg.Register(oldSubj, key0, Fencing{RuntimeInstanceID: "r1"})
+	reg.Register(FromSandboxUID("pre-hidden"), SubjectKey{SourceIP: preHiddenIP}, Fencing{RuntimeInstanceID: "rh1"})
+	_, errPreFail := reg.RegisterAndEnforce(FromSandboxUID("pre-succ"), SubjectKey{SourceIP: preHiddenIP}, Fencing{RuntimeInstanceID: "rh2"}, nil, func(Subject) error { return errors.New("pre-enable fail") })
+	require.Error(t, errPreFail)
+	assertSourceIP(t, reg, ip0, "", false)
+	assertSourceIP(t, reg, netip.Addr{}, "", false)
+	reg.EnableSourceIPAuditIndex()
+	reg.EnableSourceIPAuditIndex()
+	assertSourceIP(t, reg, ip0, oldSubj, true)
+	assertSourceIP(t, reg, preHiddenIP, "", false)
+	assert.Equal(t, StateAbsent, reg.Register(newSubj, key0, Fencing{RuntimeInstanceID: "r2"}))
+	assertSourceIP(t, reg, ip0, oldSubj, true)
+
+	runTakeover := func(succ Subject, key SubjectKey, fence Fencing, wantEvictees []Subject, failOn Subject, errRet error) error {
+		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		signalEntered, releaseOnce := sync.OnceFunc(func() { close(entered) }), sync.OnceFunc(func() { close(release) })
+		var seen []Subject
+		var takeoverErr error
+		go func() {
+			defer close(done)
+			_, takeoverErr = reg.RegisterAndEnforce(succ, key, fence, nil, func(stale Subject) error {
+				seen = append(seen, stale)
+				signalEntered()
+				<-release
+				if stale == failOn {
+					return errRet
+				}
+				return nil
+			})
+		}()
+		t.Cleanup(func() { <-done })
+		t.Cleanup(releaseOnce)
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("onTakeover did not start")
+		}
+		assertSourceIP(t, reg, ip0, "", false)
+		if len(wantEvictees) > 1 {
+			assertSourceIP(t, reg, ip1, "", false)
+		}
+		releaseOnce()
+		<-done
+		assert.Equal(t, wantEvictees, seen)
+		return takeoverErr
+	}
+
+	errTeardown := errors.New("teardown failed")
+	require.ErrorIs(t, runTakeover(newSubj, key0, Fencing{RuntimeInstanceID: "r2"}, []Subject{oldSubj}, oldSubj, errTeardown), errTeardown)
+	reg.Register(FromSandboxUID("other"), SubjectKey{SourceIP: netip.MustParseAddr("10.0.0.9")}, Fencing{RuntimeInstanceID: "r-other"})
+	_, errRetry := reg.RegisterAndEnforce(oldSubj, key0, Fencing{RuntimeInstanceID: "r1"}, func() error { return errors.New("enforce failed") }, nil)
+	require.True(t, errRetry != nil && reg.Register(oldSubj, key0, Fencing{RuntimeInstanceID: "r1"}) == StateDenying &&
+		reg.Register(oldSubj, SubjectKey{SourceIP: ip0, NetNSPath: "/ns/retry"}, Fencing{RuntimeInstanceID: "r1"}) == StateDenying)
+	assertSourceIP(t, reg, ip0, "", false)
+	got, ok := reg.Resolve(key0)
+	require.True(t, ok && got == oldSubj && reg.Register(oldSubj, key0, Fencing{RuntimeInstanceID: "r1-rebound"}) == StateDenying)
+	assertSourceIP(t, reg, ip0, oldSubj, true)
+	require.NoError(t, runTakeover(newSubj, key0, Fencing{RuntimeInstanceID: "r2"}, []Subject{oldSubj}, "", nil))
+	assertSourceIP(t, reg, ip0, newSubj, true)
+	for _, tc := range []struct {
+		key      SubjectKey
+		ok0, ok2 bool
+	}{{SubjectKey{SourceIP: ip0, NetNSPath: "/ns/a"}, true, false}, {SubjectKey{SourceIP: ip2, NetNSPath: "/ns/a"}, false, true}, {SubjectKey{SourceIP: ip0, NetNSPath: "/ns/a"}, true, false}} {
+		_, err := reg.RegisterAndEnforce(newSubj, tc.key, Fencing{RuntimeInstanceID: "r2"}, nil, nil)
+		require.NoError(t, err)
+		assertSourceIP(t, reg, ip0, newSubj, tc.ok0)
+		assertSourceIP(t, reg, ip2, newSubj, tc.ok2)
+	}
+	e1, succ2, e0, succ3 := FromSandboxUID("netns-owner"), FromSandboxUID("succ2"), FromSandboxUID("ip-owner"), FromSandboxUID("succ3")
+	reg.Register(e1, SubjectKey{SourceIP: ip1, NetNSPath: "/ns/b"}, Fencing{RuntimeInstanceID: "r3"})
+	require.ErrorIs(t, runTakeover(succ2, SubjectKey{SourceIP: ip0, NetNSPath: "/ns/b"}, Fencing{RuntimeInstanceID: "r4"}, []Subject{newSubj, e1}, e1, errTeardown), errTeardown)
+	assertSourceIP(t, reg, ip0, "", false)
+	assertSourceIP(t, reg, ip1, "", false)
+	_, okIP0 := reg.Resolve(SubjectKey{SourceIP: ip0})
+	got, ok = reg.Resolve(SubjectKey{NetNSPath: "/ns/b"})
+	require.True(t, !okIP0 && ok && got == e1)
+	reg.Register(e0, SubjectKey{SourceIP: ip0}, Fencing{RuntimeInstanceID: "r5"})
+	require.NoError(t, runTakeover(succ3, SubjectKey{SourceIP: ip0, NetNSPath: "/ns/b"}, Fencing{RuntimeInstanceID: "r6"}, []Subject{e0, e1}, "", nil))
+	assertSourceIP(t, reg, ip0, succ3, true)
+	assertSourceIP(t, reg, ip1, "", false)
+	reg.Unregister(succ3)
+	assertSourceIP(t, reg, ip0, "", false)
 }
