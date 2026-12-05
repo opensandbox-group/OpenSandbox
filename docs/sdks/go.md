@@ -518,6 +518,18 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 })
 ```
 
+### Pool-only creation
+
+With a provider that supports pool-only allocation, omit `Image` and `SnapshotID` and pass `Extensions: map[string]string{"poolRef": "..."}` to `CreateSandbox`. The SDK omits default `Entrypoint` and `Resource` limits so the pool configuration applies.
+
+```go
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+    Extensions: map[string]string{"poolRef": "python-pool"},
+})
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
+
 ### Retry policy
 
 `ConnectionConfig.Retry` and `WithRetry` retry transient failures with exponential backoff. Idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) retry `429`, `502`, `503`, and `504` by default. `POST` and `PATCH` retry only dial, proxy-connect, and TLS-handshake failures that are provably pre-send by default; status-code retries for writes are opt-in because a replay can duplicate a sandbox, session, command, or file mutation. Set `RetryableStatusCodesNonIdempotent` only when the operation is idempotent at the application layer or duplicate execution is acceptable:

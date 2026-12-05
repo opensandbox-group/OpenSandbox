@@ -1014,9 +1014,9 @@ class Sandbox internal constructor(
         private var entrypoint: List<String>? = null
 
         /**
-         * Resource limits config
+         * Resource limits updates applied to the default (image/snapshot) or empty (pool-only) map
          */
-        private val resource = mutableMapOf("cpu" to "1", "memory" to "2Gi")
+        private val resourceUpdates = mutableListOf<(MutableMap<String, String>) -> Unit>()
 
         /**
          * Resource requests (guaranteed minimums) for Burstable QoS.
@@ -1161,7 +1161,7 @@ class Sandbox internal constructor(
          * @param configure Configuration block for resource limits
          */
         fun resource(configure: MutableMap<String, String>.() -> Unit): Builder {
-            resource.configure()
+            resourceUpdates.add { it.configure() }
             return this
         }
 
@@ -1171,8 +1171,11 @@ class Sandbox internal constructor(
          * @param resource Resource limits map
          */
         fun resource(resource: Map<String, String>): Builder {
-            this.resource.clear()
-            this.resource.putAll(resource)
+            val snapshot = resource.toMap()
+            resourceUpdates.add {
+                it.clear()
+                it.putAll(snapshot)
+            }
             return this
         }
 
@@ -1537,24 +1540,43 @@ class Sandbox internal constructor(
         fun build(): Sandbox {
             val spec =
                 imageSpec
-            if ((spec == null) == (snapshotId == null)) {
-                throw InvalidArgumentException(
-                    message = "Exactly one of sandbox image or snapshotId must be specified",
-                )
-            }
+            val hasPoolRef = !extensions["poolRef"].isNullOrBlank()
+            val effectiveSnapshotId =
+                if (hasPoolRef) {
+                    if (!snapshotId.isNullOrBlank()) {
+                        throw InvalidArgumentException(
+                            message = "snapshotId cannot be used together with extensions.poolRef",
+                        )
+                    }
+                    null
+                } else {
+                    if ((spec == null) == (snapshotId == null)) {
+                        throw InvalidArgumentException(
+                            message = "Specify exactly one of sandbox image or snapshotId, or use extensions.poolRef for a pool allocation",
+                        )
+                    }
+                    snapshotId
+                }
             if (spec != null && spec.image.isBlank()) {
                 throw InvalidArgumentException("Sandbox image cannot be blank")
             }
+            val effectiveResource =
+                if (spec != null || effectiveSnapshotId != null) {
+                    mutableMapOf("cpu" to "1", "memory" to "2Gi")
+                } else {
+                    mutableMapOf()
+                }
+            resourceUpdates.forEach { update -> update(effectiveResource) }
 
             return create(
                 imageSpec = spec,
-                snapshotId = snapshotId,
+                snapshotId = effectiveSnapshotId,
                 entrypoint = entrypoint ?: spec?.let { listOf("tail", "-f", "/dev/null") },
                 env = env,
                 metadata = metadata,
                 timeout = timeout,
                 readyTimeout = readyTimeout,
-                resource = resource,
+                resource = effectiveResource,
                 platform = platform,
                 networkPolicy = networkPolicy,
                 credentialProxy = credentialProxy,
