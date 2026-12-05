@@ -227,6 +227,7 @@ Egress sidecar image and enforcement mode. The sidecar is only attached to sandb
 | `readiness_timeout_seconds` | float | `30.0` | Docker only: max wait for sidecar health endpoint (> 0). |
 | `requests` / `limits` | map \| omitted | `null` | Kubernetes only: sidecar resources. Omit independently; invalid quantities fail config load. |
 | `upstream_proxy` | table \| omitted | `null` | Chain mitmproxy egress through an upstream HTTP(S) CONNECT proxy. Requires `mode = "dns+nft"`, or `mode = "forward"` (then `authorization` is required). See below. |
+| `vault_enforcement` | string | `"nft"` | Credential Vault destination-integrity attestation, injected as `OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT`: **`nft`** — vault readiness keeps requiring `mode = "dns+nft"` kernel leases; **`external`** — operator attests that an external layer (e.g. an Istio `REGISTRY_ONLY` mesh with `resolution: DNS` ServiceEntries) guarantees intercepted traffic reaches only DNS-resolved destinations, so the vault is usable under `mode = "dns"`. Under `external`, plaintext `http` vault bindings are rejected fail-closed (a mesh cannot authenticate an attacker-chosen plaintext `Host`). Admin config only — the env var is not request-settable. |
 
 ```toml
 [egress]

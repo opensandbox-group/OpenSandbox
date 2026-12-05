@@ -188,6 +188,7 @@ def _build_create_workload_context(
             dns_upstreams=egress_config.dns_upstreams if forward_mode else None,
             sandbox_namespace=validated_namespace,
             tenant_name=validated_tenant,
+            vault_enforcement=egress_config.vault_enforcement,
         )
 
     return _CreateWorkloadContext(
