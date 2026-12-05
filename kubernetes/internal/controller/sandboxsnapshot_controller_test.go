@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -880,6 +881,107 @@ func TestSandboxSnapshotUnpauseRecovery_BoundedJobRetriesAndExhaustion(t *testin
 		}
 		assert.True(t, sawExhaustedEvent, "expected UnpauseRecoveryExhausted warning event")
 	})
+}
+
+func TestSandboxSnapshotUnpauseRecovery_FailedJobDeleteFencedByUID(t *testing.T) {
+	ctx := context.Background()
+	snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-uid-fence")
+	attempt1UID := types.UID("unpause-attempt-1-uid")
+	attempt2UID := types.UID("unpause-attempt-2-uid")
+
+	attempt1Job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "snap-uid-fence-unpause",
+			Namespace: "default",
+			UID:       attempt1UID,
+			Annotations: map[string]string{
+				annotationUnpauseJobAttempt: "1",
+			},
+		},
+		Status: batchv1.JobStatus{
+			Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "BackoffLimitExceeded",
+				Message: "containerd socket busy on attempt 1",
+			}},
+		},
+	}
+
+	baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob, attempt1Job)
+	live := baseReconciler.Client.(client.WithWatch)
+
+	var (
+		replacedBeforeDelete bool
+		capturedPrecondition *types.UID
+		conflictReturned     bool
+	)
+	baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			job, ok := obj.(*batchv1.Job)
+			if !ok || job.Name != "snap-uid-fence-unpause" {
+				return c.Delete(ctx, obj, opts...)
+			}
+
+			// Simulate an overlapping reconcile having already deleted failed Attempt 1
+			// and created Attempt 2 with the same Job name and a new UID right before
+			// our stale Delete reaches the API server.
+			if !replacedBeforeDelete {
+				replacedBeforeDelete = true
+				if err := c.Delete(ctx, attempt1Job); err != nil {
+					return err
+				}
+				attempt2Job := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "snap-uid-fence-unpause",
+						Namespace: "default",
+						UID:       attempt2UID,
+						Annotations: map[string]string{
+							annotationUnpauseJobAttempt: "2",
+						},
+					},
+				}
+				if err := c.Create(ctx, attempt2Job); err != nil {
+					return err
+				}
+			}
+
+			delOpts := (&client.DeleteOptions{}).ApplyOptions(opts)
+			if delOpts.Preconditions != nil && delOpts.Preconditions.UID != nil {
+				uidCopy := *delOpts.Preconditions.UID
+				capturedPrecondition = &uidCopy
+
+				current := &batchv1.Job{}
+				if err := c.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: job.Name}, current); err != nil {
+					return err
+				}
+				if current.UID != *delOpts.Preconditions.UID {
+					conflictReturned = true
+					return apierrors.NewConflict(
+						batchv1.Resource("jobs"),
+						job.Name,
+						fmt.Errorf("Precondition failed: UID in precondition: %v, UID in object meta: %v", *delOpts.Preconditions.UID, current.UID),
+					)
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+	res, err := baseReconciler.Reconcile(ctx, req)
+	require.NoError(t, err, "UID precondition Conflict must be treated as benign stale delete and requeue cleanly")
+	assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+	require.NotNil(t, capturedPrecondition, "Delete of failed unpause Job must carry a UID precondition")
+	assert.Equal(t, attempt1UID, *capturedPrecondition, "Delete precondition must fence on failed Attempt 1 UID")
+	assert.True(t, conflictReturned, "API server UID mismatch should return 409 Conflict")
+
+	survivingJob := &batchv1.Job{}
+	require.NoError(t, live.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-uid-fence-unpause"}, survivingJob),
+		"replacement Attempt 2 Job must NOT be deleted by stale reconcile")
+	assert.Equal(t, attempt2UID, survivingJob.UID)
+	assert.Equal(t, "2", survivingJob.Annotations[annotationUnpauseJobAttempt])
 }
 
 func TestSandboxSnapshotUnpauseRecovery_SourcePodDeletedTerminatingOrUIDReplaced(t *testing.T) {

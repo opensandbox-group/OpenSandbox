@@ -847,7 +847,12 @@ func (r *SandboxSnapshotReconciler) reconcileUnpauseRecovery(
 			"job", existingJob.Name, "attempt", jobAttempt, "maxAttempts", maxUnpauseRecoveryAttempts, "message", failedCond.Message)
 		r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "UnpauseJobFailed",
 			"Unpause recovery job %s failed (attempt %d/%d): %s", existingJob.Name, jobAttempt, maxUnpauseRecoveryAttempts, failedCond.Message)
-		if deleteErr := r.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); deleteErr != nil && !errors.IsNotFound(deleteErr) {
+		if deleteErr := r.Delete(
+			ctx,
+			existingJob,
+			client.PropagationPolicy(metav1.DeletePropagationBackground),
+			client.Preconditions{UID: &existingJob.UID},
+		); deleteErr != nil && !errors.IsNotFound(deleteErr) && !errors.IsConflict(deleteErr) {
 			return false, deleteErr
 		}
 		return false, nil
