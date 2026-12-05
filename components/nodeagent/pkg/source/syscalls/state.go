@@ -426,6 +426,47 @@ func (s *source) acknowledgeStreamEnd(streamRef api.StreamRef, trackInMemory boo
 		d = loaded
 	}
 	if d == nil {
+		podUID, container, ok := parseSyscallStreamID(streamRef.ID)
+		if !ok {
+			return api.Permanent(errors.New("syscalls end token identity is invalid"))
+		}
+		if s.isPodAPIVisible(podUID) {
+			res, _ := s.store.GetByUID(podUID)
+			resource := res.Resource
+			resource.PodUID = podUID
+			resource.Container = container
+			d = &durableStream{
+				resource:          resource,
+				coverageStartedAt: s.currentTime().UTC().Truncate(time.Second),
+				outcome: api.SourceOutcome{
+					HadSourceGaps: true,
+					LossReasons:   []string{lossReasonRestart},
+				},
+				endEmitted:    true,
+				finishedInRun: true,
+				sentEnd:       true,
+				ackedEnd:      true,
+			}
+			if s.state != nil {
+				if err := s.syncDurableLocked(streamRef.ID, d); err != nil {
+					return fmt.Errorf("persist finalized syscall stream tombstone: %w", err)
+				}
+			}
+			s.durable[streamRef.ID] = d
+			return nil
+		}
+		if s.store != nil {
+			s.store.Forget(podUID)
+		}
+		if trackInMemory {
+			s.durable[streamRef.ID] = &durableStream{
+				resource:      api.Resource{PodUID: podUID, Container: container},
+				endEmitted:    true,
+				finishedInRun: true,
+				sentEnd:       true,
+				ackedEnd:      true,
+			}
+		}
 		return nil
 	}
 	podUID := d.resource.PodUID
@@ -495,7 +536,11 @@ func validatePersistedStream(key []byte, persisted persistedStream) error {
 		return fmt.Errorf("unsupported syscall stream state version %d", persisted.SchemaVersion)
 	}
 	resource := persisted.Resource
-	if resource.SandboxID == "" || resource.ClusterName == "" || resource.Namespace == "" || resource.PodName == "" || resource.PodUID == "" || resource.NodeName == "" || resource.Container == "" {
+	if persisted.EndAcked {
+		if resource.PodUID == "" || resource.Container == "" {
+			return fmt.Errorf("persisted syscall stream %q has incomplete resource identity", key)
+		}
+	} else if resource.SandboxID == "" || resource.ClusterName == "" || resource.Namespace == "" || resource.PodName == "" || resource.PodUID == "" || resource.NodeName == "" || resource.Container == "" {
 		return fmt.Errorf("persisted syscall stream %q has incomplete resource identity", key)
 	}
 	if persisted.CoverageStartedAt.IsZero() || persisted.CoverageStartedAt.Location() != time.UTC || persisted.CoverageStartedAt.Nanosecond() != 0 {

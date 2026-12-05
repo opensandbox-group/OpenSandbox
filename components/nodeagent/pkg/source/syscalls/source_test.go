@@ -917,3 +917,107 @@ func TestValidatePersistedStreamRejectsCorruptRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyUpgradeEmptyStateAcknowledgeEndFencesAndGCsTombstone(t *testing.T) {
+	private := testSourceState(t)
+	terminatedVisible := store.Resource{
+		Resource:         testAPIResource("u-legacy"),
+		Terminated:       true,
+		Deleted:          false,
+		ContainerRuntime: "containerd",
+		ContainerID:      "cid-legacy",
+	}
+	view := &fakeStoreView{resources: []store.Resource{terminatedVisible}}
+	tracer := &fakeTracer{}
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src := &source{
+		cgroupRoot: t.TempDir(),
+		store:      view,
+		state:      private,
+		tracer:     tracer,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		now:        func() time.Time { return time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC) },
+		inode:      func(string) (uint64, error) { return 0, os.ErrNotExist },
+	}
+
+	// Simulate upgrade/restart after legacy binary deleted source_private in AcknowledgeEnd
+	// before Pipeline.completeFinalize persisted SourceDone: loadStreams sees 0 keys.
+	streams, err := src.loadStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streams) != 0 || countSourcePrivateKeys(t, private) != 0 {
+		t.Fatalf("expected empty initial state, got streams=%d keys=%d", len(streams), countSourcePrivateKeys(t, private))
+	}
+
+	// Pipeline replays AcknowledgeEnd on startup before reconcile runs.
+	ref := api.StreamRef{ID: streamformat.SyscallStreamID("u-legacy", "sandbox"), Kind: api.RecordKindSyscall}
+	val := make([]byte, 8)
+	binary.LittleEndian.PutUint64(val, 1)
+	endToken := api.EndToken{ID: ref.ID + ":end:1", Source: sourceName, StreamRef: ref, Value: val}
+	if err := src.AcknowledgeEnd(context.Background(), endToken); err != nil {
+		t.Fatal(err)
+	}
+	if got := countSourcePrivateKeys(t, private); got != 1 {
+		t.Fatalf("expected 1 durable EndAcked tombstone while Pod is API-visible, got %d", got)
+	}
+
+	// Reconcile while the terminated Pod is still API-visible must NOT synthesize a fresh StreamEnd.
+	drains := drainCoordinator{tracer: tracer}
+	if err := src.reconcile(streams, map[uint64]*streamBinding{}, new(uint64), &drains); err != nil {
+		t.Fatal(err)
+	}
+	pending := newEventQueue()
+	if err := src.finishTerminated(streams, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending.len() != 0 || len(streams) != 0 {
+		t.Fatalf("unexpected synthetic StreamEnd for fenced legacy stream: streams=%+v pending=%+v", streams, drainQueueEvents(&pending))
+	}
+
+	// Another restart while the Pod remains API-visible must still honor the persisted EndAcked fence.
+	restartedView := &fakeStoreView{resources: []store.Resource{terminatedVisible}}
+	restarted := &source{
+		cgroupRoot: src.cgroupRoot,
+		store:      restartedView,
+		state:      private,
+		tracer:     tracer,
+		now:        func() time.Time { return time.Date(2026, 12, 6, 0, 5, 0, 0, time.UTC) },
+		inode:      src.inode,
+	}
+	restartedStreams, err := restarted.loadStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.reconcile(restartedStreams, map[uint64]*streamBinding{}, new(uint64), &drains); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.finishTerminated(restartedStreams, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending.len() != 0 {
+		t.Fatalf("restarted source synthesized StreamEnd despite persisted fence: %+v", drainQueueEvents(&pending))
+	}
+
+	// Once the Pod disappears from local sandbox Pods, a subsequent reconcile GCs the EndAcked tombstone cleanly.
+	deletedPod := terminatedVisible
+	deletedPod.Deleted = true
+	restartedView.resources = []store.Resource{deletedPod}
+	if err := restarted.reconcile(restartedStreams, map[uint64]*streamBinding{}, new(uint64), &drains); err != nil {
+		t.Fatal(err)
+	}
+	if got := countSourcePrivateKeys(t, private); got != 0 {
+		t.Fatalf("source_private keys after Pod disappearance=%d, want 0", got)
+	}
+	if !slices.Contains(restartedView.forgotten, "u-legacy") {
+		t.Fatal("disappeared Pod was not forgotten from store view")
+	}
+	restarted.stateMu.Lock()
+	leakedDurable := len(restarted.durable)
+	restarted.stateMu.Unlock()
+	if leakedDurable != 0 {
+		t.Fatalf("leaked %d durable stream entries after GC", leakedDurable)
+	}
+}

@@ -366,9 +366,27 @@ func validateToken(source string, streamRef api.StreamRef, value []byte) error {
 	return nil
 }
 
+func parseSyscallStreamID(streamID string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(streamID, sourceName+"/")
+	if !ok {
+		return "", "", false
+	}
+	podUID, container, ok := strings.Cut(rest, "/")
+	if !ok || podUID == "" || container == "" || strings.Contains(container, "/") {
+		return "", "", false
+	}
+	if streamformat.SyscallStreamID(podUID, container) != streamID {
+		return "", "", false
+	}
+	return podUID, container, true
+}
+
 func validateEndToken(token api.EndToken) error {
 	if err := validateToken(token.Source, token.StreamRef, token.Value); err != nil {
 		return err
+	}
+	if _, _, ok := parseSyscallStreamID(token.StreamRef.ID); !ok {
+		return errors.New("syscalls end token identity is invalid")
 	}
 	if binary.LittleEndian.Uint64(token.Value) != 1 || token.ID != token.StreamRef.ID+":end:1" {
 		return errors.New("syscalls end token is invalid")
