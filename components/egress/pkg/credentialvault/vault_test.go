@@ -1313,3 +1313,78 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 		})
 	}
 }
+
+func TestCredentialVaultReadyEnforcement(t *testing.T) {
+	ctx := context.Background()
+	store := NewStore(nil, func() bool { return true })
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	t.Setenv(constants.EnvMitmproxySslInsecure, "")
+
+	t.Run("dns-only with default enforcement fails", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressMode, constants.PolicyDnsOnly)
+		t.Setenv(constants.EnvEgressVaultEnforcement, "")
+		require.ErrorContains(t, store.Ready(ctx), "requires dns+nft egress enforcement")
+	})
+
+	t.Run("dns-only with external enforcement is ready", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressMode, constants.PolicyDnsOnly)
+		t.Setenv(constants.EnvEgressVaultEnforcement, constants.VaultEnforcementExternal)
+		require.NoError(t, store.Ready(ctx))
+	})
+
+	t.Run("dns+nft with explicit nft enforcement is ready", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressMode, constants.PolicyDnsNft)
+		t.Setenv(constants.EnvEgressVaultEnforcement, constants.VaultEnforcementNft)
+		require.NoError(t, store.Ready(ctx))
+	})
+
+	t.Run("unknown enforcement fails closed even under dns+nft", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressMode, constants.PolicyDnsNft)
+		t.Setenv(constants.EnvEgressVaultEnforcement, "mesh")
+		require.ErrorContains(t, store.Ready(ctx), "unknown OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT value")
+	})
+
+	t.Run("external enforcement keeps the other prerequisites mandatory", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressMode, constants.PolicyDnsOnly)
+		t.Setenv(constants.EnvEgressVaultEnforcement, constants.VaultEnforcementExternal)
+		t.Setenv(constants.EnvMitmproxySslInsecure, "true")
+		require.ErrorContains(t, store.Ready(ctx), "rejects insecure upstream TLS mode")
+	})
+}
+
+func TestCredentialVaultExternalEnforcementBindingSchemes(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	httpRequest := func() CreateRequest {
+		req := testCredentialVaultRequest()
+		req.Bindings[0].Match.Schemes = []string{"http"}
+		return req
+	}
+
+	t.Run("https-only binding is admitted under external enforcement", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressVaultEnforcement, constants.VaultEnforcementExternal)
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(testCredentialVaultRequest(), pol)
+		require.NoError(t, err)
+	})
+
+	t.Run("http binding is rejected under external enforcement", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressVaultEnforcement, constants.VaultEnforcementExternal)
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(httpRequest(), pol)
+		require.ErrorContains(t, err, "plaintext http bindings require dns+nft egress enforcement")
+	})
+
+	t.Run("http binding stays admitted under default enforcement", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressVaultEnforcement, "")
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(httpRequest(), pol)
+		require.NoError(t, err)
+	})
+
+	t.Run("unknown enforcement rejects binding admission", func(t *testing.T) {
+		t.Setenv(constants.EnvEgressVaultEnforcement, "mesh")
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(testCredentialVaultRequest(), pol)
+		require.ErrorContains(t, err, "unknown OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT value")
+	})
+}

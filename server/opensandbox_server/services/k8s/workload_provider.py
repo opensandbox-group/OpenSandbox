@@ -32,7 +32,10 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
     Volume,
 )
-from opensandbox_server.config import EgressUpstreamProxyConfig
+from opensandbox_server.config import (
+    EGRESS_VAULT_ENFORCEMENT_NFT,
+    EgressUpstreamProxyConfig,
+)
 from opensandbox_server.services.constants import SandboxErrorCodes
 
 if TYPE_CHECKING:
@@ -58,6 +61,7 @@ class EgressWorkloadSettings:
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
     scan_env: Optional[Dict[str, str]] = None
+    vault_enforcement: str = EGRESS_VAULT_ENFORCEMENT_NFT
 
     @property
     def scan_quarantine(self) -> bool:

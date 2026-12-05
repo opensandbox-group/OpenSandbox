@@ -35,6 +35,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
+    OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
@@ -50,7 +51,7 @@ from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
 )
-from opensandbox_server.config import AppConfig
+from opensandbox_server.config import EGRESS_VAULT_ENFORCEMENT_NFT, AppConfig
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
     scan_detection_egress_env,
@@ -574,6 +575,11 @@ class DockerNetworkingMixin:
             f"{OPENSANDBOX_EGRESS_TOKEN}={egress_token}",
             f"{OPENSANDBOX_EGRESS_SANDBOX_ID}={sandbox_id}",
         ]
+        if self.app_config.egress.vault_enforcement != EGRESS_VAULT_ENFORCEMENT_NFT:
+            sidecar_env.append(
+                f"{OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT}="
+                f"{self.app_config.egress.vault_enforcement}"
+            )
         # Forward mode carries no local policy (OSEP-0030).
         if network_policy is not None:
             policy_payload = json.dumps(network_policy.model_dump(by_alias=True, exclude_none=True))

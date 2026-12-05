@@ -211,6 +211,33 @@ const (
 	PolicyForward = "forward"
 )
 
+// EnvEgressVaultEnforcement selects which layer guarantees that credentialed
+// traffic can only reach the destination the DNS proxy actually resolved:
+// "nft" (default) requires dns+nft kernel leases; "external" is an explicit
+// operator attestation that an external system (for example a service mesh in
+// REGISTRY_ONLY outbound policy with resolution: DNS ServiceEntries) enforces
+// that destination integrity instead. Operator-owned; unknown values fail the
+// credential vault closed.
+const EnvEgressVaultEnforcement = "OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT"
+
+const (
+	VaultEnforcementNft      = "nft"
+	VaultEnforcementExternal = "external"
+)
+
+// ParseVaultEnforcement normalizes EnvEgressVaultEnforcement: empty selects
+// the nft default, anything other than nft/external is an error.
+func ParseVaultEnforcement(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", VaultEnforcementNft:
+		return VaultEnforcementNft, nil
+	case VaultEnforcementExternal:
+		return VaultEnforcementExternal, nil
+	default:
+		return "", fmt.Errorf("unknown %s value %q: want %q or %q", EnvEgressVaultEnforcement, raw, VaultEnforcementNft, VaultEnforcementExternal)
+	}
+}
+
 // Forward-mode identity env (OSEP-0030), injected only by the server. Sent as
 // OpenSandbox-Sandbox-Namespace / OpenSandbox-Tenant-Name when non-empty.
 const (
