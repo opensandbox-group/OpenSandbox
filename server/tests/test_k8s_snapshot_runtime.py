@@ -170,7 +170,7 @@ def test_public_snapshot_name_and_tag_are_derived_from_snapshot_id() -> None:
     assert build_public_snapshot_tag(SNAPSHOT_ID) == f"snap-{SNAPSHOT_HEX}"
 
 
-def test_preflight_rejects_gvisor_runtimeclass_before_snapshot_cr_creation() -> None:
+def test_preflight_allows_gvisor_runtimeclass_when_node_uses_overlay2_none() -> None:
     k8s_client = FakeK8sClient()
     k8s_client.workloads[SANDBOX_ID] = {
         "spec": {"template": {"spec": {"runtimeClassName": "sandboxed"}}},
@@ -182,8 +182,7 @@ def test_preflight_rejects_gvisor_runtimeclass_before_snapshot_cr_creation() -> 
     k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
-    with pytest.raises(SnapshotRuntimeUnsupportedError, match="gVisor"):
-        runtime.preflight_create_snapshot(SANDBOX_ID)
+    runtime.preflight_create_snapshot(SANDBOX_ID)
 
     assert k8s_client.created == []
 
@@ -231,8 +230,7 @@ def test_preflight_uses_allocated_pool_pod_runtimeclass() -> None:
     k8s_client.runtime_classes["sandboxed"] = {"handler": "runsc"}
     runtime = KubernetesSnapshotRuntime(k8s_client, namespace="default")
 
-    with pytest.raises(SnapshotRuntimeUnsupportedError, match="gVisor"):
-        runtime.preflight_create_snapshot(SANDBOX_ID)
+    runtime.preflight_create_snapshot(SANDBOX_ID)
 
     assert k8s_client.created == []
 
