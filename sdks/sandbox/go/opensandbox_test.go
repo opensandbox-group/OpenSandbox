@@ -1122,6 +1122,26 @@ func TestGetMetrics(t *testing.T) {
 	if got.MemTotalMB != 8192 {
 		assert.Fail(t, fmt.Sprintf("MemTotalMB = %f, want 8192", got.MemTotalMB))
 	}
+	require.Equal(t, want, *got)
+
+	for _, values := range [][]int64{{0, 0, 0, 0}, {7, 900, 11, 2800}} {
+		t.Run(fmt.Sprint(values), func(t *testing.T) {
+			want := want
+			want.CPUNrThrottled = &values[0]
+			want.CPUThrottledUsec = &values[1]
+			want.WorkloadCPUNrThrottled = &values[2]
+			want.WorkloadCPUThrottledUsec = &values[3]
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					t.Errorf("got path %q, want /metrics", r.URL.Path)
+				}
+				jsonResponse(w, http.StatusOK, want)
+			})
+			got, err := client.GetMetrics(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, want, *got)
+		})
+	}
 }
 
 func TestStreamSSE(t *testing.T) {

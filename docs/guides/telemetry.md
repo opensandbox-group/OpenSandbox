@@ -234,6 +234,21 @@ On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter inte
 
 Execd additionally serves local CPU/memory snapshots and live streams through its `/metrics` and `/metrics/watch` APIs, independent of OTLP export — see [execd architecture](/architecture/data-plane/execd#observability).
 
+### CPU throttling in local metrics
+
+Both endpoints report the same background snapshot. When a CPU throttling field increases between snapshots, the corresponding CPU quota has limited execution.
+
+| Field | Meaning |
+|---|---|
+| `cpu_nr_throttled` | Sandbox base throttled periods |
+| `cpu_throttled_usec` | Sandbox base throttled time in microseconds |
+| `workload_cpu_nr_throttled` | Workload throttled periods |
+| `workload_cpu_throttled_usec` | Workload throttled time in microseconds |
+
+On cgroup v2, execd reads each level's own `cpu.stat` and reports workload fields only when it can confirm a configured, active workload CPU quota. On cgroup v1, execd reports only the base counters from the `cpu` controller and converts throttled time from nanoseconds to microseconds.
+
+Each counter starts at zero on its first valid sample for the allocation. Renewing the binding for the same allocation preserves its baseline. An unavailable counter is omitted, while a valid zero is reported as `0`. If a counter goes backwards, execd omits that counter for one sample and uses the lower reading as its new baseline.
+
 ### Endpoint configuration
 
 Export is enabled only when at least one OTLP endpoint is set (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, fallback `OTEL_EXPORTER_OTLP_ENDPOINT`); otherwise execd keeps metrics local. If both are unset, the node-IP fallback described [above](#export-endpoints) applies.

@@ -1026,9 +1026,13 @@ type FileMetadata struct {
 
 // Metrics contains system resource usage metrics.
 type Metrics struct {
-	CPUCount   float64 `json:"cpu_count"`
-	CPUUsedPct float64 `json:"cpu_used_pct"`
-	MemTotalMB float64 `json:"mem_total_mib"`
-	MemUsedMB  float64 `json:"mem_used_mib"`
-	Timestamp  int64   `json:"timestamp"`
+	CPUCount                 float64 `json:"cpu_count"`
+	CPUUsedPct               float64 `json:"cpu_used_pct"`
+	MemTotalMB               float64 `json:"mem_total_mib"`
+	MemUsedMB                float64 `json:"mem_used_mib"`
+	Timestamp                int64   `json:"timestamp"`
+	CPUNrThrottled           *int64  `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64  `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64  `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64  `json:"workload_cpu_throttled_usec,omitempty"`
 }

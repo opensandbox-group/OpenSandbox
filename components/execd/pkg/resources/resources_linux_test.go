@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
 )
 
 // overridePaths points the discovery inputs at a fake cgroup tree and
@@ -74,11 +76,7 @@ func TestNewCgroupBackendV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCgroupBackend: %v", err)
 	}
-	cg, ok := backend.(*cgroupBackend)
-	if !ok {
-		t.Fatalf("backend = %T, want *cgroupBackend", backend)
-	}
-	if got := cg.cpuCount(); got != 1 {
+	if got := backend.cpuCount(); got != 1 {
 		t.Fatalf("cpuCount = %v, want 1 (quota 100000/100000)", got)
 	}
 	// Working set: raw usage minus reclaimable file cache (kubelet-style).
@@ -91,7 +89,13 @@ func TestNewCgroupBackendV2(t *testing.T) {
 	}
 
 	// 0.05 core-seconds in 100ms on a one-core quota uses about 50%.
-	assertCPUWindow(t, backend, filepath.Join(sandbox, "cpu.stat"), "usage_usec 1050000\n", 50)
+	waiting, results := startCPUWindow(t.Context(), backend, 100*time.Millisecond)
+	awaitSampleEvent(t, waiting)
+	writeFile(t, filepath.Join(sandbox, "cpu.stat"), "usage_usec 1050000\nnr_throttled 12\nthrottled_usec 897\n")
+	result := awaitSampleEvent(t, results)
+	require.NoError(t, result.err)
+	require.InDelta(t, 50, result.percent, 25)
+	require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(897))}, result.throttling.base)
 }
 
 func TestNewCgroupBackendV2UnlimitedFallsBackToHost(t *testing.T) {
@@ -107,10 +111,51 @@ func TestNewCgroupBackendV2UnlimitedFallsBackToHost(t *testing.T) {
 	if _, err := newCgroupBackend(); err != errNoLimitedCgroup {
 		t.Fatalf("newCgroupBackend err = %v, want %v", err, errNoLimitedCgroup)
 	}
-	host := newBackend()
-	if _, ok := host.(hostBackend); !ok {
-		t.Fatalf("newBackend = %T, want hostBackend", host)
+	source := newBackend().(*cgroupBackend)
+	require.Empty(t, source.usagePath)
+	require.Empty(t, source.memUsedPath)
+}
+
+func TestWorkloadThrottlingWithHostUsage(t *testing.T) {
+	base := t.TempDir()
+	workload := filepath.Join(base, "workload")
+	writeFile(t, filepath.Join(base, "cpu.stat"), "usage_usec 100\n")
+	writeFile(t, filepath.Join(base, "memory.max"), "max\n")
+	writeFile(t, filepath.Join(base, "memory.current"), "123\n")
+	writeFile(t, filepath.Join(workload, "cpu.stat"), "nr_throttled 0\nthrottled_usec 7\n")
+	quota := filepath.Join(workload, "cpu.max")
+	writeFile(t, quota, "50000 100000\n")
+	scope := cgroupfs.SandboxV2Scope{
+		BaseRelPath: "/", BaseDir: base, WorkloadDir: workload, WorkloadCPUQuotaConfigured: true,
 	}
+	cgroupfs.SetSandboxV2Scope(scope)
+	t.Cleanup(cgroupfs.ResetSandboxV2Scope)
+
+	source := newBackend().(*cgroupBackend)
+	require.Empty(t, source.usagePath)
+	require.Empty(t, source.memUsedPath)
+	_, got, err := source.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Empty(t, got.base)
+	require.Equal(t, cpuStatThrottling{new(uint64(0)), new(uint64(7))}, got.workload)
+
+	for _, value := range []string{"max 100000", "50000 malformed", "0 100000"} {
+		writeFile(t, quota, value)
+		_, got, err := source.sampleCPU(t.Context(), time.Millisecond)
+		require.NoError(t, err)
+		require.Empty(t, got.workload)
+	}
+	require.NoError(t, os.Remove(quota))
+	_, got, err = source.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Empty(t, got.workload)
+
+	writeFile(t, quota, "50000 100000\n")
+	scope.WorkloadCPUQuotaConfigured = false
+	cgroupfs.SetSandboxV2Scope(scope)
+	_, got, err = newBackend().sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Empty(t, got.workload)
 }
 
 func TestNewCgroupBackendV1(t *testing.T) {
@@ -138,11 +183,7 @@ func TestNewCgroupBackendV1(t *testing.T) {
 	if stats.UsedBytes != 104857600 || stats.TotalBytes != 2147483648 {
 		t.Fatalf("memoryStats = %+v, want used=104857600 total=2147483648", stats)
 	}
-	cg, ok := backend.(*cgroupBackend)
-	if !ok {
-		t.Fatalf("backend = %T, want *cgroupBackend", backend)
-	}
-	uSec, err := cg.cpuUSec()
+	uSec, err := backend.cpuUSec(nil)
 	if err != nil {
 		t.Fatalf("cpuUSec: %v", err)
 	}
@@ -150,7 +191,7 @@ func TestNewCgroupBackendV1(t *testing.T) {
 		t.Fatalf("cpuUSec = %d, want 50000", uSec)
 	}
 	// The same delta uses about 25% of this two-core quota.
-	assertCPUWindow(t, backend, cg.usagePath, "100000000\n", 25)
+	assertCPUWindow(t, backend, backend.usagePath, "100000000\n", 25)
 }
 
 func TestNewCgroupBackendV1MountRootedAtContainerCgroup(t *testing.T) {
@@ -189,12 +230,8 @@ func TestNewCgroupBackendV1MountRootedAtContainerCgroup(t *testing.T) {
 	if stats.UsedBytes != 104857600 || stats.TotalBytes != 1073741824 {
 		t.Fatalf("memoryStats = %+v, want used=104857600 total=1073741824", stats)
 	}
-	cg, ok := backend.(*cgroupBackend)
-	if !ok {
-		t.Fatalf("backend = %T, want *cgroupBackend", backend)
-	}
-	if want := filepath.Join(cpuDir, "cpuacct.usage"); cg.usagePath != want {
-		t.Fatalf("usagePath = %q, want %q", cg.usagePath, want)
+	if want := filepath.Join(cpuDir, "cpuacct.usage"); backend.usagePath != want {
+		t.Fatalf("usagePath = %q, want %q", backend.usagePath, want)
 	}
 }
 
@@ -218,17 +255,30 @@ func TestNewCgroupBackendV1SplitCPUMounts(t *testing.T) {
 	if got := backend.cpuCount(); got != 2 {
 		t.Fatalf("cpuCount = %v, want 2 (quota read from the cpu mount)", got)
 	}
-	cg, ok := backend.(*cgroupBackend)
-	if !ok {
-		t.Fatalf("backend = %T, want *cgroupBackend", backend)
-	}
-	uSec, err := cg.cpuUSec()
+	uSec, err := backend.cpuUSec(nil)
 	if err != nil {
 		t.Fatalf("cpuUSec: %v", err)
 	}
 	if uSec != 50000 { // 50000000 ns -> 50000 µs, read from the cpuacct mount
 		t.Fatalf("cpuUSec = %d, want 50000", uSec)
 	}
+	stat := filepath.Join(root, "cpu", "sandbox", "cpu.stat")
+	writeFile(t, stat, "nr_throttled 60\nthrottled_time 2999\n")
+	writeFile(t, filepath.Join(root, "cpuacct", "sandbox", "cpu.stat"), "nr_throttled 9999\n")
+	var baselines throttlingBaseline
+	_, first, err := backend.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, CPUThrottling{CPUNrThrottled: new(int64(0)), CPUThrottledUsec: new(int64(0))}, baselines.update(first))
+
+	writeFile(t, stat, "nr_throttled 64\nthrottled_time 5000\n")
+	_, next, err := backend.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, CPUThrottling{CPUNrThrottled: new(int64(4)), CPUThrottledUsec: new(int64(2))}, baselines.update(next))
+
+	writeFile(t, stat, "nr_throttled 65\nthrottled_time 4999\n")
+	_, rollback, err := backend.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, CPUThrottling{CPUNrThrottled: new(int64(5))}, baselines.update(rollback))
 }
 
 func TestNewCgroupBackendV1UnlimitedFallsBackToHost(t *testing.T) {
@@ -245,9 +295,9 @@ func TestNewCgroupBackendV1UnlimitedFallsBackToHost(t *testing.T) {
 	if _, err := newCgroupBackend(); err != errNoLimitedCgroup {
 		t.Fatalf("newCgroupBackend err = %v, want %v", err, errNoLimitedCgroup)
 	}
-	if _, ok := newBackend().(hostBackend); !ok {
-		t.Fatal("newBackend = cgroup backend, want hostBackend")
-	}
+	source := newBackend().(*cgroupBackend)
+	require.Empty(t, source.usagePath)
+	require.Empty(t, source.memUsedPath)
 }
 
 func TestNewCgroupBackendV2WithoutMemoryStatKeepsRawUsage(t *testing.T) {
@@ -273,6 +323,29 @@ func TestNewCgroupBackendV2WithoutMemoryStatKeepsRawUsage(t *testing.T) {
 	}
 }
 
+func TestHybridCgroupV2MemoryAndV1Throttling(t *testing.T) {
+	root := t.TempDir()
+	v2 := filepath.Join(root, "v2")
+	cpu := filepath.Join(root, "cpu")
+	writeFile(t, filepath.Join(v2, "cgroup.controllers"), "memory\n")
+	writeFile(t, filepath.Join(v2, "sandbox", "cpu.stat"), "usage_usec 100\n")
+	writeFile(t, filepath.Join(v2, "sandbox", "memory.current"), "256\n")
+	writeFile(t, filepath.Join(v2, "sandbox", "memory.max"), "4096\n")
+	writeFile(t, filepath.Join(cpu, "sandbox", "cpu.stat"), "nr_throttled 12\nthrottled_time 5000\n")
+	overridePaths(t, "0::/sandbox\n3:cpu:/sandbox\n", v2, "", nil, []string{cpu})
+
+	source := newBackend()
+	memory, err := source.memoryStats()
+	require.NoError(t, err)
+	require.Equal(t, MemoryUsage{UsedBytes: 256, TotalBytes: 4096}, memory)
+
+	_, got, err := source.sampleCPU(t.Context(), time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, got.baseV1)
+	require.Equal(t, cpuStatThrottling{new(uint64(12)), new(uint64(5000))}, got.base)
+	require.Empty(t, got.workload)
+}
+
 func TestV1MemoryOnlyBackendDegradesCPUToHost(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "memory", "sandbox", "memory.usage_in_bytes"), "104857600\n")
@@ -295,7 +368,7 @@ func TestV1MemoryOnlyBackendDegradesCPUToHost(t *testing.T) {
 	if want := int64(104857600 - 1048576); stats.UsedBytes != want {
 		t.Fatalf("memoryStats.UsedBytes = %d, want working set %d", stats.UsedBytes, want)
 	}
-	percent, err := backend.cpuPercent(t.Context(), 10*time.Millisecond)
+	percent, _, err := backend.sampleCPU(t.Context(), 10*time.Millisecond)
 	if err != nil {
 		t.Fatalf("cpuPercent should degrade to the host view, got error: %v", err)
 	}
@@ -368,8 +441,9 @@ func assertCPUWindow(t *testing.T, source backend, path, endUsage string, want f
 }
 
 type cpuWindowResult struct {
-	percent float64
-	err     error
+	percent    float64
+	err        error
+	throttling cpuThrottlingReadings
 }
 
 type cpuWindowContext struct {
@@ -387,8 +461,8 @@ func startCPUWindow(ctx context.Context, source backend, interval time.Duration)
 	window := &cpuWindowContext{Context: ctx, waiting: make(chan struct{})}
 	results := make(chan cpuWindowResult, 1)
 	go func() {
-		percent, err := source.cpuPercent(window, interval)
-		results <- cpuWindowResult{percent, err}
+		percent, throttling, err := source.sampleCPU(window, interval)
+		results <- cpuWindowResult{percent, err, throttling}
 	}()
 	return window.waiting, results
 }

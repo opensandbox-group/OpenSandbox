@@ -234,12 +234,13 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 	// Register the sandbox scope only after workloadDir exists so consumers
 	// (resources, OOM watcher, eBPF) never observe a dangling path.
 	cgroupfs.SetSandboxV2Scope(cgroupfs.SandboxV2Scope{
-		Mount:       mount,
-		BaseRelPath: baseRel,
-		BaseDir:     baseDir,
-		SystemDir:   systemDir,
-		WorkloadDir: workloadDir,
-		ExternalDir: externalDir,
+		Mount:                      mount,
+		BaseRelPath:                baseRel,
+		BaseDir:                    baseDir,
+		SystemDir:                  systemDir,
+		WorkloadDir:                workloadDir,
+		ExternalDir:                externalDir,
+		WorkloadCPUQuotaConfigured: cc.WorkloadCPUMaxPercent > 0,
 	})
 
 	if slices.Contains(activeCtrls, "cpu") {

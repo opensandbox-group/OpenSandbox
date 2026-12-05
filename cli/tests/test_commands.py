@@ -38,6 +38,7 @@ from opensandbox.models.sandboxes import (
     PaginationInfo,
     SandboxEndpoint,
     SandboxImageSpec,
+    SandboxMetrics,
     SnapshotInfo,
     SnapshotStatus,
 )
@@ -1079,30 +1080,39 @@ class TestSandboxResume:
 
 
 class TestSandboxMetrics:
-    def test_metrics_fetches_snapshot(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_fetches_snapshot(self, runner: CliRunner, fmt: str) -> None:
+        import yaml
+
         mock_sb = MagicMock()
-        mock_metrics = MagicMock()
-        mock_metrics.model_dump.return_value = {
-            "cpu_count": 2,
-            "cpu_used_percentage": 12.5,
-            "memory_total_in_mib": 1024,
-            "memory_used_in_mib": 256,
-            "timestamp": 1710000000000,
-        }
-        mock_sb.get_metrics.return_value = mock_metrics
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2,
+            cpu_used_percentage=12.5,
+            memory_total_in_mib=1024,
+            memory_used_in_mib=256,
+            timestamp=1710000000000,
+            cpu_nr_throttled=0,
+            workload_cpu_nr_throttled=5,
+            workload_cpu_throttled_usec=100,
+        )
 
-        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", "json"], sandbox=mock_sb)
+        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
         assert result.exit_code == 0
-        data = json.loads(result.output)
+        data = json.loads(result.output) if fmt == "json" else yaml.safe_load(result.output)
         assert data["cpu_used_percentage"] == 12.5
+        assert data["cpu_nr_throttled"] == 0
+        assert data["workload_cpu_nr_throttled"] == 5
+        assert data["workload_cpu_throttled_usec"] == 100
+        assert "cpu_throttled_usec" not in data
 
-    def test_metrics_watch_streams_json_samples(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
+    def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
         class _FakeResponse:
             def __init__(self) -> None:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1122,14 +1132,36 @@ class TestSandboxMetrics:
 
         result = _invoke(
             runner,
-            ["sandbox", "metrics", "sb-1", "--watch", "-o", "json"],
+            ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
+        if fmt in ("raw", "table"):
+            assert result.output.splitlines() == [
+                "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
+                "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+            ]
+            return
+        if fmt == "yaml":
+            # YAML samples are emitted consecutively in the existing stream format.
+            assert result.output.splitlines().count("cpu_nr_throttled: 0") == 1
+            assert result.output.count("workload_cpu_throttled_usec: 100") == 1
+            return
+
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
         assert len(lines) == 2
         assert lines[0]["cpu_used_percentage"] == 12.5
+        assert lines[0].keys().isdisjoint({
+            "cpu_nr_throttled",
+            "cpu_throttled_usec",
+            "workload_cpu_nr_throttled",
+            "workload_cpu_throttled_usec",
+        })
         assert lines[1]["memory_used_in_mib"] == 300
+        assert lines[1]["cpu_nr_throttled"] == 0
+        assert lines[1]["cpu_throttled_usec"] == 0
+        assert lines[1]["workload_cpu_nr_throttled"] == 5
+        assert lines[1]["workload_cpu_throttled_usec"] == 100
 
 
 class TestSandboxEndpoint:

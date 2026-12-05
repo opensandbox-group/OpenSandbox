@@ -525,6 +525,10 @@ internal object SandboxModelConverter {
             memoryTotalInMiB = memTotalMib,
             memoryUsedInMiB = memUsedMib,
             timestamp = this.timestamp,
+            cpuNrThrottled = this.cpuNrThrottled,
+            cpuThrottledUsec = this.cpuThrottledUsec,
+            workloadCpuNrThrottled = this.workloadCpuNrThrottled,
+            workloadCpuThrottledUsec = this.workloadCpuThrottledUsec,
         )
     }
 
