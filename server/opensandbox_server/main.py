@@ -202,6 +202,19 @@ async def lifespan(app: FastAPI):
 
             k8s_client = K8sClient(app_config.kubernetes)
             logger.info("Validating secure runtime for Kubernetes backend")
+        elif runtime_type == "sandswap":
+            # Sandswap is reached over HTTP with nothing to validate locally;
+            # an unreachable gateway would otherwise surface as a 5xx on every
+            # lifecycle call, so probe readiness before serving.
+            import asyncio
+
+            from opensandbox_server.services.sandswap.client import (
+                SandswapGatewayClient,
+            )
+
+            sandswap_client = SandswapGatewayClient.from_config(app_config.sandswap)
+            await asyncio.to_thread(sandswap_client.check_ready)
+            logger.info("Sandswap gateway is ready")
 
         await validate_secure_runtime_on_startup(
             app_config,
