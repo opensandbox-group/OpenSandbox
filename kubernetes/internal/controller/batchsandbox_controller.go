@@ -443,6 +443,9 @@ func (r *BatchSandboxReconciler) reconcileTasks(
 	batchSbx *sandboxv1alpha1.BatchSandbox,
 	pods []*corev1.Pod,
 ) (*taskScheduleResult, error) {
+	if err := r.bindPoolEgress(ctx, batchSbx, pods); err != nil {
+		return nil, err
+	}
 	sch, err := r.getTaskScheduler(ctx, batchSbx, pods)
 	if err != nil {
 		return nil, err
