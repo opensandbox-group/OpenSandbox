@@ -45,6 +45,7 @@ from opensandbox.models.execd import (
 from opensandbox_mcp.server import (
     DEFAULT_MAX_OUTPUT_BYTES,
     MAX_FOREGROUND_OUTPUT_BYTES,
+    MAX_STREAM_MESSAGES,
     CommandExecution,
     ServerState,
     _truncate_utf8_prefix,
@@ -438,3 +439,68 @@ async def test_mcp2_command_run_schema_and_truncated_round_trip(
     kept = res.structured_content["logs"]["stdout"][0]["text"]
     assert len(kept.encode("utf-8")) == 32
     assert res.structured_content["omitted_bytes"] == (13 * 20) - 32
+
+
+async def test_tiny_fragment_stream_coalesces_messages_and_bounds_wire_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A yes '' stream emitting 65,536 single-byte '\\n' events must coalesce past
+    MAX_STREAM_MESSAGES so JSON-RPC framing overhead stays strictly bounded."""
+    sandbox = _FakeSandbox("sbx-yes")
+    events: list[EventNode] = [EventNode(type="init", text="exec-yes", timestamp=1)]
+    # 200 single-byte stderr chunks + empty chunk + 65,536 single-byte stdout '\n' chunks.
+    events.extend(
+        EventNode(type="stderr", text="!", timestamp=10 + i) for i in range(200)
+    )
+    events.append(EventNode(type="stderr", text="", timestamp=250))
+    events.extend(
+        EventNode(type="stdout", text="", timestamp=260)
+        for _ in range(2)
+    )
+    events.extend(
+        EventNode(type="stdout", text="\n", timestamp=300 + i)
+        for i in range(DEFAULT_MAX_OUTPUT_BYTES)
+    )
+    events.append(
+        EventNode(type="execution_complete", timestamp=99999, execution_time=50)
+    )
+    sandbox.commands.events = events
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            return sandbox
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        res = await mcp_session.call_tool(
+            "command_run",
+            {
+                "sandbox_id": "sbx-yes",
+                "command": "yes ''",
+                "connect_if_missing": True,
+            },
+        )
+
+    assert isinstance(res, types.CallToolResult)
+    assert res.is_error is False
+    assert res.structured_content is not None
+    stdout_msgs = res.structured_content["logs"]["stdout"]
+    stderr_msgs = res.structured_content["logs"]["stderr"]
+    assert len(stdout_msgs) == MAX_STREAM_MESSAGES
+    assert len(stderr_msgs) == MAX_STREAM_MESSAGES
+    kept_bytes = sum(len(m["text"].encode("utf-8")) for m in stdout_msgs) + sum(
+        len(m["text"].encode("utf-8")) for m in stderr_msgs
+    )
+    assert kept_bytes == DEFAULT_MAX_OUTPUT_BYTES
+    assert res.structured_content["truncated"] is True
+    assert res.structured_content["omitted_bytes"] == 200
+
+    # Without coalescing, 65,536 OutputMessage wrappers would serialize to ~9.8 MiB.
+    # With MAX_STREAM_MESSAGES=128 per stream, total CallToolResult JSON (including
+    # escaped "\\n" in structured_content + TextContent) stays ~357 KiB (< 400 KiB).
+    wire_bytes = len(res.model_dump_json(by_alias=True).encode("utf-8"))
+    assert wire_bytes < 400 * 1024
+

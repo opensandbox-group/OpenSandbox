@@ -930,6 +930,7 @@ def register_tools(
 
 DEFAULT_MAX_OUTPUT_BYTES = 65_536
 MAX_FOREGROUND_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_STREAM_MESSAGES = 128
 
 
 class CommandExecution(Execution):
@@ -975,14 +976,24 @@ def _truncate_utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, int]:
 class _BoundedOutputAccumulator:
     """UTF-8-safe bounded output accumulator for foreground command streams."""
 
-    def __init__(self, max_output_bytes: int) -> None:
+    def __init__(
+        self,
+        max_output_bytes: int,
+        *,
+        max_stream_messages: int = MAX_STREAM_MESSAGES,
+    ) -> None:
         self.max_output_bytes = max_output_bytes
+        self.max_stream_messages = max_stream_messages
         self.captured_bytes = 0
         self.omitted_bytes = 0
         self.stdout_truncated = False
         self.stderr_truncated = False
         self.stdout: list[OutputMessage] = []
         self.stderr: list[OutputMessage] = []
+        self._stdout_tail = bytearray()
+        self._stdout_tail_timestamp: int | None = None
+        self._stderr_tail = bytearray()
+        self._stderr_tail_timestamp: int | None = None
         self.init_id: str | None = None
         self.saw_stream_events = False
         self._budget_exhausted = False
@@ -1002,9 +1013,38 @@ class _BoundedOutputAccumulator:
         self.saw_stream_events = True
         self.append(message, is_stderr=True)
 
+    def _record_kept(
+        self,
+        message: OutputMessage,
+        kept_text: str,
+        *,
+        is_stderr: bool,
+    ) -> None:
+        target = self.stderr if is_stderr else self.stdout
+        tail = self._stderr_tail if is_stderr else self._stdout_tail
+        if len(target) < self.max_stream_messages - 1 and not tail:
+            if kept_text is message.text:
+                target.append(message)
+            else:
+                target.append(
+                    OutputMessage(
+                        text=kept_text,
+                         timestamp=message.timestamp,
+                         is_error=message.is_error,
+                    )
+                )
+            return
+        if not kept_text:
+            return
+        if is_stderr:
+            if self._stderr_tail_timestamp is None:
+                self._stderr_tail_timestamp = message.timestamp
+        elif self._stdout_tail_timestamp is None:
+            self._stdout_tail_timestamp = message.timestamp
+        tail.extend(kept_text.encode("utf-8"))
+
     def append(self, message: OutputMessage, *, is_stderr: bool) -> None:
         text = message.text
-        target = self.stderr if is_stderr else self.stdout
         if self._budget_exhausted:
             byte_len = len(text) if text.isascii() else len(text.encode("utf-8"))
             if byte_len > 0:
@@ -1019,7 +1059,7 @@ class _BoundedOutputAccumulator:
         remaining = self.max_output_bytes - self.captured_bytes
         if byte_len <= remaining:
             self.captured_bytes += byte_len
-            target.append(message)
+            self._record_kept(message, text, is_stderr=is_stderr)
             return
 
         kept_text, kept_bytes, omitted = _truncate_utf8_prefix(text, remaining)
@@ -1031,13 +1071,28 @@ class _BoundedOutputAccumulator:
         else:
             self.stdout_truncated = True
         if kept_text:
-            target.append(
+            self._record_kept(message, kept_text, is_stderr=is_stderr)
+
+    def build_logs(self) -> ExecutionLogs:
+        stdout = list(self.stdout)
+        if self._stdout_tail:
+            stdout.append(
                 OutputMessage(
-                    text=kept_text,
-                    timestamp=message.timestamp,
-                    is_error=message.is_error,
+                    text=self._stdout_tail.decode("utf-8"),
+                    timestamp=self._stdout_tail_timestamp or 0,
+                    is_error=False,
                 )
             )
+        stderr = list(self.stderr)
+        if self._stderr_tail:
+            stderr.append(
+                OutputMessage(
+                    text=self._stderr_tail.decode("utf-8"),
+                    timestamp=self._stderr_tail_timestamp or 0,
+                    is_error=True,
+                )
+            )
+        return ExecutionLogs(stdout=stdout, stderr=stderr)
 
 
 def _build_command_execution(
@@ -1068,10 +1123,7 @@ def _build_command_execution(
         error=execution.error,
         complete=execution.complete,
         exit_code=execution.exit_code,
-        logs=ExecutionLogs(
-            stdout=accumulator.stdout,
-            stderr=accumulator.stderr,
-        ),
+        logs=accumulator.build_logs(),
         truncated=accumulator.truncated,
         omitted_bytes=accumulator.omitted_bytes,
         stdout_truncated=accumulator.stdout_truncated,
