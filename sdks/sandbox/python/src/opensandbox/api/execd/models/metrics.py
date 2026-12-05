@@ -22,19 +22,28 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..types import UNSET, Unset
+
 T = TypeVar("T", bound="Metrics")
 
 
 @_attrs_define
 class Metrics:
-    """System resource usage metrics
+    """System resource usage metrics. Optional CPU throttling counters are relative to
+    the first valid reading for the current sandbox allocation. Unavailable counters
+    are omitted. Workload counters require a configured and active workload CPU quota.
 
-    Attributes:
-        cpu_count (float): Number of CPU cores Example: 4.0.
-        cpu_used_pct (float): CPU usage percentage Example: 45.5.
-        mem_total_mib (float): Total memory in MiB Example: 8192.0.
-        mem_used_mib (float): Used memory in MiB Example: 4096.0.
-        timestamp (int): Timestamp when metrics were collected (Unix milliseconds) Example: 1700000000000.
+        Attributes:
+            cpu_count (float): Number of CPU cores Example: 4.0.
+            cpu_used_pct (float): CPU usage percentage Example: 45.5.
+            mem_total_mib (float): Total memory in MiB Example: 8192.0.
+            mem_used_mib (float): Used memory in MiB Example: 4096.0.
+            timestamp (int): Timestamp when metrics were collected (Unix milliseconds) Example: 1700000000000.
+            cpu_nr_throttled (int | Unset): Number of periods throttled by the sandbox base CPU quota.
+            cpu_throttled_usec (int | Unset): Time throttled by the sandbox base CPU quota, in microseconds.
+            workload_cpu_nr_throttled (int | Unset): Number of periods throttled by the workload CPU quota (cgroup v2 only).
+            workload_cpu_throttled_usec (int | Unset): Time throttled by the workload CPU quota, in microseconds (cgroup v2
+                only).
     """
 
     cpu_count: float
@@ -42,6 +51,10 @@ class Metrics:
     mem_total_mib: float
     mem_used_mib: float
     timestamp: int
+    cpu_nr_throttled: int | Unset = UNSET
+    cpu_throttled_usec: int | Unset = UNSET
+    workload_cpu_nr_throttled: int | Unset = UNSET
+    workload_cpu_throttled_usec: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -55,6 +68,14 @@ class Metrics:
 
         timestamp = self.timestamp
 
+        cpu_nr_throttled = self.cpu_nr_throttled
+
+        cpu_throttled_usec = self.cpu_throttled_usec
+
+        workload_cpu_nr_throttled = self.workload_cpu_nr_throttled
+
+        workload_cpu_throttled_usec = self.workload_cpu_throttled_usec
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -66,6 +87,14 @@ class Metrics:
                 "timestamp": timestamp,
             }
         )
+        if cpu_nr_throttled is not UNSET:
+            field_dict["cpu_nr_throttled"] = cpu_nr_throttled
+        if cpu_throttled_usec is not UNSET:
+            field_dict["cpu_throttled_usec"] = cpu_throttled_usec
+        if workload_cpu_nr_throttled is not UNSET:
+            field_dict["workload_cpu_nr_throttled"] = workload_cpu_nr_throttled
+        if workload_cpu_throttled_usec is not UNSET:
+            field_dict["workload_cpu_throttled_usec"] = workload_cpu_throttled_usec
 
         return field_dict
 
@@ -82,12 +111,24 @@ class Metrics:
 
         timestamp = d.pop("timestamp")
 
+        cpu_nr_throttled = d.pop("cpu_nr_throttled", UNSET)
+
+        cpu_throttled_usec = d.pop("cpu_throttled_usec", UNSET)
+
+        workload_cpu_nr_throttled = d.pop("workload_cpu_nr_throttled", UNSET)
+
+        workload_cpu_throttled_usec = d.pop("workload_cpu_throttled_usec", UNSET)
+
         metrics = cls(
             cpu_count=cpu_count,
             cpu_used_pct=cpu_used_pct,
             mem_total_mib=mem_total_mib,
             mem_used_mib=mem_used_mib,
             timestamp=timestamp,
+            cpu_nr_throttled=cpu_nr_throttled,
+            cpu_throttled_usec=cpu_throttled_usec,
+            workload_cpu_nr_throttled=workload_cpu_nr_throttled,
+            workload_cpu_throttled_usec=workload_cpu_throttled_usec,
         )
 
         metrics.additional_properties = d

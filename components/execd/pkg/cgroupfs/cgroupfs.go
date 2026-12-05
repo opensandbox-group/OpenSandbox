@@ -34,12 +34,13 @@ import (
 // metrics, OOM watching, and eBPF observation stay anchored to the full
 // sandbox rather than narrowing to opensandbox-system.
 type SandboxV2Scope struct {
-	Mount       string
-	BaseRelPath string
-	BaseDir     string
-	SystemDir   string
-	WorkloadDir string
-	ExternalDir string
+	Mount                      string
+	BaseRelPath                string
+	BaseDir                    string
+	SystemDir                  string
+	WorkloadDir                string
+	ExternalDir                string
+	WorkloadCPUQuotaConfigured bool
 }
 
 var (
