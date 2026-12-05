@@ -21,7 +21,7 @@ for request/response validation and serialization.
 
 import ipaddress
 from datetime import datetime
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, RootModel, field_validator, model_validator
 from pydantic.alias_generators import to_camel
@@ -866,48 +866,11 @@ class Host(BaseModel):
     )
 
 
-class PVC(BaseModel):
-    """
-    Platform-managed named volume backend.
+ClaimName = Annotated[str, Field(pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", max_length=253)]
 
-    A runtime-neutral abstraction for referencing a platform-managed named volume.
-    If ``createIfNotExists`` is true (the default) and the volume does not
-    yet exist, it will be created automatically using the provisioning hints below.
 
-    - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
-    - Docker: maps to a Docker named volume (created via ``docker volume create``).
-    """
-
-    claim_name: str = Field(
-        ...,
-        description=(
-            "Name of the volume on the target platform. "
-            "In Kubernetes this is the PVC name; in Docker this is the named volume name."
-        ),
-        pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-        max_length=253,
-    )
-
-    create_if_not_exists: bool = Field(
-        True,
-        description=(
-            "When true, the volume is automatically created if it does not exist. "
-            "When false, referencing a non-existent volume fails with an error."
-        ),
-    )
-    delete_on_sandbox_termination: bool = Field(
-        False,
-        description=(
-            "When true, the volume is automatically removed when the sandbox is "
-            "deleted. Only applies to volumes that were auto-created by the server "
-            "on this request; pre-existing volumes are never removed. For "
-            "Kubernetes, the resulting PVC delete then triggers the bound PV's "
-            "StorageClass reclaim policy (Retain/Delete)."
-        ),
-    )
-
-    # Provisioning hints — used only when auto-creating a new volume.
-    # Ignored if the volume already exists on the platform.
+class PVCProvisioning(BaseModel):
+    claim_name: ClaimName = Field(description="Kubernetes claim name or Docker named volume name.")
     storage_class: Optional[str] = Field(
         None,
         description=(
@@ -937,6 +900,61 @@ class PVC(BaseModel):
         populate_by_name=True,
         extra="forbid",
     )
+
+
+class PVC(PVCProvisioning):
+    """
+    Platform-managed named volume backend.
+
+    A runtime-neutral abstraction for referencing a platform-managed named volume.
+    If ``createIfNotExists`` is true (the default) and the volume does not
+    yet exist, it will be created automatically using the provisioning hints below.
+
+    - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
+    - Docker: maps to a Docker named volume (created via ``docker volume create``).
+    """
+
+    create_if_not_exists: bool = Field(
+        True,
+        description=(
+            "When true, the volume is automatically created if it does not exist. "
+            "When false, referencing a non-existent volume fails with an error."
+        ),
+    )
+    delete_on_sandbox_termination: bool = Field(
+        False,
+        description=(
+            "When true, the volume is automatically removed when the sandbox is "
+            "deleted. Only applies to volumes that were auto-created by the server "
+            "on this request; pre-existing volumes are never removed. For "
+            "Kubernetes, the resulting PVC delete then triggers the bound PV's "
+            "StorageClass reclaim policy (Retain/Delete)."
+        ),
+    )
+
+
+class CreateWorkspaceVolumeRequest(PVCProvisioning):
+    labels: Dict[str, str] = Field(default_factory=dict)
+
+
+class WorkspaceVolume(BaseModel):
+    claim_name: str
+    uid: str
+    labels: Dict[str, str]
+    volume_name: Optional[str]
+    phase: str
+    deletion_pending: bool
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class WorkspaceVolumeDetail(WorkspaceVolume):
+    sandbox_ids: List[str]
+
+
+class ListWorkspaceVolumesResponse(BaseModel):
+    items: List[WorkspaceVolume]
+    pagination: "PaginationInfo"
 
 
 class OSSFS(BaseModel):

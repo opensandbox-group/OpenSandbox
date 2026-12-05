@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -429,6 +430,7 @@ type defaultAllocator struct {
 	store       allocationStore
 	syncer      allocationSyncer
 	client      client.Client
+	apiReader   client.Reader
 	algorithm   algorithm.Algorithm
 	recoverOnce sync.Once
 }
@@ -439,6 +441,7 @@ func NewDefaultAllocator(c client.Client, apiReader client.Reader) Allocator {
 		store:     newInMemoryAllocationStore(),
 		syncer:    newAnnoAllocationSyncer(c, apiReader),
 		client:    c,
+		apiReader: apiReader,
 		algorithm: &algorithm.PackedSchedule{},
 	}
 }
@@ -469,9 +472,9 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 	}
 
 	// Build available pod list using the already-fetched allocation to avoid an extra store read.
-	availablePods, err := allocator.getAvailablePodsFromAlloc(ctx, podAllocation, spec.Pods)
-	if err != nil {
-		return nil, err
+	var availablePods []string
+	if slices.ContainsFunc(allRequest, func(req *algorithm.SandboxRequest) bool { return req.PodSupplement > 0 }) {
+		availablePods = allocator.getAvailablePodsFromAlloc(ctx, podAllocation, spec.Pods)
 	}
 
 	// Run the allocation algorithm.
@@ -666,8 +669,9 @@ func (allocator *defaultAllocator) checkRecovery(ctx context.Context) error {
 	return nil
 }
 
-func (allocator *defaultAllocator) getAvailablePodsFromAlloc(_ context.Context, podAllocation map[string]string, pods []*corev1.Pod) ([]string, error) {
+func (allocator *defaultAllocator) getAvailablePodsFromAlloc(ctx context.Context, podAllocation map[string]string, pods []*corev1.Pod) []string {
 	availablePods := make([]string, 0)
+	checked := map[client.ObjectKey]error{}
 	for _, pod := range pods {
 		if _, ok := podAllocation[pod.Name]; ok {
 			continue
@@ -675,7 +679,11 @@ func (allocator *defaultAllocator) getAvailablePodsFromAlloc(_ context.Context, 
 		if !utils.IsPodReady(pod) {
 			continue
 		}
+		if err := checkPoolClaims(ctx, allocator.apiReader, pod.Namespace, pod.Spec.Volumes, checked); err != nil {
+			logf.FromContext(ctx).Error(err, "Skipping warm Pod with unavailable shared storage", "pod", pod.Name)
+			continue
+		}
 		availablePods = append(availablePods, pod.Name)
 	}
-	return availablePods, nil
+	return availablePods
 }

@@ -112,6 +112,7 @@ from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
 from opensandbox_server.api.templates import router as templates_router  # noqa: E402
+from opensandbox_server.api.volumes import router as volumes_router  # noqa: E402
 from opensandbox_server.integrations.otel import (  # noqa: E402
     setup_otel_metrics,
     setup_otel_tracing,
@@ -306,6 +307,7 @@ app.include_router(router)
 app.include_router(diagnostics_router)
 app.include_router(pool_router)
 app.include_router(templates_router)
+app.include_router(volumes_router)
 app.include_router(proxy_router)
 app.include_router(policy_router)
 app.include_router(credential_vault_router)
@@ -313,6 +315,7 @@ app.include_router(router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
 app.include_router(pool_router, prefix="/v1")
 app.include_router(templates_router, prefix="/v1")
+app.include_router(volumes_router, prefix="/v1")
 app.include_router(metrics_router, prefix="/v1")
 app.include_router(proxy_router, prefix="/v1")
 app.include_router(policy_router, prefix="/v1")
