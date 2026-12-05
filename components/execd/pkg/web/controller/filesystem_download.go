@@ -163,10 +163,10 @@ func probeStreamDownload(file *os.File, fileInfo os.FileInfo) (bool, int64, []by
 	}
 	end, seekErr := file.Seek(0, io.SeekEnd)
 	if seekErr != nil {
-		return true, 0, nil, nil
+		return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return true, 0, nil, nil
+		return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
 	}
 	if end == 0 {
 		var buf [1]byte
@@ -178,7 +178,7 @@ func probeStreamDownload(file *os.File, fileInfo os.FileInfo) (bool, int64, []by
 			return false, 0, nil, readErr
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return true, 0, nil, nil
+			return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
 		}
 	}
 	return false, end, nil, nil
