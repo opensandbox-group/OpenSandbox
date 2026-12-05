@@ -328,6 +328,9 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 	}
 	quarantined := false
 	if a.opts.SubjectQuarantine {
+		if err := a.checkQuarantineOwner(s, att.IP); err != nil {
+			return err
+		}
 		_, quarantined = a.quarantined[s]
 		if a.opts.QuarantineStatus != nil {
 			persisted, err := a.opts.QuarantineStatus(s)
@@ -617,7 +620,9 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
 	if a.opts.SubjectQuarantine {
-		a.writeQuarantineHeader(b)
+		if err := a.writeQuarantineHeader(b); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, dispatchV6Map)

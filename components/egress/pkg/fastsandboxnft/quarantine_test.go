@@ -126,6 +126,48 @@ func TestSubjectQuarantineRestoredBeforeBinding(t *testing.T) {
 	require.Empty(t, a.quarantined)
 	require.Contains(t, r.last(), "delete element inet "+TableName+" quarantined_v4 { 10.0.0.5 }")
 }
+func TestSubjectQuarantineReservesRestoredSlotUntilRemoval(t *testing.T) {
+	ctx := context.Background()
+	old, next := subject.FromSandboxUID("old"), subject.FromSandboxUID("next")
+	for _, addr := range []string{"::ffff:10.0.0.5", "fd00::5"} {
+		t.Run(addr, func(t *testing.T) {
+			r := &fakeRunner{}
+			ip := netip.MustParseAddr(addr)
+			a := NewApplier(r.Run, Options{SubjectQuarantine: true, Quarantined: map[subject.Subject]netip.Addr{old: ip}})
+			require.NoError(t, a.ApplyReset(ctx))
+			slot := testSlot("next", ip.Unmap().String())
+			before := r.count()
+			require.Error(t, a.ApplyDenyFirst(ctx, next, slot))
+			require.Equal(t, before, r.count())
+			require.Empty(t, a.subjects)
+			require.Equal(t, ip.Unmap(), a.quarantined[old])
+
+			other := testSlot("next", "10.0.0.9")
+			require.NoError(t, a.ApplyDenyFirst(ctx, next, other))
+			require.NoError(t, a.Quarantine(ctx, next))
+			before = r.count()
+			require.Error(t, a.ApplyDenyFirst(ctx, next, slot))
+			require.Equal(t, before, r.count())
+			require.Equal(t, other.IP, a.subjects[next].att.IP)
+			require.Equal(t, other.IP, a.quarantined[next])
+			require.NoError(t, a.Remove(ctx, old))
+			require.NoError(t, a.ApplyDenyFirst(ctx, next, slot))
+			require.Equal(t, ip.Unmap(), a.quarantined[next])
+		})
+	}
+}
+
+func TestSubjectQuarantineRejectsAmbiguousRestore(t *testing.T) {
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true, Quarantined: map[subject.Subject]netip.Addr{
+		subject.FromSandboxUID("a"): netip.MustParseAddr("10.0.0.5"),
+		subject.FromSandboxUID("b"): netip.MustParseAddr("::ffff:10.0.0.5"),
+	}})
+	require.Error(t, a.ApplyReset(context.Background()))
+	require.Zero(t, r.count())
+	require.False(t, a.tableReady)
+}
+
 func TestSubjectQuarantineOff(t *testing.T) {
 	r := &fakeRunner{}
 	a := NewApplier(r.Run)
