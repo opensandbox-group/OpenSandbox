@@ -42,6 +42,7 @@ const TableName = "opensandbox"
 const (
 	tableName                        = TableName
 	chainName                        = "egress"
+	wholeDNSGuardChain               = "established_whole_dns"
 	allowV4Set                       = "allow_v4"
 	allowV6Set                       = "allow_v6"
 	denyV4Set                        = "deny_v4"
@@ -664,14 +665,22 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	if ep := opts.Telemetry; ep != nil {
 		b.WriteString(buildTelemetryStatic(tableName, ep))
 	}
+	portDeny, portAllow := p.PortScopedRules()
 	// Explicit denies come before the DNS-learned accepts, mirroring the
 	// new-connection path: an allowed domain that re-resolves to an explicitly
 	// denied IP (shared CDN) must not resurrect a flow the caller asked to kill.
 	writeEstablishedTargets(&b, drops.DenyAddrs, drops.DenyPrefixes, drops.DenyPortDrops, "drop")
-	// DNS-learned allows bypass the removed-allow teardown so a later resolve
-	// (shared CDN IP) or a carried live lease is not pinned by a stale drop.
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, chainName, dynAllowV4Set)
-	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, dynAllowV6Set)
+	wholeVerdict := "accept"
+	if drops.guardWholeDNS && (opts.BlockDoT || opts.BlockDoH443 || len(portDeny)+len(denyV4)+len(denyV6) != 0) {
+		// A timed grant can bypass late drops only for traffic it could admit.
+		// The inherited keeps still protect legitimate old flows.
+		fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, wholeDNSGuardChain)
+		writeFreshDenies(&b, wholeDNSGuardChain, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "return")
+		fmt.Fprintf(&b, "add rule inet %s %s accept\n", tableName, wholeDNSGuardChain)
+		wholeVerdict = "jump " + wholeDNSGuardChain
+	}
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV4Set, wholeVerdict)
+	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV6Set, wholeVerdict)
 	// Then still-allowed destinations (keeps and the static allow sets), then
 	// removed allows, then the blanket verdict.
 	writeEstablishedTargets(&b, drops.KeepAddrs, drops.KeepPrefixes, drops.KeepPorts, "accept")
@@ -683,30 +692,8 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	} else {
 		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
 	}
-	if opts.BlockDoT {
-		fmt.Fprintf(&b, "add rule inet %s %s tcp dport 853 drop\n", tableName, chainName)
-		fmt.Fprintf(&b, "add rule inet %s %s udp dport 853 drop\n", tableName, chainName)
-	}
-	if opts.BlockDoH443 {
-		if len(dohBlockV4) == 0 && len(dohBlockV6) == 0 {
-			// strict: drop all 443 when enabled but no blocklist provided
-			fmt.Fprintf(&b, "add rule inet %s %s tcp dport 443 drop\n", tableName, chainName)
-		} else {
-			if len(dohBlockV4) > 0 {
-				fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s tcp dport 443 drop\n", tableName, chainName, dohBlockV4Set)
-			}
-			if len(dohBlockV6) > 0 {
-				fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s tcp dport 443 drop\n", tableName, chainName, dohBlockV6Set)
-			}
-		}
-	}
-	portDeny, portAllow := p.PortScopedRules()
-	// Port-scoped deny before every allow; port-scoped allow after the
-	// plain deny set, before the dynamic/plain allow sets.
-	writePortScopedRules(&b, portDeny, "drop")
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s drop\n", tableName, chainName, denyV4Set)
-	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s drop\n", tableName, chainName, denyV6Set)
-	writePortScopedRules(&b, portAllow, "accept")
+	writeFreshDenies(&b, chainName, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "drop")
+	writePortScopedRules(&b, chainName, portAllow, "accept")
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s accept\n", tableName, chainName, dynAllowV4Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s accept\n", tableName, chainName, dynAllowV6Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s accept\n", tableName, chainName, allowV4Set)
@@ -716,6 +703,29 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 
 	return b.String(), nil
+}
+
+// Use the same admission denies for fresh traffic and the ordinary DNS bypass.
+// The latter returns to inherited established keeps on a match.
+func writeFreshDenies(b *strings.Builder, chain string, opts Options, dohV4, dohV6 bool, portDeny []policy.PortScopedRule, verb string) {
+	if opts.BlockDoT {
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport 853 %s\n", tableName, chain, verb)
+		fmt.Fprintf(b, "add rule inet %s %s udp dport 853 %s\n", tableName, chain, verb)
+	}
+	if opts.BlockDoH443 {
+		if !dohV4 && !dohV6 {
+			fmt.Fprintf(b, "add rule inet %s %s tcp dport 443 %s\n", tableName, chain, verb)
+		}
+		if dohV4 {
+			fmt.Fprintf(b, "add rule inet %s %s ip daddr @%s tcp dport 443 %s\n", tableName, chain, dohBlockV4Set, verb)
+		}
+		if dohV6 {
+			fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s tcp dport 443 %s\n", tableName, chain, dohBlockV6Set, verb)
+		}
+	}
+	writePortScopedRules(b, chain, portDeny, verb)
+	fmt.Fprintf(b, "add rule inet %s %s ip daddr @%s %s\n", tableName, chain, denyV4Set, verb)
+	fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s %s\n", tableName, chain, denyV6Set, verb)
 }
 
 func writeEstablishedTargets(b *strings.Builder, addrs []netip.Addr, prefixes []netip.Prefix, ports []EstablishedPortDrop, verb string) {
@@ -800,7 +810,7 @@ func writeElements(b *strings.Builder, setName string, elems []string) {
 // declaration order. A rule with no Target applies to all destinations
 // (bare "tcp dport { ... }" covers both address families); the dport set
 // mixes ports and lo-hi intervals. TCP only.
-func writePortScopedRules(b *strings.Builder, rules []policy.PortScopedRule, verb string) {
+func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortScopedRule, verb string) {
 	for _, r := range rules {
 		members := make([]string, 0, len(r.Ports)+len(r.Ranges))
 		for _, port := range r.Ports {
@@ -811,14 +821,14 @@ func writePortScopedRules(b *strings.Builder, rules []policy.PortScopedRule, ver
 		}
 		portsClause := strings.Join(members, ", ")
 		if r.Target == "" {
-			fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n", tableName, chainName, portsClause, verb)
+			fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n", tableName, chain, portsClause, verb)
 			continue
 		}
 		daddr := "ip daddr"
 		if r.IsV6 {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chainName, daddr, r.Target, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
 	}
 }
 
