@@ -109,7 +109,8 @@ class _LazyEgressService(Egress):
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
         finally:
-            self._inflight = None
+            if self._inflight is asyncio.current_task():
+                self._inflight = None
 
     async def _resolve(self) -> Egress:
         if self._service is not None:
@@ -128,6 +129,8 @@ class _LazyEgressService(Egress):
         finally:
             self._waiters -= 1
             if cancelled and self._waiters == 0 and not task.done():
+                if self._inflight is task:
+                    self._inflight = None
                 task.cancel()
                 task.add_done_callback(
                     lambda t: t.exception() if not t.cancelled() else None
