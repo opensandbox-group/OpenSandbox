@@ -16,16 +16,19 @@ package nftables
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
@@ -86,38 +89,210 @@ func (e *resolvedDomain) nextExpiry() (earliest time.Time, renewable bool) {
 	return earliest, renewable
 }
 
+type grantReq struct {
+	ctx       context.Context
+	isDomain  bool
+	domain    string
+	deadlines map[netip.Addr]time.Time
+	epoch     uint64
+	done      chan struct{}
+	err       error
+	completed bool
+	canceled  bool
+}
+
 func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []ResolvedIP) error {
 	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.quiesced.Load() {
+		m.mu.Unlock()
 		return ErrQuiesced
 	}
 	if m.staticStateUncertain {
+		m.mu.Unlock()
 		return errStaticStateUncertain
 	}
 	if m.domainPolicy == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("no nftables policy applied; dropping resolved domain %q", domain)
 	}
 	if domain == "" || m.domainPolicy.Evaluate(domain) != policy.ActionAllow {
+		m.mu.Unlock()
 		return fmt.Errorf("resolved domain %q is no longer allowed", domain)
 	}
 	if m.domainPolicy.DefaultAction == policy.ActionAllow || len(ips) == 0 {
-		return m.addResolvedIPsLocked(ctx, ips)
+		return m.submitResolvedIPsLocked(ctx, ips)
 	}
+	return m.submitResolvedDomainLocked(ctx, domain, ips)
+}
+
+func (m *Manager) submitResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) error {
+	if len(ips) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	now := m.tracker.now()
+	deadlines := answerDeadlines(ips, now, len(ips))
+	if len(deadlines) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.deadlinesCoveredLocked(deadlines) {
+		direct := m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny
+		m.recordDynamicDeadlinesLocked(deadlines, direct)
+		m.mu.Unlock()
+		return nil
+	}
+	return m.enqueueGrantLocked(ctx, false, "", deadlines)
+}
+
+func (m *Manager) submitResolvedDomainLocked(ctx context.Context, domain string, ips []ResolvedIP) error {
 	now := m.tracker.now()
 	deadlines := answerDeadlines(ips, now, maxDomainAddresses)
 	if len(deadlines) == 0 {
+		m.mu.Unlock()
 		return nil
 	}
 	if len(deadlines) > maxDomainAddresses {
+		m.mu.Unlock()
 		return fmt.Errorf("too many DNS addresses to track for %q (limit %d)", domain, maxDomainAddresses)
 	}
+	if err := m.checkDomainCapacityLocked(domain, deadlines, now, nil); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if m.deadlinesCoveredLocked(deadlines) {
+		m.commitDomainObservationLocked(domain, deadlines, now)
+		m.recordDynamicDeadlinesLocked(deadlines, false)
+		m.mu.Unlock()
+		return nil
+	}
+	return m.enqueueGrantLocked(ctx, true, domain, deadlines)
+}
+
+// checkDomainCapacityLocked validates per-domain address and global domain
+// tracking budgets across both committed entries and in-flight grant requests.
+func (m *Manager) checkDomainCapacityLocked(domain string, deadlines map[netip.Addr]time.Time, now time.Time, extra []*grantReq) error {
+	addrCount := len(deadlines)
+	previous := m.domains[domain]
+	if previous != nil {
+		for addr, lease := range previous.addresses {
+			if _, inFresh := deadlines[addr]; !inFresh && m.holdsDomainCapacity(addr, lease, now) {
+				addrCount++
+				if addrCount > maxDomainAddresses {
+					return fmt.Errorf("no expired DNS address slot for %q (limit %d)", domain, maxDomainAddresses)
+				}
+			}
+		}
+	}
+	var inflightSeen map[netip.Addr]struct{}
+	checkInflightAddrs := func(reqs []*grantReq) error {
+		for _, r := range reqs {
+			if r.canceled || !r.isDomain || r.domain != domain {
+				continue
+			}
+			for addr := range r.deadlines {
+				if _, inFresh := deadlines[addr]; inFresh {
+					continue
+				}
+				if previous != nil {
+					if lease, exists := previous.addresses[addr]; exists && m.holdsDomainCapacity(addr, lease, now) {
+						continue
+					}
+				}
+				if _, seen := inflightSeen[addr]; seen {
+					continue
+				}
+				if inflightSeen == nil {
+					inflightSeen = make(map[netip.Addr]struct{})
+				}
+				inflightSeen[addr] = struct{}{}
+				addrCount++
+				if addrCount > maxDomainAddresses {
+					return fmt.Errorf("no expired DNS address slot for %q (limit %d)", domain, maxDomainAddresses)
+				}
+			}
+		}
+		return nil
+	}
+	if err := checkInflightAddrs(m.activeGrants); err != nil {
+		return err
+	}
+	if err := checkInflightAddrs(m.pendingGrants); err != nil {
+		return err
+	}
+	if err := checkInflightAddrs(extra); err != nil {
+		return err
+	}
+
+	if previous != nil {
+		return nil
+	}
+	var inflightDomains map[string]struct{}
+	collectDomains := func(reqs []*grantReq) {
+		for _, r := range reqs {
+			if r.canceled || !r.isDomain {
+				continue
+			}
+			if inflightDomains == nil {
+				inflightDomains = make(map[string]struct{})
+			}
+			inflightDomains[r.domain] = struct{}{}
+		}
+	}
+	collectDomains(m.activeGrants)
+	collectDomains(m.pendingGrants)
+	collectDomains(extra)
+	if _, alreadyReserved := inflightDomains[domain]; alreadyReserved {
+		return nil
+	}
+	if len(m.domains)+len(inflightDomains) < maxResolvedDomains {
+		return nil
+	}
+	liveExisting := 0
+	for candidate, tracked := range m.domains {
+		if _, reserved := inflightDomains[candidate]; reserved {
+			liveExisting++
+			continue
+		}
+		for address, lease := range tracked.addresses {
+			if m.holdsDomainCapacity(address, lease, now) {
+				liveExisting++
+				break
+			}
+		}
+	}
+	inflightNew := 0
+	for d := range inflightDomains {
+		if m.domains[d] == nil {
+			inflightNew++
+		}
+	}
+	if liveExisting+inflightNew+1 > maxResolvedDomains {
+		return fmt.Errorf("no expired DNS domain slot for %q (limit %d)", domain, maxResolvedDomains)
+	}
+	return nil
+}
+
+func (m *Manager) hasInflightDomainLocked(domain string) bool {
+	for _, r := range m.activeGrants {
+		if !r.canceled && r.isDomain && r.domain == domain {
+			return true
+		}
+	}
+	for _, r := range m.pendingGrants {
+		if !r.canceled && r.isDomain && r.domain == domain {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) commitDomainObservationLocked(domain string, deadlines map[netip.Addr]time.Time, now time.Time) {
 	entry := &resolvedDomain{addresses: make(map[netip.Addr]domainLease, len(deadlines))}
 	for addr, expiry := range deadlines {
 		entry.addresses[addr] = domainLease{dnsUntil: expiry, renewable: true}
 	}
-	var victim string
 	if previous := m.domains[domain]; previous != nil {
 		entry.lastAttempt = previous.lastAttempt
 		// Prefer live observations; use any remaining slots for expired
@@ -129,11 +304,8 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 				}
 				lease.renewable = true
 				entry.addresses[address] = lease
-			} else if m.holdsDomainCapacity(address, lease, now) {
+			} else if len(entry.addresses) < maxDomainAddresses && m.holdsDomainCapacity(address, lease, now) {
 				entry.addresses[address] = lease
-				if len(entry.addresses) > maxDomainAddresses {
-					return fmt.Errorf("no expired DNS address slot for %q (limit %d)", domain, maxDomainAddresses)
-				}
 			}
 		}
 		for address, lease := range previous.addresses {
@@ -146,6 +318,9 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 		}
 	} else if len(m.domains) >= maxResolvedDomains {
 		for candidate, tracked := range m.domains {
+			if m.hasInflightDomainLocked(candidate) {
+				continue
+			}
 			live := false
 			for address, lease := range tracked.addresses {
 				if m.holdsDomainCapacity(address, lease, now) {
@@ -154,22 +329,401 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 				}
 			}
 			if !live {
-				victim = candidate
+				delete(m.domains, candidate)
 				break
 			}
 		}
-		if victim == "" {
-			return fmt.Errorf("no expired DNS domain slot for %q (limit %d)", domain, maxResolvedDomains)
-		}
-	}
-	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
-		return err
-	}
-	if victim != "" {
-		delete(m.domains, victim)
 	}
 	m.domains[domain] = entry
+}
+
+func (m *Manager) recordDynamicDeadlinesLocked(deadlines map[netip.Addr]time.Time, markDirect bool) {
+	if markDirect && len(deadlines) != 0 {
+		if m.tracker.directIPs == nil {
+			m.tracker.directIPs = make(map[netip.Addr]struct{})
+		}
+	}
+	for addr, expiry := range deadlines {
+		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+			expiry = previous
+		}
+		m.tracker.dynamicIPs[addr] = expiry
+		if markDirect {
+			m.tracker.directIPs[addr] = struct{}{}
+		}
+	}
+}
+
+func (m *Manager) deadlinesCoveredLocked(deadlines map[netip.Addr]time.Time) bool {
+	if len(m.committedExpiry) == 0 {
+		return false
+	}
+	for addr, expiry := range deadlines {
+		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+			expiry = previous
+		}
+		committed, ok := m.committedExpiry[addr]
+		if !ok || expiry.After(committed) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) setCommittedExpiryLocked(addr netip.Addr, expiry time.Time) {
+	if m.committedExpiry == nil {
+		m.committedExpiry = make(map[netip.Addr]time.Time)
+	} else if _, exists := m.committedExpiry[addr]; !exists && len(m.committedExpiry) >= 256 {
+		now := m.tracker.now()
+		for k, exp := range m.committedExpiry {
+			if !exp.After(now) {
+				delete(m.committedExpiry, k)
+			}
+		}
+	}
+	if expiry.After(m.committedExpiry[addr]) {
+		m.committedExpiry[addr] = expiry
+	}
+}
+
+func (m *Manager) enqueueGrantLocked(ctx context.Context, isDomain bool, domain string, deadlines map[netip.Addr]time.Time) error {
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	req := &grantReq{
+		ctx:       ctx,
+		isDomain:  isDomain,
+		domain:    domain,
+		deadlines: deadlines,
+		epoch:     m.policyEpoch,
+		done:      make(chan struct{}),
+	}
+	m.pendingGrants = append(m.pendingGrants, req)
+	if !m.grantRunning && m.exclusiveWaiters == 0 {
+		m.startGrantWorkerLocked()
+	}
+	m.mu.Unlock()
+
+	select {
+	case <-req.done:
+		return req.err
+	case <-ctx.Done():
+		return m.cancelGrantReq(req, ctx.Err())
+	}
+}
+
+func (m *Manager) cancelGrantReq(req *grantReq, err error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.completed {
+		return req.err
+	}
+	req.canceled = true
+	req.completed = true
+	req.err = err
+	close(req.done)
+	return err
+}
+
+func (m *Manager) completeGrantReqLocked(req *grantReq, err error) {
+	if req.completed {
+		return
+	}
+	req.completed = true
+	req.err = err
+	close(req.done)
+}
+
+func (m *Manager) failPendingGrantsLocked(err error) {
+	for _, req := range m.pendingGrants {
+		m.completeGrantReqLocked(req, err)
+	}
+	m.pendingGrants = nil
+}
+
+// waitGrantDrainLocked waits for an active dynamic grant batch to finish its
+// nft execution. Caller holds m.mu; returns with m.mu held.
+func (m *Manager) waitGrantDrainLocked() {
+	for m.grantRunning {
+		done := m.grantDone
+		m.mu.Unlock()
+		<-done
+		m.mu.Lock()
+	}
+}
+
+// waitExclusiveLocked gives control operations (ApplyStatic, RemoveEnforcement,
+// refreshes) priority over queued dynamic grant batches and waits for any
+// running dynamic batch to finish before mutating the kernel ruleset.
+func (m *Manager) waitExclusiveLocked() {
+	if !m.grantRunning {
+		return
+	}
+	m.exclusiveWaiters++
+	m.waitGrantDrainLocked()
+	m.exclusiveWaiters--
+}
+
+func (m *Manager) kickPendingGrantsLocked() {
+	if m.quiesced.Load() {
+		m.failPendingGrantsLocked(ErrQuiesced)
+		return
+	}
+	if m.staticStateUncertain {
+		m.failPendingGrantsLocked(errStaticStateUncertain)
+		return
+	}
+	if len(m.pendingGrants) > 0 && !m.grantRunning && m.exclusiveWaiters == 0 {
+		m.startGrantWorkerLocked()
+	}
+}
+
+func (m *Manager) startGrantWorkerLocked() {
+	m.grantRunning = true
+	done := make(chan struct{})
+	m.grantDone = done
+	safego.Go(func() {
+		m.runGrantWorker(done)
+	})
+}
+
+func (m *Manager) revalidateGrantReqLocked(req *grantReq, now time.Time, admittedSoFar []*grantReq) error {
+	if req.isDomain {
+		if m.domainPolicy == nil {
+			return fmt.Errorf("no nftables policy applied; dropping resolved domain %q", req.domain)
+		}
+		if req.domain == "" || m.domainPolicy.Evaluate(req.domain) != policy.ActionAllow {
+			return fmt.Errorf("resolved domain %q is no longer allowed", req.domain)
+		}
+		if m.domainPolicy.DefaultAction == policy.ActionAllow {
+			req.isDomain = false
+		} else if err := m.checkDomainCapacityLocked(req.domain, req.deadlines, now, admittedSoFar); err != nil {
+			return err
+		}
+	}
+	req.epoch = m.policyEpoch
 	return nil
+}
+
+func (m *Manager) runGrantWorker(done chan struct{}) {
+	finishedCleanly := false
+	defer func() {
+		if finishedCleanly {
+			return
+		}
+		m.mu.Lock()
+		err := errors.New("nftables dynamic grant worker aborted")
+		for _, r := range m.activeGrants {
+			m.completeGrantReqLocked(r, err)
+		}
+		m.activeGrants = nil
+		m.failPendingGrantsLocked(err)
+		m.grantRunning = false
+		m.grantDone = nil
+		close(done)
+		m.mu.Unlock()
+	}()
+
+	for {
+		m.mu.Lock()
+		if m.exclusiveWaiters > 0 || len(m.pendingGrants) == 0 {
+			m.grantRunning = false
+			m.grantDone = nil
+			close(done)
+			finishedCleanly = true
+			m.mu.Unlock()
+			return
+		}
+		if m.quiesced.Load() {
+			m.failPendingGrantsLocked(ErrQuiesced)
+			m.grantRunning = false
+			m.grantDone = nil
+			close(done)
+			finishedCleanly = true
+			m.mu.Unlock()
+			return
+		}
+		if m.staticStateUncertain {
+			m.failPendingGrantsLocked(errStaticStateUncertain)
+			m.grantRunning = false
+			m.grantDone = nil
+			close(done)
+			finishedCleanly = true
+			m.mu.Unlock()
+			return
+		}
+
+		batch := m.pendingGrants
+		m.pendingGrants = nil
+		now := m.tracker.now()
+
+		admitted := batch[:0]
+		for _, req := range batch {
+			if req.canceled {
+				continue
+			}
+			if err := req.ctx.Err(); err != nil {
+				m.completeGrantReqLocked(req, err)
+				continue
+			}
+			if req.epoch != m.policyEpoch {
+				if err := m.revalidateGrantReqLocked(req, now, admitted); err != nil {
+					m.completeGrantReqLocked(req, err)
+					continue
+				}
+			}
+			admitted = append(admitted, req)
+		}
+		if len(admitted) == 0 {
+			m.mu.Unlock()
+			continue
+		}
+
+		var batchUpdates map[netip.Addr]time.Time
+		for _, req := range admitted {
+			for addr, expiry := range req.deadlines {
+				if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+					expiry = previous
+				}
+				if committed, ok := m.committedExpiry[addr]; ok && !expiry.After(committed) {
+					continue
+				}
+				if batchUpdates == nil {
+					batchUpdates = make(map[netip.Addr]time.Time, len(req.deadlines))
+				}
+				if expiry.After(batchUpdates[addr]) {
+					batchUpdates[addr] = expiry
+				}
+			}
+		}
+
+		if len(batchUpdates) == 0 {
+			m.commitGrantBatchLocked(admitted, nil, time.Time{})
+			m.mu.Unlock()
+			continue
+		}
+
+		buildAt := m.tracker.now()
+		script, confirmed := buildGrantBatchScript(batchUpdates, buildAt)
+		if script == "" {
+			m.commitGrantBatchLocked(admitted, nil, time.Time{})
+			m.mu.Unlock()
+			continue
+		}
+
+		m.activeGrants = admitted
+		runFn := m.run
+		batchCtx, cleanupCtx := buildGrantBatchContext(admitted)
+		m.mu.Unlock()
+
+		log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(confirmed), script)
+		_, runErr := runFn(batchCtx, script)
+		cleanupCtx()
+
+		m.mu.Lock()
+		m.activeGrants = nil
+		if runErr != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
+			if ApplyEffectOf(runErr) != ApplyUnchanged {
+				for addr := range confirmed {
+					delete(m.committedExpiry, addr)
+				}
+			}
+			for _, req := range admitted {
+				if !req.canceled {
+					m.completeGrantReqLocked(req, runErr)
+				}
+			}
+			m.mu.Unlock()
+			continue
+		}
+
+		telemetry.RecordNftablesUpdate()
+		m.commitGrantBatchLocked(admitted, confirmed, buildAt)
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[netip.Addr]time.Time, buildAt time.Time) {
+	commitNow := m.tracker.now()
+	directForPlain := m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny
+	for _, req := range admitted {
+		if req.canceled {
+			continue
+		}
+		if req.isDomain {
+			m.commitDomainObservationLocked(req.domain, req.deadlines, commitNow)
+			m.recordDynamicDeadlinesLocked(req.deadlines, false)
+		} else {
+			m.recordDynamicDeadlinesLocked(req.deadlines, directForPlain)
+		}
+		if len(confirmed) != 0 {
+			for addr := range req.deadlines {
+				cExp, ok := confirmed[addr]
+				if !ok {
+					continue
+				}
+				eff := m.tracker.dynamicIPs[addr]
+				if eff.After(buildAt) {
+					sec := int((eff.Sub(buildAt) + time.Second - time.Nanosecond) / time.Second)
+					if reqConfirmed := buildAt.Add(time.Duration(sec) * time.Second); reqConfirmed.Before(cExp) {
+						cExp = reqConfirmed
+					}
+				}
+				m.setCommittedExpiryLocked(addr, cExp)
+			}
+		}
+		m.completeGrantReqLocked(req, nil)
+	}
+}
+
+func buildGrantBatchScript(deadlines map[netip.Addr]time.Time, buildAt time.Time) (string, map[netip.Addr]time.Time) {
+	var b strings.Builder
+	confirmed := make(map[netip.Addr]time.Time, len(deadlines))
+	for addr, expiry := range deadlines {
+		rem := expiry.Sub(buildAt)
+		if rem <= 0 {
+			continue
+		}
+		// nft uses whole seconds; round up rather than shorten the deadline.
+		ttlArg := rem + time.Second - time.Nanosecond
+		sec := int(ttlArg / time.Second)
+		if sec <= 0 {
+			continue
+		}
+		WriteTimedElement(&b, tableName, resolvedIPSet(addr), addr, ttlArg)
+		confirmed[addr] = buildAt.Add(time.Duration(sec) * time.Second)
+	}
+	return b.String(), confirmed
+}
+
+func buildGrantBatchContext(admitted []*grantReq) (context.Context, func()) {
+	if len(admitted) == 1 {
+		return admitted[0].ctx, func() {}
+	}
+	for _, r := range admitted {
+		if r.ctx.Done() == nil {
+			return context.Background(), func() {}
+		}
+	}
+	batchCtx, cancel := context.WithCancel(context.Background())
+	var remaining atomic.Int32
+	remaining.Store(int32(len(admitted)))
+	stops := make([]func() bool, len(admitted))
+	for i, r := range admitted {
+		stops[i] = context.AfterFunc(r.ctx, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		})
+	}
+	return batchCtx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 // holdsDomainCapacity is called with m.mu held. Activity may extend this
@@ -323,6 +877,8 @@ func (m *Manager) refreshDomains(ctx context.Context, lookup func(context.Contex
 func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *resolvedDomain, ips []ResolvedIP) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.waitExclusiveLocked()
+	defer m.kickPendingGrantsLocked()
 	if m.quiesced.Load() || m.staticStateUncertain || ctx.Err() != nil || m.domains[domain] != entry || m.domainPolicy == nil || m.domainPolicy.Evaluate(domain) != policy.ActionAllow {
 		return nil
 	}

@@ -377,6 +377,8 @@ func TestManagerQuiescence_AdmittedDomainRefreshCompletes(t *testing.T) {
 
 func TestManagerQuiescence_AlreadyRunningWriter(t *testing.T) {
 	m, r := seededQuiescenceManager(t, false)
+	now := m.tracker.now().Add(time.Second)
+	m.tracker.now = func() time.Time { return now }
 	entered, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()

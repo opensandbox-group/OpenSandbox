@@ -100,6 +100,8 @@ func (t *connectionTracker) run(ctx context.Context, interval time.Duration, man
 func (t *connectionTracker) refreshActiveConnections(ctx context.Context, connections []tcpConnection, manager *Manager) error {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	manager.waitExclusiveLocked()
+	defer manager.kickPendingGrantsLocked()
 	if manager.quiesced.Load() {
 		return ErrQuiesced
 	}
@@ -107,14 +109,27 @@ func (t *connectionTracker) refreshActiveConnections(ctx context.Context, connec
 		return errStaticStateUncertain
 	}
 	plan := t.refreshCandidates(connections)
+	for addr, exp := range manager.committedExpiry {
+		if !exp.After(plan.at) {
+			delete(manager.committedExpiry, addr)
+		}
+	}
 	credits := manager.authorizeDNSRefreshLocked(&plan)
 	if len(plan.addresses) > 0 {
 		script := buildRefreshResolvedIPsScript(tableName, plan.addresses)
 		if _, err := manager.run(ctx, script); err != nil {
+			if ApplyEffectOf(err) != ApplyUnchanged {
+				for _, addr := range plan.addresses {
+					delete(manager.committedExpiry, addr)
+				}
+			}
 			return err
 		}
 		telemetry.RecordNftablesUpdate()
 		grace := plan.at.Add(dynSetTimeoutS * time.Second)
+		for _, addr := range plan.addresses {
+			manager.setCommittedExpiryLocked(addr, grace)
+		}
 		for _, credit := range credits {
 			lease := credit.domain.addresses[credit.addr]
 			lease.tcpUntil = grace
