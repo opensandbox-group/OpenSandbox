@@ -3,16 +3,20 @@
 
 """Lifecycle teardown through real mitmdump, subject IPC and loopback sockets."""
 
+import base64
+import hashlib
 import os
 import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import test_credential_bound_runtime as h
+import test_subject_recovery_runtime as recovery
 from test_subject_admission_runtime import SubjectHarness
 
 
@@ -174,6 +178,90 @@ class SubjectTeardownRuntimeTest(unittest.TestCase):
         self.assertNotIn("/v1/revived", self.paths)
         status, payload = fresh.request("GET", "/v1/again", h.BOUND)
         self.assertEqual((status, payload["private_token"]), (200, h.SECRET_TWO))
+
+    def test_source_reuse_fences_inflight_prehello_and_late_commit(self):
+        finished, held_tokens = threading.Event(), []
+        origin = self.h.origin.RequestHandlerClass
+
+        class HeldOrigin(origin):
+            def do_GET(self):
+                held = self.path == "/v1/held-a"
+                if held:
+                    held_tokens.append(self.headers.get("Private-Token", ""))
+                try:
+                    super().do_GET()
+                except (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError):
+                    if not held:
+                        raise
+                finally:
+                    if held:
+                        finished.set()
+        self.h.origin.RequestHandlerClass = HeldOrigin
+        self.enroll("a")
+        decrypted, token = self.open()
+        self.assertEqual(token, h.SECRET_ONE)
+        opaque, token = self.open(opaque=True)
+        self.assertEqual(token, "")
+        prehello = self.h.tunnel_only()
+        self.addCleanup(prehello.close)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.h.origin.held_requests["/v1/held-a"] = (entered, release)
+        inflight = self.h.connect(sni=h.BOUND, trust="mitm")
+        self.addCleanup(inflight.close)
+        inflight.tls.sendall(
+            f"GET /v1/held-a HTTP/1.1\r\nHost: {h.BOUND}\r\nConnection: keep-alive\r\n\r\n".encode())
+        self.assertTrue(entered.wait(5), "A's request never entered the origin")
+        self.assertEqual(held_tokens, [h.SECRET_ONE])
+
+        # Prepare A's successor snapshot before revocation, but delay Commit.
+        payload = h.decision_payload([h.binding(h.SECRET_ONE)], [h.SECRET_ONE], 2, 0)
+        revision = dict(controlGeneration=h.CONTROL, subjectGeneration="a",
+                        decisionEpoch=2, vaultRevision=2, policyEpoch=0,
+                        digest=hashlib.sha256(payload).hexdigest())
+        target_a = dict(subjectKey="subject-a", subjectGeneration="a")
+        candidate = dict(target=target_a, revision=revision)
+        status, ack_a = self.h.command("/v2/revisions/prepare", dict(
+            **candidate, payload=base64.b64encode(payload).decode()))
+        self.assertEqual((status, ack_a["revision"]), (200, revision))
+
+        status, receipt = self.h.receipt("unload", "a")
+        self.assertEqual(status, 200)
+        self.assertEqual(receipt["result"]["unload"]["remainingConnections"], 0)
+        status, receipt = self.h.receipt("register", "b", "127.0.0.1")
+        self.assertEqual((status, receipt["result"]["outcome"]), (200, "registered"))
+        for sock in (decrypted.tls, opaque.tls, inflight.tls, prehello):
+            self.assert_closed(sock)
+        served = list(self.paths)
+        for trust in ("mitm", "origin"):
+            with self.subTest(window_trust=trust):
+                recovery.SubjectRecoveryRuntimeTest.assert_denied_handshake(self, trust)
+        self.assertEqual(self.paths, served)
+        status, body = self.h.command("/v2/revisions/commit", candidate)
+        self.assertEqual((status, body.get("error")), (404, "subject_unknown"))
+        target_b = dict(subjectKey="subject-b", subjectGeneration="b")
+        active = dict(target=target_b, controlGeneration=h.CONTROL)
+        self.assertEqual(self.h.command("/v2/revisions/active", active), (200, {"revision": None}))
+
+        self.h.install_subject("b", secret=h.SECRET_TWO)
+        fresh, token = self.open()
+        self.assertEqual(token, h.SECRET_TWO)
+        status, ack_b = self.h.command("/v2/revisions/active", active)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(ack_a["revision"]["subjectGeneration"], ack_b["revision"]["subjectGeneration"])
+        self.assertEqual(self.h.command("/v2/revisions/commit", candidate), (404, {"error": "subject_unknown"}))
+        self.assertEqual(self.h.command("/v2/revisions/active", active), (200, ack_b))
+        release.set()
+        self.assertTrue(finished.wait(5), "origin did not finish A's retired response")
+        for connection in (decrypted, opaque, inflight):
+            with self.assertRaises((h.ClientError, OSError, ConnectionError)):
+                connection.request("GET", "/v1/retired", h.BOUND)
+        self.assertNotIn("/v1/retired", self.paths)
+        self.assertEqual(fresh.request("GET", "/v1/b-only", h.BOUND)[1]["private_token"], h.SECRET_TWO)
+        self.assertIsNone(self.h.process.poll())
+        self.h.process.terminate()
+        self.h.process.wait(timeout=5)
+        self.assert_clean_log()
 
 
 if __name__ == "__main__":

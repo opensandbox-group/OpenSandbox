@@ -524,7 +524,7 @@ class TestSkillCliAlignment:
         assert {
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
             "--credential-proxy", "--volumes-file", "--skip-health-check",
-            "--ready-timeout", "--template", "--snapshot-id", "-o", "--output",
+            "--ready-timeout", "--template", "--snapshot-id", "--inherit-snapshot-resources", "-o", "--output",
         } <= _option_names(create_cmd)
         assert {"--skip-health-check", "--resume-timeout", "-o", "--output"} <= _option_names(resume_cmd)
         assert {"-p", "--port", "-o", "--output"} <= _option_names(endpoint_cmd)

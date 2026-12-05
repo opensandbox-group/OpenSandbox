@@ -26,6 +26,7 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/coder/websocket"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -83,6 +84,7 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if w.director != nil {
 		w.director(r, requestHeader)
 	}
+	ingressTracePropagator.Inject(r.Context(), propagation.HeaderCarrier(requestHeader))
 
 	dialCtx, cancelDial := context.WithTimeout(r.Context(), backendHandshakeTimeout)
 	defer cancelDial()
@@ -147,7 +149,9 @@ func (w *webSocketProxy) handleBackendDialError(rw http.ResponseWriter, r *http.
 		w.responseObserver(backendResp)
 	}
 	if backendResp == nil && r.Context().Err() == nil && w.errorObserver != nil {
-		w.errorObserver(dialErr)
+		if config := fastPathDialConfigFromContext(r.Context()); config == nil || !config.alreadyNotified() {
+			w.errorObserver(dialErr)
+		}
 	}
 	Logger.With(slogger.Field{Key: "error", Value: dialErr}).Errorf("WebSocketProxy: couldn't dial to remote backend")
 	if backendResp != nil {

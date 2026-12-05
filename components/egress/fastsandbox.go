@@ -46,7 +46,7 @@ import (
 // upstream proxy (nil when disabled): containment is enforced profile-wide
 // in the nft table and the proxy hostname is registered as an infra domain
 // on the shared dnsproxy.
-func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec) {
+func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode fastSandboxInterceptionMode) {
 	log.Infof("egress profile: fast-sandbox (multi-sandbox control plane)")
 	actionsAPIVersion, err := constants.ParseFastSandboxActionsAPIVersion(os.Getenv(constants.EnvFastSandboxActionsAPIVersion))
 	if err != nil {
@@ -56,9 +56,11 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
 	}
 
-	otelShutdown, err := telemetry.Init(ctx)
+	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, actionsAPIVersion, log.Infof)
+
+	otelShutdown, err := telemetry.InitWithTracing(ctx)
 	if err != nil {
-		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
+		log.Warnf("OpenTelemetry telemetry disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
 	}
 	if otelShutdown != nil {
@@ -77,7 +79,15 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	}
 	log.Infof("loaded %d always-deny rule(s), %d always-allow rule(s) from /var/egress/rules", len(alwaysDeny), len(alwaysAllow))
 
-	podNft := fastsandboxnft.NewApplier(nil, fastSandboxNftOptions(upstreamSpec))
+	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
+	dropRuntime, closeDrop, err := startDropTelemetry(ctx, fastsandboxnft.TableName, fastsandboxnft.DefaultRunner, subjectDropResolver(reg))
+	if err != nil {
+		log.Fatalf("drop telemetry configuration: %v", err)
+	}
+	defer closeDrop()
+	nftOptions := fastSandboxNftOptions(upstreamSpec)
+	nftOptions.DropTelemetry = dropRuntime
+	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
 	// containment BEFORE touching the previous generation's kernel table.
 	dnsAddr := ":15353"
@@ -101,7 +111,6 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	}
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
 
-	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	// The startup snapshot above is re-staged by the reload job every minute,
@@ -170,6 +179,11 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		dports, err := constants.BuildMitmproxyPorts(os.Getenv(constants.EnvMitmproxyExtraPorts))
 		if err != nil {
 			log.Fatalf("fast-sandbox mitmproxy ports: %v", err)
+		}
+		// Clear any stale interception table left by a previous generation so a
+		// restart with no replayed bindings never retains old sandbox entries.
+		if err := iptables.RemoveMitmRedirects(); err != nil {
+			log.Warnf("fast-sandbox mitmproxy: stale redirect table cleanup failed (ignored): %v", err)
 		}
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
 		if mitm.subjectOwner != nil {

@@ -40,6 +40,7 @@ type runtimeView struct {
 
 const (
 	terminalPodFailedReason           = "PodFailed"
+	terminalPodDisruptedReason        = "PodDisrupted"
 	terminalContainerFailedReason     = "ContainerFailed"
 	terminalInitContainerFailedReason = "InitContainerFailed"
 	containerCompletedReason          = "Completed"
@@ -267,7 +268,8 @@ func getTerminalPodFailureReasonAndMessage(pod *corev1.Pod) (string, string, boo
 		if pod.Status.Message != "" {
 			message += ": " + pod.Status.Message
 		}
-		return terminalPodFailedReason, message, true
+		reason, message := withPodDisruption(pod, terminalPodFailedReason, message)
+		return reason, message, true
 	}
 
 	// A Running pod can be terminal even before Kubernetes flips its phase: when
@@ -319,7 +321,23 @@ func terminatedContainerFailure(pod *corev1.Pod, status *corev1.ContainerStatus,
 	if terminated.Message != "" {
 		message += ": " + terminated.Message
 	}
+	if pod.Status.Reason != "" {
+		message += "; pod reason=" + pod.Status.Reason
+	}
+	reason, message = withPodDisruption(pod, reason, message)
 	return reason, message, true
+}
+
+func withPodDisruption(pod *corev1.Pod, reason, message string) (string, string) {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.DisruptionTarget && condition.Status == corev1.ConditionTrue {
+			if condition.Reason != "" {
+				message += "; disruption=" + condition.Reason
+			}
+			return terminalPodDisruptedReason, message
+		}
+	}
+	return reason, message
 }
 
 // Sidecars can keep a completed Pod Running; use the main container's final exit to avoid regressing to Pending.
@@ -584,7 +602,7 @@ func hasTerminalPodFailureCondition(conditions []sandboxv1alpha1.BatchSandboxCon
 			continue
 		}
 		switch condition.Reason {
-		case terminalPodFailedReason, terminalContainerFailedReason, terminalInitContainerFailedReason:
+		case terminalPodFailedReason, terminalPodDisruptedReason, terminalContainerFailedReason, terminalInitContainerFailedReason:
 			return true
 		}
 	}

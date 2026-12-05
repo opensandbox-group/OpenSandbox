@@ -437,6 +437,62 @@ func TestExchangeCredentialVaultRoundTrip(t *testing.T) {
 	require.Equal(t, `{"credential":"spi-signer"}`, string(typelessWithName))
 }
 
+func TestExchangeCredentialVaultBodyDigestRoundTrip(t *testing.T) {
+	_, client := newEgressServer(t, func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/credential-vault", r.URL.Path)
+		status := http.StatusOK
+		if r.Method == http.MethodPost {
+			var body struct {
+				Bindings []struct {
+					Auth map[string]any `json:"auth"`
+				} `json:"bindings"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			require.Len(t, body.Bindings, 2)
+			require.Equal(t, map[string]any{"credential": "spi-signer"}, body.Bindings[0].Auth)
+			require.Equal(t, map[string]any{"credential": "spi-signer", "bodyDigest": "sha256"}, body.Bindings[1].Auth)
+			status = http.StatusCreated
+		} else {
+			require.Equal(t, http.MethodGet, r.Method)
+		}
+		jsonResponse(w, status, json.RawMessage(`{
+			"revision": 3,
+			"credentials": [{"name": "spi-signer", "sourceType": "exchange", "revision": 3}],
+			"bindings": [
+				{"name": "internal-api", "revision": 3, "auth": {"credential": "spi-signer"}},
+				{"name": "digest-api", "revision": 3, "auth": {"credential": "spi-signer", "bodyDigest": "sha256"}}
+			]
+		}`))
+	})
+	ctx := context.Background()
+	created, err := client.CreateCredentialVault(ctx, CredentialVaultCreateRequest{
+		Credentials: []Credential{{
+			Name:   "spi-signer",
+			Source: CredentialSource{Type: CredentialSourceExchange, Endpoint: "unix:///run/spi/spi.sock"},
+		}},
+		Bindings: []CredentialBinding{
+			{
+				Name:  "internal-api",
+				Match: CredentialMatch{Hosts: []string{"*.internal.example.com"}},
+				Auth:  CredentialAuth{Credential: "spi-signer"},
+			},
+			{
+				Name:  "digest-api",
+				Match: CredentialMatch{Hosts: []string{"digest.example.com"}},
+				Auth:  CredentialAuth{Credential: "spi-signer", BodyDigest: "sha256"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	read, err := client.GetCredentialVault(ctx)
+	require.NoError(t, err)
+	for _, state := range []*CredentialVaultState{created, read} {
+		require.Len(t, state.Bindings, 2)
+		require.Equal(t, &CredentialAuthMetadata{Credential: "spi-signer"}, state.Bindings[0].Auth)
+		require.Equal(t, &CredentialAuthMetadata{Credential: "spi-signer", BodyDigest: "sha256"}, state.Bindings[1].Auth)
+	}
+}
+
 func TestCreateSandboxRequestIncludesCredentialProxy(t *testing.T) {
 	data, err := json.Marshal(CreateSandboxRequest{
 		Image:           &ImageSpec{URI: "python:3.12"},

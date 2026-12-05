@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -709,4 +711,204 @@ func TestExecuteCodeStreamIOPubErrorSurvivesConnectionLoss(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecuteCodeStreamReusesConnectionAndClearsStateOnIdleDisconnect(t *testing.T) {
+	dropIdle := make(chan struct{})
+	var sessionsMu sync.Mutex
+	var sessions []string
+	server := createTestServer(t, func(conn *websocket.Conn) {
+		for i := 1; i <= 2; i++ {
+			var req Message
+			if err := conn.ReadJSON(&req); err != nil {
+				t.Errorf("read request %d: %v", i, err)
+				return
+			}
+			sessionsMu.Lock()
+			sessions = append(sessions, req.Header.Session)
+			sessionsMu.Unlock()
+			sendStatus(conn, StateBusy, req.Header)
+			streamContent, _ := json.Marshal(StreamOutput{Name: StreamStdout, Text: "ok\n"})
+			_ = conn.WriteJSON(Message{
+				Header:       Header{MessageID: "stream-msg", MessageType: string(MsgStream)},
+				ParentHeader: req.Header,
+				Content:      json.RawMessage(streamContent),
+			})
+			sendExecuteReply(conn, i, req.Header)
+			sendStatus(conn, StateIdle, req.Header)
+		}
+		<-dropIdle
+		// Returning closes the websocket while the client is idle.
+	})
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/kernels/test-kernel-id/channels"
+	client := NewClient("", nil)
+	require.NotEmpty(t, client.SessionID())
+	require.NoError(t, client.Connect(wsURL))
+	defer client.Disconnect()
+
+	for i := 0; i < 2; i++ {
+		results := make(chan *ExecutionResult, 10)
+		require.NoError(t, client.ExecuteCodeStream("print('ok')", results))
+		got := collectUntilClosed(t, results, 3*time.Second)
+		require.NotEmpty(t, got)
+		require.Positive(t, got[len(got)-1].ExecutionTime)
+		require.True(t, client.IsConnected(), "connection must stay open after normal completion")
+		client.mu.Lock()
+		activeAfterClose := client.activeState
+		client.mu.Unlock()
+		require.Nil(t, activeAfterClose, "activeState must be detached before resultChan closes")
+	}
+	sessionsMu.Lock()
+	gotSessions := append([]string(nil), sessions...)
+	sessionsMu.Unlock()
+	require.Equal(t, []string{client.SessionID(), client.SessionID()}, gotSessions)
+
+	close(dropIdle)
+	require.Eventually(t, func() bool {
+		return !client.IsConnected()
+	}, 2*time.Second, 10*time.Millisecond, "idle server disconnect must clear connection state")
+
+	err := client.ExecuteCodeStream("print('after drop')", make(chan *ExecutionResult, 1))
+	require.ErrorIs(t, err, ErrNotConnected)
+}
+
+func TestExecuteCodeStreamClosesConnectionOnKernelDied(t *testing.T) {
+	serverDone := make(chan struct{})
+	defer close(serverDone)
+	server := createTestServer(t, func(conn *websocket.Conn) {
+		var req Message
+		if err := conn.ReadJSON(&req); err != nil {
+			return
+		}
+		sendStatus(conn, StateBusy, req.Header)
+		sendStatus(conn, StateDead, Header{})
+		<-serverDone
+	})
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/kernels/k/channels"
+	client := NewClient("", nil)
+	require.NoError(t, client.Connect(wsURL))
+	defer client.Disconnect()
+
+	results := make(chan *ExecutionResult, 10)
+	require.NoError(t, client.ExecuteCodeStream("import os; os._exit(1)", results))
+	got := collectUntilClosed(t, results, 3*time.Second)
+	require.NotEmpty(t, got)
+	require.NotNil(t, got[len(got)-1].Error)
+	require.Equal(t, "KernelDied", got[len(got)-1].Error.EName)
+	require.False(t, client.IsConnected(), "kernel death must close the stale websocket")
+}
+
+func TestExecuteCodeStreamDelayedConnectionLossDoesNotCloseReplacementConn(t *testing.T) {
+	var connCount atomic.Int32
+	server := createTestServer(t, func(conn *websocket.Conn) {
+		connNum := connCount.Add(1)
+		if connNum == 1 {
+			_, _, _ = conn.ReadMessage()
+			return
+		}
+		var req Message
+		if err := conn.ReadJSON(&req); err != nil {
+			return
+		}
+		sendStatus(conn, StateBusy, req.Header)
+		streamContent, _ := json.Marshal(StreamOutput{Name: StreamStdout, Text: "fresh-ok\n"})
+		_ = conn.WriteJSON(Message{
+			Header:       Header{MessageID: "stream-msg", MessageType: string(MsgStream)},
+			ParentHeader: req.Header,
+			Content:      json.RawMessage(streamContent),
+		})
+		sendExecuteReply(conn, 1, req.Header)
+		sendStatus(conn, StateIdle, req.Header)
+		_, _, _ = conn.ReadMessage()
+	})
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/kernels/k/channels"
+	client := NewClient("", nil)
+	require.NoError(t, client.Connect(wsURL))
+	defer client.Disconnect()
+
+	state1 := newStreamExecutionState(time.Now())
+	state1.requestID = "req-1"
+	results1 := make(chan *ExecutionResult, 10)
+	client.registerExecuteCodeStreamHandlers(state1, results1)
+
+	// Simulate receiveMessages(conn1) clearing c.conn and capturing onConnectionLost,
+	// then pausing before invoking onConnectionLost while the next cell dials conn2.
+	client.mu.Lock()
+	oldConn := client.conn
+	staleOnLost := client.onConnectionLost
+	client.conn = nil
+	client.onConnectionLost = nil
+	client.mu.Unlock()
+	require.NotNil(t, oldConn)
+	require.NotNil(t, staleOnLost)
+	_ = oldConn.Close()
+
+	require.NoError(t, client.Connect(wsURL))
+	client.mu.Lock()
+	replacementConn := client.conn
+	client.mu.Unlock()
+	require.NotNil(t, replacementConn)
+	require.NotSame(t, oldConn, replacementConn)
+
+	// Run the delayed callback from conn1 while activeState is still state1.
+	staleOnLost(&websocket.CloseError{Code: websocket.CloseAbnormalClosure})
+
+	got1 := collectUntilClosed(t, results1, 3*time.Second)
+	require.Len(t, got1, 1)
+	require.NotNil(t, got1[0].Error)
+	require.Equal(t, "KernelConnectionLost", got1[0].Error.EName)
+
+	require.True(t, client.IsConnected(), "delayed loss callback from old socket must not close replacement socket")
+	client.mu.Lock()
+	currentConn := client.conn
+	client.mu.Unlock()
+	require.Same(t, replacementConn, currentConn)
+
+	results2 := make(chan *ExecutionResult, 10)
+	require.NoError(t, client.ExecuteCodeStream("print('fresh-ok')", results2))
+	got2 := collectUntilClosed(t, results2, 3*time.Second)
+	require.Len(t, got2, 2)
+	require.Equal(t, "fresh-ok\n", got2[0].Stream[0].Text)
+	require.Positive(t, got2[1].ExecutionTime)
+	require.Equal(t, int32(2), connCount.Load(), "next execution must use the replacement socket directly")
+}
+
+func TestExecuteCodeStreamWriteErrorClearsConnection(t *testing.T) {
+	serverDone := make(chan struct{})
+	defer close(serverDone)
+	server := createTestServer(t, func(conn *websocket.Conn) {
+		<-serverDone
+	})
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/kernels/k/channels"
+	client := NewClient("", nil)
+	require.NoError(t, client.Connect(wsURL))
+	defer client.Disconnect()
+
+	// Force WriteJSON to fail deterministically while receiveMessages stays idle.
+	client.mu.Lock()
+	require.NoError(t, client.conn.SetWriteDeadline(time.Now().Add(-time.Second)))
+	client.mu.Unlock()
+
+	err := client.ExecuteCodeStream("print('boom')", make(chan *ExecutionResult, 1))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNotConnected)
+	require.False(t, client.IsConnected(), "write failure must clear broken websocket")
+	client.mu.Lock()
+	active := client.activeState
+	client.mu.Unlock()
+	require.Nil(t, active)
+}
+
+func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, resultChan chan *ExecutionResult) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.registerExecuteCodeStreamHandlersLocked(state, c.conn, resultChan)
 }

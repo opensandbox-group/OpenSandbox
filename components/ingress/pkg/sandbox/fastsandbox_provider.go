@@ -106,7 +106,11 @@ func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMo
 	var conn *grpc.ClientConn
 	var tokens *fastPathTokenSource
 	if auth.Disabled {
-		conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
 	} else {
 		tokens, err = newFastPathTokenSource(auth)
 		if err != nil {
@@ -116,7 +120,12 @@ func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMo
 		if tlsErr != nil {
 			return nil, tlsErr
 		}
-		conn, err = grpc.NewClient(endpoint, grpc.WithTransportCredentials(transport), grpc.WithPerRPCCredentials(tokens))
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(transport),
+			grpc.WithPerRPCCredentials(tokens),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("create FastPath client: %w", err)

@@ -21,7 +21,10 @@ from fastapi import HTTPException, status
 import pytest
 
 from opensandbox_server.services.constants import SandboxErrorCodes
-from opensandbox_server.services.docker.docker_diagnostics import DockerDiagnosticsMixin
+from opensandbox_server.services.docker.docker_diagnostics import (
+    DockerDiagnosticsMixin,
+    _container_lifecycle_state,
+)
 
 
 class _DiagnosticsService(DockerDiagnosticsMixin):
@@ -170,3 +173,40 @@ def test_get_sandbox_events_reports_state_health_and_fallback() -> None:
 
     quiet = _DiagnosticsService(_container({"State": {"Status": "running"}}))
     assert "(no notable events)" in quiet.get_sandbox_events("sbx-1")
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "oom_killed", "expected"),
+    [
+        (
+            137,
+            True,
+            ("Failed", "CONTAINER_EXITED_ERROR", "Sandbox container exited with code 137 (OOMKilled)."),
+        ),
+        # SIGKILL from anywhere else, such as `docker kill`.
+        (
+            137,
+            False,
+            ("Failed", "CONTAINER_EXITED_ERROR", "Sandbox container exited with code 137."),
+        ),
+        # A child was killed for memory and the main process then exited on its own.
+        (
+            1,
+            True,
+            ("Failed", "CONTAINER_EXITED_ERROR", "Sandbox container exited with code 1."),
+        ),
+        (
+            0,
+            True,
+            ("Terminated", "CONTAINER_EXITED", "Sandbox container exited successfully."),
+        ),
+    ],
+)
+def test_lifecycle_state_names_an_oom_kill_of_the_main_process(
+    exit_code: int, oom_killed: bool, expected: tuple[str, str, str]
+) -> None:
+    container = _container(
+        {"State": {"Status": "exited", "ExitCode": exit_code, "OOMKilled": oom_killed}}
+    )
+
+    assert _container_lifecycle_state(container) == expected

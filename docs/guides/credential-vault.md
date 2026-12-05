@@ -41,7 +41,7 @@ At a high level:
 2. The SDK writes credentials and bindings to the sidecar Credential Vault API.
 3. The sandbox process runs with fake or empty credential environment variables.
 4. When the sandbox makes an HTTPS request, transparent MITM in the sidecar inspects the request metadata.
-5. If exactly one binding matches the request scheme, host, port, method, and path, the sidecar injects the configured auth header and scoped placeholder substitutions.
+5. All bindings that match the request scheme, host, port, method, and path compose additively in deterministic precedence order (exact host before wildcard) when their injected header names (case-insensitive) and substitution surfaces are disjoint; any overlapping header or substitution surface fails closed.
 6. Secret values are redacted from vault responses and response headers.
 
 When the active-vault check succeeds, requests that do not match any credential binding are forwarded unchanged. Credential path-safety checks apply only after a binding matches and the request would otherwise receive credentials. The active-vault check itself runs before binding selection for every intercepted flow, including requests to hosts that would not match a binding.
@@ -69,18 +69,18 @@ Values stay write-only, and `PATCH` stays atomic (`412` = another writer won the
 ## Fast Sandbox: Credential-Bound Vault Usage (Experimental)
 
 ::: warning Experimental
-Credential-bound interception on the fast-sandbox profile is an experimental, operator-owned opt-in (`OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=credential-bound` on the pool's egress container). It is not production-ready: the first stage covers the default Actions v1 contract only, and the switch name is still subject to maintainer confirmation. Nothing in this section is a release commitment. The operator runbook for enabling and rolling back the mode is [below](#enabling-and-rolling-back-credential-bound-operators); the mode's design constraints — gate compatibility, capacity budgets, mixed pools, cross-Pod restore, and the visibility boundary for unbound HTTPS — are covered in [fast-sandbox networking](/architecture/fast-sandbox/networking#interception-mode).
+Credential-bound interception on the fast-sandbox profile is the Fast Sandbox profile default when `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` is absent, with an operator-owned per-Pool opt-out to `all`. The experimental compatibility boundary remains: Actions v1 and HTTP/1.1 on decrypted connections only. Nothing in this section is a release commitment. The operator runbook for enabling and rolling back the mode is [below](#enabling-and-rolling-back-credential-bound-operators); the mode's design constraints — gate compatibility, capacity budgets, mixed pools, cross-Pod restore, and the visibility boundary for unbound HTTPS — are covered in [fast-sandbox networking](/architecture/fast-sandbox/networking#interception-mode).
 :::
 
 Fast-sandbox pools do not run the per-sandbox egress sidecar described elsewhere on this page: one shared egress process per Fastlet Pod serves every sandbox on that Pod as an independent subject (see [fast-sandbox networking](/architecture/fast-sandbox/networking#outbound-one-egress-control-plane-n-subjects)). For a known subject with a current TLS decision snapshot installed, a TLS/443 connection with an unbound SNI host passes through opaquely, subject to egress policy. A binding covering the host makes the connection eligible for decryption. The full binding, injection, and redaction checks of the shared request path still apply to decrypted requests.
 
 During registration or after a mitmdump restart, the egress can recognize the subject before it has installed its snapshot. In that window it closes ordinary SNI handshakes that require a binding lookup. A known subject’s no-SNI and ECH handshakes retain their opaque handling. An unknown subject is denied.
 
-- **Wait for the first binding to take effect.** A successful vault write confirms the egress has accepted the revision. The subject worker installs the TLS decision snapshot asynchronously. While a previously installed snapshot still has no binding for the host, new connections can pass through opaquely. Those connections stay opaque for their lifetime, even after installation.
-- **Check convergence before sending business traffic.** Close pooled connections to the newly bound host. If the service provides a read-only endpoint covered by the binding that identifies the authenticated account, probe it on a fresh TLS connection from the sandbox, with normal certificate verification and no client-supplied credentials. Proceed only once the service confirms the expected identity. If it still reports an anonymous request, close the connection and retry with backoff until your deadline. A TLS handshake alone cannot confirm request-level injection. If you cannot confirm the expected identity, stop and investigate before sending dependent requests. Keep credential values out of diagnostics.
+- **Recycle connections after adding a binding.** A successful Vault create, replace, or delete confirms that the proxy installed the decision snapshot, including the fence against new requests on previously decrypted connections to a host whose last binding was removed. It does not wait for already admitted requests to finish. Connections opened before the first binding for a host can stay opaque for their lifetime; close pooled connections to that host and reconnect.
+- **Handle an unconfirmed write.** The egress relay returns `503` if installation is rejected, not confirmed within the wait budget, or superseded by a newer snapshot before confirmation. The local Vault mutation may already be committed, and a local read does not confirm proxy installation. A `DELETE` against a locally absent Vault returns `503` while confirmation of the current empty snapshot is missing; once confirmed, it returns `404`. Do not treat `503` as a rollback or use it as a signal to start traffic that depends on the change.
 - **Allow for disconnects during credential rotation.** Once TLS admission installs a credential-only rotation for a host that remains bound, new matching requests on a surviving decrypted connection can use the new value. Idle connections can be reused. Non-exchange requests already admitted under the previous revision retain it while they finish. If one remains open past the drain deadline, the egress closes the entire transport. Clients using SSE or an upgraded WebSocket should handle that disconnect and re-establish the stream as appropriate.
 - **Exchange requests during revision changes.** In experimental fast-sandbox credential-bound mode, an exchange binding requires an additional resolver round trip after request admission. The private resolve path rechecks the *full* acknowledged decision identity when that round trip finishes. If another revision is acknowledged in the meantime, whether a policy-only update or a credential rotation, the old request's resolve returns an internal `409` and fails closed even when its original Vault revision and binding remain valid. In credential-bound mode this closes the connection; the client may need to reconnect and retry. The experimental sidecar live-exchange path uses the same identity fence and returns `407` on this mismatch. This limitation is specific to exchange requests; relaxing the fence safely must also distinguish a deleted-and-recreated Vault from its predecessor.
-- **PATCH with `expectedRevision`.** For fsb sandboxes the server composes `PATCH` as relay read → in-memory merge → relay replace carrying the read revision, and the egress validates the result; the mutation is atomic and a rejected one never leaves a partially applied revision. `expectedRevision`, when provided, must match the current revision — otherwise the request fails with `412`; re-read the vault state and retry with the fresh revision. A lost race between server replicas also answers `412`.
+- **PATCH with `expectedRevision`.** For fsb sandboxes the server composes `PATCH` as relay read → in-memory merge → relay replace carrying the read revision, and the egress validates the result before committing the local mutation. `expectedRevision`, when provided, must match the current revision — otherwise the request fails with `412`; re-read the vault state and retry with the fresh revision. A lost race between server replicas also answers `412`.
 - **Bound hosts are HTTP/1.1 only.** Decrypted connections do not negotiate HTTP/2, and HTTP/2 requests are denied defensively. Clients that require HTTP/2 — gRPC above all — cannot be served on a bound host: do not create bindings for hosts used by gRPC or other h2-only clients. Once the subject has a current snapshot, TLS/443 connections to unbound gRPC hosts can pass through without injection, subject to egress policy.
 - **Exchange credentials resolve per request.** Credential-bound requests use their admitted snapshot and, in Fast Sandbox, their admitted subject identity rather than a source-IP lookup. A stale or revoked admission fails closed; resolved values remain request-local. Upgrade egress and its bundled addon together: older addons reject exchange decision snapshots, leaving readiness unacknowledged (503), and there is no fallback to interception of all hosts or source-IP credential lookup.
 - **Actions API version.** The first credential-bound stage covers the default Actions v1 contract (`sandbox.fast.io/actions/v1`, the `OPENSANDBOX_EGRESS_ACTIONS_API_VERSION` default). The experimental strict v2 contract is a separate deployment domain with its own evidence: it adds no credential-bound guarantee, and v2 pools do not support snapshots, template state, pause/resume, or restore.
@@ -95,21 +95,36 @@ The switch is read once at egress startup, before profile dispatch or network se
 1. The pool runs the fast-sandbox profile with transparent MITM (`OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`), `OPENSANDBOX_EGRESS_MODE=dns+nft`, and the default interception ports only — `80,443`. An `OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS` value that adds a port or fails to parse is rejected; unset, empty, and whitespace-only all pass because they yield the default list. Transparent MITM in this profile requires the pool-pinned CA seed mount (`OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR`); the example pools already mount it.
 2. `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE` and `OPENSANDBOX_EGRESS_UPSTREAM_PROXY` are unset — insecure upstream verification and a chained upstream proxy are both unsupported in this mode.
 3. The mitmproxy runtime user's `.mitmproxy/config.yaml` (loaded first) and `.mitmproxy/config.yml` do not yield a nonempty effective `ignore_hosts` or `allow_hosts`, or `ssl_insecure: true`. Effective means across both files in mitmproxy's load order, a later file's setting replacing an earlier one for the same option; unreadable or malformed files fail closed, as do typed-but-invalid values.
-4. Set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=credential-bound` in the egress container env of the pool's `fastletTemplate`. The variable must not be set in the sidecar profile, and the gate-combination rules in [fast-sandbox networking](/architecture/fast-sandbox/networking#interception-mode) still apply.
+4. Leave `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` absent for the default, or set it explicitly to `credential-bound` in the egress container env of the pool's `fastletTemplate`. Remove legacy experimental gates, especially explicitly false values that now conflict with the default. The variable must not be set in the sidecar profile, and the gate-combination rules in [fast-sandbox networking](/architecture/fast-sandbox/networking#interception-mode) still apply.
 
 The env item to add, shown commented exactly where the render marker `# @EGRESS_INTERCEPTION_ENV@` sits in both pool templates (`scripts/fast-sandbox-env/manifests/pool/firecracker-egress-pool.yaml` and `firecracker-egress-resource-aware-pool.yaml`); uncomment it in a pool manifest you own:
 
 ```yaml
-        # Uncomment to enable credential-bound interception on this pool.
+        # Optional explicit mode; omit for credential-bound, set all to opt out.
         # - name: OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE
         #   value: "credential-bound"
 ```
 
 The shipped Pool templates omit the commented example. When running `up` or `pool` in the Fast Sandbox integration environment, set `EGRESS_INTERCEPTION_MODE=credential-bound` to add the variable to the egress container only. Leaving the integration switch empty preserves the default manifest.
 
-With the switch absent and both legacy gates off, startup keeps the pre-switch mitmdump launch arguments and child environment exactly and reads no mitmproxy configuration — that is the default. An explicitly empty value is not the default: the variable present but set to empty text fails startup, as does any value other than `all` or `credential-bound`. Distinguishing absent from empty is deliberate, so a `value: ""` typo can never silently fall back to intercept-all.
+With the switch absent, startup enables the receiver and TLS admission and validates the credential-bound requirements above. The unchanged rendered manifest therefore exercises the runtime default. An explicitly empty value is not the default: the variable present but set to empty text fails startup, as does any value other than `all` or `credential-bound`. Distinguishing absent from empty is deliberate, so a `value: ""` typo can never silently fall back to intercept-all.
 
-Rolling back to intercept-all: remove the env item, or set it to `all`, and make sure neither legacy gate is left at `true` — explicit `all` conflicts with either true gate, and with the switch removed, two true gates keep selecting credential-bound through the deprecated alias. With the switch unset and both gates off, launch arguments, child environment, and request paths are identical to a deployment that never had the switch.
+To opt out or roll back to intercept-all, set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` on the Pool egress container and remove both legacy experimental gates. Removing the public env item selects credential-bound, so it is no longer a rollback. Explicit `all` preserves legacy launch arguments and child environment and does not read credential-bound-only mitmproxy configuration.
+
+**Upgrade impact.** An existing Pool with the public mode unset will fail egress startup after the image upgrade if any of these settings applies:
+
+- transparent MITM is not enabled (`OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` is absent or not true), including Pools that previously ran without MITM;
+- `OPENSANDBOX_EGRESS_MODE` is not `dns+nft`;
+- `OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS` is invalid or expands the default `80,443` list;
+- `OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE=true` or a nonempty `OPENSANDBOX_EGRESS_UPSTREAM_PROXY` is configured;
+- the runtime user's effective mitmproxy configuration has nonempty `ignore_hosts` / `allow_hosts` or `ssl_insecure: true` (unreadable, malformed or invalid configuration also fails startup);
+- either legacy experimental gate is explicitly disabled.
+
+Before replacing Pods, either satisfy the credential-bound requirements above (including the Pool CA seed) or set explicit `all` and remove both legacy gates to retain the old mode. This applies to custom and external Pool manifests as well as the examples in this repository.
+
+Before upgrading, review operator addons and application auditing: unbound HTTPS is opaque by default, so headers, paths and bodies are unavailable for L7 inspection. Pools requiring the existing inspection scope must explicitly use `all`; restrict Pool editing and Pool selection through platform RBAC/admission policy rather than relying on a sandbox caller to choose the right Pool. `all` does not add coverage for no-SNI, ECH, QUIC or explicit bypasses.
+
+For rolling upgrades, set `all` explicitly before replacing Pods if the old inspection behavior is required throughout. Otherwise old Pods with an unset mode use `all` and new Pods use credential-bound until rollout completes. Drain sandboxes before replacing a Pool; egress/mitmdump restarts close existing connections, and clients must reconnect. Mixed Pools and cross-Pod resume follow the destination Pod's mode, including a new runtime generation after restore. This default change does not repair the Actions v1 missing/stale-file empty-state limitation described above.
 
 The mode's design constraints — legacy-gate compatibility, the admission capacity budgets, mixed pools, cross-Pod restore, and the visibility boundary for unbound HTTPS — remain on [fast-sandbox networking](/architecture/fast-sandbox/networking#interception-mode).
 
@@ -313,7 +328,7 @@ The rules that keep the two worlds unambiguous:
 
 - Auth with a static `type` (`bearer`, `basic`, `apiKey`, `customHeaders`) must reference an `inline` credential; auth **without** `type` must reference an `exchange` credential. Cross-references are rejected with `400`.
 - The typeless form carries only `credential` — `name`, `headers`, and `substitutions` are not valid on it. Substitutions always require a static type.
-- Static and exchange bindings can coexist in one vault, including on the same host with disjoint `paths`/`methods` scopes.
+- Static and exchange bindings can coexist in one vault, including overlapping host/path scopes (for example, a wildcard `*.internal.example.com` exchange binding layered with an exact-host static binding) as long as their injected headers are disjoint. If a resolved exchange header collides case-insensitively with a static header or another exchange binding's header on the same request, the sidecar fails closed instead of silently overwriting.
 
 ```mermaid
 sequenceDiagram
@@ -346,6 +361,11 @@ Per-request resolution is bounded: every resolve carries its own timeout, and al
 | --- | --- | --- |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Per-request resolver timeout in **integer seconds** (`2`, not `2s` — the egress parses an integer in `1..120`; any other value fails the resolver gate closed). |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent-resolve limit, integer `1..1024`, shared across all bindings and subjects in the egress process. |
+| `OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX` | `0` (disabled) | Optional per-sandbox limit for the shared Fast Sandbox Go resolver handler. Set a positive integer below the process-wide limit. An unset, zero, invalid, or out-of-range value leaves only the process-wide limit in effect. A process-wide limit of `1` leaves no valid positive per-sandbox value. |
+
+To enable the Fast Sandbox limit, set the variable on the shared egress process and restart it. Remove the variable or set it to `0` and restart to revert to process-wide admission. Single-binding requests and each exchange binding in a grouped request count toward the same limit for the trusted sandbox identity. Static sibling bindings use no slots. Waiting for both limits and calling the resolver share the existing resolver timeout.
+
+The per-sandbox limit is a cap. Multiple sandboxes can still fill the process-wide slots together and cause other resolves to queue. This setting applies at the Go handler on the shared Fast Sandbox socket. The mitmproxy addon still has a separate process-wide RPC queue, and the single-sandbox sidecar uses only the process-wide limit.
 
 A vault that references an exchange credential is rejected at write time unless the egress was started with resolver configuration (fail closed; inline-only vaults are unaffected).
 
@@ -374,6 +394,18 @@ Hard requirements on a resolver endpoint:
 - **Reachable only by the egress process.** A sandbox that could call the resolver directly could mint credentials and bypass the policy plane. Unix sockets are structurally isolated by directory/socket permissions (for example `0710`/`0660`) — guests have no filesystem path to them. For `https://` endpoints there is **no structural isolation today**: the guarantee comes from the egress policy layer — deny-by-default plus the resolver host never appearing in any sandbox's egress allow list. In the sidecar profile, the UID-scoped exclusion that lets the egress dial the resolver is scoped to the MITM uid (transparently intercepted dials are re-originated by it, the same mechanism as upstream proxies), so that exclusion alone is **not** the trust boundary — a disallowed sandbox dial is denied by policy before any upstream connection, which is exactly why the resolver host must stay out of every allow list. HTTPS caller authentication (egress-presented bearer tokens) is declared follow-up work and is not implemented yet; until it lands, treat an `https://` resolver as reachable by anything that can route to it and protect it accordingly (network segmentation, dedicated resolver ports, no shared allow-list entries).
 - **Bounded responses.** The egress enforces an envelope — 64KiB total, at most 16 headers, 8KiB per value, 64 redaction entries — and denies the request when exceeded.
 - **Per-request semantics.** Input includes request context; caching and rotation are resolver-internal and invisible to the contract.
+
+#### Sign a request body
+
+Set `auth.bodyDigest` to `sha256` on a typeless exchange binding to opt in. Its resolver receives `request.bodySha256`, the lowercase hexadecimal SHA-256 of the exact buffered body bytes, including the digest of an empty body. Other resolvers in the same match group receive their usual frame. Only the digest is sent to the resolver.
+
+```yaml
+auth:
+  credential: spi-signer
+  bodyDigest: sha256
+```
+
+The body must fit within 1 MiB and the proxy's configured buffering threshold. Provide `Content-Length` for non-empty HTTP/1 requests and for all HTTP/2 digest requests. Chunked or streamed bodies, request trailers, and matching static bindings with body substitutions are denied before forwarding. A denial returns 407 when the proxy can send a local response, or closes the stream or connection otherwise. Hashing counts against the resolver deadline after buffering. Digest bindings require an upgraded egress image and only work with the built-in mitmproxy scripts. Existing bindings without `bodyDigest` still resolve at request headers.
 
 A runnable reference resolver (with deterministic signatures and fault injection) ships at `components/egress/tests/resolver/resolver.py` in the repository.
 
@@ -645,10 +677,14 @@ curl -fsS https://api.example.com/v1/projects/123/variables
 
 - Use `defaultAction="deny"` and only allow the service hosts required by the tool. Default-allow policies are deprecated because they may allow credential destination bypass and will emit a security warning.
 - Scope bindings by path whenever possible, for example `/v1/*`.
-- Avoid overlapping bindings at the same precedence; ambiguous matches are rejected.
+- Multiple bindings may match the same request and compose additively when their injected headers (case-insensitive) and substitution surfaces do not overlap; bindings that attempt to write the same header or substitute on the same surface for the same request fail closed (rejected at write time for static overlaps, and per request for dynamic exchange header collisions).
 - Rejected requests (ambiguous paths, encoded separators crossing a binding boundary) return `403` when the request body is small and fully known. Requests with bodies above the mitmproxy streaming threshold (~1 MiB) or with unknown length (chunked) cannot be answered with a `403` while the body is being streamed, so the sidecar drops the connection instead — either way the request is never forwarded upstream.
 - Do not put real secrets in sandbox `env`, command arguments, files, or metadata.
 - Keep fake environment variables when a CLI refuses to start without a key; the vault-injected header is what authenticates the outbound request.
+
+::: warning Upgrade note for overlapping wildcard and exact-host static bindings
+Earlier releases selected only the exact-host binding when a wildcard binding (for example `*.example.com`) and an exact-host binding (`api.example.com`) both wrote the same static header or substituted on the same surface. With additive binding composition, overlapping wildcard and exact-host static bindings that target the same header (case-insensitive) or substitution surface are now rejected with `400` on create/patch/replace, and persisted fast-sandbox vaults containing such a pair fail validation during reload after upgrade (`503` on v2 verification, degraded on v1 recovery). Before upgrading or recreating affected vaults, split overlapping scopes using disjoint `methods`/`paths` or remove the conflicting header/substitution from one of the bindings.
+:::
 
 ## Path Ambiguity Guard
 
