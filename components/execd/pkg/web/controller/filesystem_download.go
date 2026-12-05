@@ -184,7 +184,7 @@ func probeStreamDownload(file *os.File, fileInfo os.FileInfo) (bool, int64, []by
 	return false, end, nil, nil
 }
 
-func (c *basicController) serveStreamDownload(file *os.File, filePath, rangeHeader string, prefix []byte) {
+func (c *basicController) serveStreamDownload(reader io.Reader, filePath, rangeHeader string, prefix []byte) {
 	if rangeHeader != "" {
 		c.RespondError(
 			http.StatusBadRequest,
@@ -193,14 +193,39 @@ func (c *basicController) serveStreamDownload(file *os.File, filePath, rangeHead
 		)
 		return
 	}
-	var reader io.Reader = file
-	if len(prefix) > 0 {
-		reader = io.MultiReader(bytes.NewReader(prefix), file)
+
+	// Read the first chunk before committing HTTP 200 so files that open
+	// cleanly but fail on the first read (e.g. /proc/self/mem returning EIO)
+	// still answer with a JSON error instead of an empty 200 OK.
+	firstChunk := prefix
+	var firstErr error
+	if len(firstChunk) == 0 {
+		buf := make([]byte, 32*1024)
+		var n int
+		n, firstErr = reader.Read(buf)
+		if firstErr != nil && !errors.Is(firstErr, io.EOF) {
+			c.RespondError(
+				http.StatusInternalServerError,
+				model.ErrorCodeRuntimeError,
+				fmt.Sprintf("error reading file: %v", firstErr),
+			)
+			return
+		}
+		firstChunk = buf[:n]
 	}
+
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(filePath)))
 	c.ctx.Status(http.StatusOK)
-	_, _ = io.Copy(c.ctx.Writer, reader)
+
+	if len(firstChunk) > 0 {
+		if _, err := c.ctx.Writer.Write(firstChunk); err != nil {
+			return
+		}
+	}
+	if !errors.Is(firstErr, io.EOF) {
+		_, _ = io.Copy(c.ctx.Writer, reader)
+	}
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and

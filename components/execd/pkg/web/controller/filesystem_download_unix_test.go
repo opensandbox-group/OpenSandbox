@@ -17,6 +17,7 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,4 +131,36 @@ func TestProbeStreamDownloadGrowingRegularFileStaysSeekable(t *testing.T) {
 	require.False(t, stream)
 	require.Equal(t, int64(16), size)
 	require.Nil(t, prefix)
+}
+
+type failingReader struct {
+	err error
+}
+
+func (r failingReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestServeStreamDownloadFirstReadErrorReturnsJSONError(t *testing.T) {
+	ctx, rec := newTestContext(http.MethodGet, "/files/download?path=/proc/self/mem", nil)
+	NewFilesystemController(ctx).serveStreamDownload(failingReader{err: syscall.EIO}, "/proc/self/mem", "", nil)
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Empty(t, rec.Header().Get("Content-Disposition"))
+	require.Empty(t, rec.Header().Get("Content-Length"))
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeRuntimeError, resp.Code)
+	require.Contains(t, resp.Message, syscall.EIO.Error())
+}
+
+func TestServeStreamDownloadEmptyEOFReturnsOK(t *testing.T) {
+	ctx, rec := newTestContext(http.MethodGet, "/files/download?path=/tmp/empty.fifo", nil)
+	NewFilesystemController(ctx).serveStreamDownload(bytes.NewReader(nil), "/tmp/empty.fifo", "", nil)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Empty(t, rec.Body.String())
+	require.Equal(t, "application/octet-stream", rec.Header().Get("Content-Type"))
+	require.Equal(t, `attachment; filename="empty.fifo"`, rec.Header().Get("Content-Disposition"))
+	require.Empty(t, rec.Header().Get("Content-Length"))
 }

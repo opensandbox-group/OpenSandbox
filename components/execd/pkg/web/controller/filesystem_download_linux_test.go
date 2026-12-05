@@ -65,3 +65,21 @@ func TestDownloadFileProcfsRejectsRange(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
+
+func TestDownloadFileProcSelfMemReturnsError(t *testing.T) {
+	f, err := os.Open("/proc/self/mem")
+	if err != nil {
+		t.Skipf("/proc/self/mem unavailable: %v", err)
+	}
+	_ = f.Close()
+
+	rawURL := fmt.Sprintf("/files/download?path=%s", url.QueryEscape("/proc/self/mem"))
+	ctx, rec := newTestContext(http.MethodGet, rawURL, nil)
+	NewFilesystemController(ctx).DownloadFile()
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.Empty(t, rec.Header().Get("Content-Disposition"))
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeRuntimeError, resp.Code)
+}
