@@ -23,12 +23,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from opensandbox.adapters.converter.event_node import EventNode
+from opensandbox.exceptions import SandboxError, SandboxInternalException
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
     Execution,
     ExecutionComplete,
+    ExecutionError,
 )
 from opensandbox.models.sandboxes import (
     PagedSnapshotInfos,
@@ -43,6 +46,9 @@ from opensandbox.models.templates import (
     PagedTemplateInfos,
     TemplateInfo,
     TemplateStatus,
+)
+from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcherSync,
 )
 
 from opensandbox_cli.commands.terminal import stream_pty
@@ -1665,6 +1671,128 @@ class TestCommandRun:
         assert result.exit_code != 0
         assert "Allowed values: raw" in result.output
 
+    def test_foreground_run_passes_skip_accumulation_and_streams_without_buffering(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        captured_execution: list[Execution] = []
+
+        def fake_run(payload, *, opts, handlers):
+            assert handlers is not None
+            assert handlers.skip_accumulation is True
+            execution = Execution(id=None, execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="init", text="exec-stream", timestamp=1))
+            for idx in range(2500):
+                dispatcher.dispatch(
+                    EventNode(
+                        type="stdout",
+                        text=f"chunk-{idx:04d}\n",
+                        timestamp=idx + 2,
+                    )
+                )
+            dispatcher.dispatch(
+                EventNode(type="stderr", text="warn-tail", timestamp=3000)
+            )
+            dispatcher.dispatch(
+                EventNode(
+                    type="execution_complete",
+                    timestamp=3001,
+                    execution_time=15,
+                )
+            )
+            captured_execution.append(execution)
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+
+        result = _invoke(
+            runner,
+            ["command", "run", "sb-1", "-o", "raw", "--", "seq", "2500"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert "chunk-0000\n" in result.stdout
+        assert "chunk-2499\n" in result.stdout
+        # Trailing newline is appended when the final streamed chunk lacks '\n'.
+        assert result.stdout.endswith("\n")
+        assert result.stderr == "warn-tail"
+        assert len(captured_execution) == 1
+        assert captured_execution[0].logs.stdout == []
+        assert captured_execution[0].logs.stderr == []
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected_exit_code", "expected_stdout", "expected_panel"),
+        [
+            ("complete_with_newline", 0, "ok\n", None),
+            ("complete_without_newline", 0, "ok\n", None),
+            ("execution_error", 1, "partial\n", "CommandExecError: exit status 7"),
+            ("stream_incomplete_exception", 1, "partial\n", "The output stream ended before the command finished"),
+            ("missing_complete_event", 1, "partial\n", "The output stream ended before the command finished"),
+        ],
+    )
+    def test_foreground_run_outcome_matrix_with_skip_accumulation(
+        self,
+        runner: CliRunner,
+        outcome: str,
+        expected_exit_code: int,
+        expected_stdout: str,
+        expected_panel: str | None,
+    ) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run(_payload, *, opts, handlers):
+            assert opts.background is False
+            assert handlers.skip_accumulation is True
+            execution = Execution(id="exec-m", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="init", text="exec-m", timestamp=1))
+            if outcome == "complete_with_newline":
+                dispatcher.dispatch(EventNode(type="stdout", text="ok\n", timestamp=2))
+                dispatcher.dispatch(
+                    EventNode(type="execution_complete", timestamp=3, execution_time=1)
+                )
+                return execution
+            if outcome == "complete_without_newline":
+                dispatcher.dispatch(EventNode(type="stdout", text="ok", timestamp=2))
+                dispatcher.dispatch(
+                    EventNode(type="execution_complete", timestamp=3, execution_time=1)
+                )
+                return execution
+            dispatcher.dispatch(EventNode(type="stdout", text="partial", timestamp=2))
+            if outcome == "execution_error":
+                execution.error = ExecutionError(
+                    name="CommandExecError",
+                    value="exit status 7",
+                    timestamp=3,
+                    exit_code=7,
+                )
+                return execution
+            if outcome == "stream_incomplete_exception":
+                raise SandboxInternalException(
+                    "Foreground command stream ended without a terminal event",
+                    error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+
+        result = _invoke(
+            runner,
+            ["command", "run", "sb-1", "--", "echo", "test"],
+            sandbox=mock_sb,
+            output_format="raw",
+        )
+
+        assert result.exit_code == expected_exit_code
+        assert result.stdout.startswith(expected_stdout)
+        if expected_panel is not None:
+            combined = result.stdout + result.stderr
+            assert expected_panel in combined
+        mock_sb.close.assert_called_once()
+
 
 class TestCommandLogs:
     def test_table_includes_next_cursor(self, runner: CliRunner) -> None:
@@ -1831,6 +1959,40 @@ class TestCommandSession:
         mock_sb.commands.run_in_session.assert_called_once()
         assert mock_sb.commands.run_in_session.call_args.args[:2] == ("sess-123", "pwd")
         assert mock_sb.commands.run_in_session.call_args.kwargs["timeout"] == timedelta(seconds=30)
+        assert mock_sb.commands.run_in_session.call_args.kwargs["handlers"].skip_accumulation is True
+
+    def test_session_run_streams_without_accumulating_logs(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        captured: list[Execution] = []
+
+        def fake_run_in_session(session_id, command, *, working_directory, timeout, handlers):
+            assert session_id == "sess-123"
+            assert handlers.skip_accumulation is True
+            execution = Execution(id="sess-exec", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            for idx in range(500):
+                dispatcher.dispatch(
+                    EventNode(type="stdout", text=f"line-{idx}\n", timestamp=idx + 1)
+                )
+            dispatcher.dispatch(
+                EventNode(type="execution_complete", timestamp=501, execution_time=5)
+            )
+            captured.append(execution)
+            return execution
+
+        mock_sb.commands.run_in_session.side_effect = fake_run_in_session
+        result = _invoke(
+            runner,
+            ["command", "session", "run", "sb-1", "sess-123", "--", "seq", "500"],
+            sandbox=mock_sb,
+        )
+        assert result.exit_code == 0
+        assert "line-0\n" in result.stdout
+        assert "line-499\n" in result.stdout
+        assert captured[0].logs.stdout == []
+        assert captured[0].logs.stderr == []
 
     def test_session_delete(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
