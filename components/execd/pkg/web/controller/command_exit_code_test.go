@@ -17,8 +17,10 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -126,4 +128,46 @@ func TestRunCodeCompletionOmitsProcessExitCode(t *testing.T) {
 	require.Len(t, events, 1)
 	require.JSONEq(t, `"execution_complete"`, string(events[0]["type"]))
 	require.NotContains(t, events[0], "exit_code")
+}
+
+func TestRunCommandStopsWhenClientDisconnects(t *testing.T) {
+	previousRunner, previousTimeout := codeRunner, flag.ApiGracefulShutdownTimeout
+	codeRunner = runtime.NewController("", "")
+	flag.ApiGracefulShutdownTimeout = 0
+	t.Cleanup(func() { codeRunner = previousRunner; flag.ApiGracefulShutdownTimeout = previousTimeout })
+	marker := filepath.Join(t.TempDir(), "finished")
+	body, err := json.Marshal(map[string]any{"command": "sleep 0.5; touch " + marker})
+	require.NoError(t, err)
+	ctx, _ := newTestContext(http.MethodPost, "/command", body)
+	requestCtx, disconnect := context.WithCancel(ctx.Request.Context())
+	defer disconnect()
+	ctx.Request = ctx.Request.WithContext(requestCtx)
+	time.AfterFunc(100*time.Millisecond, disconnect)
+
+	NewCodeInterpretingController(ctx).RunCommand()
+	time.Sleep(time.Second)
+	require.NoFileExists(t, marker, "the command must stop with the request")
+}
+
+func TestRunCodeEndsWithRequest(t *testing.T) {
+	previousRunner := codeRunner
+	runner := &fakeCodeRunner{}
+	codeRunner = runner
+	t.Cleanup(func() { codeRunner = previousRunner })
+	ctx, _ := newTestContext(http.MethodPost, "/code", []byte(`{"code":"print(1)","language":"python"}`))
+	requestCtx, disconnect := context.WithCancel(ctx.Request.Context())
+	defer disconnect()
+	ctx.Request = ctx.Request.WithContext(requestCtx)
+	runner.execute = func(request *runtime.ExecuteCodeRequest) error {
+		disconnect()
+		select {
+		case <-runner.executeCtx.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("the execution context did not end with the request")
+		}
+		request.Hooks.OnExecuteComplete(time.Millisecond)
+		return nil
+	}
+
+	NewCodeInterpretingController(ctx).RunCode()
 }

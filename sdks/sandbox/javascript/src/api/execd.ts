@@ -137,6 +137,7 @@ export interface paths {
          *     the output in real-time using SSE (Server-Sent Events). Supports multiple programming
          *     languages (Python, JavaScript, etc.) and maintains execution state within the session.
          *     Returns execution results, output streams, execution count, and any errors.
+         *     If the client disconnects before the execution finishes, the execution is interrupted.
          */
         post: operations["runCode"];
         /**
@@ -241,7 +242,9 @@ export interface paths {
          *     A line longer than 16 MiB is split across several events, and only the last of them
          *     ends with the line ending.
          *     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
-         *     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
+         *     terminate the process when the timeout is reached. A foreground command is also terminated
+         *     when the client disconnects before it finishes; use background mode for work that should
+         *     outlive the request. You can also pass `uid`/`gid` to run
          *     with specific user/group IDs, and `envs` to inject environment variables.
          */
         post: operations["runCommand"];
