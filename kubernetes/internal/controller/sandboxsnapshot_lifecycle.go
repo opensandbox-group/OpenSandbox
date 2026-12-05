@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -149,6 +150,11 @@ func (r *SandboxSnapshotReconciler) handleCommitting(ctx context.Context, snapsh
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}, job); err != nil {
 		if errors.IsNotFound(err) {
+			if recovering, sourcePodUID, failureMessage, checkErr := r.activeUnpauseRecoveryContext(ctx, snapshot); checkErr != nil {
+				return ctrl.Result{}, checkErr
+			} else if recovering {
+				return r.completeFailedCommitWithRecovery(ctx, snapshot, sourcePodUID, failureMessage)
+			}
 			log.Info("Commit job not found, re-creating", "job", jobName)
 			return r.handlePending(ctx, snapshot)
 		}
@@ -169,13 +175,7 @@ func (r *SandboxSnapshotReconciler) handleCommitting(ctx context.Context, snapsh
 		if failedCond.Message != "" {
 			message = failedCond.Message
 		}
-		log.Info("Commit job failed", "job", jobName, "message", message)
-		if err := r.ensureUnpauseJob(ctx, snapshot, imageCommitterEnvValue(job, "SOURCE_POD_UID")); err != nil {
-			log.Error(err, "Failed to create best-effort unpause job")
-		}
-		r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "JobFailed", "Commit job failed")
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "CommitJobFailed", message)
-		return ctrl.Result{}, nil
+		return r.completeFailedCommitWithRecovery(ctx, snapshot, imageCommitterEnvValue(job, "SOURCE_POD_UID"), message)
 	}
 
 	log.Info("Commit job still running", "job", jobName)
@@ -666,34 +666,216 @@ func mergeLocalObjectReferences(base, required []corev1.LocalObjectReference) []
 	return result
 }
 
-func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID string) error {
-	if snapshot.Status.SourcePodName == "" || snapshot.Status.SourceNodeName == "" || len(snapshot.Status.Containers) == 0 {
-		return nil
+func (r *SandboxSnapshotReconciler) activeUnpauseRecoveryContext(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+) (bool, string, string, error) {
+	if snapshot.Annotations != nil {
+		if _, hasFailedAttempts := snapshot.Annotations[annotationUnpauseFailedAttempts]; hasFailedAttempts {
+			msg := snapshot.Annotations[annotationUnpauseFailureMessage]
+			if msg == "" {
+				msg = "Commit job failed"
+			}
+			return true, snapshot.Annotations[annotationUnpauseSourcePodUID], msg, nil
+		}
 	}
 
+	unpauseJob := &batchv1.Job{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: r.getUnpauseJobName(snapshot)}, unpauseJob); err != nil {
+		if errors.IsNotFound(err) {
+			return false, "", "", nil
+		}
+		return false, "", "", err
+	}
+	msg := ""
+	if unpauseJob.Annotations != nil {
+		msg = unpauseJob.Annotations[annotationUnpauseFailureMessage]
+	}
+	if msg == "" {
+		msg = "Commit job failed"
+	}
+	return true, imageCommitterEnvValue(unpauseJob, "SOURCE_POD_UID"), msg, nil
+}
+
+func (r *SandboxSnapshotReconciler) completeFailedCommitWithRecovery(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	sourcePodUID string,
+	failureMessage string,
+) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if failureMessage == "" {
+		failureMessage = "Commit job failed"
+	}
+
+	settled, err := r.reconcileUnpauseRecovery(ctx, snapshot, sourcePodUID, failureMessage)
+	if err != nil {
+		log.Error(err, "Failed to reconcile source unpause recovery", "snapshot", snapshot.Name)
+		return ctrl.Result{}, err
+	}
+	if !settled {
+		log.Info("Waiting for source unpause recovery to settle before marking snapshot Failed", "snapshot", snapshot.Name)
+		return ctrl.Result{RequeueAfter: unpauseRecoveryRequeueInterval}, nil
+	}
+
+	log.Info("Commit job failed and source recovery settled", "snapshot", snapshot.Name, "message", failureMessage)
+	r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "JobFailed", "Commit job failed")
+	if err := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "CommitJobFailed", failureMessage); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// reconcileUnpauseRecovery ensures any source Pod frozen by a failed commit Job is
+// unpaused before the snapshot transitions to Failed. It returns settled=true once
+// recovery is no longer needed, has succeeded, or has exhausted maxUnpauseRecoveryAttempts.
+func (r *SandboxSnapshotReconciler) reconcileUnpauseRecovery(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	sourcePodUID string,
+	failureMessage string,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	if snapshot.Status.SourcePodName == "" || snapshot.Status.SourceNodeName == "" || len(snapshot.Status.Containers) == 0 {
+		return true, nil
+	}
+
+	sourcePod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Status.SourcePodName}, sourcePod); err != nil {
+		if errors.IsNotFound(err) {
+			log.Info("Source pod no longer exists; skipping unpause recovery", "pod", snapshot.Status.SourcePodName)
+			if cleanupErr := r.deleteUnpauseJobIfPresent(ctx, snapshot); cleanupErr != nil {
+				return false, cleanupErr
+			}
+			return true, nil
+		}
+		return false, fmt.Errorf("get source Pod %s for unpause recovery: %w", snapshot.Status.SourcePodName, err)
+	}
+	if !sourcePod.DeletionTimestamp.IsZero() ||
+		sourcePod.Status.Phase == corev1.PodSucceeded ||
+		sourcePod.Status.Phase == corev1.PodFailed {
+		log.Info("Source pod is terminating or in terminal phase; skipping unpause recovery",
+			"pod", sourcePod.Name, "phase", sourcePod.Status.Phase)
+		if cleanupErr := r.deleteUnpauseJobIfPresent(ctx, snapshot); cleanupErr != nil {
+			return false, cleanupErr
+		}
+		return true, nil
+	}
+	if sourcePodUID != "" && string(sourcePod.UID) != sourcePodUID {
+		log.Info("Source pod UID mismatch; skipping unpause recovery to avoid touching replacement pod",
+			"pod", sourcePod.Name, "expectedUID", sourcePodUID, "actualUID", sourcePod.UID)
+		if cleanupErr := r.deleteUnpauseJobIfPresent(ctx, snapshot); cleanupErr != nil {
+			return false, cleanupErr
+		}
+		return true, nil
+	}
+
+	failedAttempts := parseUnpauseFailedAttempts(snapshot)
 	jobName := r.getUnpauseJobName(snapshot)
 	existingJob := &batchv1.Job{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}, existingJob); err == nil {
-		return nil
-	} else if !errors.IsNotFound(err) {
-		return err
+	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}, existingJob); err != nil {
+		if !errors.IsNotFound(err) {
+			return false, err
+		}
+		if failedAttempts >= maxUnpauseRecoveryAttempts {
+			log.Error(nil, "Unpause recovery exhausted bounded retry limit",
+				"snapshot", snapshot.Name, "attempts", failedAttempts)
+			r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "UnpauseRecoveryExhausted",
+				"Unpause recovery failed after %d attempts", failedAttempts)
+			return true, nil
+		}
+
+		attempt := failedAttempts + 1
+		job, contractValid, buildErr := r.buildSourceUnpauseJobForPod(snapshot, sourcePod, sourcePodUID, failureMessage, attempt)
+		if buildErr != nil {
+			if !contractValid {
+				log.Error(buildErr, "Source pod recovery contract is invalid; skipping unpause recovery", "pod", sourcePod.Name)
+				r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "InvalidUnpauseContract",
+					"Cannot build unpause recovery job: %v", buildErr)
+				return true, nil
+			}
+			return false, buildErr
+		}
+		if createErr := r.Create(ctx, job); createErr != nil {
+			if errors.IsAlreadyExists(createErr) {
+				return false, nil
+			}
+			r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "FailedCreateUnpauseJob",
+				"Failed to create unpause recovery job (attempt %d/%d): %v", attempt, maxUnpauseRecoveryAttempts, createErr)
+			return false, createErr
+		}
+		log.Info("Created unpause recovery job", "job", job.Name, "attempt", attempt, "maxAttempts", maxUnpauseRecoveryAttempts)
+		r.Recorder.Eventf(snapshot, corev1.EventTypeNormal, "CreatedUnpauseJob",
+			"Created unpause recovery job %s (attempt %d/%d)", job.Name, attempt, maxUnpauseRecoveryAttempts)
+		return false, nil
 	}
 
+	if !existingJob.DeletionTimestamp.IsZero() {
+		log.Info("Waiting for failed unpause recovery job deletion", "job", existingJob.Name)
+		return false, nil
+	}
+
+	if existingJob.Status.Succeeded > 0 {
+		log.Info("Unpause recovery job succeeded", "job", existingJob.Name)
+		r.Recorder.Eventf(snapshot, corev1.EventTypeNormal, "UnpauseSucceeded",
+			"Unpause recovery job %s succeeded", existingJob.Name)
+		return true, nil
+	}
+
+	if failedCond := findJobCondition(existingJob.Status.Conditions, batchv1.JobFailed); failedCond != nil {
+		jobAttempt := parseJobUnpauseAttempt(existingJob)
+		if jobAttempt <= 0 {
+			jobAttempt = 1
+		}
+		if err := r.recordFailedUnpauseAttempt(ctx, snapshot, jobAttempt, sourcePodUID, failureMessage); err != nil {
+			return false, err
+		}
+		if jobAttempt >= maxUnpauseRecoveryAttempts {
+			log.Error(nil, "Unpause recovery job failed and exhausted retry limit",
+				"job", existingJob.Name, "attempt", jobAttempt, "message", failedCond.Message)
+			r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "UnpauseRecoveryExhausted",
+				"Unpause recovery job %s failed after %d attempts: %s", existingJob.Name, jobAttempt, failedCond.Message)
+			return true, nil
+		}
+		log.Info("Unpause recovery job failed; deleting to retry",
+			"job", existingJob.Name, "attempt", jobAttempt, "maxAttempts", maxUnpauseRecoveryAttempts, "message", failedCond.Message)
+		r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "UnpauseJobFailed",
+			"Unpause recovery job %s failed (attempt %d/%d): %s", existingJob.Name, jobAttempt, maxUnpauseRecoveryAttempts, failedCond.Message)
+		if deleteErr := r.Delete(ctx, existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); deleteErr != nil && !errors.IsNotFound(deleteErr) {
+			return false, deleteErr
+		}
+		return false, nil
+	}
+
+	log.Info("Unpause recovery job still running", "job", existingJob.Name)
+	return false, nil
+}
+
+func (r *SandboxSnapshotReconciler) buildSourceUnpauseJobForPod(
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	sourcePod *corev1.Pod,
+	sourcePodUID string,
+	failureMessage string,
+	attempt int,
+) (*batchv1.Job, bool, error) {
 	workloadContract := snapshotcontract.WorkloadContract{Provider: snapshotcontract.ProviderRootfs}
 	if snapshot.Status.Format == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 {
-		pod := &corev1.Pod{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Status.SourcePodName}, pod); err != nil {
-			return fmt.Errorf("get source Pod for QEMU recovery: %w", err)
-		}
 		var err error
-		workloadContract, err = snapshotcontract.ContractFromPod(pod)
+		workloadContract, err = snapshotcontract.ContractFromPod(sourcePod)
 		if err != nil {
-			return fmt.Errorf("resolve QEMU recovery contract: %w", err)
+			return nil, false, fmt.Errorf("resolve QEMU recovery contract: %w", err)
 		}
 	}
 	job, err := r.buildUnpauseJob(snapshot, workloadContract)
 	if err != nil {
-		return err
+		return nil, false, err
+	}
+	if job.Annotations == nil {
+		job.Annotations = make(map[string]string)
+	}
+	job.Annotations[annotationUnpauseJobAttempt] = strconv.Itoa(attempt)
+	if failureMessage != "" {
+		job.Annotations[annotationUnpauseFailureMessage] = failureMessage
 	}
 	// Propagate the source Pod UID from the commit job so image-committer can
 	// do secure container matching on unpause, consistent with the commit path.
@@ -708,7 +890,96 @@ func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapsh
 			}
 		}
 	}
-	return r.Create(ctx, job)
+	return job, true, nil
+}
+
+func (r *SandboxSnapshotReconciler) deleteUnpauseJobIfPresent(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) error {
+	unpauseJob := &batchv1.Job{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: r.getUnpauseJobName(snapshot)}, unpauseJob); err != nil {
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !unpauseJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if deleteErr := r.Delete(ctx, unpauseJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); deleteErr != nil && !errors.IsNotFound(deleteErr) {
+		return deleteErr
+	}
+	return nil
+}
+
+func (r *SandboxSnapshotReconciler) recordFailedUnpauseAttempt(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	failedAttempt int,
+	sourcePodUID string,
+	failureMessage string,
+) error {
+	var updated *sandboxv1alpha1.SandboxSnapshot
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		latest := &sandboxv1alpha1.SandboxSnapshot{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
+			return err
+		}
+		if parseUnpauseFailedAttempts(latest) >= failedAttempt {
+			updated = latest.DeepCopy()
+			return nil
+		}
+		patch := client.MergeFrom(latest.DeepCopy())
+		if latest.Annotations == nil {
+			latest.Annotations = make(map[string]string)
+		}
+		latest.Annotations[annotationUnpauseFailedAttempts] = strconv.Itoa(failedAttempt)
+		if sourcePodUID != "" {
+			latest.Annotations[annotationUnpauseSourcePodUID] = sourcePodUID
+		}
+		if failureMessage != "" {
+			latest.Annotations[annotationUnpauseFailureMessage] = failureMessage
+		}
+		if err := r.Patch(ctx, latest, patch); err != nil {
+			return err
+		}
+		updated = latest.DeepCopy()
+		return nil
+	}); err != nil {
+		return err
+	}
+	if updated != nil {
+		snapshot.ObjectMeta = updated.ObjectMeta
+	}
+	return nil
+}
+
+func parseUnpauseFailedAttempts(snapshot *sandboxv1alpha1.SandboxSnapshot) int {
+	if snapshot == nil || snapshot.Annotations == nil {
+		return 0
+	}
+	val, err := strconv.Atoi(snapshot.Annotations[annotationUnpauseFailedAttempts])
+	if err != nil || val < 0 {
+		return 0
+	}
+	return val
+}
+
+func parseJobUnpauseAttempt(job *batchv1.Job) int {
+	if job == nil || job.Annotations == nil {
+		return 0
+	}
+	val, err := strconv.Atoi(job.Annotations[annotationUnpauseJobAttempt])
+	if err != nil || val < 0 {
+		return 0
+	}
+	return val
+}
+
+func (r *SandboxSnapshotReconciler) getUnpauseJobTimeout() time.Duration {
+	commitTimeout := r.getCommitJobTimeout()
+	if commitTimeout < defaultUnpauseJobTimeout {
+		return commitTimeout
+	}
+	return defaultUnpauseJobTimeout
 }
 
 func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.SandboxSnapshot, contracts ...snapshotcontract.WorkloadContract) (*batchv1.Job, error) {
@@ -750,7 +1021,7 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            ptrToInt32(0),
 			TTLSecondsAfterFinished: ptrToInt32(int32(defaultTTLSecondsAfterFinished)),
-			ActiveDeadlineSeconds:   ptrToInt64(int64(r.getCommitJobTimeout().Seconds())),
+			ActiveDeadlineSeconds:   ptrToInt64(int64(r.getUnpauseJobTimeout().Seconds())),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					RestartPolicy:    corev1.RestartPolicyNever,

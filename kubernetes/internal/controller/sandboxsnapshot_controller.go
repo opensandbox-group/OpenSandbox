@@ -36,12 +36,19 @@ import (
 const (
 	sandboxSnapshotFinalizer = "sandboxsnapshot.sandbox.opensandbox.io/cleanup"
 
-	defaultCommitJobTimeout = 10 * time.Minute
+	defaultCommitJobTimeout  = 10 * time.Minute
+	defaultUnpauseJobTimeout = 60 * time.Second
 
 	// DefaultCommitJobBackoffLimit bounds commit/push retries so stable failures
 	// surface as snapshot failures within the pause/resume e2e timeout window while
 	// still tolerating a few transient job failures.
 	DefaultCommitJobBackoffLimit int32 = 3
+
+	// maxUnpauseRecoveryAttempts bounds node-level recovery Job retries when a
+	// commit Job fails after potentially freezing the source workload.
+	maxUnpauseRecoveryAttempts = 3
+
+	unpauseRecoveryRequeueInterval = time.Second
 
 	defaultTTLSecondsAfterFinished = 300
 
@@ -54,6 +61,11 @@ const (
 	containerdFIFODir = "/run/containerd/fifo"
 
 	labelSandboxSnapshotName = "sandbox.opensandbox.io/sandbox-snapshot-name"
+
+	annotationUnpauseFailedAttempts = "sandbox.opensandbox.io/unpause-failed-attempts"
+	annotationUnpauseSourcePodUID   = "sandbox.opensandbox.io/unpause-source-pod-uid"
+	annotationUnpauseFailureMessage = "sandbox.opensandbox.io/unpause-failure-message"
+	annotationUnpauseJobAttempt     = "sandbox.opensandbox.io/unpause-attempt"
 )
 
 // Snapshot reconciliation owns image commit jobs, not sandbox scaling or resume orchestration.
