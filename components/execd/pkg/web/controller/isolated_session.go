@@ -301,6 +301,7 @@ func (c *IsolatedSessionController) Run() {
 	// Commit SSE headers up front and ping periodically so gateway idle
 	// timeouts cannot reap the stream while a silent command runs.
 	c.setupSSEResponse()
+	defer c.finishSSEResponse()
 
 	pingCtx, pingCancel := context.WithCancel(ctx)
 	var pingWg sync.WaitGroup
@@ -311,7 +312,7 @@ func (c *IsolatedSessionController) Run() {
 	})
 
 	onStdout := func(line string) {
-		if line == "" {
+		if line == "" || c.sseWriteBroken.Load() {
 			return
 		}
 		event := model.ServerStreamEvent{
