@@ -35,6 +35,8 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
 | `rollout-disruption` | **Opt-in** (excluded from `--suite all`; run via `--suite rollout-disruption`): upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
 
+Each `density-ramp` stage reports `memory_delta_covered_sandboxes` alongside `live_sandboxes`. A sandbox is covered when its node is known and that node has valid `MemAvailable`, `Slab`, and `SUnreclaim` readings at both baseline and the stage. The three per-sandbox delta fields (`delta_mem_available_mib_per_sbx`, `delta_slab_mib_per_sbx`, and `delta_sunreclaim_mib_per_sbx`) are present only when every live sandbox is covered and at least one is live. A reported `0` is a valid delta. When a delta is missing, Markdown and HTML reports show `N/A (covered/total)` where coverage is available.
+
 ## Quick Start (`opensandbox-bench`)
 
 Build locally, validate profiles, and compare or plot archived bundles:
