@@ -103,6 +103,8 @@ func (m *Manager) AddTelemetryIPs(ctx context.Context, ips []ResolvedIP) error {
 func (m *Manager) addScopedEndpointIPs(ctx context.Context, ep *UpstreamProxyEndpoint, v4Set, v6Set, metricOp string, ips []ResolvedIP) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.waitExclusiveLocked()
+	defer m.kickPendingGrantsLocked()
 	if m.quiesced.Load() {
 		return ErrQuiesced
 	}
