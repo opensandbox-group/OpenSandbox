@@ -181,22 +181,39 @@ public sealed class Sandbox : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
-        if (string.IsNullOrWhiteSpace(options.Image) == string.IsNullOrWhiteSpace(options.SnapshotId))
+        var hasImage = !string.IsNullOrWhiteSpace(options.Image);
+        var hasSnapshotId = !string.IsNullOrWhiteSpace(options.SnapshotId);
+        var hasPoolRef = options.Extensions != null
+            && options.Extensions.TryGetValue("poolRef", out var poolRef)
+            && !string.IsNullOrWhiteSpace(poolRef);
+        string? snapshotId = options.SnapshotId;
+        if (hasPoolRef)
         {
-            throw new InvalidArgumentException("Exactly one of Image or SnapshotId must be specified.");
+            if (hasSnapshotId)
+            {
+                throw new InvalidArgumentException("SnapshotId cannot be used together with extensions.poolRef.");
+            }
+
+            snapshotId = null;
         }
-        if (options.InheritSnapshotResources && string.IsNullOrWhiteSpace(options.SnapshotId))
+        else if (hasImage == hasSnapshotId)
+        {
+            throw new InvalidArgumentException(
+                "Specify exactly one of Image or SnapshotId, or use extensions.poolRef for a pool allocation.");
+        }
+        if (options.InheritSnapshotResources && string.IsNullOrWhiteSpace(snapshotId))
         {
             throw new InvalidArgumentException("InheritSnapshotResources requires a snapshot ID.");
         }
-        if (!string.IsNullOrWhiteSpace(options.SnapshotId) && options.Entrypoint is not null)
+        if (!string.IsNullOrWhiteSpace(snapshotId) && options.Entrypoint is not null)
         {
             throw new InvalidArgumentException("Entrypoint must be omitted when SnapshotId is provided.");
         }
         options.Lifecycle?.IdlePolicy?.Validate();
         options.Lifecycle?.RenewalPolicy?.Validate();
         ValidateHostPaths(options.Volumes);
-        var startupSource = options.Image ?? options.SnapshotId;
+        var hasWorkloadSource = hasImage || !string.IsNullOrWhiteSpace(snapshotId);
+        var startupSource = hasImage ? options.Image : snapshotId;
 
         if (options.NetworkPolicy?.Egress is { Count: > 0 })
         {
@@ -205,19 +222,19 @@ public sealed class Sandbox : IAsyncDisposable
 
         var request = new CreateSandboxRequest
         {
-            Image = string.IsNullOrWhiteSpace(options.Image)
-                ? null
-                : new ImageSpec
+            Image = hasImage
+                ? new ImageSpec
                 {
                     Uri = options.Image!,
                     Auth = options.ImageAuth
-                },
-            SnapshotId = options.SnapshotId,
-            Entrypoint = string.IsNullOrWhiteSpace(options.SnapshotId)
-                ? options.Entrypoint ?? Constants.DefaultEntrypoint
+                }
                 : null,
+            SnapshotId = snapshotId,
+            Entrypoint = hasImage
+                ? options.Entrypoint ?? Constants.DefaultEntrypoint
+                : options.Entrypoint,
             Timeout = options.ManualCleanup ? null : options.TimeoutSeconds ?? Constants.DefaultTimeoutSeconds,
-            ResourceLimits = options.Resource ?? (options.InheritSnapshotResources && options.SnapshotId != null ? null : Constants.DefaultResourceLimits),
+            ResourceLimits = options.Resource ?? (hasWorkloadSource && !options.InheritSnapshotResources ? Constants.DefaultResourceLimits : null),
             ResourceRequests = options.ResourceRequests,
             Env = options.Env,
             SecureAccess = options.SecureAccess,
