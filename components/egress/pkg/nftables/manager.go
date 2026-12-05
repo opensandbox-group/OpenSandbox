@@ -473,7 +473,7 @@ func (m *Manager) AddResolvedIPs(ctx context.Context, ips []ResolvedIP) error {
 		m.mu.Unlock()
 		return errStaticStateUncertain
 	}
-	return m.submitResolvedIPsLocked(ctx, ips)
+	return m.submitResolvedIPsLocked(ctx, "", ips)
 }
 
 // addResolvedDeadlinesLocked consumes an exclusive caller's batch (e.g.
