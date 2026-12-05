@@ -213,19 +213,17 @@ async def test_simulation_hot_sandbox_10k_burst_coalesces_and_preserves_fairness
         consumer.submit_from_proxy("sbx-hot")
         max_observed_pending = max(max_observed_pending, consumer.pending_count)
 
-    # Out-of-order older intent must NOT overwrite the newer pending observed_at
+    # Out-of-order older intent for the same (None, "sbx-hot") key must NOT overwrite newer observed_at
     newest_before = base_time + timedelta(milliseconds=4_999)
     consumer._work_queue.try_put(
         RenewWorkItem(
             source=RENEW_SOURCE_REDIS_QUEUE,
             sandbox_id="sbx-hot",
             observed_at=base_time,
-            namespace="tenant-hot",
+            namespace="",
         )
     )
-    assert consumer._work_queue._pending["sbx-hot"].observed_at == newest_before
-    # Non-None namespace from older message is still preserved when newer proxy hit had None
-    assert consumer._work_queue._pending["sbx-hot"].namespace == "tenant-hot"
+    assert consumer._work_queue._pending[(None, "sbx-hot")].observed_at == newest_before
 
     for idx in range(50):
         consumer.submit_from_proxy(f"sbx-cold-{idx}")
@@ -245,7 +243,7 @@ async def test_simulation_hot_sandbox_10k_burst_coalesces_and_preserves_fairness
             max_observed_pending = max(max_observed_pending, consumer.pending_count)
 
         assert max_observed_pending <= 51
-        assert consumer._work_queue._pending["sbx-hot"].observed_at == (
+        assert consumer._work_queue._pending[(None, "sbx-hot")].observed_at == (
             base_time + timedelta(milliseconds=9_999)
         )
 
@@ -583,4 +581,132 @@ async def test_coalescing_queue_edge_cases_and_processor_fault_isolation():
         consumer.submit_from_proxy("sbx-healthy")
         await asyncio.wait_for(second_done.wait(), timeout=2.0)
     finally:
+        await consumer.stop()
+
+
+@pytest.mark.asyncio
+async def test_multi_namespace_same_sandbox_id_isolated_when_workers_saturated():
+    """
+    Regression test: when two namespaces (``ns-a`` and ``ns-b``) submit intents for the
+    same ``sandbox_id`` while workers are saturated, neither overwrites or coalesces into
+    the other's pending or in-flight slot, and both execute ``renew_after_gates`` with
+    their respective namespaces (without cross-namespace throttle suppression).
+    """
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    later = now + timedelta(seconds=2)
+    payloads = [
+        json.dumps(
+            {
+                "sandbox_id": "sbx-blocker",
+                "observed_at": now.isoformat(),
+                "namespace": "ns-blocker",
+            }
+        ),
+        json.dumps(
+            {
+                "sandbox_id": "sbx-shared",
+                "observed_at": now.isoformat(),
+                "namespace": "ns-a",
+            }
+        ),
+        json.dumps(
+            {
+                "sandbox_id": "sbx-shared",
+                "observed_at": later.isoformat(),
+                "namespace": "ns-b",
+            }
+        ),
+        # Duplicate within ns-a (with whitespace) coalesces only into ("ns-a", "sbx-shared")
+        json.dumps(
+            {
+                "sandbox_id": "sbx-shared",
+                "observed_at": (now + timedelta(seconds=1)).isoformat(),
+                "namespace": "  ns-a  ",
+            }
+        ),
+        # Absent and blank namespaces normalize identically to (None, "sbx-shared")
+        json.dumps(
+            {
+                "sandbox_id": "sbx-shared",
+                "observed_at": now.isoformat(),
+            }
+        ),
+        json.dumps(
+            {
+                "sandbox_id": "sbx-shared",
+                "observed_at": later.isoformat(),
+                "namespace": "   ",
+            }
+        ),
+    ]
+    fake_redis = _DeterministicRedisList(payloads)
+    cfg = _make_config(
+        enabled=True, min_interval_seconds=60, redis_enabled=True, concurrency=1
+    )
+    consumer = RenewIntentConsumer(
+        cfg,
+        MagicMock(),
+        MagicMock(),
+        redis_client=fake_redis,  # type: ignore[arg-type]
+        max_pending_sandboxes=10,
+        clock=lambda: later,
+    )
+
+    blocker_started = asyncio.Event()
+    release_blocker = asyncio.Event()
+    ns_a_started = asyncio.Event()
+    release_ns_a = asyncio.Event()
+    all_done = asyncio.Event()
+    renew_calls: list[tuple[str, Optional[str]]] = []
+
+    async def fake_renew(sandbox_id: str, *, source: str, namespace=None) -> bool:
+        if sandbox_id == "sbx-blocker":
+            blocker_started.set()
+            await release_blocker.wait()
+            return True
+        if sandbox_id == "sbx-shared" and namespace == "ns-a":
+            ns_a_started.set()
+            await release_ns_a.wait()
+        renew_calls.append((sandbox_id, namespace))
+        if len(renew_calls) >= 3:
+            all_done.set()
+        return True
+
+    consumer._controller.renew_after_gates = fake_renew  # type: ignore[method-assign]
+    consumer._spawn_tasks()
+
+    try:
+        await asyncio.wait_for(blocker_started.wait(), timeout=2.0)
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if len(fake_redis.items) == 0 and consumer.pending_count == 3:
+                break
+
+        # ("ns-a", "sbx-shared"), ("ns-b", "sbx-shared"), and (None, "sbx-shared") stay distinct!
+        assert consumer.pending_count == 3
+        assert set(consumer._work_queue._pending.keys()) == {
+            ("ns-a", "sbx-shared"),
+            ("ns-b", "sbx-shared"),
+            (None, "sbx-shared"),
+        }
+        assert consumer.coalesced_count == 2
+
+        # Release blocker so ("ns-a", "sbx-shared") enters in-flight; while ns-a is in-flight,
+        # ("ns-b", "sbx-shared") must NOT be gated by ns-a's in-flight key and executes once free.
+        release_blocker.set()
+        await asyncio.wait_for(ns_a_started.wait(), timeout=2.0)
+        assert ("ns-a", "sbx-shared") in consumer._work_queue._in_flight
+        assert ("ns-b", "sbx-shared") in consumer._work_queue._ready
+
+        release_ns_a.set()
+        await asyncio.wait_for(all_done.wait(), timeout=2.0)
+
+        assert renew_calls == [
+            ("sbx-shared", "ns-a"),
+            ("sbx-shared", "ns-b"),
+            ("sbx-shared", None),
+        ]
+    finally:
+        release_blocker.set()
+        release_ns_a.set()
         await consumer.stop()

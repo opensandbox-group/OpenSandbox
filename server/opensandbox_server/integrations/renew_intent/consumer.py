@@ -65,6 +65,16 @@ def _as_utc(dt: datetime) -> datetime:
     return dt
 
 
+RenewWorkKey = tuple[Optional[str], str]
+
+
+def _normalize_namespace(namespace: Optional[str]) -> Optional[str]:
+    if not isinstance(namespace, str):
+        return None
+    stripped = namespace.strip()
+    return stripped or None
+
+
 @dataclass(frozen=True)
 class RenewWorkItem:
     """One unit of work for the shared renew pipeline."""
@@ -74,9 +84,16 @@ class RenewWorkItem:
     observed_at: datetime
     namespace: Optional[str] = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "namespace", _normalize_namespace(self.namespace))
+
+    @property
+    def key(self) -> RenewWorkKey:
+        return (self.namespace, self.sandbox_id)
+
 
 def _merge_work_item(existing: RenewWorkItem, incoming: RenewWorkItem) -> RenewWorkItem:
-    """Coalesce duplicate pending intents for one sandbox, retaining the newest observation."""
+    """Coalesce duplicate pending intents for one (namespace, sandbox_id), retaining the newest observation."""
     existing_ts = _as_utc(existing.observed_at)
     incoming_ts = _as_utc(incoming.observed_at)
     if incoming_ts >= existing_ts:
@@ -96,14 +113,13 @@ def _merge_work_item(existing: RenewWorkItem, incoming: RenewWorkItem) -> RenewW
 
 class _BoundedCoalescingWorkQueue:
     """
-    O(unique_sandboxes) bounded FIFO coalescing queue with per-sandbox in-flight gating.
+    O(unique_sandboxes) bounded FIFO coalescing queue with per-(namespace, sandbox_id) in-flight gating.
 
-    - Duplicate submissions for a pending ``sandbox_id`` coalesce in O(1) without losing
+    - Duplicate submissions for a pending ``(namespace, sandbox_id)`` coalesce in O(1) without losing
       FIFO position or consuming additional capacity slots.
-    - At most one processor worker executes a given ``sandbox_id`` at a time; follow-up
-      intents arriving while ``sandbox_id`` is in-flight coalesce in ``_pending`` and
-      enter ``_ready`` once the in-flight execution finishes, preventing one hot sandbox
-      from monopolizing multiple worker tasks.
+    - At most one processor worker executes a given ``(namespace, sandbox_id)`` at a time; follow-up
+      intents arriving while that key is in-flight coalesce in ``_pending`` and enter ``_ready`` once
+      the in-flight execution finishes, preventing one hot sandbox from monopolizing multiple workers.
     - Proxy callers use synchronous ``try_put`` (zero per-request ``asyncio.Task`` churn;
       non-blocking shed when ``max_pending`` unique sandboxes are already queued).
     - Redis feeders await ``wait_for_slot`` before ``BRPOP`` and ``put`` after parsing so
@@ -114,9 +130,9 @@ class _BoundedCoalescingWorkQueue:
         if max_pending < 1:
             raise ValueError("max_pending must be >= 1")
         self._max_pending = int(max_pending)
-        self._pending: dict[str, RenewWorkItem] = {}
-        self._ready: deque[str] = deque()
-        self._in_flight: set[str] = set()
+        self._pending: dict[RenewWorkKey, RenewWorkItem] = {}
+        self._ready: deque[RenewWorkKey] = deque()
+        self._in_flight: set[RenewWorkKey] = set()
         self._closed = False
         self.coalesced_count = 0
         self.dropped_count = 0
@@ -146,18 +162,18 @@ class _BoundedCoalescingWorkQueue:
         """Non-blocking enqueue/coalesce; returns False only when closed or capacity is full."""
         if self._closed:
             return False
-        sid = item.sandbox_id
-        if sid in self._pending:
-            self._pending[sid] = _merge_work_item(self._pending[sid], item)
+        key = item.key
+        if key in self._pending:
+            self._pending[key] = _merge_work_item(self._pending[key], item)
             self.coalesced_count += 1
             return True
         if len(self._pending) >= self._max_pending:
             self.dropped_count += 1
             self._sync_events()
             return False
-        self._pending[sid] = item
-        if sid not in self._in_flight:
-            self._ready.append(sid)
+        self._pending[key] = item
+        if key not in self._in_flight:
+            self._ready.append(key)
         self._sync_events()
         return True
 
@@ -169,38 +185,39 @@ class _BoundedCoalescingWorkQueue:
 
     async def put(self, item: RenewWorkItem) -> bool:
         """Coalesce immediately if already pending, otherwise await capacity slot."""
-        sid = item.sandbox_id
+        key = item.key
         while not self._closed:
-            if sid in self._pending:
-                self._pending[sid] = _merge_work_item(self._pending[sid], item)
+            if key in self._pending:
+                self._pending[key] = _merge_work_item(self._pending[key], item)
                 self.coalesced_count += 1
                 return True
             if len(self._pending) < self._max_pending:
-                self._pending[sid] = item
-                if sid not in self._in_flight:
-                    self._ready.append(sid)
+                self._pending[key] = item
+                if key not in self._in_flight:
+                    self._ready.append(key)
                 self._sync_events()
                 return True
             await self._has_space.wait()
         return False
 
     async def get(self) -> Optional[RenewWorkItem]:
-        """Pop next ready unique sandbox in FIFO order, or return None when closed."""
+        """Pop next ready unique sandbox key in FIFO order, or return None when closed."""
         while not self._closed:
             if self._ready:
-                sid = self._ready.popleft()
-                work = self._pending.pop(sid)
-                self._in_flight.add(sid)
+                key = self._ready.popleft()
+                work = self._pending.pop(key)
+                self._in_flight.add(key)
                 self._sync_events()
                 return work
             await self._has_ready.wait()
         return None
 
-    def finish(self, sandbox_id: str) -> None:
+    def finish(self, key: RenewWorkKey | str) -> None:
         """Mark in-flight execution complete and schedule any coalesced follow-up item."""
-        self._in_flight.discard(sandbox_id)
-        if sandbox_id in self._pending and not self._closed:
-            self._ready.append(sandbox_id)
+        resolved_key: RenewWorkKey = (None, key) if isinstance(key, str) else key
+        self._in_flight.discard(resolved_key)
+        if resolved_key in self._pending and not self._closed:
+            self._ready.append(resolved_key)
         self._sync_events()
 
     def close(self) -> None:
@@ -245,7 +262,7 @@ class RenewIntentConsumer:
         self._work_queue = _BoundedCoalescingWorkQueue(self._max_pending)
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
-        self._mem_states: OrderedDict[str, _MemSandboxState] = OrderedDict()
+        self._mem_states: OrderedDict[RenewWorkKey, _MemSandboxState] = OrderedDict()
         self._max_tracked = PROXY_RENEW_MAX_TRACKED_SANDBOXES
         self._stale_skipped_count = 0
         self._last_drop_log_monotonic: float | None = None
@@ -383,14 +400,14 @@ class RenewIntentConsumer:
         age = (ref - _as_utc(observed_at)).total_seconds()
         return age > INTENT_MAX_AGE_SECONDS
 
-    def _ensure_mru_mem(self, sandbox_id: str) -> _MemSandboxState:
-        if sandbox_id in self._mem_states:
-            st = self._mem_states[sandbox_id]
-            self._mem_states.move_to_end(sandbox_id)
+    def _ensure_mru_mem(self, key: RenewWorkKey) -> _MemSandboxState:
+        if key in self._mem_states:
+            st = self._mem_states[key]
+            self._mem_states.move_to_end(key)
         else:
             st = _MemSandboxState(lock=asyncio.Lock())
-            self._mem_states[sandbox_id] = st
-            self._mem_states.move_to_end(sandbox_id)
+            self._mem_states[key] = st
+            self._mem_states.move_to_end(key)
         self._evict_mem_lru_unlocked()
         return st
 
@@ -479,13 +496,13 @@ class RenewIntentConsumer:
                 )
                 logger.exception(f"renew_intent {line} error={exc!s}", extra=ex)
             finally:
-                self._work_queue.finish(work.sandbox_id)
+                self._work_queue.finish(work.key)
 
     async def _process_work(self, work: RenewWorkItem) -> None:
         if self._redis is None and work.source != RENEW_SOURCE_SERVER_PROXY:
             return
 
-        st = self._ensure_mru_mem(work.sandbox_id)
+        st = self._ensure_mru_mem(work.key)
         async with st.lock:
             if isinstance(work.observed_at, datetime) and self._is_stale(
                 work.observed_at, now=self._clock()
