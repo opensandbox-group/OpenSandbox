@@ -78,7 +78,7 @@ Duration-based SDK `renew()` methods calculate the target as `now + duration`, n
 
 ## Kubernetes Creation Wait
 
-For the BatchSandbox and agent-sandbox providers, the server waits for the workload status to become `Running` or `Allocated` before returning a successful create response. This does not check whether your application inside the sandbox is ready.
+For the BatchSandbox and agent-sandbox providers, the server waits for the workload status to become `Running` before returning a successful create response. `Allocated` (Pod IP assigned but the Pod is not Ready) does not complete creation. This does not check whether your application inside the sandbox is ready.
 
 Creation requests share the existing resource watches. A workload change wakes its waiting request immediately, which evaluates the object carried by the event without another API read. The initial check and periodic fallback still use normal cache/API reads. Events overlapping a read or describing deletion trigger a fresh check. Providers without subscription support continue polling.
 
