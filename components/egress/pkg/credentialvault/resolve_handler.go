@@ -421,8 +421,20 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		timedOut bool
 	}
 	results := make([]groupItemResult, len(group.Exchanges))
-	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
-	defer cancelResolve()
+	deadlineCtx, cancelDeadline := context.WithTimeout(r.Context(), h.timeout)
+	defer cancelDeadline()
+	resolveCtx, cancelGroup := context.WithCancelCause(deadlineCtx)
+	defer cancelGroup(nil)
+	groupFailure := errors.New("credential vault group resolution failed")
+	recordFailure := func(idx int, err error) {
+		if errors.Is(err, context.Canceled) && context.Cause(resolveCtx) == groupFailure {
+			// A sibling failed. Keep this binding's default denied audit and omit its error.
+			return
+		}
+		status, reason, timedOut := resolveFailureResponse(err)
+		results[idx] = groupItemResult{status: status, reason: reason, timedOut: timedOut}
+		cancelGroup(groupFailure)
+	}
 
 	var wg sync.WaitGroup
 	for i, capture := range group.Exchanges {
@@ -433,11 +445,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 			release := h.acquireResolve(resolveCtx, access.SandboxID)
 			if release == nil {
 				durations[idx] = time.Since(itemStart)
-				results[idx] = groupItemResult{
-					status:   http.StatusGatewayTimeout,
-					reason:   "resolver timeout",
-					timedOut: true,
-				}
+				recordFailure(idx, &ResolverError{Kind: ResolverTimeout, err: resolveCtx.Err()})
 				return
 			}
 			defer release()
@@ -453,13 +461,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 				if resolveErr == nil {
 					resolveErr = resolverErrorf(ResolverUnavailable, "empty decision")
 				}
-				status, reason, timedOut := resolveFailureResponse(resolveErr)
-				results[idx] = groupItemResult{
-					status:   status,
-					reason:   reason,
-					timedOut: timedOut,
-				}
-				cancelResolve()
+				recordFailure(idx, resolveErr)
 				return
 			}
 			results[idx] = groupItemResult{decision: decision}
@@ -469,7 +471,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 
 	firstFailure := -1
 	for i, item := range results {
-		if item.decision == nil {
+		if item.status != 0 {
 			if item.timedOut {
 				events[i].Resolution = telemetry.ResolutionOutcomeTimeout
 			}
