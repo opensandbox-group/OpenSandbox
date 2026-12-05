@@ -784,3 +784,53 @@ func TestDeletionRequiresAuthoritativePodReads(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox))
 	require.Contains(t, sandbox.Finalizers, finalizerTaskCleanup)
 }
+
+func TestDeletionSkipsTerminalPodsDuringTaskCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		sandboxPhase sandboxv1alpha1.BatchSandboxPhase
+		podPhase     corev1.PodPhase
+		podReason    string
+	}{
+		{"completed_succeeded", sandboxv1alpha1.BatchSandboxPhaseCompleted, corev1.PodSucceeded, ""},
+		{"failed_evicted", sandboxv1alpha1.BatchSandboxPhaseFailed, corev1.PodFailed, "Evicted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := metav1.Now()
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "terminal-cleanup", Namespace: "default", UID: "sandbox-uid",
+					DeletionTimestamp: &now, Finalizers: []string{finalizerTaskCleanup},
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(1)),
+					TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{Spec: sandboxv1alpha1.TaskSpec{
+						Process: &sandboxv1alpha1.ProcessTask{Command: []string{"echo", "done"}},
+					}},
+				},
+				Status: sandboxv1alpha1.BatchSandboxStatus{Phase: tc.sandboxPhase},
+			}
+			// Terminal Pods keep PodIP with nil DeletionTimestamp after containers exit.
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "terminal-cleanup-0", Namespace: sandbox.Namespace, UID: "pod-uid",
+					Labels:          map[string]string{labelBatchSandboxNameKey: sandbox.Name},
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sandbox, sandboxv1alpha1.GroupVersion.WithKind("BatchSandbox"))},
+				},
+				Status: corev1.PodStatus{Phase: tc.podPhase, Reason: tc.podReason, PodIP: "127.0.0.1"},
+			}
+			r := newTestReconciler(sandbox, pod)
+			key := client.ObjectKeyFromObject(sandbox)
+			t.Cleanup(func() { _ = durationStore.Pop(key.String()) })
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})))
+
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(r.Get(ctx, key, &sandboxv1alpha1.BatchSandbox{})))
+		})
+	}
+}
