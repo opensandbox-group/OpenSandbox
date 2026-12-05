@@ -1391,6 +1391,10 @@ type ProcMeminfoDetailed struct {
 	SlabKiB         int64
 	SReclaimableKiB int64
 	SUnreclaimKiB   int64
+
+	memAvailableValid bool
+	slabValid         bool
+	sUnreclaimValid   bool
 }
 
 // ParseProcMeminfoDetailed extracts MemTotal, MemAvailable, Cached, Buffers,
@@ -1406,21 +1410,25 @@ func ParseProcMeminfoDetailed(raw string) ProcMeminfoDetailed {
 		if err != nil {
 			continue
 		}
+		validKiB := val >= 0 && len(fields) == 3 && fields[2] == "kB"
 		switch strings.TrimSuffix(fields[0], ":") {
 		case "MemTotal":
 			m.MemTotalKiB = val
 		case "MemAvailable":
 			m.MemAvailableKiB = val
+			m.memAvailableValid = validKiB
 		case "Cached":
 			m.CachedKiB = val
 		case "Buffers":
 			m.BuffersKiB = val
 		case "Slab":
 			m.SlabKiB = val
+			m.slabValid = validKiB
 		case "SReclaimable":
 			m.SReclaimableKiB = val
 		case "SUnreclaim":
 			m.SUnreclaimKiB = val
+			m.sUnreclaimValid = validKiB
 		}
 	}
 	return m
@@ -1605,7 +1613,7 @@ echo "proxy_rss_kib=$proxy_rss"
 		snap.SlabMiB += ns.SlabMiB
 		snap.SReclaimableMiB += ns.SReclaimableMiB
 		snap.SUnreclaimMiB += ns.SUnreclaimMiB
-		if ns.NodeName != "" {
+		if ns.NodeName != "" && ns.validMemory {
 			snap.PerNodeMemAvailableMiB[ns.NodeName] = ns.MemAvailableMiB
 			snap.PerNodeSlabMiB[ns.NodeName] = ns.SlabMiB
 			snap.PerNodeSUnreclaimMiB[ns.NodeName] = ns.SUnreclaimMiB
@@ -1685,6 +1693,7 @@ type nodeMemProcSample struct {
 	SlabMiB         float64
 	SReclaimableMiB float64
 	SUnreclaimMiB   float64
+	validMemory     bool
 	FCPIDCount      int
 	FCPssTotalMiB   float64
 	FCRssTotalMiB   float64
@@ -1721,6 +1730,7 @@ func ParseHostMemoryAndProcessOutput(nodeName, raw string) nodeMemProcSample {
 	out.SlabMiB = float64(mem.SlabKiB) / 1024.0
 	out.SReclaimableMiB = float64(mem.SReclaimableKiB) / 1024.0
 	out.SUnreclaimMiB = float64(mem.SUnreclaimKiB) / 1024.0
+	out.validMemory = mem.memAvailableValid && mem.slabValid && mem.sUnreclaimValid
 
 	out.CPUPSI = ParseProcPSI(sections["PSI_CPU"])
 	out.MemoryPSI = ParseProcPSI(sections["PSI_MEM"])

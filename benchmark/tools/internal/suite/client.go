@@ -56,6 +56,8 @@ type NodeIsolator interface {
 // NodeResolver resolves the Kubernetes node name where a sandbox is scheduled/running.
 type NodeResolver interface {
 	SandboxNode(ctx context.Context, sandboxID string) (string, error)
+	// SandboxNodes returns known placements keyed by sandbox ID, even if some lookups fail.
+	SandboxNodes(ctx context.Context, sandboxIDs []string) (map[string]string, error)
 }
 
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
@@ -92,6 +94,7 @@ type MetricsSnapshotter interface {
 
 // StepTelemetrySnapshot holds a synchronized point-in-time host memory,
 // Firecracker smaps_rollup PSS/RSS, daemon RSS, and CPU/Load snapshot.
+// Its per-node memory maps contain only nodes with all three valid readings.
 type StepTelemetrySnapshot struct {
 	MemTotalMiB            float64            `json:"mem_total_mib,omitempty"`
 	MemAvailableMiB        float64            `json:"mem_available_mib,omitempty"`

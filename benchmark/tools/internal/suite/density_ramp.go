@@ -17,6 +17,7 @@ package suite
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -38,30 +39,28 @@ const (
 
 // DensityRampStepResult records the outcome of a single live-retention step.
 type DensityRampStepResult struct {
-	TargetCount                int     `json:"target_count"`
-	RequestedDelta             int     `json:"requested_delta"`
-	BatchSucceeded             int     `json:"batch_succeeded"`
-	BatchFailed                int     `json:"batch_failed"`
-	BatchFailureRate           float64 `json:"batch_failure_rate"`
-	LiveSandboxes              int     `json:"live_sandboxes"`
-	PingSampled                int     `json:"ping_sampled"`
-	PingHealthy                int     `json:"ping_healthy"`
-	PingFailed                 int     `json:"ping_failed"`
-	PingP99Ms                  float64 `json:"ping_p99_ms,omitempty"`
-	DurationSeconds            float64 `json:"duration_seconds"`
-	StoppedEarly               bool    `json:"stopped_early,omitempty"`
-	DeltaMemAvailableMiBPerSbx float64 `json:"delta_mem_available_mib_per_sbx,omitempty"`
-	FCPssMiBPerSbx             float64 `json:"fc_pss_mib_per_sbx,omitempty"`
-	FCRssMiBPerSbx             float64 `json:"fc_rss_mib_per_sbx,omitempty"`
-	DeltaSlabMiBPerSbx         float64 `json:"delta_slab_mib_per_sbx,omitempty"`
-	DeltaSUnreclaimMiBPerSbx   float64 `json:"delta_sunreclaim_mib_per_sbx,omitempty"`
-	FastletRSSMiB              float64 `json:"fastlet_rss_mib,omitempty"`
-	EgressRSSMiB               float64 `json:"egress_rss_mib,omitempty"`
-	UblkdRSSMiB                float64 `json:"ublkd_rss_mib,omitempty"`
-	ProxyRSSMiB                float64 `json:"proxy_rss_mib,omitempty"`
-	HostCPUUtilPct             float64 `json:"host_cpu_util_pct,omitempty"`
-	HostLoad1m                 float64 `json:"host_load_1m,omitempty"`
-	MemAvailableMiB            float64 `json:"mem_available_mib,omitempty"`
+	TargetCount      int     `json:"target_count"`
+	RequestedDelta   int     `json:"requested_delta"`
+	BatchSucceeded   int     `json:"batch_succeeded"`
+	BatchFailed      int     `json:"batch_failed"`
+	BatchFailureRate float64 `json:"batch_failure_rate"`
+	LiveSandboxes    int     `json:"live_sandboxes"`
+	PingSampled      int     `json:"ping_sampled"`
+	PingHealthy      int     `json:"ping_healthy"`
+	PingFailed       int     `json:"ping_failed"`
+	PingP99Ms        float64 `json:"ping_p99_ms,omitempty"`
+	DurationSeconds  float64 `json:"duration_seconds"`
+	StoppedEarly     bool    `json:"stopped_early,omitempty"`
+	report.DensityRampMemoryDeltas
+	FCPssMiBPerSbx  float64 `json:"fc_pss_mib_per_sbx,omitempty"`
+	FCRssMiBPerSbx  float64 `json:"fc_rss_mib_per_sbx,omitempty"`
+	FastletRSSMiB   float64 `json:"fastlet_rss_mib,omitempty"`
+	EgressRSSMiB    float64 `json:"egress_rss_mib,omitempty"`
+	UblkdRSSMiB     float64 `json:"ublkd_rss_mib,omitempty"`
+	ProxyRSSMiB     float64 `json:"proxy_rss_mib,omitempty"`
+	HostCPUUtilPct  float64 `json:"host_cpu_util_pct,omitempty"`
+	HostLoad1m      float64 `json:"host_load_1m,omitempty"`
+	MemAvailableMiB float64 `json:"mem_available_mib,omitempty"`
 }
 
 // DensityRampOption configures optional timings for DensityRampSuite.
@@ -185,6 +184,7 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		stopReason        string
 		pingSampledTotal  int
 		pingFailuresTotal int
+		distinctNodes     []string
 	)
 
 	for _, stepTarget := range steps {
@@ -348,18 +348,20 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 			DurationSeconds:  time.Since(stepStart).Seconds(),
 		}
 
+		nodeCounts, stepNodes := resolveDensityPlacement(ctx, hooks.NodeResolver, liveSnapshot)
+		distinctNodes = stepNodes
+		var stepSnap *StepTelemetrySnapshot
 		if hooks.StepTelemetrySampler != nil {
-			stepNodes := resolveDistinctNodes(ctx, hooks.NodeResolver, liveSnapshot, 32)
-			var (
-				stepSnap *StepTelemetrySnapshot
-				snapErr  error
-			)
+			var snapErr error
 			if scoped, ok := hooks.StepTelemetrySampler.(ScopedStepTelemetrySampler); ok && len(stepNodes) > 0 {
 				stepSnap, snapErr = scoped.SnapshotNodes(ctx, stepNodes)
 			} else {
 				stepSnap, snapErr = hooks.StepTelemetrySampler.Snapshot(ctx)
 			}
-			if snapErr == nil && stepSnap != nil {
+			if snapErr != nil {
+				stepSnap = nil
+			}
+			if stepSnap != nil {
 				stepRes.FCPssMiBPerSbx = stepSnap.FCPssAvgMiB
 				stepRes.FCRssMiBPerSbx = stepSnap.FCRssAvgMiB
 				stepRes.FastletRSSMiB = stepSnap.FastletRSSMiB
@@ -369,15 +371,9 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 				stepRes.HostCPUUtilPct = stepSnap.CPUUtilPct
 				stepRes.HostLoad1m = stepSnap.Load1m
 				stepRes.MemAvailableMiB = stepSnap.MemAvailableMiB
-				if baselineSnap != nil && len(liveSnapshot) > 0 {
-					baseAvail, baseSlab, baseSUnrec := resolveScopedBaselineMemory(baselineSnap, stepNodes)
-					liveF := float64(len(liveSnapshot))
-					stepRes.DeltaMemAvailableMiBPerSbx = math.Max(0, baseAvail-stepSnap.MemAvailableMiB) / liveF
-					stepRes.DeltaSlabMiBPerSbx = math.Max(0, stepSnap.SlabMiB-baseSlab) / liveF
-					stepRes.DeltaSUnreclaimMiBPerSbx = math.Max(0, stepSnap.SUnreclaimMiB-baseSUnrec) / liveF
-				}
 			}
 		}
+		stepRes.DensityRampMemoryDeltas = densityRampMemoryDeltas(baselineSnap, stepSnap, nodeCounts, stepNodes, stepRes.LiveSandboxes)
 
 		if delta > 0 && failRate > maxFailureRate {
 			stepRes.StoppedEarly = true
@@ -391,11 +387,6 @@ func (s *DensityRampSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		stepResults = append(stepResults, stepRes)
 	}
 
-	// Resolve placement scope across live sandboxes before defer cleanup deletes them.
-	activeMu.Lock()
-	finalLive := append([]densityActiveSandbox(nil), active...)
-	activeMu.Unlock()
-	distinctNodes := resolveDistinctNodes(ctx, hooks.NodeResolver, finalLive, 64)
 	placementScope := "unknown"
 	switch {
 	case len(distinctNodes) == 1:
@@ -572,48 +563,57 @@ func (s *DensityRampSuite) deleteAllBestEffort(client *scaleClient, sandboxes []
 	wg.Wait()
 }
 
-func resolveDistinctNodes(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox, maxSample int) []string {
+func resolveDensityPlacement(ctx context.Context, resolver NodeResolver, live []densityActiveSandbox) (map[string]int, []string) {
 	if resolver == nil || len(live) == 0 {
-		return nil
+		return nil, nil
 	}
-	targets := pickEvenlySpaced(live, maxSample)
-	nodeSet := make(map[string]struct{})
-	for _, sbx := range targets {
-		if ctx.Err() != nil {
-			break
+	ids := make([]string, 0, len(live))
+	for _, sbx := range live {
+		ids = append(ids, sbx.id)
+	}
+	placements, err := resolver.SandboxNodes(ctx, ids)
+	if err != nil {
+		slog.WarnContext(ctx, "density-ramp sandbox placement lookup incomplete", "error", err)
+	}
+	counts := make(map[string]int)
+	for _, id := range ids {
+		if node := strings.TrimSpace(placements[id]); node != "" {
+			counts[node]++
 		}
-		if node, err := resolver.SandboxNode(ctx, sbx.id); err == nil && strings.TrimSpace(node) != "" {
-			nodeSet[strings.TrimSpace(node)] = struct{}{}
-		}
 	}
-	if len(nodeSet) == 0 {
-		return nil
-	}
-	nodes := make([]string, 0, len(nodeSet))
-	for n := range nodeSet {
-		nodes = append(nodes, n)
+	nodes := make([]string, 0, len(counts))
+	for node := range counts {
+		nodes = append(nodes, node)
 	}
 	sort.Strings(nodes)
-	return nodes
+	return counts, nodes
 }
 
-func resolveScopedBaselineMemory(base *StepTelemetrySnapshot, targetNodes []string) (memAvail, slab, sunrec float64) {
-	if base == nil {
-		return 0, 0, 0
+func densityRampMemoryDeltas(base, step *StepTelemetrySnapshot, counts map[string]int, nodes []string, live int) report.DensityRampMemoryDeltas {
+	covered := 0
+	deltas := report.DensityRampMemoryDeltas{MemoryDeltaCoveredSandboxes: &covered}
+	if base == nil || step == nil || live == 0 {
+		return deltas
 	}
-	if len(targetNodes) > 0 && len(base.PerNodeMemAvailableMiB) > 0 {
-		matched := 0
-		for _, n := range targetNodes {
-			if v, ok := base.PerNodeMemAvailableMiB[n]; ok {
-				memAvail += v
-				slab += base.PerNodeSlabMiB[n]
-				sunrec += base.PerNodeSUnreclaimMiB[n]
-				matched++
-			}
-		}
-		if matched > 0 {
-			return memAvail, slab, sunrec
+	var memAvail, slab, sunreclaim float64
+	for _, node := range nodes {
+		baseAvail, baseAvailOK := base.PerNodeMemAvailableMiB[node]
+		baseSlab, baseSlabOK := base.PerNodeSlabMiB[node]
+		baseSunreclaim, baseSunreclaimOK := base.PerNodeSUnreclaimMiB[node]
+		stepAvail, stepAvailOK := step.PerNodeMemAvailableMiB[node]
+		stepSlab, stepSlabOK := step.PerNodeSlabMiB[node]
+		stepSunreclaim, stepSunreclaimOK := step.PerNodeSUnreclaimMiB[node]
+		if baseAvailOK && baseSlabOK && baseSunreclaimOK && stepAvailOK && stepSlabOK && stepSunreclaimOK {
+			covered += counts[node]
+			memAvail += baseAvail - stepAvail
+			slab += stepSlab - baseSlab
+			sunreclaim += stepSunreclaim - baseSunreclaim
 		}
 	}
-	return base.MemAvailableMiB, base.SlabMiB, base.SUnreclaimMiB
+	if covered == live {
+		deltas.DeltaMemAvailableMiBPerSbx = new(math.Max(0, memAvail) / float64(covered))
+		deltas.DeltaSlabMiBPerSbx = new(math.Max(0, slab) / float64(covered))
+		deltas.DeltaSUnreclaimMiBPerSbx = new(math.Max(0, sunreclaim) / float64(covered))
+	}
+	return deltas
 }
