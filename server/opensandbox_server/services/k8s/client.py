@@ -19,7 +19,7 @@ operations. All API access goes through this class.
 
 import logging
 import threading
-from functools import partial
+from functools import cached_property, partial
 from typing import Callable, Any, Dict, List, Optional, Tuple
 
 from kubernetes import client, config
@@ -95,6 +95,13 @@ class K8sClient:
         if self._custom_objects_api is None:
             self._custom_objects_api = client.CustomObjectsApi()
         return self._custom_objects_api
+
+    @cached_property
+    def _custom_objects_api_without_retries(self) -> CustomObjectsApi:
+        # The Kubernetes client configures retries per connection pool.
+        cfg = client.Configuration.get_default_copy()
+        cfg.retries = 0  # pyright: ignore[reportAttributeAccessIssue]  # SDK infers None.
+        return client.CustomObjectsApi(client.ApiClient(cfg))
 
     def get_node_v1_api(self) -> NodeV1Api:
         if self._node_v1_api is None:
@@ -208,11 +215,14 @@ class K8sClient:
         namespace: str,
         plural: str,
         body: Dict[str, Any],
+        *,
+        retry: bool = True,
     ) -> Dict[str, Any]:
         """Create a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
-        obj = self.get_custom_objects_api().create_namespaced_custom_object(
+        api = self.get_custom_objects_api() if retry else self._custom_objects_api_without_retries
+        obj = api.create_namespaced_custom_object(
             group=group,
             version=version,
             namespace=namespace,
