@@ -522,6 +522,96 @@ async def test_lazy_egress_singleflight_and_retry_after_failure(
     await sandbox.close()
 
 
+@pytest.mark.asyncio
+async def test_lazy_egress_immediate_retry_after_timeout_cancellation_launches_fresh_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the sole lazy-egress waiter times out via asyncio.timeout and retries
+    immediately without an intervening await, the retry must launch a fresh lookup
+    task instead of attaching to the cancelling task or losing its singleflight slot."""
+    egress_service = _EgressServiceStub()
+    egress_attempts = 0
+    second_entered = asyncio.Event()
+    second_release = asyncio.Event()
+
+    class _CreateResponse:
+        id = "sbx-timeout-retry"
+
+    class _SandboxServiceTimeoutStub:
+        async def create_sandbox(self, *_args, **_kwargs):
+            return _CreateResponse()
+
+        async def kill_sandbox(self, _sandbox_id: str) -> None:
+            return None
+
+        async def get_sandbox_endpoint(
+            self, _sandbox_id, port: int, _use_server_proxy: bool = False
+        ) -> SandboxEndpoint:
+            nonlocal egress_attempts
+            if port == DEFAULT_EGRESS_PORT:
+                egress_attempts += 1
+                if egress_attempts == 1:
+                    await asyncio.Event().wait()
+                second_entered.set()
+                await second_release.wait()
+            return SandboxEndpoint(endpoint=f"sbx.internal:{port}")
+
+    class _FactoryStub:
+        def __init__(self, _connection_config: ConnectionConfig) -> None:
+            pass
+
+        def create_sandbox_service(self):
+            return sandbox_service
+
+        def create_filesystem_service(self, _endpoint: SandboxEndpoint):
+            return _Noop()
+
+        def create_command_service(self, _endpoint: SandboxEndpoint):
+            return _Noop()
+
+        def create_health_service(self, _endpoint: SandboxEndpoint):
+            return _Noop()
+
+        def create_metrics_service(self, _endpoint: SandboxEndpoint):
+            return _Noop()
+
+        def create_egress_service(self, _endpoint: SandboxEndpoint):
+            return egress_service
+
+        def create_diagnostics_service(self):
+            return _DiagnosticsServiceStub()
+
+        def create_isolated_session_service(self, _endpoint: SandboxEndpoint):
+            return _Noop()
+
+    sandbox_service = _SandboxServiceTimeoutStub()
+    monkeypatch.setattr("opensandbox.sandbox.AdapterFactory", _FactoryStub)
+
+    sandbox = await Sandbox.create(
+        "python:3.11",
+        skip_health_check=True,
+        connection_config=ConnectionConfig(),
+    )
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.01):
+            await sandbox.get_egress_policy()
+
+    # Immediately retry with zero intervening awaits; also verify a sibling coalesces
+    # onto the second attempt even after the first cancelled task runs its finally block.
+    retry_task = asyncio.create_task(sandbox.get_egress_policy())
+    await asyncio.wait_for(second_entered.wait(), timeout=1)
+    sibling_task = asyncio.create_task(sandbox.get_egress_policy())
+    await asyncio.sleep(0)
+    second_release.set()
+
+    retry_policy, sibling_policy = await asyncio.gather(retry_task, sibling_task)
+    assert retry_policy.default_action == "deny"
+    assert sibling_policy.default_action == "deny"
+    assert egress_attempts == 2
+    await sandbox.close()
+
+
 @pytest.mark.parametrize("flow", ["create", "connect", "resume"])
 @pytest.mark.asyncio
 async def test_sandbox_errors_when_execd_endpoint_resolution_fails(
