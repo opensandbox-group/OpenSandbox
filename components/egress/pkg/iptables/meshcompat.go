@@ -76,8 +76,12 @@ func meshCompatNftScript(cfg MeshCompatConfig) string {
 		fmt.Fprintf(&b, "add rule inet %s output meta mark %s return\n", meshCompatNftTable, mark)
 	}
 	// The DNS proxy marks its own upstream sockets (constants.MarkHex); keep
-	// them exempt here exactly like dnsRedirectRules' RETURN on that mark.
-	fmt.Fprintf(&b, "add rule inet %s output meta mark %s return\n", meshCompatNftTable, constants.MarkHex)
+	// them exempt here exactly like dnsRedirectRules' RETURN on that mark,
+	// which is scoped to dport 53. The scope matters: an unconditional mark
+	// RETURN would let workload code that sets SO_MARK (e.g. under images
+	// granted CAP_NET_ADMIN) skip the 80/443 MITM redirect below.
+	fmt.Fprintf(&b, "add rule inet %s output meta mark %s udp dport 53 return\n", meshCompatNftTable, constants.MarkHex)
+	fmt.Fprintf(&b, "add rule inet %s output meta mark %s tcp dport 53 return\n", meshCompatNftTable, constants.MarkHex)
 	// The DNS :53 redirects are deliberately NOT UID-conditional: Envoy
 	// resolving through the egress DNS proxy is harmless (verified), and a
 	// standalone `meta skuid <uid> return` ahead of the redirects would let a

@@ -39,6 +39,7 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
     OPENSANDBOX_EGRESS_MESH_COMPAT,
+    OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT,
     OPENSANDBOX_EGRESS_MESH_PROXY_UID,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
@@ -342,6 +343,12 @@ def apply_egress_to_spec(
             {
                 "name": OPENSANDBOX_EGRESS_MESH_PROXY_UID,
                 "value": str(egress_settings.mesh_proxy_uid),
+            }
+        )
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT,
+                "value": str(egress_settings.mesh_outbound_port),
             }
         )
     if egress_settings.auth_token:

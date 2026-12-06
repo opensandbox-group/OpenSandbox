@@ -40,7 +40,8 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 		"add rule inet opensandbox_mesh output ip daddr 10.0.0.2 tcp dport 53 return",
 		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 udp dport 53 return",
 		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 tcp dport 53 return",
-		"add rule inet opensandbox_mesh output meta mark 0x1 return",
+		"add rule inet opensandbox_mesh output meta mark 0x1 udp dport 53 return",
+		"add rule inet opensandbox_mesh output meta mark 0x1 tcp dport 53 return",
 		"add rule inet opensandbox_mesh output udp dport 53 redirect to :15353",
 		"add rule inet opensandbox_mesh output tcp dport 53 redirect to :15353",
 		"add rule inet opensandbox_mesh output meta skuid != 10042 meta skuid != 1337 tcp dport { 80, 443, 8443 } redirect to :18081",
@@ -61,6 +62,12 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 			t.Fatalf("standalone UID exemption %q enables spoofed bypass:\n%s", spoof, s)
 		}
 	}
+	// The DNS-proxy mark exemption must be scoped to dport 53 exactly like the
+	// stock dnsRedirectRules: an unconditional mark RETURN would let workload
+	// code that sets SO_MARK on its own sockets skip the 80/443 MITM redirect.
+	if strings.Contains(s, "meta mark 0x1 return") {
+		t.Fatalf("unconditional mark exemption enables SO_MARK bypass of the mitm redirect:\n%s", s)
+	}
 	// The DNS :53 redirects must not be UID-conditional: Envoy resolving
 	// through the egress DNS proxy is harmless and must stay intercepted.
 	for _, line := range strings.Split(s, "\n") {
@@ -76,7 +83,8 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 		"ip6 daddr ::1 return",
 		"ip daddr 10.0.0.2 udp dport 53 return",
 		"ip6 daddr fd00::53 tcp dport 53 return",
-		"meta mark 0x1 return",
+		"meta mark 0x1 udp dport 53 return",
+		"meta mark 0x1 tcp dport 53 return",
 	} {
 		if i := strings.Index(s, exempt); i < 0 || i > redir {
 			t.Fatalf("exemption %q must precede the redirects:\n%s", exempt, s)

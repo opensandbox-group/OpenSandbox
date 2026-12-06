@@ -190,6 +190,7 @@ def _build_create_workload_context(
             tenant_name=validated_tenant,
             mesh_compat=egress_config.mesh_compat,
             mesh_proxy_uid=egress_config.mesh_proxy_uid,
+            mesh_outbound_port=egress_config.mesh_outbound_port,
         )
 
     return _CreateWorkloadContext(

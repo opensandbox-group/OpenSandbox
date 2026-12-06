@@ -988,6 +988,42 @@ func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
 	}
 }
 
+// Mesh compat: the mesh's outbound REDIRECT rewrites mitmproxy's upstream
+// dials to 127.0.0.1:15001 before this filter chain runs, so under dns+nft
+// default-deny the accept must be present — and scoped to the mitm UID, or the
+// workload could dial 127.0.0.1:15001 directly and reach anything through the
+// mesh proxy, bypassing FQDN policy.
+func TestApplyStatic_MeshOutboundAcceptScopedToMitmUID(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MitmRedirectPort: 18081, MeshOutboundPort: 15001, MeshOutboundUID: 10042})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+	accept := "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15001 meta skuid 10042 accept"
+	expectContains(t, rendered, accept)
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.Contains(line, "dport 15001") && !strings.Contains(line, "meta skuid 10042") {
+			t.Fatalf("mesh outbound accept must be scoped to the mitm UID: %q", line)
+		}
+	}
+	finalDrop := "add rule inet opensandbox egress drop"
+	require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
+		"the mesh outbound accept must precede the default-deny drop")
+}
+
+func TestApplyStatic_NoMeshOutboundAcceptWithoutMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MitmRedirectPort: 18081})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.NotContains(t, rendered, "dport 15001", "no mesh outbound accept without mesh compat")
+	require.NotContains(t, rendered, "meta skuid", "no uid-scoped accept without mesh compat")
+}
+
 func TestApplyStatic_NoMitmRedirectExemptionWhenDisabled(t *testing.T) {
 	var rendered string
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {

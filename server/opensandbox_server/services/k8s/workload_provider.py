@@ -60,6 +60,7 @@ class EgressWorkloadSettings:
     scan_env: Optional[Dict[str, str]] = None
     mesh_compat: bool = False
     mesh_proxy_uid: int = 1337
+    mesh_outbound_port: int = 15001
 
     @property
     def scan_quarantine(self) -> bool:

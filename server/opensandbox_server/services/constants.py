@@ -108,12 +108,14 @@ OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA = (
 # admin-only, not in ALLOWED_EGRESS_ENV_VARS. Must match
 # components/egress/pkg/constants/configuration.go EnvDNSUpstream.
 OPENSANDBOX_EGRESS_DNS_UPSTREAM = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
-# Server-injected from [egress] mesh_compat / mesh_proxy_uid (issue #3348);
-# admin-only, deliberately not in ALLOWED_EGRESS_ENV_VARS so request env
-# cannot set them. Must match components/egress/pkg/constants/configuration.go
-# EnvEgressMeshCompat and EnvEgressMeshProxyUID.
+# Server-injected from [egress] mesh_compat / mesh_proxy_uid /
+# mesh_outbound_port (issue #3348); admin-only, deliberately not in
+# ALLOWED_EGRESS_ENV_VARS so request env cannot set them. Must match
+# components/egress/pkg/constants/configuration.go EnvEgressMeshCompat,
+# EnvEgressMeshProxyUID and EnvEgressMeshOutboundPort.
 OPENSANDBOX_EGRESS_MESH_COMPAT = "OPENSANDBOX_EGRESS_MESH_COMPAT"
 OPENSANDBOX_EGRESS_MESH_PROXY_UID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
+OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT = "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT"
 # UID mitmdump runs as inside the egress image (components/egress/Dockerfile:
 # useradd -r -u 10042 mitmproxy). Under mesh_compat the 80/443 redirect
 # exempts this UID, so workloads must not run as it (see egress_helper).
@@ -285,6 +287,7 @@ __all__ = [
     "OPENSANDBOX_EGRESS_DNS_UPSTREAM",
     "OPENSANDBOX_EGRESS_MESH_COMPAT",
     "OPENSANDBOX_EGRESS_MESH_PROXY_UID",
+    "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT",
     "EGRESS_UPSTREAM_EXTRA_CA_PATH",
     "EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME",
     "EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY",

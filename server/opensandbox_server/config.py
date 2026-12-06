@@ -1296,6 +1296,19 @@ class EgressConfig(BaseModel):
             "Default 1337 (Istio's conventional sidecar proxy UID)."
         ),
     )
+    mesh_outbound_port: int = Field(
+        default=15001,
+        ge=1,
+        le=65535,
+        description=(
+            "Mesh sidecar outbound capture port (the target of Istio's outbound "
+            "REDIRECT) that the mesh rewrites mitmproxy's upstream dials to when "
+            "mesh_compat is enabled; the egress nft filter accepts the rewritten "
+            "tuple for the mitmproxy UID only. Injected as "
+            "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT when mesh_compat is enabled. "
+            "Default 15001 (Istio's conventional outbound port)."
+        ),
+    )
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = Field(
         default=None,
         description=(
