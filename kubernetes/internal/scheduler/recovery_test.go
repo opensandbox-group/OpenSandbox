@@ -243,7 +243,7 @@ func Test_defaultTaskScheduler_recoverTaskNodesStatus(t *testing.T) {
 			},
 		},
 		{
-			name: "recover running task without querying terminating Pod",
+			name: "recover running task without querying terminating or terminal-phase Pods",
 			fields: fields{
 				allPods: []*corev1.Pod{{
 					ObjectMeta: v1.ObjectMeta{
@@ -256,6 +256,12 @@ func Test_defaultTaskScheduler_recoverTaskNodesStatus(t *testing.T) {
 				}, {
 					ObjectMeta: v1.ObjectMeta{Name: "terminating-pod", DeletionTimestamp: &testNow},
 					Status:     corev1.PodStatus{PodIP: "1.2.3.5"},
+				}, {
+					ObjectMeta: v1.ObjectMeta{Name: "succeeded-pod"},
+					Status:     corev1.PodStatus{Phase: corev1.PodSucceeded, PodIP: "1.2.3.6"},
+				}, {
+					ObjectMeta: v1.ObjectMeta{Name: "failed-pod"},
+					Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "1.2.3.7"},
 				}},
 				taskNodes: []*taskNode{testTaskNode},
 				taskNodeByNameIndex: map[string]*taskNode{

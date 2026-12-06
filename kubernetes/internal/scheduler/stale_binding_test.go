@@ -42,6 +42,10 @@ func TestScheduleDoesNotContactReusedPodIP(t *testing.T) {
 	terminatingPod := originalPod.DeepCopy()
 	deletingSince := metav1.Now()
 	terminatingPod.DeletionTimestamp = &deletingSince
+	succeededPod := originalPod.DeepCopy()
+	succeededPod.Status.Phase = corev1.PodSucceeded
+	failedPod := originalPod.DeepCopy()
+	failedPod.Status.Phase = corev1.PodFailed
 
 	for _, binding := range []struct {
 		name string
@@ -52,6 +56,8 @@ func TestScheduleDoesNotContactReusedPodIP(t *testing.T) {
 		{name: "same name and IP with different UID", pods: []*corev1.Pod{replacedPod}},
 		{name: "bound pod IP changed", pods: []*corev1.Pod{changedIPPod}},
 		{name: "terminating Pod still reports original IP", pods: []*corev1.Pod{terminatingPod}},
+		{name: "succeeded Pod still reports original IP", pods: []*corev1.Pod{succeededPod}},
+		{name: "failed Pod still reports original IP", pods: []*corev1.Pod{failedPod}},
 	} {
 		for _, lifecycle := range []string{"running", "deleting", "already releasing"} {
 			t.Run(binding.name+"/"+lifecycle, func(t *testing.T) {
