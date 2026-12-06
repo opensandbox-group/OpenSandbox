@@ -48,6 +48,8 @@ tags:
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
     description: Fsb golden-image template management (runtime.type=fsb only)
+  - name: Pools
+    description: Pre-warmed Kubernetes resource pool management (runtime.type=kubernetes only)
   - name: Metrics
     description: Best-effort SDK telemetry ingestion for server-side aggregation
 paths:
@@ -1487,6 +1489,160 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '501':
+          $ref: '#/components/responses/InternalServerError'
+  /pools:
+    post:
+      tags: [Pools]
+      summary: Create a pre-warmed resource pool
+      description: |
+        Creates a Pool CRD resource that manages a set of pre-warmed pods.
+        Once created, sandboxes can reference the pool via `extensions.poolRef`
+        during sandbox creation to reduce cold-start latency. Available only
+        when `runtime.type` is `kubernetes` with a pool-capable workload provider.
+      operationId: createPool
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePoolRequest'
+      responses:
+        '201':
+          description: Pool created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/InternalServerError'
+    get:
+      tags: [Pools]
+      summary: List pre-warmed resource pools
+      description: |
+        Lists all Pool resources in the configured Kubernetes namespace.
+      operationId: listPools
+      responses:
+        '200':
+          description: List of pools
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListPoolsResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/InternalServerError'
+  /pools/{poolName}:
+    parameters:
+      - name: poolName
+        in: path
+        required: true
+        description: Unique Kubernetes pool resource name
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [Pools]
+      summary: Retrieve a pool by name
+      description: Returns capacity configuration and observed status of a pool.
+      operationId: getPool
+      responses:
+        '200':
+          description: Pool retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Pools]
+      summary: Update pool capacity configuration
+      description: |
+        Updates `capacitySpec` (`bufferMax`, `bufferMin`, `poolMax`, `poolMin`)
+        of an existing pool. Updating the pod template requires recreating the pool.
+      operationId: updatePool
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePoolRequest'
+      responses:
+        '200':
+          description: Pool capacity updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Pools]
+      summary: Delete a pool
+      description: |
+        Removes the Pool CRD resource. Pre-warmed pods managed by the pool are
+        terminated by the pool controller.
+      operationId: deletePool
+      responses:
+        '204':
+          description: Pool deleted successfully
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '501':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
           $ref: '#/components/responses/InternalServerError'
 components:
   securitySchemes:
@@ -3427,4 +3583,115 @@ components:
         pagination:
           $ref: '#/components/schemas/PaginationInfo'
       required: [items, pagination]
+      additionalProperties: false
+
+    PoolCapacitySpec:
+      type: object
+      description: Capacity configuration that controls the size of a resource pool.
+      properties:
+        bufferMax:
+          type: integer
+          minimum: 0
+          description: Maximum number of nodes kept in the warm buffer.
+        bufferMin:
+          type: integer
+          minimum: 0
+          description: Minimum number of nodes that must remain in the buffer.
+        poolMax:
+          type: integer
+          minimum: 0
+          description: Maximum total number of nodes allowed in the entire pool.
+        poolMin:
+          type: integer
+          minimum: 0
+          description: Minimum total size of the pool.
+      required: [bufferMax, bufferMin, poolMax, poolMin]
+      additionalProperties: false
+
+    CreatePoolRequest:
+      type: object
+      description: |
+        Request to create a new pre-warmed resource pool. `capacitySpec.bufferMin`
+        must not exceed `capacitySpec.bufferMax`.
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          maxLength: 253
+          description: Unique name for the pool (valid Kubernetes resource name).
+        template:
+          type: object
+          additionalProperties: true
+          description: |
+            Kubernetes PodTemplateSpec defining the pod configuration for
+            pre-warmed nodes. Follows the same schema as `spec.template` in a
+            Kubernetes Deployment.
+        capacitySpec:
+          $ref: '#/components/schemas/PoolCapacitySpec'
+      required: [name, template, capacitySpec]
+      additionalProperties: false
+
+    UpdatePoolRequest:
+      type: object
+      description: |
+        Request to update an existing pool's capacity configuration. Only
+        capacity settings can be updated after pool creation; updating the pod
+        template requires recreating the pool. `capacitySpec.bufferMin` must not
+        exceed `capacitySpec.bufferMax`.
+      properties:
+        capacitySpec:
+          $ref: '#/components/schemas/PoolCapacitySpec'
+      required: [capacitySpec]
+      additionalProperties: false
+
+    PoolStatus:
+      type: object
+      description: Observed runtime state of a pool.
+      properties:
+        total:
+          type: integer
+          description: |
+            Number of non-terminal, non-terminating pods plus outstanding
+            allocations for terminal, terminating, or deleted pods.
+        allocated:
+          type: integer
+          description: Number of nodes currently allocated to sandboxes.
+        available:
+          type: integer
+          description: Number of nodes currently available in the pool.
+        revision:
+          type: string
+          description: Latest revision identifier of the pool.
+      required: [total, allocated, available, revision]
+      additionalProperties: false
+
+    PoolResponse:
+      type: object
+      description: Full representation of a Pool resource.
+      properties:
+        name:
+          type: string
+          description: Unique pool name.
+        capacitySpec:
+          $ref: '#/components/schemas/PoolCapacitySpec'
+        status:
+          $ref: '#/components/schemas/PoolStatus'
+          description: Observed runtime state of the pool. May be absent if not yet reconciled.
+        createdAt:
+          type: string
+          format: date-time
+          description: Pool creation timestamp (RFC 3339 UTC).
+      required: [name, capacitySpec]
+      additionalProperties: false
+
+    ListPoolsResponse:
+      type: object
+      description: Collection of pools.
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolResponse'
+          description: List of pools.
+      required: [items]
       additionalProperties: false

@@ -587,3 +587,151 @@ class TestPoolErrorHandling:
         assert res.exit_code == 1
         assert message in res.stderr
         assert "Sandbox Error" in res.stderr
+
+
+class TestSandboxCreateWithPoolRef:
+    def test_sandbox_create_accepts_pool_ref_without_image(
+        self, runner: CliRunner
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-pooled-1"
+
+        def _fail_http(_req: httpx.Request) -> httpx.Response:
+            raise AssertionError("SandboxSync.create is mocked")
+
+        with patch(
+            "opensandbox.sync.sandbox.SandboxSync.create",
+            return_value=mock_sb,
+        ) as mock_create:
+            res = _invoke_with_transport(
+                runner,
+                [
+                    "sandbox",
+                    "create",
+                    "--extension",
+                    "poolRef=py-pool",
+                    "--timeout",
+                    "30m",
+                    "-o",
+                    "json",
+                ],
+                _fail_http,
+            )
+
+        assert res.exit_code == 0, res.output
+        mock_create.assert_called_once()
+        args, kwargs = mock_create.call_args
+        assert args[0] is None
+        assert kwargs["extensions"] == {"poolRef": "py-pool"}
+        payload = json.loads(res.stdout)
+        assert payload["id"] == "sb-pooled-1"
+        assert payload["pool_ref"] == "py-pool"
+        assert "image" not in payload
+
+    def test_sandbox_create_pool_ref_does_not_inject_default_image(
+        self, runner: CliRunner
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-pooled-2"
+
+        resolved = {
+            "api_key": "secret-api-key",
+            "domain": "api.sandbox.local:8443",
+            "protocol": "https",
+            "request_timeout": 30,
+            "use_server_proxy": False,
+            "color": False,
+            "default_image": "python:3.11-default",
+            "default_timeout": None,
+        }
+        ctx = ClientContext(
+            resolved_config=resolved,
+            config_path=Path("/tmp/mock-config.toml"),
+            cli_overrides={},
+        )
+
+        with patch("opensandbox_cli.main.resolve_config", return_value=resolved), patch(
+            "opensandbox_cli.main.ClientContext", return_value=ctx
+        ), patch(
+            "opensandbox.sync.sandbox.SandboxSync.create",
+            return_value=mock_sb,
+        ) as mock_create:
+            res = runner.invoke(
+                cli,
+                ["sandbox", "create", "--extension", "poolRef=py-pool", "-o", "json"],
+            )
+
+        assert res.exit_code == 0, res.output
+        args, kwargs = mock_create.call_args
+        assert args[0] is None
+        assert kwargs["extensions"] == {"poolRef": "py-pool"}
+
+    def test_sandbox_create_rejects_blank_pool_ref_and_snapshot_conflict(
+        self, runner: CliRunner
+    ) -> None:
+        def _fail_http(_req: httpx.Request) -> httpx.Response:
+            raise AssertionError("HTTP should not be called")
+
+        blank_res = _invoke_with_transport(
+            runner,
+            ["sandbox", "create", "--extension", "poolRef=   "],
+            _fail_http,
+        )
+        assert blank_res.exit_code != 0
+        assert "Sandbox image is required" in blank_res.output
+
+        snap_conflict = _invoke_with_transport(
+            runner,
+            [
+                "sandbox",
+                "create",
+                "--snapshot-id",
+                "snap-1",
+                "--extension",
+                "poolRef=py-pool",
+            ],
+            _fail_http,
+        )
+        assert snap_conflict.exit_code != 0
+        assert "cannot be combined" in snap_conflict.output
+
+    def test_sandbox_create_request_file_accepts_pool_ref_startup_source(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        req_file = tmp_path / "pooled-sandbox.json"
+        req_file.write_text(
+            json.dumps(
+                {
+                    "extensions": {"poolRef": "py-pool"},
+                    "timeout": 600,
+                }
+            ),
+            encoding="utf-8",
+        )
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-pooled-file"
+
+        def _fail_http(_req: httpx.Request) -> httpx.Response:
+            raise AssertionError("SandboxSync.create is mocked")
+
+        with patch(
+            "opensandbox.sync.sandbox.SandboxSync.create",
+            return_value=mock_sb,
+        ) as mock_create:
+            res = _invoke_with_transport(
+                runner,
+                ["sandbox", "create", "-f", str(req_file), "-o", "json"],
+                _fail_http,
+            )
+
+        assert res.exit_code == 0, res.output
+        args, kwargs = mock_create.call_args
+        assert args[0] is None
+        assert kwargs["extensions"] == {"poolRef": "py-pool"}
+        assert json.loads(res.stdout)["pool_ref"] == "py-pool"

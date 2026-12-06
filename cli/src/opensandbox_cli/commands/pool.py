@@ -17,30 +17,18 @@
 from __future__ import annotations
 
 import json
-import urllib.parse
-from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
 import click
-import httpx
 import yaml
-from opensandbox._httpx import build_redirect_client_options
-from opensandbox.adapters.converter.exception_converter import ExceptionConverter
-from opensandbox.adapters.converter.response_handler import (
-    build_api_exception_from_httpx,
-    extract_request_id,
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    PoolCapacitySpec,
+    PoolInfo,
+    UpdatePoolRequest,
 )
-from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ValidationError
 
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
@@ -52,124 +40,8 @@ from opensandbox_cli.utils import (
 )
 
 
-def _to_camel(value: str) -> str:
-    parts = value.split("_")
-    return parts[0] + "".join(word.capitalize() for word in parts[1:])
-
-
-NonNegativeStrictInt = Annotated[int, Field(strict=True, ge=0)]
-
-
-class PoolCapacitySpecRequest(BaseModel):
-    """Client-side mirror of ``opensandbox_server.api.schema.PoolCapacitySpec``."""
-
-    buffer_max: NonNegativeStrictInt
-    buffer_min: NonNegativeStrictInt
-    pool_max: NonNegativeStrictInt
-    pool_min: NonNegativeStrictInt
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="forbid",
-    )
-
-    @model_validator(mode="after")
-    def _validate_bounds(self) -> PoolCapacitySpecRequest:
-        if self.buffer_min > self.buffer_max:
-            raise ValueError(
-                "capacitySpec.bufferMin must not exceed capacitySpec.bufferMax."
-            )
-        return self
-
-
-class CreatePoolRequestModel(BaseModel):
-    """Client-side mirror of ``opensandbox_server.api.schema.CreatePoolRequest``."""
-
-    name: Annotated[
-        str,
-        Field(
-            strict=True,
-            pattern=r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-            max_length=253,
-        ),
-    ]
-    template: dict[str, Any]
-    capacity_spec: PoolCapacitySpecRequest
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="forbid",
-    )
-
-    @field_validator("template", mode="before")
-    @classmethod
-    def _validate_template_dict(cls, value: Any) -> dict[str, Any]:
-        if type(value) is not dict:
-            raise ValueError("template must be a JSON/YAML object.")
-        return value
-
-
-class UpdatePoolRequestModel(BaseModel):
-    """Client-side mirror of ``opensandbox_server.api.schema.UpdatePoolRequest``."""
-
-    capacity_spec: PoolCapacitySpecRequest
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="forbid",
-    )
-
-
-class PoolCapacitySpecResponse(BaseModel):
-    buffer_max: int
-    buffer_min: int
-    pool_max: int
-    pool_min: int
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="allow",
-    )
-
-
-class PoolStatusResponse(BaseModel):
-    total: int
-    allocated: int
-    available: int
-    revision: str
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="allow",
-    )
-
-
-class PoolResponseModel(BaseModel):
-    name: str
-    capacity_spec: PoolCapacitySpecResponse
-    status: PoolStatusResponse | None = None
-    created_at: datetime | None = None
-
-    model_config = ConfigDict(
-        alias_generator=_to_camel,
-        populate_by_name=True,
-        extra="allow",
-    )
-
-
-class ListPoolsResponseModel(BaseModel):
-    items: list[PoolResponseModel]
-
-    model_config = ConfigDict(extra="allow")
-
-
-def _encode_pool_name(pool_name: str) -> str:
-    """Validate and URL-encode ``pool_name`` as a single safe path segment."""
+def _validate_pool_name(pool_name: str) -> str:
+    """Validate ``pool_name`` as a non-empty single path segment."""
     if not pool_name or not pool_name.strip():
         raise click.ClickException("Pool name cannot be empty.")
     if (
@@ -182,7 +54,35 @@ def _encode_pool_name(pool_name: str) -> str:
         raise click.ClickException(
             f"Invalid pool name '{pool_name}': pool name must be a single path segment without slashes or whitespace."
         )
-    return urllib.parse.quote(pool_name, safe="")
+    return pool_name
+
+
+def _known_fields(model_cls: type[BaseModel]) -> set[str]:
+    return set(model_cls.model_fields) | {
+        field.alias
+        for field in model_cls.model_fields.values()
+        if field.alias
+    }
+
+
+def _reject_unknown_pool_request_fields(
+    data: dict[str, Any],
+    model_cls: type[BaseModel],
+    spec_file: str,
+) -> None:
+    unknown = sorted(set(data) - _known_fields(model_cls))
+    if unknown:
+        raise click.ClickException(
+            f"Request file '{spec_file}' has unsupported fields: {', '.join(unknown)}."
+        )
+    cap_raw = data.get("capacitySpec", data.get("capacity_spec"))
+    if isinstance(cap_raw, dict):
+        unknown_cap = sorted(set(cap_raw) - _known_fields(PoolCapacitySpec))
+        if unknown_cap:
+            raise click.ClickException(
+                f"Request file '{spec_file}' has unsupported capacitySpec fields: "
+                f"{', '.join(unknown_cap)}."
+            )
 
 
 def _load_spec_object(spec_file: str, *, label: str = "request") -> dict[str, Any]:
@@ -218,149 +118,11 @@ def _load_spec_object(spec_file: str, *, label: str = "request") -> dict[str, An
     return normalized
 
 
-def _resolve_connection_config(obj: ClientContext) -> ConnectionConfigSync:
-    conn = getattr(obj, "connection_config", None)
-    if isinstance(conn, ConnectionConfigSync):
-        return conn
-    cfg = obj.resolved_config
-    return ConnectionConfigSync(
-        api_key=cfg.get("api_key"),
-        domain=cfg.get("domain"),
-        protocol=cfg.get("protocol", "http"),
-        request_timeout=timedelta(seconds=cfg.get("request_timeout", 30)),
-        use_server_proxy=cfg.get("use_server_proxy", False),
-    )
-
-
-class PoolClient:
-    """Synchronous HTTP client for Lifecycle Server ``/v1/pools`` endpoints."""
-
-    def __init__(self, connection_config: ConnectionConfigSync) -> None:
-        self.connection_config = connection_config
-        base_url = connection_config.get_base_url()
-        api_key = connection_config.get_api_key()
-        timeout = httpx.Timeout(connection_config.request_timeout.total_seconds())
-
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": connection_config.user_agent,
-            **connection_config.headers,
-        }
-        if api_key:
-            headers["OPEN-SANDBOX-API-KEY"] = api_key
-
-        self._owns_client = connection_config.transport is None
-        transport = (
-            connection_config.transport
-            if connection_config.transport is not None
-            else connection_config.new_owned_transport()
-        )
-        self._httpx_client = httpx.Client(
-            base_url=base_url,
-            headers=headers,
-            timeout=timeout,
-            transport=transport,
-            **build_redirect_client_options(connection_config, base_url),
-        )
-
-    @classmethod
-    def from_context(cls, obj: ClientContext) -> PoolClient:
-        return cls(_resolve_connection_config(obj))
-
-    def close(self) -> None:
-        if self._owns_client:
-            self._httpx_client.close()
-
-    def __enter__(self) -> PoolClient:
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.close()
-
-    def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        operation: str,
-        json_body: dict[str, Any] | None = None,
-    ) -> httpx.Response:
-        try:
-            response = self._httpx_client.request(method, path, json=json_body)
-            if response.status_code >= 300:
-                raise build_api_exception_from_httpx(response, operation)
-            return response
-        except Exception as exc:
-            raise ExceptionConverter.to_sandbox_exception(exc) from exc
-
-    def _parse_model(
-        self,
-        response: httpx.Response,
-        model_cls: type[BaseModel],
-        operation: str,
-    ) -> Any:
-        try:
-            payload = response.json()
-            return model_cls.model_validate(payload)
-        except (ValueError, ValidationError) as exc:
-            raise SandboxApiException(
-                message=f"{operation} failed: unexpected response payload",
-                status_code=response.status_code,
-                request_id=extract_request_id(response.headers),
-                response_body=response.content,
-                cause=exc,
-            ) from exc
-
-    def list_pools(self) -> ListPoolsResponseModel:
-        resp = self._request("GET", "/pools", operation="List pools")
-        return self._parse_model(resp, ListPoolsResponseModel, "List pools")
-
-    def get_pool(self, pool_name: str) -> PoolResponseModel:
-        encoded = _encode_pool_name(pool_name)
-        resp = self._request(
-            "GET", f"/pools/{encoded}", operation=f"Get pool '{pool_name}'"
-        )
-        return self._parse_model(resp, PoolResponseModel, f"Get pool '{pool_name}'")
-
-    def create_pool(self, request: CreatePoolRequestModel) -> PoolResponseModel:
-        payload = request.model_dump(mode="json", by_alias=True)
-        resp = self._request(
-            "POST",
-            "/pools",
-            operation=f"Create pool '{request.name}'",
-            json_body=payload,
-        )
-        return self._parse_model(
-            resp, PoolResponseModel, f"Create pool '{request.name}'"
-        )
-
-    def update_pool(
-        self, pool_name: str, request: UpdatePoolRequestModel
-    ) -> PoolResponseModel:
-        encoded = _encode_pool_name(pool_name)
-        payload = request.model_dump(mode="json", by_alias=True)
-        resp = self._request(
-            "PUT",
-            f"/pools/{encoded}",
-            operation=f"Update pool '{pool_name}'",
-            json_body=payload,
-        )
-        return self._parse_model(
-            resp, PoolResponseModel, f"Update pool '{pool_name}'"
-        )
-
-    def delete_pool(self, pool_name: str) -> None:
-        encoded = _encode_pool_name(pool_name)
-        self._request(
-            "DELETE", f"/pools/{encoded}", operation=f"Delete pool '{pool_name}'"
-        )
-
-
-def _pool_wire_dict(pool: PoolResponseModel) -> dict[str, Any]:
+def _pool_wire_dict(pool: PoolInfo) -> dict[str, Any]:
     return pool.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-def _pool_flat_dict(pool: PoolResponseModel) -> dict[str, Any]:
+def _pool_flat_dict(pool: PoolInfo) -> dict[str, Any]:
     raw = pool.model_dump(mode="json")
     return {
         "name": pool.name,
@@ -485,8 +247,9 @@ def pool_group(ctx: click.Context) -> None:
 def pool_list(obj: ClientContext, output_format: str | None) -> None:
     """List pre-warmed resource pools."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    with obj.output.spinner("Fetching pools..."), PoolClient.from_context(obj) as client:
-        result = client.list_pools()
+    mgr = obj.get_manager()
+    with obj.output.spinner("Fetching pools..."):
+        result = mgr.list_pools()
 
     if not result.items:
         if obj.output.fmt in ("json", "yaml"):
@@ -528,10 +291,10 @@ def pool_list(obj: ClientContext, output_format: str | None) -> None:
 def pool_get(obj: ClientContext, pool_name: str, output_format: str | None) -> None:
     """Get details for a resource pool by name."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    with obj.output.spinner(f"Fetching pool {pool_name}..."), PoolClient.from_context(
-        obj
-    ) as client:
-        pool = client.get_pool(pool_name)
+    _validate_pool_name(pool_name)
+    mgr = obj.get_manager()
+    with obj.output.spinner(f"Fetching pool {pool_name}..."):
+        pool = mgr.get_pool(pool_name)
 
     if obj.output.fmt in ("json", "yaml"):
         obj.output.print_dict(_pool_wire_dict(pool), title="Pool Info")
@@ -677,8 +440,9 @@ def pool_create(
                 f"--file cannot be combined with: {', '.join(conflicts)}."
             )
         data = _load_spec_object(spec_file, label="request")
+        _reject_unknown_pool_request_fields(data, CreatePoolRequest, spec_file)
         try:
-            request = CreatePoolRequestModel.model_validate(data)
+            request = CreatePoolRequest.model_validate(data)
         except ValidationError as exc:
             raise click.ClickException(
                 f"Invalid request file '{spec_file}': {validation_message(exc)}"
@@ -737,14 +501,14 @@ def pool_create(
             )
 
         try:
-            request = CreatePoolRequestModel(
+            request = CreatePoolRequest(
                 name=name,
                 template=pod_template,
-                capacity_spec=PoolCapacitySpecRequest(
-                    buffer_max=buffer_max,
-                    buffer_min=buffer_min if buffer_min is not None else 0,
-                    pool_max=pool_max,
-                    pool_min=pool_min if pool_min is not None else 0,
+                capacitySpec=PoolCapacitySpec(
+                    bufferMax=buffer_max,
+                    bufferMin=buffer_min if buffer_min is not None else 0,
+                    poolMax=pool_max,
+                    poolMin=pool_min if pool_min is not None else 0,
                 ),
             )
         except ValidationError as exc:
@@ -752,10 +516,9 @@ def pool_create(
                 f"Invalid pool configuration: {validation_message(exc)}"
             ) from exc
 
-    with obj.output.spinner(f"Creating pool {request.name}..."), PoolClient.from_context(
-        obj
-    ) as client:
-        pool = client.create_pool(request)
+    mgr = obj.get_manager()
+    with obj.output.spinner(f"Creating pool {request.name}..."):
+        pool = mgr.create_pool(request)
 
     if obj.output.fmt in ("json", "yaml"):
         obj.output.print_dict(_pool_wire_dict(pool), title="Pool Created")
@@ -826,8 +589,7 @@ def pool_update(
 ) -> None:
     """Update capacity configuration for an existing resource pool."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    # Validate pool_name before doing any file or request validation.
-    _encode_pool_name(pool_name)
+    _validate_pool_name(pool_name)
 
     if spec_file is not None:
         conflicts: list[str] = []
@@ -844,8 +606,9 @@ def pool_update(
                 f"--file cannot be combined with: {', '.join(conflicts)}."
             )
         data = _load_spec_object(spec_file, label="request")
+        _reject_unknown_pool_request_fields(data, UpdatePoolRequest, spec_file)
         try:
-            request = UpdatePoolRequestModel.model_validate(data)
+            request = UpdatePoolRequest.model_validate(data)
         except ValidationError as exc:
             raise click.ClickException(
                 f"Invalid request file '{spec_file}': {validation_message(exc)}"
@@ -871,12 +634,12 @@ def pool_update(
         assert pool_min is not None
 
         try:
-            request = UpdatePoolRequestModel(
-                capacity_spec=PoolCapacitySpecRequest(
-                    buffer_max=buffer_max,
-                    buffer_min=buffer_min,
-                    pool_max=pool_max,
-                    pool_min=pool_min,
+            request = UpdatePoolRequest(
+                capacitySpec=PoolCapacitySpec(
+                    bufferMax=buffer_max,
+                    bufferMin=buffer_min,
+                    poolMax=pool_max,
+                    poolMin=pool_min,
                 )
             )
         except ValidationError as exc:
@@ -884,10 +647,9 @@ def pool_update(
                 f"Invalid pool capacity configuration: {validation_message(exc)}"
             ) from exc
 
-    with obj.output.spinner(f"Updating pool {pool_name}..."), PoolClient.from_context(
-        obj
-    ) as client:
-        pool = client.update_pool(pool_name, request)
+    mgr = obj.get_manager()
+    with obj.output.spinner(f"Updating pool {pool_name}..."):
+        pool = mgr.update_pool(pool_name, request)
 
     if obj.output.fmt in ("json", "yaml"):
         obj.output.print_dict(_pool_wire_dict(pool), title="Pool Updated")
@@ -917,9 +679,8 @@ def pool_delete(
 ) -> None:
     """Delete a resource pool by name."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    _encode_pool_name(pool_name)
-    with obj.output.spinner(f"Deleting pool {pool_name}..."), PoolClient.from_context(
-        obj
-    ) as client:
-        client.delete_pool(pool_name)
+    _validate_pool_name(pool_name)
+    mgr = obj.get_manager()
+    with obj.output.spinner(f"Deleting pool {pool_name}..."):
+        mgr.delete_pool(pool_name)
     obj.output.success(f"Pool deleted: {pool_name}")

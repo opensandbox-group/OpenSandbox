@@ -57,6 +57,14 @@ from opensandbox.models.isolated import (
     IsolatedSessionSummary,
     IsolatedWorkspaceSpec,
 )
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolCapacitySpec,
+    PoolInfo,
+    PoolStatus,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     PVC,
     ActivityProbe,
@@ -181,4 +189,11 @@ __all__ = [
     "Volume",
     "Host",
     "PVC",
+    # Pool models
+    "CreatePoolRequest",
+    "ListPoolsResponse",
+    "PoolCapacitySpec",
+    "PoolInfo",
+    "PoolStatus",
+    "UpdatePoolRequest",
 ]

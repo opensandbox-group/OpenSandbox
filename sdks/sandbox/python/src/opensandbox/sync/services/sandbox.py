@@ -23,6 +23,12 @@ This is the sync counterpart of :mod:`opensandbox.services.sandbox`.
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolInfo,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
@@ -295,6 +301,26 @@ class SandboxesSync(Protocol):
 
     def delete_template(self, template_id: str) -> None:
         """Delete a template (blocking)."""
+        ...
+
+    def create_pool(self, request: CreatePoolRequest) -> PoolInfo:
+        """Create a pre-warmed Kubernetes resource pool (blocking)."""
+        ...
+
+    def get_pool(self, pool_name: str) -> PoolInfo:
+        """Retrieve a resource pool by name (blocking)."""
+        ...
+
+    def list_pools(self) -> ListPoolsResponse:
+        """List all pre-warmed resource pools (blocking)."""
+        ...
+
+    def update_pool(self, pool_name: str, request: UpdatePoolRequest) -> PoolInfo:
+        """Update capacity configuration of an existing resource pool (blocking)."""
+        ...
+
+    def delete_pool(self, pool_name: str) -> None:
+        """Delete a resource pool by name (blocking)."""
         ...
 
     def invalidate_endpoint_cache(self, sandbox_id: str) -> None:

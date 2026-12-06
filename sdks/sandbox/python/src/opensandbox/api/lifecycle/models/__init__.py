@@ -24,6 +24,8 @@ from .create_fsb_template_request import CreateFsbTemplateRequest
 from .create_fsb_template_request_env import CreateFsbTemplateRequestEnv
 from .create_fsb_template_request_format import CreateFsbTemplateRequestFormat
 from .create_fsb_template_request_metadata import CreateFsbTemplateRequestMetadata
+from .create_pool_request import CreatePoolRequest
+from .create_pool_request_template import CreatePoolRequestTemplate
 from .create_sandbox_request import CreateSandboxRequest
 from .create_sandbox_request_env import CreateSandboxRequestEnv
 from .create_sandbox_request_extensions import CreateSandboxRequestExtensions
@@ -75,6 +77,7 @@ from .image_spec import ImageSpec
 from .image_spec_auth import ImageSpecAuth
 from .lifecycle_hook import LifecycleHook
 from .list_fsb_templates_response import ListFsbTemplatesResponse
+from .list_pools_response import ListPoolsResponse
 from .list_sandboxes_response import ListSandboxesResponse
 from .list_snapshots_response import ListSnapshotsResponse
 from .metrics_event import MetricsEvent
@@ -92,6 +95,9 @@ from .platform_spec import PlatformSpec
 from .platform_spec_arch import PlatformSpecArch
 from .platform_spec_os import PlatformSpecOs
 from .policy_status_response import PolicyStatusResponse
+from .pool_capacity_spec import PoolCapacitySpec
+from .pool_response import PoolResponse
+from .pool_status import PoolStatus
 from .pvc import PVC
 from .renew_sandbox_expiration_request import RenewSandboxExpirationRequest
 from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
@@ -106,6 +112,7 @@ from .sandbox_status import SandboxStatus
 from .snapshot import Snapshot
 from .snapshot_mode import SnapshotMode
 from .snapshot_status import SnapshotStatus
+from .update_pool_request import UpdatePoolRequest
 from .volume import Volume
 
 __all__ = (
@@ -117,6 +124,8 @@ __all__ = (
     "CreateFsbTemplateRequestEnv",
     "CreateFsbTemplateRequestFormat",
     "CreateFsbTemplateRequestMetadata",
+    "CreatePoolRequest",
+    "CreatePoolRequestTemplate",
     "CreateSandboxRequest",
     "CreateSandboxRequestEnv",
     "CreateSandboxRequestExtensions",
@@ -168,6 +177,7 @@ __all__ = (
     "ImageSpecAuth",
     "LifecycleHook",
     "ListFsbTemplatesResponse",
+    "ListPoolsResponse",
     "ListSandboxesResponse",
     "ListSnapshotsResponse",
     "MetricsEvent",
@@ -185,6 +195,9 @@ __all__ = (
     "PlatformSpecArch",
     "PlatformSpecOs",
     "PolicyStatusResponse",
+    "PoolCapacitySpec",
+    "PoolResponse",
+    "PoolStatus",
     "PVC",
     "RenewalPolicy",
     "RenewSandboxExpirationRequest",
@@ -199,5 +212,6 @@ __all__ = (
     "Snapshot",
     "SnapshotMode",
     "SnapshotStatus",
+    "UpdatePoolRequest",
     "Volume",
 )

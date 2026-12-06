@@ -54,13 +54,12 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         title="OpenSandbox Sandbox Lifecycle",
         summary=(
             "Create, inspect, renew, pause, resume, and terminate sandboxes, "
-            "manage template (golden-image) builds and snapshots, with the "
-            "right defaults and follow-up checks."
+            "and manage templates, snapshots, and pre-warmed resource pools."
         ),
         trigger_hint=(
             "Use when the user wants to create or manage a sandbox, build or "
-            "use templates, or snapshot and restore sandboxes and needs the "
-            "exact OpenSandbox CLI/API flow."
+            "use templates, snapshot and restore sandboxes, or manage resource "
+            "pools with the exact OpenSandbox CLI/API flow."
         ),
         marker_id="opensandbox-sandbox-lifecycle",
     ),
