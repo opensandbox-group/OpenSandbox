@@ -135,4 +135,47 @@ key = {{ .key | quote }}
 
 {{- end }}
 
+{{/*
+Return the [server].port value from configToml, or an empty string when the
+section or key is absent. Supports quoted integers and inline comments.
+*/}}
+{{- define "opensandbox-server.configTomlServerPort" -}}
+{{- $port := "" -}}
+{{- $inServer := false -}}
+{{- range $line := splitList "\n" .Values.configToml -}}
+{{- $trimmed := trim $line -}}
+{{- if regexMatch "^\\[" $trimmed -}}
+{{- $inServer = eq (trim (regexReplaceAll "^\\[\\s*|\\s*\\].*$" $trimmed "")) "server" -}}
+{{- else if and $inServer (regexMatch "^port\\s*=" $trimmed) -}}
+{{- $value := trim (regexReplaceAll "^port\\s*=\\s*" $trimmed "") -}}
+{{- $value = trim (regexReplaceAll "#.*$" $value "") -}}
+{{- $value = trimAll "\"'" $value -}}
+{{- $value = replace "_" "" $value -}}
+{{- $value = trim (regexReplaceAll "^\\+" $value "") -}}
+{{- $port = $value -}}
+{{- end -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
 
+{{/*
+Fail the render when server.port and configToml [server].port disagree. The
+server only listens on the TOML value, while the Service and probes follow the
+named container port, so a mismatch would silently break rollout health.
+*/}}
+{{- define "opensandbox-server.validateServerPort" -}}
+{{- $serverPort := toString .Values.server.port -}}
+{{- if not (regexMatch "^[0-9]+$" $serverPort) -}}
+{{- fail (printf "server.port must be a non-negative integer, got %q" $serverPort) -}}
+{{- end -}}
+{{- $configPort := include "opensandbox-server.configTomlServerPort" . -}}
+{{- if not $configPort -}}
+{{- fail "configToml must define [server].port; set server.port and configToml [server].port to the same value" -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+$" $configPort) -}}
+{{- fail (printf "configToml [server].port must be a non-negative integer, got %q" $configPort) -}}
+{{- end -}}
+{{- if ne (int $serverPort) (int $configPort) -}}
+{{- fail (printf "server.port (%d) does not match configToml [server].port (%d); set both to the same value" (int $serverPort) (int $configPort)) -}}
+{{- end -}}
+{{- end -}}
