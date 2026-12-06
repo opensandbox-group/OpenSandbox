@@ -30,7 +30,7 @@ const (
 )
 
 // SandboxSnapshotConditionType represents the type of SandboxSnapshot condition.
-// +kubebuilder:validation:Enum=Ready;Failed
+// +kubebuilder:validation:Enum=Ready;Failed;SourceUnpauseFailed
 type SandboxSnapshotConditionType string
 
 const (
@@ -38,6 +38,10 @@ const (
 	SandboxSnapshotConditionReady SandboxSnapshotConditionType = "Ready"
 	// SandboxSnapshotConditionFailed indicates the snapshot has failed.
 	SandboxSnapshotConditionFailed SandboxSnapshotConditionType = "Failed"
+	// SandboxSnapshotConditionSourceUnpauseFailed indicates that unpausing the
+	// source Pod after a failed commit did not succeed and the workload may still
+	// be frozen.
+	SandboxSnapshotConditionSourceUnpauseFailed SandboxSnapshotConditionType = "SourceUnpauseFailed"
 )
 
 // SandboxSnapshotFormat identifies the persisted snapshot representation.

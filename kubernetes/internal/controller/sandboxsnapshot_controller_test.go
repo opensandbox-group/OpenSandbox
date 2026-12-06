@@ -42,6 +42,8 @@ import (
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func newTestSnapshotReconciler(objs ...client.Object) *SandboxSnapshotReconciler {
@@ -785,6 +787,12 @@ func TestSandboxSnapshotUnpauseRecovery_BoundedJobRetriesAndExhaustion(t *testin
 		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
 		require.NoError(t, r.Get(ctx, req.NamespacedName, finalSnap))
 		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+		assert.Equal(t, "commit worker killed by OOM after freezing container", failedCond.Message)
+		assert.Nil(t, findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed),
+			"SourceUnpauseFailed must not be set when unpause recovery eventually succeeds")
 	})
 
 	t.Run("exhausts maxUnpauseRecoveryAttempts cleanly without infinite loop or double counting", func(t *testing.T) {
@@ -858,6 +866,18 @@ func TestSandboxSnapshotUnpauseRecovery_BoundedJobRetriesAndExhaustion(t *testin
 		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
 		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
 		assert.Equal(t, maxUnpauseRecoveryAttempts, parseUnpauseFailedAttempts(finalSnap))
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+		assert.Equal(t,
+			"commit worker killed by OOM after freezing container; source unpause recovery failed after 3 attempts: node containerd unreachable (attempt 3)",
+			failedCond.Message,
+		)
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, sandboxv1alpha1.ConditionTrue, unpauseCond.Status)
+		assert.Equal(t, "UnpauseRecoveryExhausted", unpauseCond.Reason)
+		assert.Equal(t, "source unpause recovery failed after 3 attempts: node containerd unreachable (attempt 3)", unpauseCond.Message)
 
 		// Final failed Job remains inspectable for operator debugging until TTL expiry.
 		lastJob := &batchv1.Job{}
@@ -1280,6 +1300,7 @@ func TestSandboxSnapshotUnpauseRecovery_QEMUContractBuildAndInvalidContract(t *t
 		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
 		require.NoError(t, r.Get(ctx, req.NamespacedName, finalSnap))
 		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		assert.Nil(t, findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed))
 	})
 
 	t.Run("corrupted QEMU pod annotation settles Failed without infinite retry", func(t *testing.T) {
@@ -1301,7 +1322,554 @@ func TestSandboxSnapshotUnpauseRecovery_QEMUContractBuildAndInvalidContract(t *t
 		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
 		require.NoError(t, r.Get(ctx, req.NamespacedName, finalSnap))
 		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+		assert.Contains(t, failedCond.Message, "commit worker killed by OOM after freezing container; source unpause recovery failed due to invalid recovery contract:")
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, sandboxv1alpha1.ConditionTrue, unpauseCond.Status)
+		assert.Equal(t, "InvalidUnpauseContract", unpauseCond.Reason)
+		assert.Contains(t, unpauseCond.Message, "invalid recovery contract")
 	})
+}
+
+func TestSandboxSnapshotUnpauseRecovery_PersistentCreateRejectionBounded(t *testing.T) {
+	t.Run("ResourceQuota Forbidden on every Create settles in 3 reconciles and stays terminal across 200 reconciles", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-quota-reject")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+		recorder := record.NewFakeRecorder(256)
+		baseReconciler.Recorder = recorder
+
+		var createAttempts int
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if job, ok := obj.(*batchv1.Job); ok && job.Name == "snap-quota-reject-unpause" {
+					createAttempts++
+					return apierrors.NewForbidden(
+						batchv1.Resource("jobs"),
+						job.Name,
+						fmt.Errorf("exceeded quota: must specify limits.cpu,limits.memory"),
+					)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		terminalAtReconcile := -1
+		for i := 1; i <= 200; i++ {
+			res, err := baseReconciler.Reconcile(ctx, req)
+			if i < maxUnpauseCreateFailures {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, ctrl.Result{}, res)
+			}
+			current := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, live.Get(ctx, req.NamespacedName, current))
+			if terminalAtReconcile == -1 && current.Status.Phase == sandboxv1alpha1.SandboxSnapshotPhaseFailed {
+				terminalAtReconcile = i
+			}
+		}
+
+		assert.Equal(t, maxUnpauseCreateFailures, terminalAtReconcile,
+			"persistent Create rejection must settle as Failed once maxUnpauseCreateFailures is reached")
+		assert.Equal(t, maxUnpauseCreateFailures, createAttempts,
+			"must stop retrying Create once recovery settles as Failed")
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+		assert.Contains(t, failedCond.Message, "commit worker killed by OOM after freezing container; source unpause recovery failed after 3 job creation attempts:")
+		assert.Contains(t, failedCond.Message, "exceeded quota")
+
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, sandboxv1alpha1.ConditionTrue, unpauseCond.Status)
+		assert.Equal(t, "UnpauseRecoveryExhausted", unpauseCond.Reason)
+		assert.Contains(t, unpauseCond.Message, "source unpause recovery failed after 3 job creation attempts:")
+		assert.Contains(t, unpauseCond.Message, "exceeded quota")
+
+		var createFailEvents, exhaustedEvents int
+		for len(recorder.Events) > 0 {
+			ev := <-recorder.Events
+			if strings.Contains(ev, "FailedCreateUnpauseJob") {
+				createFailEvents++
+			}
+			if strings.Contains(ev, "UnpauseRecoveryExhausted") {
+				exhaustedEvents++
+			}
+		}
+		assert.Equal(t, maxUnpauseCreateFailures, createFailEvents)
+		assert.Equal(t, 1, exhaustedEvents)
+	})
+
+	t.Run("generic persistent Create failure with transient status update error settles without extra Create or duplicate suffix", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-create-status-retry")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+
+		var createAttempts int
+		failStatusOnce := true
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if job, ok := obj.(*batchv1.Job); ok && job.Name == "snap-create-status-retry-unpause" {
+					createAttempts++
+					return fmt.Errorf("admission webhook connection refused")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*sandboxv1alpha1.SandboxSnapshot); ok && subResourceName == "status" && failStatusOnce {
+					failStatusOnce = false
+					return fmt.Errorf("injected transient status update failure")
+				}
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		for i := 1; i < maxUnpauseCreateFailures; i++ {
+			_, err := baseReconciler.Reconcile(ctx, req)
+			require.ErrorContains(t, err, "admission webhook connection refused")
+		}
+		_, err := baseReconciler.Reconcile(ctx, req)
+		require.ErrorContains(t, err, "injected transient status update failure")
+		assert.Equal(t, maxUnpauseCreateFailures, createAttempts)
+
+		res, err := baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+		assert.Equal(t, maxUnpauseCreateFailures, createAttempts)
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t,
+			"commit worker killed by OOM after freezing container; source unpause recovery failed after 3 job creation attempts: admission webhook connection refused",
+			failedCond.Message,
+		)
+	})
+
+	t.Run("transient Create failures reset once job is created and preserve full node attempt budget", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-create-reset")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+
+		var remainingTransientCreateFailures int
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if job, ok := obj.(*batchv1.Job); ok && job.Name == "snap-create-reset-unpause" && remainingTransientCreateFailures > 0 {
+					remainingTransientCreateFailures--
+					return fmt.Errorf("transient apiserver hiccup")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		remainingTransientCreateFailures = 2
+		_, err := baseReconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+		_, err = baseReconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+
+		res, err := baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		afterCreate := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, afterCreate))
+		assert.Zero(t, parseUnpauseCreateFailures(afterCreate), "create failure counter must clear after job creation succeeds")
+
+		attempt1Job := &batchv1.Job{}
+		require.NoError(t, live.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-create-reset-unpause"}, attempt1Job))
+		attempt1Job.Status.Conditions = []batchv1.JobCondition{{
+			Type:    batchv1.JobFailed,
+			Status:  corev1.ConditionTrue,
+			Reason:  "BackoffLimitExceeded",
+			Message: "attempt 1 runtime error",
+		}}
+		require.NoError(t, live.Status().Update(ctx, attempt1Job))
+
+		res, err = baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		remainingTransientCreateFailures = 2
+		_, err = baseReconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+		_, err = baseReconciler.Reconcile(ctx, req)
+		require.Error(t, err)
+
+		res, err = baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		attempt2Job := &batchv1.Job{}
+		require.NoError(t, live.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-create-reset-unpause"}, attempt2Job))
+		assert.Equal(t, "2", attempt2Job.Annotations[annotationUnpauseJobAttempt])
+		attempt2Job.Status.Succeeded = 1
+		require.NoError(t, live.Status().Update(ctx, attempt2Job))
+
+		res, err = baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		assert.Nil(t, findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed))
+	})
+
+	t.Run("ambiguous third Create that persisted job before transport timeout does not abandon live job", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-ambiguous-create")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+
+		var createCalls int
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				job, ok := obj.(*batchv1.Job)
+				if !ok || job.Name != "snap-ambiguous-create-unpause" {
+					return c.Create(ctx, obj, opts...)
+				}
+				createCalls++
+				if createCalls < maxUnpauseCreateFailures {
+					return fmt.Errorf("webhook timeout before persistence")
+				}
+				// Third Create succeeds on API server (visible via APIReader), then client connection drops!
+				if err := c.Create(ctx, obj, opts...); err != nil {
+					return err
+				}
+				return fmt.Errorf("transport EOF after server persisted job")
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		// First two Creates genuinely fail before persistence.
+		for i := 1; i < maxUnpauseCreateFailures; i++ {
+			_, err := baseReconciler.Reconcile(ctx, req)
+			require.Error(t, err)
+		}
+
+		// Third Create persists the Job then returns transport EOF: APIReader detects the live Job,
+		// keeps snapshot in Committing, and clears createFailures instead of falsely declaring exhaustion!
+		res, err := baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		midSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, midSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, midSnap.Status.Phase)
+		assert.Zero(t, parseUnpauseCreateFailures(midSnap))
+
+		persistedJob := &batchv1.Job{}
+		require.NoError(t, live.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-ambiguous-create-unpause"}, persistedJob))
+		persistedJob.Status.Succeeded = 1
+		require.NoError(t, live.Status().Update(ctx, persistedJob))
+
+		res, err = baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		assert.Nil(t, findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed))
+	})
+}
+
+func TestSandboxSnapshotUnpauseRecovery_WallClockDeadlineBoundsRecovery(t *testing.T) {
+	t.Run("stuck Pending unpause job past recovery deadline is deleted and settles with SourceUnpauseFailed", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-deadline-pending")
+		r := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		currentTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		r.nowFunc = func() time.Time { return currentTime }
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		currentTime = currentTime.Add(4*time.Minute + 59*time.Second)
+		res, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		currentTime = currentTime.Add(time.Second)
+		res, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		err = r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-deadline-pending-unpause"}, &batchv1.Job{})
+		assert.True(t, apierrors.IsNotFound(err), "stuck non-terminal unpause job must be deleted once recovery deadline expires")
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "CommitJobFailed", failedCond.Reason)
+		assert.Contains(t, failedCond.Message, "source unpause recovery timed out after 5m0s")
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, "UnpauseRecoveryExhausted", unpauseCond.Reason)
+		assert.Contains(t, unpauseCond.Message, "source unpause recovery timed out after 5m0s")
+	})
+
+	t.Run("persistent source pod read errors settle once wall-clock deadline passes", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-deadline-pod-err")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+		currentTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		baseReconciler.nowFunc = func() time.Time { return currentTime }
+
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && key.Name == "source-pod" {
+					return fmt.Errorf("apiserver pod watch cache degraded")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		_, err := baseReconciler.Reconcile(ctx, req)
+		require.ErrorContains(t, err, "apiserver pod watch cache degraded")
+
+		currentTime = currentTime.Add(5 * time.Minute)
+		res, err := baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, "UnpauseRecoveryExhausted", unpauseCond.Reason)
+		assert.Contains(t, unpauseCond.Message, "apiserver pod watch cache degraded")
+	})
+
+	t.Run("succeeded unpause job observed after deadline settles cleanly without SourceUnpauseFailed", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-deadline-succeeded")
+		r := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		currentTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		r.nowFunc = func() time.Time { return currentTime }
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		unpauseJob := &batchv1.Job{}
+		require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-deadline-succeeded-unpause"}, unpauseJob))
+		unpauseJob.Status.Succeeded = 1
+		require.NoError(t, r.Status().Update(ctx, unpauseJob))
+
+		currentTime = currentTime.Add(6 * time.Minute)
+		res, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, r.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		assert.Nil(t, findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed))
+		failedCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+		require.NotNil(t, failedCond)
+		assert.Equal(t, "commit worker killed by OOM after freezing container", failedCond.Message)
+	})
+
+	t.Run("timeout cleanup retries transient Delete error and cleans up active job on pod read failure", func(t *testing.T) {
+		ctx := context.Background()
+		snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("snap-deadline-cleanup")
+		baseReconciler := newTestSnapshotReconciler(snapshot, sourcePod, commitJob)
+		live := baseReconciler.Client.(client.WithWatch)
+		currentTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		baseReconciler.nowFunc = func() time.Time { return currentTime }
+
+		var failPodGet bool
+		var failJobDeleteOnce bool
+		baseReconciler.Client = interceptor.NewClient(live, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && failPodGet && key.Name == "source-pod" {
+					return fmt.Errorf("transient pod read timeout")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if job, ok := obj.(*batchv1.Job); ok && failJobDeleteOnce && job.Name == "snap-deadline-cleanup-unpause" {
+					failJobDeleteOnce = false
+					return fmt.Errorf("transient job delete error")
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+
+		// T0: creates active unpause job.
+		res, err := baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, unpauseRecoveryRequeueInterval, res.RequeueAfter)
+
+		// T0 + 5m: pod read fails AND first Delete of active unpause job fails -> stays Committing to retry Delete!
+		currentTime = currentTime.Add(5 * time.Minute)
+		failPodGet = true
+		failJobDeleteOnce = true
+		_, err = baseReconciler.Reconcile(ctx, req)
+		require.ErrorContains(t, err, "transient job delete error")
+
+		midSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, midSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, midSnap.Status.Phase)
+
+		// Retry succeeds in deleting active unpause job (despite pod read still failing) and settles Failed!
+		res, err = baseReconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, ctrl.Result{}, res)
+
+		err = live.Get(ctx, types.NamespacedName{Namespace: "default", Name: "snap-deadline-cleanup-unpause"}, &batchv1.Job{})
+		assert.True(t, apierrors.IsNotFound(err), "active unpause job must be cleaned up before settling on timeout")
+
+		finalSnap := &sandboxv1alpha1.SandboxSnapshot{}
+		require.NoError(t, live.Get(ctx, req.NamespacedName, finalSnap))
+		assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, finalSnap.Status.Phase)
+		unpauseCond := findSnapshotCondition(finalSnap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed)
+		require.NotNil(t, unpauseCond)
+		assert.Equal(t, "UnpauseRecoveryExhausted", unpauseCond.Reason)
+	})
+}
+
+func TestSandboxSnapshotUnpauseRecovery_ForwardsExhaustedOutcomeToBatchSandboxPauseFailed(t *testing.T) {
+	ctx := context.Background()
+	replicas := int32(1)
+	pause := true
+	bsUID := types.UID("test-bs-uid")
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-bs",
+			Namespace:  "default",
+			UID:        bsUID,
+			Generation: 2,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: &replicas,
+			Pause:    &pause,
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "main", Image: "python:3.11"}},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+		},
+	}
+	snapshot, sourcePod, commitJob := newFailedCommitRecoveryFixture("test-bs-pause")
+	sourcePod.Name = "test-bs-0"
+	sourcePod.Labels = map[string]string{labelBatchSandboxNameKey: "test-bs"}
+	sourcePod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "sandbox.opensandbox.io/v1alpha1",
+		Kind:       "BatchSandbox",
+		Name:       bs.Name,
+		UID:        bsUID,
+		Controller: ptrToBool(true),
+	}}
+	snapshot.Status.SourcePodName = sourcePod.Name
+
+	scheme := k8sruntime.NewScheme()
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(batchv1.AddToScheme(scheme))
+	utilruntime.Must(sandboxv1alpha1.AddToScheme(scheme))
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, fieldindex.IndexNameForOwnerRefUID, fieldindex.OwnerIndexFunc).
+		WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}, &sandboxv1alpha1.SandboxSnapshot{}).
+		WithObjects(bs, snapshot, sourcePod, commitJob).
+		Build()
+
+	bsReconciler := &BatchSandboxReconciler{
+		Client:              fakeClient,
+		APIReader:           fakeClient,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(32),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+	snapReconciler := &SandboxSnapshotReconciler{
+		Client:    fakeClient,
+		APIReader: fakeClient,
+		Scheme:    scheme,
+		Recorder:  record.NewFakeRecorder(32),
+	}
+
+	snapReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: snapshot.Name}}
+	for attempt := 1; attempt <= maxUnpauseRecoveryAttempts; attempt++ {
+		_, err := snapReconciler.Reconcile(ctx, snapReq)
+		require.NoError(t, err)
+
+		unpauseJob := &batchv1.Job{}
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-bs-pause-unpause"}, unpauseJob))
+		unpauseJob.Status.Conditions = []batchv1.JobCondition{{
+			Type:    batchv1.JobFailed,
+			Status:  corev1.ConditionTrue,
+			Reason:  "BackoffLimitExceeded",
+			Message: "containerd unpause rpc failed",
+		}}
+		require.NoError(t, fakeClient.Status().Update(ctx, unpauseJob))
+
+		_, err = snapReconciler.Reconcile(ctx, snapReq)
+		require.NoError(t, err)
+	}
+
+	result, err := bsReconciler.syncPauseOrClear(ctx, bs)
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: bs.Name}, updatedBS))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updatedBS.Status.Phase)
+
+	var pauseFailedCond *sandboxv1alpha1.BatchSandboxCondition
+	for i := range updatedBS.Status.Conditions {
+		if updatedBS.Status.Conditions[i].Type == sandboxv1alpha1.BatchSandboxConditionPauseFailed {
+			pauseFailedCond = &updatedBS.Status.Conditions[i]
+			break
+		}
+	}
+	require.NotNil(t, pauseFailedCond, "BatchSandbox must surface PauseFailed=True")
+	assert.Equal(t, sandboxv1alpha1.ConditionTrue, pauseFailedCond.Status)
+	assert.Equal(t, "SnapshotFailed", pauseFailedCond.Reason)
+	assert.Equal(t,
+		"commit worker killed by OOM after freezing container; source unpause recovery failed after 3 attempts: containerd unpause rpc failed",
+		pauseFailedCond.Message,
+	)
 }
 
 func TestSandboxSnapshotHandlePending_MissingRegistrySetsFailedCondition(t *testing.T) {
