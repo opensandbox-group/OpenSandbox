@@ -98,6 +98,7 @@ func TestNftOrdinaryPortDenyPreservesLiveDNSStream(t *testing.T) {
 	}
 
 	const host, port, domain = "198.18.0.2", "18080", "cdn.example.com"
+	const lateHost = "203.0.113.20"
 	startWithdrawalEchoPeer(t, ctx, port)
 	m := NewManagerWithOptions(Options{})
 	wide := mustPolicy(t, `{"defaultAction":"allow","egress":[]}`)
@@ -105,6 +106,7 @@ func TestNftOrdinaryPortDenyPreservesLiveDNSStream(t *testing.T) {
 		{"action":"allow","target":"cdn.example.com"}]}`)
 	denyPort := mustPolicy(t, `{"defaultAction":"deny","egress":[
 		{"action":"deny","target":"198.18.0.2","ports":[18080]},
+		{"action":"deny","target":"203.0.113.20","ports":[18080]},
 		{"action":"allow","target":"cdn.example.com"}]}`)
 
 	require.NoError(t, m.ApplyStatic(ctx, wide))
@@ -126,4 +128,28 @@ func TestNftOrdinaryPortDenyPreservesLiveDNSStream(t *testing.T) {
 	var opErr *net.OpError
 	require.ErrorAs(t, err, &opErr)
 	require.True(t, opErr.Timeout(), "fresh connection should be filtered: %v", err)
+
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, []ResolvedIP{{
+		Addr: netip.MustParseAddr(lateHost),
+		TTL:  time.Minute,
+	}}))
+	require.NoError(t, m.ApplyStatic(ctx, denyPort))
+	require.NoError(t, withdrawalEcho(stream, 3), "same-policy reapply must preserve the live stream")
+
+	element := func(set, key string) ([]byte, error) {
+		return exec.CommandContext(ctx, "nft", "get", "element", "inet", tableName, set, "{", key, "}").CombinedOutput()
+	}
+	out, err := element(wholeDNSKeepSets[0].tcp, lateHost)
+	require.NoError(t, err, "%s", out)
+	_, verdict, ok := strings.Cut(string(out), " : jump ")
+	require.True(t, ok, "%s", out)
+	group := strings.Trim(strings.Fields(verdict)[0], "\"},")
+	out, err = exec.CommandContext(ctx, "nft", "list", "chain", "inet", tableName, group).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "tcp dport @"+group+"_ports accept")
+	out, err = element(group+"_ports", "443")
+	require.NoError(t, err, "%s", out)
+	out, err = element(group+"_ports", port)
+	require.Error(t, err)
+	require.Contains(t, string(out), "No such file or directory", "late group must exclude the denied port")
 }
