@@ -214,13 +214,16 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 
 	sample := resources.Snapshot{
 		CPUCount: 2, Memory: resources.MemoryUsage{TotalBytes: 4 << 20}, Timestamp: time.UnixMilli(12345),
+		CPUThrottling: resources.CPUThrottling{
+			CPUNrThrottled: new(int64(0)), WorkloadCPUNrThrottled: new(int64(5)), WorkloadCPUThrottledUsec: new(int64(500)),
+		},
 		Revision: binding.CurrentSnapshot(),
 	}
 	published.Store(&sample)
 	recovered := waitMetricEvent(t, checked)
 	frame := waitMetricEvent(t, frames)
 	assert.InDelta(t, 1, recovered.Sub(failed).Seconds(), 0.4)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345}`, frame.body)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500}`, frame.body)
 	ctrl, recorder := setupMetricController(http.MethodGet, "/metrics")
 	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return sample, true }
 	ctrl.GetMetrics()
@@ -241,7 +244,7 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 	published.Store(&renewedSample)
 	waitMetricEvent(t, checked)
 	newFrame := waitMetricEvent(t, frames)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890}`, newFrame.body)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":67890,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500}`, newFrame.body)
 	assert.InDelta(t, 1, newFrame.at.Sub(repeated.at).Seconds(), 0.4)
 
 	// A full reinitialization is a separate allocation even with the same ID and credentials.

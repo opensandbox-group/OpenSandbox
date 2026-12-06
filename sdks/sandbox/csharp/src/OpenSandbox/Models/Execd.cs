@@ -323,6 +323,34 @@ public class Metrics
     public double? CpuUsedPct { get; set; }
 
     /// <summary>
+    /// Gets or sets the sandbox base throttled periods since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("cpu_nr_throttled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled time in microseconds since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("cpu_throttled_usec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled periods since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("workload_cpu_nr_throttled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? WorkloadCpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled time in microseconds since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("workload_cpu_throttled_usec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? WorkloadCpuThrottledUsec { get; set; }
+
+    /// <summary>
     /// Gets or sets the total memory in MiB.
     /// </summary>
     [JsonPropertyName("mem_total_mib")]
@@ -355,6 +383,26 @@ public class SandboxMetrics
     /// Gets or sets the CPU usage percentage.
     /// </summary>
     public double CpuUsedPercentage { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled periods since the allocation baseline, if available.
+    /// </summary>
+    public long? CpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled time in microseconds since the allocation baseline, if available.
+    /// </summary>
+    public long? CpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled periods since the allocation baseline, if available.
+    /// </summary>
+    public long? WorkloadCpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled time in microseconds since the allocation baseline, if available.
+    /// </summary>
+    public long? WorkloadCpuThrottledUsec { get; set; }
 
     /// <summary>
     /// Gets or sets the total memory in MiB.

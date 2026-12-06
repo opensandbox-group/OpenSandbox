@@ -30,12 +30,13 @@ const (
 
 // Snapshot holds one completed CPU and memory sample and any per-resource errors.
 type Snapshot struct {
-	CPUCount   float64
-	CPUPercent float64
-	CPUErr     error
-	Memory     MemoryUsage
-	MemoryErr  error
-	Timestamp  time.Time
+	CPUCount      float64
+	CPUPercent    float64
+	CPUErr        error
+	Memory        MemoryUsage
+	MemoryErr     error
+	Timestamp     time.Time
+	CPUThrottling CPUThrottling
 
 	// Binding and Revision identify the active binding used to return the sample.
 	Binding  *binding.RuntimeBinding
@@ -43,7 +44,8 @@ type Snapshot struct {
 }
 
 type sampler struct {
-	published atomic.Pointer[Snapshot]
+	published  atomic.Pointer[Snapshot]
+	throttling throttlingBaseline
 
 	mu            sync.Mutex
 	updated       chan struct{}
@@ -57,10 +59,10 @@ var defaultSampler sampler
 // cgroup initialization. Cancel ctx and wait on the returned channel to stop it.
 func StartSampler(ctx context.Context) <-chan struct{} {
 	source := newBackend()
-	return defaultSampler.start(ctx, func(ctx context.Context, window time.Duration) Snapshot {
-		cpuPercent, cpuErr := source.cpuPercent(ctx, window)
+	return defaultSampler.start(ctx, func(ctx context.Context, window time.Duration) (Snapshot, cpuThrottlingReadings) {
+		cpuPercent, throttling, cpuErr := source.sampleCPU(ctx, window)
 		if ctx.Err() != nil {
-			return Snapshot{}
+			return Snapshot{}, cpuThrottlingReadings{}
 		}
 		memory, memoryErr := source.memoryStats()
 		return Snapshot{
@@ -69,7 +71,7 @@ func StartSampler(ctx context.Context) <-chan struct{} {
 			CPUErr:     cpuErr,
 			Memory:     memory,
 			MemoryErr:  memoryErr,
-		}
+		}, throttling
 	}, sampleInterval)
 }
 
@@ -142,7 +144,7 @@ func (s *sampler) publish(snapshot *Snapshot) {
 	}
 }
 
-func (s *sampler) start(ctx context.Context, sample func(context.Context, time.Duration) Snapshot, interval time.Duration) <-chan struct{} {
+func (s *sampler) start(ctx context.Context, sample func(context.Context, time.Duration) (Snapshot, cpuThrottlingReadings), interval time.Duration) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -153,7 +155,7 @@ func (s *sampler) start(ctx context.Context, sample func(context.Context, time.D
 	return done
 }
 
-func (s *sampler) runRound(ctx context.Context, sample func(context.Context, time.Duration) Snapshot, interval time.Duration) {
+func (s *sampler) runRound(ctx context.Context, sample func(context.Context, time.Duration) (Snapshot, cpuThrottlingReadings), interval time.Duration) {
 	s.mu.Lock()
 	revision := binding.CurrentSnapshot()
 	roundCtx, cancel := context.WithCancel(ctx)
@@ -167,10 +169,14 @@ func (s *sampler) runRound(ctx context.Context, sample func(context.Context, tim
 		window = min(interval, initialSampleInterval)
 	}
 	started := time.Now()
-	snapshot := sample(roundCtx, window)
+	snapshot, throttling := sample(roundCtx, window)
 	if roundCtx.Err() != nil || revision != binding.CurrentSnapshot() {
 		return
 	}
+	if first {
+		s.throttling = throttlingBaseline{}
+	}
+	snapshot.CPUThrottling = s.throttling.update(throttling)
 	snapshot.Timestamp = time.Now()
 	snapshot.Revision = revision
 	s.publish(&snapshot)
@@ -185,4 +191,41 @@ func (s *sampler) runRound(ctx context.Context, sample func(context.Context, tim
 	case <-roundCtx.Done():
 	case <-timer.C:
 	}
+}
+
+type throttlingBaseline struct {
+	basePeriods, baseTime, workloadPeriods, workloadTime counterBaseline
+}
+
+func (b *throttlingBaseline) update(raw cpuThrottlingReadings) CPUThrottling {
+	baseTimeUnit := uint64(1)
+	if raw.baseV1 {
+		baseTimeUnit = 1000 // nanoseconds per microsecond
+	}
+	return CPUThrottling{
+		CPUNrThrottled:           b.basePeriods.delta(raw.base.nrThrottled, 1),
+		CPUThrottledUsec:         b.baseTime.delta(raw.base.throttledTime, baseTimeUnit),
+		WorkloadCPUNrThrottled:   b.workloadPeriods.delta(raw.workload.nrThrottled, 1),
+		WorkloadCPUThrottledUsec: b.workloadTime.delta(raw.workload.throttledTime, 1),
+	}
+}
+
+type counterBaseline struct {
+	start, last uint64
+	set         bool
+}
+
+func (b *counterBaseline) delta(raw *uint64, unit uint64) *int64 {
+	if raw == nil {
+		return nil
+	}
+	value := *raw
+	if !b.set {
+		*b = counterBaseline{start: value, last: value, set: true}
+	} else if value < b.last {
+		*b = counterBaseline{start: value, last: value, set: true}
+		return nil
+	}
+	b.last = value
+	return new(int64((value - b.start) / unit))
 }
