@@ -30,16 +30,17 @@ import (
 // istio-init's iptables-legacy nat rules (legacy nat is pinned at -100). This
 // chain RELOCATES the normal DNS/transparent redirects — under mesh compat the
 // stock-position installs (SetupRedirect / SetupTransparentHTTP) are skipped
-// entirely — plus a `meta skuid <meshProxyUID> return` so Envoy's
+// entirely. The mesh proxy UID (and the mitm UID) are exempted ON the 80/443
+// redirect rule itself, mirroring the stock transparent rule, so Envoy's
 // re-originated upstream dials are not re-captured. Relocation matters: if the
 // stock -100 rules were also installed, the mesh-proxy exemption here would
-// RETURN without NAT and the stock rules would then REDIRECT Envoy's 80/443
-// dials straight back into mitmproxy (an infinite mitm↔Envoy loop).
+// leave Envoy's 80/443 dials to the stock rules, which would REDIRECT them
+// straight back into mitmproxy (an infinite mitm↔Envoy loop).
 const meshCompatNftTable = "opensandbox_mesh"
 
 // MeshCompatConfig carries everything the mesh-compat chain relocates from
 // the normal redirect installs. MitmPort == 0 means transparent MITM is
-// disabled: no HTTP(S) redirect and no mitm-UID exemption are rendered.
+// disabled: no HTTP(S) redirect (and therefore no UID condition) is rendered.
 type MeshCompatConfig struct {
 	DNSPort      int
 	ExemptDst    []netip.Addr // nameserver exempt list, as in SetupRedirect
@@ -77,15 +78,19 @@ func meshCompatNftScript(cfg MeshCompatConfig) string {
 	// The DNS proxy marks its own upstream sockets (constants.MarkHex); keep
 	// them exempt here exactly like dnsRedirectRules' RETURN on that mark.
 	fmt.Fprintf(&b, "add rule inet %s output meta mark %s return\n", meshCompatNftTable, constants.MarkHex)
-	fmt.Fprintf(&b, "add rule inet %s output meta skuid %d return\n", meshCompatNftTable, cfg.MeshProxyUID)
-	if cfg.MitmPort > 0 {
-		fmt.Fprintf(&b, "add rule inet %s output meta skuid %d return\n", meshCompatNftTable, cfg.MitmUID)
-	}
+	// The DNS :53 redirects are deliberately NOT UID-conditional: Envoy
+	// resolving through the egress DNS proxy is harmless (verified), and a
+	// standalone `meta skuid <uid> return` ahead of the redirects would let a
+	// workload image running AS the reserved UID bypass all interception.
 	fmt.Fprintf(&b, "add rule inet %s output udp dport 53 redirect to :%d\n", meshCompatNftTable, cfg.DNSPort)
 	fmt.Fprintf(&b, "add rule inet %s output tcp dport 53 redirect to :%d\n", meshCompatNftTable, cfg.DNSPort)
 	if cfg.MitmPort > 0 {
+		// The UID exemptions live on the redirect rule itself, exactly like the
+		// stock transparent rule's `! --uid-owner` / skuid handling: only the
+		// mitm and mesh-proxy re-originated dials on these dports skip the
+		// redirect, nothing else about their traffic is exempted.
 		ports := strings.Join(strings.Split(cfg.MitmDports, ","), ", ")
-		fmt.Fprintf(&b, "add rule inet %s output tcp dport { %s } redirect to :%d\n", meshCompatNftTable, ports, cfg.MitmPort)
+		fmt.Fprintf(&b, "add rule inet %s output meta skuid != %d meta skuid != %d tcp dport { %s } redirect to :%d\n", meshCompatNftTable, cfg.MitmUID, cfg.MeshProxyUID, ports, cfg.MitmPort)
 	}
 	return b.String()
 }
@@ -99,7 +104,7 @@ func setupMeshCompatNft(ctx context.Context, r redirectRunner, cfg MeshCompatCon
 	if err != nil {
 		return fmt.Errorf("nft mesh-compat redirect failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
 	}
-	log.Infof("nft mesh-compat redirect installed: nat output priority -101 (dns -> :%d, mitm port %d, skip mesh uid %d)", cfg.DNSPort, cfg.MitmPort, cfg.MeshProxyUID)
+	log.Infof("nft mesh-compat redirect installed: nat output priority -101 (dns -> :%d, mitm port %d, http redirect skips uids %d/%d)", cfg.DNSPort, cfg.MitmPort, cfg.MitmUID, cfg.MeshProxyUID)
 	return nil
 }
 
@@ -113,7 +118,7 @@ func removeMeshCompatNft(ctx context.Context, r redirectRunner) {
 // SetupMeshCompat installs the early-priority mesh-compat chain. It REPLACES
 // the stock-position installs: callers must skip SetupRedirect and
 // SetupTransparentHTTP when mesh compat is enabled, otherwise the mesh-proxy
-// UID exemption here would RETURN Envoy's 80/443 dials into the stock -100
+// UID exemption here would leave Envoy's 80/443 dials to the stock -100
 // REDIRECT rules and loop them back through mitmproxy.
 // Always native nft — the whole point is a priority the legacy nat table
 // cannot occupy, so there is no iptables rendering of this chain.

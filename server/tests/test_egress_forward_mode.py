@@ -101,6 +101,17 @@ def test_forward_mode_requires_authenticated_upstream_proxy():
         _forward_egress(image=None)
 
 
+def test_forward_mode_rejects_mesh_compat():
+    # Forward mode installs no redirect layer to relocate; silently injecting
+    # the env would make mesh_compat a no-op, so config load must fail.
+    with pytest.raises(ValidationError, match="mesh_compat"):
+        _forward_egress(mesh_compat=True)
+    assert _forward_egress(mesh_compat=False).mesh_compat is False
+    assert EgressConfig(
+        image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True
+    ).mesh_compat is True
+
+
 @pytest.mark.parametrize("entry", ["dns.example.com", "10.0.0.1:0", "10.0.0.1:abc", "[fd00::1", ""])
 def test_forward_mode_dns_upstreams_must_be_literal_ips(entry):
     with pytest.raises(ValidationError, match="dns_upstreams"):

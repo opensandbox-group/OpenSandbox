@@ -114,6 +114,10 @@ OPENSANDBOX_EGRESS_DNS_UPSTREAM = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
 # EnvEgressMeshCompat and EnvEgressMeshProxyUID.
 OPENSANDBOX_EGRESS_MESH_COMPAT = "OPENSANDBOX_EGRESS_MESH_COMPAT"
 OPENSANDBOX_EGRESS_MESH_PROXY_UID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
+# UID mitmdump runs as inside the egress image (components/egress/Dockerfile:
+# useradd -r -u 10042 mitmproxy). Under mesh_compat the 80/443 redirect
+# exempts this UID, so workloads must not run as it (see egress_helper).
+EGRESS_MITMPROXY_UID = 10042
 # Fixed in-sidecar mount point shared by the Docker bind and the Kubernetes
 # Secret projection.
 EGRESS_UPSTREAM_EXTRA_CA_PATH = (

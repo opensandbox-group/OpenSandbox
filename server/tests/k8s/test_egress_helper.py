@@ -50,6 +50,7 @@ from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_security_context_for_sandbox_container,
     prep_execd_init_for_egress,
+    validate_mesh_compat_pod_spec,
 )
 
 
@@ -394,6 +395,92 @@ class TestEgressSidecarViaApply:
         assert len(policy_dict["egress"]) == 2
         assert policy_dict["egress"][0]["target"] == "*.python.org"
         assert policy_dict["egress"][1]["target"] == "pypi.org"
+
+
+class TestValidateMeshCompatPodSpec:
+    """Mesh compat exempts the mesh-proxy and mitm UIDs from the 80/443
+    redirect, so a workload running AS one of those UIDs would dodge
+    interception — reject such pod specs at create time."""
+
+    @staticmethod
+    def _settings(*, mesh_compat: bool = True, mesh_proxy_uid: int = 1337):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="example.com")],
+        )
+        return _egress_settings(
+            network_policy, mesh_compat=mesh_compat, mesh_proxy_uid=mesh_proxy_uid
+        )
+
+    def test_rejects_container_running_as_mesh_proxy_uid(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        with pytest.raises(ValueError, match="runAsUser=1337.*reserved"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_container_running_as_mitm_uid(self):
+        from opensandbox_server.services.constants import EGRESS_MITMPROXY_UID
+
+        pod_spec = {
+            "containers": [
+                {
+                    "name": "sandbox",
+                    "securityContext": {"runAsUser": EGRESS_MITMPROXY_UID},
+                },
+            ]
+        }
+        with pytest.raises(ValueError, match="reserved"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_custom_mesh_proxy_uid(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1500}},
+            ]
+        }
+        with pytest.raises(ValueError, match="runAsUser=1500"):
+            validate_mesh_compat_pod_spec(
+                pod_spec, self._settings(mesh_proxy_uid=1500)
+            )
+
+    def test_rejects_pod_level_run_as_user(self):
+        pod_spec = {
+            "securityContext": {"runAsUser": 1337},
+            "containers": [{"name": "sandbox"}],
+        }
+        with pytest.raises(ValueError, match="pod securityContext"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_init_container_run_as_user(self):
+        pod_spec = {
+            "containers": [{"name": "sandbox"}],
+            "initContainers": [
+                {"name": "setup", "securityContext": {"runAsUser": 1337}},
+            ],
+        }
+        with pytest.raises(ValueError, match="container 'setup'"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_allows_other_uids_and_skips_egress_sidecar(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1000}},
+                # The egress sidecar is infrastructure, not a workload.
+                {"name": "egress", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_noop_when_mesh_compat_disabled(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        validate_mesh_compat_pod_spec(pod_spec, self._settings(mesh_compat=False))
 
 
 class TestBuildSecurityContextForMainContainer:

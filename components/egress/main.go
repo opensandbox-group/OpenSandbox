@@ -249,7 +249,9 @@ func main() {
 	// rules too would REDIRECT the mesh proxy's re-originated 80/443 dials
 	// (exempted only in the mesh chain) back into mitmproxy — an infinite
 	// mitm<->Envoy loop.
+	var meshCfg *iptables.MeshCompatConfig
 	if meshCompat {
+		meshCfg = &iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID}
 		log.Infof("mesh compat: skipping stock DNS redirect install; DNS :53 is redirected by the -101 mesh chain only")
 	} else {
 		if err := iptables.SetupRedirect(15353, exemptDst); err != nil {
@@ -268,9 +270,20 @@ func main() {
 	}
 	log.Infof("policy server listening on %s (POST /policy)", httpAddr)
 
-	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler, meshCompat)
+	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler, meshCfg)
 	if err != nil {
 		log.Fatalf("mitmproxy transparent: %v", err)
+	}
+	// Mesh compat (#3348): the DNS and transparent redirects live ONLY in the
+	// early (-101) nat chain — the stock-position installs were skipped above
+	// and in the mitm startup. With transparent MITM enabled the chain was
+	// installed inside the mitm prepare step (before readiness can publish);
+	// without it, install here, before the health gate is marked ready, so a
+	// failure stays fatal and readiness never reports 200 without redirects.
+	if meshCfg != nil && mitm == nil {
+		if err := iptables.SetupMeshCompat(*meshCfg); err != nil {
+			log.Fatalf("mesh compat redirect: %v", err)
+		}
 	}
 	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {
 		mitmGate.MarkStackReady()
@@ -282,21 +295,6 @@ func main() {
 	}
 	if mitm != nil {
 		mitm.watchMitmproxy(ctx, mitmGate)
-	}
-
-	// Mesh compat (#3348): the DNS and transparent redirects live ONLY in this
-	// early (-101) nat chain — the stock-position installs were skipped above
-	// and in the mitm startup. The chain evaluates before istio-init's legacy
-	// nat (-100), and the mesh proxy UID exemption keeps Envoy's re-originated
-	// upstream dials out of interception.
-	if meshCompat {
-		meshCfg := iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID}
-		if mitm != nil {
-			meshCfg.MitmPort, meshCfg.MitmUID, meshCfg.MitmDports = mitm.port, mitm.uid, mitm.dports
-		}
-		if err := iptables.SetupMeshCompat(meshCfg); err != nil {
-			log.Fatalf("mesh compat redirect: %v", err)
-		}
 	}
 
 	if err := startup.RunPost(ctx); err != nil {

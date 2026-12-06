@@ -1381,6 +1381,15 @@ class EgressConfig(BaseModel):
         if self.mode == EGRESS_MODE_FORWARD:
             # Forward mode tunnels everything to the gateway and every tunnel
             # must be authenticated (OSEP-0030 R11).
+            if self.mesh_compat:
+                # The forward sidecar dispatches before the mesh-compat env is
+                # read, so the flag would be silently ignored; fail config load
+                # instead of injecting a no-op env.
+                raise ValueError(
+                    'egress.mesh_compat is not supported with egress.mode = "forward": '
+                    "forward mode installs no redirect layer to relocate, so the flag "
+                    'would be silently ignored; use mode = "dns" or "dns+nft"'
+                )
             if not self.image:
                 raise ValueError('egress.mode = "forward" requires egress.image')
             if self.upstream_proxy is None or self.upstream_proxy.authorization is None:

@@ -41,18 +41,35 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 udp dport 53 return",
 		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 tcp dport 53 return",
 		"add rule inet opensandbox_mesh output meta mark 0x1 return",
-		"add rule inet opensandbox_mesh output meta skuid 1337 return",
-		"add rule inet opensandbox_mesh output meta skuid 10042 return",
 		"add rule inet opensandbox_mesh output udp dport 53 redirect to :15353",
 		"add rule inet opensandbox_mesh output tcp dport 53 redirect to :15353",
-		"add rule inet opensandbox_mesh output tcp dport { 80, 443, 8443 } redirect to :18081",
+		"add rule inet opensandbox_mesh output meta skuid != 10042 meta skuid != 1337 tcp dport { 80, 443, 8443 } redirect to :18081",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("script missing %q:\n%s", want, s)
 		}
 	}
-	// Every exemption must come BEFORE the first redirect, or the mesh proxy
-	// (and mitmproxy) loop on their own re-originated connections.
+	// A standalone `meta skuid <uid> return` ahead of the redirects would let a
+	// workload image running AS the reserved UID (1337 / mitm) bypass both the
+	// DNS and HTTP interception. The UID condition must live only on the 80/443
+	// redirect rule itself.
+	for _, spoof := range []string{
+		"meta skuid 1337 return",
+		"meta skuid 10042 return",
+	} {
+		if strings.Contains(s, spoof) {
+			t.Fatalf("standalone UID exemption %q enables spoofed bypass:\n%s", spoof, s)
+		}
+	}
+	// The DNS :53 redirects must not be UID-conditional: Envoy resolving
+	// through the egress DNS proxy is harmless and must stay intercepted.
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "dport 53 redirect") && strings.Contains(line, "skuid") {
+			t.Fatalf("dns redirect must not carry a UID condition: %q", line)
+		}
+	}
+	// Every exemption must come BEFORE the first redirect, or the DNS proxy's
+	// marked upstream sockets loop on their own re-originated connections.
 	redir := strings.Index(s, "redirect to :")
 	for _, exempt := range []string{
 		"ip daddr 127.0.0.0/8 return",
@@ -60,8 +77,6 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 		"ip daddr 10.0.0.2 udp dport 53 return",
 		"ip6 daddr fd00::53 tcp dport 53 return",
 		"meta mark 0x1 return",
-		"meta skuid 1337 return",
-		"meta skuid 10042 return",
 	} {
 		if i := strings.Index(s, exempt); i < 0 || i > redir {
 			t.Fatalf("exemption %q must precede the redirects:\n%s", exempt, s)
@@ -72,8 +87,8 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 // Mesh compat RELOCATES the redirects: setup must render only the -101 mesh
 // chain and never touch the stock-position installs (the -100 DNS/transparent
 // nft tables or any iptables command). If the stock rules were also installed,
-// the mesh-proxy UID exemption above would RETURN Envoy's 80/443 dials into
-// the stock REDIRECT and loop them back through mitmproxy.
+// the mesh-proxy UID condition above would leave Envoy's 80/443 dials to the
+// stock REDIRECT and loop them back through mitmproxy.
 func TestSetupMeshCompatSkipsStockRedirectInstalls(t *testing.T) {
 	var commands [][]string
 	var scripts []string
@@ -115,7 +130,6 @@ func TestMeshCompatNftScriptWithoutMitm(t *testing.T) {
 	s := meshCompatNftScript(MeshCompatConfig{DNSPort: 15353, MeshProxyUID: 1337})
 	for _, want := range []string{
 		"add chain inet opensandbox_mesh output { type nat hook output priority -101; policy accept; }",
-		"add rule inet opensandbox_mesh output meta skuid 1337 return",
 		"add rule inet opensandbox_mesh output udp dport 53 redirect to :15353",
 		"add rule inet opensandbox_mesh output tcp dport 53 redirect to :15353",
 	} {
@@ -125,7 +139,7 @@ func TestMeshCompatNftScriptWithoutMitm(t *testing.T) {
 	}
 	for _, unwanted := range []string{
 		"tcp dport {",
-		"meta skuid 0 return",
+		"meta skuid",
 	} {
 		if strings.Contains(s, unwanted) {
 			t.Fatalf("script must not contain %q without transparent mitm:\n%s", unwanted, s)

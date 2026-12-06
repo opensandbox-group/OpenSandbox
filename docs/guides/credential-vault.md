@@ -22,7 +22,7 @@ Credential Vault is OpenSandbox's outbound credential broker for sandboxed agent
 - The outbound network policy should use `defaultAction="deny"` and explicitly allow every host referenced by a credential binding. Default-allow remains temporarily supported for backward compatibility but emits a security warning.
 - Sandbox create request enables Credential Proxy.
 - Exchange credentials (dynamic header resolution, the section below) require OpenSandbox release **1.2.1** or newer — the egress image, the server, and the Python/JavaScript/Go SDKs from the same release. Kotlin and C# SDK support is follow-up work.
-- Sandbox pods are not running with an additional transparent service-mesh sidecar (for example Istio/Envoy injection) in the same network namespace. Credential Vault currently assumes the OpenSandbox egress sidecar is the only transparent outbound interception layer in the pod.
+- Sandbox pods running with an additional transparent service-mesh sidecar (for example Istio/Envoy injection) in the same network namespace require server config `[egress] mesh_compat = true` and the pod annotation `traffic.sidecar.istio.io/excludeInboundPorts: "18080"` — see [Service Mesh Compatibility](#service-mesh-compatibility) below. Without `mesh_compat`, Credential Vault assumes the OpenSandbox egress sidecar is the only transparent outbound interception layer in the pod.
 - The sandbox image has the tools you want to run. For Claude Code, use an image with Node.js and npm, such as the OpenSandbox code-interpreter image.
 
 ::: warning Migration notice
@@ -145,15 +145,15 @@ Credential-bound admission caps decrypted connections at two levels: `OPENSANDBO
 
 ## Service Mesh Compatibility
 
-Credential Vault depends on the egress sidecar's transparent redirect and MITM path. If the sandbox pod is also injected with a transparent service-mesh sidecar such as Istio/Envoy, both layers will try to intercept outbound traffic in the same network namespace. OpenSandbox does not currently support that combination for Credential Vault.
+Credential Vault depends on the egress sidecar's transparent redirect and MITM path. If the sandbox pod is also injected with a transparent service-mesh sidecar such as Istio/Envoy, both layers intercept outbound traffic in the same network namespace — a composition OpenSandbox supports when the server config sets `[egress] mesh_compat = true` (alongside the `mode = "dns+nft"` Credential Vault already requires).
 
-Use one of these operator patterns instead:
+With `mesh_compat` enabled the egress sidecar installs its redirects in an early-priority nft chain that evaluates before the mesh's iptables rules and exempts the mesh proxy UID (`[egress] mesh_proxy_uid`, default 1337, Istio's conventional proxy UID) on the HTTP(S) redirect, so intercepted traffic flows workload → egress (policy enforcement and credential injection) → mesh sidecar → destination.
 
-- disable mesh sidecar injection for sandbox pods that need Credential Vault
-- keep mesh injection enabled, but do not enable `credentialProxy` / Credential Vault for those pods
-- move outbound policy and credential handling to a platform mechanism outside the sandbox pod if mesh injection is mandatory
+Annotate mesh-injected sandbox pods with `traffic.sidecar.istio.io/excludeInboundPorts: "18080"` only, so kubelet probes and server-side calls reach the egress policy API; do not set `excludeOutboundPorts`, which would open a port-wide mesh bypass to arbitrary external hosts.
 
-For the underlying egress-sidecar limitation, see [Egress](/architecture/network/egress#service-mesh-compatibility).
+One caveat remains: pod templates whose `securityContext.runAsUser` equals a reserved UID (`mesh_proxy_uid` or the egress image's mitmproxy UID) are rejected at create time, and workload images whose default `USER` is a reserved UID are unsupported — such a process would bypass HTTP(S) interception, the same class of caveat as Istio's own 1337 convention.
+
+Without `mesh_compat`, injecting a mesh sidecar into pods that need Credential Vault remains unsupported — disable mesh injection for those pods instead. For the underlying mechanism and constraints, see [Egress](/architecture/network/egress#service-mesh-compatibility).
 
 Credential bindings are intentionally precise. A default-deny egress policy is required. Use a narrow path match, for example `/v1/*` for Anthropic API calls.
 
