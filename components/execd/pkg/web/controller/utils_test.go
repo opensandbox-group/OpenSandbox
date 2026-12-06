@@ -327,6 +327,8 @@ func TestRangeErrorStatusHead(t *testing.T) {
 		{name: "matching If-Range", header: "If-Range", value: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable},
 		{name: "future If-Range", header: "If-Range", value: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK},
 		{name: "invalid If-Range", header: "If-Range", value: "invalid", wantStatus: http.StatusOK},
+		{name: "If-Match etag", header: "If-Match", value: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "If-Match wildcard", header: "If-Match", value: " * ", wantStatus: http.StatusRequestedRangeNotSatisfiable},
 		{name: "If-None-Match wildcard", header: "If-None-Match", value: " * ", wantStatus: http.StatusNotModified},
 		{name: "old If-Unmodified-Since", header: "If-Unmodified-Since", value: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
 		{name: "matching If-Unmodified-Since", header: "If-Unmodified-Since", value: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable},
