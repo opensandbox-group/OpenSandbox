@@ -2254,9 +2254,14 @@ export interface operations {
             query?: never;
             header?: {
                 /**
-                 * @description Optional end-to-end request id (at most 128 characters from
-                 *     [A-Za-z0-9._-]). Exported as SANDBOX_REQUEST_ID for the command and its
-                 *     descendants; ids that are oversized or use other characters are dropped.
+                 * @description Optional end-to-end request id. When present, execd exports it as the
+                 *     `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+                 *     processes; on POSIX shells (shell-mode commands) it is also included in the
+                 *     launched shell's argv so process-level audit can correlate executions to the
+                 *     calling request, while on Windows it propagates via the environment only.
+                 *     Ids longer than 128 characters or containing characters outside
+                 *     `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+                 *     the command byte-for-byte unchanged.
                  */
                 "X-Request-Id"?: string;
             };
