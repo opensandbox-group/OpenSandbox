@@ -12,20 +12,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""File operation commands: cat, write, upload, download, rm, mv, mkdir, rmdir, search, info, chmod, replace."""
+"""File operation commands: cat, ls, write, upload, download, rm, mv, mkdir, rmdir, search, info, chmod, replace."""
 
 from __future__ import annotations
 
+import errno
+import ntpath
 import os
+import posixpath
+import re
+import secrets
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
+from typing import IO, Any
 
 import click
 
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+# Matches execd's pathutil.envVarPattern (${VAR} or $VAR), which execd expands on file API routes.
+_EXECD_ENV_VAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
+_SUPPORTS_DIR_FD = (
+    os.name != "nt"
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+)
+
+
+def _is_windows_remote_path(path: str) -> bool:
+    return bool(_WINDOWS_DRIVE_RE.match(path) or path.startswith("\\\\"))
+
+
+def _join_remote_child(parent_remote: str, child_name: str) -> str:
+    if _is_windows_remote_path(parent_remote):
+        if "/" in parent_remote and "\\" not in parent_remote:
+            return posixpath.join(parent_remote, child_name)
+        return ntpath.join(parent_remote, child_name)
+    return posixpath.join(parent_remote, child_name)
+
+
+def _normalize_remote_root(remote_path: str) -> str:
+    if _is_windows_remote_path(remote_path):
+        if re.fullmatch(r"[A-Za-z]:[\\/]+", remote_path):
+            sep = "\\" if "\\" in remote_path else "/"
+            return remote_path[:2] + sep
+        return remote_path.rstrip("\\/")
+    return remote_path.rstrip("/") or "/"
 
 
 def _parse_permission_mode(mode: str) -> int:
@@ -36,6 +75,971 @@ def _parse_permission_mode(mode: str) -> int:
         raise click.BadParameter(
             f"Invalid permission mode '{mode}'. Use a permission value like 644 or 755."
         ) from exc
+
+
+def _stream_remote_file(sandbox: Any, remote_path: str, out: IO[bytes]) -> None:
+    """Stream remote file bytes into ``out``, always closing the response stream."""
+    stream = sandbox.files.read_bytes_stream(remote_path)
+    close = getattr(stream, "close", None)
+    try:
+        for chunk in stream:
+            out.write(chunk)
+    finally:
+        if callable(close):
+            close()
+
+
+def _is_remote_directory_error(exc: Exception) -> bool:
+    """Return True when an SDK exception indicates the remote path is a directory."""
+    return "is a directory" in str(exc).lower()
+
+
+def _is_remote_not_found_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 404:
+        return True
+    msg = str(exc).lower()
+    return "not found" in msg or "no such file" in msg
+
+
+def _reject_execd_env_expansion(name_or_path: str, display_path: str) -> None:
+    """Reject entry names/paths containing ``$VAR`` / ``${VAR}`` expanded by execd."""
+    match = _EXECD_ENV_VAR_RE.search(name_or_path)
+    if match is not None:
+        raise click.ClickException(
+            f"Cannot transfer '{display_path}' recursively: '{match.group(0)}' would undergo environment variable expansion on the sandbox file API."
+        )
+
+
+def _validate_upload_child_name(name: str, parent_display: str) -> None:
+    """Validate a local entry name before constructing a remote child path."""
+    if not name or name in (".", ".."):
+        raise click.ClickException(
+            f"Unsafe local entry name '{name}' in '{parent_display}'."
+        )
+    if "/" in name or "\\" in name or "\x00" in name:
+        raise click.ClickException(
+            f"Unsafe local entry name '{name}' in '{parent_display}': path separators are not allowed in recursive transfers."
+        )
+    win_part = PureWindowsPath(name)
+    if win_part.drive or win_part.root or PurePosixPath(name).parts != (name,):
+        raise click.ClickException(
+            f"Unsafe local entry name '{name}' in '{parent_display}'."
+        )
+    _reject_execd_env_expansion(name, f"{parent_display}/{name}")
+
+
+def _open_rel_dir_fd(
+    root_dir_fd: int, rel_parts: tuple[str, ...], root_display: str
+) -> int:
+    """Walk ``rel_parts`` from ``root_dir_fd`` step-by-step with ``O_NOFOLLOW``."""
+    cur_fd = os.dup(root_dir_fd)
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        for part in rel_parts:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise click.ClickException(
+                    f"Expected directory along '{'/'.join(rel_parts)}' under '{root_display}'."
+                )
+        return cur_fd
+    except click.ClickException:
+        os.close(cur_fd)
+        raise
+    except OSError as exc:
+        os.close(cur_fd)
+        raise click.ClickException(
+            f"Unsafe or inaccessible directory '{'/'.join(rel_parts)}' under '{root_display}': {exc}"
+        ) from exc
+
+
+def _open_rel_regular_file(
+    root_dir_fd: int | None,
+    resolved_root: Path,
+    rel_parts: tuple[str, ...],
+    root_display: str,
+) -> IO[bytes]:
+    """Open a regular file confined to ``root_dir_fd`` without ancestor symlink races."""
+    if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+        if not rel_parts:
+            raise click.ClickException(f"Invalid empty relative file path under '{root_display}'.")
+        parent_fd = _open_rel_dir_fd(root_dir_fd, rel_parts[:-1], root_display)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            fd = os.open(rel_parts[-1], file_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise click.ClickException(
+                f"Cannot open local file '{'/'.join(rel_parts)}' under '{root_display}': {exc}"
+            ) from exc
+        finally:
+            os.close(parent_fd)
+
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise click.ClickException(
+                    f"Unsupported non-regular file '{'/'.join(rel_parts)}' under '{root_display}'."
+                )
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    # Fallback for platforms without dir_fd support (Windows).
+    candidate = resolved_root.joinpath(*rel_parts)
+    try:
+        resolved_file = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot access local file '{candidate}': {exc}") from exc
+    if resolved_file != resolved_root and not resolved_file.is_relative_to(resolved_root):
+        raise click.ClickException(
+            f"Refusing to upload '{candidate}': target resolves outside '{root_display}'."
+        )
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(resolved_file, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise click.ClickException(
+                f"Unsupported non-regular file '{candidate}'; only regular files can be uploaded."
+            )
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _verify_remote_destination_no_symlinks(
+    sandbox: Any,
+    remote_root: str,
+    planned_dirs: set[str],
+    planned_files: set[str],
+) -> None:
+    """Reject pre-existing remote symlinks or file/directory collisions under ``remote_root``."""
+    from opensandbox.exceptions import SandboxException
+    from opensandbox.models.filesystem import DirectoryListEntry, EntryInfo
+
+    try:
+        info_map = sandbox.files.get_file_info([remote_root])
+    except SandboxException as exc:
+        if _is_remote_not_found_error(exc):
+            return
+        raise
+
+    if not isinstance(info_map, dict) or not info_map:
+        return
+
+    root_info = info_map.get(remote_root)
+    if root_info is None and len(info_map) == 1:
+        root_info = next(iter(info_map.values()))
+    if not isinstance(root_info, EntryInfo):
+        return
+
+    if root_info.entry_type == "symlink":
+        raise click.ClickException(
+            f"Remote destination '{remote_root}' is a symbolic link; refusing recursive upload."
+        )
+    if root_info.entry_type is not None and root_info.entry_type != "directory":
+        raise click.ClickException(
+            f"Remote destination '{remote_root}' exists and is not a directory."
+        )
+
+    # Walk existing remote directories that overlap with planned_dirs / planned_files.
+    is_win_remote = _is_windows_remote_path(remote_root) or (
+        bool(root_info.path) and _is_windows_remote_path(root_info.path)
+    )
+
+    def _key(p: str) -> str:
+        if is_win_remote:
+            return p.replace("/", "\\").casefold()
+        return p
+
+    planned_dir_map: dict[str, str] = {_key(d): d for d in planned_dirs}
+    planned_file_keys: set[str] = {_key(f) for f in planned_files}
+
+    canonical_root = root_info.path or remote_root
+    check_stack: list[tuple[str, str]] = [(canonical_root, remote_root)]
+    visited: set[str] = {_key(canonical_root)}
+
+    while check_stack:
+        actual_dir, logical_dir = check_stack.pop()
+        entries = sandbox.files.list_directory(
+            DirectoryListEntry(path=actual_dir, depth=1)
+        )
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, EntryInfo):
+                continue
+            try:
+                child_name = _extract_direct_child_name(
+                    actual_dir, entry.path, allow_env_syntax=True
+                )
+            except click.ClickException:
+                continue
+            logical_child = _join_remote_child(logical_dir, child_name)
+            child_key = _key(logical_child)
+            in_dirs = child_key in planned_dir_map
+            in_files = child_key in planned_file_keys
+            if in_dirs or in_files:
+                if entry.entry_type == "symlink":
+                    raise click.ClickException(
+                        f"Refusing to upload over existing remote symbolic link '{entry.path}'."
+                    )
+                if in_dirs and entry.entry_type not in (
+                    "directory",
+                    None,
+                ):
+                    raise click.ClickException(
+                        f"Cannot create remote directory '{planned_dir_map[child_key]}': non-directory exists at '{entry.path}'."
+                    )
+                if in_files and entry.entry_type == "directory":
+                    raise click.ClickException(
+                        f"Cannot overwrite remote directory '{entry.path}' with a regular file."
+                    )
+                actual_entry_key = _key(entry.path)
+                if (
+                    in_dirs
+                    and entry.entry_type == "directory"
+                    and actual_entry_key not in visited
+                ):
+                    visited.add(actual_entry_key)
+                    check_stack.append((entry.path, planned_dir_map[child_key]))
+
+
+def _upload_recursive(
+    sandbox: Any, source_root: Path, local_path: str, remote_path: str
+) -> None:
+    """Safely walk ``source_root`` and upload directories and regular files."""
+    if not remote_path.strip():
+        raise click.ClickException("Remote path cannot be empty.")
+
+    try:
+        root_lstat = os.lstat(source_root)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot access '{local_path}': {exc}") from exc
+
+    if stat.S_ISLNK(root_lstat.st_mode):
+        raise click.ClickException(
+            f"Local path '{local_path}' is a symbolic link; refusing recursive upload."
+        )
+
+    resolved_root = source_root.resolve(strict=True)
+
+    if stat.S_ISREG(root_lstat.st_mode):
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(source_root, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise click.ClickException(
+                    f"Local path '{local_path}' is not a regular file."
+                )
+            data_stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with data_stream as data:
+            sandbox.files.write_file(remote_path, data)
+        return
+
+    if not stat.S_ISDIR(root_lstat.st_mode):
+        raise click.ClickException(
+            f"Local path '{local_path}' is not a regular file or directory."
+        )
+
+    remote_root = _normalize_remote_root(remote_path)
+    dirs_to_create: list[str] = []
+    if remote_root not in ("/", ".") and not re.fullmatch(
+        r"[A-Za-z]:[\\/]", remote_root
+    ):
+        dirs_to_create.append(remote_root)
+
+    # Each file entry stores rel_parts relative to resolved_root and destination remote path.
+    files_to_upload: list[tuple[tuple[str, ...], str]] = []
+
+    root_dir_fd: int | None = None
+    if _SUPPORTS_DIR_FD:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            root_dir_fd = os.open(source_root, dir_flags)
+            root_fd_stat = os.fstat(root_dir_fd)
+            if not stat.S_ISDIR(root_fd_stat.st_mode):
+                os.close(root_dir_fd)
+                raise click.ClickException(
+                    f"Local path '{local_path}' is not a directory."
+                )
+            root_id = (root_fd_stat.st_dev, root_fd_stat.st_ino)
+        except OSError as exc:
+            if root_dir_fd is not None:
+                os.close(root_dir_fd)
+            raise click.ClickException(
+                f"Cannot safely open directory '{local_path}': {exc}"
+            ) from exc
+    else:
+        root_id = (root_lstat.st_dev, root_lstat.st_ino)
+
+    try:
+        # Stack holds: (rel_parts_from_root, current_remote_dir, active_dir_ids, display_dir)
+        stack: list[
+            tuple[tuple[str, ...], str, frozenset[tuple[int, int]], Path]
+        ] = [((), remote_root, frozenset({root_id}), source_root)]
+
+        while stack:
+            rel_parts, current_remote, active_ids, display_dir = stack.pop()
+            dir_fd: int | None = None
+            try:
+                if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+                    dir_fd = _open_rel_dir_fd(root_dir_fd, rel_parts, local_path)
+                    try:
+                        with os.scandir(dir_fd) as it:
+                            entries = sorted(it, key=lambda e: e.name)
+                    except OSError as exc:
+                        raise click.ClickException(
+                            f"Cannot read directory '{display_dir}': {exc}"
+                        ) from exc
+                else:
+                    cur_local = resolved_root.joinpath(*rel_parts)
+                    try:
+                        with os.scandir(cur_local) as it:
+                            entries = sorted(it, key=lambda e: e.name)
+                    except OSError as exc:
+                        raise click.ClickException(
+                            f"Cannot read directory '{display_dir}': {exc}"
+                        ) from exc
+
+                subdirs: list[
+                    tuple[tuple[str, ...], str, frozenset[tuple[int, int]], Path]
+                ] = []
+                for entry in entries:
+                    name = entry.name
+                    _validate_upload_child_name(name, str(display_dir))
+                    entry_display = display_dir / name
+                    child_remote = _join_remote_child(current_remote, name)
+                    try:
+                        if dir_fd is not None:
+                            entry_lstat = os.stat(
+                                name, dir_fd=dir_fd, follow_symlinks=False
+                            )
+                        else:
+                            entry_lstat = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        raise click.ClickException(
+                            f"Cannot stat '{entry_display}': {exc}"
+                        ) from exc
+
+                    if stat.S_ISLNK(entry_lstat.st_mode):
+                        try:
+                            resolved_target = (
+                                resolved_root.joinpath(*rel_parts, name)
+                            ).resolve(strict=True)
+                            target_stat = os.lstat(resolved_target)
+                        except OSError as exc:
+                            raise click.ClickException(
+                                f"Cannot resolve symbolic link '{entry_display}': {exc}"
+                            ) from exc
+
+                        if not resolved_target.is_relative_to(resolved_root):
+                            raise click.ClickException(
+                                f"Symbolic link '{entry_display}' points outside '{local_path}'."
+                            )
+
+                        target_rel_parts = resolved_target.relative_to(
+                            resolved_root
+                        ).parts
+                        for tp in target_rel_parts:
+                            if (
+                                tp in ("", ".", "..")
+                                or "/" in tp
+                                or "\\" in tp
+                                or "\x00" in tp
+                            ):
+                                raise click.ClickException(
+                                    f"Unsafe symbolic link target '{resolved_target}'."
+                                )
+
+                        target_id = (target_stat.st_dev, target_stat.st_ino)
+                        if stat.S_ISDIR(target_stat.st_mode):
+                            if target_id in active_ids or not target_rel_parts:
+                                raise click.ClickException(
+                                    f"Symbolic link cycle detected at '{entry_display}'."
+                                )
+                            if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+                                os.close(
+                                    _open_rel_dir_fd(
+                                        root_dir_fd, target_rel_parts, local_path
+                                    )
+                                )
+                            dirs_to_create.append(child_remote)
+                            subdirs.append(
+                                (
+                                    target_rel_parts,
+                                    child_remote,
+                                    active_ids | {target_id},
+                                    entry_display,
+                                )
+                            )
+                        elif stat.S_ISREG(target_stat.st_mode):
+                            files_to_upload.append((target_rel_parts, child_remote))
+                        else:
+                            raise click.ClickException(
+                                f"Unsupported special file at symbolic link '{entry_display}'."
+                            )
+                    elif stat.S_ISDIR(entry_lstat.st_mode):
+                        dir_id = (entry_lstat.st_dev, entry_lstat.st_ino)
+                        if dir_id in active_ids:
+                            raise click.ClickException(
+                                f"Directory cycle detected at '{entry_display}'."
+                            )
+                        child_rel = (*rel_parts, name)
+                        if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+                            os.close(
+                                _open_rel_dir_fd(root_dir_fd, child_rel, local_path)
+                            )
+                        else:
+                            real_dir = resolved_root.joinpath(*child_rel).resolve(
+                                strict=True
+                            )
+                            if not real_dir.is_relative_to(resolved_root):
+                                raise click.ClickException(
+                                    f"Directory '{entry_display}' resolves outside '{local_path}'."
+                                )
+                        dirs_to_create.append(child_remote)
+                        subdirs.append(
+                            (
+                                child_rel,
+                                child_remote,
+                                active_ids | {dir_id},
+                                entry_display,
+                            )
+                        )
+                    elif stat.S_ISREG(entry_lstat.st_mode):
+                        files_to_upload.append(((*rel_parts, name), child_remote))
+                    else:
+                        raise click.ClickException(
+                            f"Unsupported special file '{entry_display}'; only regular files and directories can be uploaded recursively."
+                        )
+
+                stack.extend(reversed(subdirs))
+            finally:
+                if dir_fd is not None:
+                    os.close(dir_fd)
+
+        _verify_remote_destination_no_symlinks(
+            sandbox,
+            remote_root,
+            set(dirs_to_create),
+            {dst for _, dst in files_to_upload},
+        )
+
+        if dirs_to_create:
+            from opensandbox.models.filesystem import WriteEntry
+
+            sandbox.files.create_directories([WriteEntry(path=d) for d in dirs_to_create])
+
+        for file_rel_parts, dst_remote in files_to_upload:
+            with _open_rel_regular_file(
+                root_dir_fd, resolved_root, file_rel_parts, local_path
+            ) as data:
+                sandbox.files.write_file(dst_remote, data)
+    finally:
+        if root_dir_fd is not None:
+            os.close(root_dir_fd)
+
+
+def _validate_safe_child_name(
+    name: str, remote_entry_path: str, *, allow_env_syntax: bool = False
+) -> None:
+    """Validate that a remote directory entry name is a single safe path segment."""
+    if not name or name in (".", ".."):
+        raise click.ClickException(
+            f"Unsafe remote entry path '{remote_entry_path}': invalid entry name '{name}'."
+        )
+    if "/" in name or "\\" in name or "\x00" in name:
+        raise click.ClickException(
+            f"Unsafe remote entry path '{remote_entry_path}': path separators are not allowed in entry name '{name}'."
+        )
+    if PurePosixPath(name).parts != (name,):
+        raise click.ClickException(
+            f"Unsafe remote entry path '{remote_entry_path}'."
+        )
+    local_part = Path(name)
+    if (
+        local_part.drive
+        or local_part.root
+        or local_part.is_absolute()
+        or local_part.parts != (name,)
+    ):
+        raise click.ClickException(
+            f"Unsafe remote entry path '{remote_entry_path}' for host filesystem."
+        )
+    if not allow_env_syntax:
+        _reject_execd_env_expansion(remote_entry_path, remote_entry_path)
+
+
+def _extract_direct_child_name(
+    parent_remote: str, entry_path: str, *, allow_env_syntax: bool = False
+) -> str:
+    """Extract and validate a direct child segment from ``list_directory(depth=1)``."""
+    if not isinstance(entry_path, str) or not entry_path:
+        raise click.ClickException("Remote directory listing returned an empty path.")
+
+    if _is_windows_remote_path(parent_remote):
+        win_parent = parent_remote.replace("/", "\\")
+        if re.fullmatch(r"[A-Za-z]:\\+", win_parent):
+            win_prefix = win_parent[:2] + "\\"
+        else:
+            win_prefix = win_parent.rstrip("\\") + "\\"
+        fwd_prefix = win_prefix.replace("\\", "/")
+        if entry_path.startswith(win_prefix):
+            prefix = win_prefix
+        elif entry_path.startswith(fwd_prefix):
+            prefix = fwd_prefix
+        else:
+            raise click.ClickException(
+                f"Unsafe remote entry path '{entry_path}' outside '{parent_remote}'."
+            )
+    else:
+        stripped = parent_remote.rstrip("/")
+        norm_parent = "/" if not stripped and parent_remote.startswith("/") else stripped
+        prefix = "/" if norm_parent == "/" else f"{norm_parent}/"
+        if not entry_path.startswith(prefix):
+            raise click.ClickException(
+                f"Unsafe remote entry path '{entry_path}' outside '{parent_remote}'."
+            )
+
+    child_name = entry_path[len(prefix) :]
+    _validate_safe_child_name(
+        child_name, entry_path, allow_env_syntax=allow_env_syntax
+    )
+    return child_name
+
+
+def _resolve_confined_destination(
+    dest_root: Path, rel_parts: tuple[str, ...], local_root_display: str
+) -> Path:
+    """Resolve ``dest_root / rel_parts`` rejecting any symlink traversal or escape."""
+    cur = dest_root
+    for part in rel_parts:
+        _validate_safe_child_name(part, "/".join(rel_parts), allow_env_syntax=True)
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            raise click.ClickException(
+                f"Refusing to traverse or overwrite symbolic link '{cur}' inside '{local_root_display}'."
+            )
+
+    resolved = cur.resolve(strict=False)
+    if resolved == dest_root or not resolved.is_relative_to(dest_root):
+        raise click.ClickException(
+            f"Refusing to write '{cur}' outside destination '{local_root_display}'."
+        )
+    return cur
+
+
+def _ensure_confined_subdir_fd(
+    root_dir_fd: int, rel_parts: tuple[str, ...], local_root_display: str
+) -> None:
+    """Create leaf directory ``rel_parts`` inside ``root_dir_fd`` without symlink races."""
+    parent_fd = _open_rel_dir_fd(root_dir_fd, rel_parts[:-1], local_root_display)
+    leaf = rel_parts[-1]
+    try:
+        try:
+            st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            os.mkdir(leaf, 0o777, dir_fd=parent_fd)
+            st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+
+        if stat.S_ISLNK(st.st_mode):
+            raise click.ClickException(
+                f"Refusing to traverse or overwrite symbolic link '{'/'.join(rel_parts)}' inside '{local_root_display}'."
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise click.ClickException(
+                f"Cannot create directory '{'/'.join(rel_parts)}' inside '{local_root_display}': path exists and is not a directory."
+            )
+    except OSError as exc:
+        raise click.ClickException(
+            f"Cannot create directory '{'/'.join(rel_parts)}' inside '{local_root_display}': {exc}"
+        ) from exc
+    finally:
+        os.close(parent_fd)
+
+
+def _stage_and_replace_file_fd(
+    sandbox: Any,
+    remote_entry_path: str,
+    root_dir_fd: int,
+    rel_parts: tuple[str, ...],
+    local_root_display: str,
+) -> None:
+    """Stage and atomically replace a regular file using a pinned ``dir_fd``."""
+    parent_fd = _open_rel_dir_fd(root_dir_fd, rel_parts[:-1], local_root_display)
+    leaf = rel_parts[-1]
+    stage_name: str | None = None
+    try:
+        existing_mode: int | None = None
+        try:
+            file_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            file_st = None
+
+        if file_st is not None:
+            if stat.S_ISLNK(file_st.st_mode):
+                raise click.ClickException(
+                    f"Refusing to overwrite symbolic link '{'/'.join(rel_parts)}' inside '{local_root_display}'."
+                )
+            if stat.S_ISDIR(file_st.st_mode):
+                raise click.ClickException(
+                    f"Cannot overwrite directory '{'/'.join(rel_parts)}' with file '{remote_entry_path}'."
+                )
+            if not stat.S_ISREG(file_st.st_mode):
+                raise click.ClickException(
+                    f"Refusing to overwrite special file '{'/'.join(rel_parts)}' inside '{local_root_display}'."
+                )
+            existing_mode = file_st.st_mode
+            check_fd = os.open(
+                leaf,
+                os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            os.close(check_fd)
+
+        stage_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        for _ in range(8):
+            candidate_name = f".osb-download-{secrets.token_hex(8)}.tmp"
+            try:
+                stage_fd = os.open(candidate_name, stage_flags, 0o600, dir_fd=parent_fd)
+                stage_name = candidate_name
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise click.ClickException(
+                f"Failed to allocate staging file in '{local_root_display}'."
+            )
+
+        try:
+            if existing_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(stage_fd, existing_mode & 0o777)
+            elif hasattr(os, "fchmod"):
+                # Respect current process umask for newly created regular files.
+                umask = os.umask(0o077)
+                os.umask(umask)
+                os.fchmod(stage_fd, 0o666 & ~umask)
+            out_file = os.fdopen(stage_fd, "wb")
+        except BaseException:
+            os.close(stage_fd)
+            raise
+
+        with out_file as out:
+            _stream_remote_file(sandbox, remote_entry_path, out)
+
+        try:
+            pre_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pre_st = None
+        if pre_st is not None and (
+            stat.S_ISLNK(pre_st.st_mode) or stat.S_ISDIR(pre_st.st_mode)
+        ):
+            raise click.ClickException(
+                f"Unsafe local target '{'/'.join(rel_parts)}' detected before replace."
+            )
+
+        os.rename(stage_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        stage_name = None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise click.ClickException(
+                f"Refusing to traverse or overwrite symbolic link '{'/'.join(rel_parts)}' inside '{local_root_display}'."
+            ) from exc
+        raise
+    finally:
+        if stage_name is not None:
+            try:
+                os.unlink(stage_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def _download_single_file(sandbox: Any, remote_path: str, local_path: str) -> bool:
+    """Download a single file atomically. Returns True if success message should be shown."""
+    from opensandbox.exceptions import SandboxException
+
+    destination = Path(local_path)
+    try:
+        destination_stat = destination.stat()
+    except FileNotFoundError:
+        destination_stat = None
+    destination_mode = destination_stat.st_mode if destination_stat is not None else None
+
+    if destination_mode is not None and stat.S_ISDIR(destination_mode):
+        raise click.ClickException(
+            f"Local destination '{local_path}' is a directory. Specify a file path or pass -r / --recursive to download directories."
+        )
+
+    try:
+        destination_is_stdout = destination_stat is not None and os.path.samestat(
+            destination_stat, os.fstat(sys.stdout.fileno())
+        )
+        if not destination_is_stdout and destination_stat is not None:
+            # macOS reports different stat/fstat identities for /dev/fd entries.
+            destination_is_stdout = destination.samefile(f"/dev/fd/{sys.stdout.fileno()}")
+    except (OSError, ValueError):
+        destination_is_stdout = False
+
+    try:
+        if destination_is_stdout or (
+            destination_mode is not None and not stat.S_ISREG(destination_mode)
+        ):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            # Special files stream directly and are never replaced; dup stdout
+            # to preserve its offset/append mode.
+            stream = (
+                os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+                if destination_is_stdout
+                else destination.open("wb")
+            )
+            with stream as out:
+                _stream_remote_file(sandbox, remote_path, out)
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination = destination.resolve()
+            if destination_mode is not None:
+                # Check write permission without truncating the existing file.
+                os.close(os.open(destination, os.O_WRONLY))
+
+            with TemporaryDirectory(prefix=".osb-download-", dir=destination.parent) as temp_dir:
+                staged = Path(temp_dir) / "download"
+                with staged.open("wb") as out:
+                    _stream_remote_file(sandbox, remote_path, out)
+                if destination_mode is not None:
+                    staged.chmod(destination_mode & 0o777)
+                staged.replace(destination)
+    except SandboxException as exc:
+        if _is_remote_directory_error(exc):
+            raise click.ClickException(
+                f"Remote path '{remote_path}' is a directory. Pass -r / --recursive to download directories."
+            ) from exc
+        raise
+
+    return not destination_is_stdout
+
+
+def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool:
+    """Recursively download a remote directory into ``local_path`` safely."""
+    if not remote_path.strip():
+        raise click.ClickException("Remote path cannot be empty.")
+
+    dest_input = Path(local_path)
+    try:
+        dest_lstat = os.lstat(dest_input)
+    except FileNotFoundError:
+        dest_lstat = None
+
+    if dest_lstat is not None and stat.S_ISLNK(dest_lstat.st_mode):
+        raise click.ClickException(
+            f"Local destination '{local_path}' is a symbolic link; refusing recursive download."
+        )
+
+    from opensandbox.exceptions import SandboxException
+    from opensandbox.models.filesystem import DirectoryListEntry, EntryInfo
+
+    info_map = sandbox.files.get_file_info([remote_path])
+    root_info: EntryInfo | None = None
+    if isinstance(info_map, dict):
+        candidate = info_map.get(remote_path)
+        if candidate is None and len(info_map) == 1:
+            candidate = next(iter(info_map.values()))
+        if isinstance(candidate, EntryInfo):
+            root_info = candidate
+
+    if root_info is not None:
+        if root_info.entry_type == "file":
+            return _download_single_file(sandbox, remote_path, local_path)
+        if root_info.entry_type is not None and root_info.entry_type != "directory":
+            raise click.ClickException(
+                f"Remote path '{remote_path}' is a {root_info.entry_type}; refusing recursive download."
+            )
+        remote_root = root_info.path or remote_path
+        if root_info.path:
+            _reject_execd_env_expansion(root_info.path, remote_path)
+    else:
+        remote_root = remote_path
+
+    try:
+        root_entries = sandbox.files.list_directory(
+            DirectoryListEntry(path=remote_root, depth=1)
+        )
+    except SandboxException as exc:
+        if "not a directory" in str(exc).lower():
+            return _download_single_file(sandbox, remote_path, local_path)
+        raise
+
+    if dest_lstat is not None and not stat.S_ISDIR(dest_lstat.st_mode):
+        raise click.ClickException(
+            f"Local destination '{local_path}' exists and is not a directory."
+        )
+
+    if dest_lstat is None:
+        dest_input.parent.mkdir(parents=True, exist_ok=True)
+        os.mkdir(dest_input)
+
+    root_dir_fd: int | None = None
+    if _SUPPORTS_DIR_FD:
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            root_dir_fd = os.open(dest_input, dir_flags)
+            if not stat.S_ISDIR(os.fstat(root_dir_fd).st_mode):
+                os.close(root_dir_fd)
+                raise click.ClickException(
+                    f"Local destination '{local_path}' is not a safe directory."
+                )
+        except OSError as exc:
+            if root_dir_fd is not None:
+                os.close(root_dir_fd)
+            raise click.ClickException(
+                f"Local destination '{local_path}' is not a safe directory: {exc}"
+            ) from exc
+    else:
+        verified_root_lstat = os.lstat(dest_input)
+        if stat.S_ISLNK(verified_root_lstat.st_mode) or not stat.S_ISDIR(
+            verified_root_lstat.st_mode
+        ):
+            raise click.ClickException(
+                f"Local destination '{local_path}' is not a safe directory."
+            )
+
+    dest_root = dest_input.resolve(strict=True)
+
+    try:
+        visited_remote_dirs: set[str] = {remote_root}
+        stack: list[tuple[str, tuple[str, ...], list[EntryInfo] | None]] = [
+            (remote_root, (), root_entries)
+        ]
+
+        while stack:
+            curr_remote, rel_parts, preloaded = stack.pop()
+            entries = (
+                preloaded
+                if preloaded is not None
+                else sandbox.files.list_directory(
+                    DirectoryListEntry(path=curr_remote, depth=1)
+                )
+            )
+            sorted_entries = sorted(entries, key=lambda e: e.path)
+            subdirs_to_push: list[
+                tuple[str, tuple[str, ...], list[EntryInfo] | None]
+            ] = []
+
+            for entry in sorted_entries:
+                child_name = _extract_direct_child_name(curr_remote, entry.path)
+                child_rel = (*rel_parts, child_name)
+                etype = entry.entry_type
+
+                if etype == "directory":
+                    if entry.path in visited_remote_dirs:
+                        raise click.ClickException(
+                            f"Remote directory cycle detected at '{entry.path}'."
+                        )
+                    visited_remote_dirs.add(entry.path)
+                    if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+                        _ensure_confined_subdir_fd(root_dir_fd, child_rel, local_path)
+                    else:
+                        target_local = _resolve_confined_destination(
+                            dest_root, child_rel, local_path
+                        )
+                        try:
+                            sub_st = os.lstat(target_local)
+                        except FileNotFoundError:
+                            os.mkdir(target_local)
+                        else:
+                            if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(
+                                sub_st.st_mode
+                            ):
+                                raise click.ClickException(
+                                    f"Cannot create directory '{target_local}': path exists and is not a directory."
+                                )
+                    subdirs_to_push.append((entry.path, child_rel, None))
+                elif etype in ("file", None):
+                    if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+                        _stage_and_replace_file_fd(
+                            sandbox, entry.path, root_dir_fd, child_rel, local_path
+                        )
+                    else:
+                        target_local = _resolve_confined_destination(
+                            dest_root, child_rel, local_path
+                        )
+                        existing_mode: int | None = None
+                        try:
+                            file_st = os.lstat(target_local)
+                        except FileNotFoundError:
+                            file_st = None
+                        if file_st is not None:
+                            if stat.S_ISLNK(file_st.st_mode):
+                                raise click.ClickException(
+                                    f"Refusing to overwrite symbolic link '{target_local}'."
+                                )
+                            if stat.S_ISDIR(file_st.st_mode):
+                                raise click.ClickException(
+                                    f"Cannot overwrite directory '{target_local}' with file '{entry.path}'."
+                                )
+                            if not stat.S_ISREG(file_st.st_mode):
+                                raise click.ClickException(
+                                    f"Refusing to overwrite special file '{target_local}'."
+                                )
+                            existing_mode = file_st.st_mode
+                            os.close(
+                                os.open(
+                                    target_local,
+                                    os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                                )
+                            )
+                        with TemporaryDirectory(
+                            prefix=".osb-download-", dir=target_local.parent
+                        ) as temp_dir:
+                            staged = Path(temp_dir) / "download"
+                            with staged.open("wb") as out:
+                                _stream_remote_file(sandbox, entry.path, out)
+                            if existing_mode is not None:
+                                staged.chmod(existing_mode & 0o777)
+                            staged.replace(target_local)
+                else:
+                    click.echo(
+                        f"Warning: skipping {etype} entry '{entry.path}'.", err=True
+                    )
+
+            stack.extend(reversed(subdirs_to_push))
+    finally:
+        if root_dir_fd is not None:
+            os.close(root_dir_fd)
+
+    return True
 
 
 @click.group("file", invoke_without_command=True)
@@ -66,6 +1070,56 @@ def file_cat(
     try:
         content = sandbox.files.read_file(path, encoding=encoding)
         click.echo(content, nl=False)
+    finally:
+        sandbox.close()
+
+
+@file_group.command("ls")
+@click.argument("sandbox_id")
+@click.argument("path", default=".")
+@click.option(
+    "--depth",
+    "-d",
+    type=click.IntRange(min=0),
+    default=None,
+    help="Maximum child directory depth to list.",
+)
+@output_option("table", "json", "yaml")
+@click.pass_obj
+@handle_errors
+def file_ls(
+    obj: ClientContext,
+    sandbox_id: str,
+    path: str,
+    depth: int | None,
+    output_format: str | None,
+) -> None:
+    """List directory contents in the sandbox."""
+    prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
+    if not path.strip():
+        raise click.BadParameter("Path cannot be empty.", param_hint="'path'")
+    from opensandbox.models.filesystem import DirectoryListEntry
+
+    sandbox = obj.connect_sandbox(sandbox_id)
+    try:
+        entries = sandbox.files.list_directory(DirectoryListEntry(path=path, depth=depth))
+        if not entries:
+            if obj.output.fmt in ("json", "yaml"):
+                obj.output.print_models([], columns=[])
+            else:
+                obj.output.info("Directory is empty.")
+            return
+        if obj.output.fmt in ("json", "yaml"):
+            obj.output.print_models(
+                entries,
+                columns=["path", "entry_type", "size", "mode", "owner", "modified_at"],
+            )
+        else:
+            obj.output.print_models(
+                entries,
+                columns=["path", "entry_type", "size", "mode", "owner"],
+                title="Directory Listing",
+            )
     finally:
         sandbox.close()
 
@@ -119,6 +1173,13 @@ def file_write(
 @click.argument("sandbox_id")
 @click.argument("local_path", type=click.Path(exists=True))
 @click.argument("remote_path")
+@click.option(
+    "-r",
+    "--recursive",
+    is_flag=True,
+    default=False,
+    help="Upload directories recursively.",
+)
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
@@ -127,14 +1188,28 @@ def file_upload(
     sandbox_id: str,
     local_path: str,
     remote_path: str,
+    recursive: bool,
     output_format: str | None,
 ) -> None:
-    """Upload a local file to the sandbox."""
+    """Upload a local file or directory to the sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
+    source = Path(local_path)
+    if not recursive and source.is_dir():
+        if source.is_symlink():
+            raise click.ClickException(
+                f"Local path '{local_path}' is a symbolic link to a directory; pass the target directory path with -r / --recursive."
+            )
+        raise click.ClickException(
+            f"Local path '{local_path}' is a directory. Pass -r / --recursive to upload directories."
+        )
+
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        with Path(local_path).open("rb") as data:
-            sandbox.files.write_file(remote_path, data)
+        if recursive:
+            _upload_recursive(sandbox, source, local_path, remote_path)
+        else:
+            with source.open("rb") as data:
+                sandbox.files.write_file(remote_path, data)
         obj.output.success(f"Uploaded: {local_path} → {remote_path}")
     finally:
         sandbox.close()
@@ -144,6 +1219,13 @@ def file_upload(
 @click.argument("sandbox_id")
 @click.argument("remote_path")
 @click.argument("local_path", type=click.Path(readable=False))
+@click.option(
+    "-r",
+    "--recursive",
+    is_flag=True,
+    default=False,
+    help="Download directories recursively.",
+)
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
@@ -152,56 +1234,18 @@ def file_download(
     sandbox_id: str,
     remote_path: str,
     local_path: str,
+    recursive: bool,
     output_format: str | None,
 ) -> None:
-    """Download a file to the host; regular files are replaced only on success."""
+    """Download a file or directory to the host; regular files are replaced only on success."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        destination = Path(local_path)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            destination_stat = destination.stat()
-        except FileNotFoundError:
-            destination_stat = None
-        destination_mode = destination_stat.st_mode if destination_stat is not None else None
-        try:
-            destination_is_stdout = destination_stat is not None and os.path.samestat(
-                destination_stat, os.fstat(sys.stdout.fileno())
-            )
-            if not destination_is_stdout and destination_stat is not None:
-                # macOS reports different stat/fstat identities for /dev/fd entries.
-                destination_is_stdout = destination.samefile(f"/dev/fd/{sys.stdout.fileno()}")
-        except (OSError, ValueError):
-            destination_is_stdout = False
-        if destination_is_stdout or (
-            destination_mode is not None and not stat.S_ISREG(destination_mode)
-        ):
-            # Special files stream directly and are never replaced; dup stdout
-            # to preserve its offset/append mode.
-            stream = (
-                os.fdopen(os.dup(sys.stdout.fileno()), "wb")
-                if destination_is_stdout
-                else destination.open("wb")
-            )
-            with stream as out:
-                for chunk in sandbox.files.read_bytes_stream(remote_path):
-                    out.write(chunk)
+        if recursive:
+            emit_success = _download_recursive(sandbox, remote_path, local_path)
         else:
-            destination = destination.resolve()
-            if destination_mode is not None:
-                # Check write permission without truncating the existing file.
-                os.close(os.open(destination, os.O_WRONLY))
-
-            with TemporaryDirectory(prefix=".osb-download-", dir=destination.parent) as temp_dir:
-                staged = Path(temp_dir) / "download"
-                with staged.open("wb") as out:
-                    for chunk in sandbox.files.read_bytes_stream(remote_path):
-                        out.write(chunk)
-                if destination_mode is not None:
-                    staged.chmod(destination_mode & 0o777)
-                staged.replace(destination)
-        if not destination_is_stdout:
+            emit_success = _download_single_file(sandbox, remote_path, local_path)
+        if emit_success:
             obj.output.success(f"Downloaded: {remote_path} → {local_path}")
     finally:
         sandbox.close()
