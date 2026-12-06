@@ -106,7 +106,8 @@ jobs:
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder
           bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \
-            TestResolvedIPRenewalExtendsKernelExpiry
+            TestResolvedIPRenewalExtendsKernelExpiry \
+            TestSubjectQuarantineKernelPrivateNS
           bash scripts/ci-nft-go-test.sh ./pkg/iptables \
             TestGatewayDNSRedirectKernelPrivateNS
           bash scripts/ci-nft-go-test.sh . \
