@@ -263,4 +263,78 @@ class LifecycleMetricsReporterTest {
             success = false,
         )
     }
+
+    @Test
+    fun `default client strips protected headers on cross-origin redirect`() {
+        MockWebServer().use { target ->
+            target.enqueue(MockResponse().setBody("ok"))
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .setHeader("Location", target.url("/final")),
+            )
+            val config =
+                ConnectionConfig.builder()
+                    .domain(server.hostName + ":" + server.port)
+                    .protocol("http")
+                    .apiKey("tenant-key")
+                    .headers(
+                        mapOf(
+                            "OpenSandbox-Secure-Access" to "secure-token",
+                            "X-Custom" to "keep-me",
+                        ),
+                    )
+                    .requestTimeout(Duration.ofSeconds(5))
+                    .build()
+
+            LifecycleMetricsReporter.reportSandboxCreate(
+                connectionConfig = config,
+                sandboxId = "sbx",
+                image = "python:3.12",
+                createDurationMs = 1L,
+                success = true,
+            )
+
+            val first = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(first)
+            assertEquals("tenant-key", first!!.getHeader("OPEN-SANDBOX-API-KEY"))
+            assertEquals("secure-token", first.getHeader("OpenSandbox-Secure-Access"))
+            assertEquals("keep-me", first.getHeader("X-Custom"))
+
+            val redirected = target.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(redirected)
+            assertNull(redirected!!.getHeader("OPEN-SANDBOX-API-KEY"))
+            assertNull(redirected.getHeader("OpenSandbox-Secure-Access"))
+            assertEquals("keep-me", redirected.getHeader("X-Custom"))
+        }
+    }
+
+    @Test
+    fun `default client keeps protected headers on same-origin redirect`() {
+        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/final"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        val config =
+            ConnectionConfig.builder()
+                .domain(server.hostName + ":" + server.port)
+                .protocol("http")
+                .apiKey("tenant-key")
+                .headers(mapOf("OpenSandbox-Secure-Access" to "secure-token"))
+                .requestTimeout(Duration.ofSeconds(5))
+                .build()
+
+        LifecycleMetricsReporter.reportSandboxCreate(
+            connectionConfig = config,
+            sandboxId = "sbx",
+            image = "python:3.12",
+            createDurationMs = 1L,
+            success = true,
+        )
+
+        repeat(2) {
+            val recorded = server.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(recorded)
+            assertEquals("tenant-key", recorded!!.getHeader("OPEN-SANDBOX-API-KEY"))
+            assertEquals("secure-token", recorded.getHeader("OpenSandbox-Secure-Access"))
+        }
+    }
 }
