@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.internal
 
+import com.alibaba.opensandbox.sandbox.ProtectedHeadersRedirectInterceptor
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -205,6 +206,7 @@ internal object LifecycleMetricsReporter {
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
             .build()
     }
 }
