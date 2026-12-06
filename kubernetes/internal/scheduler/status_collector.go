@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -26,10 +28,17 @@ import (
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
 )
 
+const defaultMaxConcurrentCollects = 32
+
 type taskClientCreator func(ip string) taskClient
 
 func newTaskStatusCollector(creator taskClientCreator, logger logr.Logger) taskStatusCollector {
-	return &defaultTaskStatusCollector{creator: creator, logger: logger}
+	return &defaultTaskStatusCollector{
+		creator:        creator,
+		logger:         logger,
+		maxConcurrency: defaultMaxConcurrentCollects,
+		timeout:        defaultTimeout,
+	}
 }
 
 type taskStatusCollector interface {
@@ -38,51 +47,103 @@ type taskStatusCollector interface {
 
 // TODO maybe cache
 type defaultTaskStatusCollector struct {
-	creator taskClientCreator
-	logger  logr.Logger
+	creator        taskClientCreator
+	logger         logr.Logger
+	maxConcurrency int
+	timeout        time.Duration
 }
 
 func (s *defaultTaskStatusCollector) Collect(ctx context.Context, ipList []string) (map[string]*api.Task, error) {
-	semaphore := make(chan struct{}, len(ipList))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	ret := make(map[string]*api.Task, len(ipList))
-	var errs []error
-	for idx := range ipList {
-		ip := ipList[idx]
-		semaphore <- struct{}{}
-		wg.Add(1)
-		go func(ip string) {
-			defer func() {
-				<-semaphore
-				wg.Done()
-			}()
-			ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
-			defer cancel()
-			client := s.creator(ip)
-			task, err := client.Get(ctx)
-			if err != nil {
-				s.logger.Error(err, "failed to GetTask", "ip", ip)
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("get task status for pod IP %s: %w", ip, err))
-				mu.Unlock()
-			} else if task != nil {
+	if len(ipList) == 0 {
+		return make(map[string]*api.Task), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return make(map[string]*api.Task), err
+	}
+
+	uniqueIPs := make([]string, 0, len(ipList))
+	seen := make(map[string]struct{}, len(ipList))
+	for _, ip := range ipList {
+		if _, exists := seen[ip]; exists {
+			continue
+		}
+		seen[ip] = struct{}{}
+		uniqueIPs = append(uniqueIPs, ip)
+	}
+
+	workers := s.maxConcurrency
+	if workers <= 0 {
+		workers = defaultMaxConcurrentCollects
+	}
+	if workers > len(uniqueIPs) {
+		workers = len(uniqueIPs)
+	}
+
+	collectCtx := ctx
+	var cancel context.CancelFunc
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	if timeout > 0 {
+		collectCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	ret := make(map[string]*api.Task, len(uniqueIPs))
+	var (
+		mu      sync.Mutex
+		errs    []error
+		nextIdx atomic.Int64
+		wg      sync.WaitGroup
+	)
+
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if collectCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(uniqueIPs) {
+					return
+				}
+				if collectCtx.Err() != nil {
+					return
+				}
+				ip := uniqueIPs[idx]
+				task, err := s.collectOne(collectCtx, ip)
+				if err != nil {
+					s.logger.Error(err, "failed to GetTask", "ip", ip)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("get task status for pod IP %s: %w", ip, err))
+					mu.Unlock()
+					continue
+				}
+				// Keep an explicit nil entry when task == nil so callers can
+				// distinguish a confirmed empty task list from a failed or canceled query.
 				mu.Lock()
 				ret[ip] = task
 				mu.Unlock()
-			} else {
-				// Keep an explicit nil entry so callers can distinguish a
-				// confirmed empty task list from a failed query.
-				mu.Lock()
-				ret[ip] = nil
-				mu.Unlock()
 			}
-		}(ip)
+		}()
 	}
 	wg.Wait()
+
+	if err := collectCtx.Err(); err != nil && len(ret)+len(errs) < len(uniqueIPs) {
+		errs = append(errs, err)
+	}
+
 	verboseLog := s.logger.V(3)
 	if verboseLog.Enabled() {
 		verboseLog.Info("Collect task status", "result", utils.DumpJSON(ret))
 	}
 	return ret, errors.Join(errs...)
+}
+
+func (s *defaultTaskStatusCollector) collectOne(ctx context.Context, ip string) (*api.Task, error) {
+	client := s.creator(ip)
+	return client.Get(ctx)
 }
