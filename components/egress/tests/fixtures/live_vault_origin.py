@@ -39,6 +39,9 @@ from cryptography.x509.oid import NameOID
 
 LOG_PATH = Path("/tmp/origin-log.jsonl")
 CA_PATH = Path("/run/live-origin/ca.pem")
+TEARDOWN_READY_PATH = Path("/run/live-origin/teardown-inflight.ready")
+TEARDOWN_RELEASE_PATH = Path("/run/live-origin/teardown-inflight.release")
+TEARDOWN_TIMEOUT_PATH = Path("/run/live-origin/teardown-inflight.timeout")
 
 
 def generate_certificate(sans: list[str]) -> None:
@@ -95,6 +98,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve(self) -> None:
         record(self)
+        # Teardown regression: hold one already-credentialed upstream request
+        # until the controller has observed teardown. A fixed sleep can expire
+        # before teardown starts on a slow CI runner.
+        if self.path == "/v1/teardown-inflight":
+            TEARDOWN_READY_PATH.write_text("ready")
+            deadline = time.monotonic() + 90
+            while not TEARDOWN_RELEASE_PATH.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not TEARDOWN_RELEASE_PATH.exists():
+                TEARDOWN_TIMEOUT_PATH.write_text("timeout")
+                self.send_error(504, "teardown test release timed out")
+                return
         if self.headers.get("Upgrade") == "live-vault-test":
             self.close_connection = True
             # A 101 proves admission carried the expected fixture credential;
