@@ -30,6 +30,9 @@
 #     here. Native nft DNS fallback uses those tables when iptables-nft
 #     cannot append OUTPUT rules; after a crash they would otherwise keep
 #     redirecting DNS to a dead proxy.
+#   * The `inet opensandbox_mesh` nft table (mesh-compat relocated redirects)
+#     IS removed here for the same reason: after a crash it keeps redirecting
+#     DNS and 80/443 at dead listeners.
 #   * The `inet opensandbox` nft table is NOT touched here. The egress
 #     nftables manager already prepends `delete table inet opensandbox` to
 #     its ruleset script, so ApplyStatic is idempotent.
@@ -78,6 +81,12 @@ remove_stale_dns_redirect_nft() {
   for family in inet ip ip6; do
     printf 'delete table %s opensandbox_dns_redirect\n' "$family" | nft -f - 2>/dev/null || true
     printf 'delete table %s opensandbox_mitm_redirect\n' "$family" | nft -f - 2>/dev/null || true
+    # Mesh-compat relocates ALL redirects into the early-priority
+    # `opensandbox_mesh` table (installed as family inet only; the other
+    # families are swept for symmetry). After an unclean worker exit it would
+    # otherwise keep redirecting DNS and 80/443 at dead listeners across the
+    # whole restart window.
+    printf 'delete table %s opensandbox_mesh\n' "$family" | nft -f - 2>/dev/null || true
   done
   log "stale native DNS redirect nft tables removed (best-effort)"
 }

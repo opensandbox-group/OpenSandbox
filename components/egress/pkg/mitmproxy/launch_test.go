@@ -164,7 +164,7 @@ func TestBuildMitmdumpArgsMeshCompatDoHBlockScript(t *testing.T) {
 			scripts = append(scripts, args[i+1])
 		}
 	}
-	require.Equal(t, []string{systemScriptPath, dohBlockScriptPath, "/scripts/auth.py"}, scripts)
+	require.Equal(t, []string{systemScriptPath, policyVerdictScriptPath, dohBlockScriptPath, "/scripts/auth.py"}, scripts)
 }
 
 func TestBuildMitmdumpArgsNoDoHBlockScriptWithoutBothSwitches(t *testing.T) {
@@ -175,6 +175,34 @@ func TestBuildMitmdumpArgsNoDoHBlockScriptWithoutBothSwitches(t *testing.T) {
 	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "")
 	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
 	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), dohBlockScriptPath)
+}
+
+func TestBuildMitmdumpArgsMeshCompatPolicyVerdictScript(t *testing.T) {
+	// Under mesh compat the mesh rewrites mitm upstream dials before the nft
+	// filter chain runs, and the unconditional mesh accept precedes the policy
+	// deny/default-deny rules — the policy verdict addon re-enforces the
+	// egress policy at the dial, so it must load right after the system addon
+	// whenever mesh compat is on (no other switch required).
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	args := buildMitmdumpArgs(Config{
+		ListenPort:  18081,
+		ScriptPaths: []string{"/scripts/auth.py"},
+	})
+	scripts := []string{}
+	for i, a := range args {
+		if a == "-s" {
+			scripts = append(scripts, args[i+1])
+		}
+	}
+	require.Equal(t, []string{systemScriptPath, policyVerdictScriptPath, "/scripts/auth.py"}, scripts)
+}
+
+func TestBuildMitmdumpArgsNoPolicyVerdictScriptWithoutMeshCompat(t *testing.T) {
+	// Without mesh compat the nft egress chain sees the original destination
+	// of every mitm upstream dial and enforces the policy itself.
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), policyVerdictScriptPath)
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), policyVerdictScriptPath)
 }
 
 func TestLaunchRejectsInvalidUpstreamProxy(t *testing.T) {

@@ -92,6 +92,18 @@ const systemScriptPath = "/var/egress/mitmscripts/system.py"
 // in-process at the mitm upstream dial instead.
 const dohBlockScriptPath = "/var/egress/mitmscripts/doh_block.py"
 
+// policyVerdictScriptPath: bundled mesh-compat egress policy verdict addon
+// (same COPY). Loaded whenever mesh compat is enabled: the mesh's outbound
+// REDIRECT rewrites mitmproxy's upstream dials to 127.0.0.1:<mesh outbound
+// port> before the egress nft filter chain runs, and the filter's
+// unconditional mesh accept passes that rewritten tuple ahead of the policy
+// deny/default-deny rules — so a workload dial to a policy-denied destination
+// on an intercepted port would otherwise complete through the MITM leg. The
+// mitm upstream dial still knows the original destination, so the addon
+// enforces the sandbox egress policy there (seeded from
+// OPENSANDBOX_EGRESS_RULES, refreshed via GET /policy).
+const policyVerdictScriptPath = "/var/egress/mitmscripts/policy_verdict.py"
+
 // Config carries only per-launch dynamic values, applied via `--set`. Static
 // options (mode, listen_host, connection_strategy, stream_large_bodies,
 // ignore_hosts, ssl_verify_upstream_trusted_confdir) are auto-loaded by
@@ -395,8 +407,11 @@ func buildMitmdumpArgs(cfg Config) []string {
 	}
 
 	args = append(args, "-s", systemScriptPath)
-	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) && constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
-		args = append(args, "-s", dohBlockScriptPath)
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		args = append(args, "-s", policyVerdictScriptPath)
+		if constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
+			args = append(args, "-s", dohBlockScriptPath)
+		}
 	}
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" {
 		args = append(args, "-s", upstreamProxyScriptPath)
