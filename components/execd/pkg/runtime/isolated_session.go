@@ -372,39 +372,79 @@ func (s *isolatedSession) start() error {
 
 // probeShell proves the released workload reached a shell that executes
 // commands. A workload that failed to exec or died during startup closes the
-// session output before echoing the marker; bwrap's stderr, merged into that
+// session output before answering the probe; bwrap's stderr, merged into that
 // output, is returned as evidence.
 func (s *isolatedSession) probeShell() error {
-	marker := fmt.Sprintf("%s_%s", isolatedRunEndMarkerPrefix, uuid.New().String())
-	ctx, cancel := context.WithTimeout(context.Background(), isolatedSessionStartupTimeout)
+	return s.probeShellWithTimeout(isolatedSessionStartupTimeout)
+}
+
+func (s *isolatedSession) probeShellWithTimeout(timeout time.Duration) error {
+	probePrefix := isolatedRunEndMarkerPrefix + "_PROBE_"
+	probeSuffix := uuid.New().String()
+	expected := probePrefix + probeSuffix
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	// scanUntilMarker only returns once stdout closes or the marker arrives,
-	// so a shell that never answers must be killed to end the probe.
+
+	// scanOutputLines only returns once stdout closes or the expected line
+	// arrives, so a shell that never answers must be killed to end the probe.
+	killDone := make(chan struct{})
 	stopKill := context.AfterFunc(ctx, func() {
+		defer close(killDone)
 		_ = s.signalProcessGroupIfRunning(syscall.SIGKILL)
 	})
-	defer stopKill()
 
 	written := make(chan error, 1)
 	go func() {
-		_, err := io.WriteString(s.stdin, "echo "+marker+" 0\n")
+		// Split the token across two arguments so echoing or reporting the
+		// command text cannot match the exact line produced by executing it.
+		_, err := io.WriteString(s.stdin, "printf '%s%s\\n' "+probePrefix+" "+probeSuffix+"\n")
 		if err != nil {
 			cancel()
 		}
 		written <- err
 	}()
-	var output strings.Builder
-	_, scanErr := scanUntilMarker(ctx, s.stdout, marker, func(text string) {
-		if output.Len() < startupStderrTailBytes {
-			output.WriteString(text)
+
+	var output []byte
+	matched := false
+	inLongLine := false
+	scanErr := scanOutputLines(s.stdout, func(text string, complete bool) bool {
+		if !inLongLine && complete && text == expected {
+			matched = true
+			return false
 		}
+		output = appendBoundedTail(output, []byte(text), startupStderrTailBytes)
+		if complete {
+			output = appendBoundedTail(output, []byte{'\n'}, startupStderrTailBytes)
+		}
+		inLongLine = !complete
+		return true
 	})
+
+	// Stop the timeout killer before cancelling ctx. If the callback has
+	// already started, wait for it to finish and reject startup even if a
+	// late probe reply raced with the deadline.
+	killTriggered := !stopKill()
+	if killTriggered {
+		<-killDone
+	}
 	writeErr := <-written
-	if scanErr == nil {
+
+	if matched && scanErr == nil && writeErr == nil && !killTriggered {
 		return nil
 	}
-	err := fmt.Errorf("isolated session shell did not start: %w", errors.Join(scanErr, writeErr))
-	if tail := strings.TrimSpace(output.String()); tail != "" {
+
+	var probeErr error
+	switch {
+	case killTriggered:
+		probeErr = errors.Join(ctx.Err(), scanErr, writeErr)
+	case scanErr != nil || writeErr != nil:
+		probeErr = errors.Join(scanErr, writeErr)
+	default:
+		probeErr = errors.New("session process exited without answering shell probe")
+	}
+	err := fmt.Errorf("isolated session shell did not start: %w", probeErr)
+	if tail := strings.TrimSpace(string(output)); tail != "" {
 		err = fmt.Errorf("%w: session output (bwrap stderr merged): %s", err, tail)
 	}
 	return err
@@ -819,21 +859,36 @@ func (s *isolatedSession) readStartupStderrTail() string {
 	buf := make([]byte, 512)
 	for {
 		n, err := file.Read(buf)
-		collected = append(collected, buf[:n]...)
-		// Keep only the tail so early output cannot evict the root-cause
-		// lines at the end of the stream. Advance the head cut to a rune
-		// boundary so truncation cannot split a multi-byte character.
-		if excess := len(collected) - startupStderrTailBytes; excess > 0 {
-			for excess < len(collected) && !utf8.RuneStart(collected[excess]) {
-				excess++
-			}
-			collected = collected[excess:]
-		}
+		collected = appendBoundedTail(collected, buf[:n], startupStderrTailBytes)
 		if err != nil {
 			break
 		}
 	}
 	return strings.TrimSpace(string(collected))
+}
+
+// appendBoundedTail appends chunk to dst and retains at most the last limit
+// bytes, advancing the head cut to a UTF-8 rune boundary so truncation never
+// splits a multi-byte character.
+func appendBoundedTail(dst, chunk []byte, limit int) []byte {
+	if limit <= 0 {
+		return dst[:0]
+	}
+	if len(chunk) >= limit {
+		start := len(chunk) - limit
+		for start < len(chunk) && !utf8.RuneStart(chunk[start]) {
+			start++
+		}
+		return append(dst[:0], chunk[start:]...)
+	}
+	dst = append(dst, chunk...)
+	if excess := len(dst) - limit; excess > 0 {
+		for excess < len(dst) && !utf8.RuneStart(dst[excess]) {
+			excess++
+		}
+		dst = dst[excess:]
+	}
+	return dst
 }
 
 func closeCommandExtraFiles(cmd *exec.Cmd) {

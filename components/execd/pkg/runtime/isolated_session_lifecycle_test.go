@@ -17,8 +17,10 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -26,6 +28,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/sessionresource"
@@ -666,6 +669,130 @@ func TestIsolatedSessionRejectsWorkloadThatNeverRunsShell(t *testing.T) {
 	assertHarnessCleaned(t, lifecycle)
 	if isolator.cmd == nil || isolator.cmd.ProcessState == nil {
 		t.Fatal("failed shell probe returned before reaping its workload")
+	}
+}
+
+func TestIsolatedSessionProbeKeepsBoundedOutputTail(t *testing.T) {
+	lifecycle := newLifecycleHarness()
+	isolator := &lifecycleHarnessIsolator{
+		lifecycle: lifecycle,
+		configure: func(cmd *exec.Cmd) {
+			cmd.Args = []string{
+				cmd.Path,
+				"-c",
+				"head -c 1048576 /dev/zero | tr '\\000' A; echo; echo ROOT-CAUSE-LAST-LINE >&2; exit 126",
+			}
+		},
+	}
+	session := newLifecycleRuntimeSession(t, isolator, nil)
+
+	err := session.start()
+	if err == nil {
+		_ = session.stop()
+		t.Fatal("start accepted a workload that exited after large output")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "ROOT-CAUSE-LAST-LINE") {
+		t.Fatalf("start error dropped root-cause tail: %s", msg)
+	}
+	if len(msg) > startupStderrTailBytes+512 {
+		t.Fatalf("start error length = %d, want bounded near %d bytes", len(msg), startupStderrTailBytes)
+	}
+	if !utf8.ValidString(msg) {
+		t.Fatal("start error split a UTF-8 rune boundary")
+	}
+	assertHarnessCleaned(t, lifecycle)
+}
+
+func TestIsolatedSessionProbeRejectsEchoedCommand(t *testing.T) {
+	lifecycle := newLifecycleHarness()
+	isolator := &lifecycleHarnessIsolator{
+		lifecycle: lifecycle,
+		configure: func(cmd *exec.Cmd) {
+			// Echoing the probe command text (or printing a command-not-found
+			// diagnostic containing it) must not satisfy the shell probe.
+			cmd.Args = []string{
+				cmd.Path,
+				"-c",
+				`read -r probe; printf 'sh: %s: command not found\n' "$probe"; exit 127`,
+			}
+		},
+	}
+	session := newLifecycleRuntimeSession(t, isolator, nil)
+
+	err := session.start()
+	if err == nil {
+		_ = session.stop()
+		t.Fatal("start accepted a workload that only echoed the probe command")
+	}
+	if !strings.Contains(err.Error(), "shell did not start") {
+		t.Fatalf("start error = %v, want shell probe failure", err)
+	}
+	assertHarnessCleaned(t, lifecycle)
+}
+
+func TestIsolatedSessionProbeRejectsAfterTimeoutKillStarted(t *testing.T) {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	defer func() {
+		_ = stdinR.Close()
+		_ = stdoutW.Close()
+	}()
+
+	// Read the probe command so the writer goroutine completes, and extract the
+	// expected response so we can reply right as the timeout kill fires.
+	expectedCh := make(chan string, 1)
+	go func() {
+		line, err := bufio.NewReader(stdinR).ReadString('\n')
+		if err != nil {
+			close(expectedCh)
+			return
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 4 {
+			expectedCh <- fields[2] + fields[3]
+			return
+		}
+		close(expectedCh)
+	}()
+
+	origSignal := signalSessionProcessGroup
+	t.Cleanup(func() { signalSessionProcessGroup = origSignal })
+
+	killStarted := make(chan struct{})
+	killFinished := make(chan struct{})
+	signalSessionProcessGroup = func(pid int, sig syscall.Signal) error {
+		close(killStarted)
+		// Deliver a late matching reply while the timeout kill is already in
+		// flight to exercise the exact deadline race.
+		if expected := <-expectedCh; expected != "" {
+			_, _ = io.WriteString(stdoutW, expected+"\n")
+		}
+		time.Sleep(20 * time.Millisecond)
+		close(killFinished)
+		return nil
+	}
+
+	session := &isolatedSession{
+		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
+		stdin:         stdinW,
+		stdout:        stdoutR,
+		processWaited: make(chan struct{}),
+	}
+
+	err := session.probeShellWithTimeout(20 * time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeShellWithTimeout error = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-killStarted:
+	default:
+		t.Fatal("expected timeout kill callback to have run")
+	}
+	select {
+	case <-killFinished:
+	default:
+		t.Fatal("probeShellWithTimeout returned before timeout kill callback finished")
 	}
 }
 
