@@ -416,7 +416,7 @@ The operator-controlled Pod template can add labels, annotations, a ServiceAccou
 
 Any ServiceAccount or admission configuration referenced by the template must exist in every sandbox namespace. Unpause Jobs do not receive the commit Pod template because they do not access the registry.
 
-If the commit Job fails, the controller creates a best-effort `<snapshotName>-unpause` Job on the same node to unpause any source containers that may have been left paused by an abrupt committer exit.
+If the commit Job fails while the source Pod is still running with the same UID, the controller keeps the `SandboxSnapshot` in `Committing` (and the `BatchSandbox` in `Pausing`) while running bounded `<snapshotName>-unpause` recovery on the same node to unpause any source containers or QEMU guests left frozen by an abrupt committer exit. Each recovery Job uses a 60-second `ActiveDeadlineSeconds` (capped by `--commit-job-timeout`), and recovery is bounded to at most 3 Job attempts, 3 consecutive Job creation attempts, and a 5-minute overall recovery window (scaled down when `--commit-job-timeout` is below 60 seconds). Once unpause recovery succeeds—or is skipped because the source Pod has terminated or been replaced—the snapshot transitions to `Failed` (`CommitJobFailed`). If recovery exhausts its retry, creation, or time bound, or cannot build a valid recovery contract, the snapshot settles as `Failed` (`CommitJobFailed`) with the recovery failure appended to the `Failed` condition message (which `BatchSandbox` surfaces in `PauseFailed`) and sets `SourceUnpauseFailed=True` (`UnpauseRecoveryExhausted` or `InvalidUnpauseContract`).
 
 Deleting a `SandboxSnapshot` cleans up Kubernetes commit/unpause Jobs, but does not delete pushed OCI images from the registry. Repeated pause cycles create tags such as `snap-gen<N>`; configure registry retention or garbage collection externally.
 
@@ -435,9 +435,20 @@ kubectl describe sandboxsnapshot my-snapshot -n <namespace>
 Key fields to watch:
 
 - `status.phase`: `Pending` → `Committing` → `Succeed` / `Failed`
-- `status.conditions`: readiness or failure reasons with human-readable messages
+- `status.conditions`: readiness or failure reasons with human-readable messages, including `SourceUnpauseFailed=True` when post-failure source unpausing could not complete
 - `status.containers`: image URIs for each committed container
 - `status.sourcePodName` / `status.sourceNodeName`: resolved execution source for the snapshot
+
+`SandboxSnapshot` Kubernetes events (`kubectl describe sandboxsnapshot`):
+
+| Event | Type | Meaning |
+|-------|------|---------|
+| `CreatedJob` / `FailedCreateJob` | Normal / Warning | Commit Job created or rejected |
+| `JobSucceeded` / `JobFailed` | Normal / Warning | Commit Job completed or snapshot marked `Failed` after source recovery settled |
+| `CreatedUnpauseJob` / `FailedCreateUnpauseJob` | Normal / Warning | `<snapshotName>-unpause` recovery Job created or failed API creation |
+| `UnpauseSucceeded` / `UnpauseJobFailed` | Normal / Warning | Unpause recovery Job succeeded or failed an attempt before retry |
+| `UnpauseRecoveryExhausted` | Warning | Unpause recovery hit its retry, creation, or duration bound; source Pod may still be frozen |
+| `InvalidUnpauseContract` | Warning | Source Pod checkpoint metadata could not build an unpause recovery Job |
 
 #### Monitoring Sandbox State Transitions
 
@@ -488,7 +499,7 @@ When restoring with the Python, JavaScript/TypeScript, Go, or Kotlin SDK, omit t
 | Field | Type | Description |
 |-------|------|-------------|
 | `phase` | string | `Pending` / `Committing` / `Succeed` / `Failed` |
-| `conditions` | list | `Ready` / `Failed` conditions with reason and message |
+| `conditions` | list | `Ready`, `Failed`, and `SourceUnpauseFailed` conditions with reason and message |
 | `sourcePodName` | string | Pod name used for commit |
 | `sourceNodeName` | string | Node where commit Job runs |
 | `containers` | list | `{containerName, imageUri, imageDigest}` per container. `imageDigest` is the image config digest, preserving the image ID semantics of earlier image-committer versions. |

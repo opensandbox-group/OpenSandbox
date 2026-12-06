@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -61,20 +62,29 @@ func setSnapshotConditionInStatus(
 	status.Conditions = filtered
 }
 
+type unpauseRecoveryFailure struct {
+	Reason  string
+	Message string
+}
+
 func applySnapshotPhaseConditions(status *sandboxv1alpha1.SandboxSnapshotStatus, failureReason string, failureMessage string) {
 	switch status.Phase {
 	case sandboxv1alpha1.SandboxSnapshotPhasePending:
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionReady, sandboxv1alpha1.ConditionFalse, "Pending", "Snapshot request accepted")
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
 	case sandboxv1alpha1.SandboxSnapshotPhaseCommitting:
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionReady, sandboxv1alpha1.ConditionFalse, "Committing", "Snapshot commit job is running")
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
 	case sandboxv1alpha1.SandboxSnapshotPhaseSucceed:
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionReady, sandboxv1alpha1.ConditionTrue, "SnapshotReady", "Snapshot is ready")
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
 	case sandboxv1alpha1.SandboxSnapshotPhaseFailed:
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionReady, sandboxv1alpha1.ConditionFalse, "Failed", "Snapshot failed")
 		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionFailed, sandboxv1alpha1.ConditionTrue, failureReason, failureMessage)
+		setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed, sandboxv1alpha1.ConditionFalse, "", "")
 	}
 }
 
@@ -124,6 +134,21 @@ func (r *SandboxSnapshotReconciler) updateSnapshotStatus(
 	reason string,
 	message string,
 ) error {
+	return r.updateSnapshotStatusWithUnpauseOutcome(ctx, snapshot, phase, reason, message, nil)
+}
+
+func (r *SandboxSnapshotReconciler) updateSnapshotStatusWithUnpauseOutcome(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	phase sandboxv1alpha1.SandboxSnapshotPhase,
+	reason string,
+	message string,
+	unpauseFailure *unpauseRecoveryFailure,
+) error {
+	combinedMessage := message
+	if unpauseFailure != nil && unpauseFailure.Message != "" {
+		combinedMessage = fmt.Sprintf("%s; %s", message, unpauseFailure.Message)
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest := &sandboxv1alpha1.SandboxSnapshot{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Name}, latest); err != nil {
@@ -133,9 +158,25 @@ func (r *SandboxSnapshotReconciler) updateSnapshotStatus(
 			return nil
 		}
 		latest.Status.Phase = phase
-		applySnapshotPhaseConditions(&latest.Status, reason, message)
+		applySnapshotPhaseConditions(&latest.Status, reason, combinedMessage)
+		if unpauseFailure != nil {
+			setSnapshotConditionInStatus(
+				&latest.Status,
+				sandboxv1alpha1.SandboxSnapshotConditionSourceUnpauseFailed,
+				sandboxv1alpha1.ConditionTrue,
+				unpauseFailure.Reason,
+				unpauseFailure.Message,
+			)
+		}
 		return r.Status().Update(ctx, latest)
 	})
+}
+
+func (r *SandboxSnapshotReconciler) now() time.Time {
+	if r.nowFunc != nil {
+		return r.nowFunc()
+	}
+	return time.Now()
 }
 
 func ptrToInt64(v int64) *int64            { return &v }

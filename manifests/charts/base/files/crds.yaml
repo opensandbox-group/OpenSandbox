@@ -568,6 +568,7 @@ spec:
                       enum:
                       - Ready
                       - Failed
+                      - SourceUnpauseFailed
                       type: string
                   required:
                   - status
