@@ -634,7 +634,7 @@ def _async_returning(value):
     return _inner
 
 
-def _idle_pause_config():
+def _idle_pause_config(*, sweep_concurrency: int | None = None):
     from opensandbox_server.config import (
         AppConfig,
         AutomationConfig,
@@ -643,15 +643,43 @@ def _idle_pause_config():
         RuntimeConfig,
     )
 
+    extra = {} if sweep_concurrency is None else {"sweep_concurrency": sweep_concurrency}
     return AppConfig(
         runtime=RuntimeConfig(type="kubernetes", execd_image="x"),
         automation=AutomationConfig(
             idle_pause=IdlePauseConfig(
                 enabled=True,
                 redis=IdlePauseRedisConfig(dsn="redis://127.0.0.1:6379/5"),
+                **extra,
             )
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_start_wires_sweep_concurrency_from_config():
+    import opensandbox_server.integrations.idle_pause.sweeper as sweeper_module
+
+    fake = OwnedClientRedis()
+    default_sweeper = await sweeper_module.start_idle_pause_sweeper(
+        _idle_pause_config(),
+        _fsb_service(),
+        namespace_resolver=lambda: ["ns"],
+        redis_client=fake,  # type: ignore[arg-type]
+    )
+    assert default_sweeper is not None
+    assert default_sweeper.max_concurrency == 16
+    await default_sweeper.stop()
+
+    custom_sweeper = await sweeper_module.start_idle_pause_sweeper(
+        _idle_pause_config(sweep_concurrency=5),
+        _fsb_service(),
+        namespace_resolver=lambda: ["ns"],
+        redis_client=fake,  # type: ignore[arg-type]
+    )
+    assert custom_sweeper is not None
+    assert custom_sweeper.max_concurrency == 5
+    await custom_sweeper.stop()
 
 
 def _fsb_service():
@@ -985,15 +1013,16 @@ async def test_chunked_mget_partial_failure_skips_affected_namespace_fail_safe()
 
 def test_sweeper_rejects_invalid_max_concurrency():
     redis = FakeAsyncRedis()
-    with pytest.raises(ValueError, match="max_concurrency"):
-        IdlePauseSweeper(
-            namespace_resolver=lambda: ["ns"],
-            inventory=FakeInventory([]),
-            activity=ActivityRegistry(redis, activity_ttl_seconds=1800),  # type: ignore[arg-type]
-            locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
-            executor=FakeExecutor(),  # type: ignore[arg-type]
-            max_concurrency=0,
-        )
+    for invalid in (0, -1, True, False):
+        with pytest.raises(ValueError, match="max_concurrency"):
+            IdlePauseSweeper(
+                namespace_resolver=lambda: ["ns"],
+                inventory=FakeInventory([]),
+                activity=ActivityRegistry(redis, activity_ttl_seconds=1800),  # type: ignore[arg-type]
+                locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+                executor=FakeExecutor(),  # type: ignore[arg-type]
+                max_concurrency=invalid,
+            )
 
 
 @pytest.mark.asyncio
@@ -1065,3 +1094,254 @@ async def test_worker_fault_isolation_and_cancellation_cleanup():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert blocking_prober.active_tasks == 0
+
+
+@pytest.mark.asyncio
+async def test_pause_runs_on_dedicated_bounded_executor_and_preserves_contextvars():
+    """
+    When all ``sweep_concurrency`` pause workers are blocked inside slow sync
+    ``PauseSandbox`` RPCs, ``asyncio.to_thread`` callers on the shared default
+    executor still execute immediately on non-``idle-pause`` threads, and
+    ``contextvars`` propagate cleanly to the dedicated pause pool.
+    """
+    import asyncio
+    import contextvars
+    import threading
+
+    trace_marker: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "test_idle_pause_ctx_marker", default="unset"
+    )
+    concurrency = 4
+    candidates = [_candidate(f"fsb_iso_{i}", policy=_policy()) for i in range(6)]
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    for c in candidates:
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 30) * 1000)
+
+    loop = asyncio.get_running_loop()
+    all_workers_saturated = asyncio.Event()
+    release_pauses = threading.Event()
+
+    class _BlockingPauseExecutor:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.in_flight = 0
+            self.peak_in_flight = 0
+            self.thread_names: list[str] = []
+            self.seen_ctx_values: list[str] = []
+            self.calls: list[SandboxCandidate] = []
+
+        def pause(self, candidate: SandboxCandidate) -> PauseOutcome:
+            tname = threading.current_thread().name
+            ctx_val = trace_marker.get()
+            with self._lock:
+                self.in_flight += 1
+                self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+                self.thread_names.append(tname)
+                self.seen_ctx_values.append(ctx_val)
+                self.calls.append(candidate)
+                if self.in_flight == concurrency:
+                    loop.call_soon_threadsafe(all_workers_saturated.set)
+            try:
+                assert release_pauses.wait(timeout=5.0)
+                return PauseOutcome.ACCEPTED
+            finally:
+                with self._lock:
+                    self.in_flight -= 1
+
+    executor = _BlockingPauseExecutor()
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["ns"],
+        inventory=FakeInventory(candidates),
+        activity=registry,
+        locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=executor,  # type: ignore[arg-type]
+        sweep_interval_seconds=15,
+        clock=lambda: NOW_MS,
+        max_concurrency=concurrency,
+    )
+
+    token = trace_marker.set("ctx-propagated-ok")
+    try:
+        sweep_task = asyncio.create_task(sweeper.sweep_once())
+    finally:
+        trace_marker.reset(token)
+
+    try:
+        await asyncio.wait_for(all_workers_saturated.wait(), timeout=2.0)
+
+        # Shared default executor remains completely responsive while all
+        # dedicated idle-pause threads are blocked.
+        default_pool_threads = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    asyncio.to_thread(lambda: threading.current_thread().name)
+                    for _ in range(8)
+                )
+            ),
+            timeout=1.0,
+        )
+        assert all(not name.startswith("idle-pause") for name in default_pool_threads)
+
+        release_pauses.set()
+        stats = await asyncio.wait_for(sweep_task, timeout=2.0)
+    finally:
+        release_pauses.set()
+        if not sweep_task.done():
+            sweep_task.cancel()
+        await sweeper.stop()
+
+    assert stats.paused == 6
+    assert len(executor.calls) == 6
+    assert executor.peak_in_flight == concurrency
+    assert all(name.startswith("idle-pause") for name in executor.thread_names)
+    assert executor.seen_ctx_values == ["ctx-propagated-ok"] * 6
+
+
+@pytest.mark.asyncio
+async def test_pause_pool_lifecycle_lazy_shutdown_and_restart():
+    import asyncio
+
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    active_candidate = _candidate("fsb_active", policy=_policy())
+    await registry.record(active_candidate.sandbox_id, now_ms=NOW_MS - 1000)
+
+    inventory_items: list[SandboxCandidate] = [active_candidate]
+
+    class _MutableInventory:
+        def snapshot(self, namespace: str) -> list[SandboxCandidate]:
+            return list(inventory_items)
+
+    paused_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _SignalingExecutor(FakeExecutor):
+        def pause(self, candidate: SandboxCandidate) -> PauseOutcome:
+            res = super().pause(candidate)
+            loop.call_soon_threadsafe(paused_event.set)
+            return res
+
+    executor = _SignalingExecutor()
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["ns"],
+        inventory=_MutableInventory(),
+        activity=registry,
+        locks=PauseLockManager(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=executor,  # type: ignore[arg-type]
+        sweep_interval_seconds=60,
+        clock=lambda: NOW_MS,
+        max_concurrency=3,
+    )
+
+    assert sweeper._pause_pool is None
+
+    # Sweep with no pause issued keeps the dedicated pool unallocated.
+    await sweeper.sweep_once()
+    assert sweeper._pause_pool is None
+
+    # First idle pause lazily creates the bounded pool; stop() shuts it down.
+    idle_first = _candidate("fsb_idle_1", policy=_policy())
+    await registry.record(idle_first.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+    inventory_items[:] = [idle_first]
+
+    await sweeper.sweep_once()
+    first_pool = sweeper._pause_pool
+    assert first_pool is not None
+    assert first_pool._max_workers == 3
+    assert first_pool._shutdown is False
+
+    await sweeper.stop()
+    assert sweeper._pause_pool is None
+    assert first_pool._shutdown is True
+
+    # Restarting after stop() allocates a fresh pool cleanly.
+    paused_event.clear()
+    idle_second = _candidate("fsb_idle_2", policy=_policy())
+    await registry.record(idle_second.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+    inventory_items[:] = [idle_second]
+
+    sweeper.start()
+    await asyncio.wait_for(paused_event.wait(), timeout=2.0)
+    second_pool = sweeper._pause_pool
+    assert second_pool is not None
+    assert second_pool is not first_pool
+    await sweeper.stop()
+    assert sweeper._pause_pool is None
+    assert second_pool._shutdown is True
+    assert [c.sandbox_id for c in executor.calls] == ["fsb_idle_1", "fsb_idle_2"]
+
+
+@pytest.mark.asyncio
+async def test_stop_shuts_down_pause_pool_even_when_stop_is_cancelled():
+    import asyncio
+
+    redis = FakeAsyncRedis()
+    registry = ActivityRegistry(redis, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    idle_first = _candidate("fsb_stop_cancel_1", policy=_policy())
+    probe_spec = ActivityProbe(port=8080, path="/active", timeout_seconds=2)
+    slow_release_candidate = _candidate(
+        "fsb_stop_cancel_2", policy=_policy(active_probe=probe_spec)
+    )
+    for c in (idle_first, slow_release_candidate):
+        await registry.record(c.sandbox_id, now_ms=NOW_MS - (X + 20) * 1000)
+
+    inventory_items: list[SandboxCandidate] = [idle_first]
+
+    class _MutableInventory:
+        def snapshot(self, namespace: str) -> list[SandboxCandidate]:
+            return list(inventory_items)
+
+    probe_entered = asyncio.Event()
+    release_entered = asyncio.Event()
+    unblock_release = asyncio.Event()
+
+    class _HangingReleaseLocks(PauseLockManager):
+        async def release(self, sandbox_id: str, owner: str) -> None:
+            if sandbox_id == slow_release_candidate.sandbox_id:
+                release_entered.set()
+                await unblock_release.wait()
+            await super().release(sandbox_id, owner)
+
+    class _BlockingProber:
+        async def probe(self, candidate: SandboxCandidate):
+            probe_entered.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            pass
+
+    sweeper = IdlePauseSweeper(
+        namespace_resolver=lambda: ["ns"],
+        inventory=_MutableInventory(),
+        activity=registry,
+        locks=_HangingReleaseLocks(redis, lock_ttl_seconds=30),  # type: ignore[arg-type]
+        executor=FakeExecutor(),  # type: ignore[arg-type]
+        sweep_interval_seconds=60,
+        clock=lambda: NOW_MS,
+        prober=_BlockingProber(),  # type: ignore[arg-type]
+        max_concurrency=2,
+    )
+
+    # Allocate the dedicated pause pool on an initial pass.
+    await sweeper.sweep_once()
+    pool = sweeper._pause_pool
+    assert pool is not None
+    assert pool._shutdown is False
+
+    # Start background loop so _task hangs inside lock release when cancelled.
+    inventory_items[:] = [slow_release_candidate]
+    sweeper.start()
+    await asyncio.wait_for(probe_entered.wait(), timeout=2.0)
+
+    stop_task = asyncio.create_task(sweeper.stop())
+    await asyncio.wait_for(release_entered.wait(), timeout=2.0)
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
+    assert sweeper._pause_pool is None
+    assert pool._shutdown is True
+
+    unblock_release.set()
+    await sweeper.stop()

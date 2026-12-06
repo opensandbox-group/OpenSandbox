@@ -30,9 +30,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
+from dataclasses import dataclass
 import logging
 import time
-from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
 from redis.asyncio import Redis
@@ -176,8 +178,12 @@ class IdlePauseSweeper:
         owned_prober: bool = False,
         max_concurrency: int = DEFAULT_SWEEP_CONCURRENCY,
     ) -> None:
-        if max_concurrency < 1:
-            raise ValueError("max_concurrency must be >= 1")
+        if (
+            isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be an integer >= 1")
         # Re-resolved every sweep: tenants hot-reload and HTTP providers may
         # enumerate late.
         self._namespace_resolver = namespace_resolver
@@ -193,11 +199,37 @@ class IdlePauseSweeper:
         # Injected probers stay their caller's, mirroring owned_redis.
         self._owned_prober = owned_prober
         self._max_concurrency = int(max_concurrency)
+        self._pause_pool: Optional[ThreadPoolExecutor] = None
         # Set only when this sweeper created the client; caller-supplied
         # clients stay the caller's to close.
         self._owned_redis = owned_redis
         self._task: Optional[asyncio.Task[None]] = None
         self._stopping = asyncio.Event()
+
+    @property
+    def max_concurrency(self) -> int:
+        return self._max_concurrency
+
+    def _get_pause_pool(self) -> ThreadPoolExecutor:
+        if self._pause_pool is None:
+            self._pause_pool = ThreadPoolExecutor(
+                max_workers=self._max_concurrency,
+                thread_name_prefix="idle-pause",
+            )
+        return self._pause_pool
+
+    def _shutdown_pause_pool(self) -> None:
+        if self._pause_pool is not None:
+            pool, self._pause_pool = self._pause_pool, None
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    async def _run_pause(self, candidate: SandboxCandidate) -> PauseOutcome:
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        return await loop.run_in_executor(
+            self._get_pause_pool(),
+            lambda: ctx.run(self._executor.pause, candidate),
+        )
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -209,10 +241,13 @@ class IdlePauseSweeper:
 
     async def stop(self) -> None:
         self._stopping.set()
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        try:
+            if self._task is not None:
+                self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+                self._task = None
+        finally:
+            self._shutdown_pause_pool()
         if self._prober is not None and self._owned_prober:
             try:
                 await self._prober.aclose()
@@ -594,7 +629,9 @@ class IdlePauseSweeper:
         stats: SweepStats,
         probe_note: Optional[str] = None,
     ) -> None:
-        outcome = await asyncio.to_thread(self._executor.pause, candidate)
+        if self._stopping.is_set():
+            return
+        outcome = await self._run_pause(candidate)
         if outcome == PauseOutcome.ACCEPTED:
             record_pause_request(outcome="accepted")
             stats.paused += 1
@@ -689,11 +726,13 @@ async def start_idle_pause_sweeper(
         owned_redis=redis_client if owned_redis else None,
         prober=prober,
         owned_prober=prober is not None,
+        max_concurrency=ip.sweep_concurrency,
     )
     sweeper.start()
     logger.info(
         f"idle_pause sweeper started namespaces={list(dict.fromkeys(namespace_resolver()))} "
         f"sweep_interval={ip.sweep_interval_seconds} "
+        f"sweep_concurrency={ip.sweep_concurrency} "
         f"activity_ttl={ip.activity_ttl_seconds} "
         f"prober={'enabled' if prober is not None else 'unavailable'}"
     )
