@@ -64,6 +64,38 @@ var ErrIsolatedRunnerClosed = errors.New("isolated session runner is closed")
 // Delete while the controller retains ownership of the session resources.
 var ErrSessionNotActive = errors.New("isolated session is not active")
 
+// ErrSessionBusy indicates that an artifact operation (diff/commit) cannot run
+// while detached background runs are active in the session.
+var ErrSessionBusy = errors.New("isolated session has active background runs")
+
+// ErrInvalidDiffTarget indicates that the requested diff overlay path is
+// missing (multi-overlay session), unknown, or not a persisted overlay mount.
+var ErrInvalidDiffTarget = errors.New("invalid isolated session diff target")
+
+// ErrInvalidCommitPaths indicates that the requested commit overlay paths are
+// unknown, duplicated, or not persisted overlay mounts.
+var ErrInvalidCommitPaths = errors.New("invalid isolated session commit paths")
+
+// ErrDiffUnsupported indicates that runtime capabilities report diff_supported=false.
+var ErrDiffUnsupported = errors.New("isolated session diff is not supported")
+
+// ErrCommitUnsupported indicates that runtime capabilities report commit_supported=false.
+var ErrCommitUnsupported = errors.New("isolated session commit is not supported")
+
+// IsolatedCommitOptions configures POST /v1/isolated/session/{sessionId}/commit.
+type IsolatedCommitOptions struct {
+	Paths           []string
+	ResetUpperAfter bool
+}
+
+// IsolatedCommitResult summarizes the changes applied by CommitIsolatedSession.
+type IsolatedCommitResult struct {
+	CommittedPaths []string
+	FilesWritten   int
+	EntriesDeleted int
+	UpperReset     bool
+}
+
 // ErrUnsupportedLanguage indicates that the language runtime is reachable but
 // offers no kernel for the requested language, so retrying cannot succeed.
 var ErrUnsupportedLanguage = errors.New("unsupported language")

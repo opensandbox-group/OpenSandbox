@@ -478,11 +478,11 @@ func classifyIsolatedDeleteError(err error) (int, model.ErrorCode) {
 }
 
 func (c *IsolatedSessionController) Diff() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "diff not implemented yet (phase 2)")
+	c.handleIsolatedDiff()
 }
 
 func (c *IsolatedSessionController) Commit() {
-	c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeNotSupported, "commit not implemented yet (phase 2)")
+	c.handleIsolatedCommit()
 }
 
 func (c *IsolatedSessionController) Capabilities() {
@@ -547,10 +547,6 @@ func (c *IsolatedSessionController) Capabilities() {
 		Hardening:           hardening,
 		RuntimeInit:         runtimeInit,
 	}
-	// Probe results indicate overlay capability, not diff/commit implementation.
-	// Diff and commit are Phase 2; do not advertise them as supported.
-	resp.CommitSupported = false
-	resp.DiffSupported = false
 	c.RespondSuccess(resp)
 }
 

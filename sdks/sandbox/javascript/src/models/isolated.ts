@@ -165,3 +165,24 @@ export interface IsolatedSessionSummary {
 export interface ListIsolatedSessionsResponse {
   sessions?: IsolatedSessionSummary[];
 }
+
+export interface IsolatedDiffOptions {
+  /** Mount path selecting which persisted overlay to diff on multi-overlay sessions. */
+  path?: string;
+  signal?: AbortSignal;
+}
+
+export interface IsolatedCommitOptions {
+  /** Persisted overlay mount paths to commit; omit or pass empty to commit all. */
+  paths?: string[];
+  /** Clear committed upper/work directories after a successful commit. */
+  reset_upper_after?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface IsolatedCommitResult {
+  committed_paths: string[];
+  files_written: number;
+  entries_deleted: number;
+  upper_reset: boolean;
+}

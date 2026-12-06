@@ -22,4 +22,8 @@ import "io/fs"
 
 func isKernelWhiteout(fs.FileInfo) bool { return false }
 
+func isKernelWhiteoutStat(uint32, uint64) bool { return false }
+
 func isOpaqueDir(string) bool { return false }
+
+func isOpaqueDirFD(int) bool { return false }

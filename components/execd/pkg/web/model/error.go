@@ -29,6 +29,8 @@ const (
 	ErrorCodeNotSupported        ErrorCode = "NOT_SUPPORTED"
 	ErrorCodeServiceUnavailable  ErrorCode = "SERVICE_UNAVAILABLE"
 	ErrorCodeSessionNotFound     ErrorCode = "SESSION_NOT_FOUND"
+	ErrorCodeSessionBusy         ErrorCode = "SESSION_BUSY"
+	ErrorCodePayloadTooLarge     ErrorCode = "PAYLOAD_TOO_LARGE"
 	ErrorCodeAlreadyInitialized  ErrorCode = "ALREADY_INITIALIZED"
 )
 

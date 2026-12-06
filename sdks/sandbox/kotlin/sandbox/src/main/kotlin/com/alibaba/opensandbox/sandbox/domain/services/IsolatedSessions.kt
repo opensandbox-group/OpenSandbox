@@ -21,6 +21,8 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.BindMount
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedBackgroundRun
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCommitRequest
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCommitResult
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunLogs
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest
@@ -30,6 +32,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedSess
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedSessionSummary
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedWorkspaceSpec
 import org.slf4j.LoggerFactory
+import java.io.InputStream
 
 private val isolationServiceLogger = LoggerFactory.getLogger(IsolationService::class.java)
 
@@ -76,6 +79,34 @@ interface IsolationSession {
 
     fun get(): IsolatedSessionState
 
+    /**
+     * Download a persisted overlay upper directory of this session as `.tar.gz` bytes.
+     */
+    fun diff(path: String?): ByteArray {
+        throw UnsupportedOperationException("diff is not supported by this IsolationSession implementation")
+    }
+
+    fun diff(): ByteArray = diff(null)
+
+    /**
+     * Open a streaming `.tar.gz` [InputStream] for a persisted overlay upper directory of this
+     * session. Callers must close the returned stream.
+     */
+    fun openDiffStream(path: String?): InputStream {
+        throw UnsupportedOperationException("openDiffStream is not supported by this IsolationSession implementation")
+    }
+
+    fun openDiffStream(): InputStream = openDiffStream(null)
+
+    /**
+     * Atomically merge persisted overlay upper changes of this session into lower mounts.
+     */
+    fun commit(request: IsolatedCommitRequest): IsolatedCommitResult {
+        throw UnsupportedOperationException("commit is not supported by this IsolationSession implementation")
+    }
+
+    fun commit(): IsolatedCommitResult = commit(IsolatedCommitRequest())
+
     fun delete()
 }
 
@@ -102,6 +133,43 @@ interface IsolationService {
     fun capabilities(): IsolatedCapabilities
 
     fun list(): List<IsolatedSessionSummary>
+
+    /**
+     * Download a persisted overlay upper directory of [sessionId] as `.tar.gz` bytes.
+     */
+    fun diff(
+        sessionId: String,
+        path: String?,
+    ): ByteArray {
+        throw UnsupportedOperationException("diff is not supported by this IsolationService implementation")
+    }
+
+    fun diff(sessionId: String): ByteArray = diff(sessionId, null)
+
+    /**
+     * Open a streaming `.tar.gz` [InputStream] for a persisted overlay upper directory of
+     * [sessionId]. Callers must close the returned stream.
+     */
+    fun openDiffStream(
+        sessionId: String,
+        path: String?,
+    ): InputStream {
+        throw UnsupportedOperationException("openDiffStream is not supported by this IsolationService implementation")
+    }
+
+    fun openDiffStream(sessionId: String): InputStream = openDiffStream(sessionId, null)
+
+    /**
+     * Atomically merge persisted overlay upper changes of [sessionId] into lower mounts.
+     */
+    fun commit(
+        sessionId: String,
+        request: IsolatedCommitRequest,
+    ): IsolatedCommitResult {
+        throw UnsupportedOperationException("commit is not supported by this IsolationService implementation")
+    }
+
+    fun commit(sessionId: String): IsolatedCommitResult = commit(sessionId, IsolatedCommitRequest())
 
     fun runOnce(
         code: String,

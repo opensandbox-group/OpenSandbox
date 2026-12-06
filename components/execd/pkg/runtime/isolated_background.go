@@ -336,6 +336,10 @@ func (r *IsolatedRunner) preflightBackgroundLogDir(
 // watchBackgroundRun marks the run finished when the session shell writes the
 // exit-code file, or when the session dies (the run dies with it).
 func (r *IsolatedRunner) watchBackgroundRun(s *isolatedSession, run *IsolatedBackgroundRun) {
+	s.mu.RLock()
+	doneCh := s.doneCh
+	s.mu.RUnlock()
+
 	root, err := os.OpenRoot(run.logRoot)
 	if err != nil {
 		// The control-file root is gone (e.g. the upper layer vanished); the
@@ -350,7 +354,7 @@ func (r *IsolatedRunner) watchBackgroundRun(s *isolatedSession, run *IsolatedBac
 	defer ticker.Stop()
 	for {
 		select {
-		case <-s.doneCh:
+		case <-doneCh:
 			// The session died (e.g. the run killed the session shell): mark
 			// the run failed but keep the record and its (possibly partial)
 			// log files so clients can observe "session terminated" and read

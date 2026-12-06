@@ -128,14 +128,24 @@ func (r *IsolatedRunner) DeleteIsolatedSession(_ string) error {
 	return ErrContextNotFound
 }
 
+// PrepareIsolatedSessionDiff returns an error on Windows.
+func (r *IsolatedRunner) PrepareIsolatedSessionDiff(_ string, _ string) (func(context.Context, io.Writer) error, func(), error) {
+	return nil, nil, ErrContextNotFound
+}
+
 // DiffUpper returns an error on Windows.
 func (r *IsolatedRunner) DiffUpper(_ string, _ io.Writer) error {
-	return nil
+	return ErrContextNotFound
+}
+
+// CommitIsolatedSession returns an error on Windows.
+func (r *IsolatedRunner) CommitIsolatedSession(_ string, _ IsolatedCommitOptions) (*IsolatedCommitResult, error) {
+	return nil, ErrContextNotFound
 }
 
 // CommitUpper returns an error on Windows.
 func (r *IsolatedRunner) CommitUpper(_ string) error {
-	return nil
+	return ErrContextNotFound
 }
 
 // GetMergedView returns an error on Windows.

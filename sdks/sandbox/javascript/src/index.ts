@@ -227,6 +227,9 @@ export type {
   IsolatedRunStatus,
   IsolatedRunLogs,
   IsolatedCapabilities,
+  IsolatedDiffOptions,
+  IsolatedCommitOptions,
+  IsolatedCommitResult,
   IsolatedSessionSummary,
   ListIsolatedSessionsResponse,
 } from "./models/isolated.js";

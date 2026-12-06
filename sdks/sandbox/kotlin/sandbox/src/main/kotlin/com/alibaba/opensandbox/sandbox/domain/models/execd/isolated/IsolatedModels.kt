@@ -195,3 +195,25 @@ data class HardeningLayerState(
     val state: String? = null,
     val message: String? = null,
 )
+
+/**
+ * Request parameters for committing persisted overlay upper changes into lower mounts.
+ */
+data class IsolatedCommitRequest
+    @JvmOverloads
+    constructor(
+        val paths: List<String>? = null,
+        val resetUpperAfter: Boolean = false,
+    )
+
+/**
+ * Result returned after committing isolated session overlays.
+ */
+data class IsolatedCommitResult
+    @JvmOverloads
+    constructor(
+        val committedPaths: List<String> = emptyList(),
+        val filesWritten: Int = 0,
+        val entriesDeleted: Int = 0,
+        val upperReset: Boolean = false,
+    )

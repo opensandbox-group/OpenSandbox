@@ -87,6 +87,14 @@ func NewUpperManager(root string, maxBytes int64) (*UpperManager, error) {
 	return m, nil
 }
 
+// RootDir returns the configured host upper_root directory.
+func (m *UpperManager) RootDir() string {
+	if m == nil {
+		return ""
+	}
+	return m.root
+}
+
 // reclaimStale recovers sessions recorded by a previous execd lifetime.
 // Cleanup records are outside the removable session subtree, so an
 // interrupted RemoveAll can no longer erase the only proof of ownership.

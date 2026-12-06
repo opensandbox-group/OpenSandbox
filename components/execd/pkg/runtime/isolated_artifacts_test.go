@@ -1,0 +1,350 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build !windows
+
+package runtime
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/isolation"
+)
+
+func readTarNames(t *testing.T, data []byte) []string {
+	t.Helper()
+	gzr, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		names = append(names, hdr.Name)
+	}
+	return names
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
+func newRealDirTestRunner(t *testing.T, diffMaxBytes int64) *IsolatedRunner {
+	t.Helper()
+	ctrl := NewController("", "")
+	mgr, err := isolation.NewUpperManager(realTempDir(t), 8<<30)
+	require.NoError(t, err)
+	return &IsolatedRunner{
+		ctrl:         ctrl,
+		isolator:     newStubIsolator(),
+		upperMgr:     mgr,
+		diffMaxBytes: diffMaxBytes,
+	}
+}
+
+func TestIsolatedSessionDiffAndCommit_MultiOverlayAndReset(t *testing.T) {
+	runner := newRealDirTestRunner(t, 4096)
+	t.Cleanup(runner.StopGC)
+
+	wsRoot := realTempDir(t)
+	wsSub := filepath.Join(wsRoot, "nested")
+	require.NoError(t, os.MkdirAll(wsSub, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wsRoot, "stale.txt"), []byte("stale"), 0o644))
+
+	// Register nested first and ancestor second to verify shallow-to-deep commit ordering.
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: wsSub, Mode: "overlay"},
+			{Path: wsRoot, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
+
+	mv, err := runner.GetMergedView(id)
+	require.NoError(t, err)
+	require.NoError(t, mv.Remove(filepath.Join(wsRoot, "stale.txt")))
+	require.NoError(t, mv.WriteFile(filepath.Join(wsRoot, "root.txt"), []byte("from-root"), 0o644))
+	require.NoError(t, mv.WriteFile(filepath.Join(wsSub, "child.txt"), []byte("from-nested"), 0o644))
+
+	// Omitting path when >1 persisted overlays exist must return ErrInvalidDiffTarget.
+	var diffBuf bytes.Buffer
+	err = runner.DiffUpper(id, &diffBuf)
+	require.ErrorIs(t, err, ErrInvalidDiffTarget)
+	assert.Contains(t, err.Error(), wsRoot)
+	assert.Contains(t, err.Error(), wsSub)
+
+	// Explicit path diff works.
+	streamFn, release, err := runner.PrepareIsolatedSessionDiff(id, wsSub)
+	require.NoError(t, err)
+	diffBuf.Reset()
+	require.NoError(t, streamFn(context.Background(), &diffBuf))
+	release()
+	assert.Equal(t, []string{"child.txt"}, readTarNames(t, diffBuf.Bytes()))
+
+	// Duplicate or unknown commit paths fail before mutating lower.
+	_, err = runner.CommitIsolatedSession(id, IsolatedCommitOptions{
+		Paths: []string{wsRoot, wsRoot},
+	})
+	require.ErrorIs(t, err, ErrInvalidCommitPaths)
+	_, err = os.Lstat(filepath.Join(wsRoot, "root.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	// Commit all overlays with reset_upper_after=true: shallow wsRoot commits before deep wsSub,
+	// upper directories are cleared, and the session restarts cleanly and remains usable!
+	res, err := runner.CommitIsolatedSession(id, IsolatedCommitOptions{
+		ResetUpperAfter: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{wsRoot, wsSub}, res.CommittedPaths)
+	assert.True(t, res.UpperReset)
+	assert.Equal(t, 2, res.FilesWritten)
+	assert.Equal(t, 1, res.EntriesDeleted)
+
+	rootData, err := os.ReadFile(filepath.Join(wsRoot, "root.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "from-root", string(rootData))
+	subData, err := os.ReadFile(filepath.Join(wsSub, "child.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "from-nested", string(subData))
+	_, err = os.Lstat(filepath.Join(wsRoot, "stale.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	// Give any previous generation's exit watcher time to wake up and confirm it was suppressed.
+	time.Sleep(80 * time.Millisecond)
+	state, err := runner.GetIsolatedSession(id)
+	require.NoError(t, err)
+	assert.Equal(t, SessionStatusActive, state.Status)
+
+	// Upper should now be empty on diff, and foreground Run works on the restarted session!
+	streamFn2, release2, err := runner.PrepareIsolatedSessionDiff(id, wsRoot)
+	require.NoError(t, err)
+	diffBuf.Reset()
+	require.NoError(t, streamFn2(context.Background(), &diffBuf))
+	release2()
+	assert.Empty(t, readTarNames(t, diffBuf.Bytes()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var stdoutLines []string
+	require.NoError(t, runner.RunInIsolatedSession(ctx, id, "echo restarted_ok", nil, func(line string) {
+		stdoutLines = append(stdoutLines, line)
+	}))
+	assert.Contains(t, stdoutLines, "restarted_ok")
+}
+
+func TestIsolatedSessionDiffAndCommit_RejectsBusyNonPersistedAndOversized(t *testing.T) {
+	runner := newRealDirTestRunner(t, 16)
+	t.Cleanup(runner.StopGC)
+
+	// 0 persisted overlays (rw mode) -> ErrInvalidDiffTarget / ErrInvalidCommitPaths.
+	rwID, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile:       "balanced",
+		WorkspacePath: realTempDir(t),
+		WorkspaceMode: "rw",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(rwID) })
+
+	_, _, err = runner.PrepareIsolatedSessionDiff(rwID, "")
+	require.ErrorIs(t, err, ErrInvalidDiffTarget)
+	_, err = runner.CommitIsolatedSession(rwID, IsolatedCommitOptions{})
+	require.ErrorIs(t, err, ErrInvalidCommitPaths)
+
+	// Persisted overlay session: test 409 busy and 413 oversized diff.
+	ovDir := realTempDir(t)
+	ovID, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile:       "balanced",
+		WorkspacePath: ovDir,
+		WorkspaceMode: "overlay",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(ovID) })
+
+	s := runner.lookup(ovID)
+	require.NotNil(t, s)
+	s.activeBackgroundRuns.Store(1)
+	_, _, err = runner.PrepareIsolatedSessionDiff(ovID, "")
+	require.ErrorIs(t, err, ErrSessionBusy)
+	_, err = runner.CommitIsolatedSession(ovID, IsolatedCommitOptions{})
+	require.ErrorIs(t, err, ErrSessionBusy)
+	s.activeBackgroundRuns.Store(0)
+
+	mv, err := runner.GetMergedView(ovID)
+	require.NoError(t, err)
+	require.NoError(t, mv.WriteFile(filepath.Join(ovDir, "too_large.txt"), bytes.Repeat([]byte("x"), 32), 0o644))
+	_, _, err = runner.PrepareIsolatedSessionDiff(ovID, "")
+	require.ErrorIs(t, err, isolation.ErrDiffLimitExceeded)
+}
+
+func TestIsolatedSessionCommit_NestedSymlinkEscapeAndProtectedUpperRoot(t *testing.T) {
+	// 1. Nested multi-overlay commit must reject an ancestor upper replacing an
+	// intermediate submount directory with a symlink before mutating any lower path.
+	runner := newRealDirTestRunner(t, 4096)
+	t.Cleanup(runner.StopGC)
+
+	outside := realTempDir(t)
+	outsideDeep := filepath.Join(outside, "deep")
+	require.NoError(t, os.MkdirAll(outsideDeep, 0o755))
+
+	wsRoot := realTempDir(t)
+	wsDeep := filepath.Join(wsRoot, "a", "deep")
+	require.NoError(t, os.MkdirAll(wsDeep, 0o755))
+
+	nestedID, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: wsRoot, Mode: "overlay"},
+			{Path: wsDeep, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(nestedID) })
+
+	sess := runner.lookup(nestedID)
+	require.NotNil(t, sess)
+	var rootUpper, deepUpper string
+	for _, ov := range sess.overlays {
+		switch ov.path {
+		case wsRoot:
+			rootUpper = ov.upperDir
+		case wsDeep:
+			deepUpper = ov.upperDir
+		}
+	}
+	require.NotEmpty(t, rootUpper)
+	require.NotEmpty(t, deepUpper)
+
+	// Simulate an in-session workload replacing a/ in wsRoot's upper with a symlink to outside
+	// while staging pwned.txt in wsDeep's upper.
+	require.NoError(t, os.Symlink(outside, filepath.Join(rootUpper, "a")))
+	require.NoError(t, os.WriteFile(filepath.Join(deepUpper, "pwned.txt"), []byte("escaped"), 0o644))
+
+	_, err = runner.CommitIsolatedSession(nestedID, IsolatedCommitOptions{})
+	require.Error(t, err)
+	_, statErr := os.Lstat(filepath.Join(outsideDeep, "pwned.txt"))
+	assert.True(t, os.IsNotExist(statErr), "nested commit must never write through ancestor symlink into outside")
+
+	// 2. Non-'/' ancestor overlay containing UpperRoot must protect UpperRoot from deletion.
+	parentDir := realTempDir(t)
+	upperRoot := filepath.Join(parentDir, "var", "lib", "execd-isolation")
+	mgr, err := isolation.NewUpperManager(upperRoot, 8<<30)
+	require.NoError(t, err)
+	protRunner := &IsolatedRunner{
+		ctrl:         NewController("", ""),
+		isolator:     newStubIsolator(),
+		upperMgr:     mgr,
+		diffMaxBytes: 4096,
+	}
+	t.Cleanup(protRunner.StopGC)
+
+	protID, err := protRunner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: filepath.Join(parentDir, "var"), Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = protRunner.DeleteIsolatedSession(protID) })
+
+	protSess := protRunner.lookup(protID)
+	require.NotNil(t, protSess)
+	varUpper := protSess.overlays[0].upperDir
+	require.NoError(t, os.MkdirAll(filepath.Join(varUpper, "lib"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(varUpper, "lib", ".wh.execd-isolation"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(varUpper, "committed.txt"), []byte("safe"), 0o644))
+
+	res, err := protRunner.CommitIsolatedSession(protID, IsolatedCommitOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.FilesWritten)
+	assert.Equal(t, 0, res.EntriesDeleted)
+	_, err = os.Stat(upperRoot)
+	require.NoError(t, err, "UpperRoot under non-'/' overlay ancestor must remain protected")
+
+	// 3. Concurrent Diff release + DeleteIsolatedSession must not stall on isolatedSessionStopTimeout (5s).
+	streamFn, release, err := protRunner.PrepareIsolatedSessionDiff(protID, "")
+	require.NoError(t, err)
+	deleteDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		deleteDone <- protRunner.DeleteIsolatedSession(protID)
+	}()
+	time.Sleep(40 * time.Millisecond)
+	var out bytes.Buffer
+	require.NoError(t, streamFn(context.Background(), &out))
+	release()
+
+	require.NoError(t, <-deleteDone)
+	assert.Less(t, time.Since(start), time.Second, "DeleteIsolatedSession must finish promptly once Diff releases")
+
+	// 4. Symlinked UpperRoot (/.../link -> /.../data/isolation) must still protect
+	// /.../data/isolation when an overlay is mounted at /.../data.
+	realDataDir := filepath.Join(realTempDir(t), "data")
+	realIsolationDir := filepath.Join(realDataDir, "isolation")
+	require.NoError(t, os.MkdirAll(realIsolationDir, 0o755))
+	symlinkUpperRoot := filepath.Join(realTempDir(t), "upper-link")
+	require.NoError(t, os.Symlink(realIsolationDir, symlinkUpperRoot))
+
+	symMgr, err := isolation.NewUpperManager(symlinkUpperRoot, 8<<30)
+	require.NoError(t, err)
+	symRunner := &IsolatedRunner{
+		ctrl:         NewController("", ""),
+		isolator:     newStubIsolator(),
+		upperMgr:     symMgr,
+		diffMaxBytes: 4096,
+	}
+	t.Cleanup(symRunner.StopGC)
+
+	symID, err := symRunner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: realDataDir, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = symRunner.DeleteIsolatedSession(symID) })
+
+	symSess := symRunner.lookup(symID)
+	require.NotNil(t, symSess)
+	dataUpper := symSess.overlays[0].upperDir
+	require.NoError(t, os.WriteFile(filepath.Join(dataUpper, ".wh.isolation"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dataUpper, "keep.txt"), []byte("ok"), 0o644))
+
+	symRes, err := symRunner.CommitIsolatedSession(symID, IsolatedCommitOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, symRes.FilesWritten)
+	assert.Equal(t, 0, symRes.EntriesDeleted)
+	_, err = os.Stat(realIsolationDir)
+	require.NoError(t, err, "real backing directory of symlinked UpperRoot must remain intact")
+}

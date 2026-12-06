@@ -31,6 +31,9 @@ import type {
   CreateIsolatedSessionRequest,
   IsolatedBackgroundRun,
   IsolatedCapabilities,
+  IsolatedCommitOptions,
+  IsolatedCommitResult,
+  IsolatedDiffOptions,
   IsolatedRunLogs,
   IsolatedRunOpts,
   IsolatedRunStatus,
@@ -115,6 +118,15 @@ class IsolationSessionHandle implements IsolationSession {
   }
   get(): Promise<IsolatedSessionState> {
     return this.adapter._get(this._info.session_id);
+  }
+  diff(opts?: IsolatedDiffOptions): Promise<Uint8Array> {
+    return this.adapter.diff(this._info.session_id, opts);
+  }
+  diffStream(opts?: IsolatedDiffOptions): AsyncIterable<Uint8Array> {
+    return this.adapter.diffStream(this._info.session_id, opts);
+  }
+  commit(opts?: IsolatedCommitOptions): Promise<IsolatedCommitResult> {
+    return this.adapter.commit(this._info.session_id, opts);
   }
   delete(): Promise<void> {
     return this.adapter._delete(this._info.session_id);
@@ -348,6 +360,112 @@ export class IsolatedSessionsAdapter implements IsolationService {
       "/v1/isolated/sessions",
     );
     return resp.sessions ?? [];
+  }
+
+  diffStream(sessionId: string, opts?: IsolatedDiffOptions): AsyncIterable<Uint8Array> {
+    assertNonBlank(sessionId, "sessionId");
+    const pathname = `/v1/isolated/session/${encodeURIComponent(sessionId)}/diff`;
+    const url = new URL(joinUrl(this.opts.baseUrl, pathname));
+    if (opts?.path) {
+      url.searchParams.set("path", opts.path);
+    }
+
+    const doFetch = this.sseFetch;
+    const baseHeaders = this.opts.headers;
+    const signal = opts?.signal;
+
+    return {
+      async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array, void, undefined> {
+        const res = await doFetch(url.toString(), {
+          method: "GET",
+          headers: {
+            accept: "application/gzip",
+            ...(baseHeaders ?? {}),
+          },
+          signal,
+        });
+        if (!res.ok) {
+          await throwOnFailedResponse(res, `GET ${pathname} failed (status=${res.status})`);
+        }
+        if (!res.body) {
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.byteLength > 0) {
+            yield buf;
+          }
+          return;
+        }
+        const reader = res.body.getReader();
+        let completed = false;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              completed = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              yield value;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+          if (!completed) {
+            try {
+              await res.body.cancel();
+            } catch {
+              /* ignore stream cancel cleanup error */
+            }
+          }
+        }
+      },
+    };
+  }
+
+  async diff(sessionId: string, opts?: IsolatedDiffOptions): Promise<Uint8Array> {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of this.diffStream(sessionId, opts)) {
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    if (chunks.length === 1) {
+      return chunks[0]!;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  async commit(sessionId: string, opts?: IsolatedCommitOptions): Promise<IsolatedCommitResult> {
+    assertNonBlank(sessionId, "sessionId");
+    const pathname = `/v1/isolated/session/${encodeURIComponent(sessionId)}/commit`;
+    const payload: Record<string, unknown> = {};
+    if (opts?.paths !== undefined) {
+      payload.paths = opts.paths;
+    }
+    if (opts?.reset_upper_after !== undefined) {
+      payload.reset_upper_after = opts.reset_upper_after;
+    }
+
+    const res = await this.fetch(joinUrl(this.opts.baseUrl, pathname), {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        ...(this.opts.headers ?? {}),
+      },
+      body: JSON.stringify(payload),
+      signal: opts?.signal,
+    });
+    if (!res.ok) {
+      await throwOnFailedResponse(res, `POST ${pathname} failed (status=${res.status})`);
+    }
+    const text = await res.text();
+    return JSON.parse(text) as IsolatedCommitResult;
   }
 
   async runOnce(

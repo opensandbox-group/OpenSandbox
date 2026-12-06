@@ -46,6 +46,8 @@ from .identity_replace_content_response_200 import IdentityReplaceContentRespons
 from .identity_upload_file_body import IdentityUploadFileBody
 from .isolated_background_run_response import IsolatedBackgroundRunResponse
 from .isolated_chmod_files_body import IsolatedChmodFilesBody
+from .isolated_commit_request import IsolatedCommitRequest
+from .isolated_commit_response import IsolatedCommitResponse
 from .isolated_create_session_response import IsolatedCreateSessionResponse
 from .isolated_get_files_info_response_200 import IsolatedGetFilesInfoResponse200
 from .isolated_make_dirs_body import IsolatedMakeDirsBody
@@ -115,6 +117,8 @@ __all__ = (
     "IdentityUploadFileBody",
     "IsolatedBackgroundRunResponse",
     "IsolatedChmodFilesBody",
+    "IsolatedCommitRequest",
+    "IsolatedCommitResponse",
     "IsolatedCreateSessionResponse",
     "IsolatedGetFilesInfoResponse200",
     "IsolatedMakeDirsBody",

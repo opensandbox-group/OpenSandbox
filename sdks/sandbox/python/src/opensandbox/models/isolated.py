@@ -448,3 +448,44 @@ class IsolatedCapabilities(BaseModel):
     )
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class IsolatedCommitRequest(BaseModel):
+    """Request parameters for committing isolated session overlays."""
+
+    paths: list[str] | None = Field(
+        default=None,
+        description=(
+            "Persisted overlay mount paths to commit. When omitted or empty, "
+            "commits all persisted overlays in shallow-to-deep mount order."
+        ),
+    )
+    reset_upper_after: bool = Field(
+        default=False,
+        description="Clear committed upper/work directories after a successful commit.",
+    )
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class IsolatedCommitResult(BaseModel):
+    """Result returned after committing isolated session overlays."""
+
+    committed_paths: list[str] = Field(
+        default_factory=list,
+        description="Persisted overlay mount paths committed in shallow-to-deep order",
+    )
+    files_written: int = Field(
+        default=0,
+        description="Count of regular files, symlinks, and directories materialized into lower mounts",
+    )
+    entries_deleted: int = Field(
+        default=0,
+        description="Count of lower entries removed via whiteouts or opaque directory replacement",
+    )
+    upper_reset: bool = Field(
+        default=False,
+        description="Whether the committed upper/work directories were cleared",
+    )
+
+    model_config = ConfigDict(populate_by_name=True)

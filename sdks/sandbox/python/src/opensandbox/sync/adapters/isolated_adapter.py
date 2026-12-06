@@ -19,6 +19,7 @@ Synchronous isolated session adapter implementation.
 
 import json
 import logging
+from collections.abc import Iterator
 
 import httpx
 
@@ -42,6 +43,7 @@ from opensandbox.models.isolated import (
     CreateIsolatedSessionRequest,
     IsolatedBackgroundRun,
     IsolatedCapabilities,
+    IsolatedCommitResult,
     IsolatedRunLogs,
     IsolatedRunOpts,
     IsolatedRunStatus,
@@ -153,6 +155,24 @@ class IsolationSessionHandleSync(IsolationSessionSync):
     def get(self) -> IsolatedSessionState:
         return self._adapter._get(self._info.session_id)
 
+    def diff(self, *, path: str | None = None) -> bytes:
+        return self._adapter.diff(self._info.session_id, path=path)
+
+    def diff_stream(self, *, path: str | None = None) -> Iterator[bytes]:
+        return self._adapter.diff_stream(self._info.session_id, path=path)
+
+    def commit(
+        self,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        return self._adapter.commit(
+            self._info.session_id,
+            paths=paths,
+            reset_upper_after=reset_upper_after,
+        )
+
     def delete(self) -> None:
         return self._adapter._delete(self._info.session_id)
 
@@ -169,6 +189,8 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
     RUN_PATH = "/v1/isolated/session/{session_id}/run"
     RUN_STATUS_PATH = "/v1/isolated/session/{session_id}/runs/{run_id}"
     RUN_LOGS_PATH = "/v1/isolated/session/{session_id}/runs/{run_id}/logs"
+    DIFF_PATH = "/v1/isolated/session/{session_id}/diff"
+    COMMIT_PATH = "/v1/isolated/session/{session_id}/commit"
     SESSIONS_PATH = "/v1/isolated/sessions"
     CAPABILITIES_PATH = "/v1/isolated/capabilities"
 
@@ -203,6 +225,22 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
         # status opt-in would cause duplicate execution on a resent SSE POST.
         self._sse_client = httpx.Client(
             headers=sse_headers,
+            timeout=httpx.Timeout(
+                connect=timeout_seconds,
+                read=None,
+                write=timeout_seconds,
+                pool=None,
+            ),
+            transport=streaming_transport(self.connection_config.transport),
+            **build_redirect_client_options(self.connection_config, base_url),
+        )
+
+        stream_headers = {
+            **headers,
+            "Accept": "application/gzip",
+        }
+        self._stream_client = httpx.Client(
+            headers=stream_headers,
             timeout=httpx.Timeout(
                 connect=timeout_seconds,
                 read=None,
@@ -402,6 +440,63 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
                 raise build_api_exception_from_httpx(
                     response, "delete isolated session"
                 )
+        except Exception as e:
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def diff_stream(
+        self, session_id: str, *, path: str | None = None
+    ) -> Iterator[bytes]:
+        if not (session_id and session_id.strip()):
+            raise InvalidArgumentException("session_id cannot be empty")
+        url = self._get_url(self.DIFF_PATH.format(session_id=session_id))
+        params = {"path": path} if path else None
+
+        def _iter() -> Iterator[bytes]:
+            stream_cm = self._stream_client.stream("GET", url, params=params)
+            response = None
+            try:
+                response = stream_cm.__enter__()
+                if response.status_code != 200:
+                    response.read()
+                    raise build_api_exception_from_httpx(
+                        response, "diff isolated session"
+                    )
+                for chunk in response.iter_bytes():
+                    if chunk:
+                        yield chunk
+            except Exception as e:
+                raise ExceptionConverter.to_sandbox_exception(e) from e
+            finally:
+                if response is not None:
+                    stream_cm.__exit__(None, None, None)
+
+        return _iter()
+
+    def diff(
+        self, session_id: str, *, path: str | None = None
+    ) -> bytes:
+        return b"".join(self.diff_stream(session_id, path=path))
+
+    def commit(
+        self,
+        session_id: str,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        if not (session_id and session_id.strip()):
+            raise InvalidArgumentException("session_id cannot be empty")
+        json_body: dict = {"reset_upper_after": reset_upper_after}
+        if paths is not None:
+            json_body["paths"] = paths
+        try:
+            url = self._get_url(self.COMMIT_PATH.format(session_id=session_id))
+            response = self._httpx_client.post(url, json=json_body)
+            if response.status_code != 200:
+                raise build_api_exception_from_httpx(
+                    response, "commit isolated session"
+                )
+            return IsolatedCommitResult(**response.json())
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 

@@ -35,6 +35,7 @@ const (
 	jupyterReplyFinalizeEnv    = "EXECD_JUPYTER_REPLY_FINALIZE_TIMEOUT"
 	jupyterExecuteAckEnv       = "EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT"
 	isolationConfigEnv         = "EXECD_ISOLATION_CONFIG"
+	isolationDiffMaxBytesEnv   = "EXECD_ISOLATION_DIFF_MAX_BYTES"
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
@@ -50,6 +51,8 @@ func InitFlags() {
 	JupyterReplyFinalizeTimeout = 2 * time.Second
 	JupyterExecuteAcknowledgmentTimeout = 5 * time.Second
 	IsolationConfigPath = ""
+	IsolationDiffMaxBytes = 0
+	IsolationDiffMaxBytesSet = false
 	InitMode = false
 	LifecycleStartupStatusFile = ""
 	RuntimeInit = false
@@ -121,6 +124,24 @@ func InitFlags() {
 		IsolationConfigPath = v
 	}
 	flag.StringVar(&IsolationConfigPath, "isolation-config", IsolationConfigPath, "Path to isolation TOML config file (default: built-in defaults)")
+
+	if v := os.Getenv(isolationDiffMaxBytesEnv); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed < 0 {
+			stdlog.Panicf("Invalid %s=%s: must be a non-negative integer", isolationDiffMaxBytesEnv, v)
+		}
+		IsolationDiffMaxBytes = parsed
+		IsolationDiffMaxBytesSet = true
+	}
+	flag.Func("isolation-diff-max-bytes", "Maximum uncompressed upper-directory size in bytes for isolated session diff (0 disables limit; overrides isolation config)", func(raw string) error {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			return strconv.ErrSyntax
+		}
+		IsolationDiffMaxBytes = parsed
+		IsolationDiffMaxBytesSet = true
+		return nil
+	})
 
 	// Init mode must be enabled explicitly; bootstrap.sh passes it together
 	// with EXECD_INIT so the shell's exec/background decision stays in lockstep.

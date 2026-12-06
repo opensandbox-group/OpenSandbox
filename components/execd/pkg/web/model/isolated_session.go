@@ -255,6 +255,20 @@ type ListIsolatedSessionsResponse struct {
 	Sessions []IsolatedSessionSummary `json:"sessions"`
 }
 
+// Diff & Commit
+
+type IsolatedCommitRequest struct {
+	Paths           []string `json:"paths,omitempty"`
+	ResetUpperAfter bool     `json:"reset_upper_after,omitempty"`
+}
+
+type IsolatedCommitResponse struct {
+	CommittedPaths []string `json:"committed_paths"`
+	FilesWritten   int      `json:"files_written"`
+	EntriesDeleted int      `json:"entries_deleted"`
+	UpperReset     bool     `json:"upper_reset"`
+}
+
 // Capabilities
 
 type CapabilitiesResponse struct {

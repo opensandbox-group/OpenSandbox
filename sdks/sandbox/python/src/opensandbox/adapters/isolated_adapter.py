@@ -21,6 +21,7 @@ Adapter for /v1/isolated/* endpoints using direct httpx + SSE streaming.
 
 import json
 import logging
+from collections.abc import AsyncIterator
 
 import httpx
 
@@ -42,6 +43,7 @@ from opensandbox.models.isolated import (
     CreateIsolatedSessionRequest,
     IsolatedBackgroundRun,
     IsolatedCapabilities,
+    IsolatedCommitResult,
     IsolatedRunLogs,
     IsolatedRunOpts,
     IsolatedRunStatus,
@@ -212,6 +214,24 @@ class IsolationSessionHandle(IsolationSession):
     async def get(self) -> IsolatedSessionState:
         return await self._adapter._get(self._info.session_id)
 
+    async def diff(self, *, path: str | None = None) -> bytes:
+        return await self._adapter.diff(self._info.session_id, path=path)
+
+    def diff_stream(self, *, path: str | None = None) -> AsyncIterator[bytes]:
+        return self._adapter.diff_stream(self._info.session_id, path=path)
+
+    async def commit(
+        self,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        return await self._adapter.commit(
+            self._info.session_id,
+            paths=paths,
+            reset_upper_after=reset_upper_after,
+        )
+
     async def delete(self) -> None:
         return await self._adapter._delete(self._info.session_id)
 
@@ -227,6 +247,8 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
     RUN_PATH = "/v1/isolated/session/{session_id}/run"
     RUN_STATUS_PATH = "/v1/isolated/session/{session_id}/runs/{run_id}"
     RUN_LOGS_PATH = "/v1/isolated/session/{session_id}/runs/{run_id}/logs"
+    DIFF_PATH = "/v1/isolated/session/{session_id}/diff"
+    COMMIT_PATH = "/v1/isolated/session/{session_id}/commit"
     SESSIONS_PATH = "/v1/isolated/sessions"
     CAPABILITIES_PATH = "/v1/isolated/capabilities"
 
@@ -262,6 +284,22 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         # status opt-in would cause duplicate execution on a resent SSE POST.
         self._sse_client = httpx.AsyncClient(
             headers=sse_headers,
+            timeout=httpx.Timeout(
+                connect=timeout_seconds,
+                read=None,
+                write=timeout_seconds,
+                pool=None,
+            ),
+            transport=streaming_transport(self.connection_config.transport),
+            **build_async_redirect_client_options(self.connection_config, base_url),
+        )
+
+        stream_headers = {
+            **headers,
+            "Accept": "application/gzip",
+        }
+        self._stream_client = httpx.AsyncClient(
+            headers=stream_headers,
             timeout=httpx.Timeout(
                 connect=timeout_seconds,
                 read=None,
@@ -462,6 +500,66 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
                 raise build_api_exception_from_httpx(
                     response, "delete isolated session"
                 )
+        except Exception as e:
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def diff_stream(
+        self, session_id: str, *, path: str | None = None
+    ) -> AsyncIterator[bytes]:
+        if not (session_id and session_id.strip()):
+            raise InvalidArgumentException("session_id cannot be empty")
+        url = self._get_url(self.DIFF_PATH.format(session_id=session_id))
+        params = {"path": path} if path else None
+
+        async def _iter() -> AsyncIterator[bytes]:
+            stream_cm = self._stream_client.stream("GET", url, params=params)
+            response = None
+            try:
+                response = await stream_cm.__aenter__()
+                if response.status_code != 200:
+                    await response.aread()
+                    raise build_api_exception_from_httpx(
+                        response, "diff isolated session"
+                    )
+                async for chunk in response.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            except Exception as e:
+                raise ExceptionConverter.to_sandbox_exception(e) from e
+            finally:
+                if response is not None:
+                    await stream_cm.__aexit__(None, None, None)
+
+        return _iter()
+
+    async def diff(
+        self, session_id: str, *, path: str | None = None
+    ) -> bytes:
+        chunks = [
+            chunk async for chunk in self.diff_stream(session_id, path=path)
+        ]
+        return b"".join(chunks)
+
+    async def commit(
+        self,
+        session_id: str,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        if not (session_id and session_id.strip()):
+            raise InvalidArgumentException("session_id cannot be empty")
+        json_body: dict = {"reset_upper_after": reset_upper_after}
+        if paths is not None:
+            json_body["paths"] = paths
+        try:
+            url = self._get_url(self.COMMIT_PATH.format(session_id=session_id))
+            response = await self._httpx_client.post(url, json=json_body)
+            if response.status_code != 200:
+                raise build_api_exception_from_httpx(
+                    response, "commit isolated session"
+                )
+            return IsolatedCommitResult(**response.json())
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 

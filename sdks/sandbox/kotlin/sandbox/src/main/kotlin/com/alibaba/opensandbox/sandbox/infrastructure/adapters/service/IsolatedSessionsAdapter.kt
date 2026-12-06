@@ -26,6 +26,8 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.HardeningLay
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.HardeningStatus
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedBackgroundRun
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCommitRequest
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCommitResult
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunLogs
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
@@ -45,15 +47,21 @@ import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandb
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.Headers
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.slf4j.LoggerFactory
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Serializable
 private data class IsolatedCreateBody(
@@ -188,6 +196,57 @@ private data class HardeningLayerStateResponse(
     val message: String? = null,
 )
 
+@Serializable
+private data class IsolatedCommitBody(
+    val paths: List<String>? = null,
+    val reset_upper_after: Boolean = false,
+)
+
+@Serializable
+private data class IsolatedCommitWireResponse(
+    val committed_paths: List<String> = emptyList(),
+    val files_written: Int = 0,
+    val entries_deleted: Int = 0,
+    val upper_reset: Boolean = false,
+)
+
+private const val SERVER_PROXY_API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
+
+private class ResponseOwnedInputStream(
+    delegate: InputStream,
+    private val response: Response,
+) : FilterInputStream(delegate) {
+    private val closed = AtomicBoolean(false)
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            try {
+                super.close()
+            } finally {
+                response.close()
+            }
+        }
+    }
+}
+
+private class ServerProxyApiKeyRedirectInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        if (request.header(SERVER_PROXY_API_KEY_HEADER) == null) {
+            return chain.proceed(request)
+        }
+        val origin = chain.call().request().url
+        val sameOrigin =
+            origin.scheme == request.url.scheme &&
+                origin.host == request.url.host &&
+                origin.port == request.url.port
+        if (sameOrigin) {
+            return chain.proceed(request)
+        }
+        return chain.proceed(request.newBuilder().removeHeader(SERVER_PROXY_API_KEY_HEADER).build())
+    }
+}
+
 private fun HardeningLayerStateResponse.toDomain(): HardeningLayerState = HardeningLayerState(state = state, message = message)
 
 private val json = Json { ignoreUnknownKeys = true }
@@ -220,6 +279,12 @@ private class IsolationSessionHandle(
 
     override fun get(): IsolatedSessionState = adapter.getInternal(info.sessionId)
 
+    override fun diff(path: String?): ByteArray = adapter.diff(info.sessionId, path)
+
+    override fun openDiffStream(path: String?): InputStream = adapter.openDiffStream(info.sessionId, path)
+
+    override fun commit(request: IsolatedCommitRequest): IsolatedCommitResult = adapter.commit(info.sessionId, request)
+
     override fun delete() = adapter.deleteInternal(info.sessionId)
 }
 
@@ -230,6 +295,37 @@ internal class IsolatedSessionsAdapter(
     private val logger = LoggerFactory.getLogger(IsolatedSessionsAdapter::class.java)
     private val execdBaseUrl =
         "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val jsonHttpClient: OkHttpClient by lazy {
+        httpClientProvider.httpClient.newBuilder()
+            .addNetworkInterceptor(ServerProxyApiKeyRedirectInterceptor())
+            .build()
+    }
+    private val diffTransferClient: OkHttpClient by lazy {
+        httpClientProvider.transferClient.newBuilder()
+            .addNetworkInterceptor(ServerProxyApiKeyRedirectInterceptor())
+            .build()
+    }
+    private val sseHttpClient: OkHttpClient by lazy {
+        httpClientProvider.sseClient.newBuilder()
+            .addNetworkInterceptor(ServerProxyApiKeyRedirectInterceptor())
+            .build()
+    }
+
+    private fun buildExecdHeaders(): Headers {
+        val builder = execdEndpoint.headers.toHeaders().newBuilder()
+        if (httpClientProvider.config.useServerProxy) {
+            val apiKey = httpClientProvider.config.getApiKey()
+            val hasExplicitKey =
+                builder[SERVER_PROXY_API_KEY_HEADER] != null ||
+                    httpClientProvider.config.headers.keys.any {
+                        it.equals(SERVER_PROXY_API_KEY_HEADER, ignoreCase = true)
+                    }
+            if (apiKey.isNotBlank() && !hasExplicitKey) {
+                builder.set(SERVER_PROXY_API_KEY_HEADER, apiKey)
+            }
+        }
+        return builder.build()
+    }
 
     override fun create(request: CreateIsolatedSessionRequest): IsolationSession {
         require(request.workspace != null || !request.overlays.isNullOrEmpty()) {
@@ -268,10 +364,10 @@ internal class IsolatedSessionsAdapter(
                             .encodeToString(IsolatedCreateBody.serializer(), body)
                             .toRequestBody("application/json".toMediaType()),
                     )
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "create isolated session")
                 val resp =
                     json.decodeResponseBody(
@@ -298,10 +394,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/session/$sessionId")
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "attach isolated session")
                 val resp =
                     json.decodeResponseBody(
@@ -349,10 +445,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/session/$sessionId")
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated session")
                 val resp =
                     json.decodeResponseBody(
@@ -414,12 +510,12 @@ internal class IsolatedSessionsAdapter(
                             .encodeToString(IsolatedRunBody.serializer(), body)
                             .toRequestBody("application/json".toMediaType()),
                     )
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
             val execution = Execution()
 
-            httpClientProvider.sseClient.newCall(httpRequest).execute().use { response ->
+            sseHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "run in isolated session")
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, null)
@@ -460,10 +556,10 @@ internal class IsolatedSessionsAdapter(
                             .encodeToString(IsolatedRunBody.serializer(), body)
                             .toRequestBody("application/json".toMediaType()),
                     )
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 if (response.code != 202) {
                     throw response.toSandboxApiException { statusCode, body ->
                         "run background in isolated session failed. Status: $statusCode, Body: $body"
@@ -497,10 +593,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/session/$sessionId/runs/$runId")
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated run status")
                 val resp =
                     json.decodeResponseBody(
@@ -541,10 +637,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url(urlBuilder.build())
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated run logs")
                 val bytes = response.body!!.bytes()
                 val text = bytes.toString(Charsets.UTF_8)
@@ -565,10 +661,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/session/$sessionId")
                     .delete()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "delete isolated session")
             }
         } catch (e: Exception) {
@@ -582,10 +678,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/capabilities")
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated capabilities")
                 val resp =
                     json.decodeResponseBody(
@@ -627,10 +723,10 @@ internal class IsolatedSessionsAdapter(
                 Request.Builder()
                     .url("$execdBaseUrl/v1/isolated/sessions")
                     .get()
-                    .headers(execdEndpoint.headers.toHeaders())
+                    .headers(buildExecdHeaders())
                     .build()
 
-            httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "list isolated sessions")
                 val resp =
                     json.decodeResponseBody(
@@ -639,7 +735,7 @@ internal class IsolatedSessionsAdapter(
                         "list isolated sessions",
                     )
                 return resp.sessions.map { summary ->
-                    IsolatedSessionSummary(
+                    return@map IsolatedSessionSummary(
                         sessionId = summary.session_id,
                         status = summary.status,
                         createdAt = summary.created_at?.let { parseDateTime(it) },
@@ -647,6 +743,105 @@ internal class IsolatedSessionsAdapter(
                         idleRemainingSeconds = summary.idle_remaining_seconds,
                     )
                 }
+            }
+        } catch (e: Exception) {
+            throw e.toSandboxException()
+        }
+    }
+
+    override fun openDiffStream(
+        sessionId: String,
+        path: String?,
+    ): InputStream {
+        require(sessionId.isNotBlank()) { "sessionId cannot be empty" }
+        try {
+            val urlBuilder =
+                "$execdBaseUrl/v1/isolated/session".toHttpUrl().newBuilder()
+                    .addPathSegment(sessionId)
+                    .addPathSegment("diff")
+            if (!path.isNullOrEmpty()) {
+                urlBuilder.addQueryParameter("path", path)
+            }
+            val httpRequest =
+                Request.Builder()
+                    .url(urlBuilder.build())
+                    .get()
+                    .headers(buildExecdHeaders())
+                    .header("Accept", "application/gzip")
+                    .build()
+
+            val response = diffTransferClient.newCall(httpRequest).execute()
+            if (!response.isSuccessful) {
+                try {
+                    throw response.toSandboxApiException { statusCode, body ->
+                        "diff isolated session failed. Status: $statusCode, Body: $body"
+                    }
+                } catch (e: Exception) {
+                    response.close()
+                    throw e
+                }
+            }
+            val responseBody =
+                response.body ?: run {
+                    response.close()
+                    throw IllegalStateException("diff isolated session returned null body")
+                }
+            return ResponseOwnedInputStream(responseBody.byteStream(), response)
+        } catch (e: Exception) {
+            throw e.toSandboxException()
+        }
+    }
+
+    override fun diff(
+        sessionId: String,
+        path: String?,
+    ): ByteArray {
+        openDiffStream(sessionId, path).use { stream ->
+            return stream.readBytes()
+        }
+    }
+
+    override fun commit(
+        sessionId: String,
+        request: IsolatedCommitRequest,
+    ): IsolatedCommitResult {
+        require(sessionId.isNotBlank()) { "sessionId cannot be empty" }
+        try {
+            val url =
+                "$execdBaseUrl/v1/isolated/session".toHttpUrl().newBuilder()
+                    .addPathSegment(sessionId)
+                    .addPathSegment("commit")
+                    .build()
+            val body =
+                IsolatedCommitBody(
+                    paths = request.paths,
+                    reset_upper_after = request.resetUpperAfter,
+                )
+            val httpRequest =
+                Request.Builder()
+                    .url(url)
+                    .post(
+                        json
+                            .encodeToString(IsolatedCommitBody.serializer(), body)
+                            .toRequestBody("application/json".toMediaType()),
+                    )
+                    .headers(buildExecdHeaders())
+                    .build()
+
+            jsonHttpClient.newCall(httpRequest).execute().use { response ->
+                ensureSuccess(response, "commit isolated session")
+                val resp =
+                    json.decodeResponseBody(
+                        IsolatedCommitWireResponse.serializer(),
+                        response.body!!.string(),
+                        "commit isolated session",
+                    )
+                return IsolatedCommitResult(
+                    committedPaths = resp.committed_paths,
+                    filesWritten = resp.files_written,
+                    entriesDeleted = resp.entries_deleted,
+                    upperReset = resp.upper_reset,
+                )
             }
         } catch (e: Exception) {
             throw e.toSandboxException()

@@ -31,6 +31,7 @@ from opensandbox.models.isolated import (
     CreateIsolatedSessionRequest,
     IsolatedBackgroundRun,
     IsolatedCapabilities,
+    IsolatedCommitResult,
     IsolatedRunLogs,
     IsolatedRunOpts,
     IsolatedRunStatus,
@@ -92,6 +93,23 @@ class IsolationSessionSync(Protocol):
 
     def get(self) -> IsolatedSessionState: ...
 
+    def diff(self, *, path: str | None = None) -> bytes:
+        """Download a persisted overlay upper directory as ``.tar.gz`` bytes."""
+        ...
+
+    def diff_stream(self, *, path: str | None = None) -> Iterator[bytes]:
+        """Stream a persisted overlay upper directory as ``.tar.gz`` chunks."""
+        ...
+
+    def commit(
+        self,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        """Atomically merge persisted overlay upper changes into lower mounts."""
+        ...
+
     def delete(self) -> None: ...
 
 
@@ -115,6 +133,28 @@ class IsolationServiceSync(Protocol):
     def capabilities(self) -> IsolatedCapabilities: ...
 
     def list(self) -> list[IsolatedSessionSummary]: ...
+
+    def diff(
+        self, session_id: str, *, path: str | None = None
+    ) -> bytes:
+        """Download a persisted overlay upper directory as ``.tar.gz`` bytes."""
+        ...
+
+    def diff_stream(
+        self, session_id: str, *, path: str | None = None
+    ) -> Iterator[bytes]:
+        """Stream a persisted overlay upper directory as ``.tar.gz`` chunks."""
+        ...
+
+    def commit(
+        self,
+        session_id: str,
+        *,
+        paths: list[str] | None = None,
+        reset_upper_after: bool = False,
+    ) -> IsolatedCommitResult:
+        """Atomically merge persisted overlay upper changes into lower mounts."""
+        ...
 
     def run_once(
         self,

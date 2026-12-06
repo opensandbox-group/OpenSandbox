@@ -93,3 +93,151 @@ public interface IIsolatedSessions
     Task<IReadOnlyList<IsolatedSessionSummary>> ListAsync(
         CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Additive overlay artifact recovery capability (<c>diff</c> and <c>commit</c>) for
+/// <see cref="IIsolationSession"/> handles, keeping <see cref="IIsolationSession"/> source-compatible.
+/// </summary>
+public interface IIsolationSessionArtifacts : IIsolationSession
+{
+    Task<byte[]> DiffAsync(
+        string? path = null,
+        CancellationToken cancellationToken = default);
+
+    Task<Stream> OpenDiffStreamAsync(
+        string? path = null,
+        CancellationToken cancellationToken = default);
+
+    Task<IsolatedCommitResult> CommitAsync(
+        IsolatedCommitRequest? request = null,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Additive overlay artifact recovery capability (<c>diff</c> and <c>commit</c>) for
+/// <see cref="IIsolatedSessions"/> implementations, keeping <see cref="IIsolatedSessions"/>
+/// source-compatible for custom <c>IAdapterFactory</c> implementations.
+/// </summary>
+public interface IIsolatedSessionsArtifacts : IIsolatedSessions
+{
+    Task<byte[]> DiffAsync(
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default);
+
+    Task<Stream> OpenDiffStreamAsync(
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default);
+
+    Task<IsolatedCommitResult> CommitAsync(
+        string sessionId,
+        IsolatedCommitRequest? request = null,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Extension methods exposing <c>DiffAsync</c>, <c>OpenDiffStreamAsync</c>, and <c>CommitAsync</c>
+/// on <see cref="IIsolationSession"/> and <see cref="IIsolatedSessions"/> across all target frameworks.
+/// </summary>
+public static class IsolatedSessionsArtifactsExtensions
+{
+    public static Task<byte[]> DiffAsync(
+        this IIsolationSession session,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (session is null)
+        {
+            throw new ArgumentNullException(nameof(session));
+        }
+        if (session is IIsolationSessionArtifacts artifacts)
+        {
+            return artifacts.DiffAsync(path, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolation session handle does not support overlay diff.");
+    }
+
+    public static Task<Stream> OpenDiffStreamAsync(
+        this IIsolationSession session,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (session is null)
+        {
+            throw new ArgumentNullException(nameof(session));
+        }
+        if (session is IIsolationSessionArtifacts artifacts)
+        {
+            return artifacts.OpenDiffStreamAsync(path, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolation session handle does not support overlay diff streaming.");
+    }
+
+    public static Task<IsolatedCommitResult> CommitAsync(
+        this IIsolationSession session,
+        IsolatedCommitRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (session is null)
+        {
+            throw new ArgumentNullException(nameof(session));
+        }
+        if (session is IIsolationSessionArtifacts artifacts)
+        {
+            return artifacts.CommitAsync(request, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolation session handle does not support overlay commit.");
+    }
+
+    public static Task<byte[]> DiffAsync(
+        this IIsolatedSessions service,
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (service is null)
+        {
+            throw new ArgumentNullException(nameof(service));
+        }
+        if (service is IIsolatedSessionsArtifacts artifacts)
+        {
+            return artifacts.DiffAsync(sessionId, path, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolated sessions adapter does not support overlay diff.");
+    }
+
+    public static Task<Stream> OpenDiffStreamAsync(
+        this IIsolatedSessions service,
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (service is null)
+        {
+            throw new ArgumentNullException(nameof(service));
+        }
+        if (service is IIsolatedSessionsArtifacts artifacts)
+        {
+            return artifacts.OpenDiffStreamAsync(sessionId, path, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolated sessions adapter does not support overlay diff streaming.");
+    }
+
+    public static Task<IsolatedCommitResult> CommitAsync(
+        this IIsolatedSessions service,
+        string sessionId,
+        IsolatedCommitRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (service is null)
+        {
+            throw new ArgumentNullException(nameof(service));
+        }
+        if (service is IIsolatedSessionsArtifacts artifacts)
+        {
+            return artifacts.CommitAsync(sessionId, request, cancellationToken);
+        }
+        throw new NotSupportedException("The configured isolated sessions adapter does not support overlay commit.");
+    }
+}

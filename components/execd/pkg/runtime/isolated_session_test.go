@@ -96,8 +96,8 @@ func newStubIsolator() *stubIsolator {
 			SetprivNetAvailable:    true,
 			UsernsAvailable:        true,
 			UsernsNetAvailable:     true,
-			CommitSupported:        false,
-			DiffSupported:          false,
+			CommitSupported:        true,
+			DiffSupported:          true,
 		},
 	}
 }

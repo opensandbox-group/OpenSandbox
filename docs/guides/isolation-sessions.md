@@ -14,7 +14,10 @@ Isolation sessions run a **long-lived `bash` inside a [bubblewrap](https://githu
 - [How It Works](#how-it-works)
 - [Quick Start](#quick-start)
 - [Session Lifecycle](#session-lifecycle)
+- [Background Runs](#background-runs)
 - [Workspace Modes](#workspace-modes)
+- [Multiple Overlay Mounts](#multiple-overlay-mounts)
+- [Artifact Recovery: Diff and Commit](#artifact-recovery-diff-and-commit)
 - [Bind Mounts and Allowlist](#bind-mounts-and-allowlist)
 - [Profiles and Defaults](#profiles-and-defaults)
 - [Environment, UID, and Networking](#environment-uid-and-networking)
@@ -195,6 +198,8 @@ Under `/v1/isolated/` on execd. Use `X-EXECD-ACCESS-TOKEN` when execd has an acc
 | `POST` | `/session/{id}/run` | Foreground (default): SSE stream `stdout` / `error` / `complete`. Background (`"background": true`): returns `202` with a run handle. Runs on the same session are serialized. |
 | `GET` | `/session/{id}/runs/{runId}` | Background run status: `running`, `exit_code`, `error`, timestamps. |
 | `GET` | `/session/{id}/runs/{runId}/logs` | Background run combined output as plain text, with byte-cursor pagination. |
+| `GET` | `/session/{id}/diff` | Stream a persisted overlay's copy-on-write upper directory as an OCI-compatible `.tar.gz` archive (`?path=<mount>` when multiple persisted overlays exist). |
+| `POST` | `/session/{id}/commit` | Atomically merge persisted overlay upper changes back into lower workspace mounts (`paths`, `reset_upper_after`). |
 | `DELETE` | `/session/{id}` | Destroy. |
 | `GET` | `/capabilities` | Probe. |
 
@@ -292,6 +297,82 @@ A session can carry **several independent overlay mounts** via the `overlays` re
 
 ---
 
+## Artifact Recovery: Diff and Commit
+
+Sessions with at least one persisted overlay mount (`mode: "overlay"` with `persist: true`, the default) support two composable ways to recover copy-on-write changes before deleting the session:
+
+- **`GET /v1/isolated/session/{id}/diff`** — streams an OCI-compatible `.tar.gz` archive of a persisted overlay's upper directory without modifying the lower workspace.
+- **`POST /v1/isolated/session/{id}/commit`** — atomically merges persisted overlay upper changes back into their lower workspace mounts in pure Go without shelling out to `mount` or `rsync`.
+
+Both operations ignore internal `execd` staging files (`.osb-staging-*`) and detached background-run control files (`.execd/background-runs` and root fallback `<run_id>.{log,code,sh}` markers), and both return `409 SESSION_BUSY` while a detached background run is still active on the session.
+
+### Streaming Overlay Diffs (`GET .../diff`)
+
+- Archive entry paths are deterministic, sorted POSIX paths relative to the selected overlay's mount path (never carrying a leading `/`).
+- Kernel `overlayfs` `0/0` character-device whiteouts and files-API `.wh.<name>` markers are normalized to standard 0-byte `.wh.<name>` tar entries so unprivileged callers on any OS can inspect or extract the archive without `CAP_MKNOD`.
+- Opaque directories (`user.overlay.opaque="y"`, `trusted.overlay.opaque="y"`, or `.wh..wh..opq`) emit `dir/` followed immediately by `dir/.wh..wh..opq` before any children.
+- Symlinks in `upper` are exported as `TypeSymlink` entries without dereferencing targets, and `setuid`/`setgid` mode bits on regular files are stripped.
+- When a session has a single persisted overlay, `?path=` can be omitted. When a session has zero persisted overlays (`rw`, `ro`, or `persist: false`) or multiple persisted overlays without `?path=<mount>`, `execd` returns `400 INVALID_REQUEST_BODY` listing the available persisted overlay mount paths.
+- Before sending HTTP `200` headers, `execd` pre-scans uncompressed regular-file bytes in `upper`; if the total exceeds `diff_max_bytes` (default `4 GiB`), it returns `413 PAYLOAD_TOO_LARGE` cleanly as JSON.
+
+### Committing Overlay Changes (`POST .../commit`)
+
+- Accepts an optional JSON body `{"paths": [...], "reset_upper_after": false}` (an empty or omitted body commits all persisted overlays with `reset_upper_after: false`).
+- Multi-overlay commits always apply in shallow-to-deep mount order (matching `bwrap` mount order, e.g. `/` before `/workspace`), regardless of the order in `paths`. Unknown, duplicate, or non-persisted-overlay paths fail with `400 INVALID_REQUEST_BODY` before mutating any lower directory.
+- Returns `{"committed_paths": [...], "files_written": N, "entries_deleted": M, "upper_reset": bool}`.
+- Every upper scan and lower mutation uses FD-pinned, non-symlink-following operations (`O_DIRECTORY | O_NOFOLLOW`, `openat`, atomic staged temp files + `renameat`), preventing symlink-escape attacks from either `upper` or `lower` while stripping `setuid`/`setgid` bits on committed regular files.
+- **`reset_upper_after: true` vs. `false` and kernel `overlayfs` semantics:** because Linux `overlayfs` pins `<work>/work`, caches dentry lookups, and treats direct mutations to underlying lower filesystems under a live mount as undefined behavior, setting `reset_upper_after: true` cleanly stops the current `bwrap` generation before merging, clears the contents of each committed upper directory and persisted work directory while unmounted, and starts a fresh `bwrap` shell on the same `session_id` over the newly committed lower mounts (resetting in-memory shell variables and functions while keeping `session_id` active). With `reset_upper_after: false` (the default), the `bwrap` shell and its in-memory variables stay running and `upper` continues shadowing `lower`; if you mutated the overlay via `session.files.*` (`.wh.*` markers) or share the lower directory across concurrent sessions and need a clean kernel `overlayfs` mount for subsequent `session.run` calls, set `reset_upper_after: true`.
+
+### Examples
+
+```bash
+# Stream diff to a local archive (omit ?path= when the session has 1 persisted overlay).
+curl -fsSL "http://localhost:44772/v1/isolated/session/$SESSION/diff?path=/workspace" -o diff.tar.gz
+
+# Commit all persisted overlays and reset upper/work for the next stage.
+curl -s -X POST "http://localhost:44772/v1/isolated/session/$SESSION/commit" \
+  -H "Content-Type: application/json" \
+  -d '{"reset_upper_after": true}'
+```
+
+```python
+# Python SDK (async; sync handle exposes matching .diff / .diff_stream / .commit)
+archive_bytes = await session.diff(path="/workspace")
+async for chunk in session.diff_stream(path="/workspace"):
+    ...
+result = await session.commit(paths=["/workspace"], reset_upper_after=True)
+```
+
+```ts
+// JavaScript / TypeScript SDK
+const archive = await session.diff({ path: "/workspace" });
+const result = await session.commit({ paths: ["/workspace"], reset_upper_after: true });
+```
+
+```go
+// Go SDK
+rc, err := session.Diff(ctx, opensandbox.IsolatedDiffOptions{Path: "/workspace"})
+if err == nil {
+    defer rc.Close()
+}
+res, err := session.Commit(ctx, opensandbox.IsolatedCommitRequest{ResetUpperAfter: true})
+```
+
+```kotlin
+// Kotlin / Java SDK
+val archive: ByteArray = session.diff("/workspace")
+val result = session.commit(IsolatedCommitRequest(paths = listOf("/workspace"), resetUpperAfter = true))
+```
+
+```csharp
+// C# SDK (using OpenSandbox.Services;)
+byte[] archive = await session.DiffAsync("/workspace");
+IsolatedCommitResult result = await session.CommitAsync(
+    new IsolatedCommitRequest(Paths: new[] { "/workspace" }, ResetUpperAfter: true));
+```
+
+---
+
 ## Bind Mounts and Allowlist
 
 - **`extra_writable`** — paths bind-mounted read-write at the same path (`source == destination`).
@@ -382,20 +463,20 @@ curl -s http://localhost:44772/v1/isolated/capabilities
 {
   "available": true,
   "isolator": "bwrap",
-  "version": "0.9.0",
+  "version": "0.11.0",
   "setpriv_available": true,
   "userns_available": false,
   "setpriv_net_available": true,
   "userns_net_available": false,
-  "commit_supported": false,
-  "diff_supported": false
+  "commit_supported": true,
+  "diff_supported": true
 }
 ```
 
 - `available: false` — the trusted native workload gate is missing or untrusted, bubblewrap is missing, or the host can't create the required namespaces (missing `CAP_SYS_ADMIN`, restricted user-ns sysctl, etc.).
 - `setpriv_available` / `userns_available` — whether sessions with `uid_mode: "setpriv"` or `"userns"` can be created. `setpriv_available` reflects only execd's **default** UID/GID; a session that requests a different UID/GID may still return `503 NOT_SUPPORTED` when identity switching is unavailable.
 - `setpriv_net_available` / `userns_net_available` — whether the uid mode can also create the private network namespace required by `share_net: false`. In setpriv mode bwrap's loopback setup needs `CAP_NET_ADMIN` in the execd container; userns mode owns its network namespace and usually tracks `userns_available`. When a request asks for `share_net: false` in a mode whose flag is false, execd rejects it up front with `503 NOT_SUPPORTED` and a diagnostic message instead of failing inside bubblewrap with an opaque workload-gate error.
-- `commit_supported` / `diff_supported` — Phase 2 stubs, currently return `503`.
+- `commit_supported` / `diff_supported` — whether persisted overlay `commit` and `diff` are supported on `upper_root` (requires `available: true` and a passing startup `overlayfs` mount probe on `upper_root`).
 
 ---
 
@@ -406,6 +487,7 @@ Point execd at an optional TOML file:
 | Flag | Env |
 |---|---|
 | `--isolation-config` | `EXECD_ISOLATION_CONFIG` |
+| `--isolation-diff-max-bytes` | `EXECD_ISOLATION_DIFF_MAX_BYTES` |
 
 ```toml
 # Parent directory for per-session overlay upper dirs.
@@ -415,6 +497,10 @@ upper_root = "/var/lib/execd/isolation"
 # Existing sessions can write beyond this value.
 # Default: 8 GiB. Set to 0 to disable the allocation check.
 upper_max_bytes = 8589934592  # 8 GiB
+
+# Maximum uncompressed regular-file bytes exported by GET .../diff before
+# returning 413 Payload Too Large. Default: 4 GiB. Set to 0 to disable.
+diff_max_bytes = 4294967296  # 4 GiB
 
 # Sources allowed for extra_writable / binds (symlink-resolved).
 # Default: ["/workspace", "/mnt", "/media", "/data"]. Empty = reject all.
@@ -431,13 +517,12 @@ Deleting an overlay session can restore admission once its cleanup succeeds and 
 
 BatchSandbox creation rejects requests that enable execd isolation when the administrator's container template explicitly drops `SYS_ADMIN`. The server does not override the administrator's capability drop.
 
-Note: `/capabilities` reports `available: false` when the native workload gate cannot be opened as a trusted executable or when bwrap itself cannot be started (missing binary or missing namespace capabilities). A missing `overlayfs` does **not** flip `available` — the overlay probe only influences Phase 2 `commit`/`diff` support, and default overlay-mode session creation can still fail at runtime on such hosts. If you rely on `workspace.mode: "overlay"`, verify `overlayfs` support directly on the host.
+Note: `/capabilities` reports `available: false` when the native workload gate cannot be opened as a trusted executable or when bwrap itself cannot be started (missing binary or missing namespace capabilities). A missing `overlayfs` does **not** flip `available` — the overlay probe sets `commit_supported` and `diff_supported` to `false` (causing `/commit` and `/diff` to return `503 NOT_SUPPORTED`), and default overlay-mode session creation can still fail at runtime on such hosts. If you rely on `workspace.mode: "overlay"`, verify `overlayfs` support directly on the host.
 
 ---
 
 ## Limitations
 
-- **`diff` / `commit` are Phase 2 stubs**, currently return `503`.
 - **No hardware-level guarantee.** Namespaces + seccomp only; pair with a secure runtime for kernel-exploit defense.
 - **Linux only.** Non-Linux builds return `available: false`.
 - **Serialized runs per session** — create multiple sessions for parallelism.

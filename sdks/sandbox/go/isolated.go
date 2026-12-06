@@ -229,6 +229,30 @@ type IsolatedCapabilities struct {
 	Hardening        *HardeningStatus `json:"hardening,omitempty"`
 }
 
+// IsolatedDiffOptions configures GET /v1/isolated/session/{sessionId}/diff.
+type IsolatedDiffOptions struct {
+	// Path selects which persisted overlay mount to diff when the session has
+	// multiple persisted overlays. Leave empty when the session has a single
+	// persisted overlay.
+	Path string
+}
+
+// IsolatedCommitRequest configures POST /v1/isolated/session/{sessionId}/commit.
+// A zero-valued request commits all persisted overlays without resetting upper.
+type IsolatedCommitRequest struct {
+	Paths           []string `json:"paths,omitempty"`
+	ResetUpperAfter bool     `json:"reset_upper_after,omitempty"`
+}
+
+// IsolatedCommitResult summarizes the lower-workspace mutations performed by
+// IsolatedCommit / IsolationSession.Commit.
+type IsolatedCommitResult struct {
+	CommittedPaths []string `json:"committed_paths"`
+	FilesWritten   int      `json:"files_written"`
+	EntriesDeleted int      `json:"entries_deleted"`
+	UpperReset     bool     `json:"upper_reset"`
+}
+
 // IsolatedCreate creates an isolated bash session.
 func (e *ExecdClient) IsolatedCreate(ctx context.Context, req CreateIsolatedSessionRequest) (*IsolatedSessionInfo, error) {
 	var result IsolatedSessionInfo
@@ -385,6 +409,102 @@ func (e *ExecdClient) IsolatedRunLogs(ctx context.Context, sessionID, runID stri
 func (e *ExecdClient) IsolatedDelete(ctx context.Context, sessionID string) error {
 	path := "/v1/isolated/session/" + url.PathEscape(sessionID)
 	return e.client.doRequest(ctx, http.MethodDelete, path, nil, nil)
+}
+
+// IsolatedDiff streams a persisted overlay upper directory as an OCI-compatible
+// .tar.gz archive. The caller must close the returned io.ReadCloser.
+func (e *ExecdClient) IsolatedDiff(ctx context.Context, sessionID string, opts ...IsolatedDiffOptions) (io.ReadCloser, error) {
+	if sessionID == "" {
+		return nil, &InvalidArgumentError{Field: "sessionID", Message: "must not be empty"}
+	}
+	reqPath := "/v1/isolated/session/" + url.PathEscape(sessionID) + "/diff"
+	if len(opts) > 0 && opts[0].Path != "" {
+		params := url.Values{}
+		params.Set("path", opts[0].Path)
+		reqPath += "?" + params.Encode()
+	}
+
+	var resp *http.Response
+	err := e.client.withRetry(ctx, func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.client.baseURL+reqPath, nil)
+		if err != nil {
+			return fmt.Errorf("opensandbox: create request: %w", err)
+		}
+		req.Header.Set("User-Agent", "OpenSandbox-Go-SDK/"+Version)
+		for k, v := range e.client.headers {
+			req.Header.Set(k, v)
+		}
+		if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
+			req.Header.Set(e.client.authHeader, e.client.apiKey)
+		}
+		req.Header.Set("Accept", "application/gzip")
+
+		r, err := doAttempt(e.client.transferHTTPClient(), req)
+		if err != nil {
+			return fmt.Errorf("opensandbox: do request: %w", err)
+		}
+		if r.StatusCode >= 400 {
+			defer r.Body.Close()
+			return handleError(r)
+		}
+		r.Body = keepAttemptBody(ctx, r.Body)
+		resp = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// IsolatedCommit atomically merges persisted overlay upper changes back into
+// their lower workspace mounts in shallow-to-deep mount order.
+func (e *ExecdClient) IsolatedCommit(ctx context.Context, sessionID string, req IsolatedCommitRequest) (*IsolatedCommitResult, error) {
+	if sessionID == "" {
+		return nil, &InvalidArgumentError{Field: "sessionID", Message: "must not be empty"}
+	}
+	var result IsolatedCommitResult
+	path := "/v1/isolated/session/" + url.PathEscape(sessionID) + "/commit"
+	if err := e.client.doRequest(ctx, http.MethodPost, path, req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// Diff streams a persisted overlay upper directory of this session as a .tar.gz
+// archive. The caller must close the returned io.ReadCloser.
+func (s *IsolationSession) Diff(ctx context.Context, opts ...IsolatedDiffOptions) (io.ReadCloser, error) {
+	if s.sandbox.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.sandbox.execd.IsolatedDiff(ctx, s.info.SessionID, opts...)
+}
+
+// Commit merges persisted overlay upper changes of this session back into the
+// lower workspace mount(s).
+func (s *IsolationSession) Commit(ctx context.Context, req IsolatedCommitRequest) (*IsolatedCommitResult, error) {
+	if s.sandbox.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.sandbox.execd.IsolatedCommit(ctx, s.info.SessionID, req)
+}
+
+// IsolationDiff streams a persisted overlay upper directory of sessionID as a
+// .tar.gz archive. The caller must close the returned io.ReadCloser.
+func (s *Sandbox) IsolationDiff(ctx context.Context, sessionID string, opts ...IsolatedDiffOptions) (io.ReadCloser, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.IsolatedDiff(ctx, sessionID, opts...)
+}
+
+// IsolationCommit merges persisted overlay upper changes of sessionID back into
+// the lower workspace mount(s).
+func (s *Sandbox) IsolationCommit(ctx context.Context, sessionID string, req IsolatedCommitRequest) (*IsolatedCommitResult, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.IsolatedCommit(ctx, sessionID, req)
 }
 
 // IsolatedCapabilities retrieves isolation capabilities.

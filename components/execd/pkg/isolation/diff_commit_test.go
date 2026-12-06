@@ -1,0 +1,411 @@
+//go:build unix
+
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package isolation
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type tarRecord struct {
+	Name     string
+	Typeflag byte
+	Body     string
+	Linkname string
+	Mode     int64
+}
+
+func decodeTarGz(t *testing.T, archive []byte) []tarRecord {
+	t.Helper()
+	gzr, err := gzip.NewReader(bytes.NewReader(archive))
+	require.NoError(t, err)
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	var records []tarRecord
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		body, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		records = append(records, tarRecord{
+			Name:     hdr.Name,
+			Typeflag: hdr.Typeflag,
+			Body:     string(body),
+			Linkname: hdr.Linkname,
+			Mode:     hdr.Mode,
+		})
+	}
+	return records
+}
+
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
+func TestDiffAndCommit_MergedViewMutationsAndSymlinks(t *testing.T) {
+	lower := realTempDir(t)
+	upper := realTempDir(t)
+
+	// Populate initial lower state.
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "keep.txt"), []byte("keep"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "delete_me.txt"), []byte("gone"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(lower, "replaced_dir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "replaced_dir", "old.txt"), []byte("old"), 0o644))
+
+	mv := NewMergedView(lower, upper, WorkspaceOverlay, uint32(os.Getuid()), uint32(os.Getgid()))
+	require.NoError(t, mv.WriteFile(filepath.Join(lower, "added.txt"), []byte("hello"), 0o755))
+	require.NoError(t, mv.Remove(filepath.Join(lower, "delete_me.txt")))
+	require.NoError(t, mv.RemoveAll(filepath.Join(lower, "replaced_dir")))
+	require.NoError(t, mv.MkdirAll(filepath.Join(lower, "replaced_dir"), 0o755))
+	require.NoError(t, mv.WriteFile(filepath.Join(lower, "replaced_dir", "new.txt"), []byte("fresh"), 0o640))
+
+	// Add an in-repo relative symlink and a setuid file in upper to verify
+	// symlinks are preserved as links and setuid/setgid bits are stripped.
+	require.NoError(t, os.Symlink("added.txt", filepath.Join(upper, "bin_link")))
+	setuidPath := filepath.Join(upper, "setuid_tool")
+	require.NoError(t, os.WriteFile(setuidPath, []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Chmod(setuidPath, 0o755|os.ModeSetuid|os.ModeSetgid))
+
+	plan, err := PrepareUpperDiff(upper, 0, ArtifactFilter{})
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, plan.WriteTarGz(context.Background(), &buf))
+	records := decodeTarGz(t, buf.Bytes())
+
+	var names []string
+	byName := make(map[string]tarRecord, len(records))
+	for _, rec := range records {
+		names = append(names, rec.Name)
+		byName[rec.Name] = rec
+	}
+
+	assert.Equal(t, []string{
+		".wh.delete_me.txt",
+		"added.txt",
+		"bin_link",
+		"replaced_dir/",
+		"replaced_dir/.wh..wh..opq",
+		"replaced_dir/new.txt",
+		"setuid_tool",
+	}, names)
+
+	assert.Equal(t, byte(tar.TypeSymlink), byName["bin_link"].Typeflag)
+	assert.Equal(t, "added.txt", byName["bin_link"].Linkname)
+	assert.Equal(t, int64(0o755), byName["setuid_tool"].Mode)
+
+	stats, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 5, stats.FilesWritten)   // added.txt, bin_link, replaced_dir, replaced_dir/new.txt, setuid_tool
+	assert.Equal(t, 2, stats.EntriesDeleted) // delete_me.txt, replaced_dir
+
+	_, err = os.Lstat(filepath.Join(lower, "delete_me.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	_, err = os.Lstat(filepath.Join(lower, "replaced_dir", "old.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	newContent, err := os.ReadFile(filepath.Join(lower, "replaced_dir", "new.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "fresh", string(newContent))
+
+	linkDest, err := os.Readlink(filepath.Join(lower, "bin_link"))
+	require.NoError(t, err)
+	assert.Equal(t, "added.txt", linkDest)
+
+	setuidInfo, err := os.Lstat(filepath.Join(lower, "setuid_tool"))
+	require.NoError(t, err)
+	assert.Zero(t, setuidInfo.Mode()&(os.ModeSetuid|os.ModeSetgid), "setuid/setgid bits must be stripped on commit")
+}
+
+func TestDiffAndCommit_InternalArtifactFiltering(t *testing.T) {
+	lower := t.TempDir()
+	upper := t.TempDir()
+
+	// Internal staging + background-run files that must never leak.
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".osb-staging-1234"), []byte("tmp"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".execd-upload-5678"), []byte("tmp"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".probe-abcd"), []byte("0"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, ".execd", "background-runs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".execd", "background-runs", "run-1.log"), []byte("internal"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "run-fallback.log"), []byte("fallback"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "run-fallback.code"), []byte("0"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "user.txt"), []byte("real"), 0o644))
+	// Unrelated .log file must NOT be filtered.
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "app.log"), []byte("keep-log"), 0o644))
+
+	filter := ArtifactFilter{
+		ExcludeBackgroundRunDir: true,
+		BackgroundRunIDs: map[string]struct{}{
+			"run-fallback": {},
+		},
+	}
+
+	plan, err := PrepareUpperDiff(upper, 0, filter)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, plan.WriteTarGz(context.Background(), &buf))
+	records := decodeTarGz(t, buf.Bytes())
+	var names []string
+	for _, r := range records {
+		names = append(names, r.Name)
+	}
+	assert.Equal(t, []string{"app.log", "user.txt"}, names)
+
+	stats, err := CommitUpper(upper, lower, filter)
+	require.NoError(t, err)
+	assert.Equal(t, 2, stats.FilesWritten)
+	_, err = os.Lstat(filepath.Join(lower, ".execd"))
+	assert.True(t, os.IsNotExist(err), "internal-only .execd must not be materialized in lower")
+}
+
+func TestCommitUpper_SymlinkEscapePrevention(t *testing.T) {
+	outside := t.TempDir()
+	outsideVictim := filepath.Join(outside, "victim.txt")
+	require.NoError(t, os.WriteFile(outsideVictim, []byte("untouched"), 0o644))
+	outsideDir := filepath.Join(outside, "dir")
+	require.NoError(t, os.MkdirAll(outsideDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "keep.txt"), []byte("host-secret"), 0o644))
+
+	lower := t.TempDir()
+	upper := t.TempDir()
+
+	// Lower contains traps:
+	// 1. lower/dir_trap -> outsideDir (upper has real directory dir_trap/inside.txt)
+	// 2. lower/file_trap -> outsideVictim (upper overwrites file_trap with regular file)
+	// 3. lower/del_trap -> outsideDir (upper deletes del_trap via whiteout)
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(lower, "dir_trap")))
+	require.NoError(t, os.Symlink(outsideVictim, filepath.Join(lower, "file_trap")))
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(lower, "del_trap")))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, "dir_trap"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "dir_trap", "inside.txt"), []byte("confined"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "file_trap"), []byte("replaced-link"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".wh.del_trap"), nil, 0o600))
+	// Upper also contains a dangling escape symlink.
+	require.NoError(t, os.Symlink("../../outside/victim.txt", filepath.Join(upper, "upper_escape")))
+
+	_, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+
+	// Host outside files MUST remain completely untouched.
+	victimData, err := os.ReadFile(outsideVictim)
+	require.NoError(t, err)
+	assert.Equal(t, "untouched", string(victimData))
+
+	outsideKeep, err := os.ReadFile(filepath.Join(outsideDir, "keep.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "host-secret", string(outsideKeep))
+	_, err = os.Lstat(filepath.Join(outsideDir, "inside.txt"))
+	assert.True(t, os.IsNotExist(err), "commit must never traverse lower symlink into outsideDir")
+
+	// Lower traps were replaced/removed in-place without dereferencing.
+	dirTrapInfo, err := os.Lstat(filepath.Join(lower, "dir_trap"))
+	require.NoError(t, err)
+	assert.True(t, dirTrapInfo.IsDir())
+
+	fileTrapInfo, err := os.Lstat(filepath.Join(lower, "file_trap"))
+	require.NoError(t, err)
+	assert.True(t, fileTrapInfo.Mode().IsRegular())
+
+	_, err = os.Lstat(filepath.Join(lower, "del_trap"))
+	assert.True(t, os.IsNotExist(err))
+
+	escapeLink, err := os.Readlink(filepath.Join(lower, "upper_escape"))
+	require.NoError(t, err)
+	assert.Equal(t, "../../outside/victim.txt", escapeLink)
+}
+
+func TestCommitUpper_ReadOnlyLowerDirAndProtectedSubtree(t *testing.T) {
+	lower := t.TempDir()
+	upper := t.TempDir()
+
+	roDir := filepath.Join(lower, "ro_sub")
+	require.NoError(t, os.MkdirAll(roDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(roDir, "old.txt"), []byte("old"), 0o644))
+	require.NoError(t, os.Chmod(roDir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+	// Existing directory whose mode is tightened in upper (0755 -> 0700) while adding a child.
+	chmodDir := filepath.Join(lower, "chmod_dir")
+	require.NoError(t, os.MkdirAll(chmodDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chmodDir, "existing.txt"), []byte("base"), 0o644))
+
+	// Simulated protected host upper_root under lower (as when overlay path == "/").
+	protectedFile := filepath.Join(lower, "var", "lib", "execd", "isolation", "state.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(protectedFile), 0o755))
+	require.NoError(t, os.WriteFile(protectedFile, []byte("{}"), 0o600))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, "ro_sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "ro_sub", "added.txt"), []byte("ok"), 0o644))
+	require.NoError(t, os.Chmod(filepath.Join(upper, "ro_sub"), 0o555))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(upper, "ro_sub"), 0o755) })
+
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, "chmod_dir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "chmod_dir", "secret.txt"), []byte("s"), 0o600))
+	require.NoError(t, os.Chmod(filepath.Join(upper, "chmod_dir"), 0o700))
+
+	// Root opaque marker + whiteout + restrictive mode targeting protected ancestor must be ignored.
+	require.NoError(t, os.WriteFile(filepath.Join(upper, opaqueWhiteoutMarker), nil, 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, "var", "lib"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "var", "lib", ".wh.execd"), nil, 0o600))
+	require.NoError(t, os.Chmod(filepath.Join(upper, "var", "lib"), 0o700))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(upper, "var", "lib"), 0o755) })
+
+	filter := ArtifactFilter{
+		ProtectedRelPrefixes: []string{"var/lib/execd/isolation"},
+	}
+	_, err := CommitUpper(upper, lower, filter)
+	require.NoError(t, err)
+
+	added, err := os.ReadFile(filepath.Join(roDir, "added.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "ok", string(added))
+	roInfo, err := os.Lstat(roDir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o555), roInfo.Mode().Perm())
+
+	chmodInfo, err := os.Lstat(chmodDir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), chmodInfo.Mode().Perm())
+
+	// Protected ancestor keeps lower 0755 permissions and protected file remains intact.
+	varLibInfo, err := os.Lstat(filepath.Join(lower, "var", "lib"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), varLibInfo.Mode().Perm())
+
+	// PrepareUpperDiff omits empty protected ancestors (var/lib) and normalizes
+	// non-empty protected ancestor headers (var/) to 0755 root:root.
+	require.NoError(t, os.Chmod(filepath.Join(upper, "var"), 0o700))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(upper, "var"), 0o755) })
+	emptyDiffPlan, err := PrepareUpperDiff(upper, 0, filter)
+	require.NoError(t, err)
+	var diffOut bytes.Buffer
+	require.NoError(t, emptyDiffPlan.WriteTarGz(context.Background(), &diffOut))
+	for _, rec := range decodeTarGz(t, diffOut.Bytes()) {
+		assert.NotEqual(t, "var/", rec.Name, "empty protected ancestor must not be exported")
+		assert.NotEqual(t, "var/lib/", rec.Name, "empty protected ancestor must not be exported")
+	}
+
+	require.NoError(t, os.MkdirAll(filepath.Join(upper, "var", "www"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "var", "www", "index.html"), []byte("hi"), 0o644))
+	nonEmptyPlan, err := PrepareUpperDiff(upper, 0, filter)
+	require.NoError(t, err)
+	diffOut.Reset()
+	require.NoError(t, nonEmptyPlan.WriteTarGz(context.Background(), &diffOut))
+	var varHeader *tarRecord
+	for _, rec := range decodeTarGz(t, diffOut.Bytes()) {
+		if rec.Name == "var/" {
+			recCopy := rec
+			varHeader = &recCopy
+		}
+		assert.NotEqual(t, "var/lib/", rec.Name)
+	}
+	require.NotNil(t, varHeader)
+	assert.Equal(t, int64(0o755), varHeader.Mode)
+
+	// Ordinary MergedView upload into an existing 0700 lower directory must NOT
+	// widen lower directory permissions to 0755 on commit.
+	privLower := realTempDir(t)
+	privUpper := realTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(privLower, "secret_dir"), 0o700))
+	require.NoError(t, os.Chmod(filepath.Join(privLower, "secret_dir"), 0o700))
+	mvPriv := NewMergedView(privLower, privUpper, WorkspaceOverlay, uint32(os.Getuid()), uint32(os.Getgid()))
+	require.NoError(t, mvPriv.WriteFile(filepath.Join(privLower, "secret_dir", "token.txt"), []byte("tok"), 0o600))
+	_, err = CommitUpper(privUpper, privLower, ArtifactFilter{})
+	require.NoError(t, err)
+	secretDirInfo, err := os.Lstat(filepath.Join(privLower, "secret_dir"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), secretDirInfo.Mode().Perm())
+
+	stateBytes, err := os.ReadFile(protectedFile)
+	require.NoError(t, err)
+	assert.Equal(t, "{}", string(stateBytes))
+
+	// Mode-0000 workdir child is cleaned safely by ClearDirContents.
+	work := t.TempDir()
+	unreadableChild := filepath.Join(work, "work")
+	require.NoError(t, os.MkdirAll(filepath.Join(unreadableChild, "nested"), 0o755))
+	require.NoError(t, os.Chmod(unreadableChild, 0o000))
+	require.NoError(t, ClearDirContents(work))
+	entries, err := os.ReadDir(work)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestSubmountAncestryAndOpenDescendantDirNoFollow(t *testing.T) {
+	outside := realTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "deep"), 0o755))
+
+	// 1. ValidateCommitSource rejects symlink, whiteout, or opaque replacement along a/deep.
+	upperSymlink := realTempDir(t)
+	require.NoError(t, os.Symlink(outside, filepath.Join(upperSymlink, "a")))
+	require.Error(t, ValidateCommitSource(upperSymlink, ArtifactFilter{}, "a/deep"))
+
+	upperWhiteout := realTempDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(upperWhiteout, ".wh.a"), nil, 0o600))
+	require.Error(t, ValidateCommitSource(upperWhiteout, ArtifactFilter{}, "a/deep"))
+
+	upperOpaque := realTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(upperOpaque, "a"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upperOpaque, "a", opaqueWhiteoutMarker), nil, 0o600))
+	require.Error(t, ValidateCommitSource(upperOpaque, ArtifactFilter{}, "a/deep"))
+
+	// Benign sibling file under a/ is allowed when a/ remains a non-opaque real directory.
+	upperBenign := realTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(upperBenign, "a"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(upperBenign, "a", "sibling.txt"), []byte("ok"), 0o644))
+	require.NoError(t, ValidateCommitSource(upperBenign, ArtifactFilter{}, "a/deep"))
+
+	// 2. OpenDescendantDirNoFollow refuses to traverse an intermediate symlink inside ancestor.
+	anc := realTempDir(t)
+	require.NoError(t, os.Symlink(outside, filepath.Join(anc, "a")))
+	fd, err := OpenDescendantDirNoFollow(anc, filepath.Join(anc, "a", "deep"))
+	assert.Error(t, err)
+	assert.Equal(t, -1, fd)
+}
+
+func TestPrepareUpperDiff_MaxBytesLimit(t *testing.T) {
+	upper := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "big.bin"), bytes.Repeat([]byte("a"), 128), 0o644))
+
+	_, err := PrepareUpperDiff(upper, 64, ArtifactFilter{})
+	require.ErrorIs(t, err, ErrDiffLimitExceeded)
+	assert.True(t, errors.Is(err, ErrDiffLimitExceeded))
+
+	plan, err := PrepareUpperDiff(upper, 128, ArtifactFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(128), plan.TotalBytes)
+}

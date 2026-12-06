@@ -216,6 +216,9 @@ func LoadConfig(path string) (Config, error) {
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("isolation config: parse %s: %w", path, err)
 	}
+	if cfg.DiffMaxBytes < 0 {
+		return Config{}, fmt.Errorf("isolation config: %s: diff_max_bytes must be >= 0, got %d", path, cfg.DiffMaxBytes)
+	}
 	if err := cfg.QoS.Validate(); err != nil {
 		return Config{}, fmt.Errorf("isolation config: %s: %w", path, err)
 	}

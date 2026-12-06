@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,6 +54,7 @@ type IsolatedRunner struct {
 	ctrl            *Controller
 	isolator        isolation.Isolator
 	upperMgr        *isolation.UpperManager
+	diffMaxBytes    int64
 	allowedWritable []string
 	namespacePinner sessionNamespacePinner
 	stopGC          chan struct{}
@@ -85,6 +87,7 @@ func NewIsolatedRunner(ctrl *Controller, iso isolation.Isolator, cfg isolation.C
 		ctrl:            ctrl,
 		isolator:        iso,
 		upperMgr:        mgr,
+		diffMaxBytes:    cfg.DiffMaxBytes,
 		allowedWritable: cfg.AllowedWritable,
 		stopGC:          make(chan struct{}),
 		gcDone:          make(chan struct{}),
@@ -157,8 +160,8 @@ func (r *IsolatedRunner) CollectIdle() {
 			idle := time.Since(s.lastRunAt)
 			s.mu.RUnlock()
 			if !dead {
-				if s.activeBackgroundRuns.Load() > 0 {
-					return // background run in flight; session is deliberately busy
+				if s.activeBackgroundRuns.Load() > 0 || s.hasActiveOperations() {
+					return // background run or files/diff stream in flight; session is busy
 				}
 				if timeout <= 0 || idle <= timeout {
 					return
@@ -436,8 +439,10 @@ func (r *IsolatedRunner) CreateIsolatedSession(opts *IsolatedSessionOptions) (st
 		return "", startErr
 	}
 
+	doneCh := session.doneCh
+	suppressed := session.exitWatcherSuppressed
 	r.ctrl.isolatedSessionMap.Store(id, session)
-	go r.cleanupExitedSession(id, session)
+	go r.cleanupExitedSession(id, session, doneCh, suppressed)
 	log.Info(
 		"isolated session: created %s (profile=%s, overlays=%s)",
 		id,
@@ -541,9 +546,11 @@ func overlaySummary(overlays []sessionOverlay) string {
 func (r *IsolatedRunner) cleanupExitedSession(
 	id string,
 	session *isolatedSession,
+	doneCh <-chan struct{},
+	suppressed *atomic.Bool,
 ) {
-	<-session.doneCh
-	if session.stopping.Load() {
+	<-doneCh
+	if (suppressed != nil && suppressed.Load()) || session.stopping.Load() {
 		return
 	}
 	if current := r.lookup(id); current != session {
@@ -952,16 +959,6 @@ func (r *IsolatedRunner) DeleteIsolatedSession(id string) error {
 	return nil
 }
 
-// DiffUpper returns an error (Phase 2).
-func (r *IsolatedRunner) DiffUpper(id string, w io.Writer) error {
-	return fmt.Errorf("diff not implemented yet")
-}
-
-// CommitUpper returns an error (Phase 2).
-func (r *IsolatedRunner) CommitUpper(id string) error {
-	return fmt.Errorf("commit not implemented yet")
-}
-
 // GetMergedView returns a VFS whose individual calls acquire session operation
 // leases. Callers that retain a handle returned by Open must instead use
 // GetMergedViewWithLease so the lease covers the handle's full lifetime.
@@ -985,27 +982,37 @@ func (r *IsolatedRunner) GetMergedView(id string) (vfs.FS, error) {
 
 // GetMergedViewWithLease atomically admits a multi-step files request and
 // returns a raw VFS plus an idempotent release function. Delete denies new
-// leases and waits for this lease before removing the session upper.
+// leases and waits for this lease before removing the session upper; Commit
+// holds artifactMu.Lock() so in-flight files leases complete before merge.
 func (r *IsolatedRunner) GetMergedViewWithLease(id string) (vfs.FS, func(), error) {
 	s := r.lookup(id)
 	if s == nil {
 		return nil, nil, ErrContextNotFound
 	}
 
+	s.artifactMu.RLock()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if s.dead() {
+		s.mu.RUnlock()
+		s.artifactMu.RUnlock()
 		return nil, nil, ErrSessionNotActive
 	}
 	if err := s.beginOperation(); err != nil {
+		s.mu.RUnlock()
+		s.artifactMu.RUnlock()
 		return nil, nil, err
 	}
+	mv := newMergedView(s)
+	s.mu.RUnlock()
 
 	var once sync.Once
 	release := func() {
-		once.Do(s.endOperation)
+		once.Do(func() {
+			s.endOperation()
+			s.artifactMu.RUnlock()
+		})
 	}
-	return newMergedView(s), release, nil
+	return mv, release, nil
 }
 
 // newMergedView snapshots the immutable filesystem configuration. The caller

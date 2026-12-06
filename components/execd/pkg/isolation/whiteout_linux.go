@@ -23,6 +23,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var overlayOpaqueXattrs = [...]string{
+	"user.overlay.opaque",
+	"trusted.overlay.opaque",
+}
+
 // isKernelWhiteout reports whether info is the 0/0 character device kernel
 // overlayfs leaves in upper when a process deletes a lower entry.
 func isKernelWhiteout(info fs.FileInfo) bool {
@@ -33,12 +38,33 @@ func isKernelWhiteout(info fs.FileInfo) bool {
 	return ok && st.Rdev == 0
 }
 
+// isKernelWhiteoutStat reports whether raw stat fields describe a 0/0
+// character-device whiteout created by kernel overlayfs.
+func isKernelWhiteoutStat(mode uint32, rdev uint64) bool {
+	return (mode&unix.S_IFMT) == unix.S_IFCHR && rdev == 0
+}
+
 // isOpaqueDir reports whether kernel overlayfs marked the upper directory at
-// path opaque, which it does when a process replaces a deleted lower
-// directory. bwrap always mounts the overlay with userxattr, with or without
-// a user namespace, so the marker is user.overlay.opaque.
+// path opaque, checking both userxattr (user.overlay.opaque) and privileged
+// overlayfs (trusted.overlay.opaque) markers without following symlinks.
 func isOpaqueDir(path string) bool {
 	buf := make([]byte, 1)
-	n, err := unix.Lgetxattr(path, "user.overlay.opaque", buf)
-	return err == nil && n == 1 && buf[0] == 'y'
+	for _, attr := range overlayOpaqueXattrs {
+		if n, err := unix.Lgetxattr(path, attr, buf); err == nil && n == 1 && buf[0] == 'y' {
+			return true
+		}
+	}
+	return false
+}
+
+// isOpaqueDirFD reports whether kernel overlayfs marked the open directory
+// descriptor fd opaque via user.overlay.opaque or trusted.overlay.opaque.
+func isOpaqueDirFD(fd int) bool {
+	buf := make([]byte, 1)
+	for _, attr := range overlayOpaqueXattrs {
+		if n, err := unix.Fgetxattr(fd, attr, buf); err == nil && n == 1 && buf[0] == 'y' {
+			return true
+		}
+	}
+	return false
 }

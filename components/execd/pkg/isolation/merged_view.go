@@ -153,13 +153,81 @@ func (m *MergedView) rejectSymlink(path string) error {
 	return nil
 }
 
+// ensureUpperParentDir materializes relDir inside UpperDir while preserving
+// existing lower directory permissions and ownership on implicit scaffolding
+// directories so an ordinary file upload or whiteout never widens a 0700 lower
+// directory to 0755 on subsequent overlay commit.
+func (m *MergedView) ensureUpperParentDir(relDir string) (func(), error) {
+	cleaned := filepath.Clean(relDir)
+	if m.UpperDir == "" || m.UpperDir == m.LowerDir || cleaned == "." || cleaned == "" || cleaned == string(filepath.Separator) {
+		return func() {}, os.MkdirAll(m.resolveUpper(cleaned), 0o755)
+	}
+
+	var restores []func()
+	runRestores := func() {
+		for i := len(restores) - 1; i >= 0; i-- {
+			restores[i]()
+		}
+	}
+
+	var cur string
+	for _, seg := range strings.Split(cleaned, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		upperCur := m.resolveUpper(cur)
+		if uInfo, err := os.Lstat(upperCur); err == nil {
+			if cur == cleaned && uInfo.IsDir() && uInfo.Mode().Perm()&0o700 != 0o700 {
+				origMode := uInfo.Mode() & (os.ModePerm | os.ModeSticky)
+				if chmodErr := os.Chmod(upperCur, origMode|0o700); chmodErr == nil {
+					pathCopy := upperCur
+					restores = append(restores, func() { _ = os.Chmod(pathCopy, origMode) })
+				}
+			}
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			runRestores()
+			return func() {}, err
+		}
+
+		if !m.lowerHidden(cur) {
+			if lowerInfo, lErr := os.Lstat(m.resolveLower(cur)); lErr == nil && lowerInfo.IsDir() {
+				if mkErr := os.Mkdir(upperCur, 0o700); mkErr != nil {
+					runRestores()
+					return func() {}, mkErr
+				}
+				targetMode := lowerInfo.Mode() & (os.ModePerm | os.ModeSticky)
+				uid, gid, hasOwner := fileInfoUIDGID(lowerInfo)
+				pathCopy := upperCur
+				restores = append(restores, func() {
+					if hasOwner {
+						_ = os.Lchown(pathCopy, uid, gid)
+					}
+					_ = os.Chmod(pathCopy, targetMode)
+				})
+				continue
+			}
+		}
+
+		if mkErr := os.Mkdir(upperCur, 0o755); mkErr != nil {
+			runRestores()
+			return func() {}, mkErr
+		}
+		_ = os.Lchown(upperCur, int(m.Uid), int(m.Gid))
+	}
+	return runRestores, nil
+}
+
 // createWhiteout creates a whiteout marker in upper to hide a lower entry.
 func (m *MergedView) createWhiteout(rel string) error {
 	whName := filepath.Join(filepath.Dir(rel), ".wh."+filepath.Base(rel))
 	whPath := m.resolveUpper(whName)
-	if err := os.MkdirAll(filepath.Dir(whPath), 0o755); err != nil {
+	restore, err := m.ensureUpperParentDir(filepath.Dir(rel))
+	if err != nil {
 		return err
 	}
+	defer restore()
 	f, err := os.Create(whPath)
 	if err != nil {
 		return err
@@ -374,9 +442,11 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
+	restore, err := m.ensureUpperParentDir(filepath.Dir(rel))
+	if err != nil {
 		return err
 	}
+	defer restore()
 	if err := writeFileStaged(upperPath, data, perm, false, newFileOwner(m.Uid, m.Gid)); err != nil {
 		return err
 	}
@@ -401,9 +471,11 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	if err := m.rejectSymlink(upperPath); err != nil {
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
+	restore, err := m.ensureUpperParentDir(filepath.Dir(rel))
+	if err != nil {
 		return 0, err
 	}
+	defer restore()
 
 	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
 }
@@ -528,9 +600,11 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(newUpper), 0o755); err != nil {
+	restoreNewParent, err := m.ensureUpperParentDir(filepath.Dir(newRel))
+	if err != nil {
 		return err
 	}
+	defer restoreNewParent()
 	if err := os.Rename(oldUpper, newUpper); err != nil {
 		return err
 	}
@@ -552,6 +626,12 @@ func (m *MergedView) Rename(oldPath, newPath string) error {
 // private and writable, so a read-only one neither refuses its own entries
 // nor blocks the cleanup.
 func (m *MergedView) copyUpTree(rel string) error {
+	restoreParent, err := m.ensureUpperParentDir(filepath.Dir(rel))
+	if err != nil {
+		return err
+	}
+	defer restoreParent()
+
 	var c treeCopy
 	if err := m.copyUpSubtree(rel, false, &c); err != nil {
 		for _, created := range c.created {
@@ -704,6 +784,11 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("symlink target denied: %s", path)
 			}
+			restoreParent, err := m.ensureUpperParentDir(filepath.Dir(rel))
+			if err != nil {
+				return err
+			}
+			defer restoreParent()
 			if err := m.copyUp(rel, info); err != nil {
 				return err
 			}

@@ -113,24 +113,26 @@ type sessionNamespacePinner func(
 
 // isolatedSession holds a long-running shell process inside a bwrap namespace.
 type isolatedSession struct {
-	id                   string
-	mu                   sync.RWMutex
-	runMu                sync.Mutex // serializes concurrent Run calls
-	operationMu          sync.Mutex // protects filesystem-operation admission
-	activeOperations     int
-	operationsDrained    chan struct{} // closed when activeOperations reaches zero
-	opts                 *IsolatedSessionOptions
-	cmd                  *exec.Cmd
-	stdin                io.WriteCloser
-	stdout               io.ReadCloser
-	processWaited        chan struct{} // closed immediately after cmd.Wait returns
-	processSignalMu      sync.Mutex    // serializes process-group signals with the pre-reap barrier
-	processExited        bool          // set before Linux can reap and reuse the numeric PID/PGID
-	stopping             atomic.Bool   // once true, the session never admits another Run
-	lifecycleInvalid     atomic.Bool   // trusted lifecycle accounting was lost unexpectedly
-	doneCh               chan struct{} // closed after process wait and lifecycle drain
-	lifecycleMonitorDone chan struct{} // closed after drain-failure monitor exits
-	upperID              string        // key in UpperManager, used for Release/Remove
+	id                    string
+	mu                    sync.RWMutex
+	runMu                 sync.Mutex   // serializes concurrent Run and Commit calls
+	artifactMu            sync.RWMutex // RLock: diff + files; Lock: commit
+	operationMu           sync.Mutex   // protects filesystem-operation admission
+	activeOperations      int
+	operationsDrained     chan struct{} // closed when activeOperations reaches zero
+	opts                  *IsolatedSessionOptions
+	cmd                   *exec.Cmd
+	stdin                 io.WriteCloser
+	stdout                io.ReadCloser
+	processWaited         chan struct{} // closed immediately after cmd.Wait returns
+	processSignalMu       sync.Mutex    // serializes process-group signals with the pre-reap barrier
+	processExited         bool          // set before Linux can reap and reuse the numeric PID/PGID
+	stopping              atomic.Bool   // once true, the session never admits another Run
+	lifecycleInvalid      atomic.Bool   // trusted lifecycle accounting was lost unexpectedly
+	exitWatcherSuppressed *atomic.Bool  // per-generation token suppressing cleanupExitedSession on restart
+	doneCh                chan struct{} // closed after process wait and lifecycle drain
+	lifecycleMonitorDone  chan struct{} // closed after drain-failure monitor exits
+	upperID               string        // key in UpperManager, used for Release/Remove
 	// tmpDir is the host dir backing the namespace /tmp bind (strict
 	// profile); empty when /tmp is not hosted. Served by the files view.
 	// Immutable after allocation.
@@ -175,15 +177,16 @@ func newIsolatedSession(
 	namespacePinner sessionNamespacePinner,
 ) *isolatedSession {
 	return &isolatedSession{
-		id:              id,
-		opts:            opts,
-		overlays:        resolveSessionOverlays(opts),
-		isolator:        iso,
-		namespacePinner: namespacePinner,
-		processWaited:   make(chan struct{}),
-		doneCh:          make(chan struct{}),
-		createdAt:       time.Now(),
-		lastRunAt:       time.Now(),
+		id:                    id,
+		opts:                  opts,
+		overlays:              resolveSessionOverlays(opts),
+		isolator:              iso,
+		namespacePinner:       namespacePinner,
+		processWaited:         make(chan struct{}),
+		exitWatcherSuppressed: &atomic.Bool{},
+		doneCh:                make(chan struct{}),
+		createdAt:             time.Now(),
+		lastRunAt:             time.Now(),
 	}
 }
 
@@ -691,6 +694,35 @@ func (s *isolatedSession) endOperation() {
 	if s.activeOperations == 0 {
 		close(s.operationsDrained)
 	}
+}
+
+func (s *isolatedSession) hasActiveOperations() bool {
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	return s.activeOperations > 0
+}
+
+// prepareForRestartAfterReset reinitializes per-generation process/lifecycle
+// state after s.stop() has reaped the previous bwrap generation during a
+// reset_upper_after commit. Callers must hold s.runMu, s.artifactMu, and s.mu.
+func (s *isolatedSession) prepareForRestartAfterReset() *atomic.Bool {
+	s.cmd = nil
+	s.stdin = nil
+	s.stdout = nil
+	s.lifecycle = nil
+	s.lifecycleMonitorDone = nil
+	s.identity = isolation.WorkloadIdentity{}
+	s.namespacePins = nil
+	s.processSignalMu.Lock()
+	s.processExited = false
+	s.processSignalMu.Unlock()
+	s.processWaited = make(chan struct{})
+	s.doneCh = make(chan struct{})
+	s.stopping.Store(false)
+	s.lifecycleInvalid.Store(false)
+	suppressed := &atomic.Bool{}
+	s.exitWatcherSuppressed = suppressed
+	return suppressed
 }
 
 func (s *isolatedSession) waitForOperations(timeout time.Duration) error {

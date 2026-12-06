@@ -179,3 +179,21 @@ public record HardeningLayerState(
     [property: JsonPropertyName("state")] string? State = null, // active | disabled | degraded | unsupported
     [property: JsonPropertyName("message")] string? Message = null
 );
+
+/// <summary>
+/// Request parameters for committing persisted overlay upper changes into lower mounts.
+/// </summary>
+public record IsolatedCommitRequest(
+    [property: JsonPropertyName("paths")] IReadOnlyList<string>? Paths = null,
+    [property: JsonPropertyName("reset_upper_after")] bool ResetUpperAfter = false
+);
+
+/// <summary>
+/// Result returned after committing isolated session overlays.
+/// </summary>
+public record IsolatedCommitResult(
+    [property: JsonPropertyName("committed_paths")] IReadOnlyList<string> CommittedPaths,
+    [property: JsonPropertyName("files_written")] int FilesWritten = 0,
+    [property: JsonPropertyName("entries_deleted")] int EntriesDeleted = 0,
+    [property: JsonPropertyName("upper_reset")] bool UpperReset = false
+);

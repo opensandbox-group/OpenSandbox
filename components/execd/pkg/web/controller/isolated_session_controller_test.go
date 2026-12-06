@@ -248,6 +248,8 @@ func (lifecycleTestIsolator) Capabilities() isolation.Capabilities {
 		SetprivAvailable:       true,
 		SetprivSwitchAvailable: true,
 		UsernsAvailable:        true,
+		CommitSupported:        true,
+		DiffSupported:          true,
 	}
 }
 func (lifecycleTestIsolator) Wrap(*exec.Cmd, isolation.WrapOptions) error { return nil }

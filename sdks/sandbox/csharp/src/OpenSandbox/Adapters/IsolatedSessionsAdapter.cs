@@ -24,7 +24,7 @@ using Microsoft.Extensions.Logging;
 
 namespace OpenSandbox.Adapters;
 
-internal sealed class IsolationSessionHandle : IIsolationSession
+internal sealed class IsolationSessionHandle : IIsolationSessionArtifacts
 {
     private readonly IsolatedSessionsAdapter _adapter;
     private ISandboxFiles? _files;
@@ -67,11 +67,21 @@ internal sealed class IsolationSessionHandle : IIsolationSession
     public Task<IsolatedSessionState> GetAsync(CancellationToken cancellationToken = default)
         => _adapter.GetInternalAsync(SessionId, cancellationToken);
 
+    public Task<byte[]> DiffAsync(string? path = null, CancellationToken cancellationToken = default)
+        => _adapter.DiffAsync(SessionId, path, cancellationToken);
+
+    public Task<Stream> OpenDiffStreamAsync(string? path = null, CancellationToken cancellationToken = default)
+        => _adapter.OpenDiffStreamAsync(SessionId, path, cancellationToken);
+
+    public Task<IsolatedCommitResult> CommitAsync(
+        IsolatedCommitRequest? request = null, CancellationToken cancellationToken = default)
+        => _adapter.CommitAsync(SessionId, request, cancellationToken);
+
     public Task DeleteAsync(CancellationToken cancellationToken = default)
         => _adapter.DeleteInternalAsync(SessionId, cancellationToken);
 }
 
-internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
+internal sealed class IsolatedSessionsAdapter : IIsolatedSessionsArtifacts
 {
     private const string TailCursorHeader = "EXECD-ISOLATED-TAIL-CURSOR";
 
@@ -379,6 +389,173 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
         return result.Sessions ?? new List<IsolatedSessionSummary>();
     }
 
+    public async Task<Stream> OpenDiffStreamAsync(
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
+
+        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}/diff";
+        if (!string.IsNullOrEmpty(path))
+        {
+            url += $"?path={Uri.EscapeDataString(path!)}";
+        }
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+        httpRequest.Headers.Accept.ParseAdd("application/gzip");
+        ApplyHeaders(httpRequest);
+
+        var client = _transferHttpClient ?? _sseHttpClient;
+        HttpResponseMessage response;
+        if (_transferHeaderTimeout.HasValue)
+        {
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            headerCts.CancelAfter(_transferHeaderTimeout.Value);
+            response = await client.SendAsync(
+                httpRequest, HttpCompletionOption.ResponseHeadersRead, headerCts.Token).ConfigureAwait(false);
+        }
+        else
+        {
+            response = await client.SendAsync(
+                httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await EnsureSuccessAsync(response, "diff isolated session").ConfigureAwait(false);
+            var contentStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            return new ResponseOwnedStream(contentStream, response);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    public async Task<byte[]> DiffAsync(
+        string sessionId,
+        string? path = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var stream = await OpenDiffStreamAsync(sessionId, path, cancellationToken).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, 0, chunk.Length, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
+    }
+
+    public async Task<IsolatedCommitResult> CommitAsync(
+        string sessionId,
+        IsolatedCommitRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new InvalidArgumentException("sessionId cannot be empty");
+        }
+
+        var url = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}/commit";
+        var payload = request ?? new IsolatedCommitRequest();
+        var json = JsonSerializer.Serialize(payload, JsonOptions);
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url);
+        httpRequest.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        ApplyHeaders(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, "commit isolated session").ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        return DeserializeBody<IsolatedCommitResult>(body, "commit isolated session");
+    }
+
+    private sealed class ResponseOwnedStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly HttpResponseMessage _response;
+        private int _disposed;
+
+        public ResponseOwnedStream(Stream inner, HttpResponseMessage response)
+        {
+            _inner = inner;
+            _response = response;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count)
+            => _inner.Read(buffer, offset, count);
+
+        public override Task<int> ReadAsync(
+            byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => _inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+#if NETSTANDARD2_1_OR_GREATER || NET5_0_OR_GREATER
+        public override ValueTask<int> ReadAsync(
+            Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => _inner.ReadAsync(buffer, cancellationToken);
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                try
+                {
+                    await _inner.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _response.Dispose();
+                }
+            }
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+#endif
+
+        public override long Seek(long offset, SeekOrigin origin)
+            => _inner.Seek(offset, origin);
+
+        public override void SetLength(long value)
+            => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+            => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                try
+                {
+                    _inner.Dispose();
+                }
+                finally
+                {
+                    _response.Dispose();
+                }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     internal ISandboxFiles CreateFilesForSession(string sessionId)
     {
         var sessionBaseUrl = $"{_baseUrl}/v1/isolated/session/{Uri.EscapeDataString(sessionId)}";
@@ -400,9 +577,36 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
     {
         if (response.IsSuccessStatusCode) return;
         var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        SandboxError? parsedError = null;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    var code = doc.RootElement.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String
+                        ? c.GetString()
+                        : null;
+                    var msg = doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                        ? m.GetString()
+                        : null;
+                    if (!string.IsNullOrEmpty(code) || !string.IsNullOrEmpty(msg))
+                    {
+                        parsedError = new SandboxError(code ?? SandboxErrorCodes.UnexpectedResponse, msg ?? body);
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Keep raw body fallback when response is not JSON.
+            }
+        }
         throw new SandboxApiException(
             $"{operation} failed. Status: {(int)response.StatusCode}, Body: {body}",
-            (int)response.StatusCode);
+            (int)response.StatusCode,
+            error: parsedError,
+            rawBody: body);
     }
 
     private static int? InferExitCode(Execution execution)

@@ -1045,7 +1045,16 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download upper directory diff (stub) */
+        /**
+         * Download persisted overlay upper diff as tar.gz
+         * @description Streams an OCI-compatible `.tar.gz` archive of a persisted overlay
+         *     mount's copy-on-write upper directory. Archive entry paths are
+         *     deterministic POSIX paths relative to the selected overlay's mount
+         *     path (never leading `/`). Kernel `0/0` character-device whiteouts are
+         *     emitted as standard `.wh.<name>` entries, and opaque directories emit
+         *     `.wh..wh..opq` immediately after their directory entry. Internal execd
+         *     staging and background-run control files are excluded.
+         */
         get: operations["isolatedSessionDiff"];
         put?: never;
         post?: never;
@@ -1064,7 +1073,22 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Commit upper changes to workspace (stub) */
+        /**
+         * Commit persisted overlay upper changes into lower mounts
+         * @description Atomically merges changes from the session's persisted overlay upper
+         *     directories back into their lower workspace mounts in shallow-to-deep
+         *     mount order (for example `/` before `/workspace`), applying both kernel
+         *     overlayfs (`0/0` char-device whiteouts and `overlay.opaque` xattrs) and
+         *     userspace files-API (`.wh.*`) deletion semantics without following
+         *     symlinks in upper or lower layers. Internal execd staging and
+         *     background-run control files are excluded.
+         *
+         *     When `reset_upper_after` is `true`, committed upper and work
+         *     directories are cleared after the merge, and an active session's
+         *     bubblewrap shell is restarted cleanly over a fresh overlay mount on top
+         *     of the newly committed lower directory (in-memory shell variables reset
+         *     while the `session_id` remains active).
+         */
         post: operations["isolatedSessionCommit"];
         delete?: never;
         options?: never;
@@ -1811,6 +1835,47 @@ export interface components {
              * @example 2025-12-22T09:08:09Z
              */
             finished_at?: string | null;
+        };
+        /** @description Options for committing persisted overlay upper directories into their lower mounts */
+        IsolatedCommitRequest: {
+            /**
+             * @description Persisted overlay mount paths to commit. When omitted or empty, commits all persisted overlays of the session in shallow-to-deep mount order (matching bubblewrap mount order, e.g. `/` before `/workspace`). Unknown, duplicate, or non-persisted-overlay paths are rejected with `400` before mutating any mount.
+             * @example [
+             *       "/workspace"
+             *     ]
+             */
+            paths?: string[];
+            /**
+             * @description When true (default false), clears the committed upper and work directories after a successful commit and restarts an active session's isolated shell over a fresh overlay mount on top of the newly committed lower directory.
+             * @default false
+             * @example false
+             */
+            reset_upper_after: boolean;
+        };
+        /** @description Summary of a completed isolated session overlay commit */
+        IsolatedCommitResponse: {
+            /**
+             * @description Persisted overlay mount paths committed in shallow-to-deep mount order
+             * @example [
+             *       "/workspace"
+             *     ]
+             */
+            committed_paths: string[];
+            /**
+             * @description Count of regular files, symlinks, and directories materialized into the lower mount(s)
+             * @example 3
+             */
+            files_written: number;
+            /**
+             * @description Count of lower entries removed via whiteouts or opaque directory replacement
+             * @example 1
+             */
+            entries_deleted: number;
+            /**
+             * @description Whether the committed upper and work directories were reset after commit
+             * @example false
+             */
+            upper_reset: boolean;
         };
         /** @description State of an isolated session. Runtime status fields (status, created_at, last_run_at, idle_remaining_seconds) are always present. Creation-parameter fields (profile, workspace, overlays, binds, share_net, env_passthrough, uid, gid, uid_mode, extra_writable, idle_timeout_seconds) echo the parameters used to create the session and let a stateless client rebuild a session handle from just a session ID (e.g. after a client restart or in serverless workers). `overlays` lists the effective mounts; for sessions created via the legacy `workspace` field it repeats that workspace as a single element, and `workspace` itself is only echoed for such single-overlay sessions. Older execd builds may omit the creation-parameter fields; clients must tolerate them being absent. */
         SessionState: {
@@ -3771,7 +3836,17 @@ export interface operations {
     };
     isolatedSessionDiff: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Optional mount path selecting which persisted overlay (`mode:
+                 *     "overlay"` with `persist: true`) to diff when the session has
+                 *     multiple persisted overlays. When omitted, exports the single
+                 *     persisted overlay if the session has exactly one, or returns `400`
+                 *     when the session has zero or multiple persisted overlays.
+                 * @example /workspace
+                 */
+                path?: string;
+            };
             header?: never;
             path: {
                 sessionId: string;
@@ -3780,6 +3855,47 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Streaming gzip-compressed OCI tar archive of the overlay upper directory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/gzip": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Session has an active background run */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "SESSION_BUSY",
+                     *       "message": "cannot diff isolated session while background runs are active"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Uncompressed upper directory exceeds configured diff_max_bytes limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "PAYLOAD_TOO_LARGE",
+                     *       "message": "isolated session diff size exceeds configured limit"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3792,8 +3908,39 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["IsolatedCommitRequest"];
+            };
+        };
         responses: {
+            /** @description Overlay upper changes committed to lower mount(s) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IsolatedCommitResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Session has an active background run */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "SESSION_BUSY",
+                     *       "message": "cannot commit isolated session while background runs are active"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };

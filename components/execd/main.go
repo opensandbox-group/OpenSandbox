@@ -103,6 +103,9 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		log.Error("isolation: config: %v", err)
 		return 1
 	}
+	if flag.IsolationDiffMaxBytesSet {
+		isoCfg.DiffMaxBytes = flag.IsolationDiffMaxBytes
+	}
 
 	// Activate the pre-exec hardening floor ([hardening] enabled, OSEP-0018).
 	// Config errors (unknown capability, reserved execve) are fatal; missing

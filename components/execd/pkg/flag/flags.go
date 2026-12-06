@@ -54,6 +54,12 @@ var (
 	// Empty means use built-in defaults.
 	IsolationConfigPath string
 
+	// IsolationDiffMaxBytes overrides isolation.Config.DiffMaxBytes when
+	// explicitly passed via --isolation-diff-max-bytes or
+	// EXECD_ISOLATION_DIFF_MAX_BYTES (0 disables the limit).
+	IsolationDiffMaxBytes    int64
+	IsolationDiffMaxBytesSet bool
+
 	// InitMode runs execd as the sandbox init: reap children, forward
 	// signals, and own the container lifecycle. Topology (PID 1 vs
 	// subreaper) is decided by bootstrap.sh via EXECD_INIT, which passes

@@ -35,6 +35,8 @@ type isolatedSessionFS struct {
 }
 
 func (f *isolatedSessionFS) withLease(operation func() error) error {
+	f.session.artifactMu.RLock()
+	defer f.session.artifactMu.RUnlock()
 	if err := f.session.beginOperation(); err != nil {
 		return err
 	}
@@ -47,6 +49,8 @@ func withSessionFSLease[T any](
 	operation func() (T, error),
 ) (T, error) {
 	var zero T
+	f.session.artifactMu.RLock()
+	defer f.session.artifactMu.RUnlock()
 	if err := f.session.beginOperation(); err != nil {
 		return zero, err
 	}

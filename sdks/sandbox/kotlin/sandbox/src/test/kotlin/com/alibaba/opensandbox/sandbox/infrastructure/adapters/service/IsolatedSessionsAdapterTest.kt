@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCommitRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest
@@ -1036,5 +1037,145 @@ class IsolatedSessionsAdapterTest {
         assertEquals("second line\n", page2.text)
         assertEquals(23L, page2.cursor)
         assertEquals("11", mockWebServer.takeRequest().requestUrl?.queryParameter("cursor"))
+    }
+
+    @Test
+    fun `diff openDiffStream commit and server proxy api key header forwarding`() {
+        val proxyConfig =
+            ConnectionConfig.builder()
+                .domain("${mockWebServer.hostName}:${mockWebServer.port}")
+                .protocol("http")
+                .apiKey("proxy-secret-key")
+                .useServerProxy(true)
+                .build()
+        HttpClientProvider(proxyConfig).use { proxyProvider ->
+            val proxyEndpoint =
+                SandboxEndpoint(
+                    endpoint = "${mockWebServer.hostName}:${mockWebServer.port}/sandboxes/sbx-1/proxy/44772",
+                    headers = mapOf("X-EXECD-ACCESS-TOKEN" to "execd-tok"),
+                )
+            val proxyAdapter = IsolatedSessionsAdapter(proxyProvider, proxyEndpoint)
+
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(201)
+                    .setBody("""{"session_id":"sess-kt-1","created_at":"2026-06-01T00:00:00Z"}"""),
+            )
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/gzip")
+                    .setBody("tar-gz-bytes"),
+            )
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"committed_paths":["/workspace"],"files_written":3,"entries_deleted":1,"upper_reset":true}""",
+                    ),
+            )
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(413)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody("""{"code":"PAYLOAD_TOO_LARGE","message":"diff exceeds max bytes"}"""),
+            )
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(409)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody("""{"code":"SESSION_BUSY","message":"background run active"}"""),
+            )
+
+            val session =
+                proxyAdapter.create(
+                    CreateIsolatedSessionRequest(
+                        workspace = IsolatedWorkspaceSpec(path = "/workspace", mode = "overlay"),
+                    ),
+                )
+            mockWebServer.takeRequest()
+
+            val diffBytes = session.diff("/workspace")
+            assertEquals("tar-gz-bytes", diffBytes.toString(Charsets.UTF_8))
+            val diffReq = mockWebServer.takeRequest()
+            assertEquals("GET", diffReq.method)
+            assertEquals("/sandboxes/sbx-1/proxy/44772/v1/isolated/session/sess-kt-1/diff", diffReq.requestUrl?.encodedPath)
+            assertEquals("/workspace", diffReq.requestUrl?.queryParameter("path"))
+            assertEquals("application/gzip", diffReq.getHeader("Accept"))
+            assertEquals("proxy-secret-key", diffReq.getHeader("OPEN-SANDBOX-API-KEY"))
+            assertEquals("execd-tok", diffReq.getHeader("X-EXECD-ACCESS-TOKEN"))
+
+            val commitRes =
+                session.commit(
+                    IsolatedCommitRequest(
+                        paths = listOf("/workspace"),
+                        resetUpperAfter = true,
+                    ),
+                )
+            assertEquals(listOf("/workspace"), commitRes.committedPaths)
+            assertEquals(3, commitRes.filesWritten)
+            assertEquals(1, commitRes.entriesDeleted)
+            assertTrue(commitRes.upperReset)
+            val commitReq = mockWebServer.takeRequest()
+            assertEquals("POST", commitReq.method)
+            assertEquals("proxy-secret-key", commitReq.getHeader("OPEN-SANDBOX-API-KEY"))
+            val commitJson = Json.parseToJsonElement(commitReq.body.readUtf8()).jsonObject
+            assertTrue(commitJson["reset_upper_after"]!!.jsonPrimitive.boolean)
+
+            val err413 =
+                assertThrows(SandboxApiException::class.java) {
+                    proxyAdapter.openDiffStream("sess-kt-1", "/workspace")
+                }
+            assertEquals(413, err413.statusCode)
+
+            val err409 =
+                assertThrows(SandboxApiException::class.java) {
+                    proxyAdapter.commit("sess-kt-1")
+                }
+            assertEquals(409, err409.statusCode)
+
+            // Verify cross-origin redirects strip OPEN-SANDBOX-API-KEY on both diffTransferClient and sseHttpClient.
+            val crossOriginServer = MockWebServer()
+            crossOriginServer.start()
+            try {
+                val crossUrl = crossOriginServer.url("/cross-origin-target").toString()
+
+                mockWebServer.enqueue(
+                    MockResponse()
+                        .setResponseCode(302)
+                        .addHeader("Location", crossUrl),
+                )
+                crossOriginServer.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "application/gzip")
+                        .setBody("redirected-diff"),
+                )
+
+                val redirectedDiff = session.diff("/workspace")
+                assertEquals("redirected-diff", redirectedDiff.toString(Charsets.UTF_8))
+                assertEquals("proxy-secret-key", mockWebServer.takeRequest().getHeader("OPEN-SANDBOX-API-KEY"))
+                assertNull(crossOriginServer.takeRequest().getHeader("OPEN-SANDBOX-API-KEY"))
+
+                mockWebServer.enqueue(
+                    MockResponse()
+                        .setResponseCode(307)
+                        .addHeader("Location", crossUrl),
+                )
+                crossOriginServer.enqueue(
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"type\":\"execution_complete\",\"execution_time\":1,\"timestamp\":1}\n\n"),
+                )
+
+                val redirectedRun = session.run(IsolatedRunRequest(code = "echo ok"))
+                assertEquals(0, redirectedRun.exitCode)
+                assertEquals("proxy-secret-key", mockWebServer.takeRequest().getHeader("OPEN-SANDBOX-API-KEY"))
+                assertNull(crossOriginServer.takeRequest().getHeader("OPEN-SANDBOX-API-KEY"))
+            } finally {
+                crossOriginServer.shutdown()
+            }
+        }
     }
 }
