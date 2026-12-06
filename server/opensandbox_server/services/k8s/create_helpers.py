@@ -112,6 +112,11 @@ def _build_create_workload_context(
     sandbox_env, egress_env = split_egress_env(request.env)
     apply_execd_isolation_config(sandbox_env, app_config.runtime.execd_isolation_config)
     if request.lifecycle is not None and request.lifecycle.has_hooks:
+        if is_windows_profile(request.platform):
+            raise ValueError(
+                "Windows sandbox profile does not support lifecycle.preStart "
+                "or lifecycle.periodic hooks"
+            )
         # Transport hooks only. idlePolicy/renewalPolicy are control-plane
         # state; an empty payload would still overwrite hooks persisted in
         # the image/snapshot, so policy-only lifecycles inject nothing.

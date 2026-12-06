@@ -615,26 +615,22 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return sandbox_id, created_at, expires_at
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
-        if request.lifecycle is not None:
+        if request.lifecycle is not None and request.lifecycle.idle_policy is not None:
             # renewalPolicy (OSEP-0009) is control-plane state, persisted as a
-            # label; hooks and idlePolicy stay unsupported on docker.
-            unsupported: list[str] = []
-            if request.lifecycle.has_hooks:
-                unsupported.append("lifecycle.preStart/periodic hooks")
-            if request.lifecycle.idle_policy is not None:
-                unsupported.append("lifecycle.idlePolicy")
-            if unsupported:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": (
-                            f"{', '.join(unsupported)} not supported by the Docker "
-                            "provider; only lifecycle.renewalPolicy (OSEP-0009) is "
-                            "accepted on the lifecycle object."
-                        ),
-                    },
-                )
+            # label; preStart/periodic hooks (OSEP-0020) are transported via
+            # OPENSANDBOX_LIFECYCLE; idlePolicy (OSEP-0024) stays fsb-only.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "lifecycle.idlePolicy is not supported by the Docker "
+                        "provider; only lifecycle.preStart/periodic hooks "
+                        "(OSEP-0020) and lifecycle.renewalPolicy (OSEP-0009) "
+                        "are accepted on the lifecycle object."
+                    ),
+                },
+            )
         if (request.extensions or {}).get("poolRef", "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -647,6 +643,21 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
+        if (
+            request.lifecycle is not None
+            and request.lifecycle.has_hooks
+            and is_windows_platform(request.platform)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "Windows sandbox profile does not support lifecycle.preStart "
+                        "or lifecycle.periodic hooks."
+                    ),
+                },
+            )
         ensure_timeout_within_limit(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,

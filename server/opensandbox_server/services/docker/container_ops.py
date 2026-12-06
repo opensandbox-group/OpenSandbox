@@ -34,6 +34,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.services.constants import (
     EXECD_INIT_AUTH_ENV,
+    OPENSANDBOX_LIFECYCLE,
     RESERVED_LABEL_PREFIX,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
@@ -303,7 +304,26 @@ class DockerContainerOpsMixin:
         )
         apply_extensions_to_mapping(labels, request.extensions)
 
-        if request.env and any(k.upper() == EXECD_INIT_AUTH_ENV for k in request.env):
+        if (
+            request.lifecycle is not None
+            and request.lifecycle.has_hooks
+            and request.platform is not None
+            and request.platform.os.strip().lower() == "windows"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "Windows sandbox profile does not support lifecycle.preStart "
+                        "or lifecycle.periodic hooks."
+                    ),
+                },
+            )
+
+        if request.env and any(
+            k.split("=", 1)[0].upper() == EXECD_INIT_AUTH_ENV for k in request.env
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -314,9 +334,34 @@ class DockerContainerOpsMixin:
                     ),
                 },
             )
+        if request.env and any(
+            k.split("=", 1)[0].upper() == OPENSANDBOX_LIFECYCLE for k in request.env
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Environment variable '{OPENSANDBOX_LIFECYCLE}' is reserved. "
+                        "Use the lifecycle request field instead."
+                    ),
+                },
+            )
         config = self.app_config
         env_dict = {**(config.docker.sandbox_env or {}), **(request.env or {})}
+        for key in list(env_dict):
+            if key.split("=", 1)[0].upper() == OPENSANDBOX_LIFECYCLE:
+                del env_dict[key]
         apply_execd_isolation_config(env_dict, config.runtime.execd_isolation_config)
+        if request.lifecycle is not None and request.lifecycle.has_hooks:
+            # Transport hooks only. idlePolicy/renewalPolicy are control-plane
+            # state; an empty payload would still overwrite hooks persisted in
+            # the image/snapshot, so policy-only lifecycles inject nothing.
+            env_dict[OPENSANDBOX_LIFECYCLE] = request.lifecycle.model_dump_json(
+                by_alias=True,
+                exclude_none=True,
+                exclude={"idle_policy", "renewal_policy"},
+            )
         environment = []
         for key, value in env_dict.items():
             if value is None:
