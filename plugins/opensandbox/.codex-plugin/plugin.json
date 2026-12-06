@@ -1,0 +1,45 @@
+{
+  "name": "opensandbox",
+  "version": "1.3.0",
+  "description": "Skills for running OpenSandbox locally or on Kubernetes, driving sandboxes via CLI/SDK/MCP, troubleshooting failures, and common maintainership workflows.",
+  "author": {
+    "name": "OpenSandbox",
+    "url": "https://github.com/opensandbox-group"
+  },
+  "homepage": "https://open-sandbox.ai",
+  "repository": "https://github.com/opensandbox-group/OpenSandbox",
+  "license": "Apache-2.0",
+  "keywords": [
+    "opensandbox",
+    "sandbox",
+    "mcp",
+    "cli",
+    "sdk",
+    "kubernetes",
+    "docker",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "OpenSandbox",
+    "shortDescription": "Run AI agents in sandboxes on your own infrastructure",
+    "longDescription": "OpenSandbox gives AI applications isolated environments to execute code, run commands, manage files, and operate browsers or desktops. These skills teach agents to install and configure the local Docker server or Kubernetes stack, create and drive sandboxes through the osb CLI and language SDKs, use the opensandbox-mcp server for create/exec/file tools, diagnose failures with diagnostics APIs, and follow maintainership workflows such as benchmarks, PR review, and release notes. Prefer documented CLI flags, SDK APIs, and MCP tools over reinventing HTTP calls.",
+    "developerName": "OpenSandbox",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://open-sandbox.ai",
+    "defaultPrompt": [
+      "Start a local OpenSandbox server with Docker and create a python:3.12 sandbox that prints hello.",
+      "Use the osb CLI to create a sandbox, write a script into it, run it, then kill the sandbox.",
+      "Configure opensandbox-mcp against my local server and create a sandbox that installs deps and runs tests.",
+      "A sandbox failed or went OOM — collect diagnostics and tell me the likely cause."
+    ],
+    "brandColor": "#0C53A3",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png"
+  }
+}
