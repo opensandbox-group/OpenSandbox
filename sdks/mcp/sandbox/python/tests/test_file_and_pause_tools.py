@@ -1052,3 +1052,150 @@ async def test_sandbox_pause_wait_true_polls_until_paused_and_handles_failures(
         await fake.tools["sandbox_pause"](
             "sbx-pause-fail", wait=True, timeout_seconds=5, poll_interval_ms=5
         )
+
+
+async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
+    server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (PR #3409): connects started during the wait=True polling window
+    must be fenced from populating state.sandboxes and retired cleanly even if
+    they finish after pause+resume."""
+    fake, state = server
+    poll_entered = asyncio.Event()
+    allow_paused = asyncio.Event()
+    slow_connect_entered = asyncio.Event()
+    slow_connect_release = asyncio.Event()
+
+    class _PollingManager(_FakeManager):
+        polls = 0
+
+        async def get_sandbox_info(self, sandbox_id: str) -> SandboxInfo:
+            _PollingManager.polls += 1
+            if _PollingManager.polls == 1:
+                poll_entered.set()
+                await allow_paused.wait()
+                return _make_sandbox_info(sandbox_id, state="Pausing")
+            return _make_sandbox_info(sandbox_id, state="Paused")
+
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _PollingManager)
+
+    fast_mid_pause = _FakeSandbox("sbx-poll-race")
+    slow_mid_pause = _FakeSandbox("sbx-poll-race")
+    resumed_after = _FakeSandbox("sbx-poll-race")
+    connect_count = 0
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            nonlocal connect_count
+            connect_count += 1
+            if connect_count == 1:
+                return fast_mid_pause
+            slow_connect_entered.set()
+            await slow_connect_release.wait()
+            return slow_mid_pause
+
+        @staticmethod
+        async def resume(sandbox_id: str, connection_config=None, **kwargs):
+            return resumed_after
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    pause_task = asyncio.create_task(
+        fake.tools["sandbox_pause"](
+            "sbx-poll-race", wait=True, timeout_seconds=5, poll_interval_ms=5
+        )
+    )
+    await asyncio.wait_for(poll_entered.wait(), timeout=1)
+
+    # 1. Explicit sandbox_connect during wait=True polling must be rejected immediately.
+    with pytest.raises(ToolError, match="currently pausing"):
+        await fake.tools["sandbox_connect"]("sbx-poll-race")
+
+    # 2. Fast auto-connect completing during wait=True polling must not stay in state.sandboxes.
+    await fake.tools["file_list_directory"](
+        "sbx-poll-race", "/", connect_if_missing=True
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert "sbx-poll-race" not in state.sandboxes
+    assert fast_mid_pause.closed is True
+
+    # 3. Slow auto-connect starting during wait=True polling and finishing AFTER pause+resume
+    #    must be retired on pause exit so it never overwrites resumed_after.
+    slow_ls_task = asyncio.create_task(
+        fake.tools["file_list_directory"](
+            "sbx-poll-race", "/", connect_if_missing=True
+        )
+    )
+    await asyncio.wait_for(slow_connect_entered.wait(), timeout=1)
+
+    allow_paused.set()
+    pause_res = await asyncio.wait_for(pause_task, timeout=1)
+    assert pause_res.status == "paused"
+    assert "sbx-poll-race" not in state.sandboxes
+
+    await fake.tools["sandbox_resume"]("sbx-poll-race")
+    assert state.sandboxes.get("sbx-poll-race") is resumed_after
+
+    slow_connect_release.set()
+    await asyncio.wait_for(slow_ls_task, timeout=1)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert state.sandboxes.get("sbx-poll-race") is resumed_after
+    assert resumed_after.closed is False
+    assert slow_mid_pause.closed is True
+
+
+async def test_sandbox_pause_wait_true_detects_k8s_batchsandbox_pause_failure(
+    server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (PR #3409): on Kubernetes BatchSandbox, a failed pause snapshot
+    with a surviving Pod transitions Pausing -> Succeed (PauseFailed=True), which
+    BatchSandboxProvider.get_status maps to state='Running', reason='RUNNING'."""
+    fake, _ = server
+
+    def _k8s_status(sandbox_id: str, state: str, reason: str, msg: str) -> SandboxInfo:
+        return SandboxInfo(
+            id=sandbox_id,
+            status=SandboxStatus(state=state, reason=reason, message=msg),
+            entrypoint=["/bin/sh"],
+            image=SandboxImageSpec(image="python:3.11"),
+            created_at=_FIXED_TS,
+            expires_at=_FIXED_TS + timedelta(minutes=10),
+        )
+
+    # Case 1: Brief initial Running lag -> Pausing -> rollback to Running (reason=RUNNING).
+    _FakeManager.info_sequence = [
+        _k8s_status("sbx-k8s-rollback", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-rollback", "Pausing", "PAUSING", "Pausing sandbox"),
+        _k8s_status("sbx-k8s-rollback", "Running", "RUNNING", "Sandbox is running"),
+    ]
+    with pytest.raises(ToolError, match="state returned to Running"):
+        await asyncio.wait_for(
+            fake.tools["sandbox_pause"](
+                "sbx-k8s-rollback",
+                wait=True,
+                timeout_seconds=300,
+                poll_interval_ms=5,
+            ),
+            timeout=1,
+        )
+
+    # Case 2: Immediate K8s rejection (e.g. UnsupportedReplicas) that stays Running
+    # without ever entering Pausing fails after PAUSE_ACK_GRACE_SECONDS instead of 300s.
+    monkeypatch.setattr("opensandbox_mcp.server.PAUSE_ACK_GRACE_SECONDS", 0.01)
+    _FakeManager.info_sequence = [
+        _k8s_status("sbx-k8s-stuck", "Running", "RUNNING", "Sandbox is running"),
+    ]
+    with pytest.raises(ToolError, match="failed to enter Paused state"):
+        await asyncio.wait_for(
+            fake.tools["sandbox_pause"](
+                "sbx-k8s-stuck",
+                wait=True,
+                timeout_seconds=300,
+                poll_interval_ms=5,
+            ),
+            timeout=1,
+        )
