@@ -1010,8 +1010,12 @@ func TestApplyStatic_MeshOutboundAcceptAllUIDs(t *testing.T) {
 
 			accept := "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15001 accept"
 			expectContains(t, rendered, accept)
-			require.NotContains(t, rendered, "meta skuid",
-				"the mesh outbound accept must cover all UIDs — the mesh, not a UID scope, is the destination authority")
+			for _, line := range strings.Split(rendered, "\n") {
+				if strings.Contains(line, "dport 15001") {
+					require.NotContains(t, line, "skuid",
+						"the mesh outbound accept must cover all UIDs — the mesh, not a UID scope, is the destination authority")
+				}
+			}
 			finalDrop := "add rule inet opensandbox egress drop"
 			require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
 				"the mesh outbound accept must precede the default-deny drop")
@@ -1039,6 +1043,17 @@ func TestApplyStatic_MeshProxyUIDAcceptedUnderMeshCompat(t *testing.T) {
 	finalDrop := "add rule inet opensandbox egress drop"
 	require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
 		"the mesh proxy UID accept must precede the default-deny drop")
+}
+
+func TestApplyStatic_MeshProxyUIDZeroStillAccepted(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshOutboundPort: 15001, MeshProxyUID: 0})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+	expectContains(t, rendered, "add rule inet opensandbox egress meta skuid 0 accept")
 }
 
 func TestApplyStatic_NoMeshProxyUIDAcceptWithoutMeshCompat(t *testing.T) {

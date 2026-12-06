@@ -101,7 +101,7 @@ type Options struct {
 	// the mitm listener before the mesh captures them, so they keep their
 	// verdict path. 0 emits nothing.
 	MeshOutboundPort int
-	// MeshProxyUID, when > 0 alongside MeshOutboundPort, is the mesh sidecar
+	// MeshProxyUID, honored whenever MeshOutboundPort is set (0 is a valid UID), is the mesh sidecar
 	// proxy's UID (Istio's conventional 1337). Istio excludes this UID from its
 	// own outbound capture, so the mesh proxy's sockets — pilot-agent/Envoy xDS
 	// and CA dials AND Envoy's re-originated upstream legs — keep their real
@@ -700,9 +700,9 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 		// drop. Accept everything the mesh proxy UID owns — completing the
 		// delegation semantic: the mesh holds destination authority, and the
 		// UID's identity is protected by the server-side runAsUser rejection.
-		if opts.MeshProxyUID > 0 {
-			fmt.Fprintf(&b, "add rule inet %s %s meta skuid %d accept\n", tableName, chainName, opts.MeshProxyUID)
-		}
+		// Rendered unconditionally within the mesh-compat block: UID 0 is a
+		// valid mesh proxy owner and must not be skipped by a truthiness check.
+		fmt.Fprintf(&b, "add rule inet %s %s meta skuid %d accept\n", tableName, chainName, opts.MeshProxyUID)
 	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))
