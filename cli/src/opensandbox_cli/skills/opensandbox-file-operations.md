@@ -1,6 +1,6 @@
 ---
 name: file-operations
-description: Use OpenSandbox file commands to read, write, upload, download, search, replace, move, delete, and inspect files or directories inside a sandbox. Trigger when users want exact sandbox file manipulation commands instead of generic shell guidance.
+description: Use OpenSandbox file commands to list, read, write, upload, download, search, replace, move, delete, and inspect files or directories inside a sandbox. Trigger when users want exact sandbox file manipulation commands instead of generic shell guidance.
 ---
 
 # OpenSandbox File Operations
@@ -9,8 +9,8 @@ Manipulate sandbox files with `osb file` commands. Choose the operation mode fir
 
 ## When To Use
 
-- the user wants to read or write a file inside a sandbox
-- the user needs to upload a local file into a sandbox or download a sandbox file back to the host
+- the user wants to list a directory or read/write a file inside a sandbox
+- the user needs to upload a local file or directory (`-r`) into a sandbox or download a sandbox file or directory (`-r`) back to the host
 - the user wants to search, replace, move, chmod, or inspect paths
 - the user needs directory creation or cleanup
 
@@ -40,12 +40,12 @@ osb config show -o json
 
 Treat these as distinct categories:
 
-- sandbox-only content operations `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
-- host-to-sandbox transfer `upload`
-- sandbox-to-host transfer `download`
-- discovery before modification `search`, then `info`
+- sandbox-only content operations `ls`, `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
+- host-to-sandbox transfer `upload` (single file, or `-r/--recursive` for directories)
+- sandbox-to-host transfer `download` (single file, or `-r/--recursive` for directories)
+- discovery before modification `ls` or `search`, then `info`
 
-If the path is uncertain, search first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
+If the directory layout is uncertain, list (`ls`) or search (`search`) first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
 
 ## Golden Paths
 
@@ -63,9 +63,17 @@ osb file upload <sandbox-id> ./local.txt /workspace/local.txt -o json
 osb file cat <sandbox-id> /workspace/local.txt -o raw
 ```
 
-Search before editing:
+Upload a directory recursively and verify:
 
 ```bash
+osb file upload -r <sandbox-id> ./local-dir /workspace/local-dir -o json
+osb file ls <sandbox-id> /workspace/local-dir -o json
+```
+
+List or search before editing:
+
+```bash
+osb file ls <sandbox-id> /workspace -o json
 osb file search <sandbox-id> /workspace --pattern "*.py" -o json
 osb file info <sandbox-id> /workspace/main.py -o json
 ```
@@ -103,24 +111,34 @@ Host to sandbox:
 
 ```bash
 osb file upload <sandbox-id> ./local.txt /remote/path/local.txt -o json
+osb file upload -r <sandbox-id> ./local-dir /remote/path/local-dir -o json
 ```
 
 Sandbox to host:
 
 ```bash
 osb file download <sandbox-id> /remote/path/result.json ./result.json -o json
+osb file download -r <sandbox-id> /remote/path/output-dir ./output-dir -o json
 ```
 
 Rules:
 
-- use `upload` when the source file is on the host
-- use `download` when the destination should be written to the host filesystem
+- use `upload` when the source file or directory is on the host; pass `-r` / `--recursive` when uploading a directory
+- use `download` when the destination should be written to the host filesystem; pass `-r` / `--recursive` when downloading a remote directory
+- without `-r`, passing a directory to `upload` or `download` fails cleanly instead of partially transferring files
 - downloads replace regular files only on success; failures and interruptions preserve the existing regular file
-- existing devices and named pipes receive data directly; failures can leave partial output
-- stdout aliases such as `/dev/stdout` stream file bytes without a success message in any output format; errors go to stderr, and failures can leave partial output
+- existing devices and named pipes receive data directly on single-file downloads; failures can leave partial output
+- stdout aliases such as `/dev/stdout` stream single-file bytes without a success message in any output format; errors go to stderr, and failures can leave partial output
 - use `write` and `cat` only when the operation stays entirely inside the sandbox
 
-## Metadata and Permissions
+## Directory Listing, Metadata, and Permissions
+
+List directory entries:
+
+```bash
+osb file ls <sandbox-id> /workspace -o json
+osb file ls <sandbox-id> /workspace --depth 2 -o json
+```
 
 Inspect metadata:
 
