@@ -373,6 +373,47 @@ func TestWorkspaceExportRetries(t *testing.T) {
 	require.Equal(t, 2, writes)
 }
 
+func TestWorkspaceExportRejectsInvalidReport(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name   string
+		report string
+		err    error
+	}{
+		{name: "empty"},
+		{name: "missing size", report: digest},
+		{name: "extra field", report: digest + " 10240 extra"},
+		{name: "invalid digest length", report: digest[:63] + " 10240"},
+		{name: "invalid digest characters", report: strings.Repeat("z", 64) + " 10240"},
+		{name: "invalid size", report: digest + " abc"},
+		{name: "zero size", report: digest + " 0"},
+		{name: "negative size", report: digest + " -1"},
+		{name: "oversized response error", err: errInvalidWorkspaceReport},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bs, pod, snapshot := workspacePauseObjects()
+			r := newTestReconciler(bs, pod, snapshot)
+			sr := &SandboxSnapshotReconciler{
+				Client:    r.Client,
+				APIReader: r.APIReader,
+				exportWorkspace: func(context.Context, *corev1.Pod, string, string) (string, error) {
+					return tt.report, tt.err
+				},
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(snapshot)}
+			_, err := sr.reconcileWorkspaceExport(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(t.Context(), req.NamespacedName, snapshot))
+			require.Equal(t, api.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+			require.Nil(t, snapshot.Status.Workspace)
+			require.True(t, slices.ContainsFunc(snapshot.Status.Conditions, func(c api.SandboxSnapshotCondition) bool {
+				return c.Reason == "WorkspaceExportFailed"
+			}))
+		})
+	}
+}
+
 func TestWorkspaceExportRetryDeadline(t *testing.T) {
 	bs, pod, s := workspacePauseObjects()
 	s.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))

@@ -315,6 +315,57 @@ func ruleIndex(t *testing.T, script, rule string) int {
 	return i
 }
 
+func TestOrdinaryReloadConsistentDNSDenies(t *testing.T) {
+	from := mustPolicy(t, `{"egress":[{"action":"allow","target":"192.0.2.20","ports":[8443]}]}`)
+	for _, tc := range []struct {
+		name, action, dohMatch string
+		opts                   Options
+	}{
+		{"global", "deny", "tcp dport 443", Options{}},
+		{"ipv4", "allow", "ip daddr @doh_block_v4 tcp dport 443", Options{DoHBlocklistV4: []string{"192.0.2.0/24"}}},
+		{"ipv6", "allow", "ip6 daddr @doh_block_v6 tcp dport 443", Options{DoHBlocklistV6: []string{"2001:db8::/64"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var script string
+			opts := tc.opts
+			opts.BlockDoH443, opts.BlockDoT = true, true
+			m := NewManagerWithRunnerAndOptions(func(_ context.Context, s string) ([]byte, error) {
+				script = s
+				return nil, nil
+			}, opts)
+			ctx := t.Context()
+			require.NoError(t, m.ApplyStatic(ctx, from))
+			_, err := m.ApplyStaticComputingEstablishedDrops(ctx, from, policy.DefaultDenyPolicy())
+			require.NoError(t, err)
+			current := mustPolicy(t, `{"defaultAction":"`+tc.action+`","egress":[{"action":"deny","ports":[8443]}]}`)
+			require.NoError(t, m.ApplyStatic(ctx, current))
+
+			// Both address families must consult the same current admission policy.
+			_, rest, ok := strings.Cut(script, "add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related jump ")
+			require.True(t, ok, "expected a guarded IPv4 DNS rule")
+			guard, _, _ := strings.Cut(rest, "\n")
+			lateDrop := ruleIndex(t, script, "ip daddr 192.0.2.20 tcp dport { 8443 } ct state established,related drop")
+			require.Less(t, lateDrop, ruleIndex(t, script, "ct state established,related accept"))
+			require.True(t, m.lastDrops.MatchesFlow(netip.MustParseAddr("192.0.2.20"), 8443), "this withdrawal has no separate keep")
+			for _, dest := range []string{"ip daddr @dyn_allow_v4", "ip6 daddr @dyn_allow_v6"} {
+				jump := ruleIndex(t, script, dest+" ct state established,related jump "+guard)
+				require.Less(t, jump, lateDrop, "the guard must return to the carried withdrawal")
+				require.NotContains(t, script, dest+" ct state established,related accept\n")
+			}
+			freshAccept := min(ruleIndex(t, script, "ip daddr @dyn_allow_v4 accept"), ruleIndex(t, script, "ip6 daddr @dyn_allow_v6 accept"))
+			prefix := "add rule inet opensandbox " + guard + " "
+			accept := strings.Index(script, prefix+"accept\n")
+			for _, match := range []string{"ip daddr @deny_v4", "ip6 daddr @deny_v6", "tcp dport { 8443 }", "tcp dport 853", "udp dport 853", tc.dohMatch} {
+				pos := strings.Index(script, prefix+match+" return\n")
+				require.NotEqual(t, -1, pos, match)
+				require.Less(t, pos, accept, match)
+				require.Less(t, ruleIndex(t, script, match+" drop"), freshAccept, match)
+			}
+			require.Equal(t, 2, strings.Count(script, " tcp dport 443 "), "DoH must retain its configured scope in both chains")
+		})
+	}
+}
+
 // DNS replies from the :15353 redirect, loopback TCP and marked proxy upstream
 // flows are ct established; they must be accepted before any teardown drop.
 func TestBuildRuleset_InfraAcceptsPrecedeEstablishedTeardown(t *testing.T) {
@@ -462,18 +513,22 @@ func TestComputeEstablishedDrops_PortlessToPortScopedAllowKeepsPort(t *testing.T
 func TestTCPPortAllowed_PortScopedDenyBeatsPortlessAllow(t *testing.T) {
 	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"},{"action":"deny","ports":[8080]}]}`)
 	addr := netip.MustParseAddr("1.2.3.4")
-	require.False(t, tcpPortAllowed(pol, addr, 8080))
-	require.True(t, tcpPortAllowed(pol, addr, 443))
+	filter := newTeardownPortFilter(pol)
+	denied := filter.deniedWindow(addr, allTCP)
+	require.True(t, denied.contains(8080))
+	require.False(t, denied.contains(443))
 
-	ports, ranges := portsNoLongerAllowed(pol, addr, []int{443, 8080}, nil)
+	ports, ranges := filter.portsNoLongerAllowed(addr, []int{443, 8080}, nil)
 	require.Equal(t, []int{8080}, ports)
 	require.Empty(t, ranges)
 
 	scoped := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"},{"action":"deny","target":"1.2.3.4","ports":[8080]}]}`)
-	require.False(t, tcpPortAllowed(scoped, addr, 8080))
+	filter = newTeardownPortFilter(scoped)
+	require.True(t, filter.deniedWindow(addr, allTCP).contains(8080))
 
 	ranged := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"1.2.3.4"},{"action":"deny","ports":[5000]}]}`)
-	_, ranges = portsNoLongerAllowed(ranged, addr, nil, []policy.PortRange{{Lo: 1000, Hi: 9000}})
+	filter = newTeardownPortFilter(ranged)
+	_, ranges = filter.portsNoLongerAllowed(addr, nil, []policy.PortRange{{Lo: 1000, Hi: 9000}})
 	require.Len(t, ranges, 1, "a deny inside a large range must not be missed")
 }
 

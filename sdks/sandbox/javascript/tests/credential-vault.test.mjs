@@ -256,11 +256,10 @@ test("Credential Vault state omits plaintext secret fields", async () => {
   assert.doesNotMatch(credentialMetadata, /extends Record/);
   assert.doesNotMatch(credentialMetadata, /\bsource\s*[?:]/);
   assert.doesNotMatch(authMetadata, /extends Record/);
-  // The typeless exchange form exposes only its credential reference; the
-  // plaintext-value carriers (`headers`, and `credential` values) never ride
-  // the sanitized metadata.
+  // Sanitized exchange metadata exposes the credential reference and digest mode.
   assert.match(authMetadata, /\btype\?: string/);
   assert.match(authMetadata, /\bcredential\?: string/);
+  assert.match(authMetadata, /\bbodyDigest\?: "sha256"/);
   assert.doesNotMatch(authMetadata, /\bheaders\s*[?:]/);
   assert.doesNotMatch(bindingMetadata, /extends Record/);
   assert.match(bindingMetadata, /\bauth\??: CredentialAuthMetadata/);
@@ -289,6 +288,11 @@ test("exchange credentials and typeless auth round-trip losslessly (OSEP-0025)",
     match: { hosts: ["*.internal.example.com"] },
     auth: { credential: "spi-signer" },
   };
+  const digestBinding = {
+    name: "digest-api",
+    match: { hosts: ["digest.example.com"] },
+    auth: { credential: "spi-signer", bodyDigest: "sha256" },
+  };
 
   const exchangeState = {
     revision: 3,
@@ -306,9 +310,14 @@ test("exchange credentials and typeless auth round-trip losslessly (OSEP-0025)",
         name: "internal-api",
         revision: 3,
         match: { hosts: ["*.internal.example.com"] },
-        // Raw auth carries extra keys; the sanitizer must keep exactly the
-        // credential reference and never produce `type: null`.
+        // Raw auth carries extra keys; the sanitizer retains exchange metadata.
         auth: { credential: "spi-signer", headers: [] },
+      },
+      {
+        name: "digest-api",
+        revision: 3,
+        match: { hosts: ["digest.example.com"] },
+        auth: { credential: "spi-signer", bodyDigest: "sha256", headers: [] },
       },
     ],
   };
@@ -316,13 +325,13 @@ test("exchange credentials and typeless auth round-trip losslessly (OSEP-0025)",
 
   const created = await adapter.create({
     credentials: [exchangeCredential],
-    bindings: [typelessBinding],
+    bindings: [typelessBinding, digestBinding],
   });
   const state = await adapter.get();
 
   assert.deepEqual(requests[0].body, {
     credentials: [exchangeCredential],
-    bindings: [typelessBinding],
+    bindings: [typelessBinding, digestBinding],
   });
   assert.deepEqual(created, {
     revision: 3,
@@ -333,6 +342,12 @@ test("exchange credentials and typeless auth round-trip losslessly (OSEP-0025)",
         revision: 3,
         match: { hosts: ["*.internal.example.com"] },
         auth: { credential: "spi-signer" },
+      },
+      {
+        name: "digest-api",
+        revision: 3,
+        match: { hosts: ["digest.example.com"] },
+        auth: { credential: "spi-signer", bodyDigest: "sha256" },
       },
     ],
   });

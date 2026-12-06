@@ -38,7 +38,7 @@ def capture(workspace, archive):
     def check(member):
         # Apply the restore policy before a successful pause can release the Pod.
         if member.issym() and os.path.isabs(member.linkname):
-            target = Path(member.linkname)
+            target = Path(os.path.normpath(member.linkname))
             if target.is_relative_to(workspace):
                 member = member.replace(linkname=os.path.relpath(target.relative_to(workspace), Path(member.name).parent), deep=False)
         checked = workspace_link(member) if member.issym() else workspace_filter(member, workspace)

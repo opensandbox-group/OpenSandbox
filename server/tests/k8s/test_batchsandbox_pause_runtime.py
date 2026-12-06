@@ -113,6 +113,29 @@ def test_workspace_pause_on_gvisor_does_not_require_the_rootfs_committer() -> No
     assert client.patch_custom_object.call_args.kwargs["body"] == {"spec": {"pause": True}}
 
 
+def test_workspace_pause_refuses_scan_quarantine() -> None:
+    client = _client({}, {})
+    client.get_custom_object.return_value["spec"] = {
+        "replicas": 1,
+        "workspacePause": {"containerName": "sandbox", "volumeName": "checkpoints"},
+        "template": {
+            "spec": {
+                "containers": [
+                    {
+                        "name": "egress",
+                        "env": [{"name": "OPENSANDBOX_EGRESS_SCAN_DETECTION", "value": "quarantine"}],
+                    }
+                ]
+            }
+        },
+    }
+
+    with pytest.raises(ValueError, match="configured for scan quarantine"):
+        BatchSandboxProvider(client).pause_sandbox(SANDBOX_ID, NAMESPACE)
+
+    client.patch_custom_object.assert_not_called()
+
+
 def test_pause_refuses_gvisor_handler_of_allocated_pool_pod() -> None:
     client = _client(
         {},
@@ -211,6 +234,14 @@ def test_pause_fails_closed_without_running_source_pod() -> None:
         provider.pause_sandbox(SANDBOX_ID, NAMESPACE)
 
     client.patch_custom_object.assert_not_called()
+
+
+def test_pause_skips_legacy_name_lookup_for_prefixed_pods() -> None:
+    client = _client({}, {})
+    client.get_custom_object.return_value["spec"] = {"podNamePrefix": "worker"}
+    with pytest.raises(ValueError, match="no running source Pod was found"):
+        BatchSandboxProvider(client).pause_sandbox(SANDBOX_ID, NAMESPACE)
+    client.read_pod.assert_not_called()
 
 
 def _typed_pod(runtime_class_name: str | None) -> V1Pod:

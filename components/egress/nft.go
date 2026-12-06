@@ -25,6 +25,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
@@ -33,13 +34,17 @@ import (
 )
 
 // createNftManager is non-nil only when mode includes the nft token (e.g. dns+nft).
-func createNftManager(mode string, upstream *mitmproxy.UpstreamProxySpec) (nftApplier, error) {
+func createNftManager(mode string, upstream *mitmproxy.UpstreamProxySpec, drop *droptelemetry.Runtime, controlReplyPorts ...[]uint16) (nftApplier, error) {
 	if !constants.ModeUsesNft(mode) {
 		return nil, nil
 	}
 	opts, err := parseNftOptions(upstream)
 	if err != nil {
 		return nil, err
+	}
+	opts.DropTelemetry = drop
+	if len(controlReplyPorts) > 0 {
+		opts.ContainmentIngressPorts = controlReplyPorts[0]
 	}
 	return nftables.NewManagerWithOptions(opts), nil
 }
@@ -114,6 +119,7 @@ func parseDoHBlocklist(raw string) (v4, v6 []string) {
 func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, error) {
 	opts := nftables.Options{
 		BlockDoT:              true,
+		ControlTraffic:        len(constants.ScanControlMarks()) > 0,
 		QuiesceOnApplyFailure: constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)),
 	}
 	// Transparent MITM: exempt the REDIRECT target dport ahead of port-scoped

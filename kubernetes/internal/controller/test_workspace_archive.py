@@ -158,9 +158,14 @@ class WorkspaceArchiveTest(unittest.TestCase):
             work = root / "workspace"
             (work / "bin").mkdir(parents=True)
             (work / "version").write_text("v1")
-            (work / "bin" / "current").symlink_to(work / "version")
+            (work / "bin" / "current").symlink_to(work / "bin" / ".." / "version")
+            external = work / ".." / "shared-placeholder"
+            (work / "shared").symlink_to(external)
             archive = root / "checkpoint.tar"
             digest = capture(work, archive)
+            with tarfile.open(archive) as checkpoint:
+                shared = next(member for member in checkpoint if Path(member.name).name == "shared")
+                self.assertEqual(shared.linkname, str(external))
             (work / "version").unlink()
             volume = root / "volume"
             volume.mkdir()

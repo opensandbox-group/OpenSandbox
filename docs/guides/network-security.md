@@ -328,7 +328,7 @@ sandbox = await Sandbox.create(
 )
 ```
 
-Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `422`. Use it for user-level whitelist policies; use the operator files for the platform floor.
+Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `400` as well. Use it for user-level whitelist policies; use the operator files for the platform floor.
 
 ## Verifying the baseline
 
@@ -341,11 +341,13 @@ Understand its limits before encouraging it: it is declared per sandbox, it expo
 Deleting the mounted ConfigMap does **not** clear the pod volume — kubelet leaves the last content in place. To disable rules, patch the ConfigMap `data` to empty entries and wait for the reload to converge.
 :::
 
+Kernel-enforced IP drops can also be counted and sampled with the opt-in [kernel drop telemetry](/guides/egress-drop-telemetry).
+
 ## Runtime compatibility and caveats
 
 - **Runtimes.** Egress enforcement works with `runc` (default) and all Kata variants (`kata-qemu`, `kata-clh`, `kata-fc`). It does **not** work with gVisor — its netstack does not implement the `nat` table. For gVisor-level isolation plus FQDN egress control, use Kata, or enforce FQDN policy at the CNI layer (for example Cilium `toFQDNs`). See the [compatibility matrix](/guides/secure-container#compatibility-matrix).
 - **Service meshes.** Transparent mesh sidecars (Istio/Envoy and similar) rewrite outbound traffic in the same namespace and conflict with egress by construction. Exclude sandbox pods from mesh injection.
-- **Established flows.** Existing connections persist through a policy tighten until they close. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` (`dns+nft`) to drop keep-alive flows to newly forbidden destinations; fast-sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately.
+- **Established flows.** Existing connections persist through a policy tighten until they close. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` (`dns+nft`) to drop keep-alive flows to newly forbidden destinations, and the lifecycle server forwards the same parameter on `PATCH`/`DELETE /sandboxes/{sandboxId}/networkpolicy` for sidecar-backed sandboxes; fast-sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately. In Classic `dns+nft`, when a subsequent ordinary reload carries forward an earlier withdrawal, a later DNS answer does not by itself restore a withdrawn flow that current admission rules deny. The initial `dropEstablished=true` operation is unchanged. Ordinary updates still preserve existing established-flow keeps; they do not re-evaluate previously kept DNS destinations port by port.
 - **UDP and QUIC.** Dynamic allow sets are DNS-lease based; UDP/QUIC flows rely on lease timing alone and are re-authorized on the next lookup.
 - **Encrypted DNS.** DoT (`853`) is always dropped; DoH over `443` is blockable globally.
 

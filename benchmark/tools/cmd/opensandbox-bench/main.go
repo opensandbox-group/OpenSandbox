@@ -15,13 +15,25 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/cli"
 )
 
 func main() {
-	if err := cli.NewRootCmd().Execute(); err != nil {
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Once the first signal has cancelled ctx, hand signals back to the OS so a second
+	// Ctrl-C terminates immediately instead of waiting on deferred cleanup.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+
+	if err := cli.ExecuteContext(ctx); err != nil {
+		os.Exit(cli.ExitCode(err))
 	}
 }

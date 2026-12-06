@@ -355,17 +355,22 @@ type CreateSandboxRequest struct {
 	Platform         *PlatformSpec          `json:"platform,omitempty"`
 }
 
-// MarshalJSON preserves an explicitly empty limits map while omitting nil.
+// MarshalJSON preserves explicitly empty limits and snapshot entrypoints while omitting nil.
 func (r CreateSandboxRequest) MarshalJSON() ([]byte, error) {
 	type wire CreateSandboxRequest
 	var limits *ResourceLimits
 	if r.ResourceLimits != nil {
 		limits = &r.ResourceLimits
 	}
+	var entrypoint *[]string
+	if len(r.Entrypoint) > 0 || (r.SnapshotID != "" && r.Entrypoint != nil) {
+		entrypoint = &r.Entrypoint
+	}
 	return json.Marshal(struct {
 		wire
 		ResourceLimits *ResourceLimits `json:"resourceLimits,omitempty"`
-	}{wire(r), limits})
+		Entrypoint     *[]string       `json:"entrypoint,omitempty"`
+	}{wire(r), limits, entrypoint})
 }
 
 type AllocationMode string
@@ -741,10 +746,11 @@ const (
 )
 
 // CredentialAuth configures how a binding injects credential material.
-// Static kinds set Type; the typeless exchange form sets only Credential.
+// Static kinds set Type. Typeless exchange auth sets Credential and optionally BodyDigest.
 type CredentialAuth struct {
 	Type          CredentialAuthType       `json:"type,omitempty"`
 	Credential    string                   `json:"credential,omitempty"`
+	BodyDigest    string                   `json:"bodyDigest,omitempty"`
 	Name          string                   `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry      `json:"headers,omitempty"`
 	Substitutions []CredentialSubstitution `json:"substitutions,omitempty"`
@@ -797,20 +803,22 @@ type CredentialMetadata struct {
 }
 
 // CredentialAuthMetadata is sanitized auth metadata. Static kinds carry
-// Type (Name for apiKey); the typeless form carries only Credential.
+// Type (Name for apiKey). Typeless exchange auth can carry Credential and BodyDigest.
 type CredentialAuthMetadata struct {
 	Type       string `json:"type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
-// MarshalJSON enforces the sanitized shape symmetrically: credential only
-// when typeless, name only when typed.
+// MarshalJSON keeps credential and digest fields exclusive to typeless auth
+// and the name field exclusive to typed auth.
 func (m CredentialAuthMetadata) MarshalJSON() ([]byte, error) {
 	type credentialAuthMetadata CredentialAuthMetadata
 	out := credentialAuthMetadata(m)
 	if out.Type != "" {
 		out.Credential = ""
+		out.BodyDigest = ""
 	} else {
 		out.Name = ""
 	}

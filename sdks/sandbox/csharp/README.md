@@ -333,7 +333,7 @@ Console.WriteLine(url); // e.g., "http://localhost:44772"
 
 ### 8. Sandbox Management (Admin)
 
-Use `SandboxManager` for administrative tasks and finding existing sandboxes.
+Use `SandboxManager` for administrative tasks and finding existing sandboxes. When listing sandboxes, snapshots, or templates, `Page` and `PageSize` must be positive if set; leave them unset to use the server defaults. Non-positive values throw `InvalidArgumentException` before any request is sent.
 
 ```csharp
 await using var manager = SandboxManager.Create(new SandboxManagerOptions
