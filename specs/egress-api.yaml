@@ -23,7 +23,8 @@ info:
 
     ## Authentication
 
-    The sidecar may optionally require the `OPENSANDBOX-EGRESS-AUTH` header. When
+    The sidecar may optionally require the `OPENSANDBOX-EGRESS-AUTH` header. Pool
+    mode requires a nonempty token and a bound claim for protected API access. When
     the sandbox endpoint resolver returns required headers, clients must forward
     them on every egress API request.
 servers:
@@ -35,6 +36,42 @@ tags:
   - name: CredentialVault
     description: Manage sandbox-local Credential Vault bindings at runtime
 paths:
+  /claim:
+    put:
+      operationId: bindPoolClaim
+      summary: Bind a pooled sidecar to one claim
+      description: |
+        Controller operation available only with OPENSANDBOX_EGRESS_POOL=true.
+        Authenticate the first request with the pool bootstrap token. Policy and
+        the new token are installed before success; the bootstrap token is then
+        rejected. An identical retry authenticated with the new token succeeds.
+        A different binding is rejected. Destroy the pod on release; this API
+        does not support recycling a pod between claims. Blank tokens deny access.
+      parameters:
+        - in: header
+          name: OPENSANDBOX-EGRESS-AUTH
+          required: true
+          schema: {type: string, minLength: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [claimID, token, networkPolicy]
+              properties:
+                claimID: {type: string, minLength: 1}
+                token: {type: string, minLength: 32}
+                networkPolicy:
+                  $ref: '#/components/schemas/NetworkPolicy'
+      responses:
+        '204': {description: Binding installed or identical authenticated retry}
+        '400': {description: Invalid claim or policy}
+        '401': {description: Missing, empty, or incorrect credential}
+        '404': {description: Pool claim mode disabled}
+        '409': {description: Pod already bound to a different claim}
+        '500': {description: Policy application failed; task must not start}
   /policy:
     get:
       tags: [Policy]
