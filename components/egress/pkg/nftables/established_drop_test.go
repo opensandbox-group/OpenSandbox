@@ -641,3 +641,59 @@ func TestApplyStatic_CarryAgesOutAfterConntrackTimeout(t *testing.T) {
 	require.True(t, m.lastDrops.Empty())
 	require.True(t, m.lastDropsAt.IsZero())
 }
+
+func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
+	// Portless CIDR tightened to two non-contiguous endpoint subnets leaves an interior gap.
+	oldPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.0/24"}]}`)
+	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/26"},
+		{"action":"allow","target":"203.0.113.192/26"}
+	]}`)
+
+	drops := ComputeEstablishedDrops(oldPol, newPol, nil)
+	require.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("203.0.113.128/26"),
+		netip.MustParsePrefix("203.0.113.64/26"),
+	}, drops.Prefixes)
+	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.10")))
+	require.True(t, drops.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.200")))
+
+	// Carried drops stay relevant when re-applied under the same split policy.
+	kept := drops.stillRelevant(newPol, nil)
+	require.True(t, kept.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, kept.Matches(netip.MustParseAddr("203.0.113.10")))
+
+	// Portless CIDR tightened to only its first and last single IPs still drops the interior.
+	endpointsOnly := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0"},
+		{"action":"allow","target":"203.0.113.255"}
+	]}`)
+	endpointDrops := ComputeEstablishedDrops(oldPol, endpointsOnly, nil)
+	require.False(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.0")))
+	require.True(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.255")))
+
+	// Control: two contiguous halves covering the full /24 emit no drops.
+	fullCover := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/25"},
+		{"action":"allow","target":"203.0.113.128/25"}
+	]}`)
+	require.Empty(t, ComputeEstablishedDrops(oldPol, fullCover, nil).Prefixes)
+
+	// Port-scoped CIDR tightened to both endpoints with an interior gap.
+	oldPort := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.0/24","ports":[443]}]}`)
+	newPort := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/26","ports":[443]},
+		{"action":"allow","target":"203.0.113.192/26","ports":[443]}
+	]}`)
+	portDrops := ComputeEstablishedDrops(oldPort, newPort, nil)
+	require.Len(t, portDrops.PortDrops, 1)
+	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
+	require.True(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
+	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.200"), 443))
+
+	keptPort := portDrops.stillRelevant(newPort, nil)
+	require.True(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
+	require.False(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
+}
