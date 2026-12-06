@@ -28,7 +28,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 // HealthPath is the only management path served by the scaffold.
@@ -39,6 +42,9 @@ const (
 	DefaultCompatPrefix          = "/compat/e2b"
 	DefaultTimeoutDefaultSeconds = 300
 	DefaultTimeoutMinSeconds     = 60
+	// TimeoutFloorSeconds is the lowest accepted timeout_min_seconds. It is the
+	// OSEP-0027 initial-profile create minimum and matches the native create API.
+	TimeoutFloorSeconds = 60
 )
 
 // Config is the validated, resolved configuration. Secret fields are exported
@@ -67,6 +73,19 @@ type TemplateMapping struct {
 	NativeTemplateID    string   `json:"native_template_id"`
 	Revision            string   `json:"revision"`
 	ExpectedEnvdVersion string   `json:"expected_envd_version"`
+	Ready               *bool    `json:"ready,omitempty"`
+	ProfileCompatible   *bool    `json:"profile_compatible,omitempty"`
+	TimeoutMaxSeconds   *int64   `json:"timeout_max_seconds,omitempty"`
+}
+
+// IsReady reports whether the mapping is marked ready (default true when omitted).
+func (t TemplateMapping) IsReady() bool {
+	return t.Ready == nil || *t.Ready
+}
+
+// IsProfileCompatible reports whether the mapping is compatible with the active profile (default true when omitted).
+func (t TemplateMapping) IsProfileCompatible() bool {
+	return t.ProfileCompatible == nil || *t.ProfileCompatible
 }
 
 // Source describes where configuration is read from.
@@ -241,24 +260,38 @@ func decodeStrict(key string, msg json.RawMessage, dst any) error {
 }
 
 func decodeTemplates(field string, data []byte, dst *[]TemplateMapping) error {
-	var entries []*TemplateMapping
-	if err := decodeStrict(field, data, &entries); err != nil {
+	var rawEntries []json.RawMessage
+	if err := decodeStrict(field, data, &rawEntries); err != nil {
 		return err
 	}
-	out := make([]TemplateMapping, len(entries))
-	for i, entry := range entries {
-		if entry == nil {
+	out := make([]TemplateMapping, len(rawEntries))
+	for i, rawEntry := range rawEntries {
+		if bytes.Equal(bytes.TrimSpace(rawEntry), []byte("null")) {
 			return fmt.Errorf("%s[%d]: must not be null", templatesKey, i)
 		}
-		out[i] = *entry
+		if err := strictUnmarshal(rawEntry, &out[i]); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(rawEntry, &rawFields); err == nil {
+			for _, k := range []string{"ready", "profile_compatible", "timeout_max_seconds"} {
+				if v, ok := rawFields[k]; ok && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+					return fmt.Errorf("%s[%d].%s: must not be null", templatesKey, i, k)
+				}
+			}
+		}
 	}
 	*dst = out
 	return nil
 }
 
-// strictUnmarshal rejects unknown fields and trailing data. Returned errors
-// carry a position or field name, never the offending input.
+// strictUnmarshal rejects unknown fields, noncanonical field spellings and
+// trailing data. Returned errors carry a position or field name, never the
+// offending input.
 func strictUnmarshal(data []byte, dst any) error {
+	if err := rejectNoncanonicalFields(data, dst); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -266,6 +299,39 @@ func strictUnmarshal(data []byte, dst any) error {
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("unexpected data after JSON value")
+	}
+	return nil
+}
+
+// rejectNoncanonicalFields rejects object keys that match a struct field only
+// case-insensitively. encoding/json accepts such keys, so a later
+// case-sensitive lookup, such as the explicit-null checks, could disagree with
+// the decoded value. Non-object input is left for the decoder to report.
+func rejectNoncanonicalFields(data []byte, dst any) error {
+	t := reflect.TypeOf(dst)
+	if t == nil || t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil
+	}
+	allowed := map[string]bool{}
+	for i := range t.Elem().NumField() {
+		name, _, _ := strings.Cut(t.Elem().Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			allowed[name] = true
+		}
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !allowed[k] {
+			return fmt.Errorf("json: unknown field %q", k)
+		}
 	}
 	return nil
 }
