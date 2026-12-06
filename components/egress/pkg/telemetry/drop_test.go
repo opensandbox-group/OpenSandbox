@@ -35,6 +35,7 @@ func TestDropMetrics(t *testing.T) {
 	otel.SetMeterProvider(provider)
 	t.Cleanup(func() {
 		otel.SetMeterProvider(prior)
+		_ = registerEgressMetrics()
 		SetDropSampler(false, "disabled")
 		_ = provider.Shutdown(context.Background())
 	})
@@ -43,16 +44,24 @@ func TestDropMetrics(t *testing.T) {
 	RecordBlockedPackets("deny_set", 7)
 	RecordBlockedPackets("deny_set", 2)
 	RecordBlockedSample("deny_set")
+	RecordDropTelemetryDropped(DropLossNFLOGOverrun)
+	RecordDropTelemetryDropped(DropLossDecode)
+	RecordDropTelemetryDropped(DropLossQueueFull)
+	RecordDropTelemetryDroppedN(DropLossQueueFull, 2)
+	RecordDropTelemetryDroppedN(DropLossQueueFull, 0)
+	RecordDropTelemetryDroppedN(DropLossQueueFull, -1)
+	RecordDropTelemetryDropped(DropLossWriteError)
 	SetDropSampler(false, "ruleset")
 	for i := 0; i < 2; i++ {
 		var data metricdata.ResourceMetrics
 		require.NoError(t, reader.Collect(context.Background(), &data))
 		require.Equal(t, map[string]int64{"deny_set": 9}, counterByAttr(t, &data, "egress.blocked.packets", "reason"))
 		require.Equal(t, map[string]int64{"deny_set": 1}, counterByAttr(t, &data, "egress.blocked.samples", "reason"))
+		require.Equal(t, map[string]int64{"nflog_overrun": 1, "decode": 1, "queue_full": 3, "write_error": 1}, counterByAttr(t, &data, "egress.drop_telemetry.dropped", "stage"))
 		found := false
 		for _, scope := range data.ScopeMetrics {
 			for _, m := range scope.Metrics {
-				if strings.HasPrefix(m.Name, "egress.blocked.") || m.Name == "egress.drop_telemetry.sampler_up" {
+				if strings.HasPrefix(m.Name, "egress.blocked.") || strings.HasPrefix(m.Name, "egress.drop_telemetry.") {
 					require.NotEmpty(t, m.Description)
 				}
 				if m.Name != "egress.drop_telemetry.sampler_up" {
@@ -98,6 +107,12 @@ func TestDropMetricLabels(t *testing.T) {
 	for _, value := range []string{"", "attacker-controlled", "DENY_SET"} {
 		require.Equal(t, "unknown", normalizeDropReason(value))
 	}
+	for _, stage := range []DropLossStage{DropLossNFLOGOverrun, DropLossDecode, DropLossQueueFull, DropLossWriteError} {
+		require.Equal(t, string(stage), normalizeDropLossStage(stage))
+	}
+	for _, value := range []DropLossStage{"", "attacker-controlled", "WRITE_ERROR"} {
+		require.Equal(t, "unknown", normalizeDropLossStage(value))
+	}
 	SetDropSampler(false, "attacker-controlled")
 	require.Equal(t, "unknown", dropSamplerCause)
 	t.Cleanup(func() { SetDropSampler(false, "disabled") })
@@ -108,7 +123,11 @@ func TestDropMetricsRegistration(t *testing.T) {
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	prior := otel.GetMeterProvider()
 	otel.SetMeterProvider(provider)
-	t.Cleanup(func() { otel.SetMeterProvider(prior); _ = provider.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prior)
+		_ = registerEgressMetrics()
+		_ = provider.Shutdown(context.Background())
+	})
 	require.NoError(t, registerEgressMetrics())
 	var data metricdata.ResourceMetrics
 	require.NoError(t, reader.Collect(context.Background(), &data))

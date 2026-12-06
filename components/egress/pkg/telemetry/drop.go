@@ -25,7 +25,17 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-var blockedPackets, blockedSamples metric.Int64Counter
+// DropLossStage identifies the pipeline stage of a drop telemetry loss or delivery-failure event.
+type DropLossStage string
+
+const (
+	DropLossNFLOGOverrun DropLossStage = "nflog_overrun"
+	DropLossDecode       DropLossStage = "decode"
+	DropLossQueueFull    DropLossStage = "queue_full"
+	DropLossWriteError   DropLossStage = "write_error"
+)
+
+var blockedPackets, blockedSamples, dropTelemetryDropped metric.Int64Counter
 var dropSamplerMu sync.RWMutex
 var dropSamplerValue int64
 var dropSamplerCause = "disabled"
@@ -42,6 +52,10 @@ func RegisterDropMetrics() error {
 	if err != nil {
 		return err
 	}
+	dropTelemetryDropped, err = meter.Int64Counter("egress.drop_telemetry.dropped", metric.WithDescription("Stage-specific drop telemetry loss or delivery-failure events"))
+	if err != nil {
+		return err
+	}
 	_, err = meter.Int64ObservableGauge("egress.drop_telemetry.sampler_up", metric.WithDescription("Whether kernel drop sampling is available"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
 		dropSamplerMu.RLock()
 		defer dropSamplerMu.RUnlock()
@@ -50,20 +64,45 @@ func RegisterDropMetrics() error {
 	}))
 	return err
 }
+
+func precomputeDropOpts(key string, vals []string) map[string][]metric.AddOption {
+	opts := make(map[string][]metric.AddOption, len(vals)+1)
+	for _, v := range vals {
+		opts[v] = []metric.AddOption{egressMetricOptWith(attribute.String(key, v))}
+	}
+	opts["unknown"] = []metric.AddOption{egressMetricOptWith(attribute.String(key, "unknown"))}
+	return opts
+}
+
+var (
+	dropReasonOpts    = sync.OnceValue(func() map[string][]metric.AddOption { return precomputeDropOpts("reason", dropReasons) })
+	dropLossStageOpts = sync.OnceValue(func() map[string][]metric.AddOption {
+		return precomputeDropOpts("stage", []string{string(DropLossNFLOGOverrun), string(DropLossDecode), string(DropLossQueueFull), string(DropLossWriteError)})
+	})
+)
+
 func RecordBlockedPackets(reason string, n uint64) {
 	if blockedPackets == nil {
 		return
 	}
-	opts := egressMetricOptWith(attribute.String("reason", normalizeDropReason(reason)))
+	opts := dropReasonOpts()[normalizeDropReason(reason)]
 	for n > math.MaxInt64 {
-		blockedPackets.Add(context.Background(), math.MaxInt64, opts)
+		blockedPackets.Add(context.Background(), math.MaxInt64, opts...)
 		n -= math.MaxInt64
 	}
-	blockedPackets.Add(context.Background(), int64(n), opts)
+	blockedPackets.Add(context.Background(), int64(n), opts...)
 }
 func RecordBlockedSample(reason string) {
 	if blockedSamples != nil {
-		blockedSamples.Add(context.Background(), 1, egressMetricOptWith(attribute.String("reason", normalizeDropReason(reason))))
+		blockedSamples.Add(context.Background(), 1, dropReasonOpts()[normalizeDropReason(reason)]...)
+	}
+}
+func RecordDropTelemetryDropped(stage DropLossStage) {
+	RecordDropTelemetryDroppedN(stage, 1)
+}
+func RecordDropTelemetryDroppedN(stage DropLossStage, n int64) {
+	if dropTelemetryDropped != nil && n > 0 {
+		dropTelemetryDropped.Add(context.Background(), n, dropLossStageOpts()[normalizeDropLossStage(stage)]...)
 	}
 }
 func SetDropSampler(up bool, cause string) {
@@ -91,6 +130,15 @@ func normalizeDropReason(reason string) string {
 		return reason
 	}
 	return "unknown"
+}
+
+func normalizeDropLossStage(stage DropLossStage) string {
+	switch stage {
+	case DropLossNFLOGOverrun, DropLossDecode, DropLossQueueFull, DropLossWriteError:
+		return string(stage)
+	default:
+		return "unknown"
+	}
 }
 
 func normalizeDropCause(cause string) string {

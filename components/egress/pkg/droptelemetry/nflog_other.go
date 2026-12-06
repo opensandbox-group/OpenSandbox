@@ -24,3 +24,5 @@ import (
 func Bind(context.Context, Config, func(Packet), func(error)) (func(), error) {
 	return nil, fmt.Errorf("NFLOG requires Linux")
 }
+
+func isOverrunError(error) bool { return false }

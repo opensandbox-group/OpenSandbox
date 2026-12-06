@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
@@ -33,7 +34,8 @@ type entry struct {
 	user    *policy.NetworkPolicy
 	// effective is user policy merged with the always-deny/allow overlay,
 	// recomputed on every update. Used by DNS dispatch and nft applies.
-	effective *policy.NetworkPolicy
+	effective   *policy.NetworkPolicy
+	auditHidden bool
 }
 
 // MemoryRegistry is the in-memory subject registry implementation. The
@@ -52,6 +54,8 @@ type MemoryRegistry struct {
 	bySubject   map[Subject]*entry
 	byIP        map[netip.Addr]Subject
 	byNetns     map[string]Subject
+	auditIPOn   atomic.Bool
+	auditIPs    sync.Map // netip.Addr -> Subject; maintained incrementally when auditIPOn
 	alwaysDeny  []policy.EgressRule
 	alwaysAllow []policy.EgressRule
 }
@@ -109,19 +113,32 @@ func (r *MemoryRegistry) RegisterAndEnforce(s Subject, key SubjectKey, fence Fen
 				if err := r.takeoverKey(s, key, onTakeover); err != nil {
 					return StateDenying, err
 				}
-				r.dropIndex(e)
-				e.key = key
-				r.addIndex(e)
+				if e.key.SourceIP != key.SourceIP {
+					r.dropIndex(e)
+					e.key = key
+					r.addIndex(e)
+				} else {
+					delete(r.byNetns, e.key.NetNSPath)
+					e.key = key
+					if e.key.NetNSPath != "" {
+						r.byNetns[e.key.NetNSPath] = e.subject
+					}
+				}
 			}
 			if e.state == StateActive {
 				return StateActive, nil
 			}
-		} else {
-			// Rebound: discard all policy state, re-enter deny-first. A reset
-			// can never carry old policy into a new sandbox.
-			r.dropIndex(e)
-			delete(r.bySubject, s)
+			if enforce != nil {
+				if err := enforce(); err != nil {
+					return StateDenying, err
+				}
+			}
+			return StateDenying, nil
 		}
+		// Rebound: discard all policy state, re-enter deny-first. A reset
+		// can never carry old policy into a new sandbox.
+		r.dropIndex(e)
+		delete(r.bySubject, s)
 	}
 	if err := r.takeoverKey(s, key, onTakeover); err != nil {
 		return StateDenying, err
@@ -142,10 +159,10 @@ func (r *MemoryRegistry) RegisterAndEnforce(s Subject, key SubjectKey, fence Fen
 // key is authoritative that the previous owner is gone). The owner never
 // evicts itself, so a duplicate registration stays an idempotent no-op.
 //
-// onTakeover runs per evictee before any registry mutation; completed
-// teardowns are evicted immediately, so a callback failure leaves every
-// touched subject consistent (registered + enforced, or evicted + torn down).
-// Callers hold the write lock.
+// Transitioning evictees are hidden from lock-free audit attribution before
+// onTakeover runs; dispatch-index eviction runs per completed teardown so a
+// callback failure leaves every touched subject consistent (registered +
+// enforced, or evicted + torn down). Callers hold the write lock.
 func (r *MemoryRegistry) takeoverKey(owner Subject, key SubjectKey, onTakeover func(stale Subject) error) error {
 	var evictees []*entry
 	seen := map[Subject]bool{owner: true}
@@ -178,6 +195,12 @@ func (r *MemoryRegistry) takeoverKey(owner Subject, key SubjectKey, onTakeover f
 		// kernel enforcement — fail instead.
 		return fmt.Errorf("dispatch key held by %s and no takeover callback: refusing to evict", evictees[0].subject)
 	}
+	// Hide transitioning evictees before onTakeover teardown/logging; failed teardown
+	// retains the entry for cleanup retry without restoring audit attribution.
+	for _, e := range evictees {
+		e.auditHidden = true
+		r.syncAuditIP(e.key.SourceIP, "", true)
+	}
 	evicted := 0
 	for _, e := range evictees {
 		if err := onTakeover(e.subject); err != nil {
@@ -209,6 +232,7 @@ func newEntry(s Subject, key SubjectKey, fence Fencing) *entry {
 func (r *MemoryRegistry) addIndex(e *entry) {
 	if e.key.SourceIP.IsValid() {
 		r.byIP[e.key.SourceIP] = e.subject
+		r.syncAuditIP(e.key.SourceIP, e.subject, e.auditHidden)
 	}
 	if e.key.NetNSPath != "" {
 		r.byNetns[e.key.NetNSPath] = e.subject
@@ -219,10 +243,56 @@ func (r *MemoryRegistry) addIndex(e *entry) {
 func (r *MemoryRegistry) dropIndex(e *entry) {
 	if e.key.SourceIP.IsValid() {
 		delete(r.byIP, e.key.SourceIP)
+		r.syncAuditIP(e.key.SourceIP, "", true)
 	}
 	if e.key.NetNSPath != "" {
 		delete(r.byNetns, e.key.NetNSPath)
 	}
+}
+
+func (r *MemoryRegistry) syncAuditIP(ip netip.Addr, s Subject, clear bool) {
+	if !r.auditIPOn.Load() || !ip.IsValid() {
+		return
+	}
+	if clear {
+		r.auditIPs.Delete(ip)
+		return
+	}
+	r.auditIPs.Store(ip, s)
+}
+
+// EnableSourceIPAuditIndex activates O(1) incremental sync.Map maintenance for
+// ResolveSourceIP and backfills registered non-hidden entries (including StateDenying).
+// Disabled callers perform no sync.Map ops (only an atomic flag check on IP updates).
+func (r *MemoryRegistry) EnableSourceIPAuditIndex() {
+	if r.auditIPOn.Load() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.auditIPOn.Load() {
+		return
+	}
+	for ip, s := range r.byIP {
+		if e := r.bySubject[s]; e != nil && !e.auditHidden {
+			r.auditIPs.Store(ip, s)
+		}
+	}
+	r.auditIPOn.Store(true)
+}
+
+// ResolveSourceIP resolves a source IP from the incremental lock-free audit
+// index without acquiring r.mu, keeping hot-path callbacks isolated from
+// RegisterAndEnforce I/O. Returns false until EnableSourceIPAuditIndex is called.
+func (r *MemoryRegistry) ResolveSourceIP(ip netip.Addr) (Subject, bool) {
+	if !ip.IsValid() || !r.auditIPOn.Load() {
+		return "", false
+	}
+	v, ok := r.auditIPs.Load(ip)
+	if !ok {
+		return "", false
+	}
+	return v.(Subject), true
 }
 
 func (r *MemoryRegistry) Get(s Subject) (State, bool) {

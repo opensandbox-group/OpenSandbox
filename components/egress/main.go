@@ -309,17 +309,28 @@ func revisionRuntimeStartup(profile string) (mode fastSandboxInterceptionMode, e
 	return mode, nil
 }
 
+var dropAuditBaseLogger slogger.Logger
+
 func withLogger(ctx context.Context) context.Context {
 	level := envOrDefault(constants.EnvEgressLogLevel, "info")
-	cfg := slogger.Config{Level: level}
-	base := slogger.MustNew(cfg)
-	// Baseline log fields (e.g. sandbox_id, OPENSANDBOX_EGRESS_METRICS_EXTRA_ATTRS) for every line.
-	if extra := telemetry.EgressLogFields(); len(extra) > 0 {
-		base = base.With(extra...)
-	}
-	logger := base.Named("opensandbox.egress")
+	logger, auditBase := newEgressLoggers(slogger.Config{Level: level}, telemetry.EgressLogFields())
+	dropAuditBaseLogger = auditBase
 	safego.InitPanicLogger(ctx, logger)
 	return log.WithLogger(ctx, logger)
+}
+
+func newEgressLoggers(cfg slogger.Config, extra []slogger.Field) (slogger.Logger, slogger.Logger) {
+	base := slogger.MustNew(cfg)
+	// Derive the drop audit base from the same rotating outputs without pre-binding
+	// reserved drop-audit schema keys (sandbox_id, subject_id, src_port, etc.),
+	// preventing extra attributes from colliding with or spoofing per-packet audit fields.
+	auditFields := make([]slogger.Field, 0, len(extra))
+	for _, f := range extra {
+		if !isReservedDropAuditKey(f.Key) {
+			auditFields = append(auditFields, f)
+		}
+	}
+	return base.With(extra...).Named("opensandbox.egress"), base.With(auditFields...).Named("opensandbox.egress")
 }
 
 func envOrDefault(key, defaultVal string) string {
