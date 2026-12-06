@@ -62,6 +62,18 @@ A successful foreground `POST /command` ends with `execution_complete` carrying 
 
 A foreground command that fails after execd sends deadline cancellation returns `error.ename: "CommandTimeout"`. Its `evalue` and `exit_code` retain the process failure details. The traceback, failure log and command status error include the requested timeout, for example `command timed out after 100ms: signal: killed`. Other process failures, including external kills and explicit interrupts, retain `CommandExecError`. An independent exit that coincides with deadline cancellation can still be classified as a timeout. This classification applies only to foreground `POST /command` execution. Background startup and persistent Bash sessions keep their existing behavior.
 
+### Safe retries for background commands
+
+A background `POST /command` accepts an optional `Idempotency-Key` header, so that a caller can retry after a lost response without a second process. For usage, see [Safe command retries](/guides/command-retries).
+
+How execd implements it:
+
+- **Claim before the side effect.** `Controller.Execute` claims the key under the controller lock before it starts the process. The claim is in shared code, so it covers the Unix and the Windows background command paths.
+- **Fingerprint.** The key stores a SHA-256 of the JSON encoding of the request body. The same key with a different body returns `422`. A retry while the first request is still starting returns `409`. execd does not wait for the first request.
+- **Replay.** A retry gets the original `init` event and an `execution_complete` event, which is the shape of a first background response. A replay does not check the working directory again.
+- **Release.** If no process starts, execd releases the key, so a retry runs again.
+- **Lifetime.** The command output janitor removes a key together with its command record. A non-preserving runtime init removes all keys together with the command records. Keys are kept in memory only.
+
 ::: warning Legacy SDK compatibility
 SDKs built before `sandbox-api 1.0.18` do not know the `exit_code` key, and when a consumer classpath resolves an incompatible kotlinx-serialization runtime, decoding the unknown key crashes with `AbstractMethodError` — the command finishes inside the sandbox but the client call never returns and logs nothing. Setting `EXECD_SSE_LEGACY_COMPAT=true` makes execd omit the field from both events for such fleets; successful commands lose nothing because the value is a constant 0 and newer SDKs infer it. The long-term fix is upgrading the sandbox SDK to a build that shades its serialization runtime (`sandbox-api` 1.0.18 or newer), which removes the dependency-conflict hazard for every field added in the future.
 :::
