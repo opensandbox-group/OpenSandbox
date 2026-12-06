@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -820,6 +821,72 @@ func mustRule(t *testing.T, action, target string) policy.EgressRule {
 	r, err := policy.ParseValidatedEgressRule(action, target)
 	require.NoError(t, err)
 	return r
+}
+
+func TestHandleGet_EffectiveIncludesOverlaySets(t *testing.T) {
+	user, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	require.NoError(t, err)
+	srv := &policyServer{proxy: &stubProxy{updated: user}, enforcementMode: "dns+nft"}
+	alwaysDeny := []policy.EgressRule{
+		mustRule(t, policy.ActionDeny, "blocked.example.com"),
+		policy.NewPortFloorDenyRule([]policy.PortRange{{Lo: 1, Hi: 442}, {Lo: 444, Hi: 65535}}),
+	}
+	alwaysAllow := []policy.EgressRule{mustRule(t, policy.ActionAllow, "telemetry.example.com")}
+	srv.setAlwaysRules(alwaysDeny, alwaysAllow)
+
+	type overlays struct {
+		AlwaysDeny    []policy.EgressRule `json:"alwaysDeny"`
+		AlwaysAllow   []policy.EgressRule `json:"alwaysAllow"`
+		PortFloorDeny []struct {
+			Lo int `json:"lo"`
+			Hi int `json:"hi"`
+		} `json:"portFloorDeny"`
+	}
+	type response struct {
+		Status   string               `json:"status"`
+		Policy   policy.NetworkPolicy `json:"policy"`
+		Overlays *overlays            `json:"overlays"`
+	}
+
+	w := httptest.NewRecorder()
+	srv.handlePolicy(w, httptest.NewRequest(http.MethodGet, "/policy?effective=1", nil))
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
+	var effective response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &effective))
+	require.Equal(t, "ok", effective.Status)
+	require.Len(t, effective.Policy.Egress, 1, "the user policy must stay unmerged")
+	require.Equal(t, "api.example.com", effective.Policy.Egress[0].Target)
+	require.NotNil(t, effective.Overlays, "?effective=1 must expose the overlay sets")
+	require.Len(t, effective.Overlays.AlwaysDeny, 1)
+	require.Equal(t, "blocked.example.com", effective.Overlays.AlwaysDeny[0].Target)
+	require.Len(t, effective.Overlays.AlwaysAllow, 1)
+	require.Equal(t, "telemetry.example.com", effective.Overlays.AlwaysAllow[0].Target)
+	require.Len(t, effective.Overlays.PortFloorDeny, 2, "the port floor must serialize as explicit deny intervals")
+	require.Equal(t, 1, effective.Overlays.PortFloorDeny[0].Lo)
+	require.Equal(t, 442, effective.Overlays.PortFloorDeny[0].Hi)
+	require.Equal(t, 444, effective.Overlays.PortFloorDeny[1].Lo)
+	require.Equal(t, 65535, effective.Overlays.PortFloorDeny[1].Hi)
+
+	// The plain GET keeps its historical shape: no overlays field.
+	w = httptest.NewRecorder()
+	srv.handlePolicy(w, httptest.NewRequest(http.MethodGet, "/policy", nil))
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
+	var plain response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &plain))
+	require.Nil(t, plain.Overlays)
+}
+
+func TestHandleGet_EffectiveRequiresAuth(t *testing.T) {
+	srv := &policyServer{proxy: &stubProxy{}, enforcementMode: "dns+nft", token: "secret-token"}
+	w := httptest.NewRecorder()
+	srv.handlePolicy(w, httptest.NewRequest(http.MethodGet, "/policy?effective=1", nil))
+	require.Equal(t, http.StatusUnauthorized, w.Result().StatusCode)
+
+	w = httptest.NewRecorder()
+	authorized := httptest.NewRequest(http.MethodGet, "/policy?effective=1", nil)
+	authorized.Header.Set(constants.EgressAuthTokenHeader, "secret-token")
+	srv.handlePolicy(w, authorized)
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
 }
 
 func TestFingerprintRules_OrderIndependent(t *testing.T) {

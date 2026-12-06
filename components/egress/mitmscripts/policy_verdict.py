@@ -31,24 +31,41 @@
 #
 # Policy source parity with the Go side: the initial policy comes from
 # OPENSANDBOX_EGRESS_RULES (the same env the egress loads at startup), and a
-# background poller refreshes it from GET /policy on the local policy API
-# (header OPENSANDBOX-EGRESS-AUTH: $OPENSANDBOX_EGRESS_TOKEN) about every 30s
-# so runtime POST/PATCH updates apply to MITM legs too. Fetch or parse
-# failures keep the last-known policy (fail closed to last-known).
+# background poller refreshes the authenticated effective-policy view from
+# GET /policy?effective=1 on the local policy API (header
+# OPENSANDBOX-EGRESS-AUTH: $OPENSANDBOX_EGRESS_TOKEN) about every 30s so
+# runtime POST/PATCH updates AND the operator overlay (deny.always /
+# allow.always / the reachable.ports.cap port floor, response field
+# "overlays") apply to MITM legs too. Fetch or parse failures keep the
+# last-known policy (fail closed to last-known). The env seed carries no
+# overlay; the first refresh (issued as soon as the proxy is running)
+# converges it with the server's effective view.
 #
 # Verdict semantics mirror pkg/policy: the original destination is matched by
 # IP literal (EvaluateIP plus the nft port-scoped precedence: any matching
 # deny — port-scoped or plain — wins over any allow) and by SNI / HTTP Host
-# name (Evaluate: first matching domain rule wins). Any deny verdict refuses
-# the dial; with no match at all the policy's defaultAction decides
-# (deny → refuse, allow → pass).
+# name (Evaluate: first matching domain rule wins; overlay rules are merged
+# ahead of user rules exactly like MergeAlwaysOverlay, so deny.always wins
+# over any allow). The reachable-ports floor denies first, unconditionally.
+# Any deny verdict refuses the dial; with no match at all the policy's
+# defaultAction decides (deny → refuse, allow → pass).
+#
+# Domain-allow binding parity with the DNS-learned nft leases: a verdict that
+# is only allowed by a domain rule must prove the ORIGINAL destination IP is
+# one the egress DNS proxy (127.0.0.1:15353) currently resolves that domain
+# to — otherwise a dial to an arbitrary IP with a spoofed SNI/Host would be
+# admitted. Resolution failure fails closed (deny). IP-literal and port
+# rules, and defaultAction allows, are unaffected.
 
 from __future__ import annotations
 
 import ipaddress
 import json
 import os
+import socket
+import struct
 import threading
+import time
 import urllib.request
 
 from mitmproxy import ctx
@@ -64,8 +81,27 @@ AUTH_HEADER = "OPENSANDBOX-EGRESS-AUTH"
 # Parity with the Go-side constants (DefaultEgressServerAddr ":18080").
 DEFAULT_POLICY_PORT = 18080
 
+# Every addon log line starts with this prefix; the Go-side mitmdump output
+# relay (pkg/mitmproxy forwardMitmdumpOutput) recognizes it and forwards the
+# line to the egress logger at warn level instead of discarding it.
+LOG_PREFIX = "mesh-compat policy verdict: "
+
 POLL_INTERVAL_SECONDS = 30.0
 FETCH_TIMEOUT_SECONDS = 5.0
+
+# The egress DNS proxy (pkg/dnsproxy, default listen 127.0.0.1:15353) is the
+# source of truth for domain→IP bindings: it is what feeds the DNS-learned
+# nft leases outside mesh compat. Module-level so tests can point it at a
+# stub server.
+_DNS_PROXY_HOST = "127.0.0.1"
+_DNS_PROXY_PORT = 15353
+_DNS_TIMEOUT_SECONDS = 3.0
+_DNS_TYPE_A = 1
+_DNS_TYPE_AAAA = 28
+# Short TTL-respecting cache bounds for domain-allow bindings.
+_DNS_TTL_MIN_SECONDS = 1.0
+_DNS_TTL_MAX_SECONDS = 30.0
+_MAX_DNS_CACHE = 1024
 # Hard bound on the GET /policy response we are willing to parse; a policy of
 # DefaultMaxEgressRules IP rules serializes far below this.
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -106,20 +142,47 @@ class _DomainRule:
 
 
 class _Policy:
-    __slots__ = ("default_action", "ip_rules", "domain_rules")
+    """The effective policy enforced at the dial: overlay rules merged ahead
+    of user rules (MergeAlwaysOverlay parity) plus the reachable-ports floor
+    as unconditional deny port intervals."""
+
+    __slots__ = ("default_action", "ip_rules", "domain_rules", "port_floor")
 
     def __init__(
         self,
         default_action: str,
         ip_rules: list[_Rule],
         domain_rules: list[_DomainRule],
+        port_floor: tuple[tuple[int, int], ...] = (),
     ) -> None:
         self.default_action = default_action
         self.ip_rules = ip_rules
         self.domain_rules = domain_rules
+        self.port_floor = port_floor
 
     def rule_count(self) -> int:
-        return len(self.ip_rules) + len(self.domain_rules)
+        return len(self.ip_rules) + len(self.domain_rules) + len(self.port_floor)
+
+
+class _Overlays:
+    """The operator overlay sets from GET /policy?effective=1: deny.always,
+    allow.always, and reachable.ports.cap's complement as deny intervals."""
+
+    __slots__ = ("deny_ip", "deny_domain", "allow_ip", "allow_domain", "port_floor")
+
+    def __init__(
+        self,
+        deny_ip: list[_Rule] | None = None,
+        deny_domain: list[_DomainRule] | None = None,
+        allow_ip: list[_Rule] | None = None,
+        allow_domain: list[_DomainRule] | None = None,
+        port_floor: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        self.deny_ip = deny_ip or []
+        self.deny_domain = deny_domain or []
+        self.allow_ip = allow_ip or []
+        self.allow_domain = allow_domain or []
+        self.port_floor = port_floor
 
 
 def _default_deny_policy() -> _Policy:
@@ -129,6 +192,8 @@ def _default_deny_policy() -> _Policy:
 _enabled = False
 _policy: _Policy = _default_deny_policy()
 _client_hosts: dict[str, str] = {}
+# Domain-allow binding cache: (name, ip family) -> (monotonic expiry, ips).
+_dns_cache: dict[tuple[str, int], tuple[float, frozenset]] = {}
 _poll_thread: threading.Thread | None = None
 _poll_stop = threading.Event()
 _last_refresh_ok = True  # suppress repeated refresh-failure log lines
@@ -175,22 +240,12 @@ def _normalize_name(raw: object) -> str:
     return str(raw or "").strip().lower().rstrip(".")
 
 
-def _parse_policy(obj: object) -> _Policy:
-    """Parity with ParsePolicy/normalizePolicy over the already-decoded JSON
-    object: None/{} is default deny; invalid entries reject the whole policy
-    (the caller then fails closed)."""
-    if obj is None:
-        return _default_deny_policy()
-    if not isinstance(obj, dict):
-        raise ValueError("policy must be a JSON object")
-
-    default_action = str(obj.get("defaultAction") or "").strip().lower()
-    if default_action == "":
-        default_action = ACTION_DENY
-    if default_action not in (ACTION_ALLOW, ACTION_DENY):
-        raise ValueError(f"unsupported defaultAction {default_action!r}")
-
-    egress = obj.get("egress")
+def _parse_rules(
+    egress: object, expected_action: str | None = None
+) -> tuple[list[_Rule], list[_DomainRule]]:
+    """Parity with normalizePolicy over an already-decoded egress rule list.
+    expected_action (overlay sets) rejects any rule whose action disagrees
+    with the set it rides in (the caller then fails closed)."""
     if egress is None:
         egress = []
     if not isinstance(egress, list):
@@ -202,6 +257,8 @@ def _parse_policy(obj: object) -> _Policy:
         if not isinstance(entry, dict):
             raise ValueError("egress rule must be a JSON object")
         action = _normalize_action(entry.get("action"))
+        if expected_action is not None and action != expected_action:
+            raise ValueError(f"overlay rule action {action!r} does not match its {expected_action} set")
         ports = _normalize_ports(entry.get("ports"))
         target = str(entry.get("target") or "").strip()
         if target == "":
@@ -230,7 +287,74 @@ def _parse_policy(obj: object) -> _Policy:
         if ports is not None:
             raise ValueError(f"egress target {target!r}: ports are not supported for domain targets yet")
         domain_rules.append(_DomainRule(action, _normalize_name(target)))
+    return ip_rules, domain_rules
+
+
+def _parse_policy(obj: object) -> _Policy:
+    """Parity with ParsePolicy/normalizePolicy over the already-decoded JSON
+    object: None/{} is default deny; invalid entries reject the whole policy
+    (the caller then fails closed)."""
+    if obj is None:
+        return _default_deny_policy()
+    if not isinstance(obj, dict):
+        raise ValueError("policy must be a JSON object")
+
+    default_action = str(obj.get("defaultAction") or "").strip().lower()
+    if default_action == "":
+        default_action = ACTION_DENY
+    if default_action not in (ACTION_ALLOW, ACTION_DENY):
+        raise ValueError(f"unsupported defaultAction {default_action!r}")
+
+    ip_rules, domain_rules = _parse_rules(obj.get("egress"))
     return _Policy(default_action, ip_rules, domain_rules)
+
+
+def _parse_port_floor(raw: object) -> tuple[tuple[int, int], ...]:
+    """Parses the overlays.portFloorDeny intervals (reachable.ports.cap's
+    complement, lo/hi inclusive)."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("portFloorDeny must be a list")
+    out: list[tuple[int, int]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("portFloorDeny entry must be a JSON object")
+        lo, hi = entry.get("lo"), entry.get("hi")
+        for value in (lo, hi):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"invalid portFloorDeny bound {value!r}")
+        if not 1 <= lo <= hi <= 65535:
+            raise ValueError(f"portFloorDeny range {lo}-{hi} out of 1-65535 or inverted")
+        out.append((lo, hi))
+    return tuple(out)
+
+
+def _parse_overlays(obj: object) -> _Overlays:
+    """Parses the GET /policy?effective=1 "overlays" field. Absent overlays
+    (older policy API) mean an empty overlay; anything malformed rejects the
+    whole refresh (the caller then fails closed to the last-known policy)."""
+    if obj is None:
+        return _Overlays()
+    if not isinstance(obj, dict):
+        raise ValueError("overlays must be a JSON object")
+    deny_ip, deny_domain = _parse_rules(obj.get("alwaysDeny"), ACTION_DENY)
+    allow_ip, allow_domain = _parse_rules(obj.get("alwaysAllow"), ACTION_ALLOW)
+    return _Overlays(deny_ip, deny_domain, allow_ip, allow_domain, _parse_port_floor(obj.get("portFloorDeny")))
+
+
+def _merge_overlays(user: _Policy, overlays: _Overlays) -> _Policy:
+    """Parity with MergeAlwaysOverlay: overlay deny rules, then overlay allow
+    rules, then user rules. Domain evaluation is first-match so deny.always
+    wins over allow.always and any user rule; IP evaluation is any-deny-wins,
+    which subsumes the same precedence. The port floor is enforced ahead of
+    every rule as an unconditional deny."""
+    return _Policy(
+        user.default_action,
+        list(overlays.deny_ip) + list(overlays.allow_ip) + user.ip_rules,
+        list(overlays.deny_domain) + list(overlays.allow_domain) + user.domain_rules,
+        overlays.port_floor,
+    )
 
 
 def _parse_policy_text(raw: str) -> _Policy:
@@ -294,25 +418,38 @@ def _evaluate_domain(policy: _Policy, name: str) -> str | None:
     return None
 
 
-def _verdict(policy: _Policy, addr, names: list[str], port: int) -> tuple[str, str]:
-    """Combined verdict for one upstream dial: a deny on any identity refuses
-    (fail closed, like the nft chain where deny sets precede allow sets), an
-    allow on any identity passes, no match falls to defaultAction."""
-    verdicts: list[tuple[str, str]] = []
+def _verdict(policy: _Policy, addr, names: list[str], port: int) -> tuple[str, str, list[str]]:
+    """Combined verdict for one upstream dial: the reachable-ports floor
+    denies first, then a deny on any identity refuses (fail closed, like the
+    nft chain where deny sets precede allow sets), an allow on any identity
+    passes, no match falls to defaultAction.
+
+    The third element lists the allowed domain names when (and only when) the
+    allow rests solely on domain rules: the caller must then bind the dial
+    address to one of them via the egress DNS proxy. It is empty for IP/port
+    rule allows and defaultAction allows."""
+    for lo, hi in policy.port_floor:
+        if lo <= port <= hi:
+            return ACTION_DENY, f"reachable-ports cap denies port {port}", []
+    verdicts: list[tuple[str, str, str | None]] = []
     ip_verdict = _evaluate_ip(policy, addr, port)
     if ip_verdict is not None:
-        verdicts.append((ip_verdict, f"ip rule for {addr}" if addr is not None else "port rule"))
+        verdicts.append((ip_verdict, f"ip rule for {addr}" if addr is not None else "port rule", None))
     for name in names:
         domain_verdict = _evaluate_domain(policy, name)
         if domain_verdict is not None:
-            verdicts.append((domain_verdict, f"domain rule for {name}"))
-    for action, reason in verdicts:
+            verdicts.append((domain_verdict, f"domain rule for {name}", name))
+    for action, reason, _ in verdicts:
         if action == ACTION_DENY:
-            return ACTION_DENY, reason
-    for action, reason in verdicts:
+            return ACTION_DENY, reason, []
+    for action, reason, name in verdicts:
         if action == ACTION_ALLOW:
-            return ACTION_ALLOW, reason
-    return policy.default_action, "defaultAction (no matching rule)"
+            if name is None:
+                return ACTION_ALLOW, reason, []
+            return ACTION_ALLOW, reason, [
+                n for a, _, n in verdicts if a == ACTION_ALLOW and n is not None
+            ]
+    return policy.default_action, "defaultAction (no matching rule)", []
 
 
 def _policy_port() -> int:
@@ -329,19 +466,21 @@ def _policy_port() -> int:
 
 
 def _policy_url() -> str:
-    return f"http://127.0.0.1:{_policy_port()}/policy"
+    # ?effective=1 asks the policy API for the operator overlay sets alongside
+    # the user policy; an older API ignores the parameter (empty overlay).
+    return f"http://127.0.0.1:{_policy_port()}/policy?effective=1"
 
 
 def _log_info(message: str) -> None:
     try:
-        ctx.log.info(message)
+        ctx.log.info(LOG_PREFIX + message)
     except Exception:
         pass
 
 
 def _log_warn(message: str) -> None:
     try:
-        ctx.log.warn(message)
+        ctx.log.warn(LOG_PREFIX + message)
     except Exception:
         pass
 
@@ -367,11 +506,12 @@ def _refresh_once() -> bool:
         if not isinstance(payload, dict):
             raise ValueError("policy response must be a JSON object")
         # GET /policy omits "policy" only for the default deny-all state.
-        refreshed = _parse_policy(payload.get("policy"))
+        user = _parse_policy(payload.get("policy"))
+        refreshed = _merge_overlays(user, _parse_overlays(payload.get("overlays")))
     except Exception as exc:  # fail closed to the last-known policy
         if _last_refresh_ok:
             _log_warn(
-                f"mesh-compat policy verdict: refresh from {_policy_url()} failed; "
+                f"refresh from {_policy_url()} failed; "
                 f"keeping last-known policy (defaultAction={_policy.default_action}, "
                 f"{_policy.rule_count()} rules): {exc}"
             )
@@ -380,7 +520,7 @@ def _refresh_once() -> bool:
     _policy = refreshed
     if not _last_refresh_ok:
         _log_info(
-            f"mesh-compat policy verdict: refresh recovered "
+            f"refresh recovered "
             f"(defaultAction={refreshed.default_action}, {refreshed.rule_count()} rules)"
         )
     _last_refresh_ok = True
@@ -408,12 +548,12 @@ def load(_loader) -> None:
         # The Go side refuses to start on an invalid initial policy, so this
         # is unreachable in a launcher-started child; fail closed regardless.
         _policy = _default_deny_policy()
-        _log_warn(f"mesh-compat policy verdict: invalid {RULES_ENV}; enforcing default deny: {exc}")
+        _log_warn(f"invalid {RULES_ENV}; enforcing default deny: {exc}")
     _enabled = True
     _log_info(
-        f"mesh-compat egress policy verdicts enabled at the mitm upstream dial "
+        f"enabled at the mitm upstream dial "
         f"(defaultAction={_policy.default_action}, {_policy.rule_count()} rules; "
-        f"refreshing from GET /policy every {POLL_INTERVAL_SECONDS:.0f}s)"
+        f"refreshing from GET /policy?effective=1 every {POLL_INTERVAL_SECONDS:.0f}s)"
     )
 
 
@@ -455,6 +595,158 @@ def client_disconnected(client) -> None:
     client_id = getattr(client, "id", None)
     if client_id is not None:
         _client_hosts.pop(str(client_id), None)
+
+
+# ---------------------------------------------------------------------------
+# Domain-allow binding: mirror of the DNS-learned nft lease semantics.
+# ---------------------------------------------------------------------------
+
+# Sentinel for a UDP datagram that is not our answer (wrong txid / a query):
+# keep waiting for the real one instead of failing the lookup.
+_DNS_UNRELATED = object()
+
+
+def _encode_dns_name(name: str) -> bytes:
+    out = bytearray()
+    for label in name.split("."):
+        raw = label.encode("ascii")
+        if not raw or len(raw) > 63:
+            raise ValueError(f"invalid DNS label in {name!r}")
+        out.append(len(raw))
+        out += raw
+    out.append(0)
+    if len(out) > 255:
+        raise ValueError(f"DNS name too long: {name!r}")
+    return bytes(out)
+
+
+def _skip_dns_name(data: bytes, offset: int) -> int:
+    """Returns the offset just past a (possibly compressed) DNS name."""
+    while True:
+        if offset >= len(data):
+            raise ValueError("truncated DNS name")
+        length = data[offset]
+        if length == 0:
+            return offset + 1
+        if length & 0xC0 == 0xC0:
+            if offset + 2 > len(data):
+                raise ValueError("truncated DNS compression pointer")
+            return offset + 2
+        if length & 0xC0:
+            raise ValueError("unsupported DNS label type")
+        offset += 1 + length
+
+
+def _parse_dns_response(data: bytes, txid: int, record_type: int):
+    """Returns (frozenset of answered addresses, min address-record TTL),
+    None for an unusable answer (fail closed: non-NOERROR — the DNS proxy
+    answers REFUSED for denied domains — truncation, malformed), or
+    _DNS_UNRELATED for a datagram that is not the awaited response."""
+    try:
+        rid, flags, qdcount, ancount, _, _ = struct.unpack_from("!HHHHHH", data, 0)
+    except struct.error:
+        return None
+    if rid != txid or not flags & 0x8000:
+        return _DNS_UNRELATED
+    if flags & 0x0200:  # truncated; no TCP fallback here
+        return None
+    if flags & 0x000F:  # rcode != NOERROR
+        return None
+    try:
+        offset = 12
+        for _ in range(qdcount):
+            offset = _skip_dns_name(data, offset) + 4
+        ips: set = set()
+        ttl_floor: int | None = None
+        for _ in range(ancount):
+            offset = _skip_dns_name(data, offset)
+            rtype, _, ttl, rdlength = struct.unpack_from("!HHIH", data, offset)
+            offset += 10
+            rdata = data[offset : offset + rdlength]
+            if len(rdata) != rdlength:
+                raise ValueError("truncated answer record")
+            offset += rdlength
+            if rtype != record_type:
+                continue  # e.g. CNAME links; their targets' A/AAAA also appear
+            if rdlength != (4 if record_type == _DNS_TYPE_A else 16):
+                raise ValueError(f"bad rdlength {rdlength} for record type {record_type}")
+            ips.add(ipaddress.ip_address(rdata))
+            ttl_floor = ttl if ttl_floor is None else min(ttl_floor, ttl)
+        return frozenset(ips), float(ttl_floor or 0)
+    except (ValueError, struct.error, IndexError):
+        return None
+
+
+def _dns_lookup(name: str, record_type: int):
+    """One A/AAAA query against the egress DNS proxy. Returns (addresses,
+    ttl seconds) or None on any failure (the caller fails closed)."""
+    try:
+        encoded = _encode_dns_name(name)
+    except (ValueError, UnicodeError):
+        return None
+    txid = int.from_bytes(os.urandom(2), "big")
+    message = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + encoded + struct.pack(
+        "!HH", record_type, 1
+    )
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    try:
+        sock.sendto(message, (_DNS_PROXY_HOST, _DNS_PROXY_PORT))
+        deadline = time.monotonic() + _DNS_TIMEOUT_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
+            data, _ = sock.recvfrom(4096)
+            parsed = _parse_dns_response(data, txid, record_type)
+            if parsed is not _DNS_UNRELATED:
+                return parsed
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _resolve_domain_ips(name: str, addr) -> frozenset | None:
+    """Resolves name via the egress DNS proxy for the dial address's family,
+    through a short TTL-respecting cache. None means resolution failure."""
+    mapped = getattr(addr, "ipv4_mapped", None)
+    family = 4 if addr.version == 4 or mapped is not None else 6
+    key = (name, family)
+    now = time.monotonic()
+    cached = _dns_cache.get(key)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    result = _dns_lookup(name, _DNS_TYPE_A if family == 4 else _DNS_TYPE_AAAA)
+    if result is None:
+        return None  # failures are never cached: retry on the next dial
+    ips, ttl = result
+    ttl = min(max(ttl, _DNS_TTL_MIN_SECONDS), _DNS_TTL_MAX_SECONDS)
+    if len(_dns_cache) >= _MAX_DNS_CACHE and key not in _dns_cache:
+        _dns_cache.pop(next(iter(_dns_cache)), None)
+    _dns_cache[key] = (now + ttl, ips)
+    return ips
+
+
+def _domain_binding(names: list[str], addr) -> tuple[bool, str]:
+    """Requires the ORIGINAL destination address to be among the egress DNS
+    proxy's current answers for at least one of the allowed domain names —
+    the mesh-compat stand-in for only admitting DNS-learned nft leases. A
+    dial to an arbitrary IP with a spoofed SNI/Host therefore stays denied,
+    and resolution failure fails closed."""
+    failures: list[str] = []
+    for name in names:
+        ips = _resolve_domain_ips(name, addr)
+        if ips is None:
+            failures.append(f"{name}: resolution via the egress DNS proxy failed")
+            continue
+        if any(candidate in ips for candidate in _addr_candidates(addr)):
+            return True, ""
+        failures.append(f"{name}: {addr} not among its resolved addresses")
+    return False, "domain allow not bound to the dial address (" + "; ".join(failures) + ")"
 
 
 def server_connect(data) -> None:
@@ -515,8 +807,15 @@ def server_connect(data) -> None:
             except ValueError:
                 names.append(recorded)
 
-    action, reason = _verdict(_policy, addr, names, port)
+    action, reason, binding_names = _verdict(_policy, addr, names, port)
     if action == ACTION_ALLOW:
-        return
+        if not binding_names or addr is None:
+            # IP/port-rule or defaultAction allow; or a hostname dial, whose
+            # own resolution already goes through the egress DNS proxy.
+            return
+        bound, binding_reason = _domain_binding(binding_names, addr)
+        if bound:
+            return
+        action, reason = ACTION_DENY, binding_reason
     server.error = f"egress policy: upstream dial to {host}:{port} denied ({reason})"
-    _log_warn(f"mesh-compat policy verdict: refused upstream dial to {host}:{port} ({reason})")
+    _log_warn(f"refused upstream dial to {host}:{port} ({reason})")

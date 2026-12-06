@@ -407,6 +407,45 @@ func TestForwardMitmdumpOutputRoutesInfoAndWarnLevels(t *testing.T) {
 	}
 }
 
+func TestPolicyVerdictMessageRecognizesAddonLines(t *testing.T) {
+	msg, ok := policyVerdictMessage("[12:34:56.789] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)")
+	require.True(t, ok)
+	require.Equal(t, "mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)", msg)
+
+	msg, ok = policyVerdictMessage("mesh-compat policy verdict: refresh from http://127.0.0.1:18080/policy?effective=1 failed; keeping last-known policy")
+	require.True(t, ok)
+	require.Contains(t, msg, "keeping last-known policy")
+
+	_, ok = policyVerdictMessage("[12:34:56.789] 10.0.0.2:50322: GET https://example.com/")
+	require.False(t, ok)
+	_, ok = policyVerdictMessage("172.17.0.1:50210: GET https://example.com/mesh-compat policy verdict: x")
+	require.False(t, ok)
+}
+
+func TestForwardMitmdumpOutputForwardsPolicyVerdictLinesAtWarn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.log")
+	previous := log.Logger
+	log.Logger = slogger.MustNew(slogger.Config{Level: "warn", OutputPaths: []string{path}})
+	t.Cleanup(func() { log.Logger = previous })
+
+	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
+		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n" +
+			"[12:34:56.002] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))\n",
+	)))
+	require.NoError(t, log.Logger.Sync())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 1, "flow logs stay filtered; the addon denial must be the only forwarded line")
+	var entry struct {
+		Level string `json:"level"`
+		Msg   string `json:"msg"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &entry))
+	require.Equal(t, "warn", entry.Level)
+	require.Equal(t, "[mitmproxy] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))", entry.Msg)
+}
+
 func TestBuildMitmdumpArgsTrustDirAndExtraCABothSet(t *testing.T) {
 	t.Setenv("OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_TRUST_DIR", "/etc/ssl/upstream")
 	t.Setenv("OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA", "/etc/ssl/certs/opensandbox-upstream-extra-ca.pem")

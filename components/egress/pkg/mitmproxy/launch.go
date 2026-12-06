@@ -513,6 +513,13 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), " \t\r")
+		if msg, ok := policyVerdictMessage(line); ok {
+			// Mesh-compat policy verdict addon lines (denied dials, refresh
+			// failures, fail-closed states) are operator-relevant: forward at
+			// warn so they reach the egress sink instead of being discarded.
+			log.Warnf("[mitmproxy] %s", msg)
+			continue
+		}
 		msg, ok := credentialProxyMessage(line)
 		if !ok {
 			continue
@@ -583,16 +590,37 @@ func tlsAdmissionEvent(msg string) (decision, reason string, ok bool) {
 	return values[0], values[1], true
 }
 
-// credentialProxyMessage returns the message of a credential proxy log line,
-// stripping the leading [HH:MM:SS.mmm] timestamp that mitmproxy 11.x terminal
-// logger prepends to ctx.log.* records. It reports false for any other line,
-// so mitmproxy's own high-volume flow logs stay filtered out.
-func credentialProxyMessage(line string) (string, bool) {
+// policyVerdictLogPrefix marks every log line the mesh-compat policy verdict
+// addon (mitmscripts/policy_verdict.py) emits, so the output relay can tell
+// them apart from mitmproxy's high-volume flow logs.
+const policyVerdictLogPrefix = "mesh-compat policy verdict:"
+
+// stripMitmLogTimestamp removes the leading [HH:MM:SS.mmm] timestamp that
+// mitmproxy 11.x terminal logger prepends to ctx.log.* records.
+func stripMitmLogTimestamp(line string) string {
 	if strings.HasPrefix(line, "[") {
 		if end := strings.Index(line, "] "); end != -1 {
 			line = line[end+2:]
 		}
 	}
+	return line
+}
+
+// policyVerdictMessage returns the message of a mesh-compat policy verdict
+// addon log line; it reports false for any other line.
+func policyVerdictMessage(line string) (string, bool) {
+	line = stripMitmLogTimestamp(line)
+	if !strings.HasPrefix(line, policyVerdictLogPrefix) {
+		return "", false
+	}
+	return line, true
+}
+
+// credentialProxyMessage returns the message of a credential proxy log line,
+// stripping the leading mitmproxy timestamp. It reports false for any other
+// line, so mitmproxy's own high-volume flow logs stay filtered out.
+func credentialProxyMessage(line string) (string, bool) {
+	line = stripMitmLogTimestamp(line)
 	if executable, message, found := strings.Cut(line, ": "); found &&
 		filepath.Base(executable) == "mitmdump" && message == revisionRuntimeErrorMessage {
 		return message, true

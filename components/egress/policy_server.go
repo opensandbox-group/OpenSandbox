@@ -250,12 +250,47 @@ type policyServer struct {
 }
 
 type policyStatusResponse struct {
-	Status             string `json:"status,omitempty"`
-	Mode               string `json:"mode,omitempty"`
-	EnforcementMode    string `json:"enforcementMode,omitempty"`
-	Reason             string `json:"reason,omitempty"`
-	Policy             any    `json:"policy,omitempty"`
-	DroppedEstablished *int   `json:"droppedEstablished,omitempty"`
+	Status             string                  `json:"status,omitempty"`
+	Mode               string                  `json:"mode,omitempty"`
+	EnforcementMode    string                  `json:"enforcementMode,omitempty"`
+	Reason             string                  `json:"reason,omitempty"`
+	Policy             any                     `json:"policy,omitempty"`
+	Overlays           *policyOverlaysResponse `json:"overlays,omitempty"`
+	DroppedEstablished *int                    `json:"droppedEstablished,omitempty"`
+}
+
+// policyOverlaysResponse is the authenticated effective-policy view served by
+// GET /policy?effective=1: the operator overlay sets that MergeAlwaysOverlay
+// layers ahead of the user policy. The port floor (reachable.ports.cap) rides
+// inside the always-deny slice as PortRanges, which never serialize on
+// EgressRule, so it is exposed here as explicit lo/hi deny intervals.
+type policyOverlaysResponse struct {
+	AlwaysDeny    []policy.EgressRule `json:"alwaysDeny,omitempty"`
+	AlwaysAllow   []policy.EgressRule `json:"alwaysAllow,omitempty"`
+	PortFloorDeny []policyPortRange   `json:"portFloorDeny,omitempty"`
+}
+
+type policyPortRange struct {
+	Lo int `json:"lo"`
+	Hi int `json:"hi"`
+}
+
+// overlaysResponse snapshots the current always overlay (same source as
+// effectivePolicy: the alwaysLoader kept in sync by setAlwaysRules) into the
+// wire form consumed by the mesh-compat MITM policy verdict addon.
+func (s *policyServer) overlaysResponse() *policyOverlaysResponse {
+	alwaysDeny, alwaysAllow := s.currentAlwaysRules()
+	out := &policyOverlaysResponse{AlwaysAllow: alwaysAllow}
+	for _, rule := range alwaysDeny {
+		if len(rule.PortRanges) == 0 {
+			out.AlwaysDeny = append(out.AlwaysDeny, rule)
+			continue
+		}
+		for _, r := range rule.PortRanges {
+			out.PortFloorDeny = append(out.PortFloorDeny, policyPortRange{Lo: r.Lo, Hi: r.Hi})
+		}
+	}
+	return out
 }
 
 func (s *policyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -301,7 +336,7 @@ func (s *policyServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		s.handleGet(w)
+		s.handleGet(w, r)
 	case http.MethodPost, http.MethodPut:
 		s.handlePost(w, r)
 	case http.MethodPatch:
@@ -718,15 +753,23 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	return credentialvault.ResolveAccess{SandboxID: sandboxID, Store: s.credentialVault, ExpectedRevision: expected}, nil
 }
 
-func (s *policyServer) handleGet(w http.ResponseWriter) {
+func (s *policyServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	current := s.proxy.CurrentPolicy()
 	mode := modeFromPolicy(current)
-	writeJSON(w, http.StatusOK, policyStatusResponse{
+	resp := policyStatusResponse{
 		Status:          "ok",
 		Mode:            mode,
 		EnforcementMode: s.enforcementMode,
 		Policy:          current,
-	})
+	}
+	// ?effective=1 adds the operator overlay sets so a policy consumer that
+	// enforces away from the nft chain (the mesh-compat MITM verdict addon)
+	// can apply deny.always / allow.always / the reachable-ports floor with
+	// the same precedence the Go side gives them in MergeAlwaysOverlay.
+	if r != nil && r.URL != nil && constants.IsTruthy(r.URL.Query().Get("effective")) {
+		resp.Overlays = s.overlaysResponse()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {

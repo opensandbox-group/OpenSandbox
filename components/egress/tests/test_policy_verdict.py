@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import http.server
 import importlib.util
+import ipaddress
 import json
 import os
+import socket
+import struct
 import sys
 import threading
 import types
@@ -71,6 +74,34 @@ def _dial(module: Any, host: str, port: int, sni: str | None = None, client_id: 
     client = types.SimpleNamespace(sni=sni, id=client_id)
     module.server_connect(types.SimpleNamespace(server=server, client=client))
     return server
+
+
+def _stub_dns(module: Any, answers: dict[str, list[str]] | None, ttl: float = 30.0) -> list:
+    """Replace the addon's egress-DNS-proxy lookup with a stub mirroring the
+    lease source. answers=None fails every lookup; a missing name fails that
+    lookup (both must fail closed). Returns the recorded (name, qtype) calls."""
+    calls: list[tuple[str, int]] = []
+
+    def lookup(name: str, record_type: int):
+        calls.append((name, record_type))
+        if answers is None or name not in answers:
+            return None
+        selected = set()
+        for raw in answers[name]:
+            ip = ipaddress.ip_address(raw)
+            if (ip.version == 4) == (record_type == module._DNS_TYPE_A):
+                selected.add(ip)
+        return frozenset(selected), ttl
+
+    module._dns_lookup = lookup
+    return calls
+
+
+def _forbid_dns(module: Any) -> None:
+    def lookup(name: str, record_type: int):
+        raise AssertionError(f"unexpected DNS lookup for {name!r}")
+
+    module._dns_lookup = lookup
 
 
 class PolicyVerdictLoadTest(unittest.TestCase):
@@ -140,6 +171,7 @@ class PolicyVerdictSemanticsTest(unittest.TestCase):
         module = self._module(
             {"defaultAction": "deny", "egress": [{"action": "allow", "target": "*.example.com"}]}
         )
+        _stub_dns(module, {"api.example.com": ["203.0.113.9"]})
         self.assertIsNone(_dial(module, "203.0.113.9", 443, sni="api.example.com").error)
         # The apex is not covered by the wildcard (matchesDomain parity).
         self.assertIsNotNone(_dial(module, "203.0.113.9", 443, sni="example.com").error)
@@ -168,6 +200,7 @@ class PolicyVerdictSemanticsTest(unittest.TestCase):
                 ],
             }
         )
+        _stub_dns(module, {"ok.example.com": ["203.0.113.9"]})
         self.assertIsNone(_dial(module, "203.0.113.9", 443, sni="ok.example.com").error)
         self.assertIsNotNone(_dial(module, "203.0.113.9", 443, sni="other.example.com").error)
 
@@ -192,6 +225,7 @@ class PolicyVerdictSemanticsTest(unittest.TestCase):
         module = self._module(
             {"defaultAction": "deny", "egress": [{"action": "allow", "target": "web.example.com"}]}
         )
+        _stub_dns(module, {"web.example.com": ["203.0.113.9"]})
         flow = types.SimpleNamespace(
             client_conn=types.SimpleNamespace(id="client-80"),
             request=types.SimpleNamespace(pretty_host="web.example.com"),
@@ -220,13 +254,180 @@ class PolicyVerdictSemanticsTest(unittest.TestCase):
         self.assertIsNone(server.error)
 
 
+class PolicyVerdictDomainBindingTest(unittest.TestCase):
+    """A verdict that rests on a domain rule must bind the ORIGINAL dial IP
+    to the egress DNS proxy's answers for that domain (lease parity)."""
+
+    def _module(self, policy: dict) -> Any:
+        return _load_module(
+            {
+                "OPENSANDBOX_EGRESS_MESH_COMPAT": "true",
+                "OPENSANDBOX_EGRESS_RULES": json.dumps(policy),
+            }
+        )
+
+    def _allow_api(self) -> Any:
+        return self._module(
+            {"defaultAction": "deny", "egress": [{"action": "allow", "target": "api.example.com"}]}
+        )
+
+    def test_sni_spoof_to_arbitrary_ip_is_denied(self) -> None:
+        module = self._allow_api()
+        _stub_dns(module, {"api.example.com": ["198.51.100.7"]})
+        # The allowed domain really lives at 198.51.100.7; a dial to any other
+        # IP wearing its SNI must not ride the domain allow.
+        spoofed = _dial(module, "203.0.113.9", 443, sni="api.example.com")
+        self.assertIsNotNone(spoofed.error)
+        self.assertIn("not among its resolved addresses", spoofed.error)
+        self.assertIsNone(_dial(module, "198.51.100.7", 443, sni="api.example.com").error)
+
+    def test_http_host_spoof_to_arbitrary_ip_is_denied(self) -> None:
+        module = self._allow_api()
+        _stub_dns(module, {"api.example.com": ["198.51.100.7"]})
+        flow = types.SimpleNamespace(
+            client_conn=types.SimpleNamespace(id="client-80"),
+            request=types.SimpleNamespace(pretty_host="api.example.com"),
+        )
+        module.requestheaders(flow)
+        self.assertIsNotNone(_dial(module, "203.0.113.9", 80, client_id="client-80").error)
+
+    def test_resolution_failure_fails_closed(self) -> None:
+        module = self._allow_api()
+        _stub_dns(module, None)
+        denied = _dial(module, "198.51.100.7", 443, sni="api.example.com")
+        self.assertIsNotNone(denied.error)
+        self.assertIn("resolution via the egress DNS proxy failed", denied.error)
+
+    def test_empty_answer_fails_closed(self) -> None:
+        module = self._allow_api()
+        _stub_dns(module, {"api.example.com": []})
+        self.assertIsNotNone(_dial(module, "198.51.100.7", 443, sni="api.example.com").error)
+
+    def test_ip_literal_allow_needs_no_binding(self) -> None:
+        module = self._module(
+            {
+                "defaultAction": "deny",
+                "egress": [
+                    {"action": "allow", "target": "203.0.113.9"},
+                    {"action": "allow", "target": "api.example.com"},
+                ],
+            }
+        )
+        _forbid_dns(module)
+        # The IP rule admits the dial directly; domain binding must not run.
+        self.assertIsNone(_dial(module, "203.0.113.9", 443, sni="api.example.com").error)
+
+    def test_default_allow_needs_no_binding(self) -> None:
+        module = self._module({"defaultAction": "allow"})
+        _forbid_dns(module)
+        self.assertIsNone(_dial(module, "203.0.113.9", 443, sni="api.example.com").error)
+
+    def test_binding_cache_respects_ttl(self) -> None:
+        module = self._allow_api()
+        calls = _stub_dns(module, {"api.example.com": ["198.51.100.7"]})
+        self.assertIsNone(_dial(module, "198.51.100.7", 443, sni="api.example.com").error)
+        self.assertIsNone(_dial(module, "198.51.100.7", 443, sni="api.example.com").error)
+        self.assertEqual(len(calls), 1, "the second dial must be served from the cache")
+        # Expire the cached binding: the next dial resolves again.
+        key, (_, ips) = next(iter(module._dns_cache.items()))
+        module._dns_cache[key] = (0.0, ips)
+        self.assertIsNone(_dial(module, "198.51.100.7", 443, sni="api.example.com").error)
+        self.assertEqual(len(calls), 2)
+
+    def test_v6_dial_binds_via_aaaa(self) -> None:
+        module = self._allow_api()
+        calls = _stub_dns(module, {"api.example.com": ["2001:db8::7"]})
+        self.assertIsNone(_dial(module, "2001:db8::7", 443, sni="api.example.com").error)
+        self.assertIsNotNone(_dial(module, "2001:db8::8", 443, sni="api.example.com").error)
+        self.assertTrue(all(qtype == module._DNS_TYPE_AAAA for _, qtype in calls))
+
+
+def _dns_answer(query: bytes, ips: list[str], rcode: int = 0, ttl: int = 5) -> bytes:
+    """A minimal DNS response to the given query: echoes the question and
+    answers with one A/AAAA record per address, name-compressed to it."""
+    flags = 0x8180 | rcode
+    question_end = 12
+    while query[question_end] != 0:
+        question_end += 1 + query[question_end]
+    question_end += 5  # root byte + qtype + qclass
+    question = query[12:question_end]
+    header = query[:2] + struct.pack("!HHHHH", flags, 1, len(ips), 0, 0)
+    answers = b""
+    for raw in ips:
+        ip = ipaddress.ip_address(raw)
+        rtype = 1 if ip.version == 4 else 28
+        rdata = ip.packed
+        answers += b"\xc0\x0c" + struct.pack("!HHIH", rtype, 1, ttl, len(rdata)) + rdata
+    return header + question + answers
+
+
+class PolicyVerdictDnsWireTest(unittest.TestCase):
+    """Exercises the addon's real UDP wire codec against a stub DNS server."""
+
+    def _module(self) -> Any:
+        return _load_module(
+            {
+                "OPENSANDBOX_EGRESS_MESH_COMPAT": "true",
+                "OPENSANDBOX_EGRESS_RULES": json.dumps({"defaultAction": "deny"}),
+            }
+        )
+
+    def _serve_one(self, respond) -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+
+        def serve() -> None:
+            query, client = sock.recvfrom(4096)
+            sock.sendto(respond(query), client)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return sock.getsockname()[1]
+
+    def test_lookup_parses_answers_and_ttl(self) -> None:
+        module = self._module()
+        port = self._serve_one(
+            lambda query: _dns_answer(query, ["198.51.100.7", "198.51.100.8"], ttl=7)
+        )
+        module._DNS_PROXY_PORT = port
+        result = module._dns_lookup("api.example.com", module._DNS_TYPE_A)
+        self.assertIsNotNone(result)
+        ips, ttl = result
+        self.assertEqual(
+            ips,
+            frozenset(
+                {ipaddress.ip_address("198.51.100.7"), ipaddress.ip_address("198.51.100.8")}
+            ),
+        )
+        self.assertEqual(ttl, 7.0)
+
+    def test_refused_rcode_fails_lookup(self) -> None:
+        module = self._module()
+        # REFUSED (rcode 5) is what the DNS proxy answers for denied domains.
+        port = self._serve_one(lambda query: _dns_answer(query, [], rcode=5))
+        module._DNS_PROXY_PORT = port
+        self.assertIsNone(module._dns_lookup("blocked.example.com", module._DNS_TYPE_A))
+
+    def test_closed_port_fails_lookup(self) -> None:
+        module = self._module()
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        module._DNS_PROXY_PORT = probe.getsockname()[1]
+        probe.close()
+        module._DNS_TIMEOUT_SECONDS = 0.2
+        self.assertIsNone(module._dns_lookup("api.example.com", module._DNS_TYPE_A))
+
+
 class _PolicyHandler(http.server.BaseHTTPRequestHandler):
     policy_payload: dict = {}
     seen_headers: list[dict[str, str]] = []
+    seen_paths: list[str] = []
     status = 200
 
     def do_GET(self) -> None:  # noqa: N802 (http.server API)
         type(self).seen_headers.append({k: v for k, v in self.headers.items()})
+        type(self).seen_paths.append(self.path)
         body = json.dumps(type(self).policy_payload).encode("utf-8")
         self.send_response(type(self).status)
         self.send_header("Content-Type", "application/json")
@@ -242,6 +443,7 @@ class PolicyVerdictRefreshTest(unittest.TestCase):
     def setUp(self) -> None:
         _PolicyHandler.policy_payload = {}
         _PolicyHandler.seen_headers = []
+        _PolicyHandler.seen_paths = []
         _PolicyHandler.status = 200
         self.server = http.server.HTTPServer(("127.0.0.1", 0), _PolicyHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -343,6 +545,126 @@ class PolicyVerdictRefreshTest(unittest.TestCase):
         ):
             self.assertFalse(module._refresh_once())
         self.assertIsNotNone(_dial(module, "198.51.100.7", 443).error)
+
+    def _refresh(self, module: Any) -> bool:
+        with mock.patch.dict(
+            os.environ, {"OPENSANDBOX_EGRESS_HTTP_ADDR": f"127.0.0.1:{self.port}"}
+        ):
+            return module._refresh_once()
+
+    def test_refresh_requests_effective_view(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {"status": "ok"}
+        self.assertTrue(self._refresh(module))
+        self.assertTrue(_PolicyHandler.seen_paths)
+        self.assertIn("effective=1", _PolicyHandler.seen_paths[-1])
+
+    def test_overlay_always_deny_wins_over_user_allow(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {
+                "defaultAction": "deny",
+                "egress": [{"action": "allow", "target": "198.51.100.7"}],
+            },
+            "overlays": {"alwaysDeny": [{"action": "deny", "target": "198.51.100.7"}]},
+        }
+        self.assertTrue(self._refresh(module))
+        self.assertIsNotNone(_dial(module, "198.51.100.7", 443).error)
+
+    def test_overlay_always_deny_domain_wins_over_always_allow(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {"defaultAction": "deny"},
+            "overlays": {
+                "alwaysDeny": [{"action": "deny", "target": "bad.example.com"}],
+                "alwaysAllow": [{"action": "allow", "target": "bad.example.com"}],
+            },
+        }
+        self.assertTrue(self._refresh(module))
+        _forbid_dns(module)  # denied before any binding resolution
+        self.assertIsNotNone(_dial(module, "203.0.113.9", 443, sni="bad.example.com").error)
+
+    def test_overlay_always_allow_domain_beats_user_deny(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {
+                "defaultAction": "deny",
+                "egress": [{"action": "deny", "target": "good.example.com"}],
+            },
+            "overlays": {"alwaysAllow": [{"action": "allow", "target": "good.example.com"}]},
+        }
+        self.assertTrue(self._refresh(module))
+        # The overlay allow is still a domain allow: binding applies to it too.
+        _stub_dns(module, {"good.example.com": ["198.51.100.7"]})
+        self.assertIsNone(_dial(module, "198.51.100.7", 443, sni="good.example.com").error)
+        self.assertIsNotNone(_dial(module, "203.0.113.9", 443, sni="good.example.com").error)
+
+    def test_overlay_port_floor_denies_allowed_destination(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {
+                "defaultAction": "deny",
+                "egress": [{"action": "allow", "target": "198.51.100.7"}],
+            },
+            "overlays": {
+                "portFloorDeny": [{"lo": 1, "hi": 442}, {"lo": 444, "hi": 65535}]
+            },
+        }
+        self.assertTrue(self._refresh(module))
+        self.assertIsNone(_dial(module, "198.51.100.7", 443).error)
+        denied = _dial(module, "198.51.100.7", 8443)
+        self.assertIsNotNone(denied.error)
+        self.assertIn("reachable-ports cap", denied.error)
+
+    def test_malformed_overlays_keep_last_known_policy(self) -> None:
+        module = self._module(
+            {
+                "OPENSANDBOX_EGRESS_RULES": json.dumps(
+                    {
+                        "defaultAction": "deny",
+                        "egress": [{"action": "allow", "target": "198.51.100.7"}],
+                    }
+                )
+            }
+        )
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {"defaultAction": "allow"},
+            "overlays": {"portFloorDeny": [{"lo": 0, "hi": 10}]},
+        }
+        self.assertFalse(self._refresh(module))
+        self.assertIsNone(_dial(module, "198.51.100.7", 443).error)
+        self.assertIsNotNone(_dial(module, "198.51.100.8", 443).error)
+
+    def test_overlay_rule_in_wrong_set_rejects_refresh(self) -> None:
+        module = self._module()
+        _PolicyHandler.policy_payload = {
+            "status": "ok",
+            "policy": {"defaultAction": "allow"},
+            "overlays": {"alwaysDeny": [{"action": "allow", "target": "1.2.3.4"}]},
+        }
+        self.assertFalse(self._refresh(module))
+        self.assertIsNotNone(_dial(module, "198.51.100.7", 443).error)
+
+
+class PolicyVerdictLogPrefixTest(unittest.TestCase):
+    def test_denial_lines_carry_relay_prefix(self) -> None:
+        module = _load_module(
+            {
+                "OPENSANDBOX_EGRESS_MESH_COMPAT": "true",
+                "OPENSANDBOX_EGRESS_RULES": json.dumps({"defaultAction": "deny"}),
+            }
+        )
+        self.assertIsNotNone(_dial(module, "203.0.113.9", 443).error)
+        messages = module.ctx.log.messages
+        self.assertTrue(messages)
+        # Every addon line must carry the prefix the Go output relay forwards.
+        self.assertTrue(all(m.startswith(module.LOG_PREFIX) for m in messages), messages)
+        self.assertTrue(any("refused upstream dial" in m for m in messages))
 
 
 if __name__ == "__main__":
