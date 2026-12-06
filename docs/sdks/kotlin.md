@@ -429,7 +429,17 @@ try (SandboxManager manager = SandboxManager.builder()
 
 ### Resource metrics
 
-Read current sandbox resource usage with `sandbox.getMetrics()`. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `sandbox.getMetrics()`, or stream live updates (~1s cadence) with `sandbox.watchMetrics()` (`sandbox.metrics().watchMetrics(sandbox.getId())`). Always consume `MetricsStream` inside `try-with-resources` (Java) or `.use { ... }` (Kotlin) so early exits close the HTTP stream immediately; you can also pass a `MetricsHandler` callback returning `false` to stop. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+
+```java
+try (MetricsStream stream = sandbox.watchMetrics()) {
+    for (SandboxMetrics m : stream) {
+        System.out.printf("CPU: %.1f%%, Mem: %.1f MiB%n",
+            m.getCpuUsedPercentage(), m.getMemoryUsedInMiB());
+        break;
+    }
+}
+```
 
 ### 6. Client Pool and observability
 

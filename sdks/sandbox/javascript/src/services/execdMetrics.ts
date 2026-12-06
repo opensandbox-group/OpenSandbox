@@ -14,6 +14,11 @@
 
 import type { SandboxMetrics } from "../models/execd.js";
 
+export interface WatchMetricsOptions {
+  signal?: AbortSignal;
+}
+
 export interface ExecdMetrics {
   getMetrics(): Promise<SandboxMetrics>;
+  watchMetrics(opts?: WatchMetricsOptions): AsyncIterable<SandboxMetrics>;
 }

@@ -114,7 +114,7 @@ export { SandboxManager } from "./manager.js";
 export type { SandboxFilter, SandboxManagerOptions } from "./manager.js";
 
 export type { ExecdHealth } from "./services/execdHealth.js";
-export type { ExecdMetrics } from "./services/execdMetrics.js";
+export type { ExecdMetrics, WatchMetricsOptions } from "./services/execdMetrics.js";
 export type {
   ByteRange,
   FileEntryType,

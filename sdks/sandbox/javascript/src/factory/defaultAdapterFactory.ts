@@ -167,7 +167,11 @@ export class DefaultAdapterFactory implements AdapterFactory {
     });
 
     const health = new HealthAdapter(execdClient);
-    const metrics = new MetricsAdapter(execdClient);
+    const metrics = new MetricsAdapter(execdClient, {
+      baseUrl: opts.execdBaseUrl,
+      fetch: execdSseFetch,
+      headers,
+    });
     const files = new FilesystemAdapter(execdClient, {
       baseUrl: opts.execdBaseUrl,
       fetch: execdFetch,

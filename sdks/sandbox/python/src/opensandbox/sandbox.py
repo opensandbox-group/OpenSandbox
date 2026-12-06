@@ -20,7 +20,7 @@ Main Sandbox client implementation.
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
@@ -301,6 +301,18 @@ class Sandbox:
             SandboxException: if metrics cannot be retrieved
         """
         return await self._metrics_service.get_metrics(self.id)
+
+    def watch_metrics(self) -> AsyncIterator[SandboxMetrics]:
+        """
+        Stream real-time resource usage metrics for this sandbox.
+
+        Yields:
+            Live ``SandboxMetrics`` snapshots (~1s cadence) until closed or cancelled
+
+        Raises:
+            SandboxException: if establishing or reading the metrics stream fails
+        """
+        return self._metrics_service.watch_metrics(self.id)
 
     async def get_diagnostic_context(self) -> DiagnosticContext:
         """Get the sandbox's runtime backend and diagnostic identifiers."""

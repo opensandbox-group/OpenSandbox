@@ -48,6 +48,7 @@ export type { EgressRawHttpOptions } from "./adapters/egressAdapter.js";
 export { NetworkPolicyAdapter } from "./adapters/networkPolicyAdapter.js";
 export { HealthAdapter } from "./adapters/healthAdapter.js";
 export { MetricsAdapter } from "./adapters/metricsAdapter.js";
+export type { MetricsAdapterOptions } from "./adapters/metricsAdapter.js";
 export { FilesystemAdapter } from "./adapters/filesystemAdapter.js";
 export { CommandsAdapter } from "./adapters/commandsAdapter.js";
 export { IsolatedSessionsAdapter } from "./adapters/isolatedSessionsAdapter.js";

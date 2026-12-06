@@ -29,4 +29,12 @@ public interface IExecdMetrics
     /// <returns>The sandbox metrics.</returns>
     /// <exception cref="SandboxException">Thrown when the execd service request fails.</exception>
     Task<SandboxMetrics> GetMetricsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Streams real-time resource metrics from the sandbox via SSE/NDJSON.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token used to stop streaming and close the connection.</param>
+    /// <returns>An async enumerable of sandbox metrics snapshots.</returns>
+    /// <exception cref="SandboxException">Thrown when establishing or reading the metrics stream fails.</exception>
+    IAsyncEnumerable<SandboxMetrics> WatchMetricsAsync(CancellationToken cancellationToken = default);
 }

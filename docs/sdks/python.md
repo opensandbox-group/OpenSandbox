@@ -492,7 +492,16 @@ async with await SandboxManager.create(connection_config=config) as manager:
 
 ### Resource metrics
 
-Read current sandbox resource usage with `await sandbox.get_metrics()`. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `await sandbox.get_metrics()`, or stream live updates (~1s cadence) with `sandbox.watch_metrics()` (`sandbox.metrics.watch_metrics()`). Both async and synchronous (`SandboxSync`) APIs are supported. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+
+```python
+from contextlib import aclosing
+
+async with aclosing(sandbox.watch_metrics()) as stream:
+    async for m in stream:
+        print(f"CPU: {m.cpu_used_percentage:.1f}%, Mem: {m.memory_used_in_mib:.1f} MiB")
+        break
+```
 
 ## Snapshots, templates, and metadata
 

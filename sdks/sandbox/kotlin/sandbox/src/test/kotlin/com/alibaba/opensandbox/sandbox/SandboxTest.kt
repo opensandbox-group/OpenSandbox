@@ -35,6 +35,8 @@ import com.alibaba.opensandbox.sandbox.domain.services.Egress
 import com.alibaba.opensandbox.sandbox.domain.services.Filesystem
 import com.alibaba.opensandbox.sandbox.domain.services.Health
 import com.alibaba.opensandbox.sandbox.domain.services.Metrics
+import com.alibaba.opensandbox.sandbox.domain.services.MetricsHandler
+import com.alibaba.opensandbox.sandbox.domain.services.MetricsStream
 import com.alibaba.opensandbox.sandbox.domain.services.Sandboxes
 import io.mockk.Runs
 import io.mockk.every
@@ -191,6 +193,22 @@ class SandboxTest {
 
         assertSame(expectedMetrics, result)
         verify { metricsService.getMetrics(sandboxId) }
+    }
+
+    @Test
+    fun `watchMetrics should delegate to metricsService`() {
+        val expectedStream = mockk<MetricsStream>()
+        every { metricsService.watchMetrics(sandboxId) } returns expectedStream
+
+        val result = sandbox.watchMetrics()
+
+        assertSame(expectedStream, result)
+        verify { metricsService.watchMetrics(sandboxId) }
+
+        val handler = MetricsHandler { false }
+        every { metricsService.watchMetrics(sandboxId, handler) } returns Unit
+        sandbox.watchMetrics(handler)
+        verify { metricsService.watchMetrics(sandboxId, handler) }
     }
 
     @Test

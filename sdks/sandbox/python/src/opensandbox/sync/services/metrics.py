@@ -20,6 +20,7 @@ Defines the contract for **blocking** metrics retrieval from a sandbox instance.
 This is the sync counterpart of :mod:`opensandbox.services.metrics`.
 """
 
+from collections.abc import Iterator
 from typing import Protocol
 
 from opensandbox.models.sandboxes import SandboxMetrics
@@ -44,5 +45,20 @@ class MetricsSync(Protocol):
 
         Raises:
             SandboxException: If the operation fails.
+        """
+        ...
+
+    def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
+        """
+        Stream real-time sandbox metrics synchronously.
+
+        Args:
+            sandbox_id: Optional identifier of the sandbox for diagnostic logging.
+
+        Yields:
+            Live ``SandboxMetrics`` snapshots (~1s cadence) until iteration stops.
+
+        Raises:
+            SandboxException: If establishing or reading the metrics stream fails.
         """
         ...

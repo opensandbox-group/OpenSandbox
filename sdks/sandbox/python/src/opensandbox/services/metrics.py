@@ -19,6 +19,7 @@ Metrics service interface.
 Protocol for sandbox metrics and monitoring operations.
 """
 
+from collections.abc import AsyncIterator
 from typing import Protocol
 
 from opensandbox.models.sandboxes import SandboxMetrics
@@ -44,5 +45,20 @@ class Metrics(Protocol):
 
         Raises:
             SandboxException: if the operation fails
+        """
+        ...
+
+    def watch_metrics(self, sandbox_id: str = "") -> AsyncIterator[SandboxMetrics]:
+        """
+        Stream real-time resource usage metrics for a sandbox.
+
+        Args:
+            sandbox_id: Optional identifier of the sandbox for diagnostic logging
+
+        Yields:
+            Live ``SandboxMetrics`` snapshots (~1s cadence) until closed or cancelled
+
+        Raises:
+            SandboxException: if establishing or reading the metrics stream fails
         """
         ...

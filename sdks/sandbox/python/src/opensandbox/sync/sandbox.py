@@ -19,7 +19,7 @@ Synchronous Sandbox client implementation.
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -293,6 +293,18 @@ class SandboxSync:
             SandboxException: if metrics cannot be retrieved
         """
         return self._metrics_service.get_metrics(self.id)
+
+    def watch_metrics(self) -> Iterator[SandboxMetrics]:
+        """
+        Stream real-time resource usage metrics for this sandbox.
+
+        Yields:
+            Live ``SandboxMetrics`` snapshots (~1s cadence) until iteration stops
+
+        Raises:
+            SandboxException: if establishing or reading the metrics stream fails
+        """
+        return self._metrics_service.watch_metrics(self.id)
 
     def get_diagnostic_context(self) -> DiagnosticContext:
         """Get the sandbox's runtime backend and diagnostic identifiers."""

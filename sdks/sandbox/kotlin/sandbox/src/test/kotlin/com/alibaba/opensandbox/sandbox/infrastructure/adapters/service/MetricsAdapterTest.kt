@@ -1,0 +1,245 @@
+/*
+ * Copyright 2026 The OpenSandbox Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
+
+import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxMetrics
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+class MetricsAdapterTest {
+    private lateinit var mockWebServer: MockWebServer
+    private lateinit var httpClientProvider: HttpClientProvider
+    private lateinit var metricsAdapter: MetricsAdapter
+
+    @BeforeEach
+    fun setUp() {
+        mockWebServer = MockWebServer()
+        mockWebServer.start()
+
+        val host = mockWebServer.hostName
+        val port = mockWebServer.port
+        val endpoint =
+            SandboxEndpoint(
+                "$host:$port",
+                mapOf("X-EXECD-ACCESS-TOKEN" to "tok-kotlin"),
+            )
+        val config =
+            ConnectionConfig.builder()
+                .domain("$host:$port")
+                .protocol("http")
+                .build()
+
+        httpClientProvider = HttpClientProvider(config)
+        metricsAdapter = MetricsAdapter(httpClientProvider, endpoint)
+    }
+
+    @AfterEach
+    fun tearDown() {
+        mockWebServer.shutdown()
+        httpClientProvider.close()
+    }
+
+    @Test
+    fun `watchMetrics parses SSE, NDJSON, UTF-8 splits, transient errors, and unknown fields`() {
+        val bodyText =
+            "\uFEFF: keepalive\r\n" +
+                "event: metric\n" +
+                "id: 1\n" +
+                "retry: 1000\n" +
+                "data: {\"cpu_count\":2.0,\"cpu_used_pct\":12.5,\"mem_total_mib\":1024.0," +
+                "\"mem_used_mib\":256.0,\"timestamp\":1000,\"note\":\"状态正常🚀\",\"future_field\":{\"nested\":true}}\n\n" +
+                "{\"error\":\"transient sampler failure\"}\n" +
+                "{\"cpu_count\":4.0,\"cpu_used_pct\":50.0,\"mem_total_mib\":2048.0," +
+                "\"mem_used_mib\":512.0,\"timestamp\":2000,\"extra\":42}\n" +
+                "data: {\n" +
+                "data: \"cpu_count\": 8.0, \"cpu_used_pct\": 75.0,\n" +
+                "data: \"mem_total_mib\": 4096.0, \"mem_used_mib\": 1024.0, \"timestamp\": 3000\n" +
+                "data: }\n\n"
+
+        val bytes = bodyText.toByteArray(StandardCharsets.UTF_8)
+        val buffer = Buffer().write(bytes)
+
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setChunkedBody(buffer, 17),
+        )
+
+        val snapshots = mutableListOf<SandboxMetrics>()
+        metricsAdapter.watchMetrics("sbx-1").use { stream ->
+            for (m in stream) {
+                snapshots.add(m)
+            }
+        }
+
+        val recorded = mockWebServer.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals("/metrics/watch", recorded.path)
+        assertEquals("GET", recorded.method)
+        assertEquals("text/event-stream", recorded.getHeader("Accept"))
+        assertEquals("tok-kotlin", recorded.getHeader("X-EXECD-ACCESS-TOKEN"))
+
+        assertEquals(3, snapshots.size)
+        assertEquals(2.0f, snapshots[0].cpuCount)
+        assertEquals(12.5f, snapshots[0].cpuUsedPercentage)
+        assertEquals(1024.0f, snapshots[0].memoryTotalInMiB)
+        assertEquals(256.0f, snapshots[0].memoryUsedInMiB)
+        assertEquals(1000L, snapshots[0].timestamp)
+
+        assertEquals(4.0f, snapshots[1].cpuCount)
+        assertEquals(2000L, snapshots[1].timestamp)
+
+        assertEquals(8.0f, snapshots[2].cpuCount)
+        assertEquals(3000L, snapshots[2].timestamp)
+    }
+
+    @Test
+    fun `watchMetrics closes underlying HTTP connection immediately on early break and cross-thread close`() {
+        assertTimeoutPreemptively(Duration.ofSeconds(10)) {
+            ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { serverSocket ->
+                val port = serverSocket.localPort
+                val firstDisconnect = CountDownLatch(1)
+                val secondFirstSampleRead = CountDownLatch(1)
+                val secondDisconnect = CountDownLatch(1)
+
+                val serverThread =
+                    thread(start = true, isDaemon = true) {
+                        repeat(2) { idx ->
+                            serverSocket.accept().use { sock ->
+                                val reqReader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+                                while (true) {
+                                    val line = reqReader.readLine()
+                                    if (line.isNullOrEmpty()) break
+                                }
+                                val out = sock.getOutputStream()
+                                out.write(
+                                    (
+                                        "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: text/event-stream\r\n" +
+                                            "Transfer-Encoding: chunked\r\n\r\n"
+                                    ).toByteArray(StandardCharsets.US_ASCII),
+                                )
+                                val frame =
+                                    "{\"cpu_count\":2,\"cpu_used_pct\":10,\"mem_total_mib\":512," +
+                                        "\"mem_used_mib\":64,\"timestamp\":${idx + 1}}\n"
+                                val chunkBytes = frame.toByteArray(StandardCharsets.UTF_8)
+                                out.write("${chunkBytes.size.toString(16)}\r\n".toByteArray(StandardCharsets.US_ASCII))
+                                out.write(chunkBytes)
+                                out.write("\r\n".toByteArray(StandardCharsets.US_ASCII))
+                                out.flush()
+
+                                // Wait until client closes the socket
+                                try {
+                                    while (sock.getInputStream().read() != -1) {
+                                        // drain until EOF
+                                    }
+                                } catch (_: Exception) {
+                                    // client reset
+                                } finally {
+                                    if (idx == 0) {
+                                        firstDisconnect.countDown()
+                                    } else {
+                                        secondDisconnect.countDown()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                val cfg =
+                    ConnectionConfig.builder()
+                        .domain("127.0.0.1:$port")
+                        .protocol("http")
+                        .build()
+                HttpClientProvider(cfg).use { provider ->
+                    val adapter = MetricsAdapter(provider, SandboxEndpoint("127.0.0.1:$port"))
+
+                    // 1) Callback handler stops after first sample -> closes connection immediately
+                    val seen = mutableListOf<Long>()
+                    adapter.watchMetrics("sbx-early") { m ->
+                        seen.add(m.timestamp)
+                        false
+                    }
+                    assertEquals(listOf(1L), seen)
+                    assertTrue(firstDisconnect.await(3, TimeUnit.SECONDS))
+
+                    // 2) Cross-thread stream.close() while blocked waiting for next tick
+                    val stream = adapter.watchMetrics("sbx-cancel")
+                    val canceller =
+                        thread(start = true, isDaemon = true) {
+                            secondFirstSampleRead.await(3, TimeUnit.SECONDS)
+                            Thread.sleep(50)
+                            stream.close()
+                        }
+
+                    val seenSecond = mutableListOf<Long>()
+                    stream.use { s ->
+                        for (m in s) {
+                            seenSecond.add(m.timestamp)
+                            secondFirstSampleRead.countDown()
+                        }
+                    }
+                    canceller.join(3000)
+                    assertEquals(listOf(2L), seenSecond)
+                    assertTrue(secondDisconnect.await(3, TimeUnit.SECONDS))
+                }
+
+                serverThread.join(3000)
+            }
+        }
+    }
+
+    @Test
+    fun `watchMetrics throws SandboxApiException on HTTP 401 and 500`() {
+        for (statusCode in listOf(401, 500)) {
+            mockWebServer.enqueue(
+                MockResponse()
+                    .setResponseCode(statusCode)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("{\"code\":\"RUNTIME_ERROR\",\"message\":\"metrics unavailable\"}"),
+            )
+
+            val ex =
+                assertThrows<SandboxApiException> {
+                    metricsAdapter.watchMetrics("sbx-err").close()
+                }
+            assertEquals(statusCode, ex.statusCode)
+            assertTrue(ex.message!!.contains("metrics unavailable"))
+        }
+    }
+}

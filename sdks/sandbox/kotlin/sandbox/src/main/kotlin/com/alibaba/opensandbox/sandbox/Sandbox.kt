@@ -49,6 +49,8 @@ import com.alibaba.opensandbox.sandbox.domain.services.Health
 import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.domain.services.IsolationService
 import com.alibaba.opensandbox.sandbox.domain.services.Metrics
+import com.alibaba.opensandbox.sandbox.domain.services.MetricsHandler
+import com.alibaba.opensandbox.sandbox.domain.services.MetricsStream
 import com.alibaba.opensandbox.sandbox.domain.services.Sandboxes
 import com.alibaba.opensandbox.sandbox.infrastructure.factory.AdapterFactory
 import com.alibaba.opensandbox.sandbox.internal.LifecycleMetricsReporter
@@ -651,6 +653,28 @@ class Sandbox internal constructor(
      */
     fun getMetrics(): SandboxMetrics {
         return metricsService.getMetrics(id)
+    }
+
+    /**
+     * Opens a real-time stream of resource metrics (`GET /metrics/watch`) for this sandbox.
+     *
+     * Consume within `use { ... }` (Kotlin) or `try-with-resources` (Java) so the
+     * underlying HTTP stream is closed when iteration stops early.
+     *
+     * @return A closeable [MetricsStream] yielding snapshots (~1s cadence)
+     */
+    fun watchMetrics(): MetricsStream {
+        return metricsService.watchMetrics(id)
+    }
+
+    /**
+     * Streams real-time resource metrics for this sandbox until [handler] returns `false`
+     * or the stream ends, closing the underlying connection automatically.
+     *
+     * @param handler Callback receiving each [SandboxMetrics] snapshot
+     */
+    fun watchMetrics(handler: MetricsHandler) {
+        metricsService.watchMetrics(id, handler)
     }
 
     /** Gets the sandbox's runtime backend and diagnostic identifiers. */

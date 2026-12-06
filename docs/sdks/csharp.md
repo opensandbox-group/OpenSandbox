@@ -429,7 +429,16 @@ foreach (var s in list.Items)
 
 ### Resource metrics
 
-Read current sandbox resource usage with `await sandbox.Metrics.GetMetricsAsync()`. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `await sandbox.Metrics.GetMetricsAsync()`, or stream live updates (~1s cadence) with `sandbox.Metrics.WatchMetricsAsync(cancellationToken)` (`sandbox.WatchMetricsAsync(cancellationToken)`). Breaking out of `await foreach` or cancelling the token disposes the underlying HTTP stream immediately. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+
+```csharp
+using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+await foreach (var m in sandbox.Metrics.WatchMetricsAsync(cts.Token))
+{
+    Console.WriteLine($"CPU: {m.CpuUsedPercentage:F1}%, Mem: {m.MemoryUsedMiB:F1} MiB");
+    break;
+}
+```
 
 ## Snapshots, templates, and metadata
 
