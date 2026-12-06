@@ -40,7 +40,7 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 - `GET /snapshots/{snapshotId}` - Get snapshot state and metadata
 - `DELETE /snapshots/{snapshotId}` - Delete a snapshot
 - `POST /sandboxes/{sandboxId}/pause` - Pause a sandbox (asynchronous); returns `409 Conflict` if it is already paused
-- `POST /sandboxes/{sandboxId}/resume` - Resume a paused sandbox
+- `POST /sandboxes/{sandboxId}/resume` - Resume a paused sandbox or explicitly retry a recoverable resume failure on a Kubernetes BatchSandbox
 - `POST /sandboxes/{sandboxId}/renew-expiration` - Set the absolute sandbox expiration time
 - `PATCH /sandboxes/{sandboxId}/metadata` - Patch sandbox metadata (JSON Merge Patch, RFC 7396)
 - `GET /sandboxes/{sandboxId}/endpoints/{port}` - Get an access endpoint and required headers; supports the signed-endpoint `expires` parameter
