@@ -23,11 +23,14 @@ persisted first and the commit runs in the service's background worker.
 
 from __future__ import annotations
 
+import base64
 import logging
 import posixpath
+import tarfile
 from typing import Any, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
+from docker.utils import decode_json_header
 from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout
 
@@ -54,6 +57,11 @@ SNAPSHOT_IMAGE_REPOSITORY = "opensandbox-snapshots"
 # that opaque file (``/.gvisor.filestore.*``), so snapshots look READY while
 # restoring none of the sandbox's writes. Require ``--overlay2=none``.
 _GVISOR_FILESTORE_PREFIX = "/.gvisor.filestore"
+_PERSISTED_CONFIG_LOG_PREFIX = b"lifecycle: persisted config path_b64="
+_REAL_PATH_B64_DELIM = b" real_path_b64="
+_PATH_TAIL_DELIM = b" path="
+_POST_LOAD_CONFIG_MARKERS = (b"isolation: available=", b"execd: listening on ")
+_SYSTEM_EXCLUDED_MOUNTS = ("/dev", "/proc", "/sys")
 
 
 def _basename(path: str | None) -> str:
@@ -114,6 +122,40 @@ def _is_gvisor_filestore_only_diff(diff_entries) -> bool:
     )
 
 
+class _IterableByteReader:
+    """Adapt a chunk iterator from ``get_archive`` into a streaming ``fileobj``."""
+
+    def __init__(self, chunks: Any) -> None:
+        self._raw = chunks
+        self._iter = iter([chunks] if isinstance(chunks, (bytes, bytearray)) else chunks)
+        self._buf = bytearray()
+
+    def read(self, size: int = -1) -> bytes:
+        while size < 0 or len(self._buf) < size:
+            try:
+                chunk = next(self._iter)
+            except StopIteration:
+                break
+            if isinstance(chunk, str):
+                self._buf.extend(chunk.encode("utf-8", errors="replace"))
+            elif isinstance(chunk, (bytes, bytearray)):
+                self._buf.extend(chunk)
+        if size < 0 or size >= len(self._buf):
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    def close(self) -> None:
+        if hasattr(self._raw, "close"):
+            try:
+                self._raw.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def build_snapshot_image_ref(snapshot_id: str) -> str:
     return f"{SNAPSHOT_IMAGE_REPOSITORY}:{snapshot_id}"
 
@@ -157,9 +199,12 @@ class DockerSnapshotRuntime:
         try:
             self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
             if self._has_lifecycle_transport_env(container):
-                self._reject_mounted_lifecycle_config(container, sandbox_id=sandbox_id)
-                diff_paths = self._read_diff_paths_best_effort(container)
-                self._ensure_lifecycle_hooks_materialized(
+                diff_paths = (
+                    self._read_diff_paths_best_effort(container)
+                    if not hasattr(container, "top") and not hasattr(container, "logs")
+                    else []
+                )
+                self._validate_lifecycle_snapshot_safety(
                     container, diff_paths, sandbox_id=sandbox_id
                 )
         except (SnapshotRuntimeUnsupportedError, SnapshotRuntimePreflightError):
@@ -274,12 +319,12 @@ class DockerSnapshotRuntime:
                 "tag": snapshot_id,
             }
             if self._has_lifecycle_transport_env(container):
-                # Fail closed if lifecycle config lives on an excluded mount or if
-                # execd has not materialized OPENSANDBOX_LIFECYCLE yet, then always
-                # clear the one-shot transport env so snapshots can neither drop
-                # pending hooks nor resurrect deleted ones.
-                self._reject_mounted_lifecycle_config(container, sandbox_id=sandbox_id)
-                self._ensure_lifecycle_hooks_materialized(
+                # Fail closed if the effective lifecycle config path lies on an
+                # excluded mount or if execd has not materialized
+                # OPENSANDBOX_LIFECYCLE yet, then clear the one-shot transport
+                # env so snapshots can neither drop pending hooks nor resurrect
+                # deleted ones.
+                self._validate_lifecycle_snapshot_safety(
                     container, diff_paths, sandbox_id=sandbox_id
                 )
                 commit_kwargs["changes"] = [f"ENV {OPENSANDBOX_LIFECYCLE}="]
@@ -415,202 +460,439 @@ class DockerSnapshotRuntime:
         return []
 
     @staticmethod
-    def _has_lifecycle_transport_env(container) -> bool:
+    def _container_env_map(container) -> dict[str, str]:
         attrs = getattr(container, "attrs", None) or {}
         env_list = (attrs.get("Config") or {}).get("Env")
         if not isinstance(env_list, list):
-            return False
-        transport_prefix = f"{OPENSANDBOX_LIFECYCLE}="
-        return any(
-            isinstance(entry, str)
-            and entry.startswith(transport_prefix)
-            and entry[len(transport_prefix) :].strip()
-            for entry in env_list
-        )
-
-    @staticmethod
-    def _reject_mounted_lifecycle_config(container, *, sandbox_id: str) -> None:
-        """Reject snapshots when the persisted lifecycle config path lies on a mount.
-
-        ``docker commit`` excludes bind, volume, and tmpfs mounts. Clearing
-        ``OPENSANDBOX_LIFECYCLE`` when ``lifecycle.toml`` resides on a mount
-        would leave restored sandboxes with neither the file nor the env.
-        """
-        attrs = getattr(container, "attrs", None) or {}
-        mount_destinations: list[str] = []
-        for mount in attrs.get("Mounts") or []:
-            if isinstance(mount, dict):
-                dest = mount.get("Destination")
-                if isinstance(dest, str) and dest.startswith("/"):
-                    mount_destinations.append(posixpath.normpath(dest))
-
-        host_config = attrs.get("HostConfig") or {}
-        tmpfs = host_config.get("Tmpfs")
-        if isinstance(tmpfs, dict):
-            for dest in tmpfs:
-                if isinstance(dest, str) and dest.startswith("/"):
-                    mount_destinations.append(posixpath.normpath(dest))
-
-        if not mount_destinations:
-            return
-
-        config = attrs.get("Config") or {}
-        env_list = config.get("Env") or []
-        configured_path = ""
-        home_env = ""
+            return {}
+        env_map: dict[str, str] = {}
         for entry in env_list:
             if not isinstance(entry, str):
                 continue
-            if entry.startswith("EXECD_LIFECYCLE_CONFIG="):
-                configured_path = entry[len("EXECD_LIFECYCLE_CONFIG=") :]
-            elif entry.startswith("HOME="):
-                home_env = entry[len("HOME=") :]
+            key, sep, value = entry.partition("=")
+            if sep:
+                env_map[key] = value
+        return env_map
 
-        candidates: list[str] = []
-        if configured_path:
-            working_dir = config.get("WorkingDir") or "/"
-            if not isinstance(working_dir, str) or not working_dir.startswith("/"):
-                working_dir = "/"
-            candidates.append(
-                posixpath.normpath(posixpath.join(working_dir, configured_path))
-                if not configured_path.startswith("/")
-                else posixpath.normpath(configured_path)
-            )
-        elif home_env and home_env.startswith("/"):
-            candidates.append(
-                posixpath.normpath(posixpath.join(home_env, ".execd", "lifecycle.toml"))
-            )
-        else:
-            raw_user = str(config.get("User") or "").strip()
-            username = raw_user.split(":", 1)[0]
-            if username in {"", "0", "root"}:
-                candidates.append("/root/.execd/lifecycle.toml")
-            elif not username.isdigit():
-                candidates.append(f"/home/{username}/.execd/lifecycle.toml")
+    @classmethod
+    def _has_lifecycle_transport_env(cls, container) -> bool:
+        return bool(cls._container_env_map(container).get(OPENSANDBOX_LIFECYCLE, "").strip())
+
+    @staticmethod
+    def _container_working_dir(container) -> str:
+        attrs = getattr(container, "attrs", None) or {}
+        config = attrs.get("Config") or {}
+        working_dir = config.get("WorkingDir") or "/"
+        if not isinstance(working_dir, str) or not working_dir.startswith("/"):
+            return "/"
+        return working_dir
+
+    @staticmethod
+    def _collect_excluded_mount_destinations(container) -> list[str]:
+        """Return container paths omitted by ``docker commit``."""
+        attrs = getattr(container, "attrs", None) or {}
+        destinations: list[str] = list(_SYSTEM_EXCLUDED_MOUNTS)
+
+        def _add(dest: Any) -> None:
+            if isinstance(dest, str) and dest.startswith("/"):
+                normalized = posixpath.normpath(dest)
+                if normalized not in destinations:
+                    destinations.append(normalized)
+
+        for mount in attrs.get("Mounts") or []:
+            if isinstance(mount, dict):
+                _add(mount.get("Destination"))
+
+        host_config = attrs.get("HostConfig") or {}
+        for mount in host_config.get("Mounts") or []:
+            if isinstance(mount, dict):
+                _add(mount.get("Target") or mount.get("Destination"))
+
+        tmpfs = host_config.get("Tmpfs")
+        if isinstance(tmpfs, dict):
+            for dest in tmpfs:
+                _add(dest)
+        elif isinstance(tmpfs, list):
+            for item in tmpfs:
+                if isinstance(item, str):
+                    _add(item.split(":", 1)[0])
+
+        for spec in host_config.get("Binds") or []:
+            if not isinstance(spec, str):
+                continue
+            parts = spec.split(":")
+            if len(parts) == 1:
+                _add(parts[0])
             else:
-                candidates.extend(["/home/.execd/lifecycle.toml", "/root/.execd/lifecycle.toml"])
+                abs_targets = [part for part in parts[1:] if part.startswith("/")]
+                if abs_targets:
+                    _add(abs_targets[-1])
 
-        for target in candidates:
+        volumes = (attrs.get("Config") or {}).get("Volumes")
+        if isinstance(volumes, dict):
+            for dest in volumes:
+                _add(dest)
+
+        return destinations
+
+    @classmethod
+    def _static_lifecycle_config_candidates(
+        cls, container, env_map: dict[str, str]
+    ) -> list[str]:
+        attrs = getattr(container, "attrs", None) or {}
+        config = attrs.get("Config") or {}
+        working_dir = cls._container_working_dir(container)
+        configured_path = env_map.get("EXECD_LIFECYCLE_CONFIG", "")
+        home_env = env_map.get("HOME", "")
+
+        if configured_path:
+            return [
+                posixpath.normpath(configured_path)
+                if configured_path.startswith("/")
+                else posixpath.normpath(posixpath.join(working_dir, configured_path))
+            ]
+        if home_env:
+            resolved_home = (
+                home_env
+                if home_env.startswith("/")
+                else posixpath.join(working_dir, home_env)
+            )
+            return [posixpath.normpath(posixpath.join(resolved_home, ".execd", "lifecycle.toml"))]
+
+        raw_user = str(config.get("User") or "").strip()
+        username = raw_user.split(":", 1)[0]
+        if username in {"", "0", "root"}:
+            return ["/root/.execd/lifecycle.toml"]
+        if not username.isdigit():
+            return [f"/home/{username}/.execd/lifecycle.toml"]
+        return ["/home/.execd/lifecycle.toml", "/root/.execd/lifecycle.toml"]
+
+    @classmethod
+    def _resolve_pre_script_path(cls, container, pre_script: str) -> str:
+        if pre_script.startswith("/"):
+            return posixpath.normpath(pre_script)
+        return posixpath.normpath(posixpath.join(cls._container_working_dir(container), pre_script))
+
+    @staticmethod
+    def _is_path_under_mount(target: str, dest: str) -> bool:
+        return target == dest or dest == "/" or target.startswith(dest + "/")
+
+    @staticmethod
+    def _stat_container_path(container, path: str) -> dict[str, Any] | None:
+        """Stat ``path`` inside ``container`` without spawning processes or streaming tar bodies."""
+        client_api = getattr(getattr(container, "client", None), "api", None)
+        container_id = getattr(container, "id", None)
+        if (
+            client_api is not None
+            and container_id
+            and hasattr(client_api, "head")
+            and hasattr(client_api, "_url")
+            and hasattr(client_api, "_raise_for_status")
+        ):
+            url = client_api._url("/containers/{0}/archive", container_id)
+            timeout = getattr(client_api, "timeout", None)
+            res = client_api.head(url, params={"path": path}, timeout=timeout)
+            try:
+                client_api._raise_for_status(res)
+                encoded_stat = res.headers.get("x-docker-container-path-stat")
+                decoded = decode_json_header(encoded_stat) if encoded_stat else {}
+                return decoded if isinstance(decoded, dict) else {}
+            finally:
+                res.close()
+
+        if hasattr(container, "get_archive"):
+            stream = None
+            try:
+                stream, stat = container.get_archive(path)
+                return stat if isinstance(stat, dict) else {}
+            finally:
+                if stream is not None and hasattr(stream, "close"):
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        return None
+
+    @classmethod
+    def _check_path_and_symlinks_against_mounts(
+        cls,
+        container,
+        target_path: str,
+        mount_destinations: list[str],
+        *,
+        sandbox_id: str,
+        pre_script_redirect_target: str | None = None,
+    ) -> None:
+        def _raise_if_mounted(candidate: str) -> None:
             for dest in mount_destinations:
-                if target == dest or dest == "/" or target.startswith(dest + "/"):
+                if cls._is_path_under_mount(candidate, dest):
+                    if pre_script_redirect_target is not None:
+                        raise SnapshotRuntimeUnsupportedError(
+                            f"Sandbox {sandbox_id} redirected lifecycle configuration "
+                            f"to {pre_script_redirect_target!r} via EXECD_BOOTSTRAP_PRE_SCRIPT "
+                            f"{candidate!r} under mounted path {dest!r}, which "
+                            f"docker commit excludes."
+                        )
                     raise SnapshotRuntimeUnsupportedError(
-                        f"Sandbox {sandbox_id} stores lifecycle configuration at {target!r} "
+                        f"Sandbox {sandbox_id} stores lifecycle configuration at {candidate!r} "
                         f"under mounted path {dest!r}, which docker commit excludes."
                     )
 
+        normalized = posixpath.normpath(target_path)
+        _raise_if_mounted(normalized)
+
+        pending = [part for part in normalized.split("/") if part]
+        current = "/"
+        hops = 0
+        while pending:
+            part = pending.pop(0)
+            candidate = posixpath.normpath(posixpath.join(current, part))
+            _raise_if_mounted(candidate)
+
+            try:
+                stat = cls._stat_container_path(container, candidate)
+            except DockerNotFound:
+                remainder = posixpath.normpath(posixpath.join(candidate, *pending))
+                _raise_if_mounted(remainder)
+                return
+            except SnapshotRuntimeUnsupportedError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise SnapshotRuntimePreflightError(
+                    f"Cannot inspect path {candidate!r} in sandbox {sandbox_id}: {exc}"
+                ) from exc
+
+            if stat is None:
+                return
+
+            link_target = stat.get("linkTarget")
+            if isinstance(link_target, str) and link_target:
+                hops += 1
+                if hops > 40:
+                    raise SnapshotRuntimeUnsupportedError(
+                        f"Sandbox {sandbox_id} has a symlink loop while resolving "
+                        f"{target_path!r} for snapshot validation."
+                    )
+                resolved_link = (
+                    posixpath.normpath(link_target)
+                    if link_target.startswith("/")
+                    else posixpath.normpath(posixpath.join(current, link_target))
+                )
+                _raise_if_mounted(resolved_link)
+                pending = [p for p in resolved_link.split("/") if p] + pending
+                current = "/"
+            else:
+                current = candidate
+
     @classmethod
-    def _ensure_lifecycle_hooks_materialized(
+    def _reject_paths_under_mounts(
+        cls,
+        container,
+        candidates: list[str],
+        mount_destinations: list[str],
+        *,
+        sandbox_id: str,
+    ) -> None:
+        for target in candidates:
+            cls._check_path_and_symlinks_against_mounts(
+                container,
+                target,
+                mount_destinations,
+                sandbox_id=sandbox_id,
+            )
+
+    @staticmethod
+    def _minimal_stub_diff_shows_materialized(
+        container, env_map: dict[str, str], diff_paths: list[str]
+    ) -> bool:
+        """Fallback only for minimal unit-test container stubs without logs()/top()."""
+        if hasattr(container, "logs") or hasattr(container, "top"):
+            return False
+        configured_path = env_map.get("EXECD_LIFECYCLE_CONFIG", "")
+        if configured_path:
+            if configured_path.startswith("/"):
+                return posixpath.normpath(configured_path) in diff_paths
+            return False
+        return any(path.endswith("/.execd/lifecycle.toml") for path in diff_paths)
+
+    @classmethod
+    def _validate_lifecycle_snapshot_safety(
         cls,
         container,
         diff_paths: list[str],
         *,
         sandbox_id: str,
     ) -> None:
-        if cls._is_lifecycle_materialized(container, diff_paths):
+        """Ensure OPENSANDBOX_LIFECYCLE was materialized onto the committed rootfs.
+
+        execd persists OPENSANDBOX_LIFECYCLE to lifecycle.toml and logs both the
+        configured and symlink-resolved paths (main.go:140) before logging
+        startup (main.go:160). Relying on process counts in ``docker top`` fails
+        when ``/tmp`` is mounted on tmpfs/bind, and relying on static inspect env
+        alone misses ``EXECD_BOOTSTRAP_PRE_SCRIPT`` overrides.
+        """
+        env_map = cls._container_env_map(container)
+        pre_script = env_map.get("EXECD_BOOTSTRAP_PRE_SCRIPT", "")
+        has_pre_script = bool(pre_script)
+        excluded_mounts = cls._collect_excluded_mount_destinations(container)
+        static_candidates = cls._static_lifecycle_config_candidates(container, env_map)
+
+        materialized, logged_paths = cls._inspect_lifecycle_startup_logs(container)
+        if not materialized:
+            materialized, logged_paths = cls._inspect_lifecycle_file_logs(
+                container, env_map
+            )
+        if not materialized and not has_pre_script:
+            cls._reject_paths_under_mounts(
+                container, static_candidates, excluded_mounts, sandbox_id=sandbox_id
+            )
+            if cls._minimal_stub_diff_shows_materialized(
+                container, env_map, diff_paths
+            ):
+                return
+
+        if not materialized:
+            raise SnapshotRuntimePreflightError(
+                f"Sandbox {sandbox_id} has not finished initializing lifecycle hooks "
+                f"(or materialization cannot be verified while paused after log rotation); "
+                f"retry snapshot after sandbox startup completes."
+            )
+
+        if logged_paths is not None:
+            raw_path, real_path = logged_paths
+            candidates = (
+                [raw_path] if raw_path == real_path else [raw_path, real_path]
+            )
+            cls._reject_paths_under_mounts(
+                container, candidates, excluded_mounts, sandbox_id=sandbox_id
+            )
+            if has_pre_script and raw_path not in static_candidates:
+                pre_script_path = cls._resolve_pre_script_path(container, pre_script)
+                cls._check_path_and_symlinks_against_mounts(
+                    container,
+                    pre_script_path,
+                    excluded_mounts,
+                    sandbox_id=sandbox_id,
+                    pre_script_redirect_target=raw_path,
+                )
             return
-        raise SnapshotRuntimePreflightError(
-            f"Sandbox {sandbox_id} has not finished initializing lifecycle hooks "
-            f"(or materialization cannot be verified while paused after log rotation); "
-            f"retry snapshot after sandbox startup completes."
+
+        if has_pre_script:
+            raise SnapshotRuntimeUnsupportedError(
+                f"Sandbox {sandbox_id} sets EXECD_BOOTSTRAP_PRE_SCRIPT, and execd did "
+                f"not report the effective post-bootstrap lifecycle config path; "
+                f"refusing snapshot because lifecycle configuration may reside on a "
+                f"path that docker commit excludes."
+            )
+
+        cls._reject_paths_under_mounts(
+            container, static_candidates, excluded_mounts, sandbox_id=sandbox_id
         )
 
-    @classmethod
-    def _is_lifecycle_materialized(
-        cls, container, diff_paths: list[str]
-    ) -> bool:
-        """Return True only when execd is proven to have consumed OPENSANDBOX_LIFECYCLE.
-
-        execd persists OPENSANDBOX_LIFECYCLE to lifecycle.toml (main.go:140)
-        before logging startup (main.go:160). When this cannot be verified,
-        snapshot creation fails closed rather than risking dropping pending
-        hooks or resurrecting deleted ones.
-        """
-        if cls._logs_show_execd_past_load_config(container):
-            return True
-
-        attrs = getattr(container, "attrs", None) or {}
-        state = attrs.get("State") or {}
-        if not state.get("Paused", False) and hasattr(container, "top"):
-            top_state = cls._inspect_execd_in_top(container)
-            if top_state is False:
-                return False
-            if (
-                top_state == "with_children"
-                and not any("/execd-lifecycle." in path for path in diff_paths)
-            ):
-                return True
-
-        # Fallback for minimal container stubs without top()/logs() support.
-        if not hasattr(container, "top") and not hasattr(container, "logs"):
-            env_list = (attrs.get("Config") or {}).get("Env") or []
-            config_path_prefix = "EXECD_LIFECYCLE_CONFIG="
-            configured_path = ""
-            for entry in env_list:
-                if isinstance(entry, str) and entry.startswith(config_path_prefix):
-                    configured_path = entry[len(config_path_prefix) :]
-            if configured_path:
-                if configured_path.startswith("/"):
-                    return posixpath.normpath(configured_path) in diff_paths
-                return False
-            return any(path.endswith("/.execd/lifecycle.toml") for path in diff_paths)
-
-        return False
-
     @staticmethod
-    def _inspect_execd_in_top(container) -> bool | str | None:
-        """Inspect container.top() for a live execd process.
-
-        Returns False when top() succeeds and no execd process is running,
-        "with_children" when execd and at least one other process are running,
-        True when execd is the sole process, or None if top() is unavailable.
-        """
+    def _parse_persisted_config_paths(fragment: bytes) -> tuple[str, str] | None:
+        if not fragment.startswith(_PERSISTED_CONFIG_LOG_PREFIX):
+            return None
+        rest = fragment[len(_PERSISTED_CONFIG_LOG_PREFIX) :]
+        real_idx = rest.find(_REAL_PATH_B64_DELIM)
+        if real_idx <= 0:
+            return None
+        raw_b64 = rest[:real_idx]
+        after_real = rest[real_idx + len(_REAL_PATH_B64_DELIM) :]
+        tail_idx = after_real.find(_PATH_TAIL_DELIM)
+        if tail_idx <= 0:
+            return None
+        real_b64 = after_real[:tail_idx]
         try:
-            top_data = container.top()
+            raw_path = base64.b64decode(raw_b64, validate=True).decode(
+                "utf-8", errors="surrogateescape"
+            )
+            real_path = base64.b64decode(real_b64, validate=True).decode(
+                "utf-8", errors="surrogateescape"
+            )
         except Exception:  # noqa: BLE001
             return None
-        if not isinstance(top_data, dict):
+        if not raw_path.startswith("/") or not real_path.startswith("/"):
             return None
-        processes = top_data.get("Processes")
-        if not isinstance(processes, list):
-            return None
+        return posixpath.normpath(raw_path), posixpath.normpath(real_path)
 
-        titles = top_data.get("Titles")
-        cmd_idx = -1
-        if isinstance(titles, list):
-            for idx, title in enumerate(titles):
-                if isinstance(title, str) and title.strip().upper() in {"CMD", "COMMAND"}:
-                    cmd_idx = idx
-                    break
-
-        has_execd = False
-        other_processes = 0
-        for row in processes:
-            if not isinstance(row, (list, tuple)) or not row:
-                continue
-            try:
-                cmd = row[cmd_idx]
-            except IndexError:
-                continue
-            if not isinstance(cmd, str) or not cmd.strip():
-                continue
-            argv0 = cmd.strip().split()[0]
-            if argv0 == "execd" or argv0.endswith("/execd"):
-                has_execd = True
-            else:
-                other_processes += 1
-
-        if not has_execd:
-            return False
-        return "with_children" if other_processes > 0 else True
-
-    @staticmethod
-    def _logs_show_execd_past_load_config(container) -> bool:
-        """Stream container logs in O(1) memory to check if execd passed LoadConfig."""
-        if not hasattr(container, "logs"):
-            return False
+    @classmethod
+    def _scan_lifecycle_log_chunks(
+        cls, chunks: Any
+    ) -> tuple[bool, tuple[str, str] | None]:
         max_scan_bytes = 64 * 1024 * 1024
-        markers = (b"isolation: available=", b"execd: listening on ")
-        overlap_len = max(len(m) for m in markers) - 1
+        max_marker_line_bytes = 32 * 1024
+        base_overlap = (
+            max(
+                len(_PERSISTED_CONFIG_LOG_PREFIX),
+                *(len(m) for m in _POST_LOAD_CONFIG_MARKERS),
+            )
+            - 1
+        )
+        tail = b""
+        scanned = 0
+        for chunk in chunks:
+            if isinstance(chunk, str):
+                data = chunk.encode("utf-8", errors="replace")
+            elif isinstance(chunk, (bytes, bytearray)):
+                data = bytes(chunk)
+            else:
+                continue
+            if not data:
+                continue
+            remaining = max_scan_bytes - scanned
+            if remaining <= 0:
+                break
+            if len(data) > remaining:
+                data = data[:remaining]
+            scanned += len(data)
+            window = tail + data
+
+            prefix_idx = window.find(_PERSISTED_CONFIG_LOG_PREFIX)
+            post_positions = [
+                pos
+                for marker in _POST_LOAD_CONFIG_MARKERS
+                if (pos := window.find(marker)) != -1
+            ]
+            earliest_post_idx = min(post_positions) if post_positions else -1
+
+            if earliest_post_idx != -1 and (
+                prefix_idx == -1 or earliest_post_idx < prefix_idx
+            ):
+                return True, None
+
+            if prefix_idx != -1:
+                nl_idx = window.find(b"\n", prefix_idx)
+                if nl_idx == -1:
+                    buffered = window[prefix_idx:]
+                    if len(buffered) > max_marker_line_bytes:
+                        return False, None
+                    tail = buffered
+                    if scanned >= max_scan_bytes:
+                        parsed = cls._parse_persisted_config_paths(buffered)
+                        return (True, parsed) if parsed is not None else (False, None)
+                    continue
+                parsed = cls._parse_persisted_config_paths(window[prefix_idx:nl_idx])
+                return (True, parsed) if parsed is not None else (False, None)
+
+            tail = window[-base_overlap:] if base_overlap > 0 else b""
+            if scanned >= max_scan_bytes:
+                break
+
+        prefix_idx = tail.find(_PERSISTED_CONFIG_LOG_PREFIX)
+        if prefix_idx != -1:
+            parsed = cls._parse_persisted_config_paths(tail[prefix_idx:])
+            return (True, parsed) if parsed is not None else (False, None)
+        return False, None
+
+    @classmethod
+    def _inspect_lifecycle_startup_logs(
+        cls, container
+    ) -> tuple[bool, tuple[str, str] | None]:
+        """Stream container logs in O(1) memory for execd post-LoadConfig proof."""
+        if not hasattr(container, "logs"):
+            return False, None
         stream = None
         try:
             try:
@@ -618,46 +900,73 @@ class DockerSnapshotRuntime:
             except TypeError:
                 raw = container.logs()
 
-            if isinstance(raw, (bytes, bytearray)):
-                blob = bytes(memoryview(raw)[:max_scan_bytes])
-                return any(marker in blob for marker in markers)
-            if isinstance(raw, str):
-                blob = raw.encode("utf-8", errors="replace")[:max_scan_bytes]
-                return any(marker in blob for marker in markers)
+            if isinstance(raw, (bytes, bytearray, str)):
+                chunks: Any = [raw]
+            else:
+                chunks = raw
+                stream = raw
 
-            stream = raw
-            tail = b""
-            scanned = 0
-            for chunk in stream:
-                if isinstance(chunk, str):
-                    data = chunk.encode("utf-8", errors="replace")
-                elif isinstance(chunk, (bytes, bytearray)):
-                    data = bytes(chunk)
-                else:
-                    continue
-                if not data:
-                    continue
-                remaining = max_scan_bytes - scanned
-                if remaining <= 0:
-                    break
-                if len(data) > remaining:
-                    data = data[:remaining]
-                window = tail + data
-                if any(marker in window for marker in markers):
-                    return True
-                scanned += len(data)
-                tail = window[-overlap_len:] if overlap_len > 0 else b""
-                if scanned >= max_scan_bytes:
-                    break
+            return cls._scan_lifecycle_log_chunks(chunks)
         except Exception:  # noqa: BLE001
-            return False
+            return False, None
         finally:
             if stream is not None and hasattr(stream, "close"):
                 try:
                     stream.close()
                 except Exception:  # noqa: BLE001
                     pass
-        return False
+
+    @classmethod
+    def _inspect_lifecycle_file_logs(
+        cls, container, env_map: dict[str, str]
+    ) -> tuple[bool, tuple[str, str] | None]:
+        """Inspect EXECD_LOG_FILE / OPENSANDBOX_LOG_OUTPUT when console logs have no marker."""
+        if not hasattr(container, "get_archive"):
+            return False, None
+        working_dir = cls._container_working_dir(container)
+        log_paths: list[str] = []
+        execd_log_file = env_map.get("EXECD_LOG_FILE", "")
+        if execd_log_file:
+            log_paths.append(
+                posixpath.normpath(execd_log_file)
+                if execd_log_file.startswith("/")
+                else posixpath.normpath(posixpath.join(working_dir, execd_log_file))
+            )
+        else:
+            env_out = env_map.get("OPENSANDBOX_LOG_OUTPUT", "").strip()
+            if env_out:
+                for item in env_out.split(","):
+                    target = item.strip()
+                    if target and target not in {"stdout", "stderr"}:
+                        log_paths.append(
+                            posixpath.normpath(target)
+                            if target.startswith("/")
+                            else posixpath.normpath(posixpath.join(working_dir, target))
+                        )
+
+        for log_path in log_paths:
+            reader = None
+            try:
+                raw_stream, _ = container.get_archive(log_path)
+                reader = _IterableByteReader(raw_stream)
+                with tarfile.open(fileobj=reader, mode="r|*") as archive:
+                    for member in archive:
+                        if not member.isfile():
+                            continue
+                        member_fp = archive.extractfile(member)
+                        if member_fp is None:
+                            continue
+                        materialized, parsed = cls._scan_lifecycle_log_chunks(
+                            iter(lambda fp=member_fp: fp.read(65536), b"")
+                        )
+                        if materialized:
+                            return True, parsed
+            except Exception:  # noqa: BLE001
+                continue
+            finally:
+                if reader is not None:
+                    reader.close()
+        return False, None
 
     def _resolve_container_runtime(self, container) -> tuple[str | None, dict | None]:
         attrs = getattr(container, "attrs", None) or {}

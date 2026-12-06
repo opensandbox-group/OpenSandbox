@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+import base64
+import io
+import tarfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
@@ -723,6 +726,453 @@ def test_create_snapshot_scans_past_large_prescript_logs_in_paused_container() -
         (
             "opensandbox-snapshots",
             "snap-large-logs",
+            [f"ENV {OPENSANDBOX_LIFECYCLE}="],
+        )
+    ]
+
+
+def _persisted_config_log_line(raw_path: str, real_path: str | None = None) -> bytes:
+    effective_real = real_path or raw_path
+    raw_b64 = base64.b64encode(raw_path.encode("utf-8")).decode("ascii")
+    real_b64 = base64.b64encode(effective_real.encode("utf-8")).decode("ascii")
+    return (
+        f'{{"level":"info","msg":"lifecycle: persisted config '
+        f"path_b64={raw_b64} real_path_b64={real_b64} path={raw_path}\"}}\n"
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("mounts", "host_config_extra", "raw_path", "real_path"),
+    [
+        # Pre-script exports EXECD_LIFECYCLE_CONFIG onto a mounted volume.
+        (
+            [{"Type": "volume", "Destination": "/mnt/vol"}],
+            {},
+            "/mnt/vol/lifecycle.toml",
+            "/mnt/vol/lifecycle.toml",
+        ),
+        # Pre-script exports HOME onto a bind mount configured in HostConfig.Binds.
+        (
+            [],
+            {"Binds": ["/host/dir:/mnt/home:rw"]},
+            "/mnt/home/.execd/lifecycle.toml",
+            "/mnt/home/.execd/lifecycle.toml",
+        ),
+        # Pre-script symlinks ~/.execd onto a tmpfs mount.
+        (
+            [],
+            {"Tmpfs": {"/tmp": "rw,noexec"}},
+            "/root/.execd/lifecycle.toml",
+            "/tmp/hooks/lifecycle.toml",
+        ),
+        # Pre-script points EXECD_LIFECYCLE_CONFIG under /dev/shm even with empty Mounts.
+        (
+            [],
+            {},
+            "/dev/shm/lifecycle.toml",
+            "/dev/shm/lifecycle.toml",
+        ),
+    ],
+)
+def test_snapshot_rejects_prescript_redirected_mounted_lifecycle_config(
+    mounts: list[dict[str, str]],
+    host_config_extra: dict,
+    raw_path: str,
+    real_path: str,
+) -> None:
+    """When EXECD_BOOTSTRAP_PRE_SCRIPT redirects EXECD_LIFECYCLE_CONFIG or HOME
+    onto a volume/bind/tmpfs, snapshot creation resolves the post-bootstrap path
+    reported by execd and rejects rather than clearing OPENSANDBOX_LIFECYCLE."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/opt/pre.sh",
+        ]
+    }
+    container.attrs["Mounts"] = mounts
+    container.attrs["HostConfig"].update(host_config_extra)
+    container.logs = lambda **kwargs: iter(
+        [
+            b"sourcing pre-script /opt/pre.sh\n",
+            _persisted_config_log_line(raw_path, real_path),
+            b"isolation: available=false isolator=none version=\n",
+        ]
+    )
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="docker commit excludes"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-prescript-mount", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+def test_snapshot_rejects_prescript_when_legacy_execd_does_not_report_path() -> None:
+    """If EXECD_BOOTSTRAP_PRE_SCRIPT is set on an older execd image that does
+    not log the effective config path, fail closed rather than guessing from
+    immutable inspect env."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/opt/pre.sh",
+        ]
+    }
+    container.logs = lambda **kwargs: iter(
+        [
+            b"sourcing pre-script /opt/pre.sh\n",
+            b"isolation: available=false isolator=none version=\n",
+        ]
+    )
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="EXECD_BOOTSTRAP_PRE_SCRIPT"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-prescript-legacy", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+def test_snapshot_allows_prescript_redirect_to_committed_rootfs_path() -> None:
+    """When a rootfs EXECD_BOOTSTRAP_PRE_SCRIPT redirects EXECD_LIFECYCLE_CONFIG
+    to an unmounted rootfs path, snapshot succeeds even across byte-split logs."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/etc/hooks/lifecycle.toml"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/opt/pre.sh",
+        ]
+    }
+    container.attrs["Mounts"] = [{"Type": "volume", "Destination": "/mnt/data"}]
+    log_payload = (
+        b"sourcing pre-script /opt/pre.sh\n"
+        + _persisted_config_log_line("/etc/hooks/lifecycle.toml")
+        + b"isolation: available=false isolator=none version=\n"
+    )
+    # Feed 7-byte chunks to exercise chunk-boundary buffering of path_b64/real_path_b64.
+    container.logs = lambda **kwargs: (
+        log_payload[i : i + 7] for i in range(0, len(log_payload), 7)
+    )
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    runtime.preflight_create_snapshot("sbx-001")
+    status = runtime.create_snapshot("snap-prescript-rootfs", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        (
+            "opensandbox-snapshots",
+            "snap-prescript-rootfs",
+            [f"ENV {OPENSANDBOX_LIFECYCLE}="],
+        )
+    ]
+
+
+def test_snapshot_rejects_mounted_prescript_redirecting_to_rootfs_path() -> None:
+    """If a mounted EXECD_BOOTSTRAP_PRE_SCRIPT redirects lifecycle config to a
+    non-default rootfs path, restoring without that mount loses the redirection."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/etc/hooks/lifecycle.toml"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/mnt/scripts/pre.sh",
+        ]
+    }
+    container.attrs["Mounts"] = [{"Type": "bind", "Destination": "/mnt/scripts"}]
+    container.logs = lambda **kwargs: iter(
+        [
+            _persisted_config_log_line("/etc/hooks/lifecycle.toml"),
+            b"isolation: available=false isolator=none version=\n",
+        ]
+    )
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="EXECD_BOOTSTRAP_PRE_SCRIPT"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-mounted-prescript", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+@pytest.mark.parametrize(
+    ("mounts", "host_config_extra"),
+    [
+        ([], {"Tmpfs": {"/tmp": "rw,noexec,nosuid"}}),
+        ([{"Type": "bind", "Destination": "/tmp"}], {}),
+    ],
+)
+def test_snapshot_fails_closed_when_tmp_is_mounted_and_execd_delayed_before_load_config(
+    mounts: list[dict[str, str]],
+    host_config_extra: dict,
+) -> None:
+    """Classic-mode sandboxes with /tmp on a bind/tmpfs hide /tmp/execd-lifecycle.*
+    from container.diff while docker top already lists bootstrap + execd; must fail
+    closed until execd logs post-LoadConfig completion."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": False}
+    container.attrs["Mounts"] = mounts
+    container.attrs["HostConfig"].update(host_config_extra)
+    container.logs = lambda **kwargs: iter(
+        [b"starting OpenSandbox Execd daemon at /opt/opensandbox/execd.\n"]
+    )
+    container.top = lambda: {
+        "Titles": ["PID", "CMD"],
+        "Processes": [
+            ["1", "/bin/sh /opt/opensandbox/bootstrap.sh sleep infinity"],
+            [
+                "8",
+                "/opt/opensandbox/execd --lifecycle-startup-status-file "
+                "/tmp/execd-lifecycle.abc123/status",
+            ],
+        ],
+    }
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimePreflightError, match="initializing lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-mounted-tmp-race", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_not_ready"
+    assert commits == []
+
+
+def test_snapshot_rejects_legacy_execd_symlink_into_mounted_path() -> None:
+    """With legacy execd and ~/.execd symlinked onto a mount, archive stat
+    inspection resolves linkTarget and rejects the snapshot."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(runtime="runc", diff=[], commit=commit)
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["Mounts"] = [{"Type": "volume", "Destination": "/mnt/hooks"}]
+    container.logs = lambda **kwargs: iter(
+        [b"isolation: available=false isolator=none version=\n"]
+    )
+    stat_map = {
+        "/root": {"name": "root", "linkTarget": ""},
+        "/root/.execd": {"name": ".execd", "linkTarget": "/mnt/hooks"},
+    }
+    container.get_archive = lambda path: (iter(()), stat_map.get(path, {"linkTarget": ""}))
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="docker commit excludes"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-symlink-mount", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+def test_snapshot_rejects_symlinked_prescript_pointing_to_mounted_path() -> None:
+    """If /opt/pre.sh symlinks to /mnt/scripts/pre.sh and redirects lifecycle
+    config onto rootfs, restoring without /mnt/scripts leaves a dangling symlink."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/etc/hooks/lifecycle.toml"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/opt/pre.sh",
+        ]
+    }
+    container.attrs["Mounts"] = [{"Type": "bind", "Destination": "/mnt/scripts"}]
+    container.logs = lambda **kwargs: iter(
+        [
+            _persisted_config_log_line("/etc/hooks/lifecycle.toml"),
+            b"isolation: available=false isolator=none version=\n",
+        ]
+    )
+    stat_map = {
+        "/etc": {"linkTarget": ""},
+        "/etc/hooks": {"linkTarget": ""},
+        "/etc/hooks/lifecycle.toml": {"linkTarget": ""},
+        "/opt": {"linkTarget": ""},
+        "/opt/pre.sh": {"linkTarget": "/mnt/scripts/pre.sh"},
+    }
+    container.get_archive = lambda path: (iter(()), stat_map.get(path, {"linkTarget": ""}))
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="EXECD_BOOTSTRAP_PRE_SCRIPT"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-symlink-prescript", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+def test_snapshot_supports_execd_log_file_redirection() -> None:
+    """When EXECD_LOG_FILE redirects execd logs away from container stdout,
+    archive inspection of EXECD_LOG_FILE still proves post-LoadConfig completion."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    tar_buf = io.BytesIO()
+    log_content = (
+        _persisted_config_log_line("/root/.execd/lifecycle.toml")
+        + b'{"level":"info","msg":"isolation: available=false isolator=none version="}\n'
+    )
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        info = tarfile.TarInfo(name="execd.log")
+        info.size = len(log_content)
+        tf.addfile(info, io.BytesIO(log_content))
+    tar_bytes = tar_buf.getvalue()
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/root/.execd/lifecycle.toml"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_LOG_FILE=/var/log/execd.log",
+        ]
+    }
+    container.logs = lambda **kwargs: iter([b"OpenSandbox Execd\n"])
+
+    def get_archive(path: str):
+        if path == "/var/log/execd.log":
+            return iter([tar_bytes[:32], tar_bytes[32:]]), {"name": "execd.log", "linkTarget": ""}
+        return iter(()), {"linkTarget": ""}
+
+    container.get_archive = get_archive
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    runtime.preflight_create_snapshot("sbx-001")
+    status = runtime.create_snapshot("snap-log-file", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        (
+            "opensandbox-snapshots",
+            "snap-log-file",
             [f"ENV {OPENSANDBOX_LIFECYCLE}="],
         )
     ]
