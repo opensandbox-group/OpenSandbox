@@ -18,11 +18,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"strings"
 )
+
+var errEmptySSEStream = errors.New("opensandbox: empty sse stream")
 
 // StreamEvent represents a single Server-Sent Event received from the server.
 type StreamEvent struct {
@@ -80,7 +83,7 @@ func streamSSE(ctx context.Context, resp *http.Response, handler EventHandler) e
 				eventCount++
 			}
 			if eventCount == 0 {
-				return fmt.Errorf("opensandbox: empty sse stream")
+				return errEmptySSEStream
 			}
 			return nil
 		}

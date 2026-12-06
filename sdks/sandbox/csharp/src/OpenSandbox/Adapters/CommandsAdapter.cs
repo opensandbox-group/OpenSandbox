@@ -219,7 +219,8 @@ internal sealed class CommandsAdapter : IExecdCommands
             RunInSessionStreamAsync(sessionId, command, options, cancellationToken),
             handlers,
             isBackground: false,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            requireTerminal: true).ConfigureAwait(false);
     }
 
     public async Task DeleteSessionAsync(string sessionId, CancellationToken cancellationToken = default)

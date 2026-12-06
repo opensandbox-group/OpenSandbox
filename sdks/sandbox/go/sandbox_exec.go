@@ -24,6 +24,10 @@ import (
 // without a completion or execution error event.
 var ErrIncompleteCommand = errors.New("opensandbox: foreground command stream ended without a terminal event")
 
+func isIncompleteCommandStream(exec *Execution, err error) bool {
+	return (err == nil || errors.Is(err, errEmptySSEStream)) && exec.Complete == nil && exec.Error == nil
+}
+
 // RunCommand executes a foreground shell command using [Sandbox.RunCommandWithOpts].
 func (s *Sandbox) RunCommand(ctx context.Context, command string, handlers *ExecutionHandlers) (*Execution, error) {
 	return s.RunCommandWithOpts(ctx, RunCommandRequest{Command: command}, handlers)
@@ -44,7 +48,7 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	if req.Background {
 		// Completion acknowledges startup, not the background process exit.
 		exec.ExitCode = nil
-	} else if err == nil && exec.Complete == nil && exec.Error == nil {
+	} else if isIncompleteCommandStream(exec, err) {
 		err = ErrIncompleteCommand
 	}
 	return exec, err
@@ -104,6 +108,8 @@ func (s *Sandbox) CreateSession(ctx context.Context) (*Session, error) {
 }
 
 // RunInSession executes a command in an existing session with structured output.
+// If the stream ends normally without a completion or execution error event,
+// it returns the result collected so far and [ErrIncompleteCommand].
 func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInSessionRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
@@ -112,6 +118,9 @@ func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInS
 	err := s.execd.RunInSession(ctx, sessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
+	if isIncompleteCommandStream(exec, err) {
+		err = ErrIncompleteCommand
+	}
 	return exec, err
 }
 
