@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -275,4 +276,88 @@ func TestPolicyVerdict_TracksRuntimePolicyUpdates(t *testing.T) {
 	require.NoError(t, err)
 	srv.proxy.UpdatePolicy(updated)
 	requireVerdict(t, srv, policy.ActionAllow, "198.51.100.7", 443)
+}
+
+// answersStubProxy is a stubProxy that also exposes the dnsproxy recent-answer
+// seam (EnableRecentAnswers/RecentAnswerActive), as *dnsproxy.Proxy does.
+type answersStubProxy struct {
+	stubProxy
+	enabled int
+	answers map[string][]netip.Addr
+}
+
+func (s *answersStubProxy) EnableRecentAnswers() { s.enabled++ }
+
+func (s *answersStubProxy) RecentAnswerActive(domain string, addr netip.Addr) bool {
+	for _, a := range s.answers[domain] {
+		if a == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// Under mode="dns" there is no nft manager and therefore no DNS-lease
+// bookkeeping; startPolicyServer must bind domain-rule allows to the egress
+// DNS proxy's own answer records instead of failing every such verdict.
+func TestStartPolicyServer_DNSModeBindsDomainAllowsToProxyAnswers(t *testing.T) {
+	t.Setenv(constants.EnvMitmproxyTransparent, "false")
+	user, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	require.NoError(t, err)
+	answered := netip.MustParseAddr("198.51.100.7")
+	proxy := &answersStubProxy{
+		stubProxy: stubProxy{updated: user},
+		answers:   map[string][]netip.Addr{"api.example.com": {answered}},
+	}
+
+	srv, handler, err := startPolicyServer(proxy, nil, "dns", "127.0.0.1:0", "", nil, "", nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
+	require.Equal(t, 1, proxy.enabled, "dns mode must enable the proxy's answer bookkeeping")
+	require.NotNil(t, handler.domainLeaseActive)
+
+	// A dialed IP the proxy really answered for the allowed name passes.
+	requireVerdict(t, handler, policy.ActionAllow, "198.51.100.7", 443, "api.example.com")
+	// One it never answered stays denied (fail closed), SNI notwithstanding.
+	resp := requireVerdict(t, handler, policy.ActionDeny, "203.0.113.9", 443, "api.example.com")
+	require.Contains(t, resp.Reason, "no active DNS lease")
+}
+
+// leaseStubNft is a stubNft that, like nftables.Manager, has DNS-lease
+// bookkeeping of its own.
+type leaseStubNft struct {
+	stubNft
+	leases map[string][]netip.Addr
+}
+
+func (s *leaseStubNft) DomainLeaseActive(domain string, addr netip.Addr) bool {
+	for _, a := range s.leases[domain] {
+		if a == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// Under dns+nft the nft manager's lease state keeps authority: the proxy's
+// recent-answer bookkeeping stays disabled and is never consulted.
+func TestStartPolicyServer_DNSNftPathStillBindsToNftLeases(t *testing.T) {
+	t.Setenv(constants.EnvMitmproxyTransparent, "false")
+	user, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	require.NoError(t, err)
+	leased := netip.MustParseAddr("198.51.100.7")
+	proxyOnly := netip.MustParseAddr("203.0.113.9")
+	proxy := &answersStubProxy{
+		stubProxy: stubProxy{updated: user},
+		answers:   map[string][]netip.Addr{"api.example.com": {proxyOnly}},
+	}
+	nft := &leaseStubNft{leases: map[string][]netip.Addr{"api.example.com": {leased}}}
+
+	srv, handler, err := startPolicyServer(proxy, nft, "dns+nft", "127.0.0.1:0", "", nil, "", nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
+	require.Zero(t, proxy.enabled, "dns+nft must not enable the proxy fallback")
+
+	requireVerdict(t, handler, policy.ActionAllow, "198.51.100.7", 443, "api.example.com")
+	requireVerdict(t, handler, policy.ActionDeny, "203.0.113.9", 443, "api.example.com")
 }

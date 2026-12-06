@@ -233,7 +233,12 @@ def validate_mesh_compat_pod_spec(
     container whose ``securityContext.runAsUser`` equals either would dodge
     HTTP(S) interception entirely. Residual caveat: an image whose default
     ``USER`` is a reserved UID cannot be detected here and is unsupported —
-    the same class of caveat as Istio's own 1337 convention.
+    the same class of caveat as Istio's own 1337 convention. Likewise, this
+    manifest-time check cannot stop user code that calls ``setuid(2)`` into a
+    reserved UID at runtime (workloads retain ``SETUID`` by default); closing
+    that path is the job of the OSEP-0018 hardening floor (``[hardening]`` in
+    the operator isolation TOML: ``no_new_privs`` + capability drop), which
+    config load recommends whenever ``mesh_compat`` is on.
     """
     if not settings.mesh_compat:
         return

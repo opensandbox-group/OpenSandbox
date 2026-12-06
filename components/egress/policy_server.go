@@ -149,12 +149,22 @@ func startPolicyServer(
 
 	// The mesh-compat MITM addon asks the engine for a per-dial verdict; bind
 	// its domain allows to the nft manager's DNS-lease bookkeeping when the
-	// enforcement mode has one (dns+nft). Without it the endpoint fails such
-	// verdicts closed instead of trusting a spoofable SNI/Host.
+	// enforcement mode has one (dns+nft). Without an nft manager (mode="dns")
+	// fall back to the egress DNS proxy's own answered-address records — the
+	// addresses it really handed out, never a fresh spoofable lookup — so
+	// domain-rule allows still work under mesh compat instead of always
+	// denying. With neither source the endpoint fails such verdicts closed
+	// rather than trusting a spoofable SNI/Host.
 	if leases, ok := nft.(interface {
 		DomainLeaseActive(domain string, addr netip.Addr) bool
 	}); ok {
 		handler.domainLeaseActive = leases.DomainLeaseActive
+	} else if answers, ok := proxy.(interface {
+		EnableRecentAnswers()
+		RecentAnswerActive(domain string, addr netip.Addr) bool
+	}); ok {
+		answers.EnableRecentAnswers()
+		handler.domainLeaseActive = answers.RecentAnswerActive
 	}
 
 	mux.HandleFunc("/policy", handler.handlePolicy)

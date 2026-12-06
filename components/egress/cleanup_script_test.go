@@ -60,9 +60,12 @@ exit 0
 	require.Contains(t, logText, "delete table inet opensandbox_dns_redirect")
 	require.Contains(t, logText, "delete table ip opensandbox_dns_redirect")
 	require.Contains(t, logText, "delete table ip6 opensandbox_dns_redirect")
-	// Mesh-compat relocates all redirects into `inet opensandbox_mesh`; a
-	// stale table from an unclean worker exit must be swept too.
-	require.Contains(t, logText, "delete table inet opensandbox_mesh")
+	// The mesh-compat `opensandbox_mesh` table must NOT be swept pre-start:
+	// the filter chain's mesh-outbound accept persists across the restart, so
+	// deleting the redirect would fail OPEN (Istio-rewritten dials bypass
+	// egress until the worker is up). A stale table is connection-refused
+	// (fail closed) and the worker replaces it itself (setupMeshCompatNft).
+	require.NotContains(t, logText, "opensandbox_mesh")
 	orderBytes, err := os.ReadFile(orderPath)
 	require.NoError(t, err)
 	order := strings.Split(strings.TrimSpace(string(orderBytes)), "\n")

@@ -1976,6 +1976,29 @@ class AppConfig(BaseModel):
                 f"{self.runtime.type!r} runtime never injects the mesh-compat "
                 "redirect environment, so the flag would be silently ignored"
             )
+        if (
+            self.egress is not None
+            and self.egress.mesh_compat
+            and not self.runtime.execd_isolation_config
+        ):
+            # The mesh-compat UID exemptions (mesh_proxy_uid and the egress
+            # mitmproxy UID skip the 80/443 redirect) assume user code cannot
+            # call setuid(2) into an exempt UID. Workloads retain SETUID by
+            # default, so the server-side runAsUser validation alone does not
+            # close that path — the OSEP-0018 hardening floor does ([hardening]
+            # in the operator isolation TOML: no_new_privs + cap drop removes
+            # setuid for user code). The server only carries the TOML's path,
+            # so it cannot verify [hardening] is enabled inside it; warn — not
+            # reject — when no operator isolation config is pinned at all.
+            # Same inherited caveat class as stock Istio's uid-1337 convention.
+            logger.warning(
+                "egress.mesh_compat is enabled but runtime.execd_isolation_config "
+                "is not set: the mesh-compat UID exemptions assume user code "
+                "cannot setuid(2) to egress.mesh_proxy_uid or the egress "
+                "mitmproxy UID. Pin an operator isolation TOML with [hardening] "
+                "enabled (OSEP-0018 privilege floor: no_new_privs + capability "
+                "drop) so workload code cannot assume an interception-exempt UID."
+            )
         if self.egress is not None and self.egress.mode == EGRESS_MODE_FORWARD:
             self._validate_egress_forward_runtime()
         if (
