@@ -58,6 +58,23 @@ def _allocated_pods_from_provider(workload_provider: Any, workload: Any) -> list
         return []
     return [name for name in names if isinstance(name, str) and name]
 
+
+def _workload_pods_from_provider(
+    workload_provider: Any,
+    workload: Any,
+    namespace: str,
+) -> list[Any]:
+    """Ask the workload provider for dedicated owned pods when unlabelled."""
+    if workload is None or workload_provider is None:
+        return []
+    lister = getattr(workload_provider, "list_workload_pods", None)
+    if not callable(lister):
+        return []
+    pods = lister(workload, namespace)
+    if not isinstance(pods, (list, tuple)):
+        return []
+    return [pod for pod in pods if pod is not None]
+
 _SUPPORTED_LOG_SCOPES = ("container", "all")
 logger = logging.getLogger(__name__)
 _SUPPORTED_EVENT_SCOPES = ("runtime", "all")
@@ -192,6 +209,10 @@ class K8sDiagnosticsMixin:
                     for name in _allocated_pods_from_provider(workload_provider, workload)
                     if (pod := self.k8s_client.read_pod(namespace, name)) is not None
                 ]
+            if not pods:
+                # Resumed pooled BatchSandboxes create dedicated pods from the
+                # copied pool pod template, which also lacks the sandbox ID label.
+                pods = _workload_pods_from_provider(workload_provider, workload, namespace)
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
