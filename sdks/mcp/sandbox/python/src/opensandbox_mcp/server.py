@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -28,6 +29,10 @@ from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
     Execution,
+    ExecutionHandlers,
+    ExecutionInit,
+    ExecutionLogs,
+    OutputMessage,
     RunCommandOpts,
 )
 from opensandbox.models.filesystem import (
@@ -496,23 +501,57 @@ def register_tools(
         *,
         background: bool = False,
         working_directory: str | None = None,
+        timeout_seconds: float | None = None,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         connect_if_missing: bool = False,
-    ) -> Execution:
+    ) -> CommandExecution:
         """Run a command inside a sandbox.
+
         Parameters:
             sandbox_id: Target sandbox identifier.
             command: Shell command to execute (supports pipes/redirects).
             background: If True, run asynchronously and return immediately.
             working_directory: Working directory for the command.
+            timeout_seconds: Optional maximum execution time in seconds (> 0).
+            max_output_bytes: Maximum UTF-8 bytes captured across foreground
+                stdout/stderr (1..4194304, default 65536). Ignored when
+                background=True.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
-            Execution result with id, exit code, and streamed logs; timing
-            lives on the ``complete`` event (``execution_time_in_millis``).
+            CommandExecution result with id, exit code, bounded logs, and
+            truncation metadata (``truncated``, ``omitted_bytes``,
+            ``stdout_truncated``, ``stderr_truncated``); timing lives on the
+            ``complete`` event (``execution_time_in_millis``).
 
         Example:
             result = await command_run("sbx_123", "ls -la", working_directory="/")
         """
+        timeout_delta: timedelta | None = None
+        if timeout_seconds is not None:
+            if (
+                isinstance(timeout_seconds, bool)
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0
+            ):
+                raise ToolError("timeout_seconds must be a positive finite number.")
+            try:
+                timeout_delta = timedelta(seconds=timeout_seconds)
+            except (OverflowError, ValueError) as exc:
+                raise ToolError(
+                    "timeout_seconds is out of supported range."
+                ) from exc
+            if timeout_delta < timedelta(milliseconds=1):
+                timeout_delta = timedelta(milliseconds=1)
+        if (
+            isinstance(max_output_bytes, bool)
+            or max_output_bytes < 1
+            or max_output_bytes > MAX_FOREGROUND_OUTPUT_BYTES
+        ):
+            raise ToolError(
+                f"max_output_bytes must be between 1 and {MAX_FOREGROUND_OUTPUT_BYTES}."
+            )
+
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -520,9 +559,25 @@ def register_tools(
         opts = RunCommandOpts(
             background=background,
             working_directory=working_directory,
+            timeout=timeout_delta,
         )
-        execution = await sandbox.commands.run(command, opts=opts)
-        return execution
+        if background:
+            execution = await sandbox.commands.run(command, opts=opts)
+            return _build_command_execution(execution)
+
+        accumulator = _BoundedOutputAccumulator(max_output_bytes)
+        handlers = ExecutionHandlers(
+            skip_accumulation=True,
+            on_init=accumulator.on_init,
+            on_stdout=accumulator.on_stdout,
+            on_stderr=accumulator.on_stderr,
+        )
+        execution = await sandbox.commands.run(
+            command,
+            opts=opts,
+            handlers=handlers,
+        )
+        return _build_command_execution(execution, accumulator)
 
     @tool()
     async def command_interrupt(
@@ -876,6 +931,209 @@ def register_tools(
     return state
 
 
+DEFAULT_MAX_OUTPUT_BYTES = 65_536
+MAX_FOREGROUND_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_STREAM_MESSAGES = 128
+
+
+class CommandExecution(Execution):
+    """Foreground/background command execution result with output budget metadata."""
+
+    truncated: bool = Field(
+        default=False,
+        description=(
+            "True when foreground stdout/stderr output exceeded max_output_bytes "
+            "and trailing output was omitted."
+        ),
+    )
+    omitted_bytes: int = Field(
+        default=0,
+        description=(
+            "Total UTF-8 bytes omitted across stdout and stderr after reaching "
+            "max_output_bytes."
+        ),
+    )
+    stdout_truncated: bool = Field(
+        default=False,
+        description="True when stdout output was truncated.",
+    )
+    stderr_truncated: bool = Field(
+        default=False,
+        description="True when stderr output was truncated.",
+    )
+
+
+def _truncate_utf8_prefix(text: str, max_bytes: int) -> tuple[str, int, int]:
+    """Slice ``text`` to at most ``max_bytes`` UTF-8 bytes without splitting codepoints."""
+    encoded = text.encode("utf-8")
+    total_bytes = len(encoded)
+    if total_bytes <= max_bytes:
+        return text, total_bytes, 0
+    if max_bytes <= 0:
+        return "", 0, total_bytes
+    kept_text = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    kept_bytes = len(kept_text.encode("utf-8"))
+    return kept_text, kept_bytes, total_bytes - kept_bytes
+
+
+class _BoundedOutputAccumulator:
+    """UTF-8-safe bounded output accumulator for foreground command streams."""
+
+    def __init__(
+        self,
+        max_output_bytes: int,
+        *,
+        max_stream_messages: int = MAX_STREAM_MESSAGES,
+    ) -> None:
+        self.max_output_bytes = max_output_bytes
+        self.max_stream_messages = max_stream_messages
+        self.captured_bytes = 0
+        self.omitted_bytes = 0
+        self.stdout_truncated = False
+        self.stderr_truncated = False
+        self.stdout: list[OutputMessage] = []
+        self.stderr: list[OutputMessage] = []
+        self._stdout_tail = bytearray()
+        self._stdout_tail_timestamp: int | None = None
+        self._stderr_tail = bytearray()
+        self._stderr_tail_timestamp: int | None = None
+        self.init_id: str | None = None
+        self.saw_stream_events = False
+        self._budget_exhausted = False
+
+    @property
+    def truncated(self) -> bool:
+        return self.stdout_truncated or self.stderr_truncated
+
+    async def on_init(self, event: ExecutionInit) -> None:
+        self.init_id = event.id
+
+    async def on_stdout(self, message: OutputMessage) -> None:
+        self.saw_stream_events = True
+        self.append(message, is_stderr=False)
+
+    async def on_stderr(self, message: OutputMessage) -> None:
+        self.saw_stream_events = True
+        self.append(message, is_stderr=True)
+
+    def _record_kept(
+        self,
+        message: OutputMessage,
+        kept_text: str,
+        *,
+        is_stderr: bool,
+    ) -> None:
+        target = self.stderr if is_stderr else self.stdout
+        tail = self._stderr_tail if is_stderr else self._stdout_tail
+        if len(target) < self.max_stream_messages - 1 and not tail:
+            if kept_text is message.text:
+                target.append(message)
+            else:
+                target.append(
+                    OutputMessage(
+                        text=kept_text,
+                         timestamp=message.timestamp,
+                         is_error=message.is_error,
+                    )
+                )
+            return
+        if not kept_text:
+            return
+        if is_stderr:
+            if self._stderr_tail_timestamp is None:
+                self._stderr_tail_timestamp = message.timestamp
+        elif self._stdout_tail_timestamp is None:
+            self._stdout_tail_timestamp = message.timestamp
+        tail.extend(kept_text.encode("utf-8"))
+
+    def append(self, message: OutputMessage, *, is_stderr: bool) -> None:
+        text = message.text
+        if self._budget_exhausted:
+            byte_len = len(text) if text.isascii() else len(text.encode("utf-8"))
+            if byte_len > 0:
+                self.omitted_bytes += byte_len
+                if is_stderr:
+                    self.stderr_truncated = True
+                else:
+                    self.stdout_truncated = True
+            return
+
+        byte_len = len(text) if text.isascii() else len(text.encode("utf-8"))
+        remaining = self.max_output_bytes - self.captured_bytes
+        if byte_len <= remaining:
+            self.captured_bytes += byte_len
+            self._record_kept(message, text, is_stderr=is_stderr)
+            return
+
+        kept_text, kept_bytes, omitted = _truncate_utf8_prefix(text, remaining)
+        self.captured_bytes += kept_bytes
+        self.omitted_bytes += omitted
+        self._budget_exhausted = True
+        if is_stderr:
+            self.stderr_truncated = True
+        else:
+            self.stdout_truncated = True
+        if kept_text:
+            self._record_kept(message, kept_text, is_stderr=is_stderr)
+
+    def build_logs(self) -> ExecutionLogs:
+        stdout = list(self.stdout)
+        if self._stdout_tail:
+            stdout.append(
+                OutputMessage(
+                    text=self._stdout_tail.decode("utf-8"),
+                    timestamp=self._stdout_tail_timestamp or 0,
+                    is_error=False,
+                )
+            )
+        stderr = list(self.stderr)
+        if self._stderr_tail:
+            stderr.append(
+                OutputMessage(
+                    text=self._stderr_tail.decode("utf-8"),
+                    timestamp=self._stderr_tail_timestamp or 0,
+                    is_error=True,
+                )
+            )
+        return ExecutionLogs(stdout=stdout, stderr=stderr)
+
+
+def _build_command_execution(
+    execution: Execution,
+    accumulator: _BoundedOutputAccumulator | None = None,
+) -> CommandExecution:
+    if accumulator is None:
+        return CommandExecution(
+            id=execution.id,
+            execution_count=execution.execution_count,
+            result=execution.result,
+            error=execution.error,
+            complete=execution.complete,
+            exit_code=execution.exit_code,
+            logs=execution.logs,
+        )
+    if not accumulator.saw_stream_events and (
+        execution.logs.stdout or execution.logs.stderr
+    ):
+        for message in execution.logs.stdout:
+            accumulator.append(message, is_stderr=False)
+        for message in execution.logs.stderr:
+            accumulator.append(message, is_stderr=True)
+    return CommandExecution(
+        id=execution.id if execution.id is not None else accumulator.init_id,
+        execution_count=execution.execution_count,
+        result=execution.result,
+        error=execution.error,
+        complete=execution.complete,
+        exit_code=execution.exit_code,
+        logs=accumulator.build_logs(),
+        truncated=accumulator.truncated,
+        omitted_bytes=accumulator.omitted_bytes,
+        stdout_truncated=accumulator.stdout_truncated,
+        stderr_truncated=accumulator.stderr_truncated,
+    )
+
+
 def create_server(connection_config: ConnectionConfig | None = None) -> MCPServer:
     """Create the MCP server instance for OpenSandbox."""
     mcp = MCPServer(
@@ -886,6 +1144,9 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "Use command_run for execution, file_read/file_write for file IO, and "
             "sandbox_kill to terminate remote sandboxes. Use sandbox_get_endpoint to "
             "expose sandbox ports; for large files, prefer range reads. "
+            "Foreground command_run caps captured stdout/stderr to max_output_bytes "
+            "(64 KiB by default) and supports timeout_seconds; for large command "
+            "outputs, redirect to a file or use background=True. "
             "For command_run with background=True, poll command_get_status and read "
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time."
