@@ -33,6 +33,8 @@ def _get_kwargs(
     x_request_id: str | Unset = UNSET,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
+    if not isinstance(x_request_id, Unset):
+        headers["X-Request-Id"] = x_request_id
 
     _kwargs: dict[str, Any] = {
         "method": "post",
@@ -42,9 +44,6 @@ def _get_kwargs(
     _kwargs["json"] = body.to_dict()
 
     headers["Content-Type"] = "application/json"
-
-    if not isinstance(x_request_id, Unset):
-        headers["X-Request-Id"] = x_request_id
 
     _kwargs["headers"] = headers
     return _kwargs
@@ -115,9 +114,7 @@ def sync_detailed(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset): Optional end-to-end request id (at most 128 characters
-            from [A-Za-z0-9._-]). Exported as SANDBOX_REQUEST_ID for the command and its
-            descendants; ids that are oversized or use other characters are dropped.
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -163,9 +160,7 @@ def sync(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset): Optional end-to-end request id (at most 128 characters
-            from [A-Za-z0-9._-]). Exported as SANDBOX_REQUEST_ID for the command and its
-            descendants; ids that are oversized or use other characters are dropped.
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -206,9 +201,7 @@ async def asyncio_detailed(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset): Optional end-to-end request id (at most 128 characters
-            from [A-Za-z0-9._-]). Exported as SANDBOX_REQUEST_ID for the command and its
-            descendants; ids that are oversized or use other characters are dropped.
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -252,9 +245,7 @@ async def asyncio(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset): Optional end-to-end request id (at most 128 characters
-            from [A-Za-z0-9._-]). Exported as SANDBOX_REQUEST_ID for the command and its
-            descendants; ids that are oversized or use other characters are dropped.
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

@@ -20,6 +20,7 @@ is unset. A regeneration that drops the parameter fails these tests loudly."""
 from __future__ import annotations
 
 import asyncio
+
 import httpx
 
 from opensandbox.api.execd.api.command import run_command
