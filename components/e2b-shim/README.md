@@ -72,7 +72,7 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
 | `domain` | No | empty | Bare host name. Disallows `/`, `?`, `#`, `@`, `:`, whitespace, and control characters. |
 | `hmac_key_version` | Yes | — | HMAC key configuration label, persisted as a native sandbox metadata label value. Must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; no whitespace, control characters, or `@`). |
 | `timeout_default_seconds` | No | `300` | Integer. Omitted-timeout default for create and connect policy evaluation. |
-| `timeout_min_seconds` | No | `60` | Integer, at least `1`. |
+| `timeout_min_seconds` | No | `60` | Integer, at least `60`, the OSEP-0027 initial-profile create minimum. The native create API also requires at least 60 seconds. |
 | `timeout_max_seconds` | Yes | — | Integer. Copy it explicitly from the native deployment; the scaffold does not verify it against the native server. |
 | `templates` | No | `[]` | See below. An empty list means no template is available. |
 | `adapter_api_key`, `native_api_key`, `hmac_key` | Yes | — | Secret reference: exactly one of `{"env": "NAME"}` or `{"file": "/path"}`. |

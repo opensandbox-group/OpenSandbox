@@ -184,8 +184,8 @@ func (c *Config) validateTimeouts() error {
 	if c.TimeoutMaxSeconds == 0 {
 		errs = append(errs, errors.New("timeout_max_seconds: must be set explicitly to a positive integer"))
 	}
-	if c.TimeoutMinSeconds < 1 {
-		errs = append(errs, errors.New("timeout_min_seconds: must be at least 1"))
+	if c.TimeoutMinSeconds < TimeoutFloorSeconds {
+		errs = append(errs, fmt.Errorf("timeout_min_seconds: must be at least %d", TimeoutFloorSeconds))
 	}
 	if c.TimeoutDefaultSeconds < c.TimeoutMinSeconds {
 		errs = append(errs, errors.New("timeout_default_seconds: must not be below timeout_min_seconds"))

@@ -169,7 +169,7 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 		"E2B_SHIM_DOMAIN":                  "sbx2.example.internal",
 		"E2B_SHIM_HMAC_KEY_VERSION":        "v2",
 		"E2B_SHIM_TIMEOUT_DEFAULT_SECONDS": "120",
-		"E2B_SHIM_TIMEOUT_MIN_SECONDS":     "30",
+		"E2B_SHIM_TIMEOUT_MIN_SECONDS":     "90",
 		"E2B_SHIM_TIMEOUT_MAX_SECONDS":     "600",
 		"E2B_SHIM_TEMPLATES":               `[{"template_id":"t2","native_template_id":"tpl2","revision":"tpl2.r1","expected_envd_version":"0.8.0"}]`,
 	})
@@ -181,7 +181,7 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 	if cfg.NativeAPIURL != "http://native2.example.internal" {
 		t.Errorf("native_api_url = %q", cfg.NativeAPIURL)
 	}
-	if cfg.TimeoutDefaultSeconds != 120 || cfg.TimeoutMinSeconds != 30 || cfg.TimeoutMaxSeconds != 600 {
+	if cfg.TimeoutDefaultSeconds != 120 || cfg.TimeoutMinSeconds != 90 || cfg.TimeoutMaxSeconds != 600 {
 		t.Errorf("timeout overrides = %d, %d, %d", cfg.TimeoutDefaultSeconds, cfg.TimeoutMinSeconds, cfg.TimeoutMaxSeconds)
 	}
 	if len(cfg.Templates) != 1 || cfg.Templates[0].TemplateID != "t2" {
@@ -374,7 +374,8 @@ func TestLoadFailures(t *testing.T) {
 		{name: "timeout min above max", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "7200"}), wantErr: "timeout_min_seconds: must not exceed timeout_max_seconds"},
 		{name: "timeout default above max", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_DEFAULT_SECONDS": "7200"}), wantErr: "timeout_default_seconds: must not exceed timeout_max_seconds"},
 		{name: "timeout default below min", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_DEFAULT_SECONDS": "30"}), wantErr: "timeout_default_seconds: must not be below timeout_min_seconds"},
-		{name: "timeout min below one", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "0"}), wantErr: "timeout_min_seconds: must be at least 1"},
+		{name: "timeout min zero", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "0"}), wantErr: "timeout_min_seconds: must be at least 60"},
+		{name: "timeout min below floor", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "59"}), wantErr: "timeout_min_seconds: must be at least 60"},
 		{name: "duplicate selector", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"a","native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate template selector"},
 		{name: "duplicate alias", file: `{"templates":[{"template_id":"a","aliases":["x"],"native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"b","aliases":["x"],"native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate template selector"},
 		{name: "duplicate revision", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"b","native_template_id":"t2","revision":"r1","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate revision"},

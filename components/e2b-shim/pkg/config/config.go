@@ -42,6 +42,9 @@ const (
 	DefaultCompatPrefix          = "/compat/e2b"
 	DefaultTimeoutDefaultSeconds = 300
 	DefaultTimeoutMinSeconds     = 60
+	// TimeoutFloorSeconds is the lowest accepted timeout_min_seconds. It is the
+	// OSEP-0027 initial-profile create minimum and matches the native create API.
+	TimeoutFloorSeconds = 60
 )
 
 // Config is the validated, resolved configuration. Secret fields are exported
