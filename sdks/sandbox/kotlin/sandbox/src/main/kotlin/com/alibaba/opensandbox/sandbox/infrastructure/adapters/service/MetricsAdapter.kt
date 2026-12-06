@@ -51,23 +51,59 @@ internal class MetricsAdapter(
 ) : Metrics {
     companion object {
         private const val WATCH_METRICS_PATH = "/metrics/watch"
+        private const val API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
     }
 
     private val logger = LoggerFactory.getLogger(MetricsAdapter::class.java)
     private val execdBaseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val requestHeaders = buildExecdRequestHeaders()
+    private val sseClient =
+        httpClientProvider.sseClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                if (request.header(API_KEY_HEADER) == null) {
+                    return@addNetworkInterceptor chain.proceed(request)
+                }
+                val origin = chain.call().request().url
+                val sameOrigin =
+                    origin.scheme == request.url.scheme &&
+                        origin.host == request.url.host &&
+                        origin.port == request.url.port
+                if (sameOrigin) {
+                    chain.proceed(request)
+                } else {
+                    chain.proceed(request.newBuilder().removeHeader(API_KEY_HEADER).build())
+                }
+            }
+            .build()
     private val api =
         MetricApi(
             execdBaseUrl,
             httpClientProvider.httpClient.newBuilder()
                 .addInterceptor { chain ->
                     val requestBuilder = chain.request().newBuilder()
-                    execdEndpoint.headers.forEach { (key, value) ->
+                    requestHeaders.forEach { (key, value) ->
                         requestBuilder.header(key, value)
                     }
                     chain.proceed(requestBuilder.build())
                 }
                 .build(),
         )
+
+    private fun buildExecdRequestHeaders(): Map<String, String> {
+        val headers = LinkedHashMap<String, String>(execdEndpoint.headers)
+        @Suppress("DEPRECATION")
+        if (httpClientProvider.config.useServerProxy) {
+            val apiKey = httpClientProvider.config.getApiKey()
+            val hasExplicitApiKey =
+                headers.keys.any { it.equals(API_KEY_HEADER, ignoreCase = true) } ||
+                    httpClientProvider.config.headers.keys.any { it.equals(API_KEY_HEADER, ignoreCase = true) }
+            if (apiKey.isNotBlank() && !hasExplicitApiKey) {
+                headers[API_KEY_HEADER] = apiKey
+            }
+        }
+        return headers
+    }
 
     override fun getMetrics(sandboxId: String): SandboxMetrics {
         logger.debug("Retrieving sandbox metrics for {}", sandboxId)
@@ -84,10 +120,10 @@ internal class MetricsAdapter(
             Request.Builder()
                 .url("$execdBaseUrl$WATCH_METRICS_PATH")
                 .get()
-                .headers(execdEndpoint.headers.toHeaders())
+                .headers(requestHeaders.toHeaders())
                 .build()
 
-        val call = httpClientProvider.sseClient.newCall(httpRequest)
+        val call = sseClient.newCall(httpRequest)
         val response =
             try {
                 call.execute()

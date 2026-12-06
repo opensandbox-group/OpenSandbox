@@ -13,12 +13,18 @@
 // limitations under the License.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   ConnectionConfig,
+  Sandbox,
   SandboxApiException,
   createDefaultAdapterFactory,
 } from "../dist/index.js";
@@ -326,4 +332,95 @@ test("MetricsAdapter.watchMetrics preserves multiline SSE across CRLF and split 
       timestamp: 7777,
     },
   ]);
+});
+
+test("Custom ExecdMetrics implementing only getMetrics remains source- and runtime-compatible", async () => {
+  const pkgRoot = fileURLToPath(new URL("..", import.meta.url));
+  const require = createRequire(import.meta.url);
+  const tscBin = require.resolve("typescript/bin/tsc");
+  const tmpDir = mkdtempSync(join(pkgRoot, ".tmp-metrics-typecheck-"));
+  try {
+    const sampleTs = join(tmpDir, "legacyMetricsAdapter.ts");
+    writeFileSync(
+      sampleTs,
+      [
+        'import type { AdapterFactory, ExecdMetrics, Sandbox } from "../dist/index.js";',
+        "",
+        "const legacyMetrics: ExecdMetrics = {",
+        "  async getMetrics() {",
+        "    return { cpuCount: 2, cpuUsedPercentage: 10, memoryTotalMiB: 512, memoryUsedMiB: 64, timestamp: 1 };",
+        "  },",
+        "};",
+        "",
+        "export async function consume(sandbox: Sandbox, _factory?: AdapterFactory): Promise<number> {",
+        "  for await (const m of sandbox.watchMetrics()) {",
+        "    return m.timestamp;",
+        "  }",
+        "  return (await legacyMetrics.getMetrics()).timestamp;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    execFileSync(
+      process.execPath,
+      [
+        tscBin,
+        "--noEmit",
+        "--strict",
+        "--module",
+        "NodeNext",
+        "--moduleResolution",
+        "NodeNext",
+        "--target",
+        "ES2022",
+        sampleTs,
+      ],
+      { cwd: pkgRoot, stdio: "pipe" },
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const sandbox = await Sandbox.connect({
+    id: "sbx-legacy",
+    skipHealthCheck: true,
+    connectionConfig: new ConnectionConfig({
+      domain: "127.0.0.1:8080",
+      wakeRetryEnabled: false,
+    }),
+    adapterFactory: {
+      createLifecycleStack: () => ({
+        sandboxes: {
+          getSandboxEndpoint: async () => ({ endpoint: "127.0.0.1:44772", headers: {} }),
+        },
+      }),
+      createExecdStack: () => ({
+        commands: {},
+        files: {},
+        health: { ping: async () => true },
+        metrics: {
+          getMetrics: async () => ({
+            cpuCount: 2,
+            cpuUsedPercentage: 10,
+            memoryTotalMiB: 512,
+            memoryUsedMiB: 64,
+            timestamp: 99,
+          }),
+        },
+      }),
+      createEgressStack: () => ({ egress: {} }),
+    },
+  });
+
+  try {
+    const pointInTime = await sandbox.getMetrics();
+    assert.equal(pointInTime.timestamp, 99);
+    assert.throws(
+      () => sandbox.watchMetrics(),
+      /The selected metrics adapter does not support streaming metrics/,
+    );
+  } finally {
+    await sandbox.close();
+  }
 });

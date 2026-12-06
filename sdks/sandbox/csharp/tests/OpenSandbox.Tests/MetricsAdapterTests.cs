@@ -180,6 +180,24 @@ public class MetricsAdapterTests
         ex.Which.Message.Should().Be("metrics unavailable");
     }
 
+    [Fact]
+    public async Task LegacyMetricsAdapter_ImplementingOnlyGetMetricsAsync_RemainsSourceCompatible()
+    {
+        IExecdMetrics legacy = new LegacyMetricsAdapter();
+
+        var snapshot = await legacy.GetMetricsAsync();
+        snapshot.CpuCount.Should().Be(2);
+
+        Action act = () => legacy.WatchMetricsAsync();
+        act.Should().Throw<NotSupportedException>();
+    }
+
+    private sealed class LegacyMetricsAdapter : IExecdMetrics
+    {
+        public Task<SandboxMetrics> GetMetricsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new SandboxMetrics { CpuCount = 2, Timestamp = 123L });
+    }
+
     private static MetricsAdapter CreateAdapter(HttpMessageHandler httpHandler)
     {
         const string baseUrl = "http://execd.local";

@@ -26,6 +26,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
@@ -241,5 +242,60 @@ class MetricsAdapterTest {
             assertEquals(statusCode, ex.statusCode)
             assertTrue(ex.message!!.contains("metrics unavailable"))
         }
+    }
+
+    @Test
+    fun `watchMetrics forwards OPEN-SANDBOX-API-KEY in server proxy mode and omits it in direct mode`() {
+        val hostPort = "${mockWebServer.hostName}:${mockWebServer.port}"
+        val endpoint = SandboxEndpoint(hostPort, mapOf("X-EXECD-ACCESS-TOKEN" to "tok-proxy"))
+
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("{\"cpu_count\":2,\"cpu_used_pct\":5,\"mem_total_mib\":512,\"mem_used_mib\":64,\"timestamp\":1}\n"),
+        )
+        @Suppress("DEPRECATION")
+        val proxyConfig =
+            ConnectionConfig.builder()
+                .domain(hostPort)
+                .protocol("http")
+                .apiKey("proxy-api-key")
+                .useServerProxy(true)
+                .build()
+
+        HttpClientProvider(proxyConfig).use { proxyProvider ->
+            val proxyAdapter = MetricsAdapter(proxyProvider, endpoint)
+            proxyAdapter.watchMetrics("sbx-proxy").use { stream ->
+                assertEquals(1, stream.toList().size)
+            }
+        }
+        val proxyRequest = mockWebServer.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals(listOf("proxy-api-key"), proxyRequest.headers.values("OPEN-SANDBOX-API-KEY"))
+        assertEquals("tok-proxy", proxyRequest.getHeader("X-EXECD-ACCESS-TOKEN"))
+
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("{\"cpu_count\":2,\"cpu_used_pct\":5,\"mem_total_mib\":512,\"mem_used_mib\":64,\"timestamp\":2}\n"),
+        )
+        @Suppress("DEPRECATION")
+        val directConfig =
+            ConnectionConfig.builder()
+                .domain(hostPort)
+                .protocol("http")
+                .apiKey("direct-secret-key")
+                .useServerProxy(false)
+                .build()
+
+        HttpClientProvider(directConfig).use { directProvider ->
+            val directAdapter = MetricsAdapter(directProvider, endpoint)
+            directAdapter.watchMetrics("sbx-direct").use { stream ->
+                assertEquals(1, stream.toList().size)
+            }
+        }
+        val directRequest = mockWebServer.takeRequest(5, TimeUnit.SECONDS)!!
+        assertNull(directRequest.getHeader("OPEN-SANDBOX-API-KEY"))
     }
 }

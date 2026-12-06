@@ -28,7 +28,7 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the execd metrics service.
 /// </summary>
-internal sealed class MetricsAdapter : IExecdMetrics
+internal sealed class MetricsAdapter : IExecdStreamingMetrics
 {
     private static readonly JsonSerializerOptions StreamJsonOptions = new()
     {

@@ -17,7 +17,10 @@ import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as ExecdPaths } from "../api/execd.js";
 import type { SandboxMetrics } from "../models/execd.js";
-import type { ExecdMetrics, WatchMetricsOptions } from "../services/execdMetrics.js";
+import type {
+  ExecdStreamingMetrics,
+  WatchMetricsOptions,
+} from "../services/execdMetrics.js";
 
 type ApiMetricsOk =
   ExecdPaths["/metrics"]["get"]["responses"][200]["content"]["application/json"];
@@ -108,7 +111,7 @@ export interface MetricsAdapterOptions {
   headers?: Record<string, string>;
 }
 
-export class MetricsAdapter implements ExecdMetrics {
+export class MetricsAdapter implements ExecdStreamingMetrics {
   private readonly fetch: typeof fetch;
 
   constructor(

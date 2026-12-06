@@ -1060,6 +1060,9 @@ export class Sandbox {
   }
 
   watchMetrics(opts?: WatchMetricsOptions): AsyncIterable<SandboxMetrics> {
+    if (typeof this.metrics.watchMetrics !== "function") {
+      throw new Error("The selected metrics adapter does not support streaming metrics");
+    }
     return this.metrics.watchMetrics(opts);
   }
 

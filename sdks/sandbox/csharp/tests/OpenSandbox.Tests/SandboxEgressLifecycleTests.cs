@@ -968,8 +968,5 @@ public class SandboxEgressLifecycleTests
     {
         public Task<SandboxMetrics> GetMetricsAsync(CancellationToken cancellationToken = default) =>
             throw new NotImplementedException();
-
-        public IAsyncEnumerable<SandboxMetrics> WatchMetricsAsync(CancellationToken cancellationToken = default) =>
-            throw new NotImplementedException();
     }
 }
