@@ -148,6 +148,33 @@ func TestValidateMarkerIdentityMatchesObjectFamily(t *testing.T) {
 	if err := validateMarkerIdentity(value, "ns/sb/uid/sandbox.finalized.1.json", "target", "ns/sb/uid", container, 1); err == nil {
 		t.Fatal("short object family unexpectedly matched")
 	}
+
+	vmFamily := "logs/prod/_streams/vm-console/ns/sb/vm-uid-1"
+	vmStreamRef := api.SourceNameVMConsole + "/vm-uid-1"
+	vmResource := api.Resource{SandboxID: "sb", ClusterName: "prod", Namespace: "ns", NodeName: "node"}
+	vmReq := api.FinalizeRequest{
+		FinalizeID:        identity.FinalizeID(vmStreamRef, 1, "target"),
+		TargetID:          "target",
+		StreamRef:         api.StreamRef{ID: vmStreamRef, Kind: api.RecordKindVMConsole},
+		Revision:          1,
+		CoverageStartedAt: time.Date(2026, 7, 23, 9, 58, 0, 0, time.UTC),
+		Resource:          vmResource,
+		FinalizedAt:       time.Date(2026, 7, 23, 10, 0, 0, 0, time.UTC),
+	}
+	vmMarker := marker.New(vmReq, nil)
+	vmKey := objectlayout.MarkerKey(vmFamily, "console", 1)
+	if err := validateMarkerIdentity(vmMarker, vmKey, "target", vmFamily, "console", 1); err != nil {
+		t.Fatalf("valid VM console marker rejected: %v", err)
+	}
+	if err := validateMarkerIdentity(vmMarker, objectlayout.MarkerKey(vmFamily, "other", 1), "target", vmFamily, "other", 1); err == nil {
+		t.Fatal("VM console marker with non-console stem unexpectedly matched")
+	}
+
+	knownObj := state.ClosedObject{Key: objectlayout.DataKey(familyPrefix, container, 0), Generation: 0, Size: 10, CRC64: "1"}
+	knownMap := map[string]struct{}{knownObj.Key: {}}
+	if _, err := reconcileListedDataKeys([]state.ClosedObject{knownObj}, knownMap, nil); err == nil || !strings.Contains(err.Error(), "missing from object family listing") {
+		t.Fatalf("expected missing finalized object error, got %v", err)
+	}
 }
 
 func TestValidateCumulativeMarkers(t *testing.T) {
@@ -344,5 +371,32 @@ func testCleanupPlan(phase string) manifest {
 		DataKeys:     []string{objectlayout.DataKey(familyPrefix, container, 0)},
 		MarkerDigest: strings.Repeat("0", 64),
 		Phase:        phase,
+	}
+}
+
+func BenchmarkReconcileListedDataKeys_G2000(b *testing.B) {
+	const generations = 2000
+	familyPrefix := "logs/prod/default/sandbox-bench/pod-uid-0123456789abcdef"
+	container := "sandbox"
+	knownObjects := make([]state.ClosedObject, generations)
+	knownData := make(map[string]struct{}, generations)
+	baseKeys := make([]string, generations+1)
+	for g := uint64(0); g < generations; g++ {
+		key := objectlayout.DataKey(familyPrefix, container, g)
+		knownObjects[g] = state.ClosedObject{Key: key, Generation: g, Size: 1024, CRC64: "1"}
+		knownData[key] = struct{}{}
+		baseKeys[g] = key
+	}
+	baseKeys[generations] = objectlayout.DataKey(familyPrefix, container, generations)
+	sort.Strings(baseKeys)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dataKeys := append([]string(nil), baseKeys...)
+		unmarked, err := reconcileListedDataKeys(knownObjects, knownData, dataKeys)
+		if err != nil || len(unmarked) != 1 {
+			b.Fatalf("unmarked=%v err=%v", unmarked, err)
+		}
 	}
 }
