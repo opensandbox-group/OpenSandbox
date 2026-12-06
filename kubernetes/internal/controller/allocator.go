@@ -47,10 +47,66 @@ type allocationStore interface {
 	Recover(ctx context.Context, c client.Client) error
 }
 
-// poolEntry represents a single pool's allocation data with its own lock for fine-grained concurrency control
+// poolEntry represents a single pool's allocation data with its own lock for fine-grained concurrency control.
+// data (podName -> sandboxName) and sandboxPods (sandboxName -> set of podNames) form a strict 1-to-1 bijection
+// with no empty sandbox sets.
 type poolEntry struct {
-	mu   sync.RWMutex
-	data map[string]string // podName -> sandboxName
+	mu          sync.RWMutex
+	data        map[string]string              // podName -> sandboxName
+	sandboxPods map[string]map[string]struct{} // sandboxName -> set of podNames
+}
+
+func newPoolEntry() *poolEntry {
+	return &poolEntry{
+		data:        make(map[string]string),
+		sandboxPods: make(map[string]map[string]struct{}),
+	}
+}
+
+func (entry *poolEntry) assignPodLocked(podName, sandboxName string) {
+	if oldSandbox, existed := entry.data[podName]; existed {
+		if oldSandbox == sandboxName {
+			return
+		}
+		if oldSet, ok := entry.sandboxPods[oldSandbox]; ok {
+			delete(oldSet, podName)
+			if len(oldSet) == 0 {
+				delete(entry.sandboxPods, oldSandbox)
+			}
+		}
+	}
+	entry.data[podName] = sandboxName
+	podSet, ok := entry.sandboxPods[sandboxName]
+	if !ok {
+		podSet = make(map[string]struct{})
+		entry.sandboxPods[sandboxName] = podSet
+	}
+	podSet[podName] = struct{}{}
+}
+
+func (entry *poolEntry) unassignPodLocked(podName string) {
+	oldSandbox, existed := entry.data[podName]
+	if !existed {
+		return
+	}
+	delete(entry.data, podName)
+	if oldSet, ok := entry.sandboxPods[oldSandbox]; ok {
+		delete(oldSet, podName)
+		if len(oldSet) == 0 {
+			delete(entry.sandboxPods, oldSandbox)
+		}
+	}
+}
+
+func (entry *poolEntry) clearSandboxLocked(sandboxName string) {
+	oldSet, ok := entry.sandboxPods[sandboxName]
+	if !ok {
+		return
+	}
+	for podName := range oldSet {
+		delete(entry.data, podName)
+	}
+	delete(entry.sandboxPods, sandboxName)
 }
 
 // inMemoryAllocationStore depends on annoAllocationSyncer to get allocation info from BatchSandbox.
@@ -91,18 +147,6 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 			log.Error(err, "Failed to unmarshal sandbox allocation during recovery", "sandbox", sbx.Name)
 			return err
 		}
-		key := store.poolKey(sbx.Namespace, poolRef)
-		entry, exists := newPools[key]
-		if !exists {
-			entry = &poolEntry{
-				data: make(map[string]string),
-			}
-			newPools[key] = entry
-		}
-
-		for _, podName := range allocation.Pods {
-			entry.data[podName] = sbx.Name
-		}
 		// Filter pods that have already been released (alloc-released records completed recycle).
 		// alloc-release (in-progress) pods must NOT be filtered: the recycle handler is still
 		// processing them and they are still "in use" from the pool's perspective.
@@ -111,10 +155,23 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 			log.Error(err, "Failed to unmarshal sandbox released during recovery", "sandbox", sbx.Name)
 			return err
 		}
-		for _, podName := range allocReleased.Pods {
-			if entry.data[podName] == sbx.Name {
-				delete(entry.data, podName)
+
+		key := store.poolKey(sbx.Namespace, poolRef)
+		entry, exists := newPools[key]
+		if !exists {
+			entry = newPoolEntry()
+			newPools[key] = entry
+		}
+
+		var releasedSet sets.Set[string]
+		if len(allocReleased.Pods) > 0 {
+			releasedSet = sets.New(allocReleased.Pods...)
+		}
+		for _, podName := range allocation.Pods {
+			if len(allocReleased.Pods) > 0 && releasedSet.Has(podName) {
+				continue
 			}
+			entry.assignPodLocked(podName, sbx.Name)
 		}
 
 		log.Info("Recovered sandbox allocation", "pool", poolRef, "sandbox", sbx.Name, "pods", len(allocation.Pods))
@@ -142,22 +199,47 @@ func (store *inMemoryAllocationStore) GetAllocation(ctx context.Context, pool *s
 	entry, exists := store.pools[store.poolKey(pool.Namespace, pool.Name)]
 	store.poolsMu.RUnlock()
 
-	alloc := &poolAllocation{
-		PodAllocation: make(map[string]string),
-	}
-
 	if !exists {
-		return alloc, nil
+		return &poolAllocation{
+			PodAllocation: make(map[string]string),
+		}, nil
 	}
 
 	entry.mu.RLock()
 	defer entry.mu.RUnlock()
 
+	alloc := &poolAllocation{
+		PodAllocation: make(map[string]string, len(entry.data)),
+	}
 	for podName, sandboxName := range entry.data {
 		alloc.PodAllocation[podName] = sandboxName
 	}
 
 	return alloc, nil
+}
+
+// GetSandboxPods returns all pods currently allocated to sandboxName in the given pool in O(|pods|) time.
+func (store *inMemoryAllocationStore) GetSandboxPods(ns string, poolName string, sandboxName string) []string {
+	store.poolsMu.RLock()
+	entry, exists := store.pools[store.poolKey(ns, poolName)]
+	store.poolsMu.RUnlock()
+
+	if !exists {
+		return nil
+	}
+
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+
+	podSet, ok := entry.sandboxPods[sandboxName]
+	if !ok {
+		return nil
+	}
+	pods := make([]string, 0, len(podSet))
+	for podName := range podSet {
+		pods = append(pods, podName)
+	}
+	return pods
 }
 
 func (store *inMemoryAllocationStore) SetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool, alloc *poolAllocation) error {
@@ -166,22 +248,38 @@ func (store *inMemoryAllocationStore) SetAllocation(ctx context.Context, pool *s
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	entry.data = make(map[string]string)
-	for podName, sandboxName := range alloc.PodAllocation {
-		entry.data[podName] = sandboxName
+	var podCount int
+	if alloc != nil {
+		podCount = len(alloc.PodAllocation)
+	}
+	entry.data = make(map[string]string, podCount)
+	entry.sandboxPods = make(map[string]map[string]struct{})
+	if alloc != nil {
+		for podName, sandboxName := range alloc.PodAllocation {
+			entry.assignPodLocked(podName, sandboxName)
+		}
 	}
 
 	return nil
 }
 
 func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns string, poolName string, pods []string) {
-	entry := store.getOrCreatePool(ns, poolName)
+	if len(pods) == 0 {
+		return
+	}
+	store.poolsMu.RLock()
+	entry, exists := store.pools[store.poolKey(ns, poolName)]
+	store.poolsMu.RUnlock()
+
+	if !exists {
+		return
+	}
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	for _, podName := range pods {
-		delete(entry.data, podName)
+		entry.unassignPodLocked(podName)
 	}
 }
 
@@ -191,14 +289,24 @@ func (store *inMemoryAllocationStore) UpdateAllocation(ctx context.Context, ns s
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	for podName, sbxName := range entry.data {
-		if sbxName == sandboxName {
-			delete(entry.data, podName)
+	if len(pods) == 0 {
+		entry.clearSandboxLocked(sandboxName)
+		return
+	}
+
+	if podSet, ok := entry.sandboxPods[sandboxName]; ok {
+		if len(podSet) > 2*len(pods) && len(podSet) > 8 {
+			entry.clearSandboxLocked(sandboxName)
+		} else {
+			for podName := range podSet {
+				delete(entry.data, podName)
+				delete(podSet, podName)
+			}
 		}
 	}
 
 	for _, podName := range pods {
-		entry.data[podName] = sandboxName
+		entry.assignPodLocked(podName, sandboxName)
 	}
 }
 
@@ -216,11 +324,7 @@ func (store *inMemoryAllocationStore) ReleaseSandboxAllocation(ctx context.Conte
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	for podName, sbxName := range entry.data {
-		if sbxName == sandboxName {
-			delete(entry.data, podName)
-		}
-	}
+	entry.clearSandboxLocked(sandboxName)
 }
 
 // getOrCreatePool returns the pool entry for the given pool name, creating it if necessary.
@@ -242,9 +346,7 @@ func (store *inMemoryAllocationStore) getOrCreatePool(ns string, poolName string
 		return entry
 	}
 
-	entry = &poolEntry{
-		data: make(map[string]string),
-	}
+	entry = newPoolEntry()
 	store.pools[store.poolKey(ns, poolName)] = entry
 	return entry
 }
