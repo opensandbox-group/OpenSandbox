@@ -48,6 +48,14 @@ type MeshCompatConfig struct {
 	MitmPort     int
 	MitmUID      uint32
 	MitmDports   string // validated iptables --dports list (e.g. "80,443")
+	// BlockDoT relocates the nft renderer's DoT drops (nftables.Options
+	// BlockDoT, tcp/udp dport 853) into this chain. Under mesh compat the
+	// mesh's -100 outbound REDIRECT rewrites captured workload TCP to
+	// 127.0.0.1:<mesh outbound port> before the filter chain evaluates, so
+	// the stock dport-853 drops can never match an original destination —
+	// and 853 is not a MITM-intercepted dport, so no mitm addon covers it.
+	// This -101 chain is the only point that still sees the original port.
+	BlockDoT bool
 }
 
 // meshCompatNftScript renders the whole table idempotently (delete first; a
@@ -98,6 +106,15 @@ func meshCompatNftScript(cfg MeshCompatConfig) string {
 	// policy API, exported services) are not re-captured into mitmproxy.
 	fmt.Fprintf(&b, "add rule inet %s output ip daddr 127.0.0.0/8 return\n", meshCompatNftTable)
 	fmt.Fprintf(&b, "add rule inet %s output ip6 daddr ::1 return\n", meshCompatNftTable)
+	// DoT blocking must be enforced HERE, before the mesh's -100 REDIRECT
+	// hides the original dport from the filter-chain drops (see the
+	// MeshCompatConfig.BlockDoT comment). After the loopback returns —
+	// mirroring the stock filter chain, whose oifname "lo" accept precedes
+	// its 853 drops — and before the 80/443 redirect below.
+	if cfg.BlockDoT {
+		fmt.Fprintf(&b, "add rule inet %s output tcp dport 853 drop\n", meshCompatNftTable)
+		fmt.Fprintf(&b, "add rule inet %s output udp dport 853 drop\n", meshCompatNftTable)
+	}
 	if cfg.MitmPort > 0 {
 		// The UID exemptions live on the redirect rule itself, exactly like the
 		// stock transparent rule's `! --uid-owner` / skuid handling: only the
@@ -118,7 +135,7 @@ func setupMeshCompatNft(ctx context.Context, r redirectRunner, cfg MeshCompatCon
 	if err != nil {
 		return fmt.Errorf("nft mesh-compat redirect failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
 	}
-	log.Infof("nft mesh-compat redirect installed: nat output priority -101 (dns -> :%d, mitm port %d, http redirect skips uids %d/%d)", cfg.DNSPort, cfg.MitmPort, cfg.MitmUID, cfg.MeshProxyUID)
+	log.Infof("nft mesh-compat redirect installed: nat output priority -101 (dns -> :%d, mitm port %d, http redirect skips uids %d/%d, dot block %v)", cfg.DNSPort, cfg.MitmPort, cfg.MitmUID, cfg.MeshProxyUID, cfg.BlockDoT)
 	return nil
 }
 

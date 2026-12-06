@@ -251,7 +251,13 @@ func main() {
 	// mitm<->Envoy loop.
 	var meshCfg *iptables.MeshCompatConfig
 	if meshCompat {
-		meshCfg = &iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID}
+		// BlockDoT mirrors the nft renderer's flag (parseNftOptions renders
+		// the dport-853 drops unconditionally whenever nft mode is on): the
+		// mesh's -100 REDIRECT rewrites captured TCP before the filter chain
+		// sees it, so the -101 chain is the only point that can still drop
+		// DoT by its original dport. dns-only mode has no nft chain and
+		// therefore no DoT blocking to relocate.
+		meshCfg = &iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID, BlockDoT: nftMgr != nil}
 		log.Infof("mesh compat: skipping stock DNS redirect install; DNS :53 is redirected by the -101 mesh chain only")
 	} else {
 		if err := iptables.SetupRedirect(15353, exemptDst); err != nil {

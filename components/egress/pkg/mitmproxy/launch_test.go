@@ -407,22 +407,32 @@ func TestForwardMitmdumpOutputRoutesInfoAndWarnLevels(t *testing.T) {
 	}
 }
 
-func TestPolicyVerdictMessageRecognizesAddonLines(t *testing.T) {
-	msg, ok := policyVerdictMessage("[12:34:56.789] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)")
+func TestAddonLogMessageRecognizesAddonLines(t *testing.T) {
+	msg, ok := addonLogMessage("[12:34:56.789] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)")
 	require.True(t, ok)
 	require.Equal(t, "mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)", msg)
 
-	msg, ok = policyVerdictMessage("mesh-compat policy verdict: verdict request to the policy API failed; refusing dials (fail closed): connection refused")
+	msg, ok = addonLogMessage("mesh-compat policy verdict: verdict request to the policy API failed; refusing dials (fail closed): connection refused")
 	require.True(t, ok)
 	require.Contains(t, msg, "fail closed")
 
-	_, ok = policyVerdictMessage("[12:34:56.789] 10.0.0.2:50322: GET https://example.com/")
+	// The DoH-443 blocking addon (mitmscripts/doh_block.py) refused-dial lines
+	// are recognized too.
+	msg, ok = addonLogMessage("[12:34:56.789] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443")
+	require.True(t, ok)
+	require.Equal(t, "mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443", msg)
+
+	_, ok = addonLogMessage("[12:34:56.789] 10.0.0.2:50322: GET https://example.com/")
 	require.False(t, ok)
-	_, ok = policyVerdictMessage("172.17.0.1:50210: GET https://example.com/mesh-compat policy verdict: x")
+	_, ok = addonLogMessage("172.17.0.1:50210: GET https://example.com/mesh-compat policy verdict: x")
+	require.False(t, ok)
+	// The addon's startup info line carries a different prefix and stays
+	// filtered: only enforcement output is relayed.
+	_, ok = addonLogMessage("[12:34:56.789] mesh-compat DoH-443 strict blocking enabled: every mitm upstream dial to tcp/443 is refused (no blocklist provided)")
 	require.False(t, ok)
 }
 
-func TestForwardMitmdumpOutputForwardsPolicyVerdictLinesAtWarn(t *testing.T) {
+func TestForwardMitmdumpOutputForwardsAddonLinesAtWarn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "egress.log")
 	previous := log.Logger
 	log.Logger = slogger.MustNew(slogger.Config{Level: "warn", OutputPaths: []string{path}})
@@ -430,20 +440,27 @@ func TestForwardMitmdumpOutputForwardsPolicyVerdictLinesAtWarn(t *testing.T) {
 
 	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
 		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n" +
-			"[12:34:56.002] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))\n",
+			"[12:34:56.002] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))\n" +
+			"[12:34:56.003] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443\n",
 	)))
 	require.NoError(t, log.Logger.Sync())
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	require.Len(t, lines, 1, "flow logs stay filtered; the addon denial must be the only forwarded line")
-	var entry struct {
-		Level string `json:"level"`
-		Msg   string `json:"msg"`
+	require.Len(t, lines, 2, "flow logs stay filtered; the addon denials must be the only forwarded lines")
+	wantMsgs := []string{
+		"[mitmproxy] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))",
+		"[mitmproxy] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443",
 	}
-	require.NoError(t, json.Unmarshal([]byte(lines[0]), &entry))
-	require.Equal(t, "warn", entry.Level)
-	require.Equal(t, "[mitmproxy] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))", entry.Msg)
+	for i, line := range lines {
+		var entry struct {
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		require.Equal(t, "warn", entry.Level)
+		require.Equal(t, wantMsgs[i], entry.Msg)
+	}
 }
 
 func TestBuildMitmdumpArgsTrustDirAndExtraCABothSet(t *testing.T) {

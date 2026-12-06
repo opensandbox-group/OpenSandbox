@@ -88,6 +88,14 @@ EGRESS_MODE_DNS = "dns"
 EGRESS_MODE_DNS_NFT = "dns+nft"
 EGRESS_MODE_FORWARD = "forward"
 
+# UID mitmdump runs as inside the egress image (components/egress/Dockerfile:
+# useradd -r -u 10042 mitmproxy). Under mesh_compat the 80/443 redirect exempts
+# both this UID and mesh_proxy_uid, so the two must never collide: a
+# mesh_proxy_uid of 10042 would make "mitm socket" and "mesh proxy socket"
+# indistinguishable to every interception exemption. Re-exported by
+# services/constants.py for the workload runAsUser validation.
+EGRESS_MITMPROXY_UID = 10042
+
 # ASCII characters Go's net/url leaves unescaped in the host slot
 # (shouldEscape(c, encodeHost)); the egress component parses
 # OPENSANDBOX_EGRESS_UPSTREAM_PROXY with url.Parse, so the server validator
@@ -1340,6 +1348,25 @@ class EgressConfig(BaseModel):
             "gateway every sandbox TCP connection is tunneled to (authorization required)."
         ),
     )
+
+    @field_validator("mesh_proxy_uid")
+    @classmethod
+    def validate_mesh_proxy_uid_not_mitmproxy(cls, uid: int) -> int:
+        # The mesh-compat interception exemptions (the -101 redirect's skuid
+        # conditions, the nft mesh-proxy accept, and the server-side runAsUser
+        # rejection) all rely on the mesh proxy UID and the egress image's
+        # fixed mitmproxy UID being distinct identities; a collision would make
+        # "mitm socket" and "mesh proxy socket" ambiguous everywhere they are
+        # told apart.
+        if uid == EGRESS_MITMPROXY_UID:
+            raise ValueError(
+                f"egress.mesh_proxy_uid must not be {EGRESS_MITMPROXY_UID}: that UID "
+                "is reserved for the egress image's mitmproxy user, and the "
+                "mesh-compat interception exemptions cannot tell the mesh proxy's "
+                "sockets apart from mitmproxy's own; use the mesh sidecar's real "
+                "proxy UID (Istio's convention is 1337)"
+            )
+        return uid
 
     @field_validator("otlp_endpoint")
     @classmethod

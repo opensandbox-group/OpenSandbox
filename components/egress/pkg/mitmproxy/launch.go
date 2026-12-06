@@ -513,10 +513,11 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), " \t\r")
-		if msg, ok := policyVerdictMessage(line); ok {
-			// Mesh-compat policy verdict addon lines (denied dials, refresh
-			// failures, fail-closed states) are operator-relevant: forward at
-			// warn so they reach the egress sink instead of being discarded.
+		if msg, ok := addonLogMessage(line); ok {
+			// Recognized mesh-compat addon lines (policy verdict denials and
+			// refresh failures, DoH-443 refused dials, fail-closed states) are
+			// operator-relevant: forward at warn so they reach the egress sink
+			// instead of being discarded.
 			log.Warnf("[mitmproxy] %s", msg)
 			continue
 		}
@@ -595,6 +596,19 @@ func tlsAdmissionEvent(msg string) (decision, reason string, ok bool) {
 // them apart from mitmproxy's high-volume flow logs.
 const policyVerdictLogPrefix = "mesh-compat policy verdict:"
 
+// dohBlockLogPrefix marks the refused-dial lines the mesh-compat DoH-443
+// blocking addon (mitmscripts/doh_block.py) emits.
+const dohBlockLogPrefix = "mesh-compat DoH-443 block:"
+
+// addonLogPrefixes lists the recognized egress addon log prefixes the output
+// relay forwards at warn. Every entry is operator-relevant enforcement output
+// (denied dials, fail-closed states); anything unlisted stays filtered with
+// mitmproxy's own flow logs.
+var addonLogPrefixes = []string{
+	policyVerdictLogPrefix,
+	dohBlockLogPrefix,
+}
+
 // stripMitmLogTimestamp removes the leading [HH:MM:SS.mmm] timestamp that
 // mitmproxy 11.x terminal logger prepends to ctx.log.* records.
 func stripMitmLogTimestamp(line string) string {
@@ -606,14 +620,16 @@ func stripMitmLogTimestamp(line string) string {
 	return line
 }
 
-// policyVerdictMessage returns the message of a mesh-compat policy verdict
-// addon log line; it reports false for any other line.
-func policyVerdictMessage(line string) (string, bool) {
+// addonLogMessage returns the message of a recognized egress addon log line
+// (addonLogPrefixes); it reports false for any other line.
+func addonLogMessage(line string) (string, bool) {
 	line = stripMitmLogTimestamp(line)
-	if !strings.HasPrefix(line, policyVerdictLogPrefix) {
-		return "", false
+	for _, prefix := range addonLogPrefixes {
+		if strings.HasPrefix(line, prefix) {
+			return line, true
+		}
 	}
-	return line, true
+	return "", false
 }
 
 // credentialProxyMessage returns the message of a credential proxy log line,

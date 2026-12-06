@@ -175,6 +175,54 @@ func TestMeshCompatNftScriptWithoutMitm(t *testing.T) {
 	}
 }
 
+// Under mesh compat the mesh's -100 REDIRECT rewrites workload TCP before the
+// filter chain evaluates, so the stock nft dport-853 drops can never match the
+// original destination and 853 is not a MITM-intercepted dport: the DoT drops
+// must be rendered in this -101 chain, before the 80/443 redirect.
+func TestMeshCompatNftScriptBlockDoT(t *testing.T) {
+	cfg := MeshCompatConfig{
+		DNSPort:      15353,
+		MeshProxyUID: 1337,
+		MitmPort:     18081,
+		MitmUID:      10042,
+		MitmDports:   "80,443",
+		BlockDoT:     true,
+	}
+	s := meshCompatNftScript(cfg)
+	mitmRedir := strings.Index(s, "redirect to :18081")
+	if mitmRedir < 0 {
+		t.Fatalf("expected the mitm redirect:\n%s", s)
+	}
+	// Both drops, matching the stock nft BlockDoT rendering (tcp and udp 853),
+	// and both BEFORE the 80/443 redirect: a dial the redirect captured first
+	// would reach mitmproxy instead of being dropped.
+	for _, drop := range []string{
+		"add rule inet opensandbox_mesh output tcp dport 853 drop",
+		"add rule inet opensandbox_mesh output udp dport 853 drop",
+	} {
+		i := strings.Index(s, drop)
+		if i < 0 {
+			t.Fatalf("script missing DoT drop %q:\n%s", drop, s)
+		}
+		if i > mitmRedir {
+			t.Fatalf("DoT drop %q must precede the 80/443 redirect:\n%s", drop, s)
+		}
+	}
+
+	// Flag off: no 853 rule of any kind.
+	cfg.BlockDoT = false
+	if off := meshCompatNftScript(cfg); strings.Contains(off, "853") {
+		t.Fatalf("script must not render DoT rules with BlockDoT off:\n%s", off)
+	}
+
+	// DoT blocking does not require transparent MITM: with mitm off the mesh
+	// rewrite still hides the original dport from the filter chain.
+	noMitm := meshCompatNftScript(MeshCompatConfig{DNSPort: 15353, MeshProxyUID: 1337, BlockDoT: true})
+	if !strings.Contains(noMitm, "tcp dport 853 drop") || !strings.Contains(noMitm, "udp dport 853 drop") {
+		t.Fatalf("DoT drops must render without transparent mitm:\n%s", noMitm)
+	}
+}
+
 func TestSetupMeshCompatNftRetriesWithoutDeleteWhenTableIsMissing(t *testing.T) {
 	var scripts []string
 	r := redirectRunner{
