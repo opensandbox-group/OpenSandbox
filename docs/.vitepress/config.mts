@@ -31,6 +31,7 @@ const sdkSidebar = [
   {
     text: "SDK Features",
     items: [
+      { text: "Interactive PTY", link: "/guides/interactive-pty" },
       { text: "Client Pool", link: "/guides/client-pool" },
       { text: "Observability", link: "/sdks/observability" },
     ],
@@ -206,6 +207,7 @@ export default withMermaid(defineConfig({
       ],
 
       // Specific guide routes must precede /guides/ for VitePress prefix matching.
+      "/guides/interactive-pty": sdkSidebar,
       "/guides/client-pool": sdkSidebar,
       "/guides/": [
         {

@@ -32,6 +32,7 @@ from opensandbox.adapters.health_adapter import HealthAdapter
 from opensandbox.adapters.isolated_adapter import IsolatedSessionsAdapter
 from opensandbox.adapters.metrics_adapter import MetricsAdapter
 from opensandbox.adapters.network_policy_adapter import NetworkPolicyAdapter
+from opensandbox.adapters.pty_adapter import PtyAdapter
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -42,6 +43,7 @@ from opensandbox.services.filesystem import Filesystem
 from opensandbox.services.health import Health
 from opensandbox.services.isolated import IsolationService
 from opensandbox.services.metrics import Metrics
+from opensandbox.services.pty import PtyService
 from opensandbox.services.sandbox import Sandboxes
 
 
@@ -148,3 +150,7 @@ class AdapterFactory:
             Service for managing isolated bash sessions
         """
         return IsolatedSessionsAdapter(self.connection_config, endpoint)
+
+    def create_pty_service(self, endpoint: SandboxEndpoint) -> PtyService:
+        """Create an interactive PTY service for shell and WebSocket streaming."""
+        return PtyAdapter(self.connection_config, endpoint)

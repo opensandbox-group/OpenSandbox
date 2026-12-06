@@ -96,13 +96,22 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
             transferHeaderTimeout,
             options.ConnectionConfig.WakeRetry);
 
+        var pty = new PtyAdapter(
+            clientWrapper,
+            options.ExecdBaseUrl,
+            headers,
+            options.ConnectionConfig.UserAgent,
+            transferHeaderTimeout,
+            options.LoggerFactory.CreateLogger("OpenSandbox.PtyAdapter"));
+
         return new ExecdStack
         {
             Commands = commands,
             Files = files,
             Health = health,
             Metrics = metrics,
-            Isolation = isolated
+            Isolation = isolated,
+            Pty = pty
         };
     }
 

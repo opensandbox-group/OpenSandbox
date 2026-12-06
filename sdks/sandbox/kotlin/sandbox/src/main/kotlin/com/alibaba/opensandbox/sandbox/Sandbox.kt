@@ -50,6 +50,7 @@ import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.domain.services.IsolationService
 import com.alibaba.opensandbox.sandbox.domain.services.Metrics
 import com.alibaba.opensandbox.sandbox.domain.services.Sandboxes
+import com.alibaba.opensandbox.sandbox.domain.services.UnavailablePtyService
 import com.alibaba.opensandbox.sandbox.infrastructure.factory.AdapterFactory
 import com.alibaba.opensandbox.sandbox.internal.LifecycleMetricsReporter
 import com.alibaba.opensandbox.sandbox.internal.isCausedByInterruption
@@ -95,6 +96,7 @@ class Sandbox internal constructor(
     private val httpClientProvider: HttpClientProvider,
     private val diagnosticsService: Diagnostics,
     val origin: String = SandboxOrigin.UNKNOWN,
+    private val ptyService: com.alibaba.opensandbox.sandbox.domain.services.Pty = UnavailablePtyService,
 ) : AutoCloseable {
     private val logger = LoggerFactory.getLogger(Sandbox::class.java)
 
@@ -120,6 +122,8 @@ class Sandbox internal constructor(
     }
 
     fun commands() = commandService
+
+    fun pty(): com.alibaba.opensandbox.sandbox.domain.services.Pty = ptyService
 
     fun metrics() = metricsService
 
@@ -265,6 +269,7 @@ class Sandbox internal constructor(
                     }
                 val fileSystemService = factory.createFilesystem(execdEndpoint)
                 val commandService = factory.createCommands(execdEndpoint)
+                val ptyService = factory.createPty(execdEndpoint)
                 val metricsService = factory.createMetrics(execdEndpoint)
                 val healthService = factory.createHealth(execdEndpoint)
                 val diagnosticsService = factory.createDiagnostics()
@@ -285,6 +290,7 @@ class Sandbox internal constructor(
                         httpClientProvider = httpClientProvider,
                         diagnosticsService = diagnosticsService,
                         origin = sandboxOrigin,
+                        ptyService = ptyService,
                     )
 
                 if (!skipHealthCheck) {

@@ -27,6 +27,7 @@ from opensandbox.sync.adapters.health_adapter import HealthAdapterSync
 from opensandbox.sync.adapters.isolated_adapter import IsolatedSessionsAdapterSync
 from opensandbox.sync.adapters.metrics_adapter import MetricsAdapterSync
 from opensandbox.sync.adapters.network_policy_adapter import NetworkPolicyAdapterSync
+from opensandbox.sync.adapters.pty_adapter import PtyAdapterSync
 from opensandbox.sync.adapters.sandboxes_adapter import SandboxesAdapterSync
 from opensandbox.sync.services import (
     CommandsSync,
@@ -36,6 +37,7 @@ from opensandbox.sync.services import (
     HealthSync,
     IsolationServiceSync,
     MetricsSync,
+    PtyServiceSync,
     SandboxesSync,
 )
 
@@ -73,3 +75,6 @@ class AdapterFactorySync:
         self, endpoint: SandboxEndpoint
     ) -> IsolationServiceSync:
         return IsolatedSessionsAdapterSync(self.connection_config, endpoint)
+
+    def create_pty_service(self, endpoint: SandboxEndpoint) -> PtyServiceSync:
+        return PtyAdapterSync(self.connection_config, endpoint)

@@ -52,6 +52,12 @@ export { FilesystemAdapter } from "./adapters/filesystemAdapter.js";
 export { CommandsAdapter } from "./adapters/commandsAdapter.js";
 export { IsolatedSessionsAdapter } from "./adapters/isolatedSessionsAdapter.js";
 export { IsolatedFilesystemAdapter } from "./adapters/isolatedFilesystemAdapter.js";
+export {
+  PtyAdapter,
+  buildPtyWebSocketUrl,
+  encodeBrowserAccessTokenSubprotocol,
+} from "./adapters/ptyAdapter.js";
+export type { PtyAdapterOptions } from "./adapters/ptyAdapter.js";
 export { EndpointCache } from "./core/endpointCache.js";
 
 // Cross-origin redirect protection helpers (advanced/testing).

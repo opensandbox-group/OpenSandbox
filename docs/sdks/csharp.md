@@ -339,6 +339,35 @@ await sandbox.Commands.SetEnvAsync("MY_TOKEN", "it's a safe value");
 
 Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stored verbatim; values containing a single quote use the env file's double-quoted form, in which shell-style `$NAME` sequences may be expanded when the runtime loads the file. The env file is append-only: the last write for a key wins. Throws `SandboxException` if the sandbox fails to persist the variable.
 
+#### Interactive PTY sessions
+
+Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets via `sandbox.Pty`. See [Interactive PTY Sessions](/guides/interactive-pty) for details.
+
+```csharp
+var created = await sandbox.Pty.CreateAsync(new CreatePtySessionOptions { Cwd = "/workspace" });
+try
+{
+    await using (var conn = await sandbox.Pty.ConnectAsync(created.SessionId))
+    {
+        await conn.ResizeAsync(120, 40);
+        await conn.SendStdinAsync("echo hello-pty && exit\n");
+        await foreach (var frame in conn.ReadFramesAsync())
+        {
+            if (frame is PtyOutputFrame output)
+            {
+                Console.Write(output.GetText());
+            }
+        }
+    }
+    var status = await sandbox.Pty.GetStatusAsync(created.SessionId);
+    Console.WriteLine($"running={status.Running}, offset={status.OutputOffset}");
+}
+finally
+{
+    await sandbox.Pty.DeleteAsync(created.SessionId);
+}
+```
+
 For filesystem/process isolation within a sandbox, see [Isolation Sessions](/guides/isolation-sessions). These are separate from Bash sessions.
 
 ### 4. File Operations

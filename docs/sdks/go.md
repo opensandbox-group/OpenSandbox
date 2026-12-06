@@ -239,6 +239,41 @@ err := sandbox.SetEnv(ctx, "MY_TOKEN", "it's a safe value")
 
 Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stored verbatim; values containing a single quote use the env file's double-quoted form, in which shell-style `$NAME` sequences may be expanded when the runtime loads the file. The env file is append-only: the last write for a key wins. Returns an error if the sandbox fails to persist the variable.
 
+### Interactive PTY sessions
+
+Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets on both `Sandbox` and `ExecdClient`. See [Interactive PTY Sessions](/guides/interactive-pty) for details.
+
+```go
+created, err := sandbox.CreatePTYSession(ctx, opensandbox.CreatePTYSessionRequest{
+    Cwd: "/workspace",
+})
+if err != nil {
+    return err
+}
+defer sandbox.DeletePTYSession(ctx, created.SessionID)
+
+conn, err := sandbox.ConnectPTYSession(ctx, created.SessionID, nil)
+if err != nil {
+    return err
+}
+defer conn.Close()
+
+_ = conn.Resize(ctx, 120, 40)
+_ = conn.SendStdinString(ctx, "echo hello-pty && exit\n")
+for {
+    frame, err := conn.ReadFrame(ctx)
+    if errors.Is(err, io.EOF) {
+        break
+    }
+    if err != nil {
+        return err
+    }
+    if frame.Type == opensandbox.PTYFrameStdout || frame.Type == opensandbox.PTYFrameStderr || frame.Type == opensandbox.PTYFrameReplay {
+        _, _ = os.Stdout.Write(frame.Data)
+    }
+}
+```
+
 For filesystem/process isolation within a sandbox, see [Isolation Sessions](/guides/isolation-sessions). These are separate from Bash sessions.
 
 ### File operations

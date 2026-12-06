@@ -221,6 +221,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/pty": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create interactive PTY session
+         * @description Allocates a new interactive shell session record and returns its `session_id` (`201 Created`).
+         *     The underlying shell process (`bash --noprofile --norc` when available, falling back to `sh`)
+         *     starts lazily when the first read/write holder opens the WebSocket endpoint
+         *     `GET /pty/{sessionId}/ws`. Supported on Unix/Linux/macOS only (`501 NOT_SUPPORTED` on Windows).
+         *
+         *     ### WebSocket Streaming Endpoint (`GET /pty/{sessionId}/ws`)
+         *     Upgrade to WebSocket using subprotocol `opensandbox-pty`. Browser clients that cannot attach
+         *     the `X-EXECD-ACCESS-TOKEN` HTTP header may present the token as an additional subprotocol entry
+         *     `base64url.bearer.execd.opensandbox.<token>` (strict unpadded base64url, RFC 4648 §5) alongside
+         *     `opensandbox-pty`. When `X-EXECD-ACCESS-TOKEN` is present as an HTTP header, the header takes
+         *     precedence.
+         *
+         *     **Query parameters**:
+         *     - `pty`: Set `pty=0` to launch plain stdin/stdout/stderr pipes instead of a PTY (default PTY mode sets `TERM=xterm-256color` when `TERM` is unset or empty).
+         *     - `since`: Non-negative byte offset into the bounded replay buffer (`output_offset` from `GET /pty/{sessionId}`) to replay retained output on connect/reconnect.
+         *     - `takeover`: Set `takeover=1` on a holder connection to evict the active holder with WebSocket close code `4001` (`TAKEN_OVER`) instead of failing pre-upgrade with HTTP `409 Conflict` (`ALREADY_CONNECTED`).
+         *     - `mode`: Set `mode=viewer` to attach a concurrent read-only viewer (requires a running shell, otherwise HTTP `409 Conflict` `VIEWER_REQUIRES_RUNNING_SESSION`).
+         *
+         *     **Binary WebSocket frames** (1-byte type prefix):
+         *     - `0x00` + raw stdin bytes (client -> server, holder only)
+         *     - `0x01` + raw stdout bytes (server -> client, holder)
+         *     - `0x02` + raw stderr bytes (server -> client, holder in pipe mode `pty=0`)
+         *     - `0x03` + 8-byte big-endian signed `int64` byte offset + raw replay bytes (server -> client, initial snapshot on holder and all replay/live chunks on viewers)
+         *
+         *     **JSON text control frames**:
+         *     - Client -> server: `{"type":"resize","cols":120,"rows":40}`, `{"type":"signal","signal":"SIGINT"}` (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGQUIT`, `SIGHUP`), `{"type":"ping"}`, and debug fallback `{"type":"stdin","data":"..."}` (mutating frames on a viewer return `READ_ONLY` and close after 5 violations).
+         *     - Server -> client: `{"type":"connected","session_id":"...","mode":"pty"|"pipe","role":"holder"|"viewer"}`, `{"type":"pong","timestamp":...}`, `{"type":"exit","exit_code":0}`, and `{"type":"error","code":"...","error":"..."}` (`SESSION_GONE`, `START_FAILED`, `STDIN_WRITE_FAILED`, `INVALID_FRAME`, `ALREADY_CONNECTED`, `TAKEN_OVER`, `READ_ONLY`, `VIEWER_REQUIRES_RUNNING_SESSION`, `RUNTIME_ERROR`).
+         */
+        post: operations["createPtySession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/pty/{sessionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get PTY session status
+         * @description Returns whether the PTY session's shell process is currently running and the next byte offset
+         *     (`output_offset`) in the session's replay stream for reconnecting with `?since=<output_offset>`
+         *     on `GET /pty/{sessionId}/ws`.
+         */
+        get: operations["getPtySessionStatus"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete PTY session
+         * @description Terminates the PTY session's process group (graceful SIGHUP followed by SIGKILL) and removes
+         *     the session state and replay buffer. Returns HTTP 200 with an empty response body.
+         */
+        delete: operations["deletePtySession"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/command": {
         parameters: {
             query?: never;
@@ -1282,6 +1355,46 @@ export interface components {
              */
             timeout?: number;
         };
+        /** @description Request to create an interactive PTY or pipe shell session (optional body; empty treated as defaults) */
+        CreatePtySessionRequest: {
+            /**
+             * @description Initial working directory for the shell process (optional)
+             * @example /workspace
+             */
+            cwd?: string;
+            /**
+             * @description Optional shell command passed via `-c` instead of starting an interactive loginless shell
+             * @example top -b
+             */
+            command?: string;
+        };
+        /** @description Response returned when a PTY session is created */
+        CreatePtySessionResponse: {
+            /**
+             * @description Unique PTY session ID used for status, delete, and WebSocket attachment (`/pty/{sessionId}/ws`)
+             * @example f47ac10b-58cc-4372-a567-0e02b2c3d479
+             */
+            session_id: string;
+        };
+        /** @description Status and replay byte offset of an existing PTY session */
+        PtySessionStatusResponse: {
+            /**
+             * @description Unique PTY session ID
+             * @example f47ac10b-58cc-4372-a567-0e02b2c3d479
+             */
+            session_id: string;
+            /**
+             * @description Whether the underlying shell process is currently alive
+             * @example true
+             */
+            running: boolean;
+            /**
+             * Format: int64
+             * @description Next byte offset in the replay stream; pass as `since` when reconnecting to `/pty/{sessionId}/ws`
+             * @example 1024
+             */
+            output_offset: number;
+        };
         /** @description Request to create a code execution context */
         CodeContextRequest: {
             /**
@@ -2258,6 +2371,145 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    createPtySession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CreatePtySessionRequest"];
+            };
+        };
+        responses: {
+            /** @description PTY session created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["CreatePtySessionResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            500: components["responses"]["InternalServerError"];
+            /** @description Interactive PTY sessions are not supported on this platform (for example, Windows) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "NOT_SUPPORTED",
+                     *       "message": "pty sessions are not supported on this platform"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getPtySessionStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description PTY session ID returned by createPtySession
+                 * @example f47ac10b-58cc-4372-a567-0e02b2c3d479
+                 */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description PTY session status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "session_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+                     *       "running": true,
+                     *       "output_offset": 1024
+                     *     }
+                     */
+                    "application/json": components["schemas"]["PtySessionStatusResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+            /** @description Interactive PTY sessions are not supported on this platform (for example, Windows) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "NOT_SUPPORTED",
+                     *       "message": "pty sessions are not supported on this platform"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    deletePtySession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /**
+                 * @description PTY session ID to terminate and delete
+                 * @example f47ac10b-58cc-4372-a567-0e02b2c3d479
+                 */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description PTY session deleted successfully */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+            /** @description Interactive PTY sessions are not supported on this platform (for example, Windows) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "NOT_SUPPORTED",
+                     *       "message": "pty sessions are not supported on this platform"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     runCommand: {

@@ -25,6 +25,7 @@ import { HealthAdapter } from "../adapters/healthAdapter.js";
 import { IsolatedSessionsAdapter } from "../adapters/isolatedSessionsAdapter.js";
 import { MetricsAdapter } from "../adapters/metricsAdapter.js";
 import { NetworkPolicyAdapter } from "../adapters/networkPolicyAdapter.js";
+import { PtyAdapter } from "../adapters/ptyAdapter.js";
 import { SandboxesAdapter } from "../adapters/sandboxesAdapter.js";
 import { DiagnosticsAdapter } from "../adapters/diagnosticsAdapter.js";
 import { createDiagnosticClient } from "../openapi/diagnosticClient.js";
@@ -188,12 +189,19 @@ export class DefaultAdapterFactory implements AdapterFactory {
       headers,
     });
 
+    const pty = new PtyAdapter(execdClient, {
+      baseUrl: opts.execdBaseUrl,
+      headers,
+      requestTimeoutSeconds: opts.connectionConfig.requestTimeoutSeconds,
+    });
+
     return {
       commands,
       files,
       health,
       metrics,
       isolation: isolated,
+      pty,
     };
   }
 

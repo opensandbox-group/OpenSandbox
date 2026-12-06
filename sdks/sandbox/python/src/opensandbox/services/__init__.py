@@ -26,6 +26,12 @@ from opensandbox.services.filesystem import DownloadFilesystem, Filesystem
 from opensandbox.services.health import Health
 from opensandbox.services.isolated import IsolationService, IsolationSession
 from opensandbox.services.metrics import Metrics
+from opensandbox.services.pty import (
+    PtyConnectContext,
+    PtyConnection,
+    PtyService,
+    UnavailablePtyService,
+)
 from opensandbox.services.sandbox import Sandboxes
 
 __all__ = [
@@ -39,5 +45,9 @@ __all__ = [
     "IsolationService",
     "IsolationSession",
     "Metrics",
+    "PtyConnectContext",
+    "PtyConnection",
+    "PtyService",
+    "UnavailablePtyService",
     "Sandboxes",
 ]

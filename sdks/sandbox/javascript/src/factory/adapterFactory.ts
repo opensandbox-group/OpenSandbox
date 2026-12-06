@@ -19,6 +19,7 @@ import type { CredentialVault, Egress } from "../services/egress.js";
 import type { ExecdCommands } from "../services/execdCommands.js";
 import type { ExecdHealth } from "../services/execdHealth.js";
 import type { ExecdMetrics } from "../services/execdMetrics.js";
+import type { ExecdPty } from "../services/execdPty.js";
 import type { IsolationService } from "../services/isolatedSessions.js";
 import type { Sandboxes } from "../services/sandboxes.js";
 import type { Diagnostics } from "../services/diagnostics.js";
@@ -45,6 +46,7 @@ export interface ExecdStack {
   health: ExecdHealth;
   metrics: ExecdMetrics;
   isolation?: IsolationService;
+  pty?: ExecdPty;
 }
 
 export interface CreateEgressStackOptions {

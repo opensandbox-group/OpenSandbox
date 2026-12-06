@@ -27,6 +27,7 @@ OpenSandbox provides five sandbox SDKs for lifecycle management, command executi
 | Snapshots and template management | Yes | Yes | Yes | Yes | Yes |
 | Resource requests, volumes, lifecycle hooks | Yes | Yes | Yes | Yes | Yes |
 | Commands, files, resource metrics | Yes | Yes | Yes | Yes | Yes |
+| [Interactive PTY sessions](/guides/interactive-pty) | Yes | Yes | Yes | Yes | Yes |
 | Egress policy and Credential Vault | Yes | Yes | Yes | Yes | Yes |
 | Isolated sessions | Yes | Yes | Yes | Yes | Yes |
 | [Client Pool](/guides/client-pool), including Redis | Yes | Yes | Yes | Yes | No |
@@ -46,6 +47,7 @@ Template-backed sandboxes require an explicit TTL and inherit their workload con
 
 ## Feature guides
 
+- [Interactive PTY Sessions](/guides/interactive-pty): stream interactive full-duplex PTY or pipe shells over WebSockets with resize, signals, read-only viewers, replay offsets, and holder takeover.
 - [Client Pool](/guides/client-pool): keep a ready buffer, select an acquire policy, share state through Redis, and retire a pool namespace.
 - [Observability](/sdks/observability): configure pool warmup traces and creation metrics, understand the default settings, and locate slow startup phases.
 

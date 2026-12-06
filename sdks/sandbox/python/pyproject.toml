@@ -48,6 +48,7 @@ dependencies = [
     "httpx>=0.27.0,<1.0",
     "httpcore>=1.0.0,<2.0",
     "httpx-sse>=0.4.3,<0.5",
+    "websockets>=15.0",
     "opentelemetry-api>=1.20,<2.0",
 ]
 

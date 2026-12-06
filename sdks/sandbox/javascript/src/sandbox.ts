@@ -28,7 +28,9 @@ import type { CredentialVault, Egress } from "./services/egress.js";
 import { createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
 import type { AdapterFactory } from "./factory/adapterFactory.js";
 import type { Diagnostics } from "./services/diagnostics.js";
+import type { ExecdPty } from "./services/execdPty.js";
 import type { DiagnosticContext, DiagnosticContent } from "./models/diagnostics.js";
+import { SandboxInternalException } from "./core/exceptions.js";
 import { requireDiagnostics } from "./adapters/diagnosticsAdapter.js";
 
 import type { Sandboxes } from "./services/sandboxes.js";
@@ -126,6 +128,21 @@ function unavailableCredentialVault(
     getCredential: fail,
     listBindings: fail,
     getBinding: fail,
+  };
+}
+
+function unavailablePtyService(
+  message = "PTY service is not available for this adapter factory. Provide ExecdStack.pty to use interactive PTY sessions with a custom adapter.",
+): ExecdPty {
+  const fail = async (..._args: unknown[]): Promise<never> => {
+    throw new SandboxInternalException({ message });
+  };
+  return {
+    create: fail,
+    getStatus: fail,
+    get: fail,
+    delete: fail,
+    connect: fail,
   };
 }
 
@@ -451,6 +468,10 @@ export class Sandbox {
   readonly metrics: ExecdMetrics;
   readonly isolation: IsolationService;
   /**
+   * Interactive PTY and pipe shell sessions over WebSocket.
+   */
+  readonly pty: ExecdPty;
+  /**
    * Sandbox-scoped Credential Vault operations.
    */
   readonly credentialVault: CredentialVault;
@@ -497,6 +518,7 @@ export class Sandbox {
     health: ExecdHealth;
     metrics: ExecdMetrics;
     isolation: IsolationService;
+    pty?: ExecdPty;
     egress: Egress;
     credentialVault?: CredentialVault;
     origin?: string;
@@ -525,6 +547,7 @@ export class Sandbox {
     this.health = opts.health;
     this.metrics = opts.metrics;
     this.isolation = opts.isolation;
+    this.pty = opts.pty ?? unavailablePtyService();
     this.credentialVault = credentialVault;
   }
 
@@ -667,7 +690,7 @@ export class Sandbox {
           endpointHeaders: endpoint.headers,
         });
 
-      const { commands, files, health, metrics, isolation } = execdStack;
+      const { commands, files, health, metrics, isolation, pty } = execdStack;
 
       const sbx = new Sandbox({
         id: sandboxId,
@@ -683,6 +706,7 @@ export class Sandbox {
         health,
         metrics,
         isolation: isolation ?? unavailableIsolation,
+        pty,
         egress: egressStack.egress,
         credentialVault: egressStack.credentialVault,
         origin: egressStack.origin,
@@ -851,7 +875,7 @@ export class Sandbox {
           endpointHeaders: endpoint.headers,
         });
 
-      const { commands, files, health, metrics, isolation } = execdStack;
+      const { commands, files, health, metrics, isolation, pty } = execdStack;
 
       const sbx = new Sandbox({
         id: sandboxId,
@@ -867,6 +891,7 @@ export class Sandbox {
         health,
         metrics,
         isolation: isolation ?? unavailableIsolation,
+        pty,
         egress: egressStack.egress,
         credentialVault: egressStack.credentialVault,
         origin: egressStack.origin,
@@ -991,7 +1016,7 @@ export class Sandbox {
           endpointHeaders: endpoint.headers,
         });
 
-      const { commands, files, health, metrics, isolation } = execdStack;
+      const { commands, files, health, metrics, isolation, pty } = execdStack;
 
       const sbx = new Sandbox({
         id: opts.sandboxId,
@@ -1007,6 +1032,7 @@ export class Sandbox {
         health,
         metrics,
         isolation: isolation ?? unavailableIsolation,
+        pty,
         egress: egressStack.egress,
         credentialVault: egressStack.credentialVault,
         origin: egressStack.origin,

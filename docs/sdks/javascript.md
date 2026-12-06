@@ -317,6 +317,32 @@ await sandbox.commands.setEnv("MY_TOKEN", "it's a safe value");
 
 Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stored verbatim; values containing a single quote use the env file's double-quoted form, in which shell-style `$NAME` sequences may be expanded when the runtime loads the file. The env file is append-only: the last write for a key wins. Throws if the sandbox fails to persist the variable.
 
+#### Interactive PTY sessions
+
+Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets via `sandbox.pty`. Browser runtimes automatically pass `X-EXECD-ACCESS-TOKEN` via `Sec-WebSocket-Protocol` when custom HTTP headers are unavailable. See [Interactive PTY Sessions](/guides/interactive-pty) for details.
+
+```ts
+const created = await sandbox.pty.create({ cwd: "/workspace" });
+try {
+  const conn = await sandbox.pty.connect(created.sessionId);
+  try {
+    await conn.resize(120, 40);
+    await conn.sendStdin("echo hello-pty && exit\n");
+    for await (const frame of conn) {
+      if (frame.type === "stdout" || frame.type === "stderr" || frame.type === "replay") {
+        process.stdout.write(frame.text);
+      }
+    }
+  } finally {
+    await conn.close();
+  }
+  const status = await sandbox.pty.getStatus(created.sessionId);
+  console.log(`running=${status.running}, offset=${status.outputOffset}`);
+} finally {
+  await sandbox.pty.delete(created.sessionId);
+}
+```
+
 For filesystem/process isolation within a sandbox, see [Isolation Sessions](/guides/isolation-sessions). These are separate from Bash sessions.
 
 ### 4. File Operations

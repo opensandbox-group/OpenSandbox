@@ -39,6 +39,8 @@ tags:
     description: Code execution and context management
   - name: Command
     description: Shell command execution and interruption
+  - name: Pty
+    description: Interactive PTY and pipe shell sessions with WebSocket streaming
   - name: Filesystem
     description: File and directory operations
   - name: FilesystemIdentity
@@ -405,6 +407,158 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
+
+  /pty:
+    post:
+      summary: Create interactive PTY session
+      description: |
+        Allocates a new interactive shell session record and returns its `session_id` (`201 Created`).
+        The underlying shell process (`bash --noprofile --norc` when available, falling back to `sh`)
+        starts lazily when the first read/write holder opens the WebSocket endpoint
+        `GET /pty/{sessionId}/ws`. Supported on Unix/Linux/macOS only (`501 NOT_SUPPORTED` on Windows).
+
+        ### WebSocket Streaming Endpoint (`GET /pty/{sessionId}/ws`)
+        Upgrade to WebSocket using subprotocol `opensandbox-pty`. Browser clients that cannot attach
+        the `X-EXECD-ACCESS-TOKEN` HTTP header may present the token as an additional subprotocol entry
+        `base64url.bearer.execd.opensandbox.<token>` (strict unpadded base64url, RFC 4648 §5) alongside
+        `opensandbox-pty`. When `X-EXECD-ACCESS-TOKEN` is present as an HTTP header, the header takes
+        precedence.
+
+        **Query parameters**:
+        - `pty`: Set `pty=0` to launch plain stdin/stdout/stderr pipes instead of a PTY (default PTY mode sets `TERM=xterm-256color` when `TERM` is unset or empty).
+        - `since`: Non-negative byte offset into the bounded replay buffer (`output_offset` from `GET /pty/{sessionId}`) to replay retained output on connect/reconnect.
+        - `takeover`: Set `takeover=1` on a holder connection to evict the active holder with WebSocket close code `4001` (`TAKEN_OVER`) instead of failing pre-upgrade with HTTP `409 Conflict` (`ALREADY_CONNECTED`).
+        - `mode`: Set `mode=viewer` to attach a concurrent read-only viewer (requires a running shell, otherwise HTTP `409 Conflict` `VIEWER_REQUIRES_RUNNING_SESSION`).
+
+        **Binary WebSocket frames** (1-byte type prefix):
+        - `0x00` + raw stdin bytes (client -> server, holder only)
+        - `0x01` + raw stdout bytes (server -> client, holder)
+        - `0x02` + raw stderr bytes (server -> client, holder in pipe mode `pty=0`)
+        - `0x03` + 8-byte big-endian signed `int64` byte offset + raw replay bytes (server -> client, initial snapshot on holder and all replay/live chunks on viewers)
+
+        **JSON text control frames**:
+        - Client -> server: `{"type":"resize","cols":120,"rows":40}`, `{"type":"signal","signal":"SIGINT"}` (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGQUIT`, `SIGHUP`), `{"type":"ping"}`, and debug fallback `{"type":"stdin","data":"..."}` (mutating frames on a viewer return `READ_ONLY` and close after 5 violations).
+        - Server -> client: `{"type":"connected","session_id":"...","mode":"pty"|"pipe","role":"holder"|"viewer"}`, `{"type":"pong","timestamp":...}`, `{"type":"exit","exit_code":0}`, and `{"type":"error","code":"...","error":"..."}` (`SESSION_GONE`, `START_FAILED`, `STDIN_WRITE_FAILED`, `INVALID_FRAME`, `ALREADY_CONNECTED`, `TAKEN_OVER`, `READ_ONLY`, `VIEWER_REQUIRES_RUNNING_SESSION`, `RUNTIME_ERROR`).
+      operationId: createPtySession
+      tags:
+        - Pty
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePtySessionRequest"
+            examples:
+              default:
+                summary: Default interactive shell
+                value: {}
+              with_cwd_and_command:
+                summary: With working directory and shell command
+                value:
+                  cwd: /workspace
+                  command: exec top -b
+      responses:
+        "201":
+          description: PTY session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatePtySessionResponse"
+              example:
+                session_id: f47ac10b-58cc-4372-a567-0e02b2c3d479
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Interactive PTY sessions are not supported on this platform (for example, Windows)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: NOT_SUPPORTED
+                message: pty sessions are not supported on this platform
+
+  /pty/{sessionId}:
+    get:
+      summary: Get PTY session status
+      description: |
+        Returns whether the PTY session's shell process is currently running and the next byte offset
+        (`output_offset`) in the session's replay stream for reconnecting with `?since=<output_offset>`
+        on `GET /pty/{sessionId}/ws`.
+      operationId: getPtySessionStatus
+      tags:
+        - Pty
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          description: PTY session ID returned by createPtySession
+          schema:
+            type: string
+          example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+      responses:
+        "200":
+          description: PTY session status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PtySessionStatusResponse"
+              example:
+                session_id: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                running: true
+                output_offset: 1024
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Interactive PTY sessions are not supported on this platform (for example, Windows)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: NOT_SUPPORTED
+                message: pty sessions are not supported on this platform
+
+    delete:
+      summary: Delete PTY session
+      description: |
+        Terminates the PTY session's process group (graceful SIGHUP followed by SIGKILL) and removes
+        the session state and replay buffer. Returns HTTP 200 with an empty response body.
+      operationId: deletePtySession
+      tags:
+        - Pty
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          description: PTY session ID to terminate and delete
+          schema:
+            type: string
+          example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+      responses:
+        "200":
+          description: PTY session deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Interactive PTY sessions are not supported on this platform (for example, Windows)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                code: NOT_SUPPORTED
+                message: pty sessions are not supported on this platform
 
   /command:
     post:
@@ -2582,6 +2736,53 @@ components:
           minimum: 0
           description: Maximum execution time in milliseconds (optional; server may not enforce if omitted)
           example: 30000
+
+    CreatePtySessionRequest:
+      type: object
+      description: Request to create an interactive PTY or pipe shell session (optional body; empty treated as defaults)
+      properties:
+        cwd:
+          type: string
+          description: Initial working directory for the shell process (optional)
+          example: /workspace
+        command:
+          type: string
+          description: Optional shell command passed via `-c` instead of starting an interactive loginless shell
+          example: top -b
+
+    CreatePtySessionResponse:
+      type: object
+      description: Response returned when a PTY session is created
+      required:
+        - session_id
+      properties:
+        session_id:
+          type: string
+          description: Unique PTY session ID used for status, delete, and WebSocket attachment (`/pty/{sessionId}/ws`)
+          example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+
+    PtySessionStatusResponse:
+      type: object
+      description: Status and replay byte offset of an existing PTY session
+      required:
+        - session_id
+        - running
+        - output_offset
+      properties:
+        session_id:
+          type: string
+          description: Unique PTY session ID
+          example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+        running:
+          type: boolean
+          description: Whether the underlying shell process is currently alive
+          example: true
+        output_offset:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Next byte offset in the replay stream; pass as `since` when reconnecting to `/pty/{sessionId}/ws`
+          example: 1024
 
     CodeContextRequest:
       type: object

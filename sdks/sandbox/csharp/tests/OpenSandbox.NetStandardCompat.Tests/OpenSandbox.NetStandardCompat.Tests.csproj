@@ -22,6 +22,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\OpenSandbox.Tests\PtyAdapterTests.cs" Link="PtyAdapterTests.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!--
       Reference the netstandard2.0 asset explicitly: the transfer-deadline tests then run the
       compile-time branches that only exist below .NET 5 (the token-less

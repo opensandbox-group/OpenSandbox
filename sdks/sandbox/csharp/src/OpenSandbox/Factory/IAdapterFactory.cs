@@ -102,6 +102,11 @@ public class ExecdStack
     public required IExecdMetrics Metrics { get; init; }
 
     public required IIsolatedSessions Isolation { get; init; }
+
+    /// <summary>
+    /// Gets optional interactive PTY session support. Custom factories omitting this fall back to an unavailable service on <see cref="Sandbox"/>.
+    /// </summary>
+    public IExecdPty? Pty { get; init; }
 }
 
 public class CreateEgressStackOptions

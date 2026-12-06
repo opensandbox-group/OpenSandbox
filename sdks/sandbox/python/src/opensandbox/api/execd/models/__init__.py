@@ -27,6 +27,8 @@ from .command_status_response import CommandStatusResponse
 from .create_isolated_session_request import CreateIsolatedSessionRequest
 from .create_isolated_session_request_profile import CreateIsolatedSessionRequestProfile
 from .create_isolated_session_request_uid_mode import CreateIsolatedSessionRequestUidMode
+from .create_pty_session_request import CreatePtySessionRequest
+from .create_pty_session_response import CreatePtySessionResponse
 from .create_session_request import CreateSessionRequest
 from .create_session_response import CreateSessionResponse
 from .env_passthrough_spec import EnvPassthroughSpec
@@ -65,6 +67,7 @@ from .list_isolated_sessions_response import ListIsolatedSessionsResponse
 from .make_dirs_body import MakeDirsBody
 from .metrics import Metrics
 from .permission import Permission
+from .pty_session_status_response import PtySessionStatusResponse
 from .rename_file_item import RenameFileItem
 from .replace_content_body import ReplaceContentBody
 from .replace_content_response_200 import ReplaceContentResponse200
@@ -96,6 +99,8 @@ __all__ = (
     "CreateIsolatedSessionRequest",
     "CreateIsolatedSessionRequestProfile",
     "CreateIsolatedSessionRequestUidMode",
+    "CreatePtySessionRequest",
+    "CreatePtySessionResponse",
     "CreateSessionRequest",
     "CreateSessionResponse",
     "EnvPassthroughSpec",
@@ -134,6 +139,7 @@ __all__ = (
     "MakeDirsBody",
     "Metrics",
     "Permission",
+    "PtySessionStatusResponse",
     "RenameFileItem",
     "ReplaceContentBody",
     "ReplaceContentResponse200",

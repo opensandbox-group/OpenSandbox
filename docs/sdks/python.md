@@ -385,6 +385,27 @@ await sandbox.commands.set_env("MY_TOKEN", "it's a safe value")
 
 Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stored verbatim; values containing a single quote use the env file's double-quoted form, in which shell-style `$NAME` sequences may be expanded when the runtime loads the file. The env file is append-only: the last write for a key wins. Raises `SandboxException` if the sandbox fails to persist the variable. The sync API exposes the same method on `sandbox.commands`.
 
+#### Interactive PTY sessions
+
+Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets via `sandbox.pty` (also available synchronously on `SandboxSync.pty`). See [Interactive PTY Sessions](/guides/interactive-pty) for all connection options and wire-frame details.
+
+```python
+from opensandbox.models.pty import PtyOutputFrame
+
+created = await sandbox.pty.create(cwd="/workspace")
+try:
+    async with sandbox.pty.connect(created.session_id) as conn:
+        await conn.resize(120, 40)
+        await conn.send_stdin("echo hello-pty && exit\n")
+        async for frame in conn:
+            if isinstance(frame, PtyOutputFrame):
+                print(frame.text, end="")
+    status = await sandbox.pty.get_status(created.session_id)
+    print(f"running={status.running}, offset={status.output_offset}")
+finally:
+    await sandbox.pty.delete(created.session_id)
+```
+
 For commands that need filesystem/process isolation within a sandbox, see [Isolation Sessions](/guides/isolation-sessions). These are separate from Bash sessions.
 
 ### 4. File Operations

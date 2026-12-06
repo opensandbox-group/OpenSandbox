@@ -65,7 +65,9 @@ from opensandbox.services import (
     Health,
     IsolationService,
     Metrics,
+    PtyService,
     Sandboxes,
+    UnavailablePtyService,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,6 +152,7 @@ class Sandbox:
         isolated_service: IsolationService | None = None,
         custom_health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         origin: str = SandboxOrigin.UNKNOWN,
+        pty_service: PtyService | None = None,
     ) -> None:
         """
         Internal constructor for Sandbox. Use Sandbox.create() or Sandbox.connect() instead.
@@ -168,6 +171,7 @@ class Sandbox:
         )
         self._custom_health_check = custom_health_check
         self._isolated_service = isolated_service
+        self._pty_service: PtyService = pty_service or UnavailablePtyService()
         self._origin = origin
 
     @property
@@ -215,6 +219,11 @@ class Sandbox:
     @property
     def commands(self) -> Commands:
         return self._command_service
+
+    @property
+    def pty(self) -> PtyService:
+        """Provides access to interactive PTY and pipe shell sessions."""
+        return self._pty_service
 
     @property
     def metrics(self) -> Metrics:
@@ -777,6 +786,11 @@ class Sandbox:
                 isolated_service=factory.create_isolated_session_service(
                     execd_endpoint
                 ),
+                pty_service=(
+                    factory.create_pty_service(execd_endpoint)
+                    if hasattr(factory, "create_pty_service")
+                    else None
+                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
@@ -898,6 +912,11 @@ class Sandbox:
                 isolated_service=factory.create_isolated_session_service(
                     execd_endpoint
                 ),
+                pty_service=(
+                    factory.create_pty_service(execd_endpoint)
+                    if hasattr(factory, "create_pty_service")
+                    else None
+                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
@@ -985,6 +1004,11 @@ class Sandbox:
                 diagnostics_service=factory.create_diagnostics_service(),
                 isolated_service=factory.create_isolated_session_service(
                     execd_endpoint
+                ),
+                pty_service=(
+                    factory.create_pty_service(execd_endpoint)
+                    if hasattr(factory, "create_pty_service")
+                    else None
                 ),
                 connection_config=config,
                 custom_health_check=health_check,

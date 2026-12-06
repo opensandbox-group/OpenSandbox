@@ -303,6 +303,8 @@ dependencies = [
     { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "python-dateutil" },
+    { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "websockets", version = "17.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
 [package.metadata]
@@ -316,6 +318,7 @@ requires-dist = [
     { name = "pyjwt", marker = "extra == 'pool-redis'", specifier = ">=2.14.0" },
     { name = "python-dateutil", specifier = ">=2.8.2,<3.0" },
     { name = "redis", marker = "extra == 'pool-redis'", specifier = ">=5.0,<6.0" },
+    { name = "websockets", specifier = ">=15.0" },
 ]
 provides-extras = ["pool-redis"]
 

@@ -142,6 +142,30 @@ export type {
   PingResponse,
 } from "./models/execd.js";
 export type { ExecdCommands } from "./services/execdCommands.js";
+export type { ExecdPty, PtyConnection } from "./services/execdPty.js";
+export {
+  PTY_WEBSOCKET_PROTOCOL,
+  PTY_WEBSOCKET_TOKEN_PREFIX,
+  WS_CLOSE_TAKEN_OVER,
+} from "./models/pty.js";
+export type {
+  CreatePtySessionOptions,
+  PtyCloseInfo,
+  PtyConnectOptions,
+  PtyConnectedEvent,
+  PtyErrorEvent,
+  PtyEvent,
+  PtyEventHandlers,
+  PtyExitEvent,
+  PtyOutputEvent,
+  PtyPongEvent,
+  PtySession,
+  PtySessionMode,
+  PtySessionRole,
+  PtySessionStatus,
+  PtyWebSocketConstructor,
+  PtyWebSocketLike,
+} from "./models/pty.js";
 
 export type {
   Execution,

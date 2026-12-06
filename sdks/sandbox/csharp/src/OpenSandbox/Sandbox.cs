@@ -63,6 +63,11 @@ public sealed class Sandbox : IAsyncDisposable
     public IIsolatedSessions Isolation { get; }
 
     /// <summary>
+    /// Gets the interactive PTY and pipe shell session service.
+    /// </summary>
+    public IExecdPty Pty { get; }
+
+    /// <summary>
     /// Gets the sandbox-scoped Credential Vault service.
     /// </summary>
     /// <remarks>
@@ -144,7 +149,8 @@ public sealed class Sandbox : IAsyncDisposable
         IEgress egress,
         ICredentialVault? credentialVault,
         string? origin = null,
-        IDiagnostics? diagnostics = null)
+        IDiagnostics? diagnostics = null,
+        IExecdPty? pty = null)
     {
         Id = id;
         ConnectionConfig = connectionConfig;
@@ -161,6 +167,7 @@ public sealed class Sandbox : IAsyncDisposable
         Health = health;
         Metrics = metrics;
         Isolation = isolated;
+        Pty = pty ?? new UnavailablePtyService();
         _egress = egress;
         Origin = origin ?? SandboxOrigin.Unknown;
         _credentialVault = credentialVault
@@ -468,7 +475,8 @@ public sealed class Sandbox : IAsyncDisposable
                 egress,
                 credentialVault,
                 effectiveOrigin,
-                diagnosticService);
+                diagnosticService,
+                execdStack.Pty);
 
             if (!skipHealthCheck)
             {
@@ -643,7 +651,8 @@ public sealed class Sandbox : IAsyncDisposable
                 egress,
                 credentialVault,
                 origin,
-                diagnostics);
+                diagnostics,
+                execdStack.Pty);
 
             if (!options.SkipHealthCheck)
             {
@@ -1156,5 +1165,34 @@ public sealed class Sandbox : IAsyncDisposable
             Task.FromException<CredentialBindingMetadata>(CreateException());
 
         private static InvalidArgumentException CreateException() => new(Message);
+    }
+
+    private sealed class UnavailablePtyService : IExecdPty
+    {
+        private const string Message =
+            "PTY service is not available for this adapter factory. Provide ExecdStack.Pty to use interactive PTY sessions with a custom adapter.";
+
+        public Task<PtySession> CreateAsync(
+            CreatePtySessionOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromException<PtySession>(CreateException());
+
+        public Task<PtySessionStatus> GetStatusAsync(
+            string sessionId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromException<PtySessionStatus>(CreateException());
+
+        public Task DeleteAsync(
+            string sessionId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromException(CreateException());
+
+        public Task<PtyConnection> ConnectAsync(
+            string sessionId,
+            PtyConnectOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromException<PtyConnection>(CreateException());
+
+        private static SandboxInternalException CreateException() => new(Message);
     }
 }
