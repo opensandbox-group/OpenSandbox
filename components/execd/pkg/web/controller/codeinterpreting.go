@@ -33,6 +33,7 @@ var codeRunner codeExecutionRunner
 
 func InitCodeRunner() *runtime.Controller {
 	ctrl := runtime.NewController(flag.JupyterServerHost, flag.JupyterServerToken)
+	ctrl.SetCommandOutputDir(flag.CommandOutputDir)
 	codeRunner = ctrl
 	return ctrl
 }

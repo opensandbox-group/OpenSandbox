@@ -158,6 +158,41 @@ func TestInitFlagsSseLegacyCompatFromEnv(t *testing.T) {
 	require.True(t, SseLegacyCompat)
 }
 
+func TestInitFlagsCommandOutputDirFromEnvAndCLI(t *testing.T) {
+	reset := func(t *testing.T, args ...string) {
+		t.Helper()
+		previousArgs := os.Args
+		previousCommandLine := flag.CommandLine
+		flag.CommandLine = flag.NewFlagSet(previousArgs[0], flag.ContinueOnError)
+		os.Args = append([]string{previousArgs[0]}, args...)
+		t.Cleanup(func() {
+			os.Args = previousArgs
+			flag.CommandLine = previousCommandLine
+		})
+	}
+
+	t.Run("defaults empty when unset", func(t *testing.T) {
+		reset(t)
+		t.Setenv(commandOutputDirEnv, "")
+		InitFlags()
+		require.Empty(t, CommandOutputDir)
+	})
+
+	t.Run("reads env", func(t *testing.T) {
+		reset(t)
+		t.Setenv(commandOutputDirEnv, "/execd-out")
+		InitFlags()
+		require.Equal(t, "/execd-out", CommandOutputDir)
+	})
+
+	t.Run("cli flag overrides env", func(t *testing.T) {
+		reset(t, "--command-output-dir=/cli-out")
+		t.Setenv(commandOutputDirEnv, "/execd-out")
+		InitFlags()
+		require.Equal(t, "/cli-out", CommandOutputDir)
+	})
+}
+
 func TestInitFlagsInitAuthFromEnvAndCLI(t *testing.T) {
 	reset := func(t *testing.T, args ...string) {
 		t.Helper()

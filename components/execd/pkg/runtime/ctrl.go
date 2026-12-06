@@ -38,19 +38,20 @@ var kernelWaitingBackoff = wait.Backoff{
 
 // Controller manages code execution across runtimes.
 type Controller struct {
-	baseURL                 string
-	token                   string
-	jupyterRuntimeRoot      string
-	jupyterRuntimeUID       *int
-	mu                      sync.RWMutex
-	jupyterClientMap        sync.Map // map[sessionID]*jupyterKernel
-	defaultLanguageSessions sync.Map // map[Language]string
-	commandClientMap        sync.Map // map[sessionID]*commandKernel
-	bashSessionClientMap    sync.Map // map[sessionID]*bashSession
-	ptySessionMap           sync.Map // map[sessionID]*ptySession
-	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
-	db                      *sql.DB
-	dbMu                    sync.Mutex
+	baseURL                  string
+	token                    string
+	jupyterRuntimeRoot       string
+	jupyterRuntimeUID        *int
+	commandOutputDirOverride string
+	mu                       sync.RWMutex
+	jupyterClientMap         sync.Map // map[sessionID]*jupyterKernel
+	defaultLanguageSessions  sync.Map // map[Language]string
+	commandClientMap         sync.Map // map[sessionID]*commandKernel
+	bashSessionClientMap     sync.Map // map[sessionID]*bashSession
+	ptySessionMap            sync.Map // map[sessionID]*ptySession
+	isolatedSessionMap       sync.Map // map[sessionID]*isolatedSession
+	db                       *sql.DB
+	dbMu                     sync.Mutex
 }
 
 type jupyterKernelClient interface {

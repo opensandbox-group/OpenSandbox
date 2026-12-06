@@ -362,6 +362,7 @@ func bootstrapEnv() launchOption {
 // launch (cmd.Env) and again at execve time (hardening launcher policy).
 var bootstrapStripEnv = []string{
 	"EXECD_ACCESS_TOKEN",
+	"EXECD_COMMAND_OUTPUT_DIR",
 	"OPENSANDBOX_LIFECYCLE",
 	"EXECD_LIFECYCLE_CONFIG",
 	"EXECD_RUNTIME_INIT",
