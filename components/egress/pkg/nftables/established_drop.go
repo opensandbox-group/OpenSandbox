@@ -15,7 +15,11 @@
 package nftables
 
 import (
+	"cmp"
+	"encoding/binary"
+	"math/bits"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
@@ -302,7 +306,7 @@ func computeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains,
 				}
 				removedAddrs.add(ip)
 			case looksLikeCIDR(r):
-				for _, removed := range removedPrefixParts(ipPolicy, parseRulePrefix(r)) {
+				for _, removed := range removedPrefixParts(&ipPolicy, parseRulePrefix(r)) {
 					removedPrefixes.add(removed)
 				}
 			}
@@ -415,7 +419,7 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 	}
 	removedPrefixes := newPrefixSet()
 	for _, pfx := range d.Prefixes {
-		for _, part := range removedPrefixParts(ipPolicy, pfx) {
+		for _, part := range removedPrefixParts(&ipPolicy, pfx) {
 			removedPrefixes.add(part)
 		}
 	}
@@ -520,9 +524,14 @@ func samePortDrop(a, b EstablishedPortDrop) bool {
 // Reuse the legacy portless rule prefixes for explicit denies and keep
 // construction. Address admission still uses the policy's typed EvaluateIP.
 type portlessIPPolicy struct {
-	allow  []teardownSelector
-	deny   []netip.Prefix
-	policy *policy.NetworkPolicy
+	allow         []teardownSelector
+	deny          []netip.Prefix
+	denyV4        []v4Span // sorted, merged, non-adjacent
+	denyV6        []v6Span // sorted, merged, non-adjacent
+	effAllowReady bool
+	effAllowV4    []v4Span // sorted, merged unzoned allow minus deny
+	effAllowV6    []v6Span // sorted, merged unzoned allow minus deny
+	policy        *policy.NetworkPolicy
 }
 
 func compilePortlessIPPolicy(p *policy.NetworkPolicy) portlessIPPolicy {
@@ -540,14 +549,61 @@ func compilePortlessIPPolicy(p *policy.NetworkPolicy) portlessIPPolicy {
 				view.allow = append(view.allow, s)
 			case policy.ActionDeny:
 				view.deny = append(view.deny, s.prefix)
+				if s.prefix.Addr().Is4() {
+					view.denyV4 = append(view.denyV4, v4SpanFor(s.prefix))
+				} else {
+					view.denyV6 = append(view.denyV6, v6SpanFor(s.prefix))
+				}
 			}
 		}
 	}
+	view.denyV4 = mergeV4Spans(view.denyV4)
+	view.denyV6 = mergeV6Spans(view.denyV6)
 	return view
 }
 
 func (p portlessIPPolicy) denies(addr netip.Addr) bool {
-	return targetsMatch(nil, p.deny, nil, addr.Unmap(), 0)
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return false
+	}
+	if addr.Is4() {
+		return v4SpansContain(p.denyV4, u32FromAddr(addr))
+	}
+	return v6SpansContain(p.denyV6, u128FromAddr(addr))
+}
+
+func (p portlessIPPolicy) denyOverlaps(pfx netip.Prefix) bool {
+	if pfx.Addr().Is4() {
+		return v4SpansOverlap(p.denyV4, v4SpanFor(pfx))
+	}
+	return v6SpansOverlap(p.denyV6, v6SpanFor(pfx))
+}
+
+func (p *portlessIPPolicy) ensureEffectiveAllows() {
+	if p.effAllowReady {
+		return
+	}
+	p.effAllowReady = true
+	var rawV4 []v4Span
+	var rawV6 []v6Span
+	for _, s := range p.allow {
+		// Match oldPfx.Contains(s.literal): zoned IPv6 literals are never
+		// contained in an unzoned CIDR prefix and must not carve exceptions.
+		if s.literal.IsValid() && s.literal.Zone() != "" {
+			continue
+		}
+		if s.prefix.Addr().Is4() {
+			rawV4 = append(rawV4, v4SpanFor(s.prefix))
+		} else {
+			rawV6 = append(rawV6, v6SpanFor(s.prefix))
+		}
+	}
+	p.effAllowV4 = subtractV4Spans(mergeV4Spans(rawV4), p.denyV4)
+	p.effAllowV6 = subtractV6Spans(mergeV6Spans(rawV6), p.denyV6)
 }
 
 func (p portlessIPPolicy) allows(addr netip.Addr) bool {
@@ -556,7 +612,7 @@ func (p portlessIPPolicy) allows(addr netip.Addr) bool {
 
 func (p portlessIPPolicy) addKeeps(addrs *addrSet, prefixes *prefixSet) {
 	for _, allowed := range p.allow {
-		for _, part := range prefixDiff(allowed.prefix, p.deny) {
+		for _, part := range diffPrefixAgainstSpans(allowed.prefix, p.denyV4, p.denyV6) {
 			if part.IsSingleIP() {
 				addrs.add(part.Addr())
 			} else {
@@ -655,7 +711,7 @@ func parseRulePrefix(r policy.EgressRule) netip.Prefix {
 // removedPrefixParts returns the portions of oldPfx that newPol no longer
 // allows portlessly. When a retained allow covers only a subnet, the
 // complementary prefixes are returned instead of the whole old range.
-func removedPrefixParts(ipPolicy portlessIPPolicy, oldPfx netip.Prefix) []netip.Prefix {
+func removedPrefixParts(ipPolicy *portlessIPPolicy, oldPfx netip.Prefix) []netip.Prefix {
 	if !oldPfx.IsValid() {
 		return nil
 	}
@@ -666,24 +722,19 @@ func removedPrefixParts(ipPolicy portlessIPPolicy, oldPfx netip.Prefix) []netip.
 	if ipPolicy.policy != nil && ipPolicy.policy.DefaultAction == policy.ActionAllow {
 		return nil
 	}
-	if prefixFullyAllowedPortless(ipPolicy, oldPfx) {
+	if prefixFullyAllowedPortless(*ipPolicy, oldPfx) {
 		return nil
 	}
-	keepers := overlappingPortlessAllows(ipPolicy, oldPfx)
-	if len(keepers) == 0 {
-		return []netip.Prefix{oldPfx}
-	}
-	return prefixDiff(oldPfx, keepers)
+	ipPolicy.ensureEffectiveAllows()
+	return diffPrefixAgainstSpans(oldPfx, ipPolicy.effAllowV4, ipPolicy.effAllowV6)
 }
 
 func prefixFullyAllowedPortless(ipPolicy portlessIPPolicy, pfx netip.Prefix) bool {
 	if !pfx.IsValid() || !ipPolicy.allows(pfx.Addr()) {
 		return false
 	}
-	for _, deny := range ipPolicy.deny {
-		if deny.Overlaps(pfx) {
-			return false
-		}
+	if ipPolicy.denyOverlaps(pfx) {
+		return false
 	}
 	last := lastAddr(pfx)
 	if last.IsValid() && last != pfx.Addr() && !ipPolicy.allows(last) {
@@ -692,113 +743,400 @@ func prefixFullyAllowedPortless(ipPolicy portlessIPPolicy, pfx netip.Prefix) boo
 	return true
 }
 
-// overlappingPortlessAllows returns newPol's portless allows inside/overlapping
-// oldPfx, minus newPol's portless denies (a deny inside a retained allow is not
-// retained).
-func overlappingPortlessAllows(ipPolicy portlessIPPolicy, oldPfx netip.Prefix) []netip.Prefix {
-	var allows []netip.Prefix
-	for _, s := range ipPolicy.allow {
-		// Contains on a literal preserves its zone; forming a prefix first
-		// would incorrectly turn a zoned host into an unzoned CIDR exception.
-		if s.literal.IsValid() && oldPfx.Contains(s.literal) || !s.literal.IsValid() && s.prefix.Overlaps(oldPfx) {
-			allows = append(allows, prefixDiff(s.prefix, ipPolicy.deny)...)
-		}
-	}
-	return allows
-}
-
-// prefixDiff returns the parts of whole not covered by any keeper.
+// prefixDiff returns the maximal aligned prefixes of whole not covered by any
+// keeper, in ascending numerical order. Sorting and sweeping closed integer
+// ranges avoids the O(K^2 * W) fragmentation of subtracting keepers one by one.
 func prefixDiff(whole netip.Prefix, keepers []netip.Prefix) []netip.Prefix {
-	remaining := []netip.Prefix{whole.Masked()}
-	for _, k := range keepers {
-		if !k.IsValid() {
-			continue
-		}
-		k = k.Masked()
-		var next []netip.Prefix
-		for _, r := range remaining {
-			next = append(next, excludePrefix(r, k)...)
-		}
-		remaining = next
-		if len(remaining) == 0 {
-			break
-		}
-	}
-	return remaining
-}
-
-// excludePrefix returns the parts of whole that are not inside exclude.
-func excludePrefix(whole, exclude netip.Prefix) []netip.Prefix {
 	if !whole.IsValid() {
 		return nil
 	}
 	whole = whole.Masked()
-	if !exclude.IsValid() || !whole.Overlaps(exclude) {
+	if len(keepers) == 0 {
 		return []netip.Prefix{whole}
 	}
-	exclude = exclude.Masked()
-	// exclude covers whole entirely.
-	if exclude.Bits() <= whole.Bits() && exclude.Contains(whole.Addr()) {
-		return nil
+	if whole.Addr().Is4() {
+		w := v4SpanFor(whole)
+		var spans []v4Span
+		for _, k := range keepers {
+			if !k.IsValid() || !k.Addr().Is4() {
+				continue
+			}
+			s := v4SpanFor(k)
+			if s.hi < w.lo || s.lo > w.hi {
+				continue
+			}
+			s.lo = max(s.lo, w.lo)
+			s.hi = min(s.hi, w.hi)
+			if s.lo == w.lo && s.hi == w.hi {
+				return nil
+			}
+			spans = append(spans, s)
+		}
+		if len(spans) == 0 {
+			return []netip.Prefix{whole}
+		}
+		slices.SortFunc(spans, func(a, b v4Span) int { return cmp.Compare(a.lo, b.lo) })
+		return emitV4PrefixGaps(w, spans)
 	}
-	// whole is more specific than exclude and contained → fully excluded.
-	if whole.Bits() >= exclude.Bits() && exclude.Contains(whole.Addr()) {
-		return nil
-	}
-	// Bisect whole and recurse until exclude can be carved out.
-	if whole.Bits() >= bitLen(whole) {
-		if exclude.Contains(whole.Addr()) {
+	w := v6SpanFor(whole)
+	var spans []v6Span
+	for _, k := range keepers {
+		if !k.IsValid() || k.Addr().Is4() {
+			continue
+		}
+		s := v6SpanFor(k)
+		if s.hi.cmp(w.lo) < 0 || s.lo.cmp(w.hi) > 0 {
+			continue
+		}
+		if s.lo.cmp(w.lo) < 0 {
+			s.lo = w.lo
+		}
+		if s.hi.cmp(w.hi) > 0 {
+			s.hi = w.hi
+		}
+		if s.lo == w.lo && s.hi == w.hi {
 			return nil
 		}
+		spans = append(spans, s)
+	}
+	if len(spans) == 0 {
 		return []netip.Prefix{whole}
 	}
-	left, right := splitPrefix(whole)
-	var out []netip.Prefix
-	out = append(out, excludePrefix(left, exclude)...)
-	out = append(out, excludePrefix(right, exclude)...)
+	slices.SortFunc(spans, func(a, b v6Span) int { return a.lo.cmp(b.lo) })
+	return emitV6PrefixGaps(w, spans)
+}
+
+func diffPrefixAgainstSpans(whole netip.Prefix, v4 []v4Span, v6 []v6Span) []netip.Prefix {
+	if !whole.IsValid() {
+		return nil
+	}
+	whole = whole.Masked()
+	if whole.Addr().Is4() {
+		w := v4SpanFor(whole)
+		i := firstV4EndingAtOrAfter(v4, w.lo)
+		if i == len(v4) || v4[i].lo > w.hi {
+			return []netip.Prefix{whole}
+		}
+		if v4[i].lo <= w.lo && v4[i].hi >= w.hi {
+			return nil
+		}
+		return emitV4PrefixGaps(w, v4[i:])
+	}
+	w := v6SpanFor(whole)
+	i := firstV6EndingAtOrAfter(v6, w.lo)
+	if i == len(v6) || v6[i].lo.cmp(w.hi) > 0 {
+		return []netip.Prefix{whole}
+	}
+	if v6[i].lo.cmp(w.lo) <= 0 && v6[i].hi.cmp(w.hi) >= 0 {
+		return nil
+	}
+	return emitV6PrefixGaps(w, v6[i:])
+}
+
+type v4Span struct {
+	lo, hi uint32
+}
+
+func u32FromAddr(a netip.Addr) uint32 {
+	b := a.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func v4SpanFor(p netip.Prefix) v4Span {
+	p = p.Masked()
+	lo := u32FromAddr(p.Addr())
+	return v4Span{lo: lo, hi: lo | (^uint32(0) >> p.Bits())}
+}
+
+func mergeV4Spans(spans []v4Span) []v4Span {
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b v4Span) int { return cmp.Compare(a.lo, b.lo) })
+	out := spans[:1]
+	for _, s := range spans[1:] {
+		last := &out[len(out)-1]
+		if last.hi == ^uint32(0) || s.lo <= last.hi+1 {
+			last.hi = max(last.hi, s.hi)
+		} else {
+			out = append(out, s)
+		}
+	}
 	return out
 }
 
-func bitLen(p netip.Prefix) int {
-	if p.Addr().Is4() {
-		return 32
-	}
-	return 128
+func firstV4EndingAtOrAfter(spans []v4Span, x uint32) int {
+	i, _ := slices.BinarySearchFunc(spans, x, func(s v4Span, target uint32) int {
+		return cmp.Compare(s.hi, target)
+	})
+	return i
 }
 
-func splitPrefix(p netip.Prefix) (netip.Prefix, netip.Prefix) {
-	bits := p.Bits() + 1
-	addr := p.Addr()
-	left, err := addr.Prefix(bits)
-	if err != nil {
-		return p, netip.Prefix{}
-	}
-	left = left.Masked()
-	// Flip the bit that distinguishes the two halves.
-	rightAddr := setHostBit(addr, bits)
-	right, err := rightAddr.Prefix(bits)
-	if err != nil {
-		return left, netip.Prefix{}
-	}
-	return left, right.Masked()
+func v4SpansContain(spans []v4Span, x uint32) bool {
+	i := firstV4EndingAtOrAfter(spans, x)
+	return i < len(spans) && spans[i].lo <= x
 }
 
-func setHostBit(addr netip.Addr, bitIndexAfterMSB int) netip.Addr {
-	// bitIndexAfterMSB is the new prefix length (1..bitLen); the bit at
-	// position (bitIndexAfterMSB-1) from the MSB is the one that splits the
-	// parent prefix into left (0) and right (1).
-	if addr.Is4() {
+func v4SpansOverlap(spans []v4Span, w v4Span) bool {
+	i := firstV4EndingAtOrAfter(spans, w.lo)
+	return i < len(spans) && spans[i].lo <= w.hi
+}
+
+func subtractV4Spans(allows, denies []v4Span) []v4Span {
+	if len(allows) == 0 || len(denies) == 0 {
+		return allows
+	}
+	var out []v4Span
+	j := firstV4EndingAtOrAfter(denies, allows[0].lo)
+	for _, a := range allows {
+		for j < len(denies) && denies[j].hi < a.lo {
+			j++
+		}
+		cur := a.lo
+		exhausted := false
+		for j < len(denies) && denies[j].lo <= a.hi {
+			if denies[j].lo > cur {
+				out = append(out, v4Span{lo: cur, hi: denies[j].lo - 1})
+			}
+			if denies[j].hi >= a.hi {
+				exhausted = true
+				break
+			}
+			cur = denies[j].hi + 1
+			j++
+		}
+		if !exhausted {
+			out = append(out, v4Span{lo: cur, hi: a.hi})
+		}
+	}
+	return out
+}
+
+func emitV4PrefixGaps(w v4Span, sorted []v4Span) []netip.Prefix {
+	var out []netip.Prefix
+	cur := w.lo
+	for _, iv := range sorted {
+		if iv.lo > w.hi {
+			break
+		}
+		if iv.hi < cur {
+			continue
+		}
+		if iv.lo > cur {
+			out = appendV4RangePrefixes(out, cur, iv.lo-1)
+		}
+		if iv.hi >= w.hi {
+			return out
+		}
+		cur = iv.hi + 1
+	}
+	return appendV4RangePrefixes(out, cur, w.hi)
+}
+
+func appendV4RangePrefixes(out []netip.Prefix, lo, hi uint32) []netip.Prefix {
+	for {
+		tz := bits.TrailingZeros32(lo)
+		rem := hi - lo
+		maxHost := 32
+		if rem != ^uint32(0) {
+			maxHost = bits.Len32(rem+1) - 1
+		}
+		prefixBits := 32 - min(tz, maxHost)
 		var b [4]byte
-		copy(b[:], addr.AsSlice())
-		bit := bitIndexAfterMSB - 1 // 0..31
-		b[bit/8] |= 1 << (7 - uint(bit%8))
-		return netip.AddrFrom4(b)
+		binary.BigEndian.PutUint32(b[:], lo)
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4(b), prefixBits))
+		blockEnd := lo | (^uint32(0) >> prefixBits)
+		if blockEnd >= hi {
+			return out
+		}
+		lo = blockEnd + 1
 	}
+}
+
+type u128 struct {
+	hi, lo uint64
+}
+
+type v6Span struct {
+	lo, hi u128
+}
+
+func u128FromAddr(a netip.Addr) u128 {
+	b := a.As16()
+	return u128{
+		hi: binary.BigEndian.Uint64(b[:8]),
+		lo: binary.BigEndian.Uint64(b[8:]),
+	}
+}
+
+func (u u128) addr() netip.Addr {
 	var b [16]byte
-	copy(b[:], addr.AsSlice())
-	bit := bitIndexAfterMSB - 1 // 0..127
-	b[bit/8] |= 1 << (7 - uint(bit%8))
+	binary.BigEndian.PutUint64(b[:8], u.hi)
+	binary.BigEndian.PutUint64(b[8:], u.lo)
 	return netip.AddrFrom16(b)
+}
+
+func (u u128) cmp(o u128) int {
+	if c := cmp.Compare(u.hi, o.hi); c != 0 {
+		return c
+	}
+	return cmp.Compare(u.lo, o.lo)
+}
+
+func (u u128) isMax() bool {
+	return u.hi == ^uint64(0) && u.lo == ^uint64(0)
+}
+
+func (u u128) add1() u128 {
+	lo, carry := bits.Add64(u.lo, 1, 0)
+	return u128{hi: u.hi + carry, lo: lo}
+}
+
+func (u u128) sub1() u128 {
+	lo, borrow := bits.Sub64(u.lo, 1, 0)
+	return u128{hi: u.hi - borrow, lo: lo}
+}
+
+func (u u128) sub(o u128) u128 {
+	lo, borrow := bits.Sub64(u.lo, o.lo, 0)
+	return u128{hi: u.hi - o.hi - borrow, lo: lo}
+}
+
+func (u u128) trailingZeros() int {
+	if u.lo != 0 {
+		return bits.TrailingZeros64(u.lo)
+	}
+	return 64 + bits.TrailingZeros64(u.hi)
+}
+
+func (u u128) bitLen() int {
+	if u.hi != 0 {
+		return 64 + bits.Len64(u.hi)
+	}
+	return bits.Len64(u.lo)
+}
+
+func v6HostMask(prefixBits int) u128 {
+	if prefixBits == 0 {
+		return u128{hi: ^uint64(0), lo: ^uint64(0)}
+	}
+	if prefixBits < 64 {
+		return u128{hi: ^uint64(0) >> prefixBits, lo: ^uint64(0)}
+	}
+	return u128{hi: 0, lo: ^uint64(0) >> (prefixBits - 64)}
+}
+
+func v6SpanFor(p netip.Prefix) v6Span {
+	p = p.Masked()
+	lo := u128FromAddr(p.Addr())
+	m := v6HostMask(p.Bits())
+	return v6Span{lo: lo, hi: u128{hi: lo.hi | m.hi, lo: lo.lo | m.lo}}
+}
+
+func mergeV6Spans(spans []v6Span) []v6Span {
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b v6Span) int { return a.lo.cmp(b.lo) })
+	out := spans[:1]
+	for _, s := range spans[1:] {
+		last := &out[len(out)-1]
+		if last.hi.isMax() || s.lo.cmp(last.hi.add1()) <= 0 {
+			if s.hi.cmp(last.hi) > 0 {
+				last.hi = s.hi
+			}
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func firstV6EndingAtOrAfter(spans []v6Span, x u128) int {
+	i, _ := slices.BinarySearchFunc(spans, x, func(s v6Span, target u128) int {
+		return s.hi.cmp(target)
+	})
+	return i
+}
+
+func v6SpansContain(spans []v6Span, x u128) bool {
+	i := firstV6EndingAtOrAfter(spans, x)
+	return i < len(spans) && spans[i].lo.cmp(x) <= 0
+}
+
+func v6SpansOverlap(spans []v6Span, w v6Span) bool {
+	i := firstV6EndingAtOrAfter(spans, w.lo)
+	return i < len(spans) && spans[i].lo.cmp(w.hi) <= 0
+}
+
+func subtractV6Spans(allows, denies []v6Span) []v6Span {
+	if len(allows) == 0 || len(denies) == 0 {
+		return allows
+	}
+	var out []v6Span
+	j := firstV6EndingAtOrAfter(denies, allows[0].lo)
+	for _, a := range allows {
+		for j < len(denies) && denies[j].hi.cmp(a.lo) < 0 {
+			j++
+		}
+		cur := a.lo
+		exhausted := false
+		for j < len(denies) && denies[j].lo.cmp(a.hi) <= 0 {
+			if denies[j].lo.cmp(cur) > 0 {
+				out = append(out, v6Span{lo: cur, hi: denies[j].lo.sub1()})
+			}
+			if denies[j].hi.cmp(a.hi) >= 0 {
+				exhausted = true
+				break
+			}
+			cur = denies[j].hi.add1()
+			j++
+		}
+		if !exhausted {
+			out = append(out, v6Span{lo: cur, hi: a.hi})
+		}
+	}
+	return out
+}
+
+func emitV6PrefixGaps(w v6Span, sorted []v6Span) []netip.Prefix {
+	var out []netip.Prefix
+	cur := w.lo
+	for _, iv := range sorted {
+		if iv.lo.cmp(w.hi) > 0 {
+			break
+		}
+		if iv.hi.cmp(cur) < 0 {
+			continue
+		}
+		if iv.lo.cmp(cur) > 0 {
+			out = appendV6RangePrefixes(out, cur, iv.lo.sub1())
+		}
+		if iv.hi.cmp(w.hi) >= 0 {
+			return out
+		}
+		cur = iv.hi.add1()
+	}
+	return appendV6RangePrefixes(out, cur, w.hi)
+}
+
+func appendV6RangePrefixes(out []netip.Prefix, lo, hi u128) []netip.Prefix {
+	for {
+		tz := lo.trailingZeros()
+		rem := hi.sub(lo)
+		maxHost := 128
+		if !rem.isMax() {
+			maxHost = rem.add1().bitLen() - 1
+		}
+		prefixBits := 128 - min(tz, maxHost)
+		out = append(out, netip.PrefixFrom(lo.addr(), prefixBits))
+		m := v6HostMask(prefixBits)
+		blockEnd := u128{hi: lo.hi | m.hi, lo: lo.lo | m.lo}
+		if blockEnd.cmp(hi) >= 0 {
+			return out
+		}
+		lo = blockEnd.add1()
+	}
 }
 
 // portsNoLongerAllowed returns the subset of ports/ranges that newPol no
