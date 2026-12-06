@@ -24,7 +24,10 @@ import json
 import shlex
 from typing import Any, Dict, List, Optional
 
-from opensandbox_server.config import EGRESS_MODE_FORWARD
+from opensandbox_server.config import (
+    EGRESS_MODE_FORWARD,
+    EGRESS_VAULT_ENFORCEMENT_NFT,
+)
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RESOLVER_MOUNT_PATH,
@@ -41,6 +44,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
     OPENSANDBOX_EGRESS_TENANT_NAME,
     OPENSANDBOX_EGRESS_TOKEN,
+    OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_RUNTIME_VOLUME_NAME,
 )
@@ -265,6 +269,13 @@ def apply_egress_to_spec(
         )
         env.append({"name": EGRESS_RULES_ENV, "value": policy_payload})
     env.append({"name": EGRESS_MODE_ENV, "value": egress_settings.mode})
+    if egress_settings.vault_enforcement != EGRESS_VAULT_ENFORCEMENT_NFT:
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT,
+                "value": egress_settings.vault_enforcement,
+            }
+        )
     if egress_settings.otlp_endpoint:
         env.append(
             {"name": OTEL_EXPORTER_OTLP_ENDPOINT, "value": egress_settings.otlp_endpoint}

@@ -163,6 +163,8 @@ What it enables:
 
 With transparent TLS interception enabled, the sidecar can inject credentials into outbound requests that match a vault binding — bearer tokens, basic auth, API keys, or custom headers. The vault lives in the sidecar's memory only: the sandbox workload sees authenticated traffic but never holds the secret itself. See [Credential Vault](/guides/credential-vault).
 
+Vault readiness requires `dns+nft` enforcement by default: the kernel DNS leases guarantee an injected credential can only travel to an address the DNS proxy actually resolved (including for mitmproxy's own upstream dials), closing SNI-spoofed exfiltration to attacker-chosen IPs. Deployments that delegate that destination-integrity role to an external layer — for example an Istio mesh in `REGISTRY_ONLY` outbound policy with `resolution: DNS` ServiceEntries — can attest to it explicitly with `OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT=external` (server config `[egress] vault_enforcement = "external"`), which lets the vault become ready under `dns`-only mode; every other vault prerequisite stays mandatory, and plaintext `http` bindings are then rejected fail-closed because no mesh can authenticate an attacker-chosen plaintext `Host` header.
+
 ## Where it runs
 
 | Deployment | Shape |

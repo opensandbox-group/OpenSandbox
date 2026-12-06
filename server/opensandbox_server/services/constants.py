@@ -108,6 +108,11 @@ OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA = (
 # admin-only, not in ALLOWED_EGRESS_ENV_VARS. Must match
 # components/egress/pkg/constants/configuration.go EnvDNSUpstream.
 OPENSANDBOX_EGRESS_DNS_UPSTREAM = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
+# Server-injected from [egress] vault_enforcement; admin-only, deliberately not
+# in ALLOWED_EGRESS_ENV_VARS so request env cannot attest to external
+# destination-integrity enforcement. Must match
+# components/egress/pkg/constants/configuration.go EnvEgressVaultEnforcement.
+OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT = "OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT"
 # Fixed in-sidecar mount point shared by the Docker bind and the Kubernetes
 # Secret projection.
 EGRESS_UPSTREAM_EXTRA_CA_PATH = (

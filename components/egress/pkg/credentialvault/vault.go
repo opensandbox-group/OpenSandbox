@@ -510,13 +510,27 @@ func (v *Store) Ready(ctx context.Context) error {
 	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxySslInsecure)) {
 		return fmt.Errorf("credential vault rejects insecure upstream TLS mode")
 	}
-	if !constants.ModeUsesNft(os.Getenv(constants.EnvEgressMode)) {
+	enforcement, err := vaultEnforcement()
+	if err != nil {
+		return err
+	}
+	if enforcement != constants.VaultEnforcementExternal && !constants.ModeUsesNft(os.Getenv(constants.EnvEgressMode)) {
 		return fmt.Errorf("credential vault requires dns+nft egress enforcement")
 	}
 	if v.mitmGate != nil && !v.mitmGate.WaitReady(ctx) {
 		return fmt.Errorf("credential proxy is not ready")
 	}
 	return nil
+}
+
+// vaultEnforcement resolves EnvEgressVaultEnforcement with the credential
+// vault error prefix; unknown values fail the vault closed.
+func vaultEnforcement() (string, error) {
+	enforcement, err := constants.ParseVaultEnforcement(os.Getenv(constants.EnvEgressVaultEnforcement))
+	if err != nil {
+		return "", fmt.Errorf("credential vault: %w", err)
+	}
+	return enforcement, nil
 }
 
 func (v *Store) validateCandidate(credentials map[string]record, bindings map[string]Binding, pol *policy.NetworkPolicy) error {
@@ -526,10 +540,20 @@ func (v *Store) validateCandidate(credentials map[string]record, bindings map[st
 	if len(bindings) > 0 && pol.DefaultAction != policy.ActionDeny {
 		log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
 	}
+	enforcement, err := vaultEnforcement()
+	if err != nil {
+		return err
+	}
 	if err := v.validateExchangeAdmission(credentials); err != nil {
 		return err
 	}
 	for _, b := range bindings {
+		// External enforcement can attest destination integrity for TLS only:
+		// a plaintext destination is an attacker-chosen Host header no mesh
+		// can authenticate, so http bindings fail closed.
+		if enforcement == constants.VaultEnforcementExternal && slices.Contains(b.Match.Schemes, "http") {
+			return fmt.Errorf("binding %q: plaintext http bindings require dns+nft egress enforcement and are rejected under external vault enforcement", b.Name)
+		}
 		if err := validateBindingCredentialRefs(b, credentials); err != nil {
 			return err
 		}

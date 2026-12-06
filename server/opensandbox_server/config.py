@@ -88,6 +88,11 @@ EGRESS_MODE_DNS = "dns"
 EGRESS_MODE_DNS_NFT = "dns+nft"
 EGRESS_MODE_FORWARD = "forward"
 
+# Must match components/egress/pkg/constants/configuration.go
+# VaultEnforcementNft / VaultEnforcementExternal.
+EGRESS_VAULT_ENFORCEMENT_NFT = "nft"
+EGRESS_VAULT_ENFORCEMENT_EXTERNAL = "external"
+
 # ASCII characters Go's net/url leaves unescaped in the host slot
 # (shouldEscape(c, encodeHost)); the egress component parses
 # OPENSANDBOX_EGRESS_UPSTREAM_PROXY with url.Parse, so the server validator
@@ -1274,6 +1279,21 @@ class EgressConfig(BaseModel):
         description=(
             "Kubernetes resource limits for the egress sidecar. Can be set independently of requests. "
             "If both are unset, the resources block is omitted (namespace LimitRange defaults may apply)."
+        ),
+    )
+    vault_enforcement: Literal[
+        EGRESS_VAULT_ENFORCEMENT_NFT,
+        EGRESS_VAULT_ENFORCEMENT_EXTERNAL,
+    ] = Field(
+        default=EGRESS_VAULT_ENFORCEMENT_NFT,
+        description=(
+            "Which layer guarantees Credential Vault destination integrity, injected "
+            "as OPENSANDBOX_EGRESS_VAULT_ENFORCEMENT. nft (default) keeps the vault "
+            'readiness requirement of mode = "dns+nft" kernel leases; external is an '
+            "explicit operator attestation that a system outside the sandbox (e.g. an "
+            "Istio REGISTRY_ONLY mesh with resolution: DNS ServiceEntries) enforces "
+            "that intercepted traffic reaches only DNS-resolved destinations. Under "
+            "external, plaintext http vault bindings are rejected by the sidecar."
         ),
     )
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = Field(
