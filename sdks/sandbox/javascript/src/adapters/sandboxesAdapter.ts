@@ -96,6 +96,18 @@ function encodeMetadataFilter(metadata: Record<string, string>): string {
   return parts.join("&");
 }
 
+function isPoolOnlyWithoutEntrypoint(req: CreateSandboxRequest): boolean {
+  const poolRef = req.extensions?.poolRef;
+  return (
+    req.image == null &&
+    !(typeof req.snapshotId === "string" && req.snapshotId.trim().length > 0) &&
+    !(typeof req.templateId === "string" && req.templateId.trim().length > 0) &&
+    req.entrypoint == null &&
+    typeof poolRef === "string" &&
+    poolRef.trim().length > 0
+  );
+}
+
 export class SandboxesAdapter implements Sandboxes {
   private readonly endpointCache: EndpointCache | null;
 
@@ -154,12 +166,31 @@ export class SandboxesAdapter implements Sandboxes {
     } as SandboxInfo;
   }
 
-  private mapCreateSandboxResponse(raw: ApiCreateSandboxOk | undefined): CreateSandboxResponse {
+  private mapCreateSandboxResponse(
+    raw: ApiCreateSandboxOk | undefined,
+    allowMissingEntrypoint = false,
+  ): CreateSandboxResponse {
     if (!raw || typeof raw !== "object") {
       throw new Error("Create sandbox failed: unexpected response shape");
     }
+    if (typeof raw.id !== "string" || raw.id.length === 0) {
+      throw new Error("Create sandbox failed: missing id in response");
+    }
+    const rawEntrypoint = (raw as { entrypoint?: unknown }).entrypoint;
+    let entrypoint: string[];
+    if (rawEntrypoint == null) {
+      if (!allowMissingEntrypoint) {
+        throw new Error("Create sandbox failed: missing entrypoint in response");
+      }
+      entrypoint = [];
+    } else if (Array.isArray(rawEntrypoint)) {
+      entrypoint = rawEntrypoint;
+    } else {
+      throw new Error("Create sandbox failed: invalid entrypoint in response");
+    }
     return {
       ...(raw ?? {}),
+      entrypoint,
       createdAt: this.parseIsoDate("createdAt", raw?.createdAt),
       expiresAt: this.parseOptionalIsoDate("expiresAt", raw?.expiresAt),
     } as CreateSandboxResponse;
@@ -206,7 +237,10 @@ export class SandboxesAdapter implements Sandboxes {
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Create sandbox failed");
-    return this.mapCreateSandboxResponse(data as ApiCreateSandboxOk | undefined);
+    return this.mapCreateSandboxResponse(
+      data as ApiCreateSandboxOk | undefined,
+      isPoolOnlyWithoutEntrypoint(req),
+    );
   }
 
   async createSandboxFromTemplate(
