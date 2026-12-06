@@ -1293,7 +1293,10 @@ spec:
         assert resources["limits"] == {"cpu": "1", "memory": "1Gi"}
         assert resources["requests"] == {"cpu": "1", "memory": "1Gi"}
 
-    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "limits", [{"cpu": "2", "memory": "2Gi"}, {}], ids=["with-limits", "without-limits"]
+    )
+    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client, limits):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "sandbox-test", "uid": "uid"}
@@ -1305,7 +1308,7 @@ spec:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={"cpu": "2", "memory": "2Gi"},
+            resource_limits=limits,
             resource_requests={"cpu": "500m", "memory": "512Mi"},
             labels={},
             expires_at=datetime(2025, 12, 31, tzinfo=timezone.utc),
@@ -1315,7 +1318,7 @@ spec:
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         resources = body["spec"]["template"]["spec"]["containers"][0]["resources"]
 
-        assert resources["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert resources.get("limits") == (limits or None)
         assert resources["requests"] == {"cpu": "500m", "memory": "512Mi"}
 
     def test_create_workload_handles_empty_resource_limits(self, mock_k8s_client):
