@@ -171,7 +171,7 @@ func writeDiffDirNode(
 					return err
 				}
 			}
-			childFD, err := openChildDirNoFollow(dirFD, child.name)
+			childFD, _, restoreChild, err := openChildDirForScanAt(dirFD, child.name)
 			if err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					continue
@@ -179,6 +179,7 @@ func writeDiffDirNode(
 				return fmt.Errorf("isolation: open upper directory %s: %w", childRel, err)
 			}
 			err = writeDiffDirNode(ctx, tw, childFD, childRel, child, false)
+			restoreChild()
 			_ = unix.Close(childFD)
 			if err != nil {
 				return err
@@ -223,7 +224,7 @@ func writeWhiteoutTarHeader(tw *tar.Writer, rel string, modTime time.Time) error
 }
 
 func writeDiffFileEntry(tw *tar.Writer, dirFD int, rel string, node *upperNode) error {
-	file, st, err := openRegularAtNoFollow(dirFD, node.name)
+	file, st, restoreFile, err := openRegularAtForRead(dirFD, node.name)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
@@ -231,6 +232,7 @@ func writeDiffFileEntry(tw *tar.Writer, dirFD int, rel string, node *upperNode) 
 		return fmt.Errorf("isolation: open upper file %s: %w", rel, err)
 	}
 	defer file.Close()
+	defer restoreFile()
 
 	size := node.size
 	if st.Size < size {
@@ -515,7 +517,7 @@ func scanUpperDir(
 			whSet[name] = struct{}{}
 
 		case ftype == unix.S_IFDIR:
-			childFD, err := openChildDirNoFollow(dirFD, name)
+			childFD, restoreChild, err := openChildDirForScan(dirFD, name, &st)
 			if err != nil {
 				if errors.Is(err, unix.ENOENT) {
 					continue
@@ -523,11 +525,16 @@ func scanUpperDir(
 				return nil, false, fmt.Errorf("isolation: open upper dir %s: %w", entryRel, err)
 			}
 			childNode, childHadInternalExecd, err := scanUpperDir(childFD, entryRel, maxBytes, totalBytes, filter)
+			restoreChild()
 			_ = unix.Close(childFD)
 			if err != nil {
 				return nil, false, err
 			}
 			childNode.name = name
+			// Preserve the true pre-unlock mode/mtime captured by Fstatat before
+			// openChildDirForScan temporarily granted owner 0700 access.
+			childNode.mode = mode
+			childNode.modTime = statModTime(&st)
 			// Omit upper/.execd when it exists solely to hold internal
 			// background-runs state and carries no user files or whiteouts.
 			if entryRel == ".execd" &&
@@ -683,11 +690,14 @@ func applyCommitChildDir(
 	if err := validateSingleComponent(child.name); err != nil {
 		return err
 	}
-	childUpperFD, err := openChildDirNoFollow(upperParentFD, child.name)
+	childUpperFD, _, restoreUpper, err := openChildDirForScanAt(upperParentFD, child.name)
 	if err != nil {
 		return fmt.Errorf("isolation: open upper child dir %s: %w", child.name, err)
 	}
-	defer func() { _ = unix.Close(childUpperFD) }()
+	defer func() {
+		restoreUpper()
+		_ = unix.Close(childUpperFD)
+	}()
 
 	var lowerSt unix.Stat_t
 	lowerStatErr := unix.Fstatat(lowerParentFD, child.name, &lowerSt, unix.AT_SYMLINK_NOFOLLOW)
@@ -713,13 +723,23 @@ func applyCommitChildDir(
 		createdNewDir = true
 	}
 
-	childLowerFD, err := openChildDirNoFollow(lowerParentFD, child.name)
-	if err != nil {
-		return fmt.Errorf("isolation: open lower child dir %s: %w", child.name, err)
+	var childLowerFD int
+	restoreLower := func() {}
+	if createdNewDir {
+		childLowerFD, err = openChildDirNoFollow(lowerParentFD, child.name)
+		if err != nil {
+			return fmt.Errorf("isolation: open lower child dir %s: %w", child.name, err)
+		}
+	} else {
+		childLowerFD, restoreLower, err = openChildDirForScan(lowerParentFD, child.name, &lowerSt)
+		if err != nil {
+			return fmt.Errorf("isolation: open lower child dir %s: %w", child.name, err)
+		}
 	}
 	defer func() { _ = unix.Close(childLowerFD) }()
 
 	if err := applyCommitDir(childUpperFD, childLowerFD, child, false, stats); err != nil {
+		restoreLower()
 		return err
 	}
 
@@ -730,8 +750,11 @@ func applyCommitChildDir(
 		stats.FilesWritten++
 	} else if !child.preserveLowerPerm {
 		if err := applyCommittedFDMetadata(childLowerFD, child.uid, child.gid, child.mode&0o1777); err != nil {
+			restoreLower()
 			return fmt.Errorf("isolation: set metadata on existing lower dir %s: %w", child.name, err)
 		}
+	} else {
+		restoreLower()
 	}
 	return nil
 }
@@ -745,11 +768,17 @@ func applyCommitRegularFile(
 	if err := validateSingleComponent(child.name); err != nil {
 		return err
 	}
-	srcFile, _, err := openRegularAtNoFollow(upperParentFD, child.name)
+	if hook := CommitFaultHookForTesting; hook != nil {
+		if err := hook(child.name); err != nil {
+			return err
+		}
+	}
+	srcFile, _, restoreSrc, err := openRegularAtForRead(upperParentFD, child.name)
 	if err != nil {
 		return fmt.Errorf("isolation: open upper file %s: %w", child.name, err)
 	}
 	defer srcFile.Close()
+	defer restoreSrc()
 
 	if err := removeIfDirectoryAt(lowerParentFD, child.name, stats); err != nil {
 		return err
@@ -952,6 +981,65 @@ func openChildDirForRemoval(parentFD int, name string) (int, error) {
 	return openUnreadableChildDirForRemoval(parentFD, name)
 }
 
+func openChildDirForScanAt(parentFD int, name string) (int, unix.Stat_t, func(), error) {
+	var st unix.Stat_t
+	if err := validateSingleComponent(name); err != nil {
+		return -1, st, nil, err
+	}
+	if err := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return -1, st, nil, err
+	}
+	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		return -1, st, nil, unix.ENOTDIR
+	}
+	fd, restore, err := openChildDirForScan(parentFD, name, &st)
+	return fd, st, restore, err
+}
+
+func openChildDirForScan(parentFD int, name string, expectedSt *unix.Stat_t) (int, func(), error) {
+	fd, err := openChildDirNoFollow(parentFD, name)
+	if err == nil {
+		if expectedSt != nil {
+			var openSt unix.Stat_t
+			if statErr := unix.Fstat(fd, &openSt); statErr != nil || openSt.Dev != expectedSt.Dev || openSt.Ino != expectedSt.Ino {
+				_ = unix.Close(fd)
+				if statErr != nil {
+					return -1, nil, statErr
+				}
+				return -1, nil, unix.ELOOP
+			}
+			origPerm := uint32(expectedSt.Mode) & 0o7777
+			if origPerm&0o700 != 0o700 {
+				if unix.Fchmod(fd, origPerm|0o700) == nil {
+					restored := false
+					return fd, func() {
+						if !restored {
+							restored = true
+							_ = unix.Fchmod(fd, origPerm)
+						}
+					}, nil
+				}
+			}
+		}
+		return fd, func() {}, nil
+	}
+	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) {
+		return -1, nil, err
+	}
+	return openUnreadableChildDirVerified(parentFD, name, expectedSt)
+}
+
+func openRegularAtForRead(parentFD int, name string) (*os.File, unix.Stat_t, func(), error) {
+	f, st, err := openRegularAtNoFollow(parentFD, name)
+	if err == nil {
+		return f, st, func() {}, nil
+	}
+	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) {
+		return nil, st, nil, err
+	}
+	return openUnreadableRegularVerified(parentFD, name)
+}
+
 func openRegularAtNoFollow(parentFD int, name string) (*os.File, unix.Stat_t, error) {
 	var st unix.Stat_t
 	if err := validateSingleComponent(name); err != nil {
@@ -1092,10 +1180,10 @@ func withWritableDirFD(dirFD int, fn func() error) error {
 		return err
 	}
 	origPerm := uint32(st.Mode) & 0o7777
-	if origPerm&0o200 != 0 {
+	if origPerm&0o300 == 0o300 {
 		return err
 	}
-	if chmodErr := unix.Fchmod(dirFD, origPerm|0o200); chmodErr != nil {
+	if chmodErr := unix.Fchmod(dirFD, origPerm|0o300); chmodErr != nil {
 		return err
 	}
 	defer func() { _ = unix.Fchmod(dirFD, origPerm) }()

@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -408,4 +409,115 @@ func TestPrepareUpperDiff_MaxBytesLimit(t *testing.T) {
 	plan, err := PrepareUpperDiff(upper, 128, ArtifactFilter{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(128), plan.TotalBytes)
+}
+
+func TestDiffAndCommit_UnprivilegedMode0000DirectoriesAndFiles(t *testing.T) {
+	lower := realTempDir(t)
+	upper := realTempDir(t)
+
+	emptyZeroUpper := filepath.Join(upper, "empty_zero")
+	popZeroUpper := filepath.Join(upper, "populated_zero")
+	require.NoError(t, os.MkdirAll(emptyZeroUpper, 0o755))
+	require.NoError(t, os.MkdirAll(popZeroUpper, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(popZeroUpper, "file.txt"), []byte("inside-0000"), 0o644))
+	zeroFileUpper := filepath.Join(popZeroUpper, "zero_file.bin")
+	require.NoError(t, os.WriteFile(zeroFileUpper, []byte("unreadable-file"), 0o644))
+	require.NoError(t, os.Chmod(zeroFileUpper, 0o000))
+	require.NoError(t, os.Chmod(emptyZeroUpper, 0o000))
+	require.NoError(t, os.Chmod(popZeroUpper, 0o000))
+
+	t.Cleanup(func() {
+		_ = os.Chmod(emptyZeroUpper, 0o755)
+		_ = os.Chmod(popZeroUpper, 0o755)
+		_ = os.Chmod(zeroFileUpper, 0o644)
+		_ = os.Chmod(filepath.Join(lower, "empty_zero"), 0o755)
+		_ = os.Chmod(filepath.Join(lower, "populated_zero"), 0o755)
+		_ = os.Chmod(filepath.Join(lower, "populated_zero", "zero_file.bin"), 0o644)
+	})
+
+	plan, err := PrepareUpperDiff(upper, 0, ArtifactFilter{})
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, plan.WriteTarGz(context.Background(), &buf))
+	records := decodeTarGz(t, buf.Bytes())
+	byName := make(map[string]tarRecord, len(records))
+	for _, rec := range records {
+		byName[rec.Name] = rec
+	}
+
+	require.Contains(t, byName, "empty_zero/")
+	assert.Equal(t, int64(0), byName["empty_zero/"].Mode)
+	require.Contains(t, byName, "populated_zero/")
+	assert.Equal(t, int64(0), byName["populated_zero/"].Mode)
+	require.Contains(t, byName, "populated_zero/file.txt")
+	assert.Equal(t, "inside-0000", byName["populated_zero/file.txt"].Body)
+	require.Contains(t, byName, "populated_zero/zero_file.bin")
+	assert.Equal(t, int64(0), byName["populated_zero/zero_file.bin"].Mode)
+	assert.Equal(t, "unreadable-file", byName["populated_zero/zero_file.bin"].Body)
+
+	// Upper mode-0000 permissions must remain restored on disk after diff scan and stream.
+	emptyUpperInfo, err := os.Lstat(emptyZeroUpper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), emptyUpperInfo.Mode().Perm())
+	popUpperInfo, err := os.Lstat(popZeroUpper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), popUpperInfo.Mode().Perm())
+
+	// Commit must populate children before applying final mode 0000 in post-order,
+	// AND a second idempotent commit into an already-0000 lower directory must also succeed.
+	_, err = CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+	_, err = CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+
+	emptyLowerInfo, err := os.Lstat(filepath.Join(lower, "empty_zero"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), emptyLowerInfo.Mode().Perm())
+	popLowerInfo, err := os.Lstat(filepath.Join(lower, "populated_zero"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), popLowerInfo.Mode().Perm())
+
+	// Unlock temporarily to verify committed child contents and mode-0000 file inside lower.
+	require.NoError(t, os.Chmod(filepath.Join(lower, "populated_zero"), 0o755))
+	gotText, err := os.ReadFile(filepath.Join(lower, "populated_zero", "file.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "inside-0000", string(gotText))
+	zeroLowerInfo, err := os.Lstat(filepath.Join(lower, "populated_zero", "zero_file.bin"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), zeroLowerInfo.Mode().Perm())
+}
+
+func TestCommitUpper_MidMergeFailurePreservesUpperAndRetriesIdempotently(t *testing.T) {
+	lower := realTempDir(t)
+	upper := realTempDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "01_first.txt"), []byte("first"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "02_second.txt"), []byte("second"), 0o644))
+
+	CommitFaultHookForTesting = func(entryName string) error {
+		if entryName == "02_second.txt" {
+			return syscall.ENOSPC
+		}
+		return nil
+	}
+	t.Cleanup(func() { CommitFaultHookForTesting = nil })
+
+	_, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.ErrorIs(t, err, syscall.ENOSPC)
+
+	// Earlier entry landed, failed entry left no partial file, and upper stays intact for retry.
+	firstBytes, err := os.ReadFile(filepath.Join(lower, "01_first.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "first", string(firstBytes))
+	_, err = os.Lstat(filepath.Join(lower, "02_second.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	CommitFaultHookForTesting = nil
+	stats, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, stats.FilesWritten)
+
+	secondBytes, err := os.ReadFile(filepath.Join(lower, "02_second.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "second", string(secondBytes))
 }

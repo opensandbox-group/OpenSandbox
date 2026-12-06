@@ -457,8 +457,10 @@ func (e *ExecdClient) IsolatedDiff(ctx context.Context, sessionID string, opts .
 	return resp.Body, nil
 }
 
-// IsolatedCommit atomically merges persisted overlay upper changes back into
-// their lower workspace mounts in shallow-to-deep mount order.
+// IsolatedCommit merges persisted overlay upper changes back into their lower
+// workspace mounts in shallow-to-deep mount order. Each file/symlink is staged
+// and renamed atomically, while whole-tree merges are forward-idempotent on retry
+// (upper is preserved intact if a mid-merge I/O or ENOSPC error occurs).
 func (e *ExecdClient) IsolatedCommit(ctx context.Context, sessionID string, req IsolatedCommitRequest) (*IsolatedCommitResult, error) {
 	if sessionID == "" {
 		return nil, &InvalidArgumentError{Field: "sessionID", Message: "must not be empty"}

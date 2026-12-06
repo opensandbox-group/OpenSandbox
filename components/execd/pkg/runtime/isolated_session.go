@@ -115,8 +115,8 @@ type sessionNamespacePinner func(
 type isolatedSession struct {
 	id                    string
 	mu                    sync.RWMutex
-	runMu                 sync.Mutex   // serializes concurrent Run and Commit calls
-	artifactMu            sync.RWMutex // RLock: diff + files; Lock: commit
+	runMu                 sync.Mutex   // serializes concurrent Run, BackgroundRun, Diff, and Commit calls
+	artifactMu            sync.RWMutex // RLock: files proxy; Lock: Diff and Commit (lock order: runMu -> artifactMu -> mu -> operationMu)
 	operationMu           sync.Mutex   // protects filesystem-operation admission
 	activeOperations      int
 	operationsDrained     chan struct{} // closed when activeOperations reaches zero

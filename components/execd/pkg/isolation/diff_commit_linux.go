@@ -18,6 +18,7 @@ package isolation
 
 import (
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
@@ -38,4 +39,134 @@ func openUnreadableChildDirForRemoval(parentFD int, name string) (int, error) {
 	procFDPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
 	_ = unix.Chmod(procFDPath, 0o700)
 	return unix.Open(procFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+}
+
+// openUnreadableChildDirVerified opens an unreadable (e.g. mode-0000) child
+// directory without following symlinks by pinning it with O_PATH|O_DIRECTORY|O_NOFOLLOW,
+// verifying (dev, ino) against expectedSt, temporarily adding owner rwx (0700),
+// and returning an idempotent restore closure that resets origPerm via Fchmod.
+func openUnreadableChildDirVerified(
+	parentFD int,
+	name string,
+	expectedSt *unix.Stat_t,
+) (int, func(), error) {
+	if err := validateSingleComponent(name); err != nil {
+		return -1, nil, err
+	}
+	pathFD, err := unix.Openat(parentFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, nil, err
+	}
+	var pathSt unix.Stat_t
+	if err := unix.Fstat(pathFD, &pathSt); err != nil {
+		_ = unix.Close(pathFD)
+		return -1, nil, err
+	}
+	if (uint32(pathSt.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		_ = unix.Close(pathFD)
+		return -1, nil, unix.ENOTDIR
+	}
+	if expectedSt != nil && (pathSt.Dev != expectedSt.Dev || pathSt.Ino != expectedSt.Ino) {
+		_ = unix.Close(pathFD)
+		return -1, nil, unix.ELOOP
+	}
+
+	origPerm := uint32(pathSt.Mode) & 0o7777
+	procFDPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
+	if err := unix.Chmod(procFDPath, origPerm|0o700); err != nil {
+		_ = unix.Close(pathFD)
+		return -1, nil, err
+	}
+	dirFD, err := unix.Open(procFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Chmod(procFDPath, origPerm)
+		_ = unix.Close(pathFD)
+		return -1, nil, err
+	}
+	_ = unix.Close(pathFD)
+
+	var openSt unix.Stat_t
+	if err := unix.Fstat(dirFD, &openSt); err != nil || openSt.Dev != pathSt.Dev || openSt.Ino != pathSt.Ino {
+		_ = unix.Fchmod(dirFD, origPerm)
+		_ = unix.Close(dirFD)
+		if err != nil {
+			return -1, nil, err
+		}
+		return -1, nil, unix.ELOOP
+	}
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			_ = unix.Fchmod(dirFD, origPerm)
+		}
+	}
+	return dirFD, restore, nil
+}
+
+// openUnreadableRegularVerified opens an unreadable (e.g. mode-0000) regular
+// file without following symlinks via O_PATH|O_NOFOLLOW + /proc/self/fd,
+// verifying (dev, ino) and returning a restore closure that resets origPerm.
+func openUnreadableRegularVerified(
+	parentFD int,
+	name string,
+) (*os.File, unix.Stat_t, func(), error) {
+	var st unix.Stat_t
+	if err := validateSingleComponent(name); err != nil {
+		return nil, st, nil, err
+	}
+	pathFD, err := unix.Openat(parentFD, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, st, nil, err
+	}
+	if err := unix.Fstat(pathFD, &st); err != nil {
+		_ = unix.Close(pathFD)
+		return nil, st, nil, err
+	}
+	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFREG {
+		_ = unix.Close(pathFD)
+		return nil, st, nil, fmt.Errorf("not a regular file (mode %#o)", uint32(st.Mode))
+	}
+
+	origPerm := uint32(st.Mode) & 0o7777
+	procFDPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
+	if err := unix.Chmod(procFDPath, origPerm|0o400); err != nil {
+		_ = unix.Close(pathFD)
+		return nil, st, nil, err
+	}
+	fd, err := unix.Open(procFDPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Chmod(procFDPath, origPerm)
+		_ = unix.Close(pathFD)
+		return nil, st, nil, err
+	}
+	_ = unix.Close(pathFD)
+
+	var openSt unix.Stat_t
+	if err := unix.Fstat(fd, &openSt); err != nil ||
+		openSt.Dev != st.Dev ||
+		openSt.Ino != st.Ino ||
+		(uint32(openSt.Mode)&unix.S_IFMT) != unix.S_IFREG {
+		_ = unix.Fchmod(fd, origPerm)
+		_ = unix.Close(fd)
+		if err != nil {
+			return nil, st, nil, err
+		}
+		return nil, st, nil, unix.ELOOP
+	}
+	_ = unix.SetNonblock(fd, false)
+	f := os.NewFile(uintptr(fd), name)
+	if f == nil {
+		_ = unix.Fchmod(fd, origPerm)
+		_ = unix.Close(fd)
+		return nil, st, nil, fmt.Errorf("invalid file descriptor")
+	}
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			_ = unix.Fchmod(int(f.Fd()), origPerm)
+		}
+	}
+	return f, st, restore, nil
 }

@@ -125,7 +125,7 @@ def sync_detailed(
 ) -> Response[ErrorResponse | IsolatedCommitResponse]:
     """Commit persisted overlay upper changes into lower mounts
 
-     Atomically merges changes from the session's persisted overlay upper
+     Merges changes from the session's persisted overlay upper
     directories back into their lower workspace mounts in shallow-to-deep
     mount order (for example `/` before `/workspace`), applying both kernel
     overlayfs (`0/0` char-device whiteouts and `overlay.opaque` xattrs) and
@@ -133,11 +133,22 @@ def sync_detailed(
     symlinks in upper or lower layers. Internal execd staging and
     background-run control files are excluded.
 
+    All target overlays, upper entries, and nested submount ancestry are
+    pre-validated before any lower write begins, and each individual regular
+    file or symlink is installed via a sibling staged temp entry plus atomic
+    `renameat` (never leaving a half-written file). Whole-tree and
+    multi-overlay merges are not transactional across entries: if a
+    mid-merge filesystem error (such as `ENOSPC` or an I/O failure)
+    interrupts the commit, earlier entries/overlays remain applied in the
+    lower mount(s) while all upper directories stay intact (`upper_reset`
+    never runs on error) so the caller can remediate the error and retry
+    `commit` idempotently.
+
     When `reset_upper_after` is `true`, committed upper and work
-    directories are cleared after the merge, and an active session's
-    bubblewrap shell is restarted cleanly over a fresh overlay mount on top
-    of the newly committed lower directory (in-memory shell variables reset
-    while the `session_id` remains active).
+    directories are cleared only after all selected overlays finish merging,
+    and an active session's bubblewrap shell is restarted cleanly over a
+    fresh overlay mount on top of the newly committed lower directory
+    (in-memory shell variables reset while the `session_id` remains active).
 
     Args:
         session_id (UUID):
@@ -172,7 +183,7 @@ def sync(
 ) -> ErrorResponse | IsolatedCommitResponse | None:
     """Commit persisted overlay upper changes into lower mounts
 
-     Atomically merges changes from the session's persisted overlay upper
+     Merges changes from the session's persisted overlay upper
     directories back into their lower workspace mounts in shallow-to-deep
     mount order (for example `/` before `/workspace`), applying both kernel
     overlayfs (`0/0` char-device whiteouts and `overlay.opaque` xattrs) and
@@ -180,11 +191,22 @@ def sync(
     symlinks in upper or lower layers. Internal execd staging and
     background-run control files are excluded.
 
+    All target overlays, upper entries, and nested submount ancestry are
+    pre-validated before any lower write begins, and each individual regular
+    file or symlink is installed via a sibling staged temp entry plus atomic
+    `renameat` (never leaving a half-written file). Whole-tree and
+    multi-overlay merges are not transactional across entries: if a
+    mid-merge filesystem error (such as `ENOSPC` or an I/O failure)
+    interrupts the commit, earlier entries/overlays remain applied in the
+    lower mount(s) while all upper directories stay intact (`upper_reset`
+    never runs on error) so the caller can remediate the error and retry
+    `commit` idempotently.
+
     When `reset_upper_after` is `true`, committed upper and work
-    directories are cleared after the merge, and an active session's
-    bubblewrap shell is restarted cleanly over a fresh overlay mount on top
-    of the newly committed lower directory (in-memory shell variables reset
-    while the `session_id` remains active).
+    directories are cleared only after all selected overlays finish merging,
+    and an active session's bubblewrap shell is restarted cleanly over a
+    fresh overlay mount on top of the newly committed lower directory
+    (in-memory shell variables reset while the `session_id` remains active).
 
     Args:
         session_id (UUID):
@@ -214,7 +236,7 @@ async def asyncio_detailed(
 ) -> Response[ErrorResponse | IsolatedCommitResponse]:
     """Commit persisted overlay upper changes into lower mounts
 
-     Atomically merges changes from the session's persisted overlay upper
+     Merges changes from the session's persisted overlay upper
     directories back into their lower workspace mounts in shallow-to-deep
     mount order (for example `/` before `/workspace`), applying both kernel
     overlayfs (`0/0` char-device whiteouts and `overlay.opaque` xattrs) and
@@ -222,11 +244,22 @@ async def asyncio_detailed(
     symlinks in upper or lower layers. Internal execd staging and
     background-run control files are excluded.
 
+    All target overlays, upper entries, and nested submount ancestry are
+    pre-validated before any lower write begins, and each individual regular
+    file or symlink is installed via a sibling staged temp entry plus atomic
+    `renameat` (never leaving a half-written file). Whole-tree and
+    multi-overlay merges are not transactional across entries: if a
+    mid-merge filesystem error (such as `ENOSPC` or an I/O failure)
+    interrupts the commit, earlier entries/overlays remain applied in the
+    lower mount(s) while all upper directories stay intact (`upper_reset`
+    never runs on error) so the caller can remediate the error and retry
+    `commit` idempotently.
+
     When `reset_upper_after` is `true`, committed upper and work
-    directories are cleared after the merge, and an active session's
-    bubblewrap shell is restarted cleanly over a fresh overlay mount on top
-    of the newly committed lower directory (in-memory shell variables reset
-    while the `session_id` remains active).
+    directories are cleared only after all selected overlays finish merging,
+    and an active session's bubblewrap shell is restarted cleanly over a
+    fresh overlay mount on top of the newly committed lower directory
+    (in-memory shell variables reset while the `session_id` remains active).
 
     Args:
         session_id (UUID):
@@ -259,7 +292,7 @@ async def asyncio(
 ) -> ErrorResponse | IsolatedCommitResponse | None:
     """Commit persisted overlay upper changes into lower mounts
 
-     Atomically merges changes from the session's persisted overlay upper
+     Merges changes from the session's persisted overlay upper
     directories back into their lower workspace mounts in shallow-to-deep
     mount order (for example `/` before `/workspace`), applying both kernel
     overlayfs (`0/0` char-device whiteouts and `overlay.opaque` xattrs) and
@@ -267,11 +300,22 @@ async def asyncio(
     symlinks in upper or lower layers. Internal execd staging and
     background-run control files are excluded.
 
+    All target overlays, upper entries, and nested submount ancestry are
+    pre-validated before any lower write begins, and each individual regular
+    file or symlink is installed via a sibling staged temp entry plus atomic
+    `renameat` (never leaving a half-written file). Whole-tree and
+    multi-overlay merges are not transactional across entries: if a
+    mid-merge filesystem error (such as `ENOSPC` or an I/O failure)
+    interrupts the commit, earlier entries/overlays remain applied in the
+    lower mount(s) while all upper directories stay intact (`upper_reset`
+    never runs on error) so the caller can remediate the error and retry
+    `commit` idempotently.
+
     When `reset_upper_after` is `true`, committed upper and work
-    directories are cleared after the merge, and an active session's
-    bubblewrap shell is restarted cleanly over a fresh overlay mount on top
-    of the newly committed lower directory (in-memory shell variables reset
-    while the `session_id` remains active).
+    directories are cleared only after all selected overlays finish merging,
+    and an active session's bubblewrap shell is restarted cleanly over a
+    fresh overlay mount on top of the newly committed lower directory
+    (in-memory shell variables reset while the `session_id` remains active).
 
     Args:
         session_id (UUID):

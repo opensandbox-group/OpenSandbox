@@ -108,6 +108,11 @@ public interface IIsolationSessionArtifacts : IIsolationSession
         string? path = null,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Merges persisted overlay upper changes into lower mounts in shallow-to-deep mount order
+    /// (per-entry atomic staged replacement; upper directories remain intact on mid-merge I/O error
+    /// for idempotent retry).
+    /// </summary>
     Task<IsolatedCommitResult> CommitAsync(
         IsolatedCommitRequest? request = null,
         CancellationToken cancellationToken = default);
@@ -130,6 +135,11 @@ public interface IIsolatedSessionsArtifacts : IIsolatedSessions
         string? path = null,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Merges persisted overlay upper changes of <paramref name="sessionId"/> into lower mounts
+    /// (per-entry atomic staged replacement; upper directories remain intact on mid-merge I/O error
+    /// for idempotent retry).
+    /// </summary>
     Task<IsolatedCommitResult> CommitAsync(
         string sessionId,
         IsolatedCommitRequest? request = null,

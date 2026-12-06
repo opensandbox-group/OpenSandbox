@@ -41,9 +41,11 @@ type resolvedPersistedOverlay struct {
 }
 
 // PrepareIsolatedSessionDiff validates the session and target persisted overlay,
-// pre-scans upper under the session artifact read lock (enforcing DiffMaxBytes
-// before HTTP headers are sent), and returns a streaming writer plus an
-// idempotent release callback.
+// pre-scans upper while holding exclusive guards against all session upper
+// writers (Run, RunBackground, files mutations, and Commit), enforces
+// DiffMaxBytes before HTTP headers are sent, and returns a streaming writer
+// plus an idempotent release callback that holds those writer guards until the
+// archive stream finishes.
 func (r *IsolatedRunner) PrepareIsolatedSessionDiff(
 	id string,
 	targetPath string,
@@ -56,7 +58,12 @@ func (r *IsolatedRunner) PrepareIsolatedSessionDiff(
 		return nil, nil, ErrDiffUnsupported
 	}
 
-	s.artifactMu.RLock()
+	// Strict lock order: s.runMu -> s.artifactMu -> s.mu -> s.operationMu.
+	// Holding both runMu and artifactMu exclusively through release() prevents
+	// foreground runs, new detached background runs, files-API writes, and
+	// commits from mutating upper between pre-scan and WriteTarGz completion.
+	s.runMu.Lock()
+	s.artifactMu.Lock()
 	released := false
 	releaseOnce := sync.Once{}
 	var opAdmitted bool
@@ -73,7 +80,8 @@ func (r *IsolatedRunner) PrepareIsolatedSessionDiff(
 					s.mu.Unlock()
 				}
 			}
-			s.artifactMu.RUnlock()
+			s.artifactMu.Unlock()
+			s.runMu.Unlock()
 		})
 	}
 	defer func() {
@@ -131,11 +139,15 @@ func (r *IsolatedRunner) DiffUpper(id string, w io.Writer) error {
 	return streamFn(context.Background(), w)
 }
 
-// CommitIsolatedSession atomically merges persisted overlay upper directories
-// into their lower mounts in shallow-to-deep mount order. When ResetUpperAfter
-// is true, any live bwrap generation is cleanly stopped before merging,
-// committed upper/work directories are cleared while unmounted, and a fresh
-// bwrap generation is started over the newly committed lower mounts.
+// CommitIsolatedSession merges persisted overlay upper directories into their
+// lower mounts in shallow-to-deep mount order. Each regular file and symlink is
+// staged and renamed atomically; if a mid-merge filesystem error interrupts the
+// commit, earlier entries remain applied in lower while all upper directories
+// stay intact (upper_reset never runs on error) so callers can retry idempotently.
+// When ResetUpperAfter is true, any live bwrap generation is cleanly stopped
+// before merging, committed upper/work directories are cleared only after all
+// selected overlays finish merging, and a fresh bwrap generation is started
+// over the newly committed lower mounts.
 func (r *IsolatedRunner) CommitIsolatedSession(
 	id string,
 	opts IsolatedCommitOptions,
@@ -210,7 +222,7 @@ func (r *IsolatedRunner) CommitIsolatedSession(
 		lowerFD, openErr := isolation.OpenDescendantDirNoFollow(ancRoot, target.path)
 		if openErr != nil {
 			if opts.ResetUpperAfter {
-				log.Error("isolated session: open lower %s (%s) failed after stopping session: %v", id, target.path, openErr)
+				r.restartSessionAfterFailedResetCommit(id, s, openErr)
 			}
 			return nil, fmt.Errorf("open lower overlay %s: %w", target.path, openErr)
 		}
@@ -220,8 +232,7 @@ func (r *IsolatedRunner) CommitIsolatedSession(
 		totalDeleted += stats.EntriesDeleted
 		if commitErr != nil {
 			if opts.ResetUpperAfter {
-				// Leave session dead if merge failed mid-way after stopping bwrap.
-				log.Error("isolated session: commit %s (%s) failed after stopping session: %v", id, target.path, commitErr)
+				r.restartSessionAfterFailedResetCommit(id, s, commitErr)
 			}
 			return nil, fmt.Errorf("commit overlay %s: %w", target.path, commitErr)
 		}
@@ -271,6 +282,19 @@ func (r *IsolatedRunner) CommitIsolatedSession(
 func (r *IsolatedRunner) CommitUpper(id string) error {
 	_, err := r.CommitIsolatedSession(id, IsolatedCommitOptions{})
 	return err
+}
+
+// restartSessionAfterFailedResetCommit restarts bwrap with upper/work untouched
+// when a commit with ResetUpperAfter=true fails before clearing upper, keeping
+// the session active so the caller can remediate the error and retry commit.
+func (r *IsolatedRunner) restartSessionAfterFailedResetCommit(id string, s *isolatedSession, cause error) {
+	suppressed := s.prepareForRestartAfterReset()
+	if startErr := s.start(); startErr != nil {
+		log.Error("isolated session: commit %s failed (%v) and session restart failed: %v", id, cause, startErr)
+		return
+	}
+	doneCh := s.doneCh
+	go r.cleanupExitedSession(id, s, doneCh, suppressed)
 }
 
 func pathVariants(p string) []string {

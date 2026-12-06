@@ -199,7 +199,7 @@ Under `/v1/isolated/` on execd. Use `X-EXECD-ACCESS-TOKEN` when execd has an acc
 | `GET` | `/session/{id}/runs/{runId}` | Background run status: `running`, `exit_code`, `error`, timestamps. |
 | `GET` | `/session/{id}/runs/{runId}/logs` | Background run combined output as plain text, with byte-cursor pagination. |
 | `GET` | `/session/{id}/diff` | Stream a persisted overlay's copy-on-write upper directory as an OCI-compatible `.tar.gz` archive (`?path=<mount>` when multiple persisted overlays exist). |
-| `POST` | `/session/{id}/commit` | Atomically merge persisted overlay upper changes back into lower workspace mounts (`paths`, `reset_upper_after`). |
+| `POST` | `/session/{id}/commit` | Merge persisted overlay upper changes back into lower workspace mounts (`paths`, `reset_upper_after`). |
 | `DELETE` | `/session/{id}` | Destroy. |
 | `GET` | `/capabilities` | Probe. |
 
@@ -302,7 +302,7 @@ A session can carry **several independent overlay mounts** via the `overlays` re
 Sessions with at least one persisted overlay mount (`mode: "overlay"` with `persist: true`, the default) support two composable ways to recover copy-on-write changes before deleting the session:
 
 - **`GET /v1/isolated/session/{id}/diff`** — streams an OCI-compatible `.tar.gz` archive of a persisted overlay's upper directory without modifying the lower workspace.
-- **`POST /v1/isolated/session/{id}/commit`** — atomically merges persisted overlay upper changes back into their lower workspace mounts in pure Go without shelling out to `mount` or `rsync`.
+- **`POST /v1/isolated/session/{id}/commit`** — merges persisted overlay upper changes back into their lower workspace mounts in pure Go without shelling out to `mount` or `rsync`.
 
 Both operations ignore internal `execd` staging files (`.osb-staging-*`) and detached background-run control files (`.execd/background-runs` and root fallback `<run_id>.{log,code,sh}` markers), and both return `409 SESSION_BUSY` while a detached background run is still active on the session.
 
@@ -320,7 +320,8 @@ Both operations ignore internal `execd` staging files (`.osb-staging-*`) and det
 - Accepts an optional JSON body `{"paths": [...], "reset_upper_after": false}` (an empty or omitted body commits all persisted overlays with `reset_upper_after: false`).
 - Multi-overlay commits always apply in shallow-to-deep mount order (matching `bwrap` mount order, e.g. `/` before `/workspace`), regardless of the order in `paths`. Unknown, duplicate, or non-persisted-overlay paths fail with `400 INVALID_REQUEST_BODY` before mutating any lower directory.
 - Returns `{"committed_paths": [...], "files_written": N, "entries_deleted": M, "upper_reset": bool}`.
-- Every upper scan and lower mutation uses FD-pinned, non-symlink-following operations (`O_DIRECTORY | O_NOFOLLOW`, `openat`, atomic staged temp files + `renameat`), preventing symlink-escape attacks from either `upper` or `lower` while stripping `setuid`/`setgid` bits on committed regular files.
+- Every upper scan and lower mutation uses FD-pinned, non-symlink-following operations (`O_DIRECTORY | O_NOFOLLOW`, `openat`, per-entry staged temp files + atomic `renameat`), preventing symlink-escape attacks from either `upper` or `lower` while stripping `setuid`/`setgid` bits on committed regular files.
+- **Partial-failure & idempotent retry semantics:** all selected overlays and upper trees are pre-validated before any lower directory is touched, and each individual regular file or symlink replacement is installed atomically via `renameat` (never leaving a half-written file). Multi-entry and multi-overlay commits are **not** transactional across the whole workspace tree: if an I/O or `ENOSPC` error interrupts the merge mid-way, earlier entries/overlays remain applied in the lower workspace while `upper` is preserved intact (`upper_reset` never runs on error), allowing callers to free space and retry `commit` idempotently.
 - **`reset_upper_after: true` vs. `false` and kernel `overlayfs` semantics:** because Linux `overlayfs` pins `<work>/work`, caches dentry lookups, and treats direct mutations to underlying lower filesystems under a live mount as undefined behavior, setting `reset_upper_after: true` cleanly stops the current `bwrap` generation before merging, clears the contents of each committed upper directory and persisted work directory while unmounted, and starts a fresh `bwrap` shell on the same `session_id` over the newly committed lower mounts (resetting in-memory shell variables and functions while keeping `session_id` active). With `reset_upper_after: false` (the default), the `bwrap` shell and its in-memory variables stay running and `upper` continues shadowing `lower`; if you mutated the overlay via `session.files.*` (`.wh.*` markers) or share the lower directory across concurrent sessions and need a clean kernel `overlayfs` mount for subsequent `session.run` calls, set `reset_upper_after: true`.
 
 ### Examples

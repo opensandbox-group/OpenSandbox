@@ -107,7 +107,7 @@ class IsolationSessionSync(Protocol):
         paths: list[str] | None = None,
         reset_upper_after: bool = False,
     ) -> IsolatedCommitResult:
-        """Atomically merge persisted overlay upper changes into lower mounts."""
+        """Merge persisted overlay upper changes into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry)."""
         ...
 
     def delete(self) -> None: ...
@@ -116,9 +116,7 @@ class IsolationSessionSync(Protocol):
 class IsolationServiceSync(Protocol):
     """Sync service for managing namespace-isolated bash sessions."""
 
-    def create(
-        self, request: CreateIsolatedSessionRequest
-    ) -> IsolationSessionSync: ...
+    def create(self, request: CreateIsolatedSessionRequest) -> IsolationSessionSync: ...
 
     def attach(self, session_id: str) -> IsolationSessionSync:
         """Rebuild a session handle from an existing ``session_id``.
@@ -134,9 +132,7 @@ class IsolationServiceSync(Protocol):
 
     def list(self) -> list[IsolatedSessionSummary]: ...
 
-    def diff(
-        self, session_id: str, *, path: str | None = None
-    ) -> bytes:
+    def diff(self, session_id: str, *, path: str | None = None) -> bytes:
         """Download a persisted overlay upper directory as ``.tar.gz`` bytes."""
         ...
 
@@ -153,7 +149,7 @@ class IsolationServiceSync(Protocol):
         paths: list[str] | None = None,
         reset_upper_after: bool = False,
     ) -> IsolatedCommitResult:
-        """Atomically merge persisted overlay upper changes into lower mounts."""
+        """Merge persisted overlay upper changes into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry)."""
         ...
 
     def run_once(
@@ -187,9 +183,7 @@ class IsolationServiceSyncMixin:
     interface methods).
     """
 
-    def create(
-        self, request: CreateIsolatedSessionRequest
-    ) -> IsolationSessionSync: ...
+    def create(self, request: CreateIsolatedSessionRequest) -> IsolationSessionSync: ...
 
     def run_once(
         self,

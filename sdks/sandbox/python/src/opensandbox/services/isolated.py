@@ -110,7 +110,7 @@ class IsolationSession(Protocol):
         paths: list[str] | None = None,
         reset_upper_after: bool = False,
     ) -> IsolatedCommitResult:
-        """Atomically merge persisted overlay upper changes into lower mounts."""
+        """Merge persisted overlay upper changes into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry)."""
         ...
 
     async def delete(self) -> None: ...
@@ -145,9 +145,7 @@ class IsolationService(Protocol):
 
     async def list(self) -> list[IsolatedSessionSummary]: ...
 
-    async def diff(
-        self, session_id: str, *, path: str | None = None
-    ) -> bytes:
+    async def diff(self, session_id: str, *, path: str | None = None) -> bytes:
         """Download a persisted overlay upper directory as ``.tar.gz`` bytes."""
         ...
 
@@ -164,7 +162,7 @@ class IsolationService(Protocol):
         paths: list[str] | None = None,
         reset_upper_after: bool = False,
     ) -> IsolatedCommitResult:
-        """Atomically merge persisted overlay upper changes into lower mounts."""
+        """Merge persisted overlay upper changes into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry)."""
         ...
 
     async def run_once(

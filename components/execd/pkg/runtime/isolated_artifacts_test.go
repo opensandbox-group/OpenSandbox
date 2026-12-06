@@ -24,6 +24,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,4 +349,164 @@ func TestIsolatedSessionCommit_NestedSymlinkEscapeAndProtectedUpperRoot(t *testi
 	assert.Equal(t, 0, symRes.EntriesDeleted)
 	_, err = os.Stat(realIsolationDir)
 	require.NoError(t, err, "real backing directory of symlinked UpperRoot must remain intact")
+}
+
+type blockingStreamWriter struct {
+	buf       bytes.Buffer
+	entered   chan struct{}
+	unblock   <-chan struct{}
+	enterOnce atomic.Bool
+}
+
+func (w *blockingStreamWriter) Write(p []byte) (int, error) {
+	if w.enterOnce.CompareAndSwap(false, true) {
+		close(w.entered)
+		<-w.unblock
+	}
+	return w.buf.Write(p)
+}
+
+func TestIsolatedSessionDiff_SerializesUpperWritersWhileStreaming(t *testing.T) {
+	runner := newRealDirTestRunner(t, 64<<10)
+	t.Cleanup(runner.StopGC)
+
+	wsRW := realTempDir(t)
+	wsDir := realTempDir(t)
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: wsRW, Mode: "rw"},
+			{Path: wsDir, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
+
+	mv, err := runner.GetMergedView(id)
+	require.NoError(t, err)
+	require.NoError(t, mv.WriteFile(filepath.Join(wsDir, "snapshot.txt"), []byte("initial"), 0o644))
+
+	streamFn, release, err := runner.PrepareIsolatedSessionDiff(id, wsDir)
+	require.NoError(t, err)
+
+	unblock := make(chan struct{})
+	bw := &blockingStreamWriter{
+		entered: make(chan struct{}),
+		unblock: unblock,
+	}
+	diffErrCh := make(chan error, 1)
+	go func() {
+		defer release()
+		diffErrCh <- streamFn(context.Background(), bw)
+	}()
+	<-bw.entered
+
+	// Launch concurrent foreground run, background run, VFS write, and lease acquisition.
+	var writerCompleted atomic.Int32
+	fgErrCh := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := runner.RunInIsolatedSession(ctx, id, "echo after_diff", nil, nil)
+		writerCompleted.Add(1)
+		fgErrCh <- err
+	}()
+
+	bgErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := runner.RunInIsolatedSessionBackground(id, "true", nil)
+		writerCompleted.Add(1)
+		bgErrCh <- err
+	}()
+
+	fsErrCh := make(chan error, 1)
+	go func() {
+		err := mv.WriteFile(filepath.Join(wsDir, "snapshot.txt"), []byte("mutated-after"), 0o644)
+		writerCompleted.Add(1)
+		fsErrCh <- err
+	}()
+
+	leaseErrCh := make(chan error, 1)
+	go func() {
+		leaseMV, leaseRel, err := runner.GetMergedViewWithLease(id)
+		if err == nil {
+			err = leaseMV.WriteFile(filepath.Join(wsDir, "from_lease.txt"), []byte("lease"), 0o644)
+			leaseRel()
+		}
+		writerCompleted.Add(1)
+		leaseErrCh <- err
+	}()
+
+	// None of the upper writers may proceed or increment activeBackgroundRuns while Diff streams.
+	time.Sleep(60 * time.Millisecond)
+	assert.Zero(t, writerCompleted.Load(), "upper writers must block until Diff release() completes")
+	s := runner.lookup(id)
+	require.NotNil(t, s)
+	assert.Zero(t, s.activeBackgroundRuns.Load(), "background run must not bypass Diff writer guard")
+
+	close(unblock)
+	require.NoError(t, <-diffErrCh)
+	assert.Equal(t, []string{"snapshot.txt"}, readTarNames(t, bw.buf.Bytes()))
+
+	require.NoError(t, <-fgErrCh)
+	require.NoError(t, <-bgErrCh)
+	require.NoError(t, <-fsErrCh)
+	require.NoError(t, <-leaseErrCh)
+}
+
+func TestIsolatedSessionCommit_MidMergeFailurePreservesUpperAndRetriesWithReset(t *testing.T) {
+	runner := newRealDirTestRunner(t, 64<<10)
+	t.Cleanup(runner.StopGC)
+
+	wsRoot := realTempDir(t)
+	wsSub := filepath.Join(wsRoot, "sub")
+	require.NoError(t, os.MkdirAll(wsSub, 0o755))
+
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: wsRoot, Mode: "overlay"},
+			{Path: wsSub, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
+
+	mv, err := runner.GetMergedView(id)
+	require.NoError(t, err)
+	require.NoError(t, mv.WriteFile(filepath.Join(wsRoot, "root_ok.txt"), []byte("r1"), 0o644))
+	require.NoError(t, mv.WriteFile(filepath.Join(wsSub, "sub_fail_once.txt"), []byte("s1"), 0o644))
+
+	isolation.CommitFaultHookForTesting = func(entryName string) error {
+		if entryName == "sub_fail_once.txt" {
+			return syscall.ENOSPC
+		}
+		return nil
+	}
+	t.Cleanup(func() { isolation.CommitFaultHookForTesting = nil })
+
+	_, err = runner.CommitIsolatedSession(id, IsolatedCommitOptions{ResetUpperAfter: true})
+	require.ErrorIs(t, err, syscall.ENOSPC)
+
+	// Shallow overlay applied, deep overlay untouched, BOTH uppers preserved (not reset),
+	// and session remains active so caller can retry commit after freeing space.
+	rootBytes, err := os.ReadFile(filepath.Join(wsRoot, "root_ok.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "r1", string(rootBytes))
+	_, err = os.Lstat(filepath.Join(wsSub, "sub_fail_once.txt"))
+	assert.True(t, os.IsNotExist(err))
+
+	state, err := runner.GetIsolatedSession(id)
+	require.NoError(t, err)
+	assert.Equal(t, SessionStatusActive, state.Status)
+
+	isolation.CommitFaultHookForTesting = nil
+	res, err := runner.CommitIsolatedSession(id, IsolatedCommitOptions{ResetUpperAfter: true})
+	require.NoError(t, err)
+	assert.Equal(t, []string{wsRoot, wsSub}, res.CommittedPaths)
+	assert.True(t, res.UpperReset)
+
+	subBytes, err := os.ReadFile(filepath.Join(wsSub, "sub_fail_once.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "s1", string(subBytes))
 }

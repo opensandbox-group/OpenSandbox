@@ -99,7 +99,8 @@ interface IsolationSession {
     fun openDiffStream(): InputStream = openDiffStream(null)
 
     /**
-     * Atomically merge persisted overlay upper changes of this session into lower mounts.
+     * Merge persisted overlay upper changes of this session into lower mounts (per-entry atomic
+     * replacement; upper directories remain intact on mid-merge I/O error for idempotent retry).
      */
     fun commit(request: IsolatedCommitRequest): IsolatedCommitResult {
         throw UnsupportedOperationException("commit is not supported by this IsolationSession implementation")
@@ -160,7 +161,8 @@ interface IsolationService {
     fun openDiffStream(sessionId: String): InputStream = openDiffStream(sessionId, null)
 
     /**
-     * Atomically merge persisted overlay upper changes of [sessionId] into lower mounts.
+     * Merge persisted overlay upper changes of [sessionId] into lower mounts (per-entry atomic
+     * replacement; upper directories remain intact on mid-merge I/O error for idempotent retry).
      */
     fun commit(
         sessionId: String,

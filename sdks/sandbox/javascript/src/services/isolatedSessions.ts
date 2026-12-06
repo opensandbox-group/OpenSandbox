@@ -67,7 +67,7 @@ export interface IsolationSession {
   diff(opts?: IsolatedDiffOptions): Promise<Uint8Array>;
   /** Stream a persisted overlay upper directory as `.tar.gz` chunks. */
   diffStream(opts?: IsolatedDiffOptions): AsyncIterable<Uint8Array>;
-  /** Atomically merge persisted overlay upper changes into lower mounts. */
+  /** Merge persisted overlay upper changes into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry). */
   commit(opts?: IsolatedCommitOptions): Promise<IsolatedCommitResult>;
   delete(): Promise<void>;
 }
@@ -105,7 +105,7 @@ export interface IsolationService {
   diff?(sessionId: string, opts?: IsolatedDiffOptions): Promise<Uint8Array>;
   /** Stream a persisted overlay upper directory of `sessionId` as `.tar.gz` chunks. */
   diffStream?(sessionId: string, opts?: IsolatedDiffOptions): AsyncIterable<Uint8Array>;
-  /** Atomically merge persisted overlay upper changes of `sessionId` into lower mounts. */
+  /** Merge persisted overlay upper changes of `sessionId` into lower mounts (per-entry atomic replacement; upper preserved on error for idempotent retry). */
   commit?(sessionId: string, opts?: IsolatedCommitOptions): Promise<IsolatedCommitResult>;
   /**
    * Create a session, run `code`, and delete the session (auto-cleanup).
