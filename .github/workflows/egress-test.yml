@@ -78,6 +78,12 @@ jobs:
             TestAtomicPolicyReadOnlyDirectoryBindMountRejected \
             TestAtomicPolicySymlinkRejected
 
+      - name: Run privileged private CA mount regression
+        working-directory: components/egress
+        run: |
+          bash scripts/ci-privileged-go-test.sh ./pkg/mitmproxy \
+            TestPrivateCACertDirectoryBindMountRejected
+
       - name: Run privileged atomic policy owner regressions
         working-directory: components/egress
         shell: bash
