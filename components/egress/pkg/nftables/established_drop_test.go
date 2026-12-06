@@ -692,6 +692,11 @@ func TestPrefixDiff_BoundariesAndOrdering(t *testing.T) {
 		}))
 		maxHost := netip.MustParsePrefix("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
 		require.Nil(t, prefixDiff(maxHost, []netip.Prefix{maxHost}))
+		// Gap wider than 2^64 exercises u128.bitLen() when hi != 0.
+		require.Equal(t,
+			[]netip.Prefix{netip.MustParsePrefix("2001:db8:8000::/33")},
+			prefixDiff(netip.MustParsePrefix("2001:db8::/32"), []netip.Prefix{netip.MustParsePrefix("2001:db8::/33")}),
+		)
 	})
 }
 
@@ -702,6 +707,11 @@ func TestPortlessIPPolicy_CachedAllowsAndZonedLiteral(t *testing.T) {
 			{Action: policy.ActionAllow, Target: "10.0.0.0/25"},
 			{Action: policy.ActionAllow, Target: "10.0.0.128/25"},
 			{Action: policy.ActionDeny, Target: "10.0.0.10/32"},
+			{Action: policy.ActionAllow, Target: "2001:db8::/127"},
+			{Action: policy.ActionAllow, Target: "2001:db8::2/127"},
+			{Action: policy.ActionAllow, Target: "2001:db8::8/127"},
+			{Action: policy.ActionDeny, Target: "2001:db8::1/128"},
+			{Action: policy.ActionDeny, Target: "2001:db8::8/127"},
 			{Action: policy.ActionAllow, Target: "fe80::1%eth0"},
 		},
 	}
@@ -709,12 +719,25 @@ func TestPortlessIPPolicy_CachedAllowsAndZonedLiteral(t *testing.T) {
 	require.True(t, ipPol.denies(netip.MustParseAddr("10.0.0.10")))
 	require.True(t, ipPol.denies(netip.MustParseAddr("::ffff:10.0.0.10")))
 	require.False(t, ipPol.denies(netip.MustParseAddr("10.0.0.11")))
+	require.True(t, ipPol.denies(netip.MustParseAddr("2001:db8::1")))
+	require.False(t, ipPol.denies(netip.MustParseAddr("2001:db8::2")))
+	require.True(t, ipPol.denyOverlaps(netip.MustParsePrefix("2001:db8::/126")))
+	require.False(t, ipPol.denyOverlaps(netip.MustParsePrefix("2001:db8::4/126")))
 	require.False(t, ipPol.denies(netip.MustParseAddr("fe80::1%eth0")))
 
 	// Adjacent allows minus single deny leave only the denied host removed.
 	require.Equal(t,
 		[]netip.Prefix{netip.MustParsePrefix("10.0.0.10/32")},
 		removedPrefixParts(&ipPol, netip.MustParsePrefix("10.0.0.0/24")),
+	)
+	// Same for adjacent IPv6 allows minus partial/full denies (merged + subtracted v6 spans).
+	require.Equal(t,
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::1/128")},
+		removedPrefixParts(&ipPol, netip.MustParsePrefix("2001:db8::/126")),
+	)
+	require.Equal(t,
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::8/127")},
+		removedPrefixParts(&ipPol, netip.MustParsePrefix("2001:db8::8/127")),
 	)
 	// Zoned IPv6 literal must not carve an exception out of an unzoned CIDR.
 	fe80 := netip.MustParsePrefix("fe80::/126")
