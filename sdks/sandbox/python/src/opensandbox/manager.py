@@ -27,6 +27,12 @@ from typing import Literal
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolInfo,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     PagedSandboxInfos,
@@ -321,6 +327,28 @@ class SandboxManager:
     async def delete_template(self, template_id: str) -> None:
         """Delete a template by id. Running sandboxes are unaffected."""
         await self._sandbox_service.delete_template(template_id)
+
+    async def create_pool(self, request: CreatePoolRequest) -> PoolInfo:
+        """Create a pre-warmed Kubernetes resource pool."""
+        return await self._sandbox_service.create_pool(request)
+
+    async def get_pool(self, pool_name: str) -> PoolInfo:
+        """Get a resource pool by name."""
+        return await self._sandbox_service.get_pool(pool_name)
+
+    async def list_pools(self) -> ListPoolsResponse:
+        """List all pre-warmed resource pools."""
+        return await self._sandbox_service.list_pools()
+
+    async def update_pool(
+        self, pool_name: str, request: UpdatePoolRequest
+    ) -> PoolInfo:
+        """Update capacity configuration of an existing resource pool."""
+        return await self._sandbox_service.update_pool(pool_name, request)
+
+    async def delete_pool(self, pool_name: str) -> None:
+        """Delete a resource pool by name."""
+        await self._sandbox_service.delete_pool(pool_name)
 
     async def close(self) -> None:
         """

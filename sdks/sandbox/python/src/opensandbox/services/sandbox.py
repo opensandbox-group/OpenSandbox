@@ -22,6 +22,12 @@ Protocol for sandbox lifecycle management operations.
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolInfo,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
@@ -336,6 +342,28 @@ class Sandboxes(Protocol):
         Raises:
             SandboxException: if the operation fails
         """
+        ...
+
+    async def create_pool(self, request: CreatePoolRequest) -> PoolInfo:
+        """Create a pre-warmed Kubernetes resource pool."""
+        ...
+
+    async def get_pool(self, pool_name: str) -> PoolInfo:
+        """Retrieve a resource pool by name."""
+        ...
+
+    async def list_pools(self) -> ListPoolsResponse:
+        """List all pre-warmed resource pools."""
+        ...
+
+    async def update_pool(
+        self, pool_name: str, request: UpdatePoolRequest
+    ) -> PoolInfo:
+        """Update capacity configuration of an existing resource pool."""
+        ...
+
+    async def delete_pool(self, pool_name: str) -> None:
+        """Delete a resource pool by name."""
         ...
 
     def invalidate_endpoint_cache(self, sandbox_id: str) -> None:

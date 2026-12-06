@@ -31,6 +31,10 @@ from opensandbox._httpx import build_async_redirect_client_options
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
+from opensandbox.adapters.converter.pool_model_converter import (
+    PoolModelConverter,
+    validate_pool_name,
+)
 from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
     require_parsed,
@@ -43,6 +47,12 @@ from opensandbox.adapters.converter.template_model_converter import (
 )
 from opensandbox.api.lifecycle.types import UNSET
 from opensandbox.config import ConnectionConfig
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolInfo,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
@@ -546,6 +556,107 @@ class SandboxesAdapter(Sandboxes):
 
         except Exception as e:
             logger.warning(f"Failed to delete template {template_id}: {e}")
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def create_pool(self, request: CreatePoolRequest) -> PoolInfo:
+        """Create a pre-warmed Kubernetes resource pool."""
+        logger.info(f"Creating pool: {request.name}")
+        try:
+            from opensandbox.api.lifecycle.api.pools import create_pool
+            from opensandbox.api.lifecycle.models import PoolResponse as ApiPoolResponse
+
+            client = await self._get_client()
+            response_obj = await create_pool.asyncio_detailed(
+                client=client,
+                body=PoolModelConverter.to_api_create_pool_request(request),
+            )
+            handle_api_error(response_obj, f"Create pool {request.name}")
+            parsed = require_parsed(
+                response_obj, ApiPoolResponse, f"Create pool {request.name}"
+            )
+            return PoolModelConverter.to_pool_info(parsed)
+        except Exception as e:
+            logger.warning(f"Failed to create pool {request.name}: {e}")
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def get_pool(self, pool_name: str) -> PoolInfo:
+        """Get a resource pool by name."""
+        try:
+            validate_pool_name(pool_name)
+            from opensandbox.api.lifecycle.api.pools import get_pool
+            from opensandbox.api.lifecycle.models import PoolResponse as ApiPoolResponse
+
+            client = await self._get_client()
+            response_obj = await get_pool.asyncio_detailed(
+                client=client,
+                pool_name=pool_name,
+            )
+            handle_api_error(response_obj, f"Get pool {pool_name}")
+            parsed = require_parsed(
+                response_obj, ApiPoolResponse, f"Get pool {pool_name}"
+            )
+            return PoolModelConverter.to_pool_info(parsed)
+        except Exception as e:
+            logger.warning(f"Failed to get pool {pool_name}: {e}")
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def list_pools(self) -> ListPoolsResponse:
+        """List all pre-warmed resource pools."""
+        try:
+            from opensandbox.api.lifecycle.api.pools import list_pools
+            from opensandbox.api.lifecycle.models import (
+                ListPoolsResponse as ApiListPoolsResponse,
+            )
+
+            client = await self._get_client()
+            response_obj = await list_pools.asyncio_detailed(client=client)
+            handle_api_error(response_obj, "List pools")
+            parsed = require_parsed(
+                response_obj, ApiListPoolsResponse, "List pools"
+            )
+            return PoolModelConverter.to_list_pools_response(parsed)
+        except Exception as e:
+            logger.warning(f"Failed to list pools: {e}")
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def update_pool(
+        self, pool_name: str, request: UpdatePoolRequest
+    ) -> PoolInfo:
+        """Update capacity configuration of an existing resource pool."""
+        try:
+            validate_pool_name(pool_name)
+            from opensandbox.api.lifecycle.api.pools import update_pool
+            from opensandbox.api.lifecycle.models import PoolResponse as ApiPoolResponse
+
+            client = await self._get_client()
+            response_obj = await update_pool.asyncio_detailed(
+                client=client,
+                pool_name=pool_name,
+                body=PoolModelConverter.to_api_update_pool_request(request),
+            )
+            handle_api_error(response_obj, f"Update pool {pool_name}")
+            parsed = require_parsed(
+                response_obj, ApiPoolResponse, f"Update pool {pool_name}"
+            )
+            return PoolModelConverter.to_pool_info(parsed)
+        except Exception as e:
+            logger.warning(f"Failed to update pool {pool_name}: {e}")
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def delete_pool(self, pool_name: str) -> None:
+        """Delete a resource pool by name."""
+        try:
+            validate_pool_name(pool_name)
+            from opensandbox.api.lifecycle.api.pools import delete_pool
+
+            client = await self._get_client()
+            response_obj = await delete_pool.asyncio_detailed(
+                client=client,
+                pool_name=pool_name,
+            )
+            handle_api_error(response_obj, f"Delete pool {pool_name}")
+        except Exception as e:
+            logger.warning(f"Failed to delete pool {pool_name}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     async def get_sandbox_endpoint(

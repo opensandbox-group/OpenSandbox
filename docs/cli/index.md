@@ -215,6 +215,21 @@ osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
 ```
 
+### Manage resource pools
+
+Resource pools manage pre-warmed Kubernetes sandbox pods via `/v1/pools` (requires `runtime.type = "kubernetes"` with a pool-capable workload provider):
+
+```bash
+osb pool create --name py-pool --image python:3.12 --buffer-min 1 --buffer-max 3 --pool-min 0 --pool-max 10 -o json
+osb pool create -f pool-request.yaml -o json
+osb pool list -o json
+osb pool get py-pool -o json
+osb pool update py-pool --buffer-min 2 --buffer-max 5 --pool-min 0 --pool-max 20 -o json
+osb pool delete py-pool -o json
+```
+
+`pool create` accepts `--file` / `-f` (JSON/YAML `CreatePoolRequest` or `-` for stdin), or `--name` with `--image` (which stages `task-executor` and `execd` via init containers, customizable with `--execd-image`, `--task-executor-image`, `--container-name`, `--env`, and `--resource`) or `--template-file` (custom Kubernetes `PodTemplateSpec`) and capacity flags. Only `capacitySpec` can be modified in place via `pool update`; changing `template` requires recreating the pool. Once created, sandboxes can allocate from the pool using `--extension poolRef=<pool-name>`.
+
 ### List and inspect sandboxes
 
 ```bash
@@ -413,6 +428,7 @@ The main command groups are:
 - `osb sandbox`: lifecycle management
 - `osb template`: golden-image template builds
 - `osb snapshot`: snapshot management
+- `osb pool`: pre-warmed Kubernetes resource pools
 - `osb command`: command execution and persistent sessions
 - `osb terminal`: interactive PTY terminal into a sandbox
 - `osb file`: file and directory operations
@@ -422,7 +438,7 @@ The main command groups are:
 - `osb config`: local CLI configuration
 - `osb skills`: bundled skills for AI tools
 
-The CLI does not provide Client Pool or pool tracing commands; use the SDK/API for those workflows. A feature in the Python SDK is not automatically a CLI command.
+`osb pool` manages server-side Kubernetes resource pools (`/v1/pools`); client-side SDK `ClientPool` and pool tracing remain SDK-only workflows. A feature in the Python SDK is not automatically a CLI command.
 
 Explore them directly:
 
@@ -430,6 +446,7 @@ Explore them directly:
 osb sandbox --help
 osb template --help
 osb snapshot --help
+osb pool --help
 osb command --help
 osb file --help
 osb skills --help

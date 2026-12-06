@@ -486,6 +486,9 @@ class TestSkillContentQuality:
 
         assert "`kill` returns `deletion_requested` when accepted" in content
         assert "Pool `Noop` preserves processes" in content
+        assert "## Resource Pools" in content
+        assert "osb pool create --name py-pool --image python:3.12" in content
+        assert "osb sandbox create --extension poolRef=py-pool --timeout 30m -o json" in content
         assert "## JSON Shapes" in content
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
@@ -570,6 +573,20 @@ class TestSkillCliAlignment:
         assert {"-o", "--output"} <= _option_names(_command(["credential-vault", "delete"]))
         assert {"-o", "--output"} <= _option_names(_command(["credential-vault", "credential", "list"]))
         assert {"-o", "--output"} <= _option_names(_command(["credential-vault", "binding", "get"]))
+
+    def test_pool_commands_in_lifecycle_skill_match_cli(self) -> None:
+        pool_group = _command(["pool"])
+        assert isinstance(pool_group, Group)
+        assert {"list", "get", "create", "update", "delete"} <= set(pool_group.commands)
+
+        assert {
+            "-f", "--file", "-n", "--name", "-i", "--image", "--template-file",
+            "--buffer-min", "--buffer-max", "--pool-min", "--pool-max", "-o", "--output",
+        } <= _option_names(_command(["pool", "create"]))
+        assert {
+            "-f", "--file", "--buffer-min", "--buffer-max", "--pool-min", "--pool-max",
+            "-o", "--output",
+        } <= _option_names(_command(["pool", "update"]))
 
     def test_skill_osb_examples_use_explicit_output_formats(self) -> None:
         allowed_without_output = {

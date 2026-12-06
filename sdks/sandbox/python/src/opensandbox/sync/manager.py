@@ -23,6 +23,12 @@ from typing import Any, Literal
 
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
+from opensandbox.models.pools import (
+    CreatePoolRequest,
+    ListPoolsResponse,
+    PoolInfo,
+    UpdatePoolRequest,
+)
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     PagedSandboxInfos,
@@ -298,6 +304,26 @@ class SandboxManagerSync:
     def delete_template(self, template_id: str) -> None:
         """Delete a template by id (blocking). Running sandboxes are unaffected."""
         self._sandbox_service.delete_template(template_id)
+
+    def create_pool(self, request: CreatePoolRequest) -> PoolInfo:
+        """Create a pre-warmed Kubernetes resource pool (blocking)."""
+        return self._sandbox_service.create_pool(request)
+
+    def get_pool(self, pool_name: str) -> PoolInfo:
+        """Get a resource pool by name (blocking)."""
+        return self._sandbox_service.get_pool(pool_name)
+
+    def list_pools(self) -> ListPoolsResponse:
+        """List all pre-warmed resource pools (blocking)."""
+        return self._sandbox_service.list_pools()
+
+    def update_pool(self, pool_name: str, request: UpdatePoolRequest) -> PoolInfo:
+        """Update capacity configuration of an existing resource pool (blocking)."""
+        return self._sandbox_service.update_pool(pool_name, request)
+
+    def delete_pool(self, pool_name: str) -> None:
+        """Delete a resource pool by name (blocking)."""
+        self._sandbox_service.delete_pool(pool_name)
 
     def close(self) -> None:
         """

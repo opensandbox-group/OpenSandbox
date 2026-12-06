@@ -30,6 +30,7 @@ from opensandbox_cli.commands.credential_vault import credential_vault_group
 from opensandbox_cli.commands.diagnostics import diagnostics_group
 from opensandbox_cli.commands.egress import egress_group
 from opensandbox_cli.commands.file import file_group
+from opensandbox_cli.commands.pool import pool_group
 from opensandbox_cli.commands.sandbox import sandbox_group
 from opensandbox_cli.commands.skills import skills_group
 from opensandbox_cli.commands.snapshot import snapshot_group
@@ -175,6 +176,7 @@ def cli(
 cli.add_command(sandbox_group)
 cli.add_command(template_group)
 cli.add_command(snapshot_group)
+cli.add_command(pool_group)
 cli.add_command(command_group)
 cli.add_command(terminal)
 cli.add_command(file_group)

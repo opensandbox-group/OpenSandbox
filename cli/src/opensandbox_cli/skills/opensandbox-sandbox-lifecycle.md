@@ -1,6 +1,6 @@
 ---
 name: sandbox-lifecycle
-description: Use OpenSandbox CLI lifecycle commands to create, inspect, verify, renew, pause, resume, expose, and terminate sandboxes. Also covers template (golden-image) builds and snapshot management. Trigger when users want help provisioning a sandbox, choosing create flags, creating from a template or snapshot, managing templates or snapshots, checking runtime state, retrieving endpoints, or safely cleaning up sandboxes.
+description: Use OpenSandbox CLI lifecycle commands to create, inspect, verify, renew, pause, resume, expose, and terminate sandboxes. Also covers template (golden-image) builds, snapshot management, and pre-warmed Kubernetes resource pools (`osb pool`). Trigger when users want help provisioning a sandbox, choosing create flags, creating from a template, snapshot, or pool (`poolRef`), managing templates, snapshots, or pools, checking runtime state, retrieving endpoints, or safely cleaning up sandboxes.
 ---
 
 # OpenSandbox Sandbox Lifecycle
@@ -10,8 +10,9 @@ Use OpenSandbox lifecycle commands directly instead of giving generic container 
 ## When To Use
 
 - the user wants to create a sandbox for a task or workflow
-- the user wants to create a sandbox from a template (golden image) or restore a snapshot
+- the user wants to create a sandbox from a template (golden image), restore a snapshot, or allocate from a pre-warmed pool (`--extension poolRef=<pool-name>`)
 - the user wants to build, inspect, list, or delete templates
+- the user wants to create, inspect, list, resize, or delete pre-warmed Kubernetes resource pools (`osb pool`)
 - the user needs to inspect sandbox state or health
 - the user wants to expose a service port through an OpenSandbox endpoint
 - the user wants to renew, pause, resume, or terminate a sandbox
@@ -110,6 +111,7 @@ osb sandbox create --image my-registry.example.com/team/app:latest --image-auth-
 osb sandbox create --image python:3.12 --timeout none -o json
 osb sandbox create --image python:3.12 --entrypoint python --entrypoint -m --entrypoint http.server -o json
 osb sandbox create --image python:3.12 --extension storage.id=abc123 -o json
+osb sandbox create --extension poolRef=py-pool --timeout 30m -o json
 osb sandbox create --image python:3.12 --ready-timeout 90s -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
@@ -119,13 +121,13 @@ osb sandbox create -f sandbox-request.json -o json
 
 Use these options deliberately:
 
-- `--image`: required unless the CLI already has `defaults.image` configured
+- `--image`: required unless `--template`, `--snapshot-id`, `--extension poolRef=<pool-name>`, or `defaults.image` is used
 - `--image-auth-username` and `--image-auth-password`: use together when the image is in a private registry
 - `--timeout`: recommended for most temporary workloads so sandboxes do not linger indefinitely
 - `--timeout none`: disable automatic expiration and switch the sandbox to manual cleanup mode
 - omit `--timeout`: use `defaults.timeout` when configured; otherwise the request falls back to the SDK/server default TTL
 - `--entrypoint`: repeat the flag once per argv item; do not use JSON or shell-wrapped command strings
-- `--extension`: repeat for opaque extension key-value pairs that should be passed through as-is
+- `--extension`: repeat for opaque extension key-value pairs (such as `poolRef=<pool-name>` to allocate from a pre-warmed Kubernetes pool without passing `--image`; `poolRef` cannot be combined with `--snapshot-id`)
 - `--ready-timeout`: increase this when the image or workload needs more startup time
 - `--skip-health-check`: use only when the user explicitly wants object creation without waiting for readiness; do not use it to mask startup problems
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
@@ -172,6 +174,25 @@ osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
 
 Template-based creation requires a Kubernetes-backed fast-sandbox runtime; snapshot flows depend on the runtime supporting checkpoint/restore.
+
+## Resource Pools
+
+Pre-warmed resource pools manage idle Kubernetes pods (`runtime.type=kubernetes`) so sandboxes created with `--extension poolRef=<pool-name>` skip image pull and pod cold start:
+
+```bash
+osb pool create --name py-pool --image python:3.12 --buffer-min 1 --buffer-max 3 --pool-max 10 -o json
+osb pool create -f pool-request.yaml -o json
+osb pool list -o json
+osb pool get py-pool -o json
+osb pool update py-pool --buffer-min 2 --buffer-max 5 --pool-min 1 --pool-max 20 -o json
+osb pool delete py-pool -o json
+```
+
+Useful `pool` rules:
+
+- `pool create --image` stages OpenSandbox `task-executor` and `execd` init containers automatically; use `--template-file` for a custom Kubernetes `PodTemplateSpec` or `-f` for a full `CreatePoolRequest` (`name`, `template`, `capacitySpec`)
+- `bufferMin` must not exceed `bufferMax`; `pool update` modifies `capacitySpec` only (updating the pod template requires recreating the pool)
+- allocate a sandbox from an existing pool with `osb sandbox create --extension poolRef=<pool-name> --timeout 30m -o json` (omit `--image` unless overriding it explicitly)
 
 ## JSON Shapes
 
@@ -335,6 +356,14 @@ Snapshot a sandbox and restore it:
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+osb sandbox health <sandbox-id> -o json
+```
+
+Create a pre-warmed pool and allocate a sandbox from it:
+
+```bash
+osb pool create --name py-pool --image python:3.12 --buffer-min 1 --buffer-max 3 --pool-max 10 -o json
+osb sandbox create --extension poolRef=py-pool --timeout 30m -o json
 osb sandbox health <sandbox-id> -o json
 ```
 

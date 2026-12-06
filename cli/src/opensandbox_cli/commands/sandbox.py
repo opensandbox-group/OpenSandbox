@@ -213,13 +213,20 @@ def sandbox_create(
                 f"--file cannot be combined with: {', '.join(file_conflicts)}."
             )
         file_req = _parse_sandbox_request_file(request_file)
+        file_pool_ref = (file_req["extensions"] or {}).get("poolRef", "").strip()
+        if file_req["snapshot_id"] is not None and file_pool_ref:
+            raise click.ClickException(
+                f"Request file '{request_file}' cannot combine 'snapshotId' with 'extensions.poolRef'."
+            )
         if (
             file_req["image"] is None
             and file_req["template"] is None
             and file_req["snapshot_id"] is None
+            and not file_pool_ref
         ):
             raise click.ClickException(
-                f"Request file '{request_file}' must set one of 'image', 'templateId', or 'snapshotId'."
+                f"Request file '{request_file}' must set one of 'image', 'templateId', "
+                "'snapshotId', or non-empty 'extensions.poolRef'."
             )
         image_spec: SandboxImageSpec | str | None = file_req["image"]
         template = file_req["template"]
@@ -251,6 +258,8 @@ def sandbox_create(
         if template and snapshot_id:
             raise click.ClickException("--template and --snapshot-id are mutually exclusive.")
 
+        pool_ref = dict(extensions_kv).get("poolRef", "").strip() if extensions_kv else ""
+
         if template:
             conflicts: list[str] = []
             if image is not None:
@@ -279,12 +288,23 @@ def sandbox_create(
                 raise click.ClickException(
                     "--snapshot-id cannot be combined with image auth options."
                 )
+            if pool_ref:
+                raise click.ClickException(
+                    "--snapshot-id cannot be combined with --extension poolRef."
+                )
+        elif pool_ref:
+            if image is not None and not image.strip():
+                raise click.ClickException("Sandbox image cannot be empty.")
+            if image is None and (image_auth_username or image_auth_password):
+                raise click.ClickException(
+                    "--image-auth-username and --image-auth-password require --image."
+                )
         else:
             if image is None:
                 image = obj.resolved_config.get("default_image")
             if not image:
                 raise click.ClickException(
-                    "Sandbox image is required. Pass --image, use --file, or set defaults.image in the CLI config."
+                    "Sandbox image is required. Pass --image, --extension poolRef=<name>, use --file, or set defaults.image in the CLI config."
                 )
 
         if bool(image_auth_username) != bool(image_auth_password):
@@ -309,6 +329,7 @@ def sandbox_create(
 
         image_spec = image
         if image_auth_username and image_auth_password:
+            assert image is not None
             image_spec = SandboxImageSpec(
                 image=image,
                 auth=SandboxImageAuth(
@@ -424,14 +445,20 @@ def sandbox_create(
     }
     if request_file is not None:
         details["request_file"] = request_file
+    resolved_pool_ref = (extensions or {}).get("poolRef", "").strip()
     if template:
         details["template"] = template
+        if resolved_pool_ref:
+            details["pool_ref"] = resolved_pool_ref
     elif snapshot_id:
         details["snapshot_id"] = snapshot_id
     else:
-        details["image"] = (
-            image_spec.image if isinstance(image_spec, SandboxImageSpec) else image_spec
-        )
+        if image_spec is not None:
+            details["image"] = (
+                image_spec.image if isinstance(image_spec, SandboxImageSpec) else image_spec
+            )
+        if resolved_pool_ref:
+            details["pool_ref"] = resolved_pool_ref
     obj.output.success_panel(
         details,
         title="Sandbox Created",

@@ -1103,6 +1103,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/pools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List pre-warmed resource pools
+         * @description Lists all Pool resources in the configured Kubernetes namespace.
+         */
+        get: operations["listPools"];
+        put?: never;
+        /**
+         * Create a pre-warmed resource pool
+         * @description Creates a Pool CRD resource that manages a set of pre-warmed pods.
+         *     Once created, sandboxes can reference the pool via `extensions.poolRef`
+         *     during sandbox creation to reduce cold-start latency. Available only
+         *     when `runtime.type` is `kubernetes` with a pool-capable workload provider.
+         */
+        post: operations["createPool"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/pools/{poolName}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique Kubernetes pool resource name */
+                poolName: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Retrieve a pool by name
+         * @description Returns capacity configuration and observed status of a pool.
+         */
+        get: operations["getPool"];
+        /**
+         * Update pool capacity configuration
+         * @description Updates `capacitySpec` (`bufferMax`, `bufferMin`, `poolMax`, `poolMin`)
+         *     of an existing pool. Updating the pod template requires recreating the pool.
+         */
+        put: operations["updatePool"];
+        post?: never;
+        /**
+         * Delete a pool
+         * @description Removes the Pool CRD resource. Pre-warmed pods managed by the pool are
+         *     terminated by the pool controller.
+         */
+        delete: operations["deletePool"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2496,6 +2556,75 @@ export interface components {
             items: components["schemas"]["FsbTemplate"][];
             pagination: components["schemas"]["PaginationInfo"];
         };
+        /** @description Capacity configuration that controls the size of a resource pool. */
+        PoolCapacitySpec: {
+            /** @description Maximum number of nodes kept in the warm buffer. */
+            bufferMax: number;
+            /** @description Minimum number of nodes that must remain in the buffer. */
+            bufferMin: number;
+            /** @description Maximum total number of nodes allowed in the entire pool. */
+            poolMax: number;
+            /** @description Minimum total size of the pool. */
+            poolMin: number;
+        };
+        /**
+         * @description Request to create a new pre-warmed resource pool. `capacitySpec.bufferMin`
+         *     must not exceed `capacitySpec.bufferMax`.
+         */
+        CreatePoolRequest: {
+            /** @description Unique name for the pool (valid Kubernetes resource name). */
+            name: string;
+            /**
+             * @description Kubernetes PodTemplateSpec defining the pod configuration for
+             *     pre-warmed nodes. Follows the same schema as `spec.template` in a
+             *     Kubernetes Deployment.
+             */
+            template: {
+                [key: string]: unknown;
+            };
+            capacitySpec: components["schemas"]["PoolCapacitySpec"];
+        };
+        /**
+         * @description Request to update an existing pool's capacity configuration. Only
+         *     capacity settings can be updated after pool creation; updating the pod
+         *     template requires recreating the pool. `capacitySpec.bufferMin` must not
+         *     exceed `capacitySpec.bufferMax`.
+         */
+        UpdatePoolRequest: {
+            capacitySpec: components["schemas"]["PoolCapacitySpec"];
+        };
+        /** @description Observed runtime state of a pool. */
+        PoolStatus: {
+            /**
+             * @description Number of non-terminal, non-terminating pods plus outstanding
+             *     allocations for terminal, terminating, or deleted pods.
+             */
+            total: number;
+            /** @description Number of nodes currently allocated to sandboxes. */
+            allocated: number;
+            /** @description Number of nodes currently available in the pool. */
+            available: number;
+            /** @description Latest revision identifier of the pool. */
+            revision: string;
+        };
+        /** @description Full representation of a Pool resource. */
+        PoolResponse: {
+            /** @description Unique pool name. */
+            name: string;
+            capacitySpec: components["schemas"]["PoolCapacitySpec"];
+            /** @description Observed runtime state of the pool. May be absent if not yet reconciled. */
+            status?: components["schemas"]["PoolStatus"];
+            /**
+             * Format: date-time
+             * @description Pool creation timestamp (RFC 3339 UTC).
+             */
+            createdAt?: string;
+        };
+        /** @description Collection of pools. */
+        ListPoolsResponse: {
+            /** @description List of pools. */
+            items: components["schemas"]["PoolResponse"][];
+        };
     };
     responses: {
         /** @description Error response envelope */
@@ -3299,6 +3428,152 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             501: components["responses"]["InternalServerError"];
+        };
+    };
+    listPools: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of pools */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPoolsResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalServerError"];
+            501: components["responses"]["InternalServerError"];
+            503: components["responses"]["InternalServerError"];
+        };
+    };
+    createPool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePoolRequest"];
+            };
+        };
+        responses: {
+            /** @description Pool created successfully */
+            201: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PoolResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["Conflict"];
+            500: components["responses"]["InternalServerError"];
+            501: components["responses"]["InternalServerError"];
+            503: components["responses"]["InternalServerError"];
+        };
+    };
+    getPool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique Kubernetes pool resource name */
+                poolName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pool retrieved successfully */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PoolResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+            501: components["responses"]["InternalServerError"];
+            503: components["responses"]["InternalServerError"];
+        };
+    };
+    updatePool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique Kubernetes pool resource name */
+                poolName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePoolRequest"];
+            };
+        };
+        responses: {
+            /** @description Pool capacity updated successfully */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PoolResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+            501: components["responses"]["InternalServerError"];
+            503: components["responses"]["InternalServerError"];
+        };
+    };
+    deletePool: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique Kubernetes pool resource name */
+                poolName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pool deleted successfully */
+            204: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+            501: components["responses"]["InternalServerError"];
+            503: components["responses"]["InternalServerError"];
         };
     };
 }

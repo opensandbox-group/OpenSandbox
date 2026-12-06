@@ -244,6 +244,19 @@ osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
 ```
 
+### Manage resource pools
+
+Resource pools manage pre-warmed Kubernetes sandbox pods via `/v1/pools` (supported on Kubernetes runtimes with a pool-capable workload provider):
+
+```bash
+osb pool create --name py-pool --image python:3.12 --buffer-min 1 --buffer-max 3 --pool-min 0 --pool-max 10 -o json
+osb pool create -f pool-request.yaml -o json
+osb pool list -o json
+osb pool get py-pool -o json
+osb pool update py-pool --buffer-min 2 --buffer-max 5 --pool-min 0 --pool-max 20 -o json
+osb pool delete py-pool -o json
+```
+
 ### List and inspect sandboxes
 
 ```bash
@@ -417,6 +430,7 @@ The main command groups are:
 - `osb sandbox`: lifecycle management
 - `osb template`: golden-image template builds
 - `osb snapshot`: snapshot management
+- `osb pool`: pre-warmed Kubernetes resource pools
 - `osb command`: command execution and persistent sessions
 - `osb terminal`: interactive PTY terminal into a sandbox
 - `osb file`: file and directory operations
@@ -431,6 +445,7 @@ Explore them directly:
 osb sandbox --help
 osb template --help
 osb snapshot --help
+osb pool --help
 osb command --help
 osb file --help
 osb skills --help
