@@ -15,10 +15,13 @@
 export {
   InvalidArgumentException,
   SandboxApiException,
+  SandboxConnectionException,
   SandboxError,
   SandboxException,
   SandboxInternalException,
   SandboxReadyTimeoutException,
+  SandboxRateLimitException,
+  SandboxTimeoutException,
   SandboxUnhealthyException,
   SandboxWakeTimeoutException,
   PoolAcquireFailedException,
@@ -37,6 +40,8 @@ export { DefaultAdapterFactory, createDefaultAdapterFactory } from "./factory/de
 
 export { ConnectionConfig } from "./config/connection.js";
 export type { ConnectionConfigOptions, ConnectionProtocol } from "./config/connection.js";
+export { RetryPolicy } from "./config/retry.js";
+export type { RetryEvent } from "./config/retry.js";
 
 export type {
   AllocationSummary,

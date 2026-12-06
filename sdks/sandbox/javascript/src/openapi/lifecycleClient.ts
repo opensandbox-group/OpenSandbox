@@ -16,6 +16,7 @@ import createClient from "openapi-fetch";
 import type { Client } from "openapi-fetch";
 
 import type { paths as LifecyclePaths } from "../api/lifecycle.js";
+import { ReplayableRequest } from "../config/retry.js";
 
 export type LifecycleClient = Client<LifecyclePaths>;
 
@@ -75,5 +76,6 @@ export function createLifecycleApiClient<Paths extends object>(
     baseUrl: opts.baseUrl ?? "http://localhost:8080/v1",
     headers,
     fetch: opts.fetch,
+    Request: ReplayableRequest,
   });
 }

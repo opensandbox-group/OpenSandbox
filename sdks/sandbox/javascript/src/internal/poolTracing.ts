@@ -71,6 +71,7 @@ export class PoolTracer {
       apiKey: config.apiKey,
       headers,
       requestTimeoutSeconds: config.requestTimeoutSeconds,
+      retryPolicy: config.retryPolicy,
       debug: config.debug,
       useServerProxy: config.useServerProxy,
       endpointCacheTtlMs: config.endpointCacheTtlMs,
