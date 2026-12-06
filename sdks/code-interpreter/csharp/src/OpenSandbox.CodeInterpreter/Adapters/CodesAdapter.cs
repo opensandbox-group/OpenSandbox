@@ -251,6 +251,13 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
             execution.ExitCode = 0;
         }
 
+        if (execution.Error == null && execution.Complete == null)
+        {
+            throw new SandboxException(
+                "Foreground code execution stream ended without a terminal event",
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
+        }
+
         return execution;
     }
 }

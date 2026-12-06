@@ -417,3 +417,43 @@ def test_sync_run_code_infers_exit_code(terminal: dict, expected: int | None) ->
     execution = adapter.run("raise SystemExit(3)")
 
     assert execution.exit_code == expected
+
+
+def _incomplete_stream_response(request: httpx.Request) -> httpx.Response:
+    events = [
+        {"type": "init", "text": "exec-incomplete", "timestamp": 0},
+        {"type": "stdout", "text": "partial\n", "timestamp": 1},
+    ]
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        request=request,
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_code_raises_when_stream_ends_without_terminal_event() -> None:
+    cfg = ConnectionConfig(
+        protocol="http", transport=httpx.MockTransport(_incomplete_stream_response)
+    )
+    adapter = CodesAdapter(SandboxEndpoint(endpoint="localhost:44772"), cfg)
+
+    with pytest.raises(SandboxException) as error:
+        await adapter.run("print('partial')")
+
+    assert error.value.error is not None
+    assert error.value.error.code == "COMMAND_STREAM_INCOMPLETE"
+
+
+def test_sync_run_code_raises_when_stream_ends_without_terminal_event() -> None:
+    cfg = ConnectionConfigSync(
+        protocol="http", transport=httpx.MockTransport(_incomplete_stream_response)
+    )
+    adapter = CodesAdapterSync(SandboxEndpoint(endpoint="localhost:44772"), cfg)
+
+    with pytest.raises(SandboxException) as error:
+        adapter.run("print('partial')")
+
+    assert error.value.error is not None
+    assert error.value.error.code == "COMMAND_STREAM_INCOMPLETE"

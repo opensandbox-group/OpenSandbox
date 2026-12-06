@@ -206,6 +206,33 @@ public class CodesAdapterTests
         Assert.Null(execution.ExitCode);
     }
 
+    [Fact]
+    public async Task RunAsync_ThrowsCommandStreamIncompleteWhenStreamEndsWithoutTerminalEvent()
+    {
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+            PartialSseHandler());
+
+        var error = await Assert.ThrowsAsync<SandboxException>(() => adapter.RunAsync("print('partial')"));
+
+        Assert.Equal(SandboxErrorCodes.CommandStreamIncomplete, error.Error.Code);
+    }
+
+    private static StubHttpMessageHandler PartialSseHandler()
+    {
+        return new StubHttpMessageHandler((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "data: {\"type\":\"stdout\",\"text\":\"partial\",\"timestamp\":1}\n\n",
+                    Encoding.UTF8,
+                    "text/event-stream")
+            };
+            return Task.FromResult(response);
+        });
+    }
+
     private static StubHttpMessageHandler CompletingSseHandler()
     {
         return new StubHttpMessageHandler((_, _) =>

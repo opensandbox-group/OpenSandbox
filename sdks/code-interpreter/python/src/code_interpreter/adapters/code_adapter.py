@@ -41,7 +41,11 @@ from opensandbox.adapters.converter.response_handler import (
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxError,
+    SandboxException,
+)
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.transport import streaming_transport
@@ -356,6 +360,11 @@ class CodesAdapter(Codes):
             # Same inference as commands.run and the other SDKs' code interpreters:
             # 0 on completion, otherwise the error's exit code when it has one.
             execution.exit_code = infer_foreground_exit_code(execution)
+            if execution.complete is None and execution.error is None:
+                raise SandboxException(
+                    "Foreground code execution stream ended without a terminal event",
+                    error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
             return execution
 
         except Exception as e:
