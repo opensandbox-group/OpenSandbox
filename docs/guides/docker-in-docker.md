@@ -186,13 +186,7 @@ if [ "$ready" -ne 1 ]; then
     # task-executor shim waits only for this script, so an abandoned
     # dockerd (and its tmpfs mount) would survive until the sandbox is
     # recycled.
-    kill -TERM "$DOCKERD_PID" 2>/dev/null
-    for _ in $(seq 1 20); do
-        kill -0 "$DOCKERD_PID" 2>/dev/null || break
-        sleep 0.5
-    done
-    kill -KILL "$DOCKERD_PID" 2>/dev/null
-    umount /var/lib/docker 2>/dev/null
+    cleanup_dind
     exit 1
 fi
 
