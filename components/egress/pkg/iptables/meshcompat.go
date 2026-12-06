@@ -17,6 +17,7 @@ package iptables
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"runtime"
 	"strings"
 
@@ -26,17 +27,22 @@ import (
 
 // Mesh-compat redirect chain (upstream issue #3348, change 1): one inet table
 // with a single nat output chain at priority -101, so it evaluates BEFORE
-// istio-init's iptables-legacy nat rules (legacy nat is pinned at -100). The
-// rules replicate the semantics of the normal DNS/transparent redirects plus
-// a `meta skuid <meshProxyUID> return` so Envoy's re-originated upstream
-// dials are not re-captured (a mitm↔Envoy interception loop otherwise).
+// istio-init's iptables-legacy nat rules (legacy nat is pinned at -100). This
+// chain RELOCATES the normal DNS/transparent redirects — under mesh compat the
+// stock-position installs (SetupRedirect / SetupTransparentHTTP) are skipped
+// entirely — plus a `meta skuid <meshProxyUID> return` so Envoy's
+// re-originated upstream dials are not re-captured. Relocation matters: if the
+// stock -100 rules were also installed, the mesh-proxy exemption here would
+// RETURN without NAT and the stock rules would then REDIRECT Envoy's 80/443
+// dials straight back into mitmproxy (an infinite mitm↔Envoy loop).
 const meshCompatNftTable = "opensandbox_mesh"
 
-// MeshCompatConfig carries everything the mesh-compat chain replicates from
+// MeshCompatConfig carries everything the mesh-compat chain relocates from
 // the normal redirect installs. MitmPort == 0 means transparent MITM is
 // disabled: no HTTP(S) redirect and no mitm-UID exemption are rendered.
 type MeshCompatConfig struct {
 	DNSPort      int
+	ExemptDst    []netip.Addr // nameserver exempt list, as in SetupRedirect
 	MeshProxyUID uint32
 	MitmPort     int
 	MitmUID      uint32
@@ -53,6 +59,21 @@ func meshCompatNftScript(cfg MeshCompatConfig) string {
 	fmt.Fprintf(&b, "add chain inet %s output { type nat hook output priority -101; policy accept; }\n", meshCompatNftTable)
 	fmt.Fprintf(&b, "add rule inet %s output ip daddr 127.0.0.0/8 return\n", meshCompatNftTable)
 	fmt.Fprintf(&b, "add rule inet %s output ip6 daddr ::1 return\n", meshCompatNftTable)
+	// This chain is the ONLY redirect layer under mesh compat, so it must also
+	// carry the stock chains' exemptions: the nameserver exempt list (dport-53
+	// RETURN per destination, as in dnsRedirectNftScript) and the scan control
+	// marks (as in both stock scripts).
+	for _, addr := range cfg.ExemptDst {
+		daddr := "ip daddr"
+		if !addr.Is4() {
+			daddr = "ip6 daddr"
+		}
+		fmt.Fprintf(&b, "add rule inet %s output %s %s udp dport 53 return\n", meshCompatNftTable, daddr, addr.String())
+		fmt.Fprintf(&b, "add rule inet %s output %s %s tcp dport 53 return\n", meshCompatNftTable, daddr, addr.String())
+	}
+	for _, mark := range constants.ScanControlMarks() {
+		fmt.Fprintf(&b, "add rule inet %s output meta mark %s return\n", meshCompatNftTable, mark)
+	}
 	// The DNS proxy marks its own upstream sockets (constants.MarkHex); keep
 	// them exempt here exactly like dnsRedirectRules' RETURN on that mark.
 	fmt.Fprintf(&b, "add rule inet %s output meta mark %s return\n", meshCompatNftTable, constants.MarkHex)
@@ -89,9 +110,11 @@ func removeMeshCompatNft(ctx context.Context, r redirectRunner) {
 	}
 }
 
-// SetupMeshCompat installs the early-priority mesh-compat chain. The normal
-// redirect installs stay in place: for new flows this chain wins the dst-NAT
-// decision, so the later duplicates become no-ops rather than conflicts.
+// SetupMeshCompat installs the early-priority mesh-compat chain. It REPLACES
+// the stock-position installs: callers must skip SetupRedirect and
+// SetupTransparentHTTP when mesh compat is enabled, otherwise the mesh-proxy
+// UID exemption here would RETURN Envoy's 80/443 dials into the stock -100
+// REDIRECT rules and loop them back through mitmproxy.
 // Always native nft — the whole point is a priority the legacy nat table
 // cannot occupy, so there is no iptables rendering of this chain.
 func SetupMeshCompat(cfg MeshCompatConfig) error {

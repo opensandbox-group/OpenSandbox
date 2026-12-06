@@ -17,6 +17,7 @@ package iptables
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -24,6 +25,7 @@ import (
 func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 	s := meshCompatNftScript(MeshCompatConfig{
 		DNSPort:      15353,
+		ExemptDst:    []netip.Addr{netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("fd00::53")},
 		MeshProxyUID: 1337,
 		MitmPort:     18081,
 		MitmUID:      10042,
@@ -34,6 +36,10 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 		"add chain inet opensandbox_mesh output { type nat hook output priority -101; policy accept; }",
 		"add rule inet opensandbox_mesh output ip daddr 127.0.0.0/8 return",
 		"add rule inet opensandbox_mesh output ip6 daddr ::1 return",
+		"add rule inet opensandbox_mesh output ip daddr 10.0.0.2 udp dport 53 return",
+		"add rule inet opensandbox_mesh output ip daddr 10.0.0.2 tcp dport 53 return",
+		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 udp dport 53 return",
+		"add rule inet opensandbox_mesh output ip6 daddr fd00::53 tcp dport 53 return",
 		"add rule inet opensandbox_mesh output meta mark 0x1 return",
 		"add rule inet opensandbox_mesh output meta skuid 1337 return",
 		"add rule inet opensandbox_mesh output meta skuid 10042 return",
@@ -51,12 +57,56 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 	for _, exempt := range []string{
 		"ip daddr 127.0.0.0/8 return",
 		"ip6 daddr ::1 return",
+		"ip daddr 10.0.0.2 udp dport 53 return",
+		"ip6 daddr fd00::53 tcp dport 53 return",
 		"meta mark 0x1 return",
 		"meta skuid 1337 return",
 		"meta skuid 10042 return",
 	} {
 		if i := strings.Index(s, exempt); i < 0 || i > redir {
 			t.Fatalf("exemption %q must precede the redirects:\n%s", exempt, s)
+		}
+	}
+}
+
+// Mesh compat RELOCATES the redirects: setup must render only the -101 mesh
+// chain and never touch the stock-position installs (the -100 DNS/transparent
+// nft tables or any iptables command). If the stock rules were also installed,
+// the mesh-proxy UID exemption above would RETURN Envoy's 80/443 dials into
+// the stock REDIRECT and loop them back through mitmproxy.
+func TestSetupMeshCompatSkipsStockRedirectInstalls(t *testing.T) {
+	var commands [][]string
+	var scripts []string
+	r := redirectRunner{
+		runCommand: func(_ context.Context, args []string) ([]byte, error) {
+			commands = append(commands, args)
+			return nil, nil
+		},
+		runNft: func(_ context.Context, script string) ([]byte, error) {
+			scripts = append(scripts, script)
+			return nil, nil
+		},
+	}
+	cfg := MeshCompatConfig{
+		DNSPort:      15353,
+		ExemptDst:    []netip.Addr{netip.MustParseAddr("10.0.0.2")},
+		MeshProxyUID: 1337,
+		MitmPort:     18081,
+		MitmUID:      10042,
+		MitmDports:   "80,443",
+	}
+	if err := setupMeshCompatNft(context.Background(), r, cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(commands) != 0 {
+		t.Fatalf("mesh-compat setup must not run iptables commands, got %v", commands)
+	}
+	if len(scripts) != 1 {
+		t.Fatalf("expected exactly one nft script, got %d", len(scripts))
+	}
+	for _, stock := range []string{dnsRedirectNftTable, mitmRedirectNftTable, "priority -100"} {
+		if strings.Contains(scripts[0], stock) {
+			t.Fatalf("mesh-compat script must not install stock redirect %q:\n%s", stock, scripts[0])
 		}
 	}
 }

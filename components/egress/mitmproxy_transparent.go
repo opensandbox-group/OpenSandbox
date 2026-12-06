@@ -378,9 +378,13 @@ func (m *mitmTransparent) startInitial(ctx context.Context, deps mitmLaunchDepen
 }
 
 // startMitmproxyTransparentIfEnabled starts mitmdump in transparent mode, waits for the listener, and installs OUTPUT REDIRECT, then syncs the CA.
+// With meshCompat the stock-position OUTPUT REDIRECT install is skipped: the
+// transparent redirect is relocated into the early -101 mesh chain that main
+// installs after this returns (iptables.SetupMeshCompat).
 func startMitmproxyTransparentIfEnabled(
 	ctx context.Context,
 	policyServer *policyServer,
+	meshCompat bool,
 ) (*mitmTransparent, error) {
 	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return nil, nil
@@ -411,10 +415,17 @@ func startMitmproxyTransparentIfEnabled(
 		restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}), watchDone: make(chan struct{}),
 	}
 	err = m.startInitial(ctx, defaultMitmLaunchDependencies(), func() error {
-		if err := iptables.SetupTransparentHTTP(mpPort, mpUID, dports); err != nil {
-			return fmt.Errorf("iptables transparent: %w", err)
+		if meshCompat {
+			// Mesh compat (#3348): installing the stock rules here as well
+			// would REDIRECT the mesh proxy's re-originated 80/443 dials
+			// (exempted only in the -101 mesh chain) back into mitmproxy.
+			log.Infof("mitmproxy: skipping stock transparent redirect install; OUTPUT tcp %s -> %d is redirected by the -101 mesh chain only", dports, mpPort)
+		} else {
+			if err := iptables.SetupTransparentHTTP(mpPort, mpUID, dports); err != nil {
+				return fmt.Errorf("iptables transparent: %w", err)
+			}
+			log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
 		}
-		log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
 		if err := mitmproxy.SyncRootCA("", mpHome); err != nil {
 			return fmt.Errorf("mitm CA export: %w", err)
 		}

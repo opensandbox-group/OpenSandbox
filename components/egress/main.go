@@ -244,10 +244,19 @@ func main() {
 	if len(exemptDst) > 0 {
 		log.Infof("nameserver exempt list: %v (proxy upstream in this list will not set SO_MARK)", exemptDst)
 	}
-	if err := iptables.SetupRedirect(15353, exemptDst); err != nil {
-		log.Fatalf("failed to install iptables redirect: %v", err)
+	// Mesh compat (#3348): the redirect rules are RELOCATED into the early
+	// -101 mesh chain installed below, not duplicated. Installing the stock
+	// rules too would REDIRECT the mesh proxy's re-originated 80/443 dials
+	// (exempted only in the mesh chain) back into mitmproxy — an infinite
+	// mitm<->Envoy loop.
+	if meshCompat {
+		log.Infof("mesh compat: skipping stock DNS redirect install; DNS :53 is redirected by the -101 mesh chain only")
+	} else {
+		if err := iptables.SetupRedirect(15353, exemptDst); err != nil {
+			log.Fatalf("failed to install iptables redirect: %v", err)
+		}
+		log.Infof("iptables redirect configured (OUTPUT 53 -> 15353) with SO_MARK bypass for proxy upstream traffic")
 	}
-	log.Infof("iptables redirect configured (OUTPUT 53 -> 15353) with SO_MARK bypass for proxy upstream traffic")
 
 	setupNft(ctx, nftMgr, initialRules, proxy, allowIPs, alwaysDeny, alwaysAllow)
 
@@ -259,7 +268,7 @@ func main() {
 	}
 	log.Infof("policy server listening on %s (POST /policy)", httpAddr)
 
-	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler)
+	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler, meshCompat)
 	if err != nil {
 		log.Fatalf("mitmproxy transparent: %v", err)
 	}
@@ -275,12 +284,13 @@ func main() {
 		mitm.watchMitmproxy(ctx, mitmGate)
 	}
 
-	// Mesh compat (#3348): the normal redirect installs above stay unchanged —
-	// this early (-101) nat chain evaluates before istio-init's legacy nat
-	// (-100) and wins the dst-NAT decision for new flows, so the normal rules
-	// become no-ops for them rather than conflicts.
+	// Mesh compat (#3348): the DNS and transparent redirects live ONLY in this
+	// early (-101) nat chain — the stock-position installs were skipped above
+	// and in the mitm startup. The chain evaluates before istio-init's legacy
+	// nat (-100), and the mesh proxy UID exemption keeps Envoy's re-originated
+	// upstream dials out of interception.
 	if meshCompat {
-		meshCfg := iptables.MeshCompatConfig{DNSPort: 15353, MeshProxyUID: meshProxyUID}
+		meshCfg := iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID}
 		if mitm != nil {
 			meshCfg.MitmPort, meshCfg.MitmUID, meshCfg.MitmDports = mitm.port, mitm.uid, mitm.dports
 		}
