@@ -685,4 +685,17 @@ sandbox.credentialVault().create(
 );
 ```
 
+A typeless exchange binding can also opt in to request-body signing (1.3.1): set `bodyDigest` to `"sha256"` on the auth builder — only the typeless exchange form accepts it.
+
+```java
+.auth(
+    CredentialAuth.builder()
+        .credential("spi-signer")
+        .bodyDigest("sha256")
+        .build()
+)
+```
+
+The resolver then receives `request.bodySha256` — the lowercase hexadecimal SHA-256 of the exact buffered body bytes (including the digest of an empty body). Only the digest reaches the resolver, never the body. Bodies over 1 MiB (or beyond the proxy buffering threshold), chunked or streamed bodies without `Content-Length` (HTTP/1 non-empty and all HTTP/2 digest requests need it), request trailers, and static bindings with body substitutions are denied before forwarding. Hashing counts against the resolver deadline after buffering, and digest bindings require an upgraded egress image.
+
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.
