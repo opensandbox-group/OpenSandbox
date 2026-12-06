@@ -103,6 +103,18 @@ type Manager struct {
 
 	staticStateUncertain bool // Protected by mu; cleared only by a successful apply.
 
+	// policyEpoch increments on every static policy replacement or removal so
+	// queued dynamic DNS grants re-validate against the latest policy before commit.
+	policyEpoch uint64
+	// committedExpiry tracks the confirmed kernel expiry per IP in the current
+	// policyEpoch, allowing covered DNS answers to skip redundant nft invocations.
+	committedExpiry  map[netip.Addr]time.Time
+	grantRunning     bool
+	grantDone        chan struct{}
+	exclusiveWaiters int
+	activeGrants     []*grantReq
+	pendingGrants    []*grantReq
+
 	// lastDrops is the teardown set currently installed. A plain ApplyStatic
 	// re-emits its still-relevant part, because every full apply starts with
 	// `delete table` and would otherwise reopen flows a dropEstablished commit
@@ -206,6 +218,8 @@ func (m *Manager) applyStaticDropEstablished(ctx context.Context, p *policy.Netw
 func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldPol, newPol *policy.NetworkPolicy) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.waitExclusiveLocked()
+	defer m.kickPendingGrantsLocked()
 	if m.quiesced.Load() {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
 	}
@@ -246,6 +260,8 @@ type staticApplyPlan struct {
 type staticDropBuilder func(time.Time) (EstablishedDrops, time.Time)
 
 func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, flows []byte, committedAt time.Time) (int, error) {
+	m.waitExclusiveLocked()
+	defer m.kickPendingGrantsLocked()
 	if m.quiesced.Load() {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
 	}
@@ -261,6 +277,8 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	if err != nil {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
 	}
+	m.policyEpoch++
+	m.committedExpiry = nil
 	if _, err = m.run(ctx, plan.script); IsMissingTableError(err, tableName) {
 		// The first batch may have spent part or all of a lease. Re-plan before
 		// retrying instead of reusing relative timeouts or stale keeps.
@@ -448,59 +466,44 @@ func (m *Manager) setLastDropsLocked(drops EstablishedDrops, committedAt time.Ti
 
 func (m *Manager) AddResolvedIPs(ctx context.Context, ips []ResolvedIP) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.quiesced.Load() {
+		m.mu.Unlock()
 		return ErrQuiesced
 	}
 	if m.staticStateUncertain {
+		m.mu.Unlock()
 		return errStaticStateUncertain
 	}
-	return m.addResolvedIPsLocked(ctx, ips)
+	return m.submitResolvedIPsLocked(ctx, "", ips)
 }
 
-// addResolvedIPsLocked completes an admitted operation. The caller must hold
-// m.mu and have checked admission before changing any associated state. Do not
-// recheck here: Quiesce may close admission while that operation is draining.
-func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) error {
-	if len(ips) == 0 {
-		return nil
-	}
-	now := m.tracker.now()
-	deadlines := answerDeadlines(ips, now, len(ips))
-	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
-		return err
-	}
-	if len(deadlines) != 0 && m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny {
-		if m.tracker.directIPs == nil {
-			m.tracker.directIPs = make(map[netip.Addr]struct{})
-		}
-		for addr := range deadlines {
-			m.tracker.directIPs[addr] = struct{}{}
-		}
-	}
-	return nil
-}
-
-// addResolvedDeadlinesLocked consumes the caller's batch. The kernel lease
-// must not shorten an independently learned lease or a TCP reconnect grace.
+// addResolvedDeadlinesLocked consumes an exclusive caller's batch (e.g.
+// background domain refresh). The kernel lease must not shorten an
+// independently learned lease or a TCP reconnect grace.
 func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[netip.Addr]time.Time, now time.Time) error {
 	if len(deadlines) == 0 {
 		return nil
 	}
-	var b strings.Builder
 	for addr, expiry := range deadlines {
 		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
-			expiry = previous
-			deadlines[addr] = expiry
+			deadlines[addr] = previous
 		}
-		set := resolvedIPSet(addr)
-		// nft uses whole seconds; round up rather than shorten the deadline.
-		WriteTimedElement(&b, tableName, set, addr, expiry.Sub(now)+time.Second-time.Nanosecond)
 	}
-	script := b.String()
-	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
+	script, confirmed := buildGrantBatchScript(deadlines, now)
+	if script == "" {
+		for addr, expiry := range deadlines {
+			m.tracker.dynamicIPs[addr] = expiry
+		}
+		return nil
+	}
+	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(confirmed), script)
 	_, err := m.run(ctx, script)
 	if err != nil {
+		if ApplyEffectOf(err) != ApplyUnchanged {
+			for addr := range confirmed {
+				delete(m.committedExpiry, addr)
+			}
+		}
 		// The policy allows these destinations but the kernel does not know it yet, so
 		// the chain's final rule drops them. Indistinguishable from a policy denial
 		// inside the sandbox, hence its own counter.
@@ -509,6 +512,9 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 	}
 	for addr, expiry := range deadlines {
 		m.tracker.dynamicIPs[addr] = expiry
+		if cExp, ok := confirmed[addr]; ok {
+			m.setCommittedExpiryLocked(addr, cExp)
+		}
 	}
 	telemetry.RecordNftablesUpdate()
 	return nil
@@ -539,8 +545,12 @@ func (m *Manager) StartConnectionRefresh(ctx context.Context) {
 func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.waitExclusiveLocked()
+	defer m.kickPendingGrantsLocked()
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
+	m.policyEpoch++
+	m.committedExpiry = nil
 	script := fmt.Sprintf("delete table inet %s\n", tableName)
 	_, err := m.run(ctx, script)
 	if err != nil {
