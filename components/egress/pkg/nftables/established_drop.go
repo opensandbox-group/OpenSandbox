@@ -666,30 +666,11 @@ func removedPrefixParts(ipPolicy portlessIPPolicy, oldPfx netip.Prefix) []netip.
 	if ipPolicy.policy != nil && ipPolicy.policy.DefaultAction == policy.ActionAllow {
 		return nil
 	}
-	if prefixFullyAllowedPortless(ipPolicy, oldPfx) {
-		return nil
-	}
 	keepers := overlappingPortlessAllows(ipPolicy, oldPfx)
 	if len(keepers) == 0 {
 		return []netip.Prefix{oldPfx}
 	}
 	return prefixDiff(oldPfx, keepers)
-}
-
-func prefixFullyAllowedPortless(ipPolicy portlessIPPolicy, pfx netip.Prefix) bool {
-	if !pfx.IsValid() || !ipPolicy.allows(pfx.Addr()) {
-		return false
-	}
-	for _, deny := range ipPolicy.deny {
-		if deny.Overlaps(pfx) {
-			return false
-		}
-	}
-	last := lastAddr(pfx)
-	if last.IsValid() && last != pfx.Addr() && !ipPolicy.allows(last) {
-		return false
-	}
-	return true
 }
 
 // overlappingPortlessAllows returns newPol's portless allows inside/overlapping
@@ -847,11 +828,20 @@ func (f *teardownPortFilter) portsFullyAllowedOnPrefix(pfx netip.Prefix, ports [
 		for _, r := range f.policy.Egress {
 			t := tcpPrefix(r.Target)
 			if t.IsValid() && t.Overlaps(pfx) {
-				if pfx.Contains(t.Addr()) {
-					samples = append(samples, t.Addr())
+				// Sample both each overlapping rule's interior endpoints and the
+				// adjacent addresses outside it so gaps between non-contiguous
+				// retained subnets are always probed.
+				if first := t.Addr(); pfx.Contains(first) {
+					samples = append(samples, first)
+					if prev := first.Prev(); pfx.Contains(prev) {
+						samples = append(samples, prev)
+					}
 				}
-				if l := lastAddr(t); pfx.Contains(l) {
-					samples = append(samples, l)
+				if last := lastAddr(t); pfx.Contains(last) {
+					samples = append(samples, last)
+					if next := last.Next(); pfx.Contains(next) {
+						samples = append(samples, next)
+					}
 				}
 			}
 		}
