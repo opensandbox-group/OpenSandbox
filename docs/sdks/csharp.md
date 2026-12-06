@@ -372,6 +372,8 @@ await sandbox.Files.DeleteFilesAsync(new[] { "/tmp/demo/hello.txt" });
 await sandbox.Files.DeleteDirectoriesAsync(new[] { "/tmp/demo" });
 ```
 
+For ownership-only `SetPermissionsAsync` calls, leave `SetPermissionEntry.Mode` unset or set it to `null` so execd skips chmod. Remove `Mode = 0` from existing ownership-only calls. An explicit `Mode = 0` now requests mode `0000`. Both `SetPermissionEntry.Mode` and `Permission.Mode` are `int?`, so handle `null` when reading either property.
+
 For binary data, use `byte[]` or `Stream` in `WriteEntry.Data`, and download with `ReadBytesAsync()` or `ReadBytesStreamAsync()`. Read options support partial downloads.
 
 Use `ReadBytesDetailedAsync` or `ReadBytesStreamDetailedAsync` for the body together with HTTP status and range metadata; unknown sizes use `-1`. Check `IsPartial` before appending a resumed download, and dispose a detailed stream body with `await using`. These extension methods are in `OpenSandbox`; custom adapters must implement `IDownloadSandboxFiles` or the methods throw `NotSupportedException`.
