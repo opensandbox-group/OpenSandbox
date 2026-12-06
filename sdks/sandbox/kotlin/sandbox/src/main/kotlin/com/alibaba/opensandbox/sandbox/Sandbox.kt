@@ -1014,9 +1014,14 @@ class Sandbox internal constructor(
         private var entrypoint: List<String>? = null
 
         /**
-         * Resource limits updates applied to the default (image/snapshot) or empty (pool-only) map
+         * Resource limits with image/snapshot defaults (`cpu=1`, `memory=2Gi`), evaluated at call time.
          */
-        private val resourceUpdates = mutableListOf<(MutableMap<String, String>) -> Unit>()
+        private val resource = mutableMapOf("cpu" to "1", "memory" to "2Gi")
+
+        /**
+         * Explicitly configured resource limits for pool-only allocation, evaluated at call time.
+         */
+        private val poolResource = mutableMapOf<String, String>()
 
         /**
          * Resource requests (guaranteed minimums) for Burstable QoS.
@@ -1161,7 +1166,41 @@ class Sandbox internal constructor(
          * @param configure Configuration block for resource limits
          */
         fun resource(configure: MutableMap<String, String>.() -> Unit): Builder {
-            resourceUpdates.add { it.configure() }
+            val defaultMap = this.resource
+            val poolMap = this.poolResource
+            val before = defaultMap.toMap()
+            val recorder =
+                object : MutableMap<String, String> by defaultMap {
+                    override fun put(
+                        key: String,
+                        value: String,
+                    ): String? {
+                        poolMap[key] = value
+                        return defaultMap.put(key, value)
+                    }
+
+                    override fun putAll(from: Map<out String, String>) {
+                        poolMap.putAll(from)
+                        defaultMap.putAll(from)
+                    }
+
+                    override fun remove(key: String): String? {
+                        poolMap.remove(key)
+                        return defaultMap.remove(key)
+                    }
+
+                    override fun clear() {
+                        poolMap.clear()
+                        defaultMap.clear()
+                    }
+                }
+            recorder.configure()
+            for ((key, value) in defaultMap) {
+                if (before[key] != value) {
+                    poolMap[key] = value
+                }
+            }
+            poolMap.keys.retainAll(defaultMap.keys)
             return this
         }
 
@@ -1172,10 +1211,10 @@ class Sandbox internal constructor(
          */
         fun resource(resource: Map<String, String>): Builder {
             val snapshot = resource.toMap()
-            resourceUpdates.add {
-                it.clear()
-                it.putAll(snapshot)
-            }
+            this.resource.clear()
+            this.resource.putAll(snapshot)
+            this.poolResource.clear()
+            this.poolResource.putAll(snapshot)
             return this
         }
 
@@ -1562,11 +1601,10 @@ class Sandbox internal constructor(
             }
             val effectiveResource =
                 if (spec != null || effectiveSnapshotId != null) {
-                    mutableMapOf("cpu" to "1", "memory" to "2Gi")
+                    resource.toMap()
                 } else {
-                    mutableMapOf()
+                    poolResource.toMap()
                 }
-            resourceUpdates.forEach { update -> update(effectiveResource) }
 
             return create(
                 imageSpec = spec,
