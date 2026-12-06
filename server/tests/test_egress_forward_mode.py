@@ -112,6 +112,25 @@ def test_forward_mode_rejects_mesh_compat():
     ).mesh_compat is True
 
 
+def test_dns_nft_upstream_proxy_rejects_mesh_compat():
+    # Under mesh_compat, Envoy re-originates the chained CONNECT dial from
+    # mesh_proxy_uid, which the mitmproxy-scoped nft proxy accepts do not
+    # cover; config load must fail rather than drop every chained flow.
+    with pytest.raises(ValidationError, match="mesh_compat"):
+        EgressConfig(
+            image="egress:latest",
+            mode=EGRESS_MODE_DNS_NFT,
+            mesh_compat=True,
+            upstream_proxy=GATEWAY,
+        )
+    assert (
+        EgressConfig(
+            image="egress:latest", mode=EGRESS_MODE_DNS_NFT, upstream_proxy=GATEWAY
+        ).upstream_proxy
+        is not None
+    )
+
+
 @pytest.mark.parametrize("entry", ["dns.example.com", "10.0.0.1:0", "10.0.0.1:abc", "[fd00::1", ""])
 def test_forward_mode_dns_upstreams_must_be_literal_ips(entry):
     with pytest.raises(ValidationError, match="dns_upstreams"):

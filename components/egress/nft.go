@@ -126,19 +126,16 @@ func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, e
 	// rules (issue #2423). Same port derivation as startMitmproxyTransparentIfEnabled.
 	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		opts.MitmRedirectPort = constants.EnvIntOrDefault(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort)
-		// Mesh compat (#3348): the mesh's own outbound REDIRECT rewrites
-		// mitmproxy's re-originated upstream dials to 127.0.0.1:<mesh outbound
-		// port>; without a uid-scoped accept of that rewritten tuple, dns+nft
-		// default-deny drops every intercepted flow's upstream leg. Same user
-		// derivation as the upstream-proxy scope below.
-		if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
-			uid, _, _, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
-			if err != nil {
-				return opts, fmt.Errorf("lookup user %q for mesh outbound nft scope: %w", mitmproxy.RunAsUser, err)
-			}
-			opts.MeshOutboundPort = constants.EnvIntOrDefault(constants.EnvEgressMeshOutboundPort, constants.DefaultMeshOutboundPort)
-			opts.MeshOutboundUID = uid
-		}
+	}
+	// Mesh compat (#3348): the mesh's own outbound REDIRECT rewrites ALL
+	// captured outbound TCP — workload dials included, not just mitmproxy's
+	// re-originated upstream legs — to 127.0.0.1:<mesh outbound port>; without
+	// an all-UID accept of that rewritten tuple, dns+nft default-deny drops
+	// every non-intercepted flow (and, with transparent MITM off, all workload
+	// TCP). Destination authority for those flows deliberately rests with the
+	// mesh; see nftables.Options.MeshOutboundPort.
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		opts.MeshOutboundPort = constants.EnvIntOrDefault(constants.EnvEgressMeshOutboundPort, constants.DefaultMeshOutboundPort)
 	}
 	if constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
 		opts.BlockDoH443 = true

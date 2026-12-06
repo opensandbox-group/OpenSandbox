@@ -89,17 +89,18 @@ type Options struct {
 	ForwardRedirectPort int
 	// MeshOutboundPort, when > 0, is the mesh sidecar's outbound capture port
 	// (Istio's OUTPUT REDIRECT target, conventionally 15001) under mesh-compat
-	// mode: the mesh's nat rules rewrite mitmproxy's re-originated upstream
-	// dials to 127.0.0.1:<port> (the -101 mesh chain exempts the mitm UID, the
-	// mesh's -100 rules do not), so this chain must accept that rewritten tuple
-	// or every intercepted flow's upstream leg is dropped. The accept is scoped
-	// to MeshOutboundUID — an unconditional accept would let the workload dial
-	// 127.0.0.1:<port> directly and bypass FQDN policy via the mesh proxy.
-	// 0 emits nothing.
+	// mode: the mesh's -100 nat rules rewrite ALL captured outbound TCP —
+	// workload dials included, not just mitmproxy's re-originated upstream
+	// legs — to 127.0.0.1:<port>, so this chain must accept that rewritten
+	// tuple for every UID or non-intercepted workload TCP (and, with
+	// transparent MITM off, all workload TCP) is dropped. This is a deliberate
+	// semantic of mesh-compat mode: for TCP the egress sidecar does not itself
+	// intercept, destination authority rests with the mesh (REGISTRY_ONLY
+	// outbound policy and ServiceEntries); the egress DNS layer still gates
+	// name resolution, and flows on MITM-intercepted ports are redirected to
+	// the mitm listener before the mesh captures them, so they keep their
+	// verdict path. 0 emits nothing.
 	MeshOutboundPort int
-	// MeshOutboundUID is the UID whose rewritten dials the MeshOutboundPort
-	// accept is scoped to (the mitmproxy UID).
-	MeshOutboundUID uint32
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -671,13 +672,17 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	if opts.ForwardRedirectPort > 0 {
 		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.ForwardRedirectPort)
 	}
-	// Mesh compat: the mesh's outbound REDIRECT rewrites mitmproxy's upstream
-	// dials to 127.0.0.1:MeshOutboundPort; accept them for the mitm UID only
-	// (see the Options field comment — an unscoped accept would hand the
-	// workload a policy bypass through the mesh proxy). v6 rewrites land on
-	// ::1 and are covered by the ::1 rule above.
+	// Mesh compat: the mesh's outbound REDIRECT rewrites ALL captured outbound
+	// TCP — workload dials included, not just mitmproxy's upstream legs — to
+	// 127.0.0.1:MeshOutboundPort, so the accept covers every UID. Deliberate:
+	// with mesh compat, destination authority for TCP this sidecar does not
+	// itself intercept rests with the mesh (REGISTRY_ONLY/ServiceEntries); the
+	// DNS layer still gates name resolution, and MITM-port flows are redirected
+	// to the mitm listener before the mesh captures them, keeping their verdict
+	// path (see the Options field comment). v6 rewrites land on ::1 and are
+	// covered by the ::1 rule above.
 	if opts.MeshOutboundPort > 0 {
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d meta skuid %d accept\n", tableName, chainName, opts.MeshOutboundPort, opts.MeshOutboundUID)
+		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.MeshOutboundPort)
 	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))

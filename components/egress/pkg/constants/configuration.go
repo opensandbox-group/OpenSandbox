@@ -213,9 +213,11 @@ const (
 	EnvEgressMeshProxyUID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
 	// EnvEgressMeshOutboundPort: the mesh sidecar's outbound capture port (the
 	// target of Istio's iptables-legacy OUTPUT REDIRECT). Under mesh compat
-	// with transparent MITM, the mesh rewrites mitmproxy's re-originated
-	// upstream dials to 127.0.0.1:<port>; the dns+nft filter ruleset accepts
-	// that rewritten tuple for the mitmproxy UID only.
+	// the mesh rewrites all captured outbound TCP — workload dials and
+	// mitmproxy's re-originated upstream legs alike — to 127.0.0.1:<port>; the
+	// dns+nft filter ruleset accepts that rewritten tuple for every UID
+	// (destination authority for non-intercepted TCP rests with the mesh; see
+	// nftables.Options.MeshOutboundPort).
 	EnvEgressMeshOutboundPort = "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT"
 )
 

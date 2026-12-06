@@ -1283,7 +1283,8 @@ class EgressConfig(BaseModel):
             "in the same pod (issue #3348). Injected as OPENSANDBOX_EGRESS_MESH_COMPAT: "
             "the sidecar installs its traffic redirects in an early-priority nft chain "
             "that evaluates before istio-init's iptables-legacy nat rules and exempts "
-            "the mesh proxy UID from interception. Server-side only."
+            "the mesh proxy UID from interception. Server-side only. Rejected "
+            'together with mode = "forward" or with egress.upstream_proxy.'
         ),
     )
     mesh_proxy_uid: int = Field(
@@ -1302,9 +1303,12 @@ class EgressConfig(BaseModel):
         le=65535,
         description=(
             "Mesh sidecar outbound capture port (the target of Istio's outbound "
-            "REDIRECT) that the mesh rewrites mitmproxy's upstream dials to when "
+            "REDIRECT) that the mesh rewrites all captured outbound TCP to when "
             "mesh_compat is enabled; the egress nft filter accepts the rewritten "
-            "tuple for the mitmproxy UID only. Injected as "
+            "tuple for every UID — destination authority for TCP the egress "
+            "sidecar does not itself intercept deliberately rests with the mesh "
+            "(REGISTRY_ONLY/ServiceEntries), while the egress DNS layer still "
+            "gates name resolution. Injected as "
             "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT when mesh_compat is enabled. "
             "Default 15001 (Istio's conventional outbound port)."
         ),
@@ -1418,6 +1422,18 @@ class EgressConfig(BaseModel):
         # crash-looping every sidecar.
         if self.upstream_proxy is not None and self.mode != EGRESS_MODE_DNS_NFT:
             raise ValueError('egress.upstream_proxy requires egress.mode = "dns+nft"')
+        if self.upstream_proxy is not None and self.mesh_compat:
+            # Under mesh_compat the mesh captures mitmproxy's CONNECT dial to
+            # the chained proxy and Envoy re-originates it from mesh_proxy_uid
+            # — a socket the mitm-scoped nft proxy endpoint accepts do not
+            # cover, so every chained flow would be dropped. Fail config load,
+            # like the forward-mode rejection above.
+            raise ValueError(
+                "egress.mesh_compat is not supported with egress.upstream_proxy: "
+                "the mesh proxy re-originates the chained CONNECT dial from "
+                "mesh_proxy_uid, which the mitmproxy-scoped nft proxy accepts "
+                "do not cover; disable one of the two"
+            )
         return self
 
 
