@@ -33,6 +33,8 @@ from .create_sandbox_response_extensions import CreateSandboxResponseExtensions
 from .create_sandbox_response_metadata import CreateSandboxResponseMetadata
 from .create_snapshot_request import CreateSnapshotRequest
 from .create_snapshot_request_mode import CreateSnapshotRequestMode
+from .create_workspace_volume_request import CreateWorkspaceVolumeRequest
+from .create_workspace_volume_request_labels import CreateWorkspaceVolumeRequestLabels
 from .credential import Credential
 from .credential_auth import CredentialAuth
 from .credential_auth_body_digest import CredentialAuthBodyDigest
@@ -77,6 +79,7 @@ from .lifecycle_hook import LifecycleHook
 from .list_fsb_templates_response import ListFsbTemplatesResponse
 from .list_sandboxes_response import ListSandboxesResponse
 from .list_snapshots_response import ListSnapshotsResponse
+from .list_workspace_volumes_response import ListWorkspaceVolumesResponse
 from .metrics_event import MetricsEvent
 from .metrics_event_event_type import MetricsEventEventType
 from .network_policy import NetworkPolicy
@@ -96,6 +99,8 @@ from .pvc import PVC
 from .renew_sandbox_expiration_request import RenewSandboxExpirationRequest
 from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
 from .renewal_policy import RenewalPolicy
+from .request_validation_error_response import RequestValidationErrorResponse
+from .request_validation_error_response_detail_item import RequestValidationErrorResponseDetailItem
 from .resource_limits import ResourceLimits
 from .resource_requests import ResourceRequests
 from .sandbox import Sandbox
@@ -107,6 +112,9 @@ from .snapshot import Snapshot
 from .snapshot_mode import SnapshotMode
 from .snapshot_status import SnapshotStatus
 from .volume import Volume
+from .workspace_volume import WorkspaceVolume
+from .workspace_volume_detail import WorkspaceVolumeDetail
+from .workspace_volume_labels import WorkspaceVolumeLabels
 
 __all__ = (
     "ActivityProbe",
@@ -126,6 +134,8 @@ __all__ = (
     "CreateSandboxResponseMetadata",
     "CreateSnapshotRequest",
     "CreateSnapshotRequestMode",
+    "CreateWorkspaceVolumeRequest",
+    "CreateWorkspaceVolumeRequestLabels",
     "Credential",
     "CredentialAuth",
     "CredentialAuthBodyDigest",
@@ -170,6 +180,7 @@ __all__ = (
     "ListFsbTemplatesResponse",
     "ListSandboxesResponse",
     "ListSnapshotsResponse",
+    "ListWorkspaceVolumesResponse",
     "MetricsEvent",
     "MetricsEventEventType",
     "NetworkPolicy",
@@ -189,6 +200,8 @@ __all__ = (
     "RenewalPolicy",
     "RenewSandboxExpirationRequest",
     "RenewSandboxExpirationResponse",
+    "RequestValidationErrorResponse",
+    "RequestValidationErrorResponseDetailItem",
     "ResourceLimits",
     "ResourceRequests",
     "Sandbox",
@@ -200,4 +213,7 @@ __all__ = (
     "SnapshotMode",
     "SnapshotStatus",
     "Volume",
+    "WorkspaceVolume",
+    "WorkspaceVolumeDetail",
+    "WorkspaceVolumeLabels",
 )

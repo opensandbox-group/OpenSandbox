@@ -114,6 +114,7 @@ type PoolReconciler struct {
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=pools/finalizers,verbs=update
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=batchsandboxes,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get
 // +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -722,6 +723,50 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 		Named("pool").
 		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}).
 		Complete(r)
+}
+
+func poolClaimRefs(namespace string, volume corev1.Volume) []client.ObjectKey {
+	var refs []client.ObjectKey
+	if source := volume.PersistentVolumeClaim; source != nil {
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: source.ClaimName})
+	}
+	if volume.Ephemeral == nil || volume.Ephemeral.VolumeClaimTemplate == nil {
+		return refs
+	}
+	spec := volume.Ephemeral.VolumeClaimTemplate.Spec
+	if src := spec.DataSource; src != nil && src.Kind == "PersistentVolumeClaim" && (src.APIGroup == nil || *src.APIGroup == "") {
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: src.Name})
+	}
+	if src := spec.DataSourceRef; src != nil && src.Kind == "PersistentVolumeClaim" && (src.APIGroup == nil || *src.APIGroup == "") {
+		if src.Namespace != nil && *src.Namespace != "" {
+			namespace = *src.Namespace
+		}
+		refs = append(refs, client.ObjectKey{Namespace: namespace, Name: src.Name})
+	}
+	return refs
+}
+
+// Pools can be submitted directly to Kubernetes. Check the live claim before
+// warming Pods and before handing out Pods from a previous template revision.
+func checkPoolClaims(ctx context.Context, reader client.Reader, namespace string, volumes []corev1.Volume, checked map[client.ObjectKey]error) error {
+	for _, volume := range volumes {
+		for _, key := range poolClaimRefs(namespace, volume) {
+			err, found := checked[key]
+			if !found {
+				claim := &corev1.PersistentVolumeClaim{}
+				if err = reader.Get(ctx, key, claim); err != nil {
+					err = fmt.Errorf("read shared Pool PVC %s: %w", key, err)
+				} else if claim.Labels["opensandbox.io/volume-managed-by"] == "workspace" {
+					err = fmt.Errorf("shared Pool cannot mount private workspace PVC %s", key)
+				}
+				checked[key] = err
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toAllocate map[string][]string) error {
@@ -1368,6 +1413,12 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		notReadyCnt := r.countNotReadyPods(schedulablePods)
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
+		if createCnt > 0 && pool.Spec.Template != nil {
+			if err := checkPoolClaims(ctx, r.APIReader, pool.Namespace, pool.Spec.Template.Spec.Volumes, map[client.ObjectKey]error{}); err != nil {
+				errs = append(errs, err)
+				createCnt = 0
+			}
+		}
 		if createCnt > 0 {
 			log.Info("Scaling up pool with constraint", "pool", pool.Name,
 				"createCnt", createCnt, "scaleMaxUnavailable", scaleMaxUnavailable,

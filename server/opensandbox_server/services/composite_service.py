@@ -33,6 +33,7 @@ from opensandbox_server.services.diagnostics import DiagnosticContext, Diagnosti
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+from opensandbox_server.services.k8s.workspace_volumes import WorkspaceVolumeService
 from opensandbox_server.services.helpers import build_list_sandboxes_response
 from opensandbox_server.services.sandbox_service import SandboxService
 
@@ -43,6 +44,10 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def __init__(self, kubernetes: KubernetesSandboxService, fsb: FastSandboxService):
         self._kubernetes = kubernetes
         self._fsb = fsb
+
+    @property
+    def workspace_volumes(self) -> WorkspaceVolumeService:
+        return self._kubernetes.workspace_volumes
 
     @property
     def fsb_service(self) -> FastSandboxService:

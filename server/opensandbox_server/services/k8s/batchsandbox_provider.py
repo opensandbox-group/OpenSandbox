@@ -101,7 +101,8 @@ from opensandbox_server.services.k8s.windows_profile import (
     is_windows_profile,
     validate_windows_profile_resource_limits,
 )
-from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
+from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec, batch_claim_names
+from opensandbox_server.services.k8s.workspace_volumes import workspace_mount_uid
 from opensandbox_server.services.k8s.workload_provider import (
     EgressWorkloadSettings,
     WorkloadProvider,
@@ -159,6 +160,10 @@ def _merge_security_context(
 
 
 class BatchSandboxProvider(WorkloadProvider):
+    group = "sandbox.opensandbox.io"
+    version = "v1alpha1"
+    plural = "batchsandboxes"
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -184,10 +189,6 @@ class BatchSandboxProvider(WorkloadProvider):
         self.runtime_class = (
             self.resolver.get_k8s_runtime_class() if self.resolver else None
         )
-
-        self.group = "sandbox.opensandbox.io"
-        self.version = "v1alpha1"
-        self.plural = "batchsandboxes"
 
         self.template_manager = BatchSandboxTemplateManager(template_file_path)
         self._warn_on_restartable_template_policy()
@@ -630,6 +631,17 @@ class BatchSandboxProvider(WorkloadProvider):
         if platform is not None and not windows_profile:
             WorkloadProvider.ensure_platform_compatible_with_affinity(merged_pod_spec, platform)
 
+        # Request PVCs were checked during provisioning. Only the provider sees the final template.
+        request_claims = {v.pvc.claim_name for v in volumes or [] if v.pvc is not None}
+        workspace_claims: dict[str, str] = {}
+        for name in batch_claim_names(merged_spec) - request_claims:
+            pvc = self.k8s_client.get_pvc(namespace, name)
+            if pvc is None:
+                raise HTTPException(404, detail={"code": "VOLUME::NOT_FOUND", "message": "Workspace volume not found."})
+            uid = workspace_mount_uid(pvc)
+            if uid is not None:
+                workspace_claims[name] = uid
+
         created = self.k8s_client.create_custom_object(
             group=self.group,
             version=self.version,
@@ -666,12 +678,15 @@ class BatchSandboxProvider(WorkloadProvider):
                     logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
                 raise
 
-        return {
+        result: dict[str, Any] = {
             "name": created["metadata"]["name"],
             "uid": created["metadata"]["uid"],
             "apiVersion": f"{self.group}/{self.version}",
             "kind": "BatchSandbox",
         }
+        if workspace_claims:
+            result["workspace_claims"] = workspace_claims
+        return result
 
     def _apply_platform_node_selector(
         self,

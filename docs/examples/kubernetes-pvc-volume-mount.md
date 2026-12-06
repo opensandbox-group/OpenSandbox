@@ -7,15 +7,16 @@ description: Mount Kubernetes PersistentVolumeClaims into OpenSandbox containers
 
 This example shows how to back a sandbox with a Kubernetes [PersistentVolumeClaim](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) (PVC). Data written to a PVC outlives the sandbox process, so files are still there when a follow-up sandbox mounts the same claim.
 
-OpenSandbox supports two modes for sourcing the PVC. Pick based on who owns the claim's lifecycle:
+Choose how to provision the PVC based on who owns its lifecycle:
 
 | Mode | `createIfNotExists` | `deleteOnSandboxTermination` | Who owns the PVC | When to use |
 |------|---------------------|------------------------------|------------------|-------------|
+| **Workspace volume** | `false` | _ignored_ | The calling tenant, through the Lifecycle API | Create before the first sandbox and release after the last one |
 | **Bring your own** | `false` | _ignored_ | You (provisioned out-of-band) | Long-lived shared storage; model caches; baseline datasets that multiple sandboxes reuse |
 | **Server-managed, persistent** | `true` | `false` (default) | You (after first create) | Provision on first use, keep across sandbox lifecycles |
 | **Server-managed, ephemeral** | `true` | `true` | Server | Scratch storage scoped to a single sandbox; auto-cleaned when the sandbox terminates |
 
-Both modes mount the resulting PVC the same way; the difference is only in provisioning and cleanup. See [PVC lifecycle](#pvc-lifecycle) for the cleanup mechanics in detail.
+All modes mount the resulting PVC the same way; the difference is only in provisioning and cleanup. See [PVC lifecycle](#pvc-lifecycle) for the cleanup mechanics in detail.
 
 ## Prerequisites
 
@@ -31,13 +32,27 @@ Kubernetes PVCs need a [Container Storage Interface (CSI)](https://kubernetes-cs
 
 ### OpenSandbox Server
 
-The server must run on the Kubernetes runtime with the BatchSandbox workload provider. The stock Helm chart grants the RBAC needed by both BYO mounts and server-managed provisioning (`get`/`create`/`list`/`delete`/`patch` on `persistentvolumeclaims`).
+The examples below use the Kubernetes runtime with the BatchSandbox workload provider. The stock Helm chart grants the RBAC needed by both BYO mounts and server-managed provisioning (`get`/`create`/`list`/`delete`/`patch` on `persistentvolumeclaims`).
 
 ### Python SDK
 
 ```shell
 uv pip install opensandbox
 ```
+
+## Tenant-owned workspace volumes
+
+Use the Kubernetes Lifecycle API to create a workspace before starting a sandbox. The server records its owner independently of the sandbox. Authenticate each request with the same OpenSandbox API key used for sandbox creation. With custom RBAC, grant the server permission to list Pods, Pools, BatchSandboxes and `agents.x-k8s.io` Sandboxes in workspace namespaces so it can check references across workload providers.
+
+```shell
+curl --fail-with-body -X POST "$OPEN_SANDBOX_BASE_URL/v1/volumes" -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY" -H 'Content-Type: application/json' -d '{"claimName":"task-work","storage":"1Gi","labels":{"task":"build"}}'
+curl --fail-with-body -G "$OPEN_SANDBOX_BASE_URL/v1/volumes" -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY" --data-urlencode 'labels=task=build' --data 'page=1&pageSize=20'
+curl --fail-with-body "$OPEN_SANDBOX_BASE_URL/v1/volumes/task-work" -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY"
+```
+
+Mount `task-work` using `pvc.claimName` and `createIfNotExists: false` in each sandbox. The same tenant ownership check applies to workspace mounts supplied by a BatchSandbox template. A claim may stay `Pending` until the first consumer is scheduled. The detail response includes its UID, bound PV name, PVC phase, deletion status and the IDs of referencing sandboxes visible to the caller. A paused sandbox can retain a reference without a running Pod, including through a per-replica `shardPatches` entry.
+
+After the last consumer has finished and the workspace has been archived, call `DELETE /v1/volumes/task-work?uid=<uid-from-create>`. The optional UID protects a replacement with the same name. A Pool template also keeps its claim in use when the Pool has zero Pods. A conflict (409) means the claim is in use or its identity or version changed. A pending deletion returns 202. Retry until the server returns 204 for an absent claim. The storage class determines what happens to the underlying PV. Only claims created through the workspace volume API can be managed this way.
 
 ## Mode 1: Bring your own PVC
 
@@ -140,10 +155,12 @@ Append the following entry to `volumeMounts` on the sample's `sandbox` container
   mountPath: /mnt/data
 ```
 
+With custom RBAC, grant the Pool controller `get` on `persistentvolumeclaims` so it can verify that the claim is shareable.
+
 Apply the PVC and updated Pool before creating sandboxes. Set `extensions.poolRef` to `shared-workspace-pool` and omit per-sandbox `volumes`. You can also [select the Pool from an SDK client pool](/guides/client-pool#use-a-kubernetes-pool-as-the-backend).
 
 ::: warning Static pool storage only
-The PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
+Pool templates require a shared PVC. This also applies to the source PVC when an ephemeral Pool volume requests a clone. Tenant-owned workspace volumes are reserved for individual sandbox mounts. The shared PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
 :::
 
 ## Mode 2: Server-managed PVC

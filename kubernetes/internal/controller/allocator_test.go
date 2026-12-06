@@ -23,6 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/golang/mock/gomock"
@@ -40,6 +42,77 @@ func newTestAllocator(ctrl *gomock.Controller) (Allocator, *MockallocationStore,
 }
 
 // --- Schedule ---
+
+func TestPoolWorkspaceClaimChecks(t *testing.T) {
+	pool := stabilityTestPool(intstr.FromInt(1))
+	pool.Name = "workspace-check"
+	private := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "workspace", Namespace: pool.Namespace, Labels: map[string]string{"opensandbox.io/volume-managed-by": "workspace"},
+	}}
+	public := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "public", Namespace: pool.Namespace}}
+	r := stabilityTestReconciler(t, private, public)
+	r.APIReader = r.Client
+
+	var pods []*corev1.Pod
+	for _, claimName := range []string{private.Name, "missing", public.Name} {
+		pod := stabilityTestPod("pod-"+claimName, true, time.Now())
+		pod.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
+		}}}
+		pods = append(pods, pod)
+	}
+
+	ctx := context.Background()
+	pool.Spec.CapacitySpec.PoolMin = 1
+	pool.Spec.Template = &corev1.PodTemplateSpec{Spec: pods[0].Spec}
+	_, err := r.scalePool(ctx, pool, &scaleArgs{})
+	assert.ErrorContains(t, err, "private workspace PVC")
+	var created corev1.PodList
+	assert.NoError(t, r.List(ctx, &created))
+	assert.Empty(t, created.Items)
+
+	allocator := &defaultAllocator{apiReader: r.APIReader}
+	assert.Equal(t, []string{"pod-public"}, allocator.getAvailablePodsFromAlloc(ctx, nil, pods))
+}
+
+func TestPoolCloneSourceChecks(t *testing.T) {
+	pool := stabilityTestPool(intstr.FromInt(1))
+	pool.Spec.CapacitySpec.PoolMin = 1
+	source := "data"
+	private := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Namespace: pool.Namespace, Name: source, Labels: map[string]string{"opensandbox.io/volume-managed-by": "workspace"},
+	}}
+	shared := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "shared", Name: source}}
+	r := stabilityTestReconciler(t, private, shared)
+	r.APIReader = r.Client
+	allocator := &defaultAllocator{apiReader: r.APIReader}
+	var pods []*corev1.Pod
+	for _, tc := range []struct {
+		name string
+		spec corev1.PersistentVolumeClaimSpec
+	}{
+		{"local", corev1.PersistentVolumeClaimSpec{DataSource: &corev1.TypedLocalObjectReference{Kind: "PersistentVolumeClaim", Name: source}}},
+		{"local-ref", corev1.PersistentVolumeClaimSpec{DataSourceRef: &corev1.TypedObjectReference{Kind: "PersistentVolumeClaim", Name: source}}},
+		{"shared", corev1.PersistentVolumeClaimSpec{DataSourceRef: &corev1.TypedObjectReference{Kind: "PersistentVolumeClaim", Name: source, Namespace: &shared.Namespace}}},
+		{"blank", corev1.PersistentVolumeClaimSpec{}},
+	} {
+		pod := stabilityTestPod(tc.name, true, time.Now())
+		pod.Spec.Volumes = []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+			Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{Spec: tc.spec}},
+		}}}
+		pods = append(pods, pod)
+	}
+	ctx := context.Background()
+	for _, pod := range pods[:2] {
+		pool.Spec.Template = &corev1.PodTemplateSpec{Spec: pod.Spec}
+		_, err := r.scalePool(ctx, pool, &scaleArgs{})
+		assert.ErrorContains(t, err, "private workspace PVC")
+	}
+	var created corev1.PodList
+	assert.NoError(t, r.List(ctx, &created, client.InNamespace(pool.Namespace)))
+	assert.Empty(t, created.Items)
+	assert.ElementsMatch(t, []string{"shared", "blank"}, allocator.getAvailablePodsFromAlloc(ctx, nil, pods))
+}
 
 func TestSchedule(t *testing.T) {
 	replica1 := int32(1)

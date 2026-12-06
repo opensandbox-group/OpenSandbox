@@ -19,9 +19,123 @@ Volume helper utilities for Kubernetes pod specs.
 import logging
 from typing import Any, Dict, List
 
-from opensandbox_server.api.schema import Volume
+from kubernetes.client import V1ObjectMeta, V1PersistentVolumeClaim
+
+from opensandbox_server.api.schema import PVCProvisioning, Volume
 
 logger = logging.getLogger(__name__)
+
+
+def _template_volumes(template: dict) -> list[dict]:
+    match template:
+        case {"spec": {"volumes": list(volumes)}}:
+            return [v for v in volumes if isinstance(v, dict)]
+    return []
+
+
+def template_claim_names(template: dict) -> set[str]:
+    names = set()
+    for volume in _template_volumes(template):
+        match volume:
+            case {"persistentVolumeClaim": {"claimName": str(name)}} if name:
+                names.add(name)
+    return names
+
+
+def _patch_drops_field(patch: dict, field: str) -> bool:
+    return patch.get("$patch") == "delete" or (
+        "$retainKeys" in patch and field not in patch["$retainKeys"]
+    )
+
+
+def _shard_claim_names(base: dict[str, str], patch: dict) -> set[str]:
+    pod = patch.get("spec", {})
+    if pod is None or _patch_drops_field(patch, "spec") or _patch_drops_field(pod, "volumes"):
+        return set()
+    volumes = pod.get("volumes", [])
+    if volumes is None:
+        return set()
+    replacing = patch.get("$patch") == "replace" or pod.get("$patch") == "replace"
+    if replacing or any(v.get("$patch") == "replace" for v in volumes):
+        return template_claim_names(patch)
+
+    claims = base.copy()
+    # Kubernetes removes named list entries before merging the remaining entries by name.
+    for v in volumes:
+        if v.get("$patch") == "delete":
+            claims.pop(v["name"], None)
+    for v in volumes:
+        if "$patch" in v:
+            continue
+        name = v["name"]
+        source = v.get("persistentVolumeClaim", {})
+        if (
+            source is None
+            or _patch_drops_field(v, "persistentVolumeClaim")
+            or _patch_drops_field(source, "claimName")
+        ):
+            claims.pop(name, None)
+        elif "claimName" in source or source.get("$patch") == "replace":
+            claims[name] = source.get("claimName")
+    return {name for name in claims.values() if name}
+
+
+def batch_claim_names(spec: dict) -> set[str]:
+    """Resolve the PVC field of each shard using Pod volumes' strategic merge key, name."""
+    template = spec.get("template") or {}
+    patches = spec.get("shardPatches") or []
+    if not patches:
+        return template_claim_names(template)
+
+    base = {}
+    for volume in _template_volumes(template):
+        match volume:
+            case {"name": str(name), "persistentVolumeClaim": {"claimName": str(claim)}}:
+                base[name] = claim
+    replicas = spec.get("replicas", 1)
+    # A scaled-to-zero workload retains its declared storage for the next scale-up.
+    names = set(base.values()) if not replicas or replicas > len(patches) else set()
+    for patch in patches[: replicas or len(patches)]:
+        try:
+            names.update(_shard_claim_names(base, patch or {}))
+        except (AttributeError, KeyError, TypeError):
+            # The CRD accepts unstructured patches. Retain their declared PVCs and
+            # the base PVCs without blocking release of unrelated claims.
+            names.update(base.values())
+            names.update(template_claim_names(patch))
+    return names
+
+
+def pool_claim_refs(template: dict, namespace: str) -> set[tuple[str, str]]:
+    refs = {(namespace, name) for name in template_claim_names(template)}
+    for volume in _template_volumes(template):
+        match volume:
+            case {"ephemeral": {"volumeClaimTemplate": {"spec": dict(spec)}}}:
+                for key in ("dataSource", "dataSourceRef"):
+                    source = spec.get(key)
+                    match source:
+                        case {"kind": "PersistentVolumeClaim", "name": str(name)} if (
+                            name and not source.get("apiGroup")
+                        ):
+                            ns = source.get("namespace") if key == "dataSourceRef" else None
+                            if isinstance(ns or namespace, str):
+                                refs.add((ns or namespace, name))
+    return refs
+
+
+def build_pvc(
+    namespace: str, request: PVCProvisioning, default_size: str, labels: dict
+) -> V1PersistentVolumeClaim:
+    spec = {
+        "accessModes": request.access_modes or ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": request.storage or default_size}},
+    }
+    if request.storage_class is not None:
+        spec["storageClassName"] = request.storage_class
+    return V1PersistentVolumeClaim(
+        metadata=V1ObjectMeta(namespace=namespace, name=request.claim_name, labels=labels or None),
+        spec=spec,
+    )
 
 
 def _get_pvc_source_read_only_policies(volumes: List[Volume]) -> Dict[str, bool]:
