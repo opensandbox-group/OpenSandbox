@@ -98,6 +98,7 @@ def sync_detailed(
     the output in real-time using SSE (Server-Sent Events). Supports multiple programming
     languages (Python, JavaScript, etc.) and maintains execution state within the session.
     Returns execution results, output streams, execution count, and any errors.
+    If the client disconnects before the execution finishes, the execution is interrupted.
 
     Args:
         body (RunCodeRequest): Request to execute code in a context
@@ -132,6 +133,7 @@ def sync(
     the output in real-time using SSE (Server-Sent Events). Supports multiple programming
     languages (Python, JavaScript, etc.) and maintains execution state within the session.
     Returns execution results, output streams, execution count, and any errors.
+    If the client disconnects before the execution finishes, the execution is interrupted.
 
     Args:
         body (RunCodeRequest): Request to execute code in a context
@@ -161,6 +163,7 @@ async def asyncio_detailed(
     the output in real-time using SSE (Server-Sent Events). Supports multiple programming
     languages (Python, JavaScript, etc.) and maintains execution state within the session.
     Returns execution results, output streams, execution count, and any errors.
+    If the client disconnects before the execution finishes, the execution is interrupted.
 
     Args:
         body (RunCodeRequest): Request to execute code in a context
@@ -193,6 +196,7 @@ async def asyncio(
     the output in real-time using SSE (Server-Sent Events). Supports multiple programming
     languages (Python, JavaScript, etc.) and maintains execution state within the session.
     Returns execution results, output streams, execution count, and any errors.
+    If the client disconnects before the execution finishes, the execution is interrupted.
 
     Args:
         body (RunCodeRequest): Request to execute code in a context
