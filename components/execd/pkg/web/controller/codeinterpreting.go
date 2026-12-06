@@ -150,7 +150,7 @@ func (c *CodeInterpretingController) RunCode() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done)
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenDone())
 }
 
 func (c *CodeInterpretingController) GetContext() {
@@ -364,7 +364,7 @@ func (c *CodeInterpretingController) RunInSession() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done)
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenDone())
 }
 
 func (c *CodeInterpretingController) DeleteSession() {
@@ -413,7 +413,7 @@ func (c *CodeInterpretingController) buildExecuteCodeRequest(request model.RunCo
 	return req
 }
 
-func waitForExecutionComplete(ctx context.Context, completeCh <-chan struct{}) {
+func waitForExecutionComplete(ctx context.Context, completeCh, brokenCh <-chan struct{}) {
 	timer := time.NewTimer(flag.ApiGracefulShutdownTimeout)
 	defer func() {
 		if !timer.Stop() {
@@ -426,6 +426,7 @@ func waitForExecutionComplete(ctx context.Context, completeCh <-chan struct{}) {
 
 	select {
 	case <-completeCh:
+	case <-brokenCh:
 	case <-ctx.Done():
 	case <-timer.C:
 	}
