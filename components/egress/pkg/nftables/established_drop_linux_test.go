@@ -18,6 +18,7 @@ package nftables
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os/exec"
 	"strings"
@@ -87,4 +88,42 @@ func TestNftEstablishedDropKernelRuleOrder(t *testing.T) {
 	require.Less(t, dynAccept, removedDrop, "DNS-learned accept must be able to unpin a removed-allow drop")
 	require.Less(t, staticAccept, removedDrop)
 	require.Less(t, removedDrop, blanket, "teardown must precede the blanket established accept")
+}
+
+func TestNftOrdinaryPortDenyPreservesLiveDNSStream(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if !isolatedNftTest(t, ctx) {
+		return
+	}
+
+	const host, port, domain = "198.18.0.2", "18080", "cdn.example.com"
+	startWithdrawalEchoPeer(t, ctx, port)
+	m := NewManagerWithOptions(Options{})
+	wide := mustPolicy(t, `{"defaultAction":"allow","egress":[]}`)
+	domainOnly := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"cdn.example.com"}]}`)
+	denyPort := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"deny","target":"198.18.0.2","ports":[18080]},
+		{"action":"allow","target":"cdn.example.com"}]}`)
+
+	require.NoError(t, m.ApplyStatic(ctx, wide))
+	_, err := m.ApplyStaticComputingEstablishedDrops(ctx, wide, domainOnly)
+	require.NoError(t, err)
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, []ResolvedIP{{
+		Addr: netip.MustParseAddr(host),
+		TTL:  time.Minute,
+	}}))
+	stream := openWithdrawalStream(t, host, port)
+
+	require.NoError(t, m.ApplyStatic(ctx, denyPort))
+	require.NoError(t, withdrawalEcho(stream, 2), "ordinary deny must preserve a live established keep")
+
+	fresh, err := net.DialTimeout("tcp4", net.JoinHostPort(host, port), time.Second)
+	if fresh != nil {
+		require.NoError(t, fresh.Close())
+	}
+	var opErr *net.OpError
+	require.ErrorAs(t, err, &opErr)
+	require.True(t, opErr.Timeout(), "fresh connection should be filtered: %v", err)
 }

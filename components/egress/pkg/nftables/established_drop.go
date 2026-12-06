@@ -42,9 +42,9 @@ type EstablishedPortDrop struct {
 // order, and MatchesFlow mirrors it:
 //
 //  1. infrastructure accepts (mark, loopback, DNS redirect, ::1, upstream proxy)
-//  2. dyn_allow_v4/v6 established accepts
-//  3. Deny*: destinations the new policy explicitly denies — dropped
-//     unconditionally, so an overlapping allow can never shield them
+//  2. Deny*: destinations the new policy explicitly withdraws
+//  3. dyn_allow_v4/v6 established accepts, subject to fresh denies when
+//     bypassing carried late drops
 //  4. Keep*: destinations the new policy still allows (static allows minus
 //     portless denies, surviving domain-lease IPs, port-scoped allows) plus
 //     the static allow sets — accepted
@@ -63,6 +63,8 @@ type EstablishedDrops struct {
 	KeepAddrs    []netip.Addr
 	KeepPrefixes []netip.Prefix
 	KeepPorts    []EstablishedPortDrop
+
+	guardWholeDNS bool
 }
 
 // Empty reports whether there is nothing to drop. Keep entries alone never
@@ -469,6 +471,9 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		if !dup {
 			out.KeepPorts = append(out.KeepPorts, cur)
 		}
+	}
+	if out.CatchAll || len(out.Addrs)+len(out.Prefixes)+len(out.PortDrops) != 0 {
+		out.guardWholeDNS = true
 	}
 	return out
 }
