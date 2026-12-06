@@ -74,7 +74,12 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
             options.ConnectionConfig.WakeRetry);
 
         var health = new HealthAdapter(clientWrapper);
-        var metrics = new MetricsAdapter(clientWrapper);
+        var metrics = new MetricsAdapter(
+            clientWrapper,
+            options.HttpClientProvider.SseHttpClient,
+            options.ExecdBaseUrl,
+            headers,
+            options.LoggerFactory.CreateLogger("OpenSandbox.MetricsAdapter"));
         var files = new FilesystemAdapter(
             clientWrapper,
             options.ExecdBaseUrl,

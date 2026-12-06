@@ -763,6 +763,17 @@ public sealed class Sandbox : IAsyncDisposable
     }
 
     /// <summary>
+    /// Streams real-time resource metrics from the sandbox.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An async enumerable of sandbox metrics snapshots.</returns>
+    /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
+    public IAsyncEnumerable<SandboxMetrics> WatchMetricsAsync(CancellationToken cancellationToken = default)
+    {
+        return Metrics.WatchMetricsAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Pauses the sandbox.
     /// </summary>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>

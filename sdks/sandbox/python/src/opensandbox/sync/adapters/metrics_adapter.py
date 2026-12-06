@@ -18,6 +18,7 @@ Synchronous metrics service adapter implementation.
 """
 
 import logging
+from collections.abc import Iterator
 
 import httpx
 
@@ -27,19 +28,24 @@ from opensandbox.adapters.converter.exception_converter import (
 )
 from opensandbox.adapters.converter.metrics_model_converter import (
     MetricsModelConverter,
+    MetricsStreamParser,
 )
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.models.sandboxes import SandboxEndpoint, SandboxMetrics
 from opensandbox.sync.services.metrics import MetricsSync
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
 
 class MetricsAdapterSync(MetricsSync):
+    WATCH_METRICS_PATH = "/metrics/watch"
+
     def __init__(
         self, connection_config: ConnectionConfigSync, execd_endpoint: SandboxEndpoint
     ) -> None:
@@ -48,7 +54,8 @@ class MetricsAdapterSync(MetricsSync):
         from opensandbox.api.execd import Client
 
         base_url = f"{self.connection_config.protocol}://{self.execd_endpoint.endpoint}"
-        timeout = httpx.Timeout(self.connection_config.request_timeout.total_seconds())
+        timeout_seconds = self.connection_config.request_timeout.total_seconds()
+        timeout = httpx.Timeout(timeout_seconds)
         headers = self.execd_endpoint.build_request_headers(self.connection_config)
 
         self._client = Client(
@@ -65,6 +72,19 @@ class MetricsAdapterSync(MetricsSync):
         )
         self._client.set_httpx_client(self._httpx_client)
 
+        sse_headers = {
+            **headers,
+            "Accept": "text/event-stream",
+            "Cache-Control": "no-cache",
+        }
+        self._sse_client = httpx.Client(
+            base_url=base_url,
+            headers=sse_headers,
+            timeout=sse_timeout(timeout_seconds),
+            transport=streaming_transport(self.connection_config.transport),
+            **build_redirect_client_options(self.connection_config, base_url),
+        )
+
     def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
         try:
             from opensandbox.api.execd.api.metric import get_metrics
@@ -76,4 +96,35 @@ class MetricsAdapterSync(MetricsSync):
             return MetricsModelConverter.to_sandbox_metrics(parsed)
         except Exception as e:
             logger.debug(f"Failed to get metrics for sandbox {sandbox_id}", exc_info=e)
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
+        logger.debug(f"Watching sandbox metrics for {sandbox_id}")
+        parser = MetricsStreamParser()
+
+        try:
+            with self._sse_client.stream("GET", self.WATCH_METRICS_PATH) as response:
+                if response.status_code != 200:
+                    response.read()
+                    logger.debug(
+                        "Failed to watch metrics. Status: %s, Body: %s",
+                        response.status_code,
+                        response.text,
+                    )
+                    raise build_api_exception_from_httpx(
+                        response, "Failed to watch metrics"
+                    )
+
+                for line in response.iter_lines():
+                    metric = parser.feed_line(line)
+                    if metric is not None:
+                        yield metric
+
+                trailing = parser.flush()
+                if trailing is not None:
+                    yield trailing
+        except Exception as e:
+            logger.debug(
+                f"Failed to watch metrics for sandbox {sandbox_id}", exc_info=e
+            )
             raise ExceptionConverter.to_sandbox_exception(e) from e

@@ -432,7 +432,15 @@ try {
 
 ### Resource metrics
 
-Read current sandbox resource usage with `await sandbox.getMetrics()`. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `await sandbox.getMetrics()`, or stream live updates (~1s cadence) with `sandbox.watchMetrics({ signal })`. Breaking out of `for await` or aborting `signal` closes the underlying SSE connection immediately. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+
+```ts
+const controller = new AbortController();
+for await (const m of sandbox.watchMetrics({ signal: controller.signal })) {
+  console.log(`CPU: ${m.cpuUsedPercentage.toFixed(1)}%, Mem: ${m.memoryUsedMiB.toFixed(1)} MiB`);
+  break;
+}
+```
 
 ## Snapshots, templates, and metadata
 

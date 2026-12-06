@@ -39,7 +39,7 @@ OpenSandbox provides five sandbox SDKs for lifecycle management, command executi
 - **Pools:** Go exposes different warmup controls; the fields accepted by the default pool creator also differ across languages. See the [pool configuration matrix](/guides/client-pool#configuration).
 - **Go command control:** interrupt, command status, and accumulated command logs are exposed by `ExecdClient`, rather than the high-level `Sandbox` wrapper. Neither `Sandbox.CreateSession` nor `ExecdClient.CreateSession` accepts an initial working directory. Set `Cwd` when running a command in the session instead.
 - **Go connect/resume readiness:** pass `ReadyOptions` to request readiness checks. Without it, connecting resolves the endpoint without checking sandbox health.
-- **Metrics streaming:** Go exposes `ExecdClient.WatchMetrics`; the other SDKs' stable metrics services provide point-in-time reads. The [CLI](/cli/) also has a metrics stream via `osb sandbox metrics --watch`.
+- **Metrics streaming:** All five SDKs support real-time metrics streaming alongside point-in-time reads: Python (`watch_metrics`), JavaScript/TypeScript (`watchMetrics`), Kotlin/Java (`watchMetrics`), and C# (`WatchMetricsAsync`) expose it on both `Sandbox` and the metrics service, while Go exposes `ExecdClient.WatchMetrics`. The [CLI](/cli/) also streams metrics via `osb sandbox metrics --watch`.
 - **Timeout units:** use Python `timedelta` and JVM `Duration`; JavaScript and C# command timeouts use seconds. Go `RunCommandRequest.Timeout` uses **milliseconds**.
 
 Template-backed sandboxes require an explicit TTL and inherit their workload configuration from the published template. Their egress policy is managed through the lifecycle API; they do not have a sandbox-side Credential Vault.

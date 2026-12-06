@@ -20,6 +20,7 @@ Implementation of MetricsService that adapts openapi-python-client generated Met
 """
 
 import logging
+from collections.abc import AsyncIterator
 
 import httpx
 
@@ -29,14 +30,17 @@ from opensandbox.adapters.converter.exception_converter import (
 )
 from opensandbox.adapters.converter.metrics_model_converter import (
     MetricsModelConverter,
+    MetricsStreamParser,
 )
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.sandboxes import SandboxEndpoint, SandboxMetrics
 from opensandbox.services.metrics import Metrics
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,8 @@ class MetricsAdapter(Metrics):
     for sandbox environments, including CPU usage, memory consumption, and other
     performance metrics using the openapi-python-client generated API client.
     """
+
+    WATCH_METRICS_PATH = "/metrics/watch"
 
     def __init__(
         self,
@@ -88,9 +94,26 @@ class MetricsAdapter(Metrics):
         )
         self._client.set_async_httpx_client(self._httpx_client)
 
+        sse_headers = {
+            **headers,
+            "Accept": "text/event-stream",
+            "Cache-Control": "no-cache",
+        }
+        self._sse_client = httpx.AsyncClient(
+            base_url=base_url,
+            headers=sse_headers,
+            timeout=sse_timeout(timeout_seconds),
+            transport=streaming_transport(self.connection_config.transport),
+            **build_async_redirect_client_options(self.connection_config, base_url),
+        )
+
     async def _get_client(self):
         """Return the client for execd API."""
         return self._client
+
+    async def _get_sse_client(self) -> httpx.AsyncClient:
+        """Return the SSE client for streaming metrics."""
+        return self._sse_client
 
     async def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
         """Retrieve current resource usage metrics for a sandbox.
@@ -120,4 +143,37 @@ class MetricsAdapter(Metrics):
 
         except Exception as e:
             logger.debug(f"Failed to get metrics for sandbox {sandbox_id}", exc_info=e)
+            raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    async def watch_metrics(self, sandbox_id: str = "") -> AsyncIterator[SandboxMetrics]:
+        """Stream real-time resource usage metrics for a sandbox via SSE/NDJSON."""
+        logger.debug(f"Watching sandbox metrics for {sandbox_id}")
+        client = await self._get_sse_client()
+        parser = MetricsStreamParser()
+
+        try:
+            async with client.stream("GET", self.WATCH_METRICS_PATH) as response:
+                if response.status_code != 200:
+                    await response.aread()
+                    logger.debug(
+                        "Failed to watch metrics. Status: %s, Body: %s",
+                        response.status_code,
+                        response.text,
+                    )
+                    raise build_api_exception_from_httpx(
+                        response, "Failed to watch metrics"
+                    )
+
+                async for line in response.aiter_lines():
+                    metric = parser.feed_line(line)
+                    if metric is not None:
+                        yield metric
+
+                trailing = parser.flush()
+                if trailing is not None:
+                    yield trailing
+        except Exception as e:
+            logger.debug(
+                f"Failed to watch metrics for sandbox {sandbox_id}", exc_info=e
+            )
             raise ExceptionConverter.to_sandbox_exception(e) from e
