@@ -17,7 +17,8 @@ Egress sidecar helpers for Kubernetes pod specs.
 
 Public entry points: ``prep_execd_init_for_egress``, ``build_egress_bootstrap_init_container``,
 ``build_security_context_for_sandbox_container``, ``apply_egress_to_spec``,
-``validate_forward_mode_pod_spec``. SecurityContext dict ↔ V1 conversion lives in ``security_context``.
+``validate_forward_mode_pod_spec``, ``validate_mesh_compat_pod_spec``.
+SecurityContext dict ↔ V1 conversion lives in ``security_context``.
 """
 
 import json
@@ -26,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from opensandbox_server.config import EGRESS_MODE_FORWARD
 from opensandbox_server.services.constants import (
+    EGRESS_MITMPROXY_UID,
     EGRESS_MODE_ENV,
     EGRESS_RESOLVER_MOUNT_PATH,
     EGRESS_RESOLVER_VOLUME_NAME,
@@ -36,6 +38,9 @@ from opensandbox_server.services.constants import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
+    OPENSANDBOX_EGRESS_MESH_COMPAT,
+    OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT,
+    OPENSANDBOX_EGRESS_MESH_PROXY_UID,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
@@ -217,6 +222,42 @@ def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any], *, allow_egress_sid
                 )
 
 
+def validate_mesh_compat_pod_spec(
+    pod_spec: Dict[str, Any], settings: EgressWorkloadSettings
+) -> None:
+    """Reject workloads running as a UID the mesh-compat redirect exempts.
+
+    Under ``mesh_compat`` the 80/443 redirect rule skips the mesh proxy UID
+    (``mesh_proxy_uid``) and the egress image's mitmproxy UID, so a workload
+    container whose ``securityContext.runAsUser`` equals either would dodge
+    HTTP(S) interception entirely. Residual caveat: an image whose default
+    ``USER`` is a reserved UID cannot be detected here and is unsupported —
+    the same class of caveat as Istio's own 1337 convention.
+    """
+    if not settings.mesh_compat:
+        return
+    reserved = {settings.mesh_proxy_uid, EGRESS_MITMPROXY_UID}
+    scopes = [("pod", pod_spec.get("securityContext"))]
+    for container in (pod_spec.get("containers") or []) + (
+        pod_spec.get("initContainers") or []
+    ):
+        if not isinstance(container, dict) or container.get("name") == "egress":
+            continue
+        name = container.get("name") or "sandbox"
+        scopes.append((f"container '{name}'", container.get("securityContext")))
+    for scope, sc in scopes:
+        if not isinstance(sc, dict):
+            continue
+        run_as = sc.get("runAsUser")
+        if isinstance(run_as, int) and run_as in reserved:
+            raise ValueError(
+                f"{scope} securityContext.runAsUser={run_as} is reserved for the "
+                "mesh-compat interception exemption (egress.mesh_proxy_uid or the "
+                "egress mitmproxy UID); run the workload as a different UID or "
+                "disable egress.mesh_compat"
+            )
+
+
 def apply_egress_to_spec(
     containers: List[Dict[str, Any]],
     egress_settings: Optional[EgressWorkloadSettings] = None,
@@ -296,6 +337,20 @@ def apply_egress_to_spec(
         )
     if egress_settings.credential_proxy_enabled:
         env.append({"name": OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT, "value": "true"})
+    if egress_settings.mesh_compat:
+        env.append({"name": OPENSANDBOX_EGRESS_MESH_COMPAT, "value": "true"})
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_MESH_PROXY_UID,
+                "value": str(egress_settings.mesh_proxy_uid),
+            }
+        )
+        env.append(
+            {
+                "name": OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT,
+                "value": str(egress_settings.mesh_outbound_port),
+            }
+        )
     if egress_settings.auth_token:
         env.append({"name": OPENSANDBOX_EGRESS_TOKEN, "value": egress_settings.auth_token})
     upstream_proxy = egress_settings.upstream_proxy

@@ -88,6 +88,19 @@ type Options struct {
 	// ForwardRedirectPort, when > 0, is the forward-mode forwarder listener
 	// port (OSEP-0030); exempted like MitmRedirectPort for the same reason.
 	ForwardRedirectPort int
+	// MeshOutboundPort, when > 0, is the mesh sidecar's outbound capture port
+	// (Istio's OUTPUT REDIRECT target, conventionally 15001) under mesh-compat
+	// mode: the mesh's nat rules rewrite mitmproxy's re-originated upstream
+	// dials to 127.0.0.1:<port> (the -101 mesh chain exempts the mitm UID, the
+	// mesh's -100 rules do not), so this chain must accept that rewritten tuple
+	// or every intercepted flow's upstream leg is dropped. The accept is scoped
+	// to MeshOutboundUID — an unconditional accept would let the workload dial
+	// 127.0.0.1:<port> directly and bypass FQDN policy via the mesh proxy.
+	// 0 emits nothing.
+	MeshOutboundPort int
+	// MeshOutboundUID is the UID whose rewritten dials the MeshOutboundPort
+	// accept is scoped to (the mitmproxy UID).
+	MeshOutboundUID uint32
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -658,6 +671,14 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 	if opts.ForwardRedirectPort > 0 {
 		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.ForwardRedirectPort)
+	}
+	// Mesh compat: the mesh's outbound REDIRECT rewrites mitmproxy's upstream
+	// dials to 127.0.0.1:MeshOutboundPort; accept them for the mitm UID only
+	// (see the Options field comment — an unscoped accept would hand the
+	// workload a policy bypass through the mesh proxy). v6 rewrites land on
+	// ::1 and are covered by the ::1 rule above.
+	if opts.MeshOutboundPort > 0 {
+		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d meta skuid %d accept\n", tableName, chainName, opts.MeshOutboundPort, opts.MeshOutboundUID)
 	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))

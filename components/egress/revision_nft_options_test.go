@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
@@ -72,4 +73,33 @@ func TestNftOptionsMitmRedirectPortFollowsTransparentMode(t *testing.T) {
 	opts, err = parseNftOptions(nil)
 	require.NoError(t, err)
 	require.Equal(t, 18443, opts.MitmRedirectPort)
+}
+
+// The mesh outbound accept exists only for mitmproxy's rewritten upstream
+// dials: without transparent MITM there is no mitmproxy socket to exempt, and
+// mesh compat alone must not open the mesh outbound port.
+func TestNftOptionsMeshOutboundRequiresTransparentMitm(t *testing.T) {
+	t.Setenv(constants.EnvEgressMeshCompat, "true")
+	opts, err := parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Zero(t, opts.MeshOutboundPort)
+	require.Zero(t, opts.MeshOutboundUID)
+}
+
+func TestNftOptionsMeshOutboundFollowsMeshCompat(t *testing.T) {
+	uid, _, _, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
+	if err != nil {
+		t.Skipf("user %q unavailable on this host: %v", mitmproxy.RunAsUser, err)
+	}
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	t.Setenv(constants.EnvEgressMeshCompat, "true")
+	opts, err := parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Equal(t, constants.DefaultMeshOutboundPort, opts.MeshOutboundPort)
+	require.Equal(t, uid, opts.MeshOutboundUID)
+
+	t.Setenv(constants.EnvEgressMeshOutboundPort, "15002")
+	opts, err = parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Equal(t, 15002, opts.MeshOutboundPort)
 }

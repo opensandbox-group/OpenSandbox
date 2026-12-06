@@ -35,7 +35,7 @@ const (
 	defaultMitmShutdownTimeout   = 5 * time.Second
 )
 
-func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, exemptDst []netip.Addr, applier nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, owners ...*policyServer) {
+func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http.Server, exemptDst []netip.Addr, applier nftApplier, mitm *mitmTransparent, broadcaster *events.Broadcaster, meshCompat bool, owners ...*policyServer) {
 	<-ctx.Done()
 	log.Infof("received shutdown signal; beginning graceful shutdown")
 	// Retain ordinary enforcement for the experimental runtime owner even on
@@ -69,7 +69,9 @@ func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http
 	}
 
 	if mitm != nil {
-		if !retainEnforcement {
+		// Under mesh compat the transparent redirect was never installed in the
+		// stock position; it lives in the mesh chain removed below.
+		if !retainEnforcement && !meshCompat {
 			iptables.RemoveTransparentHTTP(mitm.port, mitm.uid, mitm.dports)
 		}
 		mitm.shutdown(defaultMitmShutdownTimeout)
@@ -78,7 +80,14 @@ func waitForShutdown(ctx context.Context, proxy *dnsproxy.Proxy, policySrv *http
 		log.Infof("experimental runtime shutdown: retaining enforcement; no restart/recovery guarantee")
 		return
 	}
-	iptables.RemoveRedirect(15353, exemptDst)
+	// Remove whichever redirect set was installed: mesh compat relocates both
+	// the DNS and transparent redirects into the -101 mesh chain, so only that
+	// table exists; otherwise the stock-position installs do.
+	if meshCompat {
+		iptables.RemoveMeshCompat()
+	} else {
+		iptables.RemoveRedirect(15353, exemptDst)
+	}
 
 	if applier != nil {
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), defaultNftTeardownTimeout)

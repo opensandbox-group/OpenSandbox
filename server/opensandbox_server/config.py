@@ -1276,6 +1276,39 @@ class EgressConfig(BaseModel):
             "If both are unset, the resources block is omitted (namespace LimitRange defaults may apply)."
         ),
     )
+    mesh_compat: bool = Field(
+        default=False,
+        description=(
+            "Let the egress sidecar coexist with a service-mesh sidecar (Istio/Envoy) "
+            "in the same pod (issue #3348). Injected as OPENSANDBOX_EGRESS_MESH_COMPAT: "
+            "the sidecar installs its traffic redirects in an early-priority nft chain "
+            "that evaluates before istio-init's iptables-legacy nat rules and exempts "
+            "the mesh proxy UID from interception. Server-side only."
+        ),
+    )
+    mesh_proxy_uid: int = Field(
+        default=1337,
+        ge=0,
+        le=2**32 - 1,
+        description=(
+            "UID the mesh proxy (Envoy) runs as, exempted from egress interception "
+            "when mesh_compat is enabled. Injected as OPENSANDBOX_EGRESS_MESH_PROXY_UID. "
+            "Default 1337 (Istio's conventional sidecar proxy UID)."
+        ),
+    )
+    mesh_outbound_port: int = Field(
+        default=15001,
+        ge=1,
+        le=65535,
+        description=(
+            "Mesh sidecar outbound capture port (the target of Istio's outbound "
+            "REDIRECT) that the mesh rewrites mitmproxy's upstream dials to when "
+            "mesh_compat is enabled; the egress nft filter accepts the rewritten "
+            "tuple for the mitmproxy UID only. Injected as "
+            "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT when mesh_compat is enabled. "
+            "Default 15001 (Istio's conventional outbound port)."
+        ),
+    )
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = Field(
         default=None,
         description=(
@@ -1361,6 +1394,15 @@ class EgressConfig(BaseModel):
         if self.mode == EGRESS_MODE_FORWARD:
             # Forward mode tunnels everything to the gateway and every tunnel
             # must be authenticated (OSEP-0030 R11).
+            if self.mesh_compat:
+                # The forward sidecar dispatches before the mesh-compat env is
+                # read, so the flag would be silently ignored; fail config load
+                # instead of injecting a no-op env.
+                raise ValueError(
+                    'egress.mesh_compat is not supported with egress.mode = "forward": '
+                    "forward mode installs no redirect layer to relocate, so the flag "
+                    'would be silently ignored; use mode = "dns" or "dns+nft"'
+                )
             if not self.image:
                 raise ValueError('egress.mode = "forward" requires egress.image')
             if self.upstream_proxy is None or self.upstream_proxy.authorization is None:
