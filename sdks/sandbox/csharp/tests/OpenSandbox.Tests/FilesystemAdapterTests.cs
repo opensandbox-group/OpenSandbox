@@ -14,6 +14,7 @@
 
 using System.Net;
 using System.Text;
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using OpenSandbox.Adapters;
 using OpenSandbox.Core;
@@ -200,6 +201,31 @@ public class FilesystemAdapterTests
         handler.LastRequestUri!.Query.Should().Contain("path=%2Fworkspace");
         handler.LastRequestUri!.Query.Should().NotContain("depth=");
         entries.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(644)]
+    [InlineData(0)]
+    public async Task SetPermissionsAsync_ShouldOmitUnsetModeAndSendExplicitMode(int mode)
+    {
+        var handler = new CaptureJsonHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = CreateAdapter(client);
+
+        await adapter.SetPermissionsAsync(new[]
+        {
+            new SetPermissionEntry { Path = "/owned.txt", Owner = "alice", Group = "staff" },
+            new SetPermissionEntry { Path = "/chmod.txt", Mode = mode }
+        });
+
+        var expected = JsonNode.Parse($$"""
+            {
+                "/owned.txt": { "owner": "alice", "group": "staff" },
+                "/chmod.txt": { "mode": {{mode}} }
+            }
+            """);
+        var actual = JsonNode.Parse(handler.LastRequestBody!);
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"Expected {expected}, got {actual}.");
     }
 
     [Fact]
@@ -392,15 +418,16 @@ public class FilesystemAdapterTests
     private sealed class CaptureJsonHandler(string payload) : HttpMessageHandler
     {
         public Uri? LastRequestUri { get; private set; }
+        public string? LastRequestBody { get; private set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             LastRequestUri = request.RequestUri;
-            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            LastRequestBody = request.Content == null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(payload, Encoding.UTF8, "application/json")
             };
-            return Task.FromResult(response);
         }
     }
 

@@ -32,12 +32,16 @@ class Permission:
     """File ownership and mode settings
 
     Attributes:
-        mode (int): Permission mode in octal format (e.g., 644, 755) Default: 755. Example: 755.
+        mode (int | Unset): Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755). The
+            4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Omitting mode skips chmod
+            on permission updates and uses the creation default on mkdir. Ordinary mkdir applies explicit modes only to new
+            targets. Isolated-session operations keep session ownership. Invalid digits or values outside this range return
+            400 INVALID_FILE_METADATA before any target changes. Example: 755.
         owner (str | Unset): Owner name or decimal UID string on ordinary Unix filesystem routes Example: root.
         group (str | Unset): Group name or decimal GID string on ordinary Unix filesystem routes Example: root.
     """
 
-    mode: int = 755
+    mode: int | Unset = UNSET
     owner: str | Unset = UNSET
     group: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -51,11 +55,9 @@ class Permission:
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
-        field_dict.update(
-            {
-                "mode": mode,
-            }
-        )
+        field_dict.update({})
+        if mode is not UNSET:
+            field_dict["mode"] = mode
         if owner is not UNSET:
             field_dict["owner"] = owner
         if group is not UNSET:
@@ -66,7 +68,7 @@ class Permission:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        mode = d.pop("mode")
+        mode = d.pop("mode", UNSET)
 
         owner = d.pop("owner", UNSET)
 
