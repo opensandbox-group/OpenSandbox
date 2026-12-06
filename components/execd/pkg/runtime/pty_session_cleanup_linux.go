@@ -114,7 +114,7 @@ func killResidualPTYJobs(pid int, isPTY bool) {
 	// A pidfd ensures a process exiting during the sweep cannot redirect a
 	// signal to a different process that was assigned the same PID.
 	selfPID := os.Getpid()
-	for pass := 0; pass < 3; pass++ {
+	for pass := range 3 {
 		targets := findResidualJobs(pid, true, selfPID)
 		if len(targets) == 0 {
 			return
