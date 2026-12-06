@@ -20,6 +20,68 @@ from opensandbox_server.services.fast_sandbox.status_mapping import map_reason, 
 METADATA_PREFIX = "metadata.sandbox.fast.io/"
 
 
+def cr_matches_metadata(cr: dict, metadata_filter: dict[str, str]) -> bool:
+    labels = cr["metadata"].get("labels") or {}
+    for key, value in metadata_filter.items():
+        if labels.get(f"{METADATA_PREFIX}{key}") != value:
+            return False
+    return True
+
+
+def cr_state_from_cr(cr: dict) -> str:
+    metadata = cr["metadata"]
+    observed = cr.get("status") or {}
+    runtime = observed.get("runtime") or {}
+    data_plane = observed.get("dataPlane") or {}
+    rt_raw = runtime.get("state", "Unknown")
+    dp_raw = data_plane.get("state", "Unknown")
+    rt = rt_raw.upper()
+    dp = dp_raw.upper()
+
+    if rt == "STOPPED":
+        state = "Terminated"
+    elif rt == "PAUSED":
+        state = "Paused"
+    elif rt == "PAUSING":
+        state = "Pausing"
+    elif rt == "RESUMING":
+        state = "Resuming"
+    elif rt in ("FAILED", "UNAVAILABLE") or dp in ("FAILED", "UNAVAILABLE"):
+        state = "Failed"
+    elif any(
+        c.get("state", "").upper() == "FAILED"
+        for c in observed.get("infraComponents", [])
+    ):
+        state = "Failed"
+    elif dp not in ("PENDING", "PUBLISHING") and any(
+        b.get("state", "").upper() == "FAILED"
+        for b in observed.get("actionBindings", [])
+    ):
+        state = "Failed"
+    elif rt == "STOPPING" or dp == "DRAINING":
+        state = "Stopping"
+    else:
+        generation = metadata.get("generation", 1)
+        condition = next(
+            (c for c in observed.get("conditions", []) if c.get("type") == "Ready"),
+            {},
+        )
+        if (
+            condition.get("status") == "True"
+            and condition.get("observedGeneration", 0) >= generation
+            and observed.get("observedGeneration", 0) >= generation
+            and rt_raw == "Ready"
+            and dp_raw == "Ready"
+        ):
+            state = "Running"
+        else:
+            state = "Pending"
+
+    if metadata.get("deletionTimestamp") and state not in ("Terminated", "Failed"):
+        return "Stopping"
+    return state
+
+
 def sandbox_from_cr(cr: dict) -> Sandbox:
     metadata, spec = cr["metadata"], cr["spec"]
     observed = cr.get("status") or {}

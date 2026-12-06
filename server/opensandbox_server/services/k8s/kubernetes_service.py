@@ -15,6 +15,7 @@
 """Kubernetes-based implementation of SandboxService."""
 
 import asyncio
+import functools
 import logging
 import math
 import time
@@ -40,6 +41,7 @@ from opensandbox_server.api.schema import (
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
     Sandbox,
+    SandboxFilter,
     SandboxStatus,
 )
 from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAccessConfig, get_config
@@ -55,9 +57,12 @@ from opensandbox_server.services.endpoint_auth import generate_egress_token, gen
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.helpers import (
-    build_list_sandboxes_response,
+    SandboxListCandidate,
     format_ingress_endpoint,
     is_egress_forward_mode,
+    normalize_desired_states,
+    paginate_sandbox_candidates,
+    parse_candidate_created_at,
 )
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
@@ -85,6 +90,7 @@ from opensandbox_server.services.k8s.status_helpers import (
 from opensandbox_server.services.k8s.workload_mapper import (
     _build_sandbox_from_workload,
     _extract_platform_from_workload,
+    _workload_matches_metadata,
 )
 from opensandbox_server.services.signing import (
     build_canonical_bytes,
@@ -1390,6 +1396,62 @@ class KubernetesSandboxService(
             logger.error(f"Error getting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("get sandbox", e) from e
 
+    def list_sandbox_candidates(
+        self,
+        filter_: Optional[SandboxFilter] = None,
+        label_selector: Optional[str] = None,
+    ) -> list[SandboxListCandidate]:
+        metadata_filter = filter_.metadata if filter_ and filter_.metadata else None
+        if label_selector is None:
+            label_selector = build_sandbox_label_selector(metadata_filter)
+        workloads = self.workload_provider.list_workloads(
+            namespace=self._resolve_namespace(),
+            label_selector=label_selector,
+        )
+        tenant = get_current_tenant()
+        desired_states = normalize_desired_states(filter_)
+        candidates: list[SandboxListCandidate] = []
+        for workload in workloads:
+            if isinstance(workload, dict):
+                meta = workload.get("metadata") or {}
+                labels = meta.get("labels") or {}
+                creation_timestamp = meta.get("creationTimestamp")
+            else:
+                meta = workload.metadata
+                labels = meta.labels or {}
+                creation_timestamp = meta.creation_timestamp
+
+            if tenant is not None:
+                owner = labels.get(SANDBOX_TENANT_LABEL) if isinstance(labels, dict) else None
+                if owner is not None and str(owner) != tenant.name:
+                    continue
+
+            if metadata_filter is not None and not _workload_matches_metadata(
+                labels, metadata_filter
+            ):
+                continue
+
+            status_info: Optional[Dict[str, Any]] = None
+            if desired_states is not None:
+                status_info = self.workload_provider.get_status(workload)
+                if (status_info["state"] or "").lower() not in desired_states:
+                    continue
+
+            sandbox_id = labels.get(SANDBOX_ID_LABEL, "") if isinstance(labels, dict) else ""
+            candidates.append(
+                SandboxListCandidate(
+                    sandbox_id=sandbox_id,
+                    created_at=parse_candidate_created_at(creation_timestamp),
+                    hydrate=functools.partial(
+                        _build_sandbox_from_workload,
+                        workload,
+                        self.workload_provider,
+                        status_info,
+                    ),
+                )
+            )
+        return candidates
+
     def list_sandbox_objects(
         self,
         metadata: Optional[Dict[str, str]] = None,
@@ -1413,12 +1475,11 @@ class KubernetesSandboxService(
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         try:
-            metadata = request.filter.metadata if request.filter else None
-            return build_list_sandboxes_response(
-                self.list_sandbox_objects(metadata=metadata),
+            return paginate_sandbox_candidates(
+                self.list_sandbox_candidates(request.filter),
                 request,
             )
-            
+
         except Exception as e:
             logger.error(f"Error listing sandboxes: {e}")
             raise HTTPException(
