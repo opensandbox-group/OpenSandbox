@@ -444,7 +444,8 @@ func TestApplyAlwaysRulesReloadRebuildsTable(t *testing.T) {
 	a.mu.Lock()
 	adopted := a.subjects[active].pol
 	a.mu.Unlock()
-	require.Same(t, merged, adopted)
+	require.Equal(t, merged.Egress, adopted.Egress)
+	require.Equal(t, merged.DefaultAction, adopted.DefaultAction)
 	runner.mu.Lock()
 	runner.scripts = nil
 	runner.fail = func(script string) error {
@@ -483,7 +484,8 @@ func TestApplyAlwaysRulesReloadFailureStaysRetryable(t *testing.T) {
 	keptPol := a.subjects[s].pol
 	keptFloor := a.opts.PortFloorDenyRanges
 	a.mu.Unlock()
-	require.Same(t, oldPol, keptPol, "a failed reload must keep the installed policy")
+	require.Equal(t, oldPol.Egress, keptPol.Egress, "a failed reload must keep the installed policy")
+	require.Equal(t, oldPol.DefaultAction, keptPol.DefaultAction)
 	require.Equal(t, originalFloor, keptFloor, "a failed reload must keep the installed floor")
 
 	// the retry re-runs the rebuild and adopts both
@@ -496,7 +498,8 @@ func TestApplyAlwaysRulesReloadFailureStaysRetryable(t *testing.T) {
 	require.Contains(t, script, "tcp dport { 81-65535 } drop")
 	require.Contains(t, script, "9.9.9.9")
 	a.mu.Lock()
-	require.Same(t, newPol, a.subjects[s].pol)
+	require.Equal(t, newPol.Egress, a.subjects[s].pol.Egress)
+	require.Equal(t, newPol.DefaultAction, a.subjects[s].pol.DefaultAction)
 	require.Equal(t, newFloor, a.opts.PortFloorDenyRanges)
 	a.mu.Unlock()
 }
@@ -530,7 +533,8 @@ func TestApplyAlwaysRulesReloadNeverUpgradesDenyFirst(t *testing.T) {
 	assert.NotContains(t, script, "tcp dport { 1-65535 } drop", "no default-allow mark rules for the reverted subject")
 	a.mu.Lock()
 	require.Nil(t, a.subjects[reverted].pol, "the applier must not adopt a policy for a deny-first subject")
-	require.Same(t, pol, a.subjects[stillActive].pol)
+	require.Equal(t, pol.Egress, a.subjects[stillActive].pol.Egress)
+	require.Equal(t, pol.DefaultAction, a.subjects[stillActive].pol.DefaultAction)
 	a.mu.Unlock()
 }
 
@@ -1346,7 +1350,8 @@ func TestPortScopedPolicyLifecycle(t *testing.T) {
 			runner.fail = func(string) error { return errors.New("nft rejected transaction") }
 			require.Error(t, a.ApplyPolicy(ctx, s, next))
 			require.Equal(t, before+1, runner.count())
-			assert.Same(t, old, a.subjects[s].pol)
+			assert.Equal(t, old.Egress, a.subjects[s].pol.Egress)
+			assert.Equal(t, old.DefaultAction, a.subjects[s].pol.DefaultAction)
 			runner.fail = nil
 
 			require.NoError(t, a.Remove(ctx, other))
@@ -1355,7 +1360,8 @@ func TestPortScopedPolicyLifecycle(t *testing.T) {
 			require.Contains(t, script, "delete element inet opensandbox-fast-sandbox dispatch_v4 { 10.0.0.6 }")
 			require.Contains(t, script, "delete chain inet opensandbox-fast-sandbox subj_s_u_2")
 			assert.NotContains(t, script, "subj_s_u_1")
-			assert.Same(t, old, a.subjects[s].pol)
+			assert.Equal(t, old.Egress, a.subjects[s].pol.Egress)
+			assert.Equal(t, old.DefaultAction, a.subjects[s].pol.DefaultAction)
 
 			before = runner.count()
 			require.NoError(t, a.ApplyPolicy(ctx, s, next))
@@ -1644,4 +1650,86 @@ func TestReRegistrationGatewayFamilyAndMappedIPv4(t *testing.T) {
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox marking_v6 { fd00::5 : jump mark_s_u_1 }")
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::5 : jump subj_s_u_1_in }")
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_gw_drop_v6 { fd00::5 . fd00::1 }")
+}
+
+func TestFastSandboxRejectsDomainPortPolicies(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	ctx := context.Background()
+	s := subject.FromSandboxUID("u-1")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+	plain, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"8.8.8.8"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, plain))
+
+	scoped, err := policy.ParseClassicPolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com","ports":[443]}]}`)
+	require.NoError(t, err)
+	before := runner.count()
+	err = a.ApplyPolicy(ctx, s, scoped)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: scoped})
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Mutating an already-parsed portless rule to add Ports must still fail closed.
+	mutated, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	require.NoError(t, err)
+	mutated.Egress[0].Ports = []int{443}
+	err = a.ApplyPolicy(ctx, s, mutated)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: mutated})
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Malformed Classic domain-port semantics must fail semantic validation, not ErrDomainPortsUnsupported.
+	badScopedDeny := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionDeny, Target: "api.example.com", Ports: []int{443}},
+		},
+	}
+	err = a.ApplyPolicy(ctx, s, badScopedDeny)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: badScopedDeny})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	require.Equal(t, before, runner.count(), "rejected domain-port policies must not submit nft scripts")
+
+	// Multi-subject reload error precedence must be deterministic: semantic errors always beat ErrDomainPortsUnsupported.
+	s2 := subject.FromSandboxUID("u-2")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s2, testSlot("u-2", "10.0.0.6")))
+	require.NoError(t, a.ApplyPolicy(ctx, s2, plain))
+	beforeBatch := runner.count()
+	batch := map[subject.Subject]*policy.NetworkPolicy{s: scoped, s2: badScopedDeny}
+	for range 32 {
+		err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, batch)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	}
+	require.Equal(t, beforeBatch, runner.count(), "rejected multi-subject reload must not submit nft scripts")
+
+	// Pre-run unknown-subject and rejected-lease failures also report ApplyUnchanged while preserving sentinel errors.
+	err = a.ApplyPolicy(ctx, subject.FromSandboxUID("ghost"), plain)
+	require.ErrorIs(t, err, ErrUnknownSubject)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.AddResolvedIPs(ctx, s, "denied.example.com", []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}})
+	require.ErrorIs(t, err, ErrLeaseRejected)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Canceled contexts must fail fast as ApplyUnchanged before freezing or validating policies.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	beforeCancel := runner.count()
+	err = a.ApplyPolicy(canceledCtx, s, badScopedDeny)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(canceledCtx, []policy.PortRange{{Lo: 1, Hi: 21}}, batch)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	require.Equal(t, beforeCancel, runner.count())
 }

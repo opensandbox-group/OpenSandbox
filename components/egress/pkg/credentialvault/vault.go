@@ -519,12 +519,39 @@ func (v *Store) Ready(ctx context.Context) error {
 	return nil
 }
 
-func (v *Store) validateCandidate(credentials map[string]record, bindings map[string]Binding, pol *policy.NetworkPolicy) error {
-	if len(bindings) > 0 && pol == nil {
-		return fmt.Errorf("credential vault bindings require an egress policy")
+func freezeAndValidatePolicy(pol *policy.NetworkPolicy) (*policy.NetworkPolicy, error) {
+	frozen, err := pol.Freeze()
+	if err != nil {
+		return nil, fmt.Errorf("invalid egress policy: %w", err)
 	}
-	if len(bindings) > 0 && pol.DefaultAction != policy.ActionDeny {
-		log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
+	if err := frozen.ValidateClassicDomainPorts(); err != nil {
+		return nil, fmt.Errorf("invalid egress policy: %w", err)
+	}
+	return frozen, nil
+}
+
+func (v *Store) validateCandidate(credentials map[string]record, bindings map[string]Binding, pol *policy.NetworkPolicy) error {
+	if len(bindings) > 0 {
+		if pol == nil {
+			return fmt.Errorf("credential vault bindings require an egress policy")
+		}
+		var err error
+		pol, err = freezeAndValidatePolicy(pol)
+		if err != nil {
+			return err
+		}
+	}
+	return v.validateCandidateWithFrozen(credentials, bindings, pol)
+}
+
+func (v *Store) validateCandidateWithFrozen(credentials map[string]record, bindings map[string]Binding, pol *policy.NetworkPolicy) error {
+	if len(bindings) > 0 {
+		if pol == nil {
+			return fmt.Errorf("credential vault bindings require an egress policy")
+		}
+		if pol.DefaultAction != policy.ActionDeny {
+			log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
+		}
 	}
 	if err := v.validateExchangeAdmission(credentials); err != nil {
 		return err
@@ -1268,6 +1295,11 @@ func explicitAllowCoversHost(pol *policy.NetworkPolicy, host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" {
 		return false
+	}
+	if pol.HasDomainPorts() {
+		// No scheme port is supplied here. Use the same portless selector
+		// proof as FreezeForPolicy, not DNS admission for one probe name.
+		return pol.AllowsEntireHostSelector(host)
 	}
 	if strings.HasPrefix(host, "*.") {
 		return pol.Evaluate("probe."+strings.TrimPrefix(host, "*.")) == policy.ActionAllow

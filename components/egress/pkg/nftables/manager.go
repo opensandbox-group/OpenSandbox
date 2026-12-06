@@ -145,8 +145,15 @@ func newManager(r runner, opts Options) *Manager {
 func (m *Manager) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p == nil {
-		p = policy.DefaultDenyPolicy()
+	if m.quiesced.Load() {
+		return &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
+	}
+	if err := ctx.Err(); err != nil {
+		return &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	p, err := p.Freeze()
+	if err != nil {
+		return &ApplyError{Effect: ApplyUnchanged, Err: err}
 	}
 	var buildDrops staticDropBuilder
 	if !m.lastDrops.Empty() && m.now().Sub(m.lastDropsAt) < establishedCarryTTL() {
@@ -156,7 +163,7 @@ func (m *Manager) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) erro
 			return drops, expiry
 		}
 	}
-	_, err := m.applyStaticDropEstablishedLocked(ctx, p, buildDrops, nil, m.lastDropsAt)
+	_, err = m.applyStaticDropEstablishedLocked(ctx, p, buildDrops, nil, m.lastDropsAt)
 	return err
 }
 
@@ -196,6 +203,16 @@ func (m *Manager) applyStaticDropEstablished(ctx context.Context, p *policy.Netw
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.quiesced.Load() {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	p, err := p.Freeze()
+	if err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
 	fixedDrops := func(time.Time) (EstablishedDrops, time.Time) { return drops, time.Time{} }
 	return m.applyStaticDropEstablishedLocked(ctx, p, fixedDrops, flows, m.now())
 }
@@ -212,8 +229,25 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 	if err := ctx.Err(); err != nil {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
 	}
-	if newPol == nil {
-		newPol = policy.DefaultDenyPolicy()
+	var err error
+	if oldPol != nil {
+		oldPol, err = oldPol.Freeze()
+		if err != nil {
+			return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+		}
+		if err := oldPol.ValidateClassicDomainPorts(); err != nil {
+			return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+		}
+	}
+	newPol, err = newPol.Freeze()
+	if err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	if err := newPol.ValidateClassicDomainPorts(); err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	if oldPol.HasDomainPorts() || newPol.HasDomainPorts() {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
 	}
 	flows := snapshotTeardownFlows()
 	buildDrops := func(at time.Time) (EstablishedDrops, time.Time) {
@@ -245,6 +279,7 @@ type staticApplyPlan struct {
 // from removed sources to avoid tearing down flows without an explicit opt-in.
 type staticDropBuilder func(time.Time) (EstablishedDrops, time.Time)
 
+// Caller passes an owned, frozen policy snapshot p.
 func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, flows []byte, committedAt time.Time) (int, error) {
 	if m.quiesced.Load() {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
@@ -252,8 +287,11 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	if err := ctx.Err(); err != nil {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
 	}
-	if p == nil {
-		p = policy.DefaultDenyPolicy()
+	if err := p.ValidateClassicDomainPorts(); err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	if p.HasDomainPorts() {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
 	}
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
