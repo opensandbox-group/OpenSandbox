@@ -385,9 +385,19 @@ def test_idle_pause_defaults():
     ip = cfg.automation.idle_pause
     assert ip.enabled is False
     assert ip.sweep_interval_seconds == 15
+    assert ip.sweep_concurrency == 16
     assert ip.activity_ttl_seconds == 1800
     assert ip.redis.dsn is None
     assert ip.redis.lock_ttl_seconds == 30
+
+
+def test_idle_pause_sweep_concurrency_validation():
+    from opensandbox_server.config import IdlePauseConfig
+
+    for invalid in (0, -3, True, False):
+        with pytest.raises(ValidationError):
+            IdlePauseConfig(sweep_concurrency=invalid)  # type: ignore[arg-type]
+    assert IdlePauseConfig(sweep_concurrency=1).sweep_concurrency == 1
 
 
 def test_idle_pause_redis_requires_dsn_when_enabled():
@@ -412,6 +422,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
         [automation.idle_pause]
         enabled = true
         sweep_interval_seconds = 10
+        sweep_concurrency = 6
         activity_ttl_seconds = 3600
         redis.dsn = "redis://example:6379/2"
         redis.lock_ttl_seconds = 45
@@ -428,6 +439,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
     ip = loaded.automation.idle_pause
     assert ip.enabled is True
     assert ip.sweep_interval_seconds == 10
+    assert ip.sweep_concurrency == 6
     assert ip.activity_ttl_seconds == 3600
     assert ip.redis.dsn == "redis://example:6379/2"
     assert ip.redis.lock_ttl_seconds == 45
