@@ -1212,6 +1212,20 @@ class EgressConfig(BaseModel):
     def validate_scan_mode(self) -> EgressConfig:
         if self.scan_detection.mode != "off" and self.mode not in (EGRESS_MODE_DNS_NFT, EGRESS_MODE_FORWARD):
             raise ValueError("scan detection requires egress.mode dns+nft or forward")
+        if self.scan_detection.mode != "off" and self.mesh_compat:
+            # Under mesh_compat, TCP the egress sidecar does not itself
+            # intercept is accepted toward the mesh outbound port instead of
+            # traversing the nft drop rules whose NFLOG sampling feeds scan
+            # detection, so the detector would be blind to mesh-delegated
+            # flows. Envoy-side telemetry integration is future work; fail
+            # config load instead of shipping a detector that cannot fire.
+            raise ValueError(
+                'egress.scan_detection mode = "detect"/"quarantine" is not '
+                "supported with egress.mesh_compat: mesh-delegated flows "
+                "bypass the nft drop sampling the detector consumes, so scans "
+                "would go undetected (Envoy-side telemetry integration is "
+                "future work); disable one of the two"
+            )
         return self
 
     image: Optional[str] = Field(
@@ -1284,7 +1298,8 @@ class EgressConfig(BaseModel):
             "the sidecar installs its traffic redirects in an early-priority nft chain "
             "that evaluates before istio-init's iptables-legacy nat rules and exempts "
             "the mesh proxy UID from interception. Server-side only. Rejected "
-            'together with mode = "forward" or with egress.upstream_proxy.'
+            'together with mode = "forward", with egress.upstream_proxy, or '
+            "with egress.scan_detection enabled."
         ),
     )
     mesh_proxy_uid: int = Field(

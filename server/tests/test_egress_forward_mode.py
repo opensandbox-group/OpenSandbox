@@ -36,6 +36,7 @@ from opensandbox_server.config import (
     AppConfig,
     DockerConfig,
     EgressConfig,
+    EgressScanConfig,
     EgressUpstreamProxyConfig,
     IngressConfig,
     KubernetesRuntimeConfig,
@@ -110,6 +111,32 @@ def test_forward_mode_rejects_mesh_compat():
     assert EgressConfig(
         image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True
     ).mesh_compat is True
+
+
+def test_scan_detection_rejects_mesh_compat():
+    # Under mesh_compat, mesh-delegated flows are accepted toward the mesh
+    # outbound port and never traverse the nft drop sampling scan detection
+    # consumes, so the detector would be blind; config load must fail
+    # (Envoy-side telemetry integration is future work).
+    for scan_mode in ("detect", "quarantine"):
+        with pytest.raises(ValidationError, match="mesh_compat"):
+            EgressConfig(
+                image="egress:latest",
+                mode=EGRESS_MODE_DNS_NFT,
+                mesh_compat=True,
+                scan_detection=EgressScanConfig(mode=scan_mode),
+            )
+    assert EgressConfig(
+        image="egress:latest",
+        mode=EGRESS_MODE_DNS_NFT,
+        mesh_compat=True,
+        scan_detection=EgressScanConfig(mode="off"),
+    ).mesh_compat is True
+    assert EgressConfig(
+        image="egress:latest",
+        mode=EGRESS_MODE_DNS_NFT,
+        scan_detection=EgressScanConfig(mode="detect"),
+    ).scan_detection.mode == "detect"
 
 
 def test_dns_nft_upstream_proxy_rejects_mesh_compat():

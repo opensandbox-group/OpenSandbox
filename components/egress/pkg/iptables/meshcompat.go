@@ -51,15 +51,18 @@ type MeshCompatConfig struct {
 }
 
 // meshCompatNftScript renders the whole table idempotently (delete first; a
-// missing table is retried without the delete). Rule order matters: every
-// exemption must precede the redirects, mirroring transparentNftScript.
+// missing table is retried without the delete). Rule order matters: the DNS
+// exemptions (nameserver exempt list, scan/DNS marks) must precede the dport-53
+// redirects, mirroring transparentNftScript — but the blanket loopback returns
+// come only AFTER the dport-53 redirects: a 127.0.0.0/8 return ahead of them
+// would let a pod-local DNS stub listening on 127.0.0.1:53 answer hostname
+// lookups outside the policy path. The loopback returns still precede the
+// 80/443 redirect so egress-local loopback listeners are not re-captured.
 func meshCompatNftScript(cfg MeshCompatConfig) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "delete table inet %s\n", meshCompatNftTable)
 	fmt.Fprintf(&b, "add table inet %s\n", meshCompatNftTable)
 	fmt.Fprintf(&b, "add chain inet %s output { type nat hook output priority -101; policy accept; }\n", meshCompatNftTable)
-	fmt.Fprintf(&b, "add rule inet %s output ip daddr 127.0.0.0/8 return\n", meshCompatNftTable)
-	fmt.Fprintf(&b, "add rule inet %s output ip6 daddr ::1 return\n", meshCompatNftTable)
 	// This chain is the ONLY redirect layer under mesh compat, so it must also
 	// carry the stock chains' exemptions: the nameserver exempt list (dport-53
 	// RETURN per destination, as in dnsRedirectNftScript) and the scan control
@@ -88,6 +91,13 @@ func meshCompatNftScript(cfg MeshCompatConfig) string {
 	// workload image running AS the reserved UID bypass all interception.
 	fmt.Fprintf(&b, "add rule inet %s output udp dport 53 redirect to :%d\n", meshCompatNftTable, cfg.DNSPort)
 	fmt.Fprintf(&b, "add rule inet %s output tcp dport 53 redirect to :%d\n", meshCompatNftTable, cfg.DNSPort)
+	// The blanket loopback returns sit BETWEEN the DNS redirects and the 80/443
+	// redirect: after the dport-53 redirects so a pod-local DNS stub at
+	// 127.0.0.1:53 cannot bypass hostname policy, and before the 80/443
+	// redirect so direct dials to egress-local loopback listeners (DNS proxy,
+	// policy API, exported services) are not re-captured into mitmproxy.
+	fmt.Fprintf(&b, "add rule inet %s output ip daddr 127.0.0.0/8 return\n", meshCompatNftTable)
+	fmt.Fprintf(&b, "add rule inet %s output ip6 daddr ::1 return\n", meshCompatNftTable)
 	if cfg.MitmPort > 0 {
 		// The UID exemptions live on the redirect rule itself, exactly like the
 		// stock transparent rule's `! --uid-owner` / skuid handling: only the

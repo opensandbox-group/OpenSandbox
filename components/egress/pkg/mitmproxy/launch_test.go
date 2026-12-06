@@ -148,6 +148,35 @@ func TestBuildMitmdumpArgsNoUpstreamProxyKeepsOrder(t *testing.T) {
 	require.NotContains(t, args, upstreamProxyScriptPath)
 }
 
+func TestBuildMitmdumpArgsMeshCompatDoHBlockScript(t *testing.T) {
+	// Under mesh compat the nft DoH-443 drop rules cannot see the original
+	// destination of mitm upstream dials (the mesh rewrites them first), so
+	// the blocklist addon must be loaded right after the system addon.
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	args := buildMitmdumpArgs(Config{
+		ListenPort:  18081,
+		ScriptPaths: []string{"/scripts/auth.py"},
+	})
+	scripts := []string{}
+	for i, a := range args {
+		if a == "-s" {
+			scripts = append(scripts, args[i+1])
+		}
+	}
+	require.Equal(t, []string{systemScriptPath, dohBlockScriptPath, "/scripts/auth.py"}, scripts)
+}
+
+func TestBuildMitmdumpArgsNoDoHBlockScriptWithoutBothSwitches(t *testing.T) {
+	// Without mesh compat the nft rules enforce the DoH blocklist themselves;
+	// without the DoH switch there is nothing to enforce.
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), dohBlockScriptPath)
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "")
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), dohBlockScriptPath)
+}
+
 func TestLaunchRejectsInvalidUpstreamProxy(t *testing.T) {
 	t.Setenv("OPENSANDBOX_EGRESS_UPSTREAM_PROXY", "not-a-url")
 	_, err := Launch(Config{ListenPort: 18081})

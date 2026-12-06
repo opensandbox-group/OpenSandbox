@@ -75,12 +75,11 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 			t.Fatalf("dns redirect must not carry a UID condition: %q", line)
 		}
 	}
-	// Every exemption must come BEFORE the first redirect, or the DNS proxy's
-	// marked upstream sockets loop on their own re-originated connections.
+	// Every DNS exemption must come BEFORE the first redirect, or the DNS
+	// proxy's marked upstream sockets loop on their own re-originated
+	// connections.
 	redir := strings.Index(s, "redirect to :")
 	for _, exempt := range []string{
-		"ip daddr 127.0.0.0/8 return",
-		"ip6 daddr ::1 return",
 		"ip daddr 10.0.0.2 udp dport 53 return",
 		"ip6 daddr fd00::53 tcp dport 53 return",
 		"meta mark 0x1 udp dport 53 return",
@@ -88,6 +87,27 @@ func TestMeshCompatNftScriptWithMitm(t *testing.T) {
 	} {
 		if i := strings.Index(s, exempt); i < 0 || i > redir {
 			t.Fatalf("exemption %q must precede the redirects:\n%s", exempt, s)
+		}
+	}
+	// The blanket loopback returns must come AFTER the dport-53 redirects — a
+	// blanket 127.0.0.0/8 return ahead of them would let a pod-local DNS stub
+	// at 127.0.0.1:53 bypass hostname policy — but BEFORE the 80/443 redirect
+	// so egress-local loopback listeners are not re-captured into mitmproxy.
+	dnsRedirTCP := strings.Index(s, "tcp dport 53 redirect to :15353")
+	mitmRedir := strings.Index(s, "redirect to :18081")
+	if dnsRedirTCP < 0 || mitmRedir < 0 {
+		t.Fatalf("expected both dns and mitm redirects:\n%s", s)
+	}
+	for _, loopback := range []string{
+		"ip daddr 127.0.0.0/8 return",
+		"ip6 daddr ::1 return",
+	} {
+		i := strings.Index(s, loopback)
+		if i < 0 || i < dnsRedirTCP {
+			t.Fatalf("loopback return %q must come after the dport-53 redirects (local DNS stub bypass):\n%s", loopback, s)
+		}
+		if i > mitmRedir {
+			t.Fatalf("loopback return %q must precede the 80/443 redirect:\n%s", loopback, s)
 		}
 	}
 }

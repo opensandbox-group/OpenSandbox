@@ -84,6 +84,14 @@ const listenHostLoopbackV6 = "::1"
 // (COPY components/egress/mitmscripts /var/egress/mitmscripts). Always loaded.
 const systemScriptPath = "/var/egress/mitmscripts/system.py"
 
+// dohBlockScriptPath: bundled mesh-compat DoH-443 addon (same COPY). Loaded
+// only when mesh compat and DoH-443 blocking are both enabled: the mesh's
+// outbound REDIRECT rewrites mitmproxy's upstream dials before the egress nft
+// DoH drop rules can match the original destination, so the shared blocklist
+// (OPENSANDBOX_EGRESS_DOH_BLOCKLIST, inherited via the child env) is enforced
+// in-process at the mitm upstream dial instead.
+const dohBlockScriptPath = "/var/egress/mitmscripts/doh_block.py"
+
 // Config carries only per-launch dynamic values, applied via `--set`. Static
 // options (mode, listen_host, connection_strategy, stream_large_bodies,
 // ignore_hosts, ssl_verify_upstream_trusted_confdir) are auto-loaded by
@@ -387,6 +395,9 @@ func buildMitmdumpArgs(cfg Config) []string {
 	}
 
 	args = append(args, "-s", systemScriptPath)
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) && constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
+		args = append(args, "-s", dohBlockScriptPath)
+	}
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" {
 		args = append(args, "-s", upstreamProxyScriptPath)
 	}
