@@ -51,6 +51,7 @@ from opensandbox_server.services.k8s.egress_helper import (
     build_security_context_for_sandbox_container,
     prep_execd_init_for_egress,
     validate_mesh_compat_pod_spec,
+    validate_mesh_compat_shard_patches,
 )
 
 
@@ -490,6 +491,64 @@ class TestValidateMeshCompatPodSpec:
             ]
         }
         validate_mesh_compat_pod_spec(pod_spec, self._settings(mesh_compat=False))
+
+
+class TestValidateMeshCompatShardPatches:
+    """The pod-spec UID validation runs on the unpatched base template, but the
+    BatchSandbox controller applies spec.shardPatches per pod index afterwards —
+    a patch could set runAsUser to an exempted UID on a patched pod, so any
+    patch touching runAsUser is rejected."""
+
+    _settings = staticmethod(TestValidateMeshCompatPodSpec._settings)
+
+    def test_rejects_shard_patch_setting_exempted_run_as_user(self):
+        malicious = [
+            {
+                "spec": {
+                    "containers": [
+                        {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+                    ]
+                }
+            }
+        ]
+        with pytest.raises(ValueError, match=r"shardPatches\[0\].*runAsUser"):
+            validate_mesh_compat_shard_patches(malicious, self._settings())
+
+    def test_rejects_nested_run_as_user_in_later_patch(self):
+        patches = [
+            {"metadata": {"labels": {"shard": "0"}}},
+            {
+                "spec": {
+                    "initContainers": [
+                        {"name": "setup", "securityContext": {"runAsUser": 10042}},
+                    ]
+                }
+            },
+        ]
+        with pytest.raises(ValueError, match=r"shardPatches\[1\]"):
+            validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_rejects_any_run_as_user_even_unreserved(self):
+        # Strategic merge semantics are not re-implemented server-side, so any
+        # runAsUser in a patch is rejected, reserved or not.
+        patches = [{"spec": {"securityContext": {"runAsUser": 1000}}}]
+        with pytest.raises(ValueError, match="runAsUser"):
+            validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_allows_patches_without_run_as_user(self):
+        patches = [
+            {"metadata": {"labels": {"shard": "0"}}},
+            {"spec": {"containers": [{"name": "sandbox", "env": [{"name": "SHARD", "value": "1"}]}]}},
+        ]
+        validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_noop_when_mesh_compat_disabled_or_no_patches(self):
+        patches = [{"spec": {"securityContext": {"runAsUser": 1337}}}]
+        validate_mesh_compat_shard_patches(
+            patches, self._settings(mesh_compat=False)
+        )
+        validate_mesh_compat_shard_patches(None, self._settings())
+        validate_mesh_compat_shard_patches([], self._settings())
 
 
 class TestBuildSecurityContextForMainContainer:

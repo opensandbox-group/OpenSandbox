@@ -134,8 +134,14 @@ func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, e
 	// every non-intercepted flow (and, with transparent MITM off, all workload
 	// TCP). Destination authority for those flows deliberately rests with the
 	// mesh; see nftables.Options.MeshOutboundPort.
-	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+	// The mesh proxy's own sockets are excluded from that capture (Istio skips
+	// its own UID), so the accept also covers meta skuid <mesh proxy UID>; see
+	// nftables.Options.MeshProxyUID.
+	if meshCompat, meshProxyUID, err := meshCompatFromEnv(); err != nil {
+		return opts, err
+	} else if meshCompat {
 		opts.MeshOutboundPort = constants.EnvIntOrDefault(constants.EnvEgressMeshOutboundPort, constants.DefaultMeshOutboundPort)
+		opts.MeshProxyUID = meshProxyUID
 	}
 	if constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
 		opts.BlockDoH443 = true

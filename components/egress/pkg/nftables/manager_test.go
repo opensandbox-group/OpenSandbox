@@ -1019,6 +1019,39 @@ func TestApplyStatic_MeshOutboundAcceptAllUIDs(t *testing.T) {
 	}
 }
 
+// Mesh compat: Istio excludes the mesh proxy's own UID from its outbound
+// capture, so the proxy's sockets — pilot-agent/Envoy xDS and CA dials and
+// Envoy's re-originated upstream legs — keep their real destinations and never
+// match the 127.0.0.1:15001 accept; under default-deny they would be dropped.
+// The chain must accept all sockets owned by that UID (delegation semantic:
+// the mesh is the destination authority, and the UID is protected by the
+// server-side runAsUser rejection).
+func TestApplyStatic_MeshProxyUIDAcceptedUnderMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshOutboundPort: 15001, MeshProxyUID: 1337})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+	accept := "add rule inet opensandbox egress meta skuid 1337 accept"
+	expectContains(t, rendered, accept)
+	finalDrop := "add rule inet opensandbox egress drop"
+	require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
+		"the mesh proxy UID accept must precede the default-deny drop")
+}
+
+func TestApplyStatic_NoMeshProxyUIDAcceptWithoutMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshProxyUID: 1337}) // no MeshOutboundPort: mesh compat off
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.NotContains(t, rendered, "meta skuid",
+		"no mesh proxy UID accept without mesh compat")
+}
+
 func TestApplyStatic_NoMeshOutboundAcceptWithoutMeshCompat(t *testing.T) {
 	var rendered string
 	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {

@@ -101,6 +101,16 @@ type Options struct {
 	// the mitm listener before the mesh captures them, so they keep their
 	// verdict path. 0 emits nothing.
 	MeshOutboundPort int
+	// MeshProxyUID, when > 0 alongside MeshOutboundPort, is the mesh sidecar
+	// proxy's UID (Istio's conventional 1337). Istio excludes this UID from its
+	// own outbound capture, so the mesh proxy's sockets — pilot-agent/Envoy xDS
+	// and CA dials AND Envoy's re-originated upstream legs — keep their real
+	// destinations and never match the 127.0.0.1:MeshOutboundPort accept; under
+	// default-deny they would all be dropped. The chain therefore accepts every
+	// socket owned by this UID: the mesh is the destination authority for those
+	// flows (see MeshOutboundPort), and the UID itself is protected by the
+	// server-side rejection of workloads running as the exempted UIDs.
+	MeshProxyUID uint32
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -683,6 +693,16 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	// covered by the ::1 rule above.
 	if opts.MeshOutboundPort > 0 {
 		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.MeshOutboundPort)
+		// The mesh proxy's own sockets are excluded from the mesh's capture
+		// (Istio skips its own UID), so they keep their real destinations and
+		// the accept above never matches them: pilot-agent/Envoy xDS and CA
+		// dials and Envoy's re-originated upstream legs would hit the default
+		// drop. Accept everything the mesh proxy UID owns — completing the
+		// delegation semantic: the mesh holds destination authority, and the
+		// UID's identity is protected by the server-side runAsUser rejection.
+		if opts.MeshProxyUID > 0 {
+			fmt.Fprintf(&b, "add rule inet %s %s meta skuid %d accept\n", tableName, chainName, opts.MeshProxyUID)
+		}
 	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))

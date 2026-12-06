@@ -17,7 +17,8 @@ Egress sidecar helpers for Kubernetes pod specs.
 
 Public entry points: ``prep_execd_init_for_egress``, ``build_egress_bootstrap_init_container``,
 ``build_security_context_for_sandbox_container``, ``apply_egress_to_spec``,
-``validate_forward_mode_pod_spec``, ``validate_mesh_compat_pod_spec``.
+``validate_forward_mode_pod_spec``, ``validate_mesh_compat_pod_spec``,
+``validate_mesh_compat_shard_patches``.
 SecurityContext dict ↔ V1 conversion lives in ``security_context``.
 """
 
@@ -256,6 +257,45 @@ def validate_mesh_compat_pod_spec(
                 "egress mitmproxy UID); run the workload as a different UID or "
                 "disable egress.mesh_compat"
             )
+
+
+def validate_mesh_compat_shard_patches(
+    shard_patches: Optional[List[Any]], settings: EgressWorkloadSettings
+) -> None:
+    """Reject shard patches that touch ``securityContext.runAsUser`` under mesh compat.
+
+    ``validate_mesh_compat_pod_spec`` runs on the unpatched base template, but
+    the BatchSandbox controller applies ``spec.shardPatches`` per pod index
+    afterwards (a strategic merge patch against the whole Pod), so a patch
+    could set ``runAsUser`` to an exempted UID on a patched pod and dodge
+    HTTP(S) interception. Rather than re-implementing strategic-merge
+    semantics server-side to validate every patched variant, reject any shard
+    patch containing a ``runAsUser`` key: setting a UID via strategic merge
+    requires the literal key, and the base template remains the single place
+    the UID validation above has to hold.
+    """
+    if not settings.mesh_compat or not shard_patches:
+        return
+    for index, patch in enumerate(shard_patches):
+        if _contains_run_as_user(patch):
+            raise ValueError(
+                f"spec.shardPatches[{index}] sets securityContext.runAsUser, "
+                "which cannot be combined with the mesh-compat interception "
+                "exemption (egress.mesh_proxy_uid or the egress mitmproxy UID); "
+                "set runAsUser in the pod template instead or disable "
+                "egress.mesh_compat"
+            )
+
+
+def _contains_run_as_user(node: Any) -> bool:
+    if isinstance(node, dict):
+        return any(
+            key == "runAsUser" or _contains_run_as_user(value)
+            for key, value in node.items()
+        )
+    if isinstance(node, list):
+        return any(_contains_run_as_user(item) for item in node)
+    return False
 
 
 def apply_egress_to_spec(

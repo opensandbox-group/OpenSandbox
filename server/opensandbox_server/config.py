@@ -1934,6 +1934,21 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     "egress.upstream_proxy.ca_cert_path requires runtime.type = 'docker'"
                 )
+        if (
+            self.egress is not None
+            and self.egress.mesh_compat
+            and self.runtime.type != "kubernetes"
+        ):
+            # Only the Kubernetes providers (apply_egress_to_spec) inject the
+            # mesh-compat redirect envs into the egress sidecar; under any
+            # other runtime the flag would be a silent no-op. Fail config
+            # load, like the forward-mode and upstream_proxy rejections in
+            # EgressConfig.
+            raise ValueError(
+                "egress.mesh_compat requires runtime.type = 'kubernetes': the "
+                f"{self.runtime.type!r} runtime never injects the mesh-compat "
+                "redirect environment, so the flag would be silently ignored"
+            )
         if self.egress is not None and self.egress.mode == EGRESS_MODE_FORWARD:
             self._validate_egress_forward_runtime()
         if (

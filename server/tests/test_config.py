@@ -232,6 +232,20 @@ def test_docker_runtime_disallows_kubernetes_block():
         AppConfig(server=server_cfg, runtime=runtime_cfg, kubernetes=kubernetes_cfg)
 
 
+def test_docker_runtime_rejects_mesh_compat():
+    # Only the Kubernetes providers wire the mesh-compat redirect envs into
+    # the egress sidecar; under docker the flag would be a silent no-op.
+    runtime_cfg = RuntimeConfig(type="docker", execd_image="busybox:latest")
+    egress_cfg = EgressConfig(
+        image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True
+    )
+    with pytest.raises(ValidationError, match="mesh_compat requires runtime.type = 'kubernetes'"):
+        AppConfig(runtime=runtime_cfg, egress=egress_cfg)
+
+    kubernetes_runtime = RuntimeConfig(type="kubernetes", execd_image="busybox:latest")
+    assert AppConfig(runtime=kubernetes_runtime, egress=egress_cfg).egress.mesh_compat is True
+
+
 def test_server_config_defaults_include_max_sandbox_timeout():
     server_cfg = ServerConfig()
     assert server_cfg.max_sandbox_timeout_seconds is None
