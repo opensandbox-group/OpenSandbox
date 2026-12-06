@@ -43,6 +43,7 @@ func mkdirAllNoFollow(string, os.FileMode) error {
 }
 func syncData(*os.File) error              { return errUnsupportedPlatform }
 func renameNoReplace(string, string) error { return errUnsupportedPlatform }
+func removeFile(string) error              { return errUnsupportedPlatform }
 func syncDir(string) error                 { return errUnsupportedPlatform }
 func fileIdentity(os.FileInfo) (uint64, uint64, error) {
 	return 0, 0, errUnsupportedPlatform
