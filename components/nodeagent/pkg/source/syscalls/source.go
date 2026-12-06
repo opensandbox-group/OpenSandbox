@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +43,8 @@ const (
 	// directly extends the unobservable coverage gap at container start.
 	reconcileInterval            = 5 * time.Second
 	sourceQueueSize              = 1024
+	initialEndQueueSize          = 64
+	defaultPolicyDropReason      = "pipeline-policy-drop"
 	lossReasonOverflow           = "ring-buffer-overflow"
 	lossReasonSourceBackpressure = "syscall-source-backpressure"
 	lossReasonLateAttach         = "syscall-attach-after-container-start"
@@ -89,14 +90,22 @@ type syscallRecord struct {
 }
 
 type streamRuntime struct {
+	streamID          string
 	resource          store.Resource
 	handle            uint64
 	cgroupID          uint64
 	sequence          uint64
 	coverageStartedAt time.Time
-	outcome           api.SourceOutcome
+	initialOutcome    api.SourceOutcome
 	endDrain          uint64
 	endReady          bool
+}
+
+func (r *streamRuntime) id() string {
+	if r.streamID != "" {
+		return r.streamID
+	}
+	return streamformat.SyscallStreamID(r.resource.PodUID, r.resource.Container)
 }
 
 type streamBinding struct {
@@ -107,24 +116,134 @@ type streamBinding struct {
 	drainAfter   uint64
 }
 
-type source struct {
-	cgroupRoot string
-	store      store.View
-	state      registry.SourceState
-	log        logger.Logger
-	onError    func(error)
-	runID      string
+type queuedEnd struct {
+	afterSeq uint64
+	end      *api.StreamEnd
+}
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	out    chan<- api.SourceEvent
-	tracer kernelTracer
+// eventQueue stores up to sourceQueueSize pending data deliveries in a
+// fixed-capacity circular ring buffer alongside a separate circular ring for
+// StreamEnd events, preserving exact FIFO order without slice reallocations.
+type eventQueue struct {
+	deliveries []*api.Delivery
+	head       int
+	count      int
+	enqueued   uint64
+	popped     uint64
+	ends       []queuedEnd
+	endHead    int
+	endCount   int
+}
+
+func newEventQueue() eventQueue {
+	return eventQueue{
+		deliveries: make([]*api.Delivery, sourceQueueSize),
+		ends:       make([]queuedEnd, initialEndQueueSize),
+	}
+}
+
+func (q *eventQueue) ensureInitialized() {
+	if len(q.deliveries) == 0 {
+		q.deliveries = make([]*api.Delivery, sourceQueueSize)
+	}
+	if len(q.ends) == 0 {
+		q.ends = make([]queuedEnd, initialEndQueueSize)
+	}
+}
+
+func (q *eventQueue) deliveryLen() int {
+	return q.count
+}
+
+func (q *eventQueue) len() int {
+	return q.count + q.endCount
+}
+
+func (q *eventQueue) pushDelivery(delivery *api.Delivery) bool {
+	if q.count >= sourceQueueSize {
+		return false
+	}
+	q.ensureInitialized()
+	tail := (q.head + q.count) % len(q.deliveries)
+	q.deliveries[tail] = delivery
+	q.count++
+	q.enqueued++
+	return true
+}
+
+func (q *eventQueue) pushEnd(end *api.StreamEnd) {
+	q.ensureInitialized()
+	if q.endCount == len(q.ends) {
+		grown := make([]queuedEnd, len(q.ends)*2)
+		first := copy(grown, q.ends[q.endHead:])
+		copy(grown[first:], q.ends[:q.endHead])
+		q.ends = grown
+		q.endHead = 0
+	}
+	tail := (q.endHead + q.endCount) % len(q.ends)
+	q.ends[tail] = queuedEnd{afterSeq: q.enqueued, end: end}
+	q.endCount++
+}
+
+func (q *eventQueue) peek() (api.SourceEvent, bool) {
+	if q.endCount > 0 && q.ends[q.endHead].afterSeq <= q.popped {
+		return api.SourceEvent{End: q.ends[q.endHead].end}, true
+	}
+	if q.count > 0 {
+		return api.SourceEvent{Delivery: q.deliveries[q.head]}, true
+	}
+	return api.SourceEvent{}, false
+}
+
+func (q *eventQueue) pop() {
+	if q.endCount > 0 && q.ends[q.endHead].afterSeq <= q.popped {
+		q.ends[q.endHead] = queuedEnd{}
+		q.endHead = (q.endHead + 1) % len(q.ends)
+		q.endCount--
+		return
+	}
+	if q.count > 0 {
+		q.deliveries[q.head] = nil
+		q.head = (q.head + 1) % len(q.deliveries)
+		q.count--
+		q.popped++
+	}
+}
+
+type source struct {
+	cgroupRoot        string
+	store             store.View
+	state             registry.SourceState
+	log               logger.Logger
+	onError           func(error)
+	runID             string
+	reconcileInterval time.Duration
+	newTracer         func() (kernelTracer, error)
+	wallOffset        func() (int64, error)
+	inode             func(string) (uint64, error)
+	now               func() time.Time
+
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
+	out     chan<- api.SourceEvent
+	tracer  kernelTracer
+	stateMu sync.Mutex
+	durable map[string]*durableStream
 }
 
 func init() {
 	registry.RegisterSource(sourceName, func(dependencies registry.SourceDependencies) (api.Source, error) {
-		return &source{cgroupRoot: dependencies.Config.SyscallCgroupRoot, store: dependencies.Store, state: dependencies.State, log: dependencies.Logger.Named(sourceName), onError: dependencies.OnError, runID: uuid.NewString(), done: make(chan struct{})}, nil
+		return &source{
+			cgroupRoot: dependencies.Config.SyscallCgroupRoot,
+			store:      dependencies.Store,
+			state:      dependencies.State,
+			log:        dependencies.Logger.Named(sourceName),
+			onError:    dependencies.OnError,
+			runID:      uuid.NewString(),
+			done:       make(chan struct{}),
+			durable:    make(map[string]*durableStream),
+		}, nil
 	})
 }
 
@@ -145,9 +264,19 @@ func (s *source) Start(ctx context.Context, out chan<- api.SourceEvent) error {
 	if err != nil {
 		return fmt.Errorf("restore syscall streams: %w", err)
 	}
-	tracer, err := newKernelTracer()
+	openTracer := s.newTracer
+	if openTracer == nil {
+		openTracer = newKernelTracer
+	}
+	tracer, err := openTracer()
 	if err != nil {
+		s.stateMu.Lock()
+		s.durable = nil
+		s.stateMu.Unlock()
 		return fmt.Errorf("start syscall tracer: %w", err)
+	}
+	if s.done == nil {
+		s.done = make(chan struct{})
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -160,36 +289,71 @@ func (s *source) Start(ctx context.Context, out chan<- api.SourceEvent) error {
 func (s *source) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	cancel := s.cancel
+	done := s.done
 	s.mu.Unlock()
 	if cancel == nil {
 		return nil
 	}
 	cancel()
 	select {
-	case <-s.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
+func (s *source) isRunning() bool {
+	s.mu.Lock()
+	started := s.cancel != nil
+	done := s.done
+	s.mu.Unlock()
+	if !started || done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *source) Acknowledge(_ context.Context, results []api.AckResult) error {
+	var dropReasons map[string][]string
 	for _, result := range results {
 		if err := validateToken(result.Token.Source, result.Token.StreamRef, result.Token.Value); err != nil {
 			return api.Permanent(err)
 		}
+		if result.Guarantee != api.GuaranteeDurable && result.Guarantee != api.GuaranteeBestEffort {
+			return api.Permanent(fmt.Errorf("unsupported delivery guarantee %q", result.Guarantee))
+		}
+		if result.Disposition != api.AckDelivered && result.Disposition != api.AckIntentionalDrop {
+			return api.Permanent(fmt.Errorf("unsupported acknowledgement disposition %q", result.Disposition))
+		}
+		if result.Disposition == api.AckIntentionalDrop {
+			if dropReasons == nil {
+				dropReasons = make(map[string][]string)
+			}
+			reason := result.Reason
+			if reason == "" {
+				reason = defaultPolicyDropReason
+			}
+			streamID := result.Token.StreamRef.ID
+			dropReasons[streamID] = api.AddLossReason(dropReasons[streamID], reason)
+		}
 	}
-	return nil
+	if len(dropReasons) == 0 {
+		return nil
+	}
+	return s.recordIntentionalDrops(dropReasons)
 }
 
 func (s *source) AcknowledgeEnd(_ context.Context, token api.EndToken) error {
-	if err := validateToken(token.Source, token.StreamRef, token.Value); err != nil {
+	if err := validateEndToken(token); err != nil {
 		return api.Permanent(err)
 	}
-	if err := s.deleteStream(token.StreamRef); err != nil {
-		return fmt.Errorf("delete finalized syscall stream state: %w", err)
-	}
-	return nil
+	return s.acknowledgeStreamEnd(token.StreamRef, s.isRunning())
 }
 
 func validateToken(source string, streamRef api.StreamRef, value []byte) error {
@@ -202,9 +366,38 @@ func validateToken(source string, streamRef api.StreamRef, value []byte) error {
 	return nil
 }
 
+func parseSyscallStreamID(streamID string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(streamID, sourceName+"/")
+	if !ok {
+		return "", "", false
+	}
+	podUID, container, ok := strings.Cut(rest, "/")
+	if !ok || podUID == "" || container == "" || strings.Contains(container, "/") {
+		return "", "", false
+	}
+	if streamformat.SyscallStreamID(podUID, container) != streamID {
+		return "", "", false
+	}
+	return podUID, container, true
+}
+
+func validateEndToken(token api.EndToken) error {
+	if err := validateToken(token.Source, token.StreamRef, token.Value); err != nil {
+		return err
+	}
+	if _, _, ok := parseSyscallStreamID(token.StreamRef.ID); !ok {
+		return errors.New("syscalls end token identity is invalid")
+	}
+	if binary.LittleEndian.Uint64(token.Value) != 1 || token.ID != token.StreamRef.ID+":end:1" {
+		return errors.New("syscalls end token is invalid")
+	}
+	return nil
+}
+
 func (s *source) run(ctx context.Context, streams map[string]*streamRuntime) {
 	defer close(s.done)
 	defer close(s.out)
+	defer func() { _ = s.pruneCompletedStreams() }()
 	defer func() {
 		if err := s.tracer.Close(); err != nil && s.onError != nil {
 			s.onError(fmt.Errorf("close syscall tracer: %w", err))
@@ -213,9 +406,13 @@ func (s *source) run(ctx context.Context, streams map[string]*streamRuntime) {
 
 	byHandle := make(map[uint64]*streamBinding)
 	drains := drainCoordinator{tracer: s.tracer}
-	pending := make([]api.SourceEvent, 0, sourceQueueSize)
+	pending := newEventQueue()
 	var nextHandle uint64
-	clockOffset, err := monotonicWallOffset()
+	readWallOffset := s.wallOffset
+	if readWallOffset == nil {
+		readWallOffset = monotonicWallOffset
+	}
+	clockOffset, err := readWallOffset()
 	if err != nil {
 		s.reportError(fmt.Errorf("read monotonic clock: %w", err))
 		return
@@ -227,24 +424,41 @@ func (s *source) run(ctx context.Context, streams map[string]*streamRuntime) {
 		s.reportError(err)
 	}
 
-	reconcileTicker := time.NewTicker(reconcileInterval)
+	interval := s.reconcileInterval
+	if interval <= 0 {
+		interval = reconcileInterval
+	}
+	reconcileTicker := time.NewTicker(interval)
 	defer reconcileTicker.Stop()
 	for {
 		var output chan<- api.SourceEvent
 		var next api.SourceEvent
-		if len(pending) != 0 {
+		for {
+			candidate, ok := pending.peek()
+			if !ok {
+				break
+			}
+			if candidate.End != nil {
+				outcome, alreadyAcked := s.peekQueuedEnd(candidate.End.StreamRef.ID)
+				if alreadyAcked {
+					pending.pop()
+					continue
+				}
+				endCopy := *candidate.End
+				endCopy.Outcome = outcome
+				candidate.End = &endCopy
+			}
 			output = s.out
-			next = pending[0]
+			next = candidate
+			break
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case output <- next:
-			pending[0] = api.SourceEvent{}
-			if len(pending) == 1 {
-				pending = pending[:0]
-			} else {
-				pending = pending[1:]
+			pending.pop()
+			if next.End != nil {
+				s.markEndSent(next.End.StreamRef.ID)
 			}
 		case message, ok := <-s.tracer.Messages():
 			if !ok {
@@ -278,10 +492,8 @@ func (s *source) run(ctx context.Context, streams map[string]*streamRuntime) {
 			if err := s.reconcile(streams, byHandle, &nextHandle, &drains); err != nil {
 				s.reportError(err)
 			}
-			if err := s.collectLoss(byHandle); err != nil {
-				s.reportError(err)
-			}
-			if nextOffset, err := monotonicWallOffset(); err != nil {
+			s.collectAndRetireDrained(streams, byHandle, drains.completed)
+			if nextOffset, err := readWallOffset(); err != nil {
 				s.reportError(fmt.Errorf("refresh monotonic clock: %w", err))
 			} else {
 				clockOffset = nextOffset
@@ -304,6 +516,7 @@ type drainCoordinator struct {
 	tracer     kernelTracer
 	generation uint64
 	inFlight   uint64
+	completed  uint64
 	queued     bool
 }
 
@@ -335,14 +548,22 @@ func (d *drainCoordinator) complete() (uint64, error) {
 	}
 	completed := d.inFlight
 	d.inFlight = 0
+	d.completed = completed
 	return completed, nil
+}
+
+func (s *source) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // reconcile aligns the tracked stream set with the Store view: it resolves
 // cgroups for containers needing attachment, attaches new streams, hot-swaps
 // the tracer binding when a container's cgroup or restart count changes,
 // prepares ends for terminated or vanished Pods, and releases Pod identities
-// that never became streams.
+// that never ran a container.
 func (s *source) reconcile(streams map[string]*streamRuntime, byHandle map[uint64]*streamBinding, nextHandle *uint64, drains *drainCoordinator) error {
 	resources := s.store.List()
 	seen := make(map[string]bool, len(resources))
@@ -354,7 +575,11 @@ func (s *source) reconcile(streams map[string]*streamRuntime, byHandle map[uint6
 			toResolve = append(toResolve, resource)
 		}
 	}
-	resolved, resolveErr := resolveCgroups(s.cgroupRoot, toResolve)
+	readInode := s.inode
+	if readInode == nil {
+		readInode = directoryInode
+	}
+	resolved, resolveErr := resolveCgroupsWithInode(s.cgroupRoot, toResolve, readInode)
 	for _, resource := range resources {
 		stream := streams[resource.PodUID]
 		if stream != nil && stream.endReady {
@@ -362,7 +587,31 @@ func (s *source) reconcile(streams map[string]*streamRuntime, byHandle map[uint6
 		}
 		if resource.Terminated {
 			if stream == nil {
-				s.store.Forget(resource.PodUID)
+				streamID := streamformat.SyscallStreamID(resource.PodUID, resource.Container)
+				if resource.ContainerID == "" {
+					s.store.Forget(resource.PodUID)
+					continue
+				}
+				if s.hasDurableStream(streamID) {
+					continue
+				}
+				stream = &streamRuntime{
+					streamID:          streamID,
+					resource:          resource,
+					coverageStartedAt: s.currentTime().UTC().Truncate(time.Second),
+					initialOutcome: api.SourceOutcome{
+						HadSourceGaps: true,
+						LossReasons:   []string{lossReasonLateAttach},
+					},
+					endReady: true,
+				}
+				registered, err := s.registerReconciledStream(stream)
+				if err != nil {
+					return errors.Join(resolveErr, err)
+				}
+				if registered {
+					streams[resource.PodUID] = stream
+				}
 				continue
 			}
 			if err := s.prepareEnd(stream, byHandle[stream.handle], drains); err != nil {
@@ -383,19 +632,27 @@ func (s *source) reconcile(streams map[string]*streamRuntime, byHandle map[uint6
 		}
 		cgroupID := cgroup.id
 		if stream == nil {
+			streamID := streamformat.SyscallStreamID(resource.PodUID, resource.Container)
+			if s.hasDurableStream(streamID) {
+				continue
+			}
 			stream = &streamRuntime{
+				streamID:          streamID,
 				resource:          resource,
-				coverageStartedAt: time.Now().UTC().Truncate(time.Second),
-				outcome: api.SourceOutcome{
+				coverageStartedAt: s.currentTime().UTC().Truncate(time.Second),
+				initialOutcome: api.SourceOutcome{
 					HadSourceGaps: true,
 					LossReasons:   []string{lossReasonLateAttach},
 				},
 			}
-			streams[resource.PodUID] = stream
-			if err := s.persistStream(stream); err != nil {
-				delete(streams, resource.PodUID)
+			registered, err := s.registerReconciledStream(stream)
+			if err != nil {
 				return errors.Join(resolveErr, err)
 			}
+			if !registered {
+				continue
+			}
+			streams[resource.PodUID] = stream
 		}
 		if stream.handle == 0 {
 			if err := s.attach(stream, resource, cgroupID, nextHandle, byHandle); err != nil {
@@ -437,6 +694,9 @@ func (s *source) reconcile(streams map[string]*streamRuntime, byHandle map[uint6
 		if err := s.prepareEnd(stream, byHandle[stream.handle], drains); err != nil {
 			return errors.Join(resolveErr, err)
 		}
+	}
+	if err := s.pruneCompletedStreams(); err != nil {
+		return errors.Join(resolveErr, err)
 	}
 	return resolveErr
 }
@@ -480,22 +740,17 @@ func (s *source) prepareEnd(stream *streamRuntime, binding *streamBinding, drain
 	return nil
 }
 
-func (s *source) enqueueEvent(pending *[]api.SourceEvent, binding *streamBinding, event kernelEvent, clockOffset int64) error {
+func (s *source) enqueueEvent(pending *eventQueue, binding *streamBinding, event kernelEvent, clockOffset int64) error {
 	if binding == nil || binding.cgroupID != event.CgroupID {
 		return nil
 	}
-	if len(*pending) >= sourceQueueSize {
+	if pending.deliveryLen() >= sourceQueueSize {
 		stream := binding.stream
-		stream.outcome.HadSourceGaps = true
-		if slices.Contains(stream.outcome.LossReasons, lossReasonSourceBackpressure) {
-			return nil
+		firstGap, err := s.recordSourceGap(stream, lossReasonSourceBackpressure)
+		if firstGap && s.log != nil {
+			s.log.Warnf("syscall source queue is full; dropping events for sandbox %s", stream.resource.SandboxID)
 		}
-		stream.outcome.LossReasons = append(stream.outcome.LossReasons, lossReasonSourceBackpressure)
-		s.log.Warnf("syscall source queue is full; dropping events for sandbox %s", stream.resource.SandboxID)
-		if err := s.persistStream(stream); err != nil {
-			return err
-		}
-		return nil
+		return err
 	}
 	stream := binding.stream
 	stream.sequence++
@@ -504,30 +759,52 @@ func (s *source) enqueueEvent(pending *[]api.SourceEvent, binding *streamBinding
 	if err != nil {
 		return fmt.Errorf("encode syscall record: %w", err)
 	}
-	streamRef := api.StreamRef{ID: streamformat.SyscallStreamID(stream.resource.PodUID, stream.resource.Container), Kind: api.RecordKindSyscall}
+	streamRef := api.StreamRef{ID: stream.id(), Kind: api.RecordKindSyscall}
 	value := make([]byte, 8)
 	binary.LittleEndian.PutUint64(value, stream.sequence)
 	eventID := streamRef.ID + ":" + s.runID + ":" + strconv.FormatUint(stream.sequence, 10)
-	*pending = append(*pending, api.SourceEvent{Delivery: &api.Delivery{
+	pending.pushDelivery(&api.Delivery{
 		Record:    api.Record{Kind: api.RecordKindSyscall, Timestamp: timestamp, Body: body, Resource: stream.resource.Resource},
 		StreamRef: streamRef,
 		AckToken:  api.AckToken{ID: eventID, Source: sourceName, StreamRef: streamRef, Value: value},
 		RecordID:  eventID,
-	}})
+	})
 	return nil
 }
 
-func (s *source) handleDrain(streams map[string]*streamRuntime, byHandle map[uint64]*streamBinding, drains *drainCoordinator, pending *[]api.SourceEvent) {
+func (s *source) handleDrain(streams map[string]*streamRuntime, byHandle map[uint64]*streamBinding, drains *drainCoordinator, pending *eventQueue) {
 	completed, err := drains.complete()
 	if err != nil {
 		s.reportError(err)
 		return
 	}
-	if err := s.collectLoss(byHandle); err != nil {
+	s.collectAndRetireDrained(streams, byHandle, completed)
+	if err := s.finishTerminated(streams, pending); err != nil {
 		s.reportError(err)
 	}
+	if err := drains.start(); err != nil {
+		s.reportError(fmt.Errorf("flush queued syscall ring buffer: %w", err))
+	}
+}
+
+func (s *source) collectAndRetireDrained(streams map[string]*streamRuntime, byHandle map[uint64]*streamBinding, completed uint64) {
+	failedHandles, lostReadFailed, err := s.collectLossWithStatus(byHandle)
+	if err != nil {
+		s.reportError(err)
+	}
+	if lostReadFailed || completed == 0 {
+		return
+	}
+	var blockedStreams map[*streamRuntime]bool
 	for handle, binding := range byHandle {
 		if binding.drainAfter == 0 || binding.drainAfter > completed {
+			continue
+		}
+		if failedHandles[handle] {
+			if blockedStreams == nil {
+				blockedStreams = make(map[*streamRuntime]bool)
+			}
+			blockedStreams[binding.stream] = true
 			continue
 		}
 		if err := s.tracer.Forget(handle); err != nil {
@@ -540,24 +817,25 @@ func (s *source) handleDrain(streams map[string]*streamRuntime, byHandle map[uin
 		}
 	}
 	for _, stream := range streams {
-		if stream.endDrain != 0 && stream.endDrain <= completed {
+		if stream.endDrain != 0 && stream.endDrain <= completed && !blockedStreams[stream] {
 			stream.endDrain = 0
 			stream.endReady = true
 		}
 	}
-	if err := s.finishTerminated(streams, pending); err != nil {
-		s.reportError(err)
-	}
-	if err := drains.start(); err != nil {
-		s.reportError(fmt.Errorf("flush queued syscall ring buffer: %w", err))
-	}
 }
 
 func (s *source) collectLoss(byHandle map[uint64]*streamBinding) error {
+	_, _, err := s.collectLossWithStatus(byHandle)
+	return err
+}
+
+func (s *source) collectLossWithStatus(byHandle map[uint64]*streamBinding) (map[uint64]bool, bool, error) {
 	lost, err := s.tracer.Lost()
 	if err != nil {
-		return fmt.Errorf("read syscall loss counters: %w", err)
+		return nil, true, fmt.Errorf("read syscall loss counters: %w", err)
 	}
+	var failedHandles map[uint64]bool
+	var errs []error
 	for handle, total := range lost {
 		binding := byHandle[handle]
 		if binding == nil || total <= binding.lost {
@@ -565,34 +843,48 @@ func (s *source) collectLoss(byHandle map[uint64]*streamBinding) error {
 		}
 		stream := binding.stream
 		delta := total - binding.lost
-		stream.outcome.HadSourceGaps = true
-		if !slices.Contains(stream.outcome.LossReasons, lossReasonOverflow) {
-			stream.outcome.LossReasons = append(stream.outcome.LossReasons, lossReasonOverflow)
+		if s.log != nil {
+			s.log.Warnf("syscall ring buffer dropped %d events for sandbox %s", delta, stream.resource.SandboxID)
 		}
-		s.log.Warnf("syscall ring buffer dropped %d events for sandbox %s", delta, stream.resource.SandboxID)
-		if err := s.persistStream(stream); err != nil {
-			return err
+		if _, persistErr := s.recordSourceGap(stream, lossReasonOverflow); persistErr != nil {
+			if failedHandles == nil {
+				failedHandles = make(map[uint64]bool)
+			}
+			failedHandles[handle] = true
+			errs = append(errs, persistErr)
+			continue
 		}
 		binding.lost = total
 	}
-	return nil
+	return failedHandles, false, errors.Join(errs...)
 }
 
-func (s *source) finishTerminated(streams map[string]*streamRuntime, pending *[]api.SourceEvent) error {
+func (s *source) finishTerminated(streams map[string]*streamRuntime, pending *eventQueue) error {
 	for podUID, stream := range streams {
 		if !stream.endReady {
 			continue
 		}
-		if err := s.persistStream(stream); err != nil {
+		outcome, alreadyAcked, err := s.prepareStreamEnd(stream)
+		if err != nil {
 			return err
 		}
-		streamRef := api.StreamRef{ID: streamformat.SyscallStreamID(stream.resource.PodUID, stream.resource.Container), Kind: api.RecordKindSyscall}
+		if alreadyAcked {
+			delete(streams, podUID)
+			continue
+		}
+		streamRef := api.StreamRef{ID: stream.id(), Kind: api.RecordKindSyscall}
 		value := make([]byte, 8)
 		binary.LittleEndian.PutUint64(value, 1)
-		end := &api.StreamEnd{StreamRef: streamRef, EndToken: api.EndToken{ID: streamRef.ID + ":end:1", Source: sourceName, StreamRef: streamRef, Value: value}, Revision: 1, CoverageStartedAt: stream.coverageStartedAt, Resource: stream.resource.Resource, Outcome: stream.outcome}
-		*pending = append(*pending, api.SourceEvent{End: end})
+		end := &api.StreamEnd{
+			StreamRef:         streamRef,
+			EndToken:          api.EndToken{ID: streamRef.ID + ":end:1", Source: sourceName, StreamRef: streamRef, Value: value},
+			Revision:          1,
+			CoverageStartedAt: stream.coverageStartedAt,
+			Resource:          stream.resource.Resource,
+			Outcome:           outcome,
+		}
+		pending.pushEnd(end)
 		delete(streams, podUID)
-		s.store.Forget(podUID)
 	}
 	return nil
 }
