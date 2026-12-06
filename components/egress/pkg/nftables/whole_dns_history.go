@@ -291,7 +291,11 @@ func (ports tcpSpans) compact() tcpSpans {
 	return ports
 }
 
-const maxWholeDNSHistoryEntries = maxResolvedDomains * maxDomainAddresses * 256
+// Bound retained history independently of the active DNS cache limits.
+const (
+	maxWholeDNSHistoryHosts   = 16_384
+	maxWholeDNSHistoryEntries = 2_097_152
+)
 
 var (
 	errWholeDNSHistoryHosts   = errors.New("too many whole DNS hosts with established exceptions")
@@ -388,8 +392,8 @@ func (m *Manager) keepOrdinaryWholeDNSLocked(plan *staticApplyPlan, p *policy.Ne
 		size := next.size()
 		if size != 0 {
 			hosts++
-			if hosts > maxResolvedDomains*maxDomainAddresses {
-				return fmt.Errorf("%w (limit %d)", errWholeDNSHistoryHosts, maxResolvedDomains*maxDomainAddresses)
+			if hosts > maxWholeDNSHistoryHosts {
+				return fmt.Errorf("%w (limit %d)", errWholeDNSHistoryHosts, maxWholeDNSHistoryHosts)
 			}
 			spans += size
 			if spans > maxWholeDNSHistoryEntries {

@@ -18,7 +18,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
-const staticHistoryHosts = 8192
+const staticHistoryHosts = 16_384
 
 func staticHistoryAddress(i int) netip.Addr {
 	return netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)})
@@ -61,6 +61,7 @@ func seedWithdrawnPolicy(t *testing.T, m *Manager, raw string) {
 }
 
 func TestWholeDNSHistoryRebuildCountsFinalCoalescedProjection(t *testing.T) {
+	const entryQuotaHosts = 8_192 // 256 intervals per host fill the entry quota, not the host quota.
 	for _, splitAtLowerAddress := range []bool{true, false} {
 		t.Run(fmt.Sprintf("split-at-lower-address=%v", splitAtLowerAddress), func(t *testing.T) {
 			ctx := t.Context()
@@ -68,13 +69,13 @@ func TestWholeDNSHistoryRebuildCountsFinalCoalescedProjection(t *testing.T) {
 			m := NewManagerWithRunnerAndOptions(w.run, Options{})
 			p := mustPolicy(t, `{"egress":[{"action":"allow","target":"a.example"}]}`)
 			require.NoError(t, m.ApplyStatic(ctx, p))
-			split, merge := staticHistoryAddress(0), staticHistoryAddress(staticHistoryHosts-1)
+			split, merge := staticHistoryAddress(0), staticHistoryAddress(entryQuotaHosts-1)
 			if !splitAtLowerAddress {
 				split, merge = merge, split
 			}
 			prior, splitting := alternatingTCPSpans(1, 256), alternatingTCPSpans(3, 256)
 			splitting[0].Lo = 1
-			d := staticHistory(staticHistoryHosts, wholeDNSEstablishedKeep{ports: prior})
+			d := staticHistory(entryQuotaHosts, wholeDNSEstablishedKeep{ports: prior})
 			d.wholeDNSKeeps[split] = wholeDNSEstablishedKeep{ports: splitting}
 			m.setLastDropsLocked(d, m.now())
 			next := mustPolicy(t, fmt.Sprintf(`{"egress":[{"action":"allow","target":"a.example"},{"action":"allow","target":%q,"ports":[2]}]}`, split.String()))
@@ -107,15 +108,15 @@ func TestWholeDNSHistoryRebuildReleasesOnlyRetiredHosts(t *testing.T) {
 		effect  ApplyEffect
 		overlap bool
 	}{
-		{"8192 expired records", ApplyUnchanged, false},
-		{"8191 retired and one still live", ApplyUnknown, true},
+		{"all history addresses retired", ApplyUnchanged, false},
+		{"one history address still live", ApplyUnknown, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			now := time.Unix(1000, 0)
 			m, w := staticHistoryManager(&now, Options{})
 			old := mustPolicy(t, `{"egress":[{"action":"allow","target":"overlap.example"},{"action":"allow","target":"fresh.example"}]}`)
-			next := mustPolicy(t, `{"egress":[{"action":"allow","target":"198.18.0.0/19"},{"action":"allow","target":"overlap.example"},{"action":"allow","target":"fresh.example"},{"action":"deny","target":"198.19.0.1","ports":[443]}]}`)
+			next := mustPolicy(t, `{"egress":[{"action":"allow","target":"198.18.0.0/18"},{"action":"allow","target":"overlap.example"},{"action":"allow","target":"fresh.example"},{"action":"deny","target":"198.19.0.1","ports":[443]}]}`)
 			require.NoError(t, m.ApplyStatic(ctx, old))
 			ack := staticHistory(staticHistoryHosts, wholeDNSEstablishedKeep{ports: allTCP, other: true})
 			kept, fresh := staticHistoryAddress(0), netip.MustParseAddr("198.19.0.2")
@@ -145,7 +146,7 @@ func TestWholeDNSHistoryRebuildReleasesOnlyRetiredHosts(t *testing.T) {
 			before = w.writes
 			err := m.ApplyStatic(ctx, old)
 			require.ErrorIs(t, err, errWholeDNSHistoryHosts, "failed replacement did not free acknowledged capacity")
-			require.ErrorContains(t, err, "limit 8192")
+			require.ErrorContains(t, err, "limit 16384")
 			require.Equal(t, before, w.writes)
 
 			deadline := m.tracker.dynamicIPs[fresh]
