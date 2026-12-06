@@ -34,6 +34,81 @@ type httpRange struct {
 	start, length int64
 }
 
+// rangeSpecState reports what one range spec selected.
+type rangeSpecState int
+
+const (
+	// rangeSpecOK selects at least one byte.
+	rangeSpecOK rangeSpecState = iota
+	// rangeSpecUnsatisfiable selects no byte of a non-empty file.
+	rangeSpecUnsatisfiable
+	// rangeSpecIgnored is dropped without effect, e.g. any spec on an
+	// empty file.
+	rangeSpecIgnored
+)
+
+// parseRangeSpec parses one "start-end" or suffix-length spec. A spec that
+// selects no byte of a non-empty file reports rangeSpecUnsatisfiable; on an
+// empty file the spec is dropped (rangeSpecIgnored) instead, so the caller
+// still answers 200 with an empty body.
+func parseRangeSpec(ra string, size int64) (httpRange, rangeSpecState, error) {
+	i := strings.Index(ra, "-")
+	if i < 0 {
+		return httpRange{}, rangeSpecIgnored, errors.New("invalid range")
+	}
+	start, end := strings.TrimSpace(ra[:i]), strings.TrimSpace(ra[i+1:])
+	var r httpRange
+
+	if start == "" {
+		// suffix-length
+		n, err := strconv.ParseInt(end, 10, 64)
+		if err != nil || n < 0 {
+			return httpRange{}, rangeSpecIgnored, errors.New("invalid range")
+		}
+		if n == 0 {
+			return httpRange{}, rangeSpecUnsatisfiable, nil
+		}
+		if n > size {
+			n = size
+		}
+		r.start = size - n
+		r.length = size - r.start
+	} else {
+		// start-end
+		i, err := strconv.ParseInt(start, 10, 64)
+		if err != nil || i < 0 {
+			return httpRange{}, rangeSpecIgnored, errors.New("invalid range")
+		}
+		if end == "" {
+			// start-
+			r.start = i
+			r.length = size - i
+		} else {
+			// start-end
+			j, err := strconv.ParseInt(end, 10, 64)
+			if err != nil || j < i {
+				return httpRange{}, rangeSpecIgnored, errors.New("invalid range")
+			}
+			r.start = i
+			// Clamp end before computing the length so a huge end cannot
+			// overflow it (as net/http does).
+			r.length = min(j, size-1) - i + 1
+		}
+	}
+	if r.start >= size {
+		// ServeContent ignores any no-overlap range on an empty file (200
+		// with an empty body), so do the same for every range form.
+		if size != 0 {
+			return httpRange{}, rangeSpecUnsatisfiable, nil
+		}
+		return httpRange{}, rangeSpecIgnored, nil
+	}
+	if r.start+r.length > size {
+		r.length = size - r.start
+	}
+	return r, rangeSpecOK, nil
+}
+
 func ParseRange(s string, size int64) ([]httpRange, error) {
 	if !strings.HasPrefix(s, "bytes=") {
 		return nil, errors.New("invalid range")
@@ -52,62 +127,16 @@ func ParseRange(s string, size int64) ([]httpRange, error) {
 		if ra == "" {
 			continue
 		}
-		i := strings.Index(ra, "-")
-		if i < 0 {
-			return nil, errors.New("invalid range")
+		r, state, err := parseRangeSpec(ra, size)
+		if err != nil {
+			return nil, err
 		}
-		start, end := strings.TrimSpace(ra[:i]), strings.TrimSpace(ra[i+1:])
-		var r httpRange
-
-		if start == "" {
-			// suffix-length
-			n, err := strconv.ParseInt(end, 10, 64)
-			if err != nil || n < 0 {
-				return nil, errors.New("invalid range")
-			}
-			if n == 0 {
-				unsatisfiable = true
-				continue
-			}
-			if n > size {
-				n = size
-			}
-			r.start = size - n
-			r.length = size - r.start
-		} else {
-			// start-end
-			i, err := strconv.ParseInt(start, 10, 64)
-			if err != nil || i < 0 {
-				return nil, errors.New("invalid range")
-			}
-			if end == "" {
-				// start-
-				r.start = i
-				r.length = size - i
-			} else {
-				// start-end
-				j, err := strconv.ParseInt(end, 10, 64)
-				if err != nil || j < i {
-					return nil, errors.New("invalid range")
-				}
-				r.start = i
-				// Clamp end before computing the length so a huge end cannot
-				// overflow it (as net/http does).
-				r.length = min(j, size-1) - i + 1
-			}
+		switch state {
+		case rangeSpecUnsatisfiable:
+			unsatisfiable = true
+		case rangeSpecOK:
+			result = append(result, r)
 		}
-		if r.start >= size {
-			// ServeContent ignores any no-overlap range on an empty file (200
-			// with an empty body), so do the same for every range form.
-			if size != 0 {
-				unsatisfiable = true
-			}
-			continue
-		}
-		if r.start+r.length > size {
-			r.length = size - r.start
-		}
-		result = append(result, r)
 	}
 	if unsatisfiable && len(result) == 0 {
 		return nil, errRangeUnsatisfiable
@@ -122,7 +151,12 @@ func rangeErrorStatus(request *http.Request, modtime time.Time, rangeErr error) 
 		return http.StatusRequestedRangeNotSatisfiable
 	}
 
-	if ius := request.Header.Get("If-Unmodified-Since"); ius != "" && !modtime.IsZero() && !modtime.Equal(time.Unix(0, 0)) {
+	if im := request.Header.Get("If-Match"); im != "" {
+		// No response ETag is ever set, so only the wildcard can match.
+		if strings.TrimSpace(im) != "*" {
+			return http.StatusPreconditionFailed
+		}
+	} else if ius := request.Header.Get("If-Unmodified-Since"); ius != "" && !modtime.IsZero() && !modtime.Equal(time.Unix(0, 0)) {
 		if t, err := http.ParseTime(ius); err == nil && !modtime.Before(t.Add(time.Second)) {
 			return http.StatusPreconditionFailed
 		}

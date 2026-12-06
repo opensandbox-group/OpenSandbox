@@ -1046,6 +1046,7 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 		name              string
 		path              string
 		rng               string
+		ifMatch           string
 		ifRange           string
 		ifModifiedSince   string
 		ifNoneMatch       string
@@ -1069,6 +1070,9 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 		{name: "zero suffix", path: target, rng: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
 		{name: "201 ranges ignored", path: target, rng: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantBody: "0123456789"},
 		{name: "start past end", path: target, rng: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
+		{name: "past end If-Match etag", path: target, rng: "bytes=99-", ifMatch: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match before If-None-Match", path: target, rng: "bytes=99-", ifMatch: `"e"`, ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match wildcard before old If-Unmodified-Since", path: target, rng: "bytes=99-", ifMatch: "*", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantRange: "bytes */10"},
 		{name: "past end If-None-Match wildcard", path: target, rng: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
 		{name: "past end old If-Unmodified-Since", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
 		{name: "past end If-Unmodified-Since before If-None-Match", path: target, rng: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
@@ -1093,6 +1097,9 @@ func TestDownloadFileRegularFileControls(t *testing.T) {
 			ctx, rec := newTestContext(http.MethodGet, rawURL, nil)
 			if tt.rng != "" {
 				ctx.Request.Header.Set("Range", tt.rng)
+			}
+			if tt.ifMatch != "" {
+				ctx.Request.Header.Set("If-Match", tt.ifMatch)
 			}
 			if tt.ifRange != "" {
 				ctx.Request.Header.Set("If-Range", tt.ifRange)

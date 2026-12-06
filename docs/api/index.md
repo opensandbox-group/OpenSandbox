@@ -170,7 +170,7 @@ The download routes serve a single satisfiable byte range as `206 Partial Conten
 
 A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range selecting no bytes returns JSON `416` with code `UNKNOWN`, message `requested range not satisfiable: <header>`, and `Content-Range: bytes */<size>`.
 
-Conditional requests are honoured before the JSON `416`: a matching `If-Modified-Since` still returns `304 Not Modified`, while a stale or invalid `If-Range` makes the server ignore the `Range` header and return the full `200 OK` response. On an empty file, any otherwise valid `Range` header is ignored and the server returns `200 OK` with an empty body, except `bytes=-0`, which still returns `416`.
+Conditional requests are honoured before the JSON `416`: a matching `If-Modified-Since` still returns `304 Not Modified`, while a stale or invalid `If-Range` makes the server ignore the `Range` header and return the full `200 OK` response. `If-None-Match: *` also returns `304 Not Modified`, and a failed `If-Unmodified-Since` or an unmatched `If-Match` returns `412 Precondition Failed`. A `Range` header with more than 200 specs is ignored and the server returns the full `200 OK` response. On an empty file, any otherwise valid `Range` header is ignored and the server returns `200 OK` with an empty body, except `bytes=-0`, which still returns `416`.
 
 **Directory Operations:**
 - `GET /directories/list` - List directory contents with optional depth control

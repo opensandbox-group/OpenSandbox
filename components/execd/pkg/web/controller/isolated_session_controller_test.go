@@ -580,6 +580,7 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		name              string
 		path              string
 		rangeHeader       string
+		ifMatch           string
 		ifRange           string
 		ifModifiedSince   string
 		ifNoneMatch       string
@@ -600,6 +601,9 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream", wantBody: "2345", wantRange: "bytes 2-5/10"},
 		{rangeHeader: "bytes=0-1,5-6", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		{rangeHeader: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-Match etag", rangeHeader: "bytes=99-", ifMatch: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match before If-None-Match", rangeHeader: "bytes=99-", ifMatch: `"e"`, ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match wildcard before old If-Unmodified-Since", rangeHeader: "bytes=99-", ifMatch: "*", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
 		{name: "past end If-None-Match wildcard", rangeHeader: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
 		{name: "past end old If-Unmodified-Since", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
 		{name: "past end If-Unmodified-Since before If-None-Match", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
@@ -634,6 +638,9 @@ func TestIsolatedDownloadFile(t *testing.T) {
 			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path="+path, nil)
 			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
 			ctx.Request.Header.Set("Range", tt.rangeHeader)
+			if tt.ifMatch != "" {
+				ctx.Request.Header.Set("If-Match", tt.ifMatch)
+			}
 			if tt.ifRange != "" {
 				ctx.Request.Header.Set("If-Range", tt.ifRange)
 			}
