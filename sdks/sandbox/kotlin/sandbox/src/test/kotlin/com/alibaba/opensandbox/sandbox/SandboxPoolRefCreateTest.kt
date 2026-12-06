@@ -205,4 +205,99 @@ class SandboxPoolRefCreateTest {
             Sandbox.builder().extension("poolRef", "pool").connectionConfig(config).skipHealthCheck().build()
         }
     }
+
+    @Test
+    fun `image builder evaluates resource block at call time and across reuse`() {
+        MockWebServer().use { server ->
+            server.start()
+            repeat(2) { idx ->
+                server.enqueue(
+                    MockResponse()
+                        .setResponseCode(202)
+                        .setBody(
+                            """
+                            {"id":"allocated-$idx","status":{"state":"Running"},
+                            "createdAt":"2026-01-01T00:00:00Z","entrypoint":["tail","-f","/dev/null"]}
+                            """.trimIndent().replace("\n", ""),
+                        ),
+                )
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+            }
+
+            var cpu = "2"
+            var invocations = 0
+            val config = ConnectionConfig.builder().domain(server.url("/").toString()).disableMetrics().build()
+            val builder =
+                Sandbox.builder()
+                    .image("python:3.11")
+                    .resource {
+                        invocations++
+                        put("cpu", cpu)
+                    }
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+
+            cpu = "8"
+            assertEquals(1, invocations)
+
+            builder.build().close()
+            builder.build().close()
+            assertEquals(1, invocations)
+
+            repeat(2) {
+                val body = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+                val limits = body["resourceLimits"]!!.jsonObject
+                assertEquals("2", limits["cpu"]!!.jsonPrimitive.content)
+                assertEquals("2Gi", limits["memory"]!!.jsonPrimitive.content)
+                assertTrue(server.takeRequest().path!!.contains("/endpoints/"))
+                assertTrue(server.takeRequest().path!!.contains("/endpoints/"))
+            }
+        }
+    }
+
+    @Test
+    fun `pool-only builder evaluates resource block at call time and preserves default-equal override`() {
+        MockWebServer().use { server ->
+            server.start()
+            repeat(2) { idx ->
+                server.enqueue(
+                    MockResponse()
+                        .setResponseCode(202)
+                        .setBody("""{"id":"pool-$idx","status":{"state":"Running"},"createdAt":"2026-01-01T00:00:00Z"}"""),
+                )
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+                server.enqueue(MockResponse().setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""))
+            }
+
+            var cpu = "1"
+            var invocations = 0
+            val config = ConnectionConfig.builder().domain(server.url("/").toString()).disableMetrics().build()
+            val builder =
+                Sandbox.builder()
+                    .resource {
+                        invocations++
+                        put("cpu", cpu)
+                    }
+                    .extension("poolRef", "*")
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+
+            cpu = "8"
+            assertEquals(1, invocations)
+
+            builder.build().close()
+            builder.build().close()
+            assertEquals(1, invocations)
+
+            repeat(2) {
+                val body = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+                val limits = body["resourceLimits"]!!.jsonObject
+                assertEquals("1", limits["cpu"]!!.jsonPrimitive.content)
+                assertFalse("memory" in limits)
+                assertTrue(server.takeRequest().path!!.contains("/endpoints/"))
+                assertTrue(server.takeRequest().path!!.contains("/endpoints/"))
+            }
+        }
+    }
 }
