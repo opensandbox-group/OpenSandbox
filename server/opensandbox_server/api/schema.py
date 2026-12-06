@@ -1212,7 +1212,10 @@ class CreateSandboxRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_source_and_entrypoint(self) -> "CreateSandboxRequest":
-        if self.env and OPENSANDBOX_LIFECYCLE in self.env:
+        if self.env and any(
+            key.split("=", 1)[0].upper() == OPENSANDBOX_LIFECYCLE
+            for key in self.env
+        ):
             raise ValueError(
                 f"Environment variable '{OPENSANDBOX_LIFECYCLE}' is reserved. "
                 "Use the lifecycle request field instead."

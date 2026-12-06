@@ -78,13 +78,21 @@ class TestSandboxLifecycle:
         assert request.lifecycle.periodic[0].name == "checkpoint"
         assert request.lifecycle.periodic[0].schedule == "*/5 * * * *"
 
-    def test_create_request_rejects_reserved_lifecycle_env(self):
+    @pytest.mark.parametrize(
+        "reserved_key",
+        [
+            OPENSANDBOX_LIFECYCLE,
+            OPENSANDBOX_LIFECYCLE.lower(),
+            f"{OPENSANDBOX_LIFECYCLE}=smuggled",
+        ],
+    )
+    def test_create_request_rejects_reserved_lifecycle_env(self, reserved_key):
         with pytest.raises(ValidationError, match="is reserved"):
             CreateSandboxRequest(
                 image=ImageSpec(uri="python:3.11"),
                 entrypoint=["python"],
                 resourceLimits=ResourceLimits(root={}),
-                env={OPENSANDBOX_LIFECYCLE: "{}"},
+                env={reserved_key: "{}"},
             )
 
     def test_create_request_rejects_lifecycle_with_pool_ref(self):

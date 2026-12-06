@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
 
+from opensandbox_server.services.constants import OPENSANDBOX_LIFECYCLE
 from opensandbox_server.services.docker.snapshot_runtime import (
     DockerSnapshotRuntime,
     build_snapshot_image_ref,
@@ -36,7 +37,9 @@ def _container(*, runtime: str | None = None, diff=None, commit=None, diff_error
     if runtime is not None:
         attrs["HostConfig"]["Runtime"] = runtime
 
-    def default_commit(*, repository: str, tag: str) -> None:
+    def default_commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
         return None
 
     container = SimpleNamespace(
@@ -92,10 +95,12 @@ def test_supports_snapshot_source_state(state: str, expected: bool) -> None:
 
 
 def test_create_snapshot_commits_container_and_marks_ready() -> None:
-    commits: list[tuple[str, str]] = []
+    commits: list[tuple[str, str, list[str] | None]] = []
 
-    def commit(*, repository: str, tag: str) -> None:
-        commits.append((repository, tag))
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
 
     container = _container(runtime="runc", commit=commit)
     docker_client = _docker_client(
@@ -107,7 +112,7 @@ def test_create_snapshot_commits_container_and_marks_ready() -> None:
     status = runtime.create_snapshot("snap-001", "sbx-001")
 
     assert status is not None
-    assert commits == [("opensandbox-snapshots", "snap-001")]
+    assert commits == [("opensandbox-snapshots", "snap-001", None)]
     assert status.state == SnapshotState.READY
     assert status.image == build_snapshot_image_ref("snap-001")
     assert runtime.get_snapshot_status("snap-001") is None
@@ -128,7 +133,9 @@ def test_create_snapshot_marks_failed_when_sandbox_container_missing() -> None:
 def test_create_snapshot_marks_failed_on_timeout() -> None:
     timeout_seconds = 45
 
-    def commit(*, repository: str, tag: str) -> None:
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
         raise TimeoutError("timed out waiting for docker commit")
 
     container = _container(runtime="runc", commit=commit)
@@ -333,10 +340,12 @@ def test_preflight_maps_list_timeout_to_preflight_error() -> None:
 
 
 def test_create_snapshot_rejects_gvisor_filestore_only_diff() -> None:
-    commits: list[tuple[str, str]] = []
+    commits: list[tuple[str, str, list[str] | None]] = []
 
-    def commit(*, repository: str, tag: str) -> None:
-        commits.append((repository, tag))
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
 
     container = _container(
         runtime="runsc",
@@ -363,10 +372,12 @@ def test_create_snapshot_rejects_gvisor_filestore_only_diff() -> None:
 
 
 def test_create_snapshot_still_commits_when_diff_has_real_paths() -> None:
-    commits: list[tuple[str, str]] = []
+    commits: list[tuple[str, str, list[str] | None]] = []
 
-    def commit(*, repository: str, tag: str) -> None:
-        commits.append((repository, tag))
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
 
     container = _container(
         runtime="runc",
@@ -380,15 +391,349 @@ def test_create_snapshot_still_commits_when_diff_has_real_paths() -> None:
     runtime = DockerSnapshotRuntime(docker_client)
     status = runtime.create_snapshot("snap-ok", "sbx-001")
 
-    assert commits == [("opensandbox-snapshots", "snap-ok")]
+    assert commits == [("opensandbox-snapshots", "snap-ok", None)]
     assert status is not None
     assert status.state == SnapshotState.READY
 
-def test_create_snapshot_aborts_when_diff_inspection_fails() -> None:
-    commits: list[tuple[str, str]] = []
 
-    def commit(*, repository: str, tag: str) -> None:
-        commits.append((repository, tag))
+@pytest.mark.parametrize(
+    ("env", "diff"),
+    [
+        (
+            [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}'],
+            [{"Path": "/root/.execd"}, {"Path": "/root/.execd/lifecycle.toml"}],
+        ),
+        (
+            [
+                f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+                "EXECD_LIFECYCLE_CONFIG=/etc/opensandbox/lifecycle.toml",
+            ],
+            [{"Path": "/etc/opensandbox/lifecycle.toml"}],
+        ),
+    ],
+)
+def test_create_snapshot_clears_lifecycle_transport_env_after_execd_materializes_it(
+    env: list[str], diff: list[dict[str, str]]
+) -> None:
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(runtime="runc", diff=diff, commit=commit)
+    container.attrs["Config"] = {"Env": env}
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot("snap-hooks", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        ("opensandbox-snapshots", "snap-hooks", [f"ENV {OPENSANDBOX_LIFECYCLE}="])
+    ]
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        [{"Path": "/opt/opensandbox/.env"}],
+        [{"Path": "/root/.execd"}],
+        [{"Path": "/root/.execd/lifecycle.toml"}],
+        [{"Path": "/tmp/opensandbox-execd"}],
+    ],
+)
+def test_snapshot_fails_closed_before_execd_materializes_lifecycle_hooks(
+    diff: list[dict[str, str]],
+) -> None:
+    """Snapshotting before execd starts fails closed in both preflight and
+    commit (even if a pre-script created ~/.execd, /tmp/opensandbox-execd, or
+    touched lifecycle.toml), never silently dropping pending hooks."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(runtime="runc", diff=diff, commit=commit)
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": False}
+    container.logs = lambda **kwargs: iter([b"sourcing pre-script\n"])
+    container.top = lambda: {
+        "Titles": ["PID", "CMD"],
+        "Processes": [
+            ["1", "/bin/sh /opt/opensandbox/bootstrap.sh sleep infinity"],
+            ["7", "sleep 60"],
+        ],
+    }
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimePreflightError, match="initializing lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-pre-execd", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_not_ready"
+    assert commits == []
+
+
+def test_snapshot_fails_closed_when_paused_after_erasing_all_materialization_evidence() -> None:
+    """If config and temp dirs were deleted and startup logs rotated while paused,
+    fail closed rather than preserving OPENSANDBOX_LIFECYCLE and resurrecting hooks."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": True}
+    container.logs = lambda **kwargs: iter([b"rotated workload output\n"])
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimePreflightError, match="initializing lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-ambiguous-paused", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_not_ready"
+    assert commits == []
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_create_snapshot_clears_lifecycle_transport_after_in_guest_config_deletion(
+    paused: bool,
+) -> None:
+    """Deleting ~/.execd and /tmp/opensandbox-execd after startup must not
+    resurrect creation-time hooks even after hundreds of trailing log lines."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": paused}
+    startup_and_noise = (
+        b"starting OpenSandbox Execd daemon at /opt/opensandbox/execd.\n"
+        b"isolation: available=false isolator=none version=\n"
+        + b"workload log line\n" * 500
+    )
+    container.logs = lambda **kwargs: iter([startup_and_noise[:40], startup_and_noise[40:]])
+    if not paused:
+        container.top = lambda: {
+            "Titles": ["PID", "CMD"],
+            "Processes": [
+                ["1", "/bin/sh /opt/opensandbox/bootstrap.sh sleep infinity"],
+                ["8", "/opt/opensandbox/execd --lifecycle-startup-status-file /tmp/s"],
+                ["15", "sleep infinity"],
+            ],
+        }
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot("snap-deleted-hooks", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        (
+            "opensandbox-snapshots",
+            "snap-deleted-hooks",
+            [f"ENV {OPENSANDBOX_LIFECYCLE}="],
+        )
+    ]
+
+
+def test_create_snapshot_clears_lifecycle_transport_when_execd_exited_after_materializing() -> None:
+    """If execd later dies while the entrypoint keeps the container Running,
+    persisted config or startup logs still prove materialization completed."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[
+            {"Path": "/root/.execd/lifecycle.toml"},
+            {"Path": "/tmp/opensandbox-execd"},
+        ],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": False}
+    container.logs = lambda **kwargs: iter(
+        [b"isolation: available=false isolator=none version=\n"]
+    )
+    container.top = lambda: {
+        "Titles": ["PID", "CMD"],
+        "Processes": [
+            ["1", "/bin/sh /opt/opensandbox/bootstrap.sh sleep infinity"],
+            ["15", "sleep infinity"],
+        ],
+    }
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot("snap-dead-execd", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        (
+            "opensandbox-snapshots",
+            "snap-dead-execd",
+            [f"ENV {OPENSANDBOX_LIFECYCLE}="],
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "mounts"),
+    [
+        ([], [{"Type": "volume", "Destination": "/root/.execd"}]),
+        ([], [{"Type": "bind", "Destination": "/root"}]),
+        (
+            ["EXECD_LIFECYCLE_CONFIG=/mnt/config/lifecycle.toml"],
+            [{"Type": "volume", "Destination": "/mnt/config"}],
+        ),
+    ],
+)
+def test_snapshot_rejects_mounted_lifecycle_config_path(
+    extra_env: list[str],
+    mounts: list[dict[str, str]],
+) -> None:
+    """When lifecycle.toml lives under a mounted volume/bind, docker commit
+    excludes it; fail closed instead of clearing the only remaining copy."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(runtime="runc", diff=[], commit=commit)
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            *extra_env,
+        ]
+    }
+    container.attrs["Mounts"] = mounts
+    container.logs = lambda **kwargs: iter(
+        [b"isolation: available=false isolator=none version=\n"]
+    )
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="docker commit excludes"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-mounted-cfg", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
+
+
+def test_create_snapshot_scans_past_large_prescript_logs_in_paused_container() -> None:
+    """A verbose pre-script (>256 KiB) followed by config deletion and pause
+    still finds execd's startup marker via chunked sliding-window log scan."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/opt/opensandbox/.env"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}']
+    }
+    container.attrs["State"] = {"Running": True, "Paused": True}
+    # Split the marker across two chunks after 512 KiB of pre-script output.
+    chunks = [b"x" * 65536 for _ in range(8)] + [
+        b"isolation: avail",
+        b"able=true isolator=bwrap\n",
+    ]
+    container.logs = lambda **kwargs: iter(chunks)
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    status = runtime.create_snapshot("snap-large-logs", "sbx-001")
+
+    assert status is not None
+    assert status.state == SnapshotState.READY
+    assert commits == [
+        (
+            "opensandbox-snapshots",
+            "snap-large-logs",
+            [f"ENV {OPENSANDBOX_LIFECYCLE}="],
+        )
+    ]
+
+def test_create_snapshot_aborts_when_diff_inspection_fails() -> None:
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
 
     container = _container(
         runtime="runc",
@@ -411,10 +756,12 @@ def test_create_snapshot_aborts_when_diff_inspection_fails() -> None:
 
 
 def test_create_snapshot_aborts_when_diff_api_unavailable() -> None:
-    commits: list[tuple[str, str]] = []
+    commits: list[tuple[str, str, list[str] | None]] = []
 
-    def commit(*, repository: str, tag: str) -> None:
-        commits.append((repository, tag))
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
 
     # No container.diff and no api.diff → safety check cannot run.
     container = SimpleNamespace(
