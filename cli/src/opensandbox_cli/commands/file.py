@@ -24,6 +24,7 @@ import re
 import secrets
 import stat
 import sys
+import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import IO, Any
@@ -217,11 +218,57 @@ def _open_rel_regular_file(
         raise
 
 
+def _has_case_insensitive_collision(
+    planned_dirs: list[str], planned_files: list[str]
+) -> bool:
+    seen: set[str] = set()
+    for path in (*planned_dirs, *planned_files):
+        key = unicodedata.normalize("NFC", path.replace("/", "\\")).casefold()
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
+def _validate_no_upload_target_collisions(
+    planned_dirs: list[str],
+    planned_files: list[str],
+    *,
+    case_insensitive: bool,
+    remote_display: str,
+) -> None:
+    """Reject duplicate or (on Windows) case-colliding remote upload paths before writes."""
+    seen: dict[str, tuple[str, str]] = {}
+    for kind, path in (
+        *(("directory", d) for d in planned_dirs),
+        *(("file", f) for f in planned_files),
+    ):
+        key = (
+            unicodedata.normalize("NFC", path.replace("/", "\\")).casefold()
+            if case_insensitive
+            else path
+        )
+        prev = seen.get(key)
+        if prev is not None:
+            prev_kind, prev_path = prev
+            if case_insensitive:
+                raise click.ClickException(
+                    f"Case-colliding remote upload destinations '{prev_path}' ({prev_kind}) and "
+                    f"'{path}' ({kind}) cannot both be uploaded to case-insensitive destination '{remote_display}'."
+                )
+            raise click.ClickException(
+                f"Duplicate remote upload destination '{path}' under '{remote_display}'."
+            )
+        seen[key] = (kind, path)
+
+
 def _verify_remote_destination_no_symlinks(
     sandbox: Any,
     remote_root: str,
-    planned_dirs: set[str],
-    planned_files: set[str],
+    planned_dirs: list[str],
+    planned_files: list[str],
+    *,
+    remote_display: str,
 ) -> None:
     """Reject pre-existing remote symlinks or file/directory collisions under ``remote_root``."""
     from opensandbox.exceptions import SandboxException
@@ -231,6 +278,28 @@ def _verify_remote_destination_no_symlinks(
         info_map = sandbox.files.get_file_info([remote_root])
     except SandboxException as exc:
         if _is_remote_not_found_error(exc):
+            if (
+                not _is_windows_remote_path(remote_root)
+                and not remote_root.startswith("/")
+                and _has_case_insensitive_collision(planned_dirs, planned_files)
+            ):
+                try:
+                    cwd_map = sandbox.files.get_file_info(["."])
+                except SandboxException:
+                    cwd_map = None
+                if isinstance(cwd_map, dict) and cwd_map:
+                    cwd_info = cwd_map.get(".") or next(iter(cwd_map.values()))
+                    if (
+                        isinstance(cwd_info, EntryInfo)
+                        and cwd_info.path
+                        and _is_windows_remote_path(cwd_info.path)
+                    ):
+                        _validate_no_upload_target_collisions(
+                            planned_dirs,
+                            planned_files,
+                            case_insensitive=True,
+                            remote_display=remote_display,
+                        )
             return
         raise
 
@@ -256,10 +325,17 @@ def _verify_remote_destination_no_symlinks(
     is_win_remote = _is_windows_remote_path(remote_root) or (
         bool(root_info.path) and _is_windows_remote_path(root_info.path)
     )
+    if is_win_remote:
+        _validate_no_upload_target_collisions(
+            planned_dirs,
+            planned_files,
+            case_insensitive=True,
+            remote_display=remote_display,
+        )
 
     def _key(p: str) -> str:
         if is_win_remote:
-            return p.replace("/", "\\").casefold()
+            return unicodedata.normalize("NFC", p.replace("/", "\\")).casefold()
         return p
 
     planned_dir_map: dict[str, str] = {_key(d): d for d in planned_dirs}
@@ -536,11 +612,19 @@ def _upload_recursive(
                 if dir_fd is not None:
                     os.close(dir_fd)
 
+        planned_file_paths = [dst for _, dst in files_to_upload]
+        _validate_no_upload_target_collisions(
+            dirs_to_create,
+            planned_file_paths,
+            case_insensitive=_is_windows_remote_path(remote_root),
+            remote_display=remote_path,
+        )
         _verify_remote_destination_no_symlinks(
             sandbox,
             remote_root,
-            set(dirs_to_create),
-            {dst for _, dst in files_to_upload},
+            dirs_to_create,
+            planned_file_paths,
+            remote_display=remote_path,
         )
 
         if dirs_to_create:
@@ -651,8 +735,179 @@ def _resolve_confined_destination(
     return cur
 
 
+def _probe_directory_name_alias(
+    dest_dir: Path,
+    dir_fd: int | None,
+    *,
+    create_suffix: str,
+    lookup_transform: Any,
+) -> bool:
+    """Probe whether ``dest_dir`` treats ``candidate`` and ``lookup_transform(candidate)`` as the same entry."""
+    create_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    probe_name: str | None = None
+    probe_fd: int | None = None
+    try:
+        for _ in range(8):
+            candidate = f".osb-probe-{secrets.token_hex(8)}{create_suffix}"
+            try:
+                if dir_fd is not None and _SUPPORTS_DIR_FD:
+                    probe_fd = os.open(candidate, create_flags, 0o600, dir_fd=dir_fd)
+                else:
+                    probe_fd = os.open(dest_dir / candidate, create_flags, 0o600)
+                probe_name = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            return os.name == "nt"
+
+        created_st = os.fstat(probe_fd)
+        os.close(probe_fd)
+        probe_fd = None
+
+        alt_name = lookup_transform(probe_name)
+        if alt_name == probe_name:
+            return False
+        try:
+            if dir_fd is not None and _SUPPORTS_DIR_FD:
+                alt_st = os.stat(alt_name, dir_fd=dir_fd, follow_symlinks=False)
+            else:
+                alt_st = os.lstat(dest_dir / alt_name)
+        except FileNotFoundError:
+            return False
+
+        return os.path.samestat(created_st, alt_st)
+    except OSError:
+        return os.name == "nt"
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except OSError:
+                pass
+        if probe_name is not None:
+            try:
+                if dir_fd is not None and _SUPPORTS_DIR_FD:
+                    os.unlink(probe_name, dir_fd=dir_fd)
+                else:
+                    os.unlink(dest_dir / probe_name)
+            except OSError:
+                pass
+
+
+def _is_directory_case_insensitive(dest_dir: Path, dir_fd: int | None) -> bool:
+    """Return True if ``dest_dir`` resolves ASCII case-variant filenames to the same inode."""
+    return _probe_directory_name_alias(
+        dest_dir,
+        dir_fd,
+        create_suffix="a",
+        lookup_transform=lambda s: s.upper(),
+    )
+
+
+def _is_directory_norm_insensitive(dest_dir: Path, dir_fd: int | None) -> bool:
+    """Return True if ``dest_dir`` resolves NFC and NFD filenames to the same inode."""
+    return _probe_directory_name_alias(
+        dest_dir,
+        dir_fd,
+        create_suffix="\u00e9",
+        lookup_transform=lambda s: unicodedata.normalize("NFD", s),
+    )
+
+
+def _validate_no_download_sibling_collisions(
+    entries_with_names: list[tuple[Any, str]],
+    *,
+    root_dir_fd: int | None,
+    dest_root: Path,
+    rel_parts: tuple[str, ...],
+    local_root_display: str,
+) -> None:
+    """Reject colliding sibling download destinations before creating or overwriting local entries."""
+    materialized = [
+        (entry, name)
+        for entry, name in entries_with_names
+        if entry.entry_type in ("directory", "file", None)
+    ]
+    if len(materialized) < 2:
+        return
+
+    seen_exact: dict[str, str] = {}
+    folded_groups: dict[str, list[tuple[Any, str]]] = {}
+    for entry, name in materialized:
+        prev_exact = seen_exact.get(name)
+        if prev_exact is not None:
+            raise click.ClickException(
+                f"Duplicate remote entry '{entry.path}' collides with '{prev_exact}' under '{local_root_display}'."
+            )
+        seen_exact[name] = entry.path
+        folded_key = unicodedata.normalize("NFC", name).casefold()
+        folded_groups.setdefault(folded_key, []).append((entry, name))
+
+    candidate_groups = [grp for grp in folded_groups.values() if len(grp) > 1]
+    if not candidate_groups:
+        return
+
+    local_dir_fd: int | None = None
+    local_dir_path = dest_root
+    try:
+        if root_dir_fd is not None and _SUPPORTS_DIR_FD:
+            local_dir_fd = (
+                os.dup(root_dir_fd)
+                if not rel_parts
+                else _open_rel_dir_fd(root_dir_fd, rel_parts, local_root_display)
+            )
+        elif rel_parts:
+            local_dir_path = _resolve_confined_destination(
+                dest_root, rel_parts, local_root_display
+            )
+
+        case_insensitive: bool | None = None
+        norm_insensitive: bool | None = None
+
+        for grp in candidate_groups:
+            first_entry, first_name = grp[0]
+            first_nfc = unicodedata.normalize("NFC", first_name)
+            for other_entry, other_name in grp[1:]:
+                other_nfc = unicodedata.normalize("NFC", other_name)
+                if first_nfc == other_nfc and first_name != other_name:
+                    if norm_insensitive is None:
+                        norm_insensitive = _is_directory_norm_insensitive(
+                            local_dir_path, local_dir_fd
+                        )
+                    if norm_insensitive:
+                        raise click.ClickException(
+                            f"Colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                            f"map to the same Unicode-normalized local destination under '{local_root_display}'."
+                        )
+                if first_nfc != other_nfc and first_nfc.casefold() == other_nfc.casefold():
+                    if case_insensitive is None:
+                        case_insensitive = _is_directory_case_insensitive(
+                            local_dir_path, local_dir_fd
+                        )
+                    if case_insensitive:
+                        raise click.ClickException(
+                            f"Case-colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                            f"map to the same local destination under '{local_root_display}'."
+                        )
+    finally:
+        if local_dir_fd is not None:
+            os.close(local_dir_fd)
+
+
 def _ensure_confined_subdir_fd(
-    root_dir_fd: int, rel_parts: tuple[str, ...], local_root_display: str
+    root_dir_fd: int,
+    rel_parts: tuple[str, ...],
+    local_root_display: str,
+    *,
+    remote_entry_path: str,
+    written_dir_inodes: dict[tuple[int, int], str],
+    written_file_inodes: dict[tuple[int, int], str],
 ) -> None:
     """Create leaf directory ``rel_parts`` inside ``root_dir_fd`` without symlink races."""
     parent_fd = _open_rel_dir_fd(root_dir_fd, rel_parts[:-1], local_root_display)
@@ -668,10 +923,23 @@ def _ensure_confined_subdir_fd(
             raise click.ClickException(
                 f"Refusing to traverse or overwrite symbolic link '{'/'.join(rel_parts)}' inside '{local_root_display}'."
             )
+        inode_id = (st.st_dev, st.st_ino)
+        if inode_id in written_file_inodes:
+            raise click.ClickException(
+                f"Case-colliding remote paths '{written_file_inodes[inode_id]}' and '{remote_entry_path}' "
+                f"map to the same local destination inside '{local_root_display}'."
+            )
         if not stat.S_ISDIR(st.st_mode):
             raise click.ClickException(
                 f"Cannot create directory '{'/'.join(rel_parts)}' inside '{local_root_display}': path exists and is not a directory."
             )
+        prev_dir = written_dir_inodes.get(inode_id)
+        if prev_dir is not None and prev_dir != remote_entry_path:
+            raise click.ClickException(
+                f"Case-colliding remote directories '{prev_dir}' and '{remote_entry_path}' "
+                f"map to the same local directory inside '{local_root_display}'."
+            )
+        written_dir_inodes[inode_id] = remote_entry_path
     except OSError as exc:
         raise click.ClickException(
             f"Cannot create directory '{'/'.join(rel_parts)}' inside '{local_root_display}': {exc}"
@@ -686,6 +954,9 @@ def _stage_and_replace_file_fd(
     root_dir_fd: int,
     rel_parts: tuple[str, ...],
     local_root_display: str,
+    *,
+    written_dir_inodes: dict[tuple[int, int], str],
+    written_file_inodes: dict[tuple[int, int], str],
 ) -> None:
     """Stage and atomically replace a regular file using a pinned ``dir_fd``."""
     parent_fd = _open_rel_dir_fd(root_dir_fd, rel_parts[:-1], local_root_display)
@@ -699,6 +970,15 @@ def _stage_and_replace_file_fd(
             file_st = None
 
         if file_st is not None:
+            existing_inode = (file_st.st_dev, file_st.st_ino)
+            prev_remote = written_file_inodes.get(existing_inode) or written_dir_inodes.get(
+                existing_inode
+            )
+            if prev_remote is not None and prev_remote != remote_entry_path:
+                raise click.ClickException(
+                    f"Case-colliding remote paths '{prev_remote}' and '{remote_entry_path}' "
+                    f"map to the same local destination inside '{local_root_display}'."
+                )
             if stat.S_ISLNK(file_st.st_mode):
                 raise click.ClickException(
                     f"Refusing to overwrite symbolic link '{'/'.join(rel_parts)}' inside '{local_root_display}'."
@@ -754,20 +1034,30 @@ def _stage_and_replace_file_fd(
 
         with out_file as out:
             _stream_remote_file(sandbox, remote_entry_path, out)
+            staged_st = os.fstat(out.fileno())
 
         try:
             pre_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             pre_st = None
-        if pre_st is not None and (
-            stat.S_ISLNK(pre_st.st_mode) or stat.S_ISDIR(pre_st.st_mode)
-        ):
-            raise click.ClickException(
-                f"Unsafe local target '{'/'.join(rel_parts)}' detected before replace."
+        if pre_st is not None:
+            pre_inode = (pre_st.st_dev, pre_st.st_ino)
+            prev_remote = written_file_inodes.get(pre_inode) or written_dir_inodes.get(
+                pre_inode
             )
+            if prev_remote is not None and prev_remote != remote_entry_path:
+                raise click.ClickException(
+                    f"Case-colliding remote paths '{prev_remote}' and '{remote_entry_path}' "
+                    f"map to the same local destination inside '{local_root_display}'."
+                )
+            if stat.S_ISLNK(pre_st.st_mode) or stat.S_ISDIR(pre_st.st_mode):
+                raise click.ClickException(
+                    f"Unsafe local target '{'/'.join(rel_parts)}' detected before replace."
+                )
 
         os.rename(stage_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         stage_name = None
+        written_file_inodes[(staged_st.st_dev, staged_st.st_ino)] = remote_entry_path
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise click.ClickException(
@@ -939,6 +1229,8 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
 
     try:
         visited_remote_dirs: set[str] = {remote_root}
+        written_dir_inodes: dict[tuple[int, int], str] = {}
+        written_file_inodes: dict[tuple[int, int], str] = {}
         stack: list[tuple[str, tuple[str, ...], list[EntryInfo] | None]] = [
             (remote_root, (), root_entries)
         ]
@@ -953,12 +1245,23 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                 )
             )
             sorted_entries = sorted(entries, key=lambda e: e.path)
+            entries_with_names = [
+                (entry, _extract_direct_child_name(curr_remote, entry.path))
+                for entry in sorted_entries
+            ]
+            _validate_no_download_sibling_collisions(
+                entries_with_names,
+                root_dir_fd=root_dir_fd,
+                dest_root=dest_root,
+                rel_parts=rel_parts,
+                local_root_display=local_path,
+            )
+
             subdirs_to_push: list[
                 tuple[str, tuple[str, ...], list[EntryInfo] | None]
             ] = []
 
-            for entry in sorted_entries:
-                child_name = _extract_direct_child_name(curr_remote, entry.path)
+            for entry, child_name in entries_with_names:
                 child_rel = (*rel_parts, child_name)
                 etype = entry.entry_type
 
@@ -969,7 +1272,14 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                         )
                     visited_remote_dirs.add(entry.path)
                     if root_dir_fd is not None and _SUPPORTS_DIR_FD:
-                        _ensure_confined_subdir_fd(root_dir_fd, child_rel, local_path)
+                        _ensure_confined_subdir_fd(
+                            root_dir_fd,
+                            child_rel,
+                            local_path,
+                            remote_entry_path=entry.path,
+                            written_dir_inodes=written_dir_inodes,
+                            written_file_inodes=written_file_inodes,
+                        )
                     else:
                         target_local = _resolve_confined_destination(
                             dest_root, child_rel, local_path
@@ -978,6 +1288,7 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                             sub_st = os.lstat(target_local)
                         except FileNotFoundError:
                             os.mkdir(target_local)
+                            sub_st = os.lstat(target_local)
                         else:
                             if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(
                                 sub_st.st_mode
@@ -985,11 +1296,28 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                                 raise click.ClickException(
                                     f"Cannot create directory '{target_local}': path exists and is not a directory."
                                 )
+                        sub_inode = (sub_st.st_dev, sub_st.st_ino)
+                        if sub_inode != (0, 0):
+                            prev_entry = written_dir_inodes.get(
+                                sub_inode
+                            ) or written_file_inodes.get(sub_inode)
+                            if prev_entry is not None and prev_entry != entry.path:
+                                raise click.ClickException(
+                                    f"Case-colliding remote paths '{prev_entry}' and '{entry.path}' "
+                                    f"map to the same local destination under '{local_path}'."
+                                )
+                            written_dir_inodes[sub_inode] = entry.path
                     subdirs_to_push.append((entry.path, child_rel, None))
                 elif etype in ("file", None):
                     if root_dir_fd is not None and _SUPPORTS_DIR_FD:
                         _stage_and_replace_file_fd(
-                            sandbox, entry.path, root_dir_fd, child_rel, local_path
+                            sandbox,
+                            entry.path,
+                            root_dir_fd,
+                            child_rel,
+                            local_path,
+                            written_dir_inodes=written_dir_inodes,
+                            written_file_inodes=written_file_inodes,
                         )
                     else:
                         target_local = _resolve_confined_destination(
@@ -1001,6 +1329,16 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                         except FileNotFoundError:
                             file_st = None
                         if file_st is not None:
+                            file_inode = (file_st.st_dev, file_st.st_ino)
+                            if file_inode != (0, 0):
+                                prev_entry = written_file_inodes.get(
+                                    file_inode
+                                ) or written_dir_inodes.get(file_inode)
+                                if prev_entry is not None and prev_entry != entry.path:
+                                    raise click.ClickException(
+                                        f"Case-colliding remote paths '{prev_entry}' and '{entry.path}' "
+                                        f"map to the same local destination under '{local_path}'."
+                                    )
                             if stat.S_ISLNK(file_st.st_mode):
                                 raise click.ClickException(
                                     f"Refusing to overwrite symbolic link '{target_local}'."
@@ -1029,6 +1367,10 @@ def _download_recursive(sandbox: Any, remote_path: str, local_path: str) -> bool
                             if existing_mode is not None:
                                 staged.chmod(existing_mode & 0o777)
                             staged.replace(target_local)
+                        final_st = os.lstat(target_local)
+                        final_inode = (final_st.st_dev, final_st.st_ino)
+                        if final_inode != (0, 0):
+                            written_file_inodes[final_inode] = entry.path
                 else:
                     click.echo(
                         f"Warning: skipping {etype} entry '{entry.path}'.", err=True

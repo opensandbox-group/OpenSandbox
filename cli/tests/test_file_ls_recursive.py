@@ -409,6 +409,92 @@ class TestRecursiveUpload:
         assert up_res.exit_code == 0, up_res.output
         assert _open_fd_count() == before
 
+    def test_upload_recursive_rejects_windows_case_colliding_destinations_before_writes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        real_file = src_dir / "real.txt"
+        real_file.write_bytes(b"hello")
+        file_stat = os.lstat(real_file)
+
+        class _FakeEntry:
+            def __init__(self, name: str, st: os.stat_result) -> None:
+                self.name = name
+                self._st = st
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                return self._st
+
+        class _FakeScandir:
+            def __init__(self, entries: list[_FakeEntry]) -> None:
+                self._entries = entries
+
+            def __enter__(self) -> list[_FakeEntry]:
+                return self._entries
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        fake_entries = [
+            _FakeEntry("A.txt", file_stat),
+            _FakeEntry("a.txt", file_stat),
+        ]
+
+        mock_sb = MagicMock()
+        mock_sb.files.get_file_info.side_effect = SandboxApiException(
+            message="not found", status_code=404
+        )
+
+        with patch.object(file_mod, "_SUPPORTS_DIR_FD", False), patch.object(
+            file_mod.os, "scandir", return_value=_FakeScandir(fake_entries)
+        ):
+            res_win = _invoke(
+                runner,
+                ["file", "upload", "-r", "sb-1", str(src_dir), "C:\\workspace\\dst"],
+                sandbox=mock_sb,
+            )
+        assert res_win.exit_code != 0
+        assert "Case-colliding remote upload destinations" in res_win.output
+        mock_sb.files.create_directories.assert_not_called()
+        mock_sb.files.write_file.assert_not_called()
+
+        # Also verify relative remote path "." when remote sandbox reports a Windows path.
+        mock_sb_rel = MagicMock()
+        mock_sb_rel.files.get_file_info.return_value = {
+            ".": _entry("C:\\Users\\Administrator", entry_type="directory", mode=755)
+        }
+        with patch.object(file_mod, "_SUPPORTS_DIR_FD", False), patch.object(
+            file_mod.os, "scandir", return_value=_FakeScandir(fake_entries)
+        ):
+            res_rel = _invoke(
+                runner,
+                ["file", "upload", "-r", "sb-1", str(src_dir), "."],
+                sandbox=mock_sb_rel,
+            )
+        assert res_rel.exit_code != 0
+        assert "Case-colliding remote upload destinations" in res_rel.output
+        mock_sb_rel.files.create_directories.assert_not_called()
+        mock_sb_rel.files.write_file.assert_not_called()
+
+        # Also test dir/x vs DIR/y collision via _validate_no_upload_target_collisions.
+        with pytest.raises(Exception, match="Case-colliding remote upload destinations"):
+            file_mod._validate_no_upload_target_collisions(
+                ["C:\\dst", "C:\\dst\\dir", "C:\\dst\\DIR"],
+                ["C:\\dst\\dir\\x.txt", "C:\\dst\\DIR\\y.txt"],
+                case_insensitive=True,
+                remote_display="C:\\dst",
+            )
+        # POSIX remote targets remain case-sensitive and allow A.txt + a.txt.
+        file_mod._validate_no_upload_target_collisions(
+            ["/workspace/dst", "/workspace/dst/dir", "/workspace/dst/DIR"],
+            ["/workspace/dst/A.txt", "/workspace/dst/a.txt"],
+            case_insensitive=False,
+            remote_display="/workspace/dst",
+        )
+
 
 class TestRecursiveDownload:
     def test_download_remote_directory_without_recursive_fails_clearly(
@@ -649,3 +735,154 @@ class TestRecursiveDownload:
         assert result.exit_code != 0
         assert "environment variable expansion" in result.output
         mock_sb.files.read_bytes_stream.assert_not_called()
+
+    def test_download_recursive_rejects_case_colliding_paths_on_case_insensitive_dest(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        mock_sb = MagicMock()
+        mock_sb.files.get_file_info.return_value = {
+            "/workspace/out": _entry("/workspace/out", entry_type="directory", mode=755)
+        }
+        mock_sb.files.list_directory.return_value = [
+            _entry("/workspace/out/A.txt", entry_type="file"),
+            _entry("/workspace/out/a.txt", entry_type="file"),
+        ]
+
+        dest = tmp_path / "case_ins_dest"
+        dest.mkdir()
+        existing = dest / "a.txt"
+        existing.write_bytes(b"keep-existing")
+
+        with patch.object(file_mod, "_is_directory_case_insensitive", return_value=True):
+            result = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest)],
+                sandbox=mock_sb,
+            )
+
+        assert result.exit_code != 0
+        assert "Case-colliding remote paths" in result.output
+        # Neither file was streamed and existing local file was untouched!
+        mock_sb.files.read_bytes_stream.assert_not_called()
+        assert existing.read_bytes() == b"keep-existing"
+
+        # Directory vs directory case collision (dir/x and DIR/y) is also rejected before mkdir.
+        mock_sb_dirs = MagicMock()
+        mock_sb_dirs.files.get_file_info.return_value = {
+            "/workspace/out": _entry("/workspace/out", entry_type="directory", mode=755)
+        }
+        mock_sb_dirs.files.list_directory.return_value = [
+            _entry("/workspace/out/dir", entry_type="directory", mode=755),
+            _entry("/workspace/out/DIR", entry_type="directory", mode=755),
+        ]
+        dest_dirs = tmp_path / "case_ins_dirs"
+        with patch.object(file_mod, "_is_directory_case_insensitive", return_value=True):
+            dir_res = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest_dirs)],
+                sandbox=mock_sb_dirs,
+            )
+        assert dir_res.exit_code != 0
+        assert "Case-colliding remote paths" in dir_res.output
+        assert list(dest_dirs.iterdir()) == []
+
+    def test_download_recursive_case_sensitive_probe_and_distinct_paths(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        probe_dir = tmp_path / "probe_check"
+        probe_dir.mkdir()
+        is_ci_fs = file_mod._is_directory_case_insensitive(probe_dir, None)
+        # Ensure probe cleaned up after itself.
+        assert list(probe_dir.iterdir()) == []
+
+        # Verify _is_directory_case_insensitive returns False when uppercased lookup raises FileNotFoundError.
+        real_stat = file_mod.os.stat
+        real_lstat = file_mod.os.lstat
+
+        def _case_sensitive_stat(path, *args, **kwargs):
+            name = os.path.basename(str(path))
+            if name.startswith(".OSB-PROBE-"):
+                raise FileNotFoundError(name)
+            return real_stat(path, *args, **kwargs)
+
+        def _case_sensitive_lstat(path, *args, **kwargs):
+            name = os.path.basename(str(path))
+            if name.startswith(".OSB-PROBE-"):
+                raise FileNotFoundError(name)
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(file_mod.os, "stat", side_effect=_case_sensitive_stat), patch.object(
+            file_mod.os, "lstat", side_effect=_case_sensitive_lstat
+        ):
+            assert file_mod._is_directory_case_insensitive(probe_dir, None) is False
+        assert list(probe_dir.iterdir()) == []
+
+        if not is_ci_fs:
+            # Genuinely case-sensitive POSIX filesystem (e.g. Linux ext4/tmpfs):
+            # A.txt and a.txt must both download cleanly without false-positive collision!
+            mock_sb = MagicMock()
+            mock_sb.files.get_file_info.return_value = {
+                "/workspace/out": _entry(
+                    "/workspace/out", entry_type="directory", mode=755
+                )
+            }
+            mock_sb.files.list_directory.return_value = [
+                _entry("/workspace/out/A.txt", entry_type="file"),
+                _entry("/workspace/out/a.txt", entry_type="file"),
+            ]
+            payloads = {
+                "/workspace/out/A.txt": [b"UPPER"],
+                "/workspace/out/a.txt": [b"lower"],
+            }
+            mock_sb.files.read_bytes_stream.side_effect = (
+                lambda p: iter(payloads[p])
+            )
+            dest = tmp_path / "cs_dest"
+            res = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest)],
+                sandbox=mock_sb,
+            )
+            assert res.exit_code == 0, res.output
+            assert (dest / "A.txt").read_bytes() == b"UPPER"
+            assert (dest / "a.txt").read_bytes() == b"lower"
+        else:
+            # Host tmp_path is case-insensitive (e.g. macOS APFS / Windows NTFS):
+            # 1) Sibling validator allows A.txt + a.txt when _is_directory_case_insensitive is False:
+            with patch.object(
+                file_mod, "_is_directory_case_insensitive", return_value=False
+            ):
+                file_mod._validate_no_download_sibling_collisions(
+                    [
+                        (_entry("/workspace/out/A.txt"), "A.txt"),
+                        (_entry("/workspace/out/a.txt"), "a.txt"),
+                    ],
+                    root_dir_fd=None,
+                    dest_root=probe_dir,
+                    rel_parts=(),
+                    local_root_display=str(probe_dir),
+                )
+            # 2) Unpatched real download onto APFS/NTFS rejects A.txt + a.txt before streaming!
+            mock_sb_real = MagicMock()
+            mock_sb_real.files.get_file_info.return_value = {
+                "/workspace/out": _entry(
+                    "/workspace/out", entry_type="directory", mode=755
+                )
+            }
+            mock_sb_real.files.list_directory.return_value = [
+                _entry("/workspace/out/A.txt", entry_type="file"),
+                _entry("/workspace/out/a.txt", entry_type="file"),
+            ]
+            dest_real = tmp_path / "real_ci_dest"
+            res_real = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest_real)],
+                sandbox=mock_sb_real,
+            )
+            assert res_real.exit_code != 0
+            assert "Case-colliding remote paths" in res_real.output
+            mock_sb_real.files.read_bytes_stream.assert_not_called()
