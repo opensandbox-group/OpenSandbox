@@ -38,7 +38,7 @@ Three properties of this state machine carry most of the design:
 
 **Pause.** Each server replica sweeps every `sweep_interval_seconds`: enumerate `Running` sandboxes, batch-read activity keys, then apply the gates in order — opt-in annotation → `Running` → idle ≥ X → not expired → `NX` lock → re-verify → probe. Surviving candidates get `PauseSandbox` (idempotent CAS). There is no leader election: the lock admits one replica per idle episode and idempotency absorbs lost races, so a crashed replica leaves no stuck state. The worst case of the whole subsystem is a missed pause.
 
-**Wake.** A request whose route resolution reports `FailedPrecondition` (or that surfaces a stale-route error) reads the sandbox state and policy; `Paused`/`Pausing`/`Resuming` start or join a resume flight. The flight — one per sandbox per replica — issues `ResumeSandbox` fenced on `expected_checkpoint_id`, parks its requests, and polls `GetSandbox` with backoff until Ready or budget Y. Parked requests hold no upstream connection; WebSocket upgrades complete after wake. Budget exhaustion answers the [wake-timeout contract](/guides/auto-pause-wake#wake-behavior-and-sdk-retry) while the restore converges in the background — the next request is served on the fast path.
+**Wake.** A request whose route resolution reports `FailedPrecondition` (or that surfaces a stale-route error) reads the sandbox state and policy; `Paused`/`Pausing`/`Resuming` start or join a resume flight. The flight — one per sandbox per replica — issues `ResumeSandbox` fenced on `expected_checkpoint_id` and polls `GetSandbox` with backoff until Ready (capped by `--wake-max-flight-lifetime`), while each parked request waits up to its own per-request budget Y. Parked requests hold no upstream connection; WebSocket upgrades complete after wake. Budget exhaustion answers the [wake-timeout contract](/guides/auto-pause-wake#wake-behavior-and-sdk-retry) while the restore converges in the background — the next request is served on the fast path.
 
 ## Failure behavior
 
@@ -47,7 +47,7 @@ Three properties of this state machine carry most of the design:
 | Redis unreachable | Sweeps skipped — no pauses; wake unaffected (no Redis on that path) |
 | Redis data loss | Tombstone ⇒ pause delayed by ≥ X from first observation, never accelerated |
 | Replicas race to pause | Lock + idempotent CAS ⇒ exactly one pause per idle episode |
-| Resume races a re-pause | `expected_checkpoint_id` fence ⇒ `Aborted`; the flight restarts within budget |
+| Resume races a re-pause | `expected_checkpoint_id` fence ⇒ `Aborted`; the flight restarts within its lifetime |
 | Slow (cross-node) restore | Budget Y bounds the client; `503` + `Retry-After` while the restore continues |
 | Burst to many paused sandboxes | Lot + permits bound; overflow shed before any `ResumeSandbox` |
 

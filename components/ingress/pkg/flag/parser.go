@@ -59,7 +59,7 @@ func InitFlags() {
 	flag.DurationVar(&ActivityMinInterval, "activity-min-interval", 5*time.Second, "Min interval between activity writes for the same sandbox (per-replica write coalescing; N replicas produce at most N writes per sandbox per interval)")
 	flag.IntVar(&ActivityTTLSeconds, "activity-ttl-seconds", 1800, "TTL for activity keys; must match the server's activity_ttl_seconds and stay >= the largest accepted idle threshold")
 	flag.BoolVar(&WakeEnabled, "wake-enabled", false, "Enable wake-on-access: park requests routed to paused fast sandboxes while they resume")
-	flag.DurationVar(&WakeParkBudget, "wake-park-budget", wake.DefaultParkBudget, "Shared wait budget per wake flight; must exceed FastPath wait timeout plus one GetSandbox RPC")
+	flag.DurationVar(&WakeParkBudget, "wake-park-budget", wake.DefaultParkBudget, "Per-request wait budget while parked on a shared wake flight; must exceed FastPath wait timeout plus one GetSandbox RPC")
 	flag.IntVar(&WakeParkMax, "wake-park-max", wake.DefaultParkMax, "Parking lot capacity: max concurrently parked requests per replica")
 	flag.IntVar(&WakeRestoreMax, "wake-restore-max", wake.DefaultRestoreMax, "Max concurrent resume flights per replica, held until terminal outcome (must be <= --wake-park-max)")
 	flag.DurationVar(&WakeMaxFlightLifetime, "wake-max-flight-lifetime", wake.DefaultFlightLifetime, "Max wake flight lifetime; expiry releases its permit but does not cancel server-side resume (must exceed --wake-park-budget)")

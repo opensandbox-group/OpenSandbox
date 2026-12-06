@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 	"github.com/stretchr/testify/require"
@@ -495,33 +496,35 @@ func TestWakeEndsImmediatelyOnPermanentRejection(t *testing.T) {
 	require.Equal(t, 1, resumeCalls) // no retry churn
 }
 
-func TestWakeJoinerSharesRemainingBudget(t *testing.T) {
-	ownerStart := time.Now()
+func TestWakeJoinerUsesIndependentParkBudgetOnSharedFlight(t *testing.T) {
 	ownerReleased := make(chan struct{})
 	lifecycle := &scriptedLifecycle{
-		probes:     []probeCall{pausedProbe("ckpt-1")},
+		probes:     []probeCall{pausedProbe("ckpt-1"), readyProbe()},
 		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
 		resumeErrs: []error{nil},
 	}
 	lifecycle.resumeHook = func() {
 		<-ownerReleased
 	}
-	waker, _ := newTestWaker(t, Config{ParkBudget: 400 * time.Millisecond, ParkMax: 8, RetryInterval: time.Millisecond}, lifecycle)
+	waker, scripted := newTestWaker(t, Config{ParkBudget: 150 * time.Millisecond, ParkMax: 8, RestoreMax: 2, RetryInterval: time.Millisecond}, lifecycle)
 
-	ownerErr := make(chan error, 1)
-	go func() {
-		ownerErr <- waker.Wake(context.Background(), wakeTarget)
-	}()
-	time.Sleep(200 * time.Millisecond) // joiner arrives mid-flight
+	// Owner starts the flight and exhausts its own 150ms ParkBudget while the
+	// background restore remains in flight.
+	require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+	require.Len(t, waker.permits, 1)
 
+	// A subsequent arrival after the owner's budget elapsed joins the same
+	// in-flight restore with its own independent 150ms ParkBudget instead of
+	// acquiring a second permit or issuing a duplicate ResumeSandbox RPC.
+	joinerStart := time.Now()
 	joinerErr := waker.Wake(context.Background(), wakeTarget)
 	require.ErrorIs(t, joinerErr, ErrBudgetExhausted)
-	// The joiner's wait is bounded by the OWNER's budget (~400ms from owner
-	// start), not its own arrival plus the full budget.
-	require.Less(t, time.Since(ownerStart), 600*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(joinerStart), 120*time.Millisecond)
+	require.Len(t, waker.permits, 1)
+	resumeCalls, _ := scripted.snapshot()
+	require.Equal(t, 1, resumeCalls)
 
 	close(ownerReleased)
-	require.ErrorIs(t, <-ownerErr, ErrBudgetExhausted)
 }
 
 func TestWakeCancelsWhenClientLeaves(t *testing.T) {
@@ -580,15 +583,14 @@ func TestAcquireFlightJoinsWhileQueuedOnPermit(t *testing.T) {
 	var joinErr error
 	go func() {
 		defer close(acquired)
-		joined, _, joinErr = waker.acquireFlight(context.Background(), wakeTarget, "ckpt-1", time.Now().Add(time.Second))
+		joined, _, joinErr = waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(time.Second))
 	}()
 	time.Sleep(20 * time.Millisecond) // the starter is now queued on the permit
 
 	// A flight for the same sandbox appears while it waits.
 	live := &flight{
-		key:      flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
-		deadline: time.Now().Add(5 * time.Second),
-		done:     make(chan struct{}),
+		key:  flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
+		done: make(chan struct{}),
 	}
 	close(live.done)
 	waker.flights.mu.Lock()
@@ -622,7 +624,7 @@ func TestFlightLifetimeCapsPollingAndFreesPermit(t *testing.T) {
 	}
 	waker, _ := newTestWaker(t, Config{ParkBudget: 10 * time.Millisecond, ParkMax: 8, MaxFlightLifetime: 50 * time.Millisecond, RetryInterval: 10 * time.Millisecond}, lifecycle)
 
-	_, _, err := waker.acquireFlight(context.Background(), wakeTarget, "ckpt-1", time.Now().Add(time.Second))
+	_, _, err := waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(time.Second))
 	require.NoError(t, err)
 	require.Equal(t, 1, len(waker.permits))
 
@@ -1147,3 +1149,210 @@ func TestWakeActivityWrittenWhenFlightObservesReady(t *testing.T) {
 type recorderFunc func(namespace, sandboxID string)
 
 func (f recorderFunc) Record(namespace, sandboxID string) { f(namespace, sandboxID) }
+
+func TestWakePollPreservesNormalInformerLagWithoutExtraResume(t *testing.T) {
+	lifecycle := &scriptedLifecycle{
+		probes: []probeCall{
+			// Pre-park detection.
+			pausedProbe("ckpt-1"),
+			// Post-ResumeSandbox informer lag still reporting Paused on same checkpoint.
+			pausedProbe("ckpt-1"),
+			pausedProbe("ckpt-1"),
+			// Controller transitions through Resuming and DataPlane publishing to Ready.
+			{probe: sandbox.SandboxProbe{
+				Phase:        sandbox.SandboxPhaseWakeable,
+				RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING,
+				CheckpointID: "ckpt-1",
+			}},
+			{probe: sandbox.SandboxProbe{
+				Phase:          sandbox.SandboxPhaseNotReady,
+				RuntimeState:   fastpathv2.RuntimeState_RUNTIME_STATE_READY,
+				DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING,
+			}},
+			readyProbe(),
+		},
+		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+		resumeErrs: []error{nil},
+	}
+	waker, scripted := newTestWaker(t, Config{ParkBudget: 2 * time.Second, ParkMax: 8, RetryInterval: time.Millisecond}, lifecycle)
+
+	require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+	resumeCalls, checkpoint := scripted.snapshot()
+	require.Equal(t, 1, resumeCalls)
+	require.Equal(t, "ckpt-1", checkpoint)
+}
+
+func TestWakePollReResumesAfterUnobservedReadyAndRePause(t *testing.T) {
+	t.Run("fresh_checkpoint_after_unobserved_ready", func(t *testing.T) {
+		releaseFirstPoll := make(chan struct{})
+		enteredFirstPoll := make(chan struct{})
+		var pollGateOnce sync.Once
+
+		lifecycle := &scriptedLifecycle{
+			probes: []probeCall{
+				// Pre-park detection.
+				pausedProbe("ckpt-1"),
+				// Sandbox briefly hit Ready and re-paused to ckpt-2 before first poll!
+				pausedProbe("ckpt-2"),
+				// Post-re-resume informer lag on ckpt-2 must not trigger a third resume.
+				pausedProbe("ckpt-2"),
+				readyProbe(),
+			},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil},
+		}
+		var probeCount atomic.Int32
+		lifecycle.probeHook = func() {
+			if probeCount.Add(1) == 2 {
+				pollGateOnce.Do(func() {
+					close(enteredFirstPoll)
+					<-releaseFirstPoll
+				})
+			}
+		}
+
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        2 * time.Second,
+			ParkMax:           8,
+			RestoreMax:        2,
+			MaxFlightLifetime: 5 * time.Minute,
+			RetryInterval:     time.Millisecond,
+		}, lifecycle)
+
+		starterErr := make(chan error, 1)
+		go func() {
+			starterErr <- waker.Wake(context.Background(), wakeTarget)
+		}()
+		<-enteredFirstPoll
+
+		// A fast-joining caller arrives while the flight is active.
+		joinerErr := make(chan error, 1)
+		go func() {
+			joinerErr <- waker.Wake(context.Background(), wakeTarget)
+		}()
+		require.Eventually(t, func() bool { return len(waker.lot.slots) == 2 }, time.Second, time.Millisecond)
+
+		close(releaseFirstPoll)
+		require.NoError(t, <-starterErr)
+		require.NoError(t, <-joinerErr)
+
+		resumeCalls, lastCkpt := scripted.snapshot()
+		require.Equal(t, 2, resumeCalls)
+		require.Equal(t, "ckpt-2", lastCkpt)
+		scripted.mu.Lock()
+		require.Len(t, scripted.resumeIDs, 2)
+		require.NotEqual(t, scripted.resumeIDs[0], scripted.resumeIDs[1])
+		scripted.mu.Unlock()
+	})
+
+	t.Run("re_enters_pausing_after_resuming_progress", func(t *testing.T) {
+		lifecycle := &scriptedLifecycle{
+			probes: []probeCall{
+				pausedProbe("ckpt-1"),
+				// Flight observes Resuming...
+				{probe: sandbox.SandboxProbe{
+					Phase:        sandbox.SandboxPhaseWakeable,
+					RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING,
+					CheckpointID: "ckpt-1",
+				}},
+				// ...then unobserved Ready -> Pausing (CR still carries old ckpt-1).
+				{probe: sandbox.SandboxProbe{
+					Phase:        sandbox.SandboxPhaseWakeable,
+					RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
+					CheckpointID: "ckpt-1",
+				}},
+				// Informer lag still showing Pausing right after cancel-resume must not loop.
+				{probe: sandbox.SandboxProbe{
+					Phase:        sandbox.SandboxPhaseWakeable,
+					RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
+					CheckpointID: "ckpt-1",
+				}},
+				readyProbe(),
+			},
+			resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeAccepted},
+			resumeErrs: []error{nil, nil},
+		}
+		waker, scripted := newTestWaker(t, Config{
+			ParkBudget:        2 * time.Second,
+			ParkMax:           8,
+			MaxFlightLifetime: 5 * time.Minute,
+			RetryInterval:     time.Millisecond,
+		}, lifecycle)
+
+		require.NoError(t, waker.Wake(context.Background(), wakeTarget))
+		resumeCalls, lastCkpt := scripted.snapshot()
+		require.Equal(t, 2, resumeCalls)
+		require.Equal(t, "", lastCkpt)
+	})
+}
+
+type scriptedPolicySource struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, call int32) bool
+}
+
+func (p *scriptedPolicySource) WakeAllowed(ctx context.Context, _, _ string) bool {
+	return p.fn(ctx, p.calls.Add(1))
+}
+
+func TestWakeSuccessorPolicyCheckBoundedByParkDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		ignoreCancel bool
+	}{
+		{name: "non_canceling_policy_source_ignoring_ctx", ignoreCancel: true},
+		{name: "canceling_policy_source_returning_false_on_deadline", ignoreCancel: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			releaseSlowPolicy := make(chan struct{})
+			t.Cleanup(func() { close(releaseSlowPolicy) })
+
+			policy := &scriptedPolicySource{
+				fn: func(ctx context.Context, call int32) bool {
+					if call == 1 {
+						return true
+					}
+					if tc.ignoreCancel {
+						// Mirrors CRPolicySource.fetch using context.WithoutCancel with a 2s timeout.
+						<-releaseSlowPolicy
+						return true
+					}
+					// Mirrors CRPolicySource.decide joiner returning false when parkCtx expires.
+					<-ctx.Done()
+					return false
+				},
+			}
+
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe("ckpt-1")},
+				resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+				resumeErrs: []error{nil},
+			}
+			waker, _ := newTestWakerWithPolicy(t, Config{
+				ParkBudget:        120 * time.Millisecond,
+				ParkMax:           8,
+				RestoreMax:        2,
+				MaxFlightLifetime: 180 * time.Millisecond,
+				RetryInterval:     10 * time.Millisecond,
+			}, lifecycle, policy)
+
+			// Starter launches Flight 1 (lifetime 180ms). Wait 100ms while Flight 1 is active,
+			// then send a late joiner whose 120ms ParkBudget outlives Flight 1 by ~40ms.
+			starterDone := make(chan error, 1)
+			go func() {
+				starterDone <- waker.Wake(context.Background(), wakeTarget)
+			}()
+			require.Eventually(t, func() bool { return len(waker.permits) == 1 }, time.Second, time.Millisecond)
+
+			time.Sleep(100 * time.Millisecond)
+			joinerStart := time.Now()
+			joinerErr := waker.Wake(context.Background(), wakeTarget)
+			joinerElapsed := time.Since(joinerStart)
+
+			require.ErrorIs(t, <-starterDone, ErrBudgetExhausted)
+			require.ErrorIs(t, joinerErr, ErrBudgetExhausted, "park deadline during successor policy read must return ErrBudgetExhausted, not policy-denied ErrSandboxNotReady")
+			require.Less(t, joinerElapsed, 350*time.Millisecond, "Wake must return promptly at ParkBudget instead of blocking on a detached PolicySource read")
+			require.GreaterOrEqual(t, policy.calls.Load(), int32(2), "expected successor path to invoke PolicySource")
+		})
+	}
+}
