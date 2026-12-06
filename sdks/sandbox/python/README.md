@@ -732,4 +732,22 @@ await sandbox.credential_vault.create(
 )
 ```
 
+#### Request-body digest signing (1.3.1)
+
+A typeless exchange binding can opt in to request-body signing: set `"bodyDigest": "sha256"` next to the credential reference (only the typeless form accepts it — a typed auth with `bodyDigest` is rejected client-side).
+
+```python
+await sandbox.credential_vault.create(
+    bindings=[
+        CredentialBinding(
+            name="internal-api",
+            match={"hosts": ["*.internal.example.com"]},
+            auth={"credential": "spi-signer", "bodyDigest": "sha256"},
+        )
+    ],
+)
+```
+
+The resolver then receives `request.bodySha256` — the lowercase hexadecimal SHA-256 of the exact buffered body bytes (including the digest of an empty body). Only the digest reaches the resolver, never the body. Bodies over 1 MiB (or beyond the proxy buffering threshold), chunked or streamed bodies without `Content-Length` (HTTP/1 non-empty and all HTTP/2 digest requests need it), request trailers, and static bindings with body substitutions are denied before forwarding. Hashing counts against the resolver deadline after buffering, and digest bindings require an upgraded egress image.
+
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.
