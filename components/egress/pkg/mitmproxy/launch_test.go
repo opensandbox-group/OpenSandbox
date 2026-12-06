@@ -412,9 +412,9 @@ func TestPolicyVerdictMessageRecognizesAddonLines(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)", msg)
 
-	msg, ok = policyVerdictMessage("mesh-compat policy verdict: refresh from http://127.0.0.1:18080/policy?effective=1 failed; keeping last-known policy")
+	msg, ok = policyVerdictMessage("mesh-compat policy verdict: verdict request to the policy API failed; refusing dials (fail closed): connection refused")
 	require.True(t, ok)
-	require.Contains(t, msg, "keeping last-known policy")
+	require.Contains(t, msg, "fail closed")
 
 	_, ok = policyVerdictMessage("[12:34:56.789] 10.0.0.2:50322: GET https://example.com/")
 	require.False(t, ok)

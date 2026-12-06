@@ -147,7 +147,18 @@ func startPolicyServer(
 		}
 	}
 
+	// The mesh-compat MITM addon asks the engine for a per-dial verdict; bind
+	// its domain allows to the nft manager's DNS-lease bookkeeping when the
+	// enforcement mode has one (dns+nft). Without it the endpoint fails such
+	// verdicts closed instead of trusting a spoofable SNI/Host.
+	if leases, ok := nft.(interface {
+		DomainLeaseActive(domain string, addr netip.Addr) bool
+	}); ok {
+		handler.domainLeaseActive = leases.DomainLeaseActive
+	}
+
 	mux.HandleFunc("/policy", handler.handlePolicy)
+	mux.HandleFunc("/policy/verdict", handler.handlePolicyVerdict)
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
@@ -232,6 +243,12 @@ type policyServer struct {
 	alwaysLoader     alwaysRulesLoader
 	stopAlwaysReload chan struct{}
 
+	// domainLeaseActive reports whether an address currently holds a
+	// DNS-learned lease for a domain (nftables.Manager.DomainLeaseActive under
+	// dns+nft). GET /policy/verdict binds domain-rule allows through it; nil
+	// (dns-only enforcement) makes such verdicts fail closed.
+	domainLeaseActive func(domain string, addr netip.Addr) bool
+
 	lastAlwaysFP              uint64
 	lastAlwaysFPSet           bool
 	credentialVault           *credentialvault.Store
@@ -250,47 +267,12 @@ type policyServer struct {
 }
 
 type policyStatusResponse struct {
-	Status             string                  `json:"status,omitempty"`
-	Mode               string                  `json:"mode,omitempty"`
-	EnforcementMode    string                  `json:"enforcementMode,omitempty"`
-	Reason             string                  `json:"reason,omitempty"`
-	Policy             any                     `json:"policy,omitempty"`
-	Overlays           *policyOverlaysResponse `json:"overlays,omitempty"`
-	DroppedEstablished *int                    `json:"droppedEstablished,omitempty"`
-}
-
-// policyOverlaysResponse is the authenticated effective-policy view served by
-// GET /policy?effective=1: the operator overlay sets that MergeAlwaysOverlay
-// layers ahead of the user policy. The port floor (reachable.ports.cap) rides
-// inside the always-deny slice as PortRanges, which never serialize on
-// EgressRule, so it is exposed here as explicit lo/hi deny intervals.
-type policyOverlaysResponse struct {
-	AlwaysDeny    []policy.EgressRule `json:"alwaysDeny,omitempty"`
-	AlwaysAllow   []policy.EgressRule `json:"alwaysAllow,omitempty"`
-	PortFloorDeny []policyPortRange   `json:"portFloorDeny,omitempty"`
-}
-
-type policyPortRange struct {
-	Lo int `json:"lo"`
-	Hi int `json:"hi"`
-}
-
-// overlaysResponse snapshots the current always overlay (same source as
-// effectivePolicy: the alwaysLoader kept in sync by setAlwaysRules) into the
-// wire form consumed by the mesh-compat MITM policy verdict addon.
-func (s *policyServer) overlaysResponse() *policyOverlaysResponse {
-	alwaysDeny, alwaysAllow := s.currentAlwaysRules()
-	out := &policyOverlaysResponse{AlwaysAllow: alwaysAllow}
-	for _, rule := range alwaysDeny {
-		if len(rule.PortRanges) == 0 {
-			out.AlwaysDeny = append(out.AlwaysDeny, rule)
-			continue
-		}
-		for _, r := range rule.PortRanges {
-			out.PortFloorDeny = append(out.PortFloorDeny, policyPortRange{Lo: r.Lo, Hi: r.Hi})
-		}
-	}
-	return out
+	Status             string `json:"status,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+	EnforcementMode    string `json:"enforcementMode,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	Policy             any    `json:"policy,omitempty"`
+	DroppedEstablished *int   `json:"droppedEstablished,omitempty"`
 }
 
 func (s *policyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -320,11 +302,21 @@ func dropEstablishedRequested(r *http.Request) bool {
 
 // dropEstablishedUnsupportedReason returns a non-empty message when the
 // current process cannot honor dropEstablished (chained upstream proxy + MITM
-// tunnels hide the policy destination from nft OUTPUT matching).
+// tunnels hide the policy destination from nft OUTPUT matching, and the mesh
+// compat accepts pass rewritten flows before the teardown drops).
 func (s *policyServer) dropEstablishedUnsupportedReason() string {
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" &&
 		constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return "dropEstablished is not supported when OPENSANDBOX_EGRESS_UPSTREAM_PROXY is set with transparent MITM"
+	}
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		// The mesh's outbound REDIRECT rewrites every captured flow to
+		// 127.0.0.1:<mesh outbound port> and the filter chain's unconditional
+		// mesh accepts sit ahead of the established-drop rules, so a teardown
+		// rule keyed on the original destination never matches a mesh-rewritten
+		// leg. Answering 200 with droppedEstablished would claim a teardown
+		// that cannot happen; refuse instead.
+		return "dropEstablished is not supported with OPENSANDBOX_EGRESS_MESH_COMPAT: the mesh outbound redirect rewrites established flows before the teardown drops can match their destinations"
 	}
 	return ""
 }
@@ -753,23 +745,15 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	return credentialvault.ResolveAccess{SandboxID: sandboxID, Store: s.credentialVault, ExpectedRevision: expected}, nil
 }
 
-func (s *policyServer) handleGet(w http.ResponseWriter, r *http.Request) {
+func (s *policyServer) handleGet(w http.ResponseWriter, _ *http.Request) {
 	current := s.proxy.CurrentPolicy()
 	mode := modeFromPolicy(current)
-	resp := policyStatusResponse{
+	writeJSON(w, http.StatusOK, policyStatusResponse{
 		Status:          "ok",
 		Mode:            mode,
 		EnforcementMode: s.enforcementMode,
 		Policy:          current,
-	}
-	// ?effective=1 adds the operator overlay sets so a policy consumer that
-	// enforces away from the nft chain (the mesh-compat MITM verdict addon)
-	// can apply deny.always / allow.always / the reachable-ports floor with
-	// the same precedence the Go side gives them in MergeAlwaysOverlay.
-	if r != nil && r.URL != nil && constants.IsTruthy(r.URL.Query().Get("effective")) {
-		resp.Overlays = s.overlaysResponse()
-	}
-	writeJSON(w, http.StatusOK, resp)
+	})
 }
 
 func (s *policyServer) handlePost(w http.ResponseWriter, r *http.Request) {

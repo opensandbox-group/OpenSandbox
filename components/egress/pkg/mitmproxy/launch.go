@@ -100,8 +100,8 @@ const dohBlockScriptPath = "/var/egress/mitmscripts/doh_block.py"
 // deny/default-deny rules — so a workload dial to a policy-denied destination
 // on an intercepted port would otherwise complete through the MITM leg. The
 // mitm upstream dial still knows the original destination, so the addon
-// enforces the sandbox egress policy there (seeded from
-// OPENSANDBOX_EGRESS_RULES, refreshed via GET /policy).
+// enforces the sandbox egress policy there by asking the Go policy engine for
+// a per-dial verdict (GET /policy/verdict, fail closed when unavailable).
 const policyVerdictScriptPath = "/var/egress/mitmscripts/policy_verdict.py"
 
 // Config carries only per-launch dynamic values, applied via `--set`. Static

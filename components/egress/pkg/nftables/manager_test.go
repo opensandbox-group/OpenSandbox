@@ -1105,3 +1105,28 @@ func TestRemoveDeleteTableLineDropsOnlyThatTablesDelete(t *testing.T) {
 
 	require.Equal(t, "delete table inet other-longer\ndelete table inet keep\nadd table inet other", RemoveDeleteTableLine(script, "other"))
 }
+
+func TestDomainLeaseActive_BindsToGrantedLeasesOnly(t *testing.T) {
+	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, m.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	m.tracker.now = func() time.Time { return now }
+
+	granted := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}
+	require.NoError(t, m.AddResolvedDomain(ctx, "API.example.com.", []ResolvedIP{granted}))
+
+	require.True(t, m.DomainLeaseActive("api.example.com", granted.Addr))
+	require.True(t, m.DomainLeaseActive("API.example.com.", granted.Addr), "domain lookup is case/root-dot insensitive")
+	require.True(t, m.DomainLeaseActive("api.example.com", netip.MustParseAddr("::ffff:192.0.2.1")), "mapped addresses are unmapped")
+	require.False(t, m.DomainLeaseActive("api.example.com", netip.MustParseAddr("192.0.2.9")), "an address the DNS proxy never answered holds no lease")
+	require.False(t, m.DomainLeaseActive("other.example.com", granted.Addr), "the lease belongs to the resolved name")
+	require.False(t, m.DomainLeaseActive("", granted.Addr))
+	require.False(t, m.DomainLeaseActive("api.example.com", netip.Addr{}))
+
+	// An expired lease (no TCP-activity grace) no longer binds.
+	now = now.Add(ClampTTL(granted.TTL) + time.Second)
+	require.False(t, m.DomainLeaseActive("api.example.com", granted.Addr))
+}
