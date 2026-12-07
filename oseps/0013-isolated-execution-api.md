@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
 creation-date: 2026-06-06
 last-updated: 2026-12-07
-status: implementing
+status: implemented
 ---
 
 # OSEP-0013: Isolated Execution API
@@ -18,7 +18,7 @@ status: implementing
 - [Proposal](#proposal)
   - [API Overview](#api-overview)
   - [Isolation Model](#isolation-model)
-  - [Workspace Modes and Artifact Recovery](#workspace-modes-and-artifact-recovery)
+  - [Workspace Modes](#workspace-modes)
   - [Filesystem Proxy](#filesystem-proxy)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
@@ -32,7 +32,7 @@ status: implementing
   - [7. bwrap argv Fixed Segment Order](#7-bwrap-argv-fixed-segment-order)
   - [8. Startup Probing](#8-startup-probing)
   - [9. Upper Directory Management](#9-upper-directory-management)
-  - [10. Commit Implementation](#10-commit-implementation)
+  - [10. Diff and Commit (Not Planned)](#10-diff-and-commit-not-planned)
   - [11. Filesystem Proxy Implementation](#11-filesystem-proxy-implementation)
   - [12. Concurrency Model](#12-concurrency-model)
   - [13. Session Idle GC](#13-session-idle-gc)
@@ -135,7 +135,7 @@ Filesystem inheritance follows a "read-only root + selective overlay" strategy:
 
 Two profiles (`strict` and `balanced`) provide preset defaults. All fields can be overridden per-session.
 
-### Workspace Modes and Artifact Recovery
+### Workspace Modes
 
 | Mode | Implementation | Write-through | Rollback | Use Case |
 |------|---------------|---------------|----------|----------|
@@ -393,7 +393,7 @@ Results are reflected in `/v1/isolated/capabilities`.
 - GC: background goroutine scans expired directories every 60s. Startup scan cleans orphaned directories.
 - Abnormal exits (non-zero, SIGKILL, timeout) are treated identically to success — upper is retained while the session lives or until `retain_seconds` expires.
 
-### 10. Commit Implementation
+### 10. Diff and Commit (Not Planned)
 
 *Not planned (removed in [#3431](https://github.com/opensandbox-group/OpenSandbox/issues/3431)).* Server-side diff export (`GET .../diff`) and overlay write-back (`POST .../commit`) were originally deferred to Phase 2 and later closed as not planned. Their stub endpoints, `diff_supported` / `commit_supported` capability fields, and `diff_max_bytes` configuration key have been removed from the contract and implementation. Callers that need persistent writes use `rw` mode or bind mounts, or read modified files through the session filesystem proxy (§11).
 
