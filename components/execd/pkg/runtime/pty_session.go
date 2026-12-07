@@ -821,7 +821,7 @@ func (s *ptySession) close() {
 		if isPTY {
 			s.hangUp(pid)
 		}
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		killResidualPTYJobs(pid, isPTY)
 	}
 	if ptmx != nil {
 		_ = ptmx.Close()
