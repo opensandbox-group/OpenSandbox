@@ -1183,6 +1183,199 @@ func TestTaskManager_CanceledStartupStoreDeleteFailurePersistsPostStopCompletedA
 	require.Error(t, err, "reconcile after recovery should finalize deletion from store")
 }
 
+type beforeDeleteStore struct {
+	store.TaskStore
+	onBeforeDelete func(name string)
+}
+
+func (s *beforeDeleteStore) Delete(ctx context.Context, name string) error {
+	if s.onBeforeDelete != nil {
+		s.onBeforeDelete(name)
+	}
+	return s.TaskStore.Delete(ctx, name)
+}
+
+func TestTaskManager_CanceledStartupPersistsTerminalBeforeStoreDelete(t *testing.T) {
+	for _, withPostStop := range []bool{false, true} {
+		nameSuffix := "no-poststop"
+		if withPostStop {
+			nameSuffix = "with-poststop"
+		}
+		t.Run(nameSuffix, func(t *testing.T) {
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			baseStore, err := store.NewFileStore(dataDir)
+			require.NoError(t, err)
+
+			var snapshotJSON []byte
+			wrappedStore := &beforeDeleteStore{
+				TaskStore: baseStore,
+				onBeforeDelete: func(name string) {
+					raw, readErr := os.ReadFile(filepath.Join(dataDir, name, "task.json"))
+					require.NoError(t, readErr)
+					snapshotJSON = append([]byte(nil), raw...)
+				},
+			}
+
+			exec := newBarrierScriptedExecutor()
+			preStartEntered := make(chan struct{})
+			var postStopRuns atomic.Int32
+			exec.onPreStart = func(hookCtx context.Context, _ *types.Task) error {
+				close(preStartEntered)
+				<-hookCtx.Done()
+				return hookCtx.Err()
+			}
+			exec.onStop = func(_ context.Context, _ *types.Task) error {
+				postStopRuns.Add(1)
+				return nil
+			}
+
+			mgrIface, err := NewTaskManager(&config.Config{
+				DataDir:           dataDir,
+				EnableSidecarMode: false,
+				ReconcileInterval: time.Hour,
+			}, wrappedStore, exec)
+			require.NoError(t, err)
+			mgr := mgrIface.(*taskManager)
+
+			taskName := "pre-delete-crash-" + nameSuffix
+			var lifecycle *api.ProcessLifecycle
+			if withPostStop {
+				lifecycle = &api.ProcessLifecycle{
+					PostStop: &api.LifecycleHandler{
+						Exec: &api.ExecAction{Command: []string{"true"}},
+					},
+				}
+			}
+
+			createErrCh := make(chan error, 1)
+			go func() {
+				_, createErr := mgr.Create(ctx, &types.Task{
+					Name: taskName,
+					Process: &api.Process{
+						Command:   []string{"echo", "never"},
+						Lifecycle: lifecycle,
+					},
+				})
+				createErrCh <- createErr
+			}()
+
+			<-preStartEntered
+			require.NoError(t, mgr.Delete(ctx, taskName))
+			require.Error(t, <-createErrCh)
+			require.NotEmpty(t, snapshotJSON, "expected store.Delete to be invoked after persisting terminal status")
+
+			// Simulate a crash immediately BEFORE store.Delete removed task.json,
+			// using an executor whose Inspect returns Pending (no PID/exit file).
+			recoveredDir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(recoveredDir, taskName), 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(recoveredDir, taskName, "task.json"), snapshotJSON, 0644))
+
+			recStore, err := store.NewFileStore(recoveredDir)
+			require.NoError(t, err)
+			onDiskBeforeDelete, err := recStore.Get(ctx, taskName)
+			require.NoError(t, err)
+			require.NotNil(t, onDiskBeforeDelete.DeletionTimestamp)
+			assert.Equal(t, types.TaskStateFailed, onDiskBeforeDelete.Status.State,
+				"terminal state must be persisted before store.Delete runs")
+			if withPostStop {
+				assert.True(t, statusHasPostStopFinished(onDiskBeforeDelete.Status),
+					"PostStopHookCompleted must be persisted before store.Delete runs")
+			}
+
+			var recStops atomic.Int32
+			recExec := newBarrierScriptedExecutor()
+			recExec.onStop = func(_ context.Context, _ *types.Task) error {
+				recStops.Add(1)
+				return nil
+			}
+			recMgrIface, err := NewTaskManager(&config.Config{
+				DataDir:           recoveredDir,
+				EnableSidecarMode: false,
+				ReconcileInterval: time.Hour,
+			}, recStore, recExec)
+			require.NoError(t, err)
+			recMgr := recMgrIface.(*taskManager)
+
+			require.NoError(t, recMgr.recoverTasks(ctx))
+			recMgr.reconcileTasks(ctx)
+
+			assert.Zero(t, recStops.Load(), "recovered task must finalize without repeating Stop/postStop")
+			_, err = recMgr.Get(ctx, taskName)
+			require.Error(t, err, "recovered task must be removed from manager on first reconcile")
+			_, err = recStore.Get(ctx, taskName)
+			require.Error(t, err, "recovered task must be removed from store on first reconcile")
+		})
+	}
+}
+
+func TestTaskManager_CrashDuringPreStartAfterDeleteFinalizesOnRecovery(t *testing.T) {
+	for _, withPostStop := range []bool{false, true} {
+		nameSuffix := "no-poststop"
+		if withPostStop {
+			nameSuffix = "with-poststop"
+		}
+		t.Run(nameSuffix, func(t *testing.T) {
+			ctx := context.Background()
+			recoveredDir := t.TempDir()
+			recStore, err := store.NewFileStore(recoveredDir)
+			require.NoError(t, err)
+
+			now := time.Now()
+			taskName := "crash-mid-prestart-" + nameSuffix
+			var lifecycle *api.ProcessLifecycle
+			if withPostStop {
+				lifecycle = &api.ProcessLifecycle{
+					PostStop: &api.LifecycleHandler{
+						Exec: &api.ExecAction{Command: []string{"true"}},
+					},
+				}
+			}
+
+			// Simulate on-disk state if executor crashed right after Delete persisted
+			// DeletionTimestamp while preStart was still running (Pending, no PID).
+			require.NoError(t, recStore.Create(ctx, &types.Task{
+				Name:              taskName,
+				DeletionTimestamp: &now,
+				Process: &api.Process{
+					Command:   []string{"echo", "never"},
+					Lifecycle: lifecycle,
+				},
+				Status: types.Status{State: types.TaskStatePending},
+			}))
+
+			var recStops atomic.Int32
+			recExec := newBarrierScriptedExecutor()
+			recExec.onStop = func(_ context.Context, _ *types.Task) error {
+				recStops.Add(1)
+				return nil
+			}
+			recMgrIface, err := NewTaskManager(&config.Config{
+				DataDir:           recoveredDir,
+				EnableSidecarMode: false,
+				ReconcileInterval: time.Hour,
+			}, recStore, recExec)
+			require.NoError(t, err)
+			recMgr := recMgrIface.(*taskManager)
+
+			require.NoError(t, recMgr.recoverTasks(ctx))
+			require.Eventually(t, func() bool {
+				recMgr.reconcileTasks(ctx)
+				_, getErr := recMgr.Get(ctx, taskName)
+				return getErr != nil
+			}, time.Second, 10*time.Millisecond, "deleting Pending task with no runtime PID must converge to deletion")
+
+			if withPostStop {
+				assert.Equal(t, int32(1), recStops.Load(), "postStop should run exactly once before finalizing")
+			} else {
+				assert.Zero(t, recStops.Load(), "no-postStop task with no runtime PID should finalize without calling Stop")
+			}
+			_, err = recStore.Get(ctx, taskName)
+			require.Error(t, err, "task record should be deleted from store")
+		})
+	}
+}
+
 func TestTaskManager_CreateDeleteSyncTightRace(t *testing.T) {
 	ctx := context.Background()
 	exec := newBarrierScriptedExecutor()

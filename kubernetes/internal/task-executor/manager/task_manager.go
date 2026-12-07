@@ -622,8 +622,39 @@ func (m *taskManager) cleanupCanceledStartAttempt(
 	for m.persisting[name] > 0 {
 		m.persistCond.Wait()
 	}
+	if m.starting[name] != attempt {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !isTerminalState(attempt.task.Status.State) {
+		attempt.task.Status.State = types.TaskStateFailed
+		if len(attempt.task.Status.SubStatuses) == 0 {
+			attempt.task.Status.SubStatuses = []types.SubStatus{{
+				Reason:     "StartCanceled",
+				Message:    "Task deleted during startup",
+				ExitCode:   1,
+				FinishedAt: &now,
+			}}
+		}
+	}
+	if ranStop && hasPostStopHook(workTask) && !statusHasPostStopFinished(attempt.task.Status) {
+		attempt.task.Status.SubStatuses = append(attempt.task.Status.SubStatuses, types.SubStatus{
+			Reason:     reasonPostStopHookCompleted,
+			FinishedAt: &now,
+		})
+	}
 	attempt.persisted = false
+	persistSnap := cloneTask(attempt.task)
+	m.persisting[name]++
 	m.mu.Unlock()
+
+	// Persist terminal cleanup state (plus postStop completion when applicable)
+	// before attempting the destructive delete so a crash or delete error cannot
+	// strand a deletion-marked Pending task or rerun postStop on recovery.
+	if updateErr := m.store.Update(storeCtx, persistSnap); updateErr != nil {
+		klog.ErrorS(updateErr, "failed to persist terminal status before store delete", "name", name)
+	}
 
 	storeDelErr := m.store.Delete(storeCtx, name)
 	if storeDelErr != nil {
@@ -631,6 +662,11 @@ func (m *taskManager) cleanupCanceledStartAttempt(
 	}
 
 	m.mu.Lock()
+	m.persisting[name]--
+	if m.persisting[name] <= 0 {
+		delete(m.persisting, name)
+		m.persistCond.Broadcast()
+	}
 	if m.starting[name] != attempt {
 		m.mu.Unlock()
 		return
@@ -642,29 +678,6 @@ func (m *taskManager) cleanupCanceledStartAttempt(
 		m.mu.Unlock()
 		klog.InfoS("task deleted after canceled startup", "name", name)
 		return
-	}
-
-	now := time.Now()
-	attempt.task.Status.State = types.TaskStateFailed
-	if ranStop && hasPostStopHook(workTask) && !statusHasPostStopFinished(attempt.task.Status) {
-		attempt.task.Status.SubStatuses = append(attempt.task.Status.SubStatuses, types.SubStatus{
-			Reason:     reasonPostStopHookCompleted,
-			FinishedAt: &now,
-		})
-	}
-	persistSnap := cloneTask(attempt.task)
-	m.persisting[name]++
-	m.mu.Unlock()
-
-	if updateErr := m.store.Update(storeCtx, persistSnap); updateErr != nil {
-		klog.ErrorS(updateErr, "failed to persist terminal status after store delete failure", "name", name)
-	}
-
-	m.mu.Lock()
-	m.persisting[name]--
-	if m.persisting[name] <= 0 {
-		delete(m.persisting, name)
-		m.persistCond.Broadcast()
 	}
 	m.mu.Unlock()
 }
@@ -733,6 +746,26 @@ func (m *taskManager) recoverTasks(ctx context.Context) error {
 		status = &mergedStatus
 		if shouldPreservePersistedStatus(task.Status, *status) {
 			status = &task.Status
+		} else if task.DeletionTimestamp != nil && status.State == types.TaskStatePending {
+			// A deleting task whose runtime reports Pending on recovery never
+			// spawned a process before the restart; normalize it to Failed so
+			// reconcile runs postStop at most once and finalizes deletion.
+			now := time.Now()
+			normalized := types.Status{
+				State: types.TaskStateFailed,
+				SubStatuses: []types.SubStatus{{
+					Reason:     "StartCanceled",
+					Message:    "Task startup did not complete before executor restart",
+					ExitCode:   1,
+					FinishedAt: &now,
+				}},
+			}
+			normalized = mergePostStopFinishedStatus(task.Status, normalized)
+			status = &normalized
+			task.Status = *status
+			if err := m.store.Update(ctx, cloneTask(task)); err != nil {
+				klog.ErrorS(err, "failed to persist normalized status for deleting task during recovery", "name", task.Name)
+			}
 		}
 
 		if shouldDropRecoveredTask(task, persistedState, status.State) {
