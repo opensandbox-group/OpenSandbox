@@ -376,6 +376,17 @@ spec:
                 required:
                 - pids
                 type: object
+              upgradeStrategy:
+                description: PoolUpgradeStrategy bounds temporary Pods during a ResourceAware
+                  rollout.
+                properties:
+                  maxSurge:
+                    default: 1
+                    description: MaxSurge defaults to one when the strategy is omitted.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               warmImages:
                 description: |-
                   WarmImages are prepared asynchronously without delaying Fastlet readiness.
@@ -595,6 +606,52 @@ spec:
               summaryObservedAt:
                 format: date-time
                 type: string
+              upgrade:
+                description: PoolUpgradeStatus describes observed rollout progress
+                  toward TargetRevision.
+                properties:
+                  desired:
+                    format: int32
+                    type: integer
+                  lastTransitionTime:
+                    format: date-time
+                    type: string
+                  message:
+                    type: string
+                  outdated:
+                    format: int32
+                    type: integer
+                  phase:
+                    description: PoolUpgradePhase describes the lifecycle phase of
+                      a Fastlet template rollout.
+                    enum:
+                    - RollingOut
+                    - Draining
+                    - Blocked
+                    - Completed
+                    type: string
+                  ready:
+                    format: int32
+                    type: integer
+                  startedAt:
+                    format: date-time
+                    type: string
+                  surge:
+                    format: int32
+                    type: integer
+                  targetRevision:
+                    type: string
+                  updated:
+                    format: int32
+                    type: integer
+                required:
+                - desired
+                - outdated
+                - phase
+                - ready
+                - targetRevision
+                - updated
+                type: object
               warmImages:
                 items:
                   description: WarmImageStatus aggregates cache state for one configured
