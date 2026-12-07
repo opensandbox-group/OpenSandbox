@@ -48,6 +48,7 @@ from opensandbox_server.services.fast_sandbox.generated import (
 )
 
 DEFAULT_FASTPATH_ENDPOINT = "fast-sandbox-fastpath.opensandbox.svc:9090"
+DEFAULT_CHECKPOINT_TIMEOUT_SECONDS = 120.0
 
 
 class FastPathError(Exception):
@@ -124,6 +125,7 @@ class FastPathClient:
         endpoint: str = DEFAULT_FASTPATH_ENDPOINT,
         timeout_seconds: float = 30.0,
         *,
+        checkpoint_timeout_seconds: float = DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
         auth_enabled: Optional[bool] = None,
         token_source: Optional[TokenSource] = None,
         tls_ca_file: Optional[str] = None,
@@ -139,6 +141,7 @@ class FastPathClient:
         self._ca_stat: Optional[tuple[Optional[str], int, int, int]] = None
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
+        self._checkpoint_timeout_seconds = checkpoint_timeout_seconds
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[fastpath_pb2_grpc.FastPathServiceStub] = None
         self._active_calls: dict[grpc.Channel, int] = {}
@@ -493,8 +496,10 @@ class FastPathClient:
         expected_uid: str = "",
         expected_generation: int = 0,
         request_id: str = "",
+        timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.PauseSandboxResponse:
-        """Persist the pause intent; completion (PAUSED) is observed via get_sandbox.
+        """Pause a sandbox until its checkpoint reaches a resumable point
+        (PUBLISHING with local pinning or PAUSED).
 
         ``expected_generation`` fences against concurrent state changes
         (0 = no fence); rejection surfaces as FailedPrecondition.
@@ -504,8 +509,9 @@ class FastPathClient:
             expected_generation=expected_generation,
             request_id=request_id,
         )
+        deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(
-            lambda: self._require_stub().PauseSandbox(request, timeout=self._timeout_seconds)
+            lambda: self._require_stub().PauseSandbox(request, timeout=deadline)
         )
 
     def resume_sandbox(
@@ -629,12 +635,16 @@ class FastPathClient:
     def create_sandbox_snapshot(
         self,
         request: fastpath_pb2.CreateSandboxSnapshotRequest,
+        *,
+        timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.CreateSandboxSnapshotResponse:
-        """Submit a snapshot of a running sandbox; completion is observed via
-        get_sandbox_snapshot (the intent is durable and idempotent by request_id)."""
+        """Create a snapshot of a running sandbox, waiting for the consumable
+        point (PUBLISHING with local_consumable=true or SUCCEEDED) when
+        supported; idempotent by request_id."""
+        deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(
             lambda: self._require_stub().CreateSandboxSnapshot(
-                request, timeout=self._timeout_seconds
+                request, timeout=deadline
             )
         )
 
@@ -754,6 +764,12 @@ class FastPathClient:
     def _rpc_timeout(self, server_wait_millis: int) -> float:
         """Keep the client deadline beyond FastPath's server-side readiness wait."""
         return max(self._timeout_seconds, server_wait_millis / 1000 + 5.0)
+
+    def _checkpoint_rpc_timeout(self, timeout_seconds: Optional[float] = None) -> float:
+        """Return the gRPC deadline for synchronous snapshot/pause RPCs."""
+        if timeout_seconds is not None:
+            return timeout_seconds
+        return max(self._timeout_seconds, self._checkpoint_timeout_seconds)
 
     def _require_stub(self) -> fastpath_pb2_grpc.FastPathServiceStub:
         self.connect()

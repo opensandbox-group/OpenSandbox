@@ -76,6 +76,12 @@ def reject_rootfs_only_mode(backend_description: str, mode: Optional[str]) -> No
 # fence). Surfaced as 409 instead of 500 by the synchronous create path.
 SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
 
+# Reason on a READY SnapshotRuntimeStatus when snapshot artifacts are locally
+# consumable during background remote publication (Fast Sandbox FSEP-0007).
+# Allows immediate restores while watch/read-time sync keeps tracking
+# convergence to terminal Succeeded or Failed.
+SNAPSHOT_PUBLISHING_REASON = "snapshot_runtime_publishing"
+
 
 class SnapshotRuntimePreflightError(RuntimeError):
     """Snapshot creation cannot safely start for the current source runtime."""
@@ -238,6 +244,7 @@ class NoopSnapshotRuntime:
 
 __all__ = [
     "SNAPSHOT_CREATE_CONFLICT_REASON",
+    "SNAPSHOT_PUBLISHING_REASON",
     "SnapshotRuntime",
     "SnapshotRuntimePreflightError",
     "SnapshotRuntimeStatus",

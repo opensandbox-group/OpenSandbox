@@ -65,6 +65,8 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.last_resolve: pb2.ResolveEndpointRequest | None = None
         self.get_error: grpc.StatusCode | None = None
         self.create_time_remaining: float | None = None
+        self.pause_time_remaining: float | None = None
+        self.snapshot_create_time_remaining: float | None = None
         self.last_snapshot_create: pb2.CreateSandboxSnapshotRequest | None = None
         self.last_snapshot_get: pb2.GetSandboxSnapshotRequest | None = None
         self.last_snapshot_delete: pb2.DeleteSandboxSnapshotRequest | None = None
@@ -124,6 +126,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
 
     def CreateSandboxSnapshot(self, request, context):
         self.last_snapshot_create = request
+        self.snapshot_create_time_remaining = context.time_remaining()
         return pb2.CreateSandboxSnapshotResponse(
             snapshot=pb2.SandboxSnapshotInfo(
                 identity=pb2.SandboxIdentity(uid="snap-uid", name=request.request_id),
@@ -132,6 +135,13 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                 phase=pb2.SNAPSHOT_PHASE_CREATING,
             )
         )
+
+    def PauseSandbox(self, request, context):
+        self.pause_time_remaining = context.time_remaining()
+        info = _sandbox(request.sandbox.namespaced_name.name)
+        info.runtime.state = pb2.RUNTIME_STATE_PUBLISHING
+        info.checkpoint.publish_state = pb2.CHECKPOINT_PUBLISH_STATE_PUBLISHING
+        return pb2.PauseSandboxResponse(sandbox=info, generation=4)
 
     def GetSandboxSnapshot(self, request, context):
         self.last_snapshot_get = request
@@ -335,6 +345,32 @@ def test_snapshot_not_found_is_typed(client_and_server):
 
     with pytest.raises(FastPathNotFound):
         client.get_sandbox_snapshot("ns-1", "osb-snap-missing")
+
+
+def test_snapshot_and_pause_use_checkpoint_deadline(client_and_server):
+    client, service = client_and_server
+    # Default FastPathClient uses 30s for regular RPCs and 120s for synchronous
+    # snapshot/pause RPCs so large local dump + pack does not time out early.
+    create_request = pb2.CreateSandboxSnapshotRequest(
+        request_id="osb-snap-deadline",
+        sandbox=namespaced_reference("ns-1", "fsb-sbx-1"),
+    )
+
+    client.create_sandbox_snapshot(create_request)
+    paused = client.pause_sandbox("ns-1", "fsb-sbx-1")
+
+    assert service.snapshot_create_time_remaining is not None
+    assert 100 < service.snapshot_create_time_remaining <= 125
+    assert service.pause_time_remaining is not None
+    assert 100 < service.pause_time_remaining <= 125
+    assert paused.sandbox.runtime.state == pb2.RUNTIME_STATE_PUBLISHING
+    assert paused.sandbox.checkpoint.publish_state == pb2.CHECKPOINT_PUBLISH_STATE_PUBLISHING
+
+    # Explicit per-call override is honored for both RPCs.
+    client.create_sandbox_snapshot(create_request, timeout_seconds=75.0)
+    client.pause_sandbox("ns-1", "fsb-sbx-1", timeout_seconds=65.0)
+    assert 60 < service.snapshot_create_time_remaining <= 78
+    assert 50 < service.pause_time_remaining <= 68
 
 
 def test_error_mapping_covers_common_codes():

@@ -54,6 +54,7 @@ from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_MODE_FULL,
     SNAPSHOT_MODE_ROOTFS_ONLY,
+    SNAPSHOT_PUBLISHING_REASON,
     NoopSnapshotRuntime,
     SnapshotRuntime,
     SnapshotRuntimePreflightError,
@@ -203,14 +204,14 @@ class PersistedSnapshotService(SnapshotService):
             updated_at=now,
         )
         if self._snapshot_runtime.supports_synchronous_create():
-            self._create_snapshot_synchronously(record)
+            record = self._create_snapshot_synchronously(record)
             return self._to_snapshot_response(record)
 
         self._snapshot_repository.create(record)
         self._submit_snapshot_worker(record)
         return self._to_snapshot_response(record)
 
-    def _create_snapshot_synchronously(self, record: SnapshotRecord) -> None:
+    def _create_snapshot_synchronously(self, record: SnapshotRecord) -> SnapshotRecord:
         """Create the runtime object first, then persist the row."""
         try:
             runtime_status = self._snapshot_runtime.create_snapshot(
@@ -261,9 +262,43 @@ class PersistedSnapshotService(SnapshotService):
                 },
             )
 
+        if runtime_status.resource_limits:
+            record.restore_config.limits = dict(runtime_status.resource_limits)
+        if runtime_status.state == SnapshotState.READY:
+            built = self._build_runtime_status_record(record, runtime_status)
+            if built is None or built.status.state == SnapshotState.FAILED:
+                reason = built.status.reason if built is not None else None
+                message = (
+                    built.status.message
+                    if built is not None
+                    else "Runtime reported Ready with an invalid snapshot payload."
+                )
+                try:
+                    self._snapshot_runtime.delete_snapshot(
+                        record.id,
+                        image=runtime_status.image,
+                        namespace=record.namespace,
+                        source_sandbox_id=record.source_sandbox_id,
+                    )
+                except Exception as cleanup_exc:  # noqa: BLE001 - best effort
+                    logger.warning(
+                        f"Failed to clean up invalid runtime snapshot {record.id}: {cleanup_exc}",
+                        exc_info=True,
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "code": SnapshotErrorCodes.RUNTIME_CREATE_FAILED,
+                        "message": (
+                            f"Snapshot runtime rejected creation ({reason}): {message}"
+                            if reason
+                            else f"Snapshot runtime rejected creation: {message}"
+                        ),
+                    },
+                )
+            record = built
+
         try:
-            if runtime_status.resource_limits:
-                record.restore_config.limits = dict(runtime_status.resource_limits)
             self._snapshot_repository.create(record)
         except Exception as exc:
             logger.warning(
@@ -273,7 +308,7 @@ class PersistedSnapshotService(SnapshotService):
             try:
                 self._snapshot_runtime.delete_snapshot(
                     record.id,
-                    image=None,
+                    image=record.restore_config.image,
                     namespace=record.namespace,
                     source_sandbox_id=record.source_sandbox_id,
                 )
@@ -284,6 +319,7 @@ class PersistedSnapshotService(SnapshotService):
                     exc_info=True,
                 )
             raise
+        return record
 
     def list_snapshots(self, request: ListSnapshotsRequest) -> ListSnapshotsResponse:
         pagination = request.pagination or self._default_pagination()
@@ -425,10 +461,21 @@ class PersistedSnapshotService(SnapshotService):
                 return namespaces
             page += 1
 
+    @staticmethod
+    def _is_publishing_ready(record: SnapshotRecord) -> bool:
+        return (
+            record.status.state == SnapshotState.READY
+            and record.status.reason == SNAPSHOT_PUBLISHING_REASON
+        )
+
+    @classmethod
+    def _needs_runtime_convergence(cls, record: SnapshotRecord) -> bool:
+        return record.status.state == SnapshotState.CREATING or cls._is_publishing_ready(record)
+
     def _on_runtime_change(self, snapshot_id: str, namespace: str) -> None:
-        """Watch callback (informer threads): converge a CREATING row once."""
+        """Watch callback (informer threads): converge an unfinished row once."""
         record = self._snapshot_repository.get(snapshot_id)
-        if record is None or record.status.state != SnapshotState.CREATING:
+        if record is None or not self._needs_runtime_convergence(record):
             return
         self._converge_from_runtime(record)
 
@@ -438,11 +485,17 @@ class PersistedSnapshotService(SnapshotService):
             return snapshot_id in self._inflight_snapshot_ids
 
     def _converge_from_runtime(self, record: SnapshotRecord) -> bool:
-        """One runtime observation; CAS-complete the row when terminal."""
+        """One runtime observation; CAS-complete the row when it advances."""
         runtime_status = self._observe_runtime(record)
         if runtime_status is None or runtime_status.state not in (
             SnapshotState.READY,
             SnapshotState.FAILED,
+        ):
+            return False
+        if (
+            self._is_publishing_ready(record)
+            and runtime_status.state == SnapshotState.READY
+            and runtime_status.reason == SNAPSHOT_PUBLISHING_REASON
         ):
             return False
         self._complete_snapshot(record, runtime_status)
@@ -463,14 +516,14 @@ class PersistedSnapshotService(SnapshotService):
             return None
 
     def _sync_creating_records(self, records: list[SnapshotRecord]) -> None:
-        """Converge CREATING rows in place within a bounded per-request budget."""
+        """Converge unfinished rows in place within a bounded per-request budget."""
         if getattr(self._snapshot_runtime, "start_status_watch", None) is None:
             # Inline runtimes complete their own rows; observing them here
             # would misreport in-flight work.
             return
         deadline = time.monotonic() + SNAPSHOT_LIST_SYNC_BUDGET_SECONDS
         for index, record in enumerate(records):
-            if record.status.state != SnapshotState.CREATING:
+            if not self._needs_runtime_convergence(record):
                 continue
             if time.monotonic() >= deadline:
                 return
@@ -478,8 +531,8 @@ class PersistedSnapshotService(SnapshotService):
                 records[index] = self._snapshot_repository.get(record.id) or record
 
     def _sync_creating_record(self, record: SnapshotRecord) -> SnapshotRecord:
-        """Read-time sync: re-check a non-terminal row before responding."""
-        if record.status.state != SnapshotState.CREATING:
+        """Read-time sync: re-check an unfinished row before responding."""
+        if not self._needs_runtime_convergence(record):
             return record
         if getattr(self._snapshot_runtime, "start_status_watch", None) is None:
             # Inline runtimes complete their own rows; observing them here
@@ -655,7 +708,13 @@ class PersistedSnapshotService(SnapshotService):
             self._snapshot_repository.delete(current_record.id)
             return
 
-        if current_record.status.state != SnapshotState.CREATING:
+        if not self._needs_runtime_convergence(current_record):
+            return
+        if (
+            self._is_publishing_ready(current_record)
+            and runtime_status.state == SnapshotState.READY
+            and runtime_status.reason == SNAPSHOT_PUBLISHING_REASON
+        ):
             return
 
         updated = self._build_runtime_status_record(current_record, runtime_status)
@@ -664,7 +723,7 @@ class PersistedSnapshotService(SnapshotService):
 
         updated_applied = self._snapshot_repository.update_if_state(
             updated,
-            SnapshotState.CREATING,
+            current_record.status.state,
         )
         if not updated_applied:
             logger.info(

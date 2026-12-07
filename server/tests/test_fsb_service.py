@@ -1757,6 +1757,7 @@ def test_get_reports_pause_lifecycle_states(http_fsb):
 
     for cr_state, expected in (
         ("Pausing", "Pausing"),
+        ("Publishing", "Paused"),
         ("Paused", "Paused"),
         ("Resuming", "Resuming"),
         ("Ready", "Running"),
@@ -1916,6 +1917,52 @@ def test_capacity_mapping_propagates_and_logs_underlying_fastpath_error(http_fsb
     assert "Error creating KVM object: No such device" in messages[0]
 
 
+def test_http_resume_succeeds_from_publishing_state_and_propagates_hard_affinity_errors(
+    http_fsb,
+):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    cr_status = fake.crs[("ns-1", sandbox_id)]["status"]
+    cr_status["runtime"] = {"state": "Publishing"}
+    cr_status["dataPlane"]["state"] = "Unavailable"
+
+    # Publishing exposes Paused and can be resumed immediately without waiting for PAUSED.
+    assert client.get(f"/v1/sandboxes/{sandbox_id}").json()["status"]["state"] == "Paused"
+    resumed = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
+    assert resumed.status_code == 202
+
+    # Hard-affinity rejections during PUBLISHING resume surface structured 4xx/503 responses.
+    for grpc_code, expected_http in (
+        (grpc.StatusCode.RESOURCE_EXHAUSTED, 429),
+        (grpc.StatusCode.UNAVAILABLE, 503),
+        (grpc.StatusCode.FAILED_PRECONDITION, 409),
+    ):
+        fake.abort_resume_with = grpc_code
+        resp = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
+        assert resp.status_code == expected_http
+        assert resp.json()["detail"]["message"] == "scripted resume failure"
+
+
+def test_http_create_propagates_hard_affinity_rejections_without_500(http_fsb):
+    client, fake, _ = http_fsb
+    payload = {
+        "image": {"uri": "oci://registry.example.com/snap@sha256:" + "a" * 64},
+        "entrypoint": ["python"],
+        "timeout": 60,
+        "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+    }
+
+    for grpc_code, expected_http in (
+        (grpc.StatusCode.RESOURCE_EXHAUSTED, 429),
+        (grpc.StatusCode.UNAVAILABLE, 503),
+        (grpc.StatusCode.FAILED_PRECONDITION, 409),
+    ):
+        fake.reject_create_with = grpc_code
+        response = client.post("/v1/sandboxes", json=payload)
+        assert response.status_code == expected_http
+        assert response.json()["detail"]["message"] == "scripted rejection before persistence"
+
+
 def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
     _, _, service = http_fsb
     exc = FastPathUnavailable("UNAVAILABLE", "gRPC deadline exceeded after 30s")
@@ -1929,10 +1976,20 @@ def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
         service_logger.removeHandler(handler)
 
     assert error.status_code == 503
-    assert error.detail["message"] == "FastPath backend unavailable."
+    assert error.detail["message"] == "gRPC deadline exceeded after 30s"
+    assert error.detail["cause"] == "FastPath backend unavailable."
     messages = [record.getMessage() for record in handler.records]
     assert messages, "expected a WARNING carrying the underlying FastPath message"
     assert "gRPC deadline exceeded after 30s" in messages[0]
+
+    # Internal auth/TLS failures remain redacted to avoid leaking cluster identity details.
+    for internal_code in ("UNAUTHENTICATED", "PERMISSION_DENIED", "credentials-unavailable"):
+        redacted = service._fastpath_http_error(
+            FastPathUnavailable(internal_code, "internal token error")
+        )
+        assert redacted.status_code == 503
+        assert redacted.detail["message"] == "FastPath backend unavailable."
+        assert "cause" not in redacted.detail
 
 
 def _gateway_config(mode="header"):
