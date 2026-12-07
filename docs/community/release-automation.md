@@ -50,12 +50,18 @@ Dispatch `.github/workflows/release-umbrella.yml` on the target branch (`--ref <
 |---|---|
 | preflight | commit reachability + notes presence (`docs/releases/<version>.md`) |
 | scan | version-consistency scan (release-blocking) |
-| build | 14 images built and pushed directly to `release-X.Y.Z` (run-scoped staging tags while the `UMBRELLA_PUBLISH_ENABLED` gate is closed); all packages built and held |
-| BOM | digests pinned into `docs/releases/<version>.yaml`, pushed to a `release/<version>` branch; the workflow opens a PR to the release branch and merges it (`C_bom`) as soon as mergeable, waiting up to 90 minutes when the branch ruleset requires a code-owner approval |
-| publish | once the BOM PR merges (all images green + code-owner approval), packages publish in parallel per registry (PyPI, npm, NuGet, Maven Central); images are already public at `release-X.Y.Z` from the build stage |
-| tag | `release-X.Y.Z` + `sdks/sandbox/go/vX.Y.Z` minted on `C_bom`, GitHub Release created with the notes and BOM |
+| build | 14 images built under run-scoped staging tags. Each job saves its build SHA, UTC build date and image digests before promotion |
+| BOM | `metadata.gitCommit` records the OpenSandbox checkout used by the image builds. The four spec hashes are computed from that checkout and the image digests are pinned into `docs/releases/<version>.yaml`, pushed to a `release/<version>` branch; the workflow opens a PR to the release branch and merges it (`C_bom`) as soon as mergeable, waiting up to 90 minutes when the branch ruleset requires a code-owner approval |
+| publish | after verifying the merged BOM and Git tag targets, promote the recorded image digests to `release-X.Y.Z` on Docker Hub, GHCR and ACR. Stable package publication starts after image promotion succeeds |
+| tag | `release-X.Y.Z` + `sdks/sandbox/go/vX.Y.Z` minted on the merged PR commit `C_bom` (Go tag for stable releases only). The GitHub Release uses the notes and BOM from that commit |
 
 A failed release never mints its git tag or GitHub Release, so the release feed never shows a partial release; dispatch a dry run (`dry_run=true`) to keep the fan-out healthy between release windows.
+
+The merged release tree must match the build checkout everywhere except the versioned BOM. A retry renders the complete expected BOM again, using the latest UTC build date in the image records, and verifies the exact bytes. If the branch acquired source changes before the BOM merged, dispatch a release from the intended new source.
+
+Historical BOM verification reads its templates, specifications and version inputs from the build commit. It requires the complete image digest map and remains available after newer releases. Before publication, an untagged ordinary release must still be newer than every published umbrella version. The approved N−1 emergency procedure below checks the patch version against its own line. A retry can reuse an existing umbrella tag that points to the verified BOM commit. Umbrella runs queue across versions so this check also holds while packages and tags are being published.
+
+Build records are retained for 14 days. Retry the original run after an interruption. A retry before the record was saved can rebuild staging images. After the record is saved it can finish missing release tags by digest. Existing tags on every mirror must match the record. A conflicting tag or an existing image without a build record stops the release before package publication.
 
 ### Dry runs
 
@@ -81,21 +87,36 @@ Registry legs (PyPI, npm, NuGet, Maven Central) run in parallel and independentl
 | NuGet | `dotnet nuget delete <pkg> <version>` (72 h), else unlist |
 | npm | `npm unpublish <pkg>@<version>` (72 h), else `npm deprecate` |
 | PyPI | manual yank via project settings (no scriptable API) |
-| images | `crane delete <image>:release-X.Y.Z` |
+| images | On each affected mirror, unlink only `release-X.Y.Z` using a tag-only operation supported by that registry. Preserve the staging tag and its manifest or multi-platform index. |
 
 Always file a P0 release incident with the run link before remediating. Global mirror caches may retain revoked artifacts; revocation is authoritative upstream only.
 
+For image rollback, take the expected digest from the saved build record for each affected image. Before unlinking its release tag, verify that the original staging tag or a protected backup resolves to that digest. Use a tested tag-only operation such as [regctl tag delete](https://regclient.org/cli/regctl/tag/delete/) where supported. Deleting a manifest or a package version by digest can remove the content behind every alias. After unlinking the tag, verify that `crane manifest "$target_repo@$digest"` still succeeds on that mirror.
+
+If the recorded manifest was removed, restore it from a surviving mirror or protected backup before retrying. With `source_repo` and `target_repo` set to the fully qualified repositories for the same image, and `staging_tag` set to its original run-scoped tag, copy the complete image by digest, including all platforms:
+
+```bash
+crane copy "$source_repo@$digest" "$target_repo:$staging_tag"
+test "$(crane digest "$target_repo:$staging_tag")" = "$digest"
+crane manifest "$target_repo@$digest" >/dev/null
+```
+
+Repeat the check on every affected mirror. After unlinking any release image tag, select **Re-run all jobs** on the original run so the BOM job restores the tags before packages publish. **Re-run failed jobs** can resume publication when all release tags still match the verified BOM. If the successful promotion step was skipped, each retried publisher rechecks all three mirrors and stops on a missing or different digest. If no copy survives, a new build needs a new release version.
+
 ### N-1 emergency backport (CVSS ≥ 8.0, ≤ 72 h, one-shot per line)
 
-1. Land the fix on `main` (standard PR review).
-2. `git checkout release-X.(Y-1) && git cherry-pick <sha> && git push`.
-3. Dispatch `release-umbrella.yml` on `--ref release-X.(Y-1)` with `version=X.(Y-1).Z` and `dry_run=false`. The full fan-out reruns; the release notes must link the CVE and name the equivalent current-line snapshot.
+1. Land the fix on `main` through normal PR review. In the backport release notes, link the CVE, give its score and disclosure time, and explain the status of the current-line fix. The stable release approver checks the CVSS threshold, 72-hour window and lack of an available current-line fix.
+2. Cherry-pick the fix to the immediately preceding minor release branch, bump its stable patch version above every existing tag on that line, and commit its release notes.
+3. Dispatch the umbrella workflow on that branch with the CVE identifier in `emergency_backport_cve`. For example, if `1.4.0` has shipped and `1.3.1` is the latest tag on its line, use `--ref release-1.3 -f version=1.3.2 -f emergency_backport_cve=CVE-YYYY-NNNN -f dry_run=false`, substituting the actual advisory ID.
+4. The umbrella tag records the CVE in an `Emergency-Backport` trailer. This consumes the one emergency release for that line. Retry the same version with the same CVE. npm uses `backport-X.Y` and GitHub leaves the current release marked as Latest.
 
 Anything that is not a qualifying CVE waits for the next line birth.
 
 ### Staging cleanup
 
-Run-scoped staging image tags (`staging-<sha>-<runid>`) exist only when a run does not publish release tags (dry runs, or real runs while the `UMBRELLA_PUBLISH_ENABLED` gate is still closed). They are namespaced and never referenced by user-facing surfaces; a scheduled job deletes staging tags whose run did not complete within 14 days. Held package artifacts use the default 14-day workflow-artifact retention.
+Registry administrators must configure a tag-retention policy or a scheduled tag-only cleanup for the umbrella image repositories on Docker Hub, GHCR and ACR. Apply it to successful, failed and interrupted pushes. Select only tags matching `^staging-[0-9a-f]{40}-[0-9]+$` and expire them after the 14-day retry window. Measure age from the tag push, independently of the image creation date. Retain tags needed by an active retry or unexpired build record. GitHub Actions artifact retention only controls the build records.
+
+Remove each eligible staging tag by name. Preserve every `release-*` tag, the manifest or index it resolves to, and all referenced platform manifests and blobs. Where a native policy deletes entire versions, use a scheduled tag-only operation and leave shared versions intact. Validate the policy on a digest shared by a staging and release tag: after cleanup the staging tag should be absent and the release tag should still resolve to the original digest. Garbage collection may then reclaim content with no remaining references.
 
 ## Legacy Releases
 
