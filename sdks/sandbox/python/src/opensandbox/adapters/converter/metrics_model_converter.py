@@ -128,34 +128,8 @@ class MetricsStreamParser:
             data_part = stripped[5:]
             if data_part.startswith(" "):
                 data_part = data_part[1:]
-            trimmed = data_part.strip()
-            if not trimmed:
-                return None
-
-            if self._data_lines:
-                combined = "\n".join([*self._data_lines, data_part])
-                try:
-                    json.loads(combined)
-                except json.JSONDecodeError:
-                    try:
-                        json.loads(trimmed)
-                    except json.JSONDecodeError:
-                        self._data_lines.append(data_part)
-                        return None
-                    self._data_lines.clear()
-                    return MetricsModelConverter.parse_stream_payload(trimmed)
-                self._data_lines.clear()
-                return MetricsModelConverter.parse_stream_payload(combined)
-
-            try:
-                json.loads(trimmed)
-            except json.JSONDecodeError:
-                if trimmed.startswith("{"):
-                    self._data_lines.append(data_part)
-                else:
-                    logger.warning("Skipping malformed JSON in metrics stream")
-                return None
-            return MetricsModelConverter.parse_stream_payload(trimmed)
+            self._data_lines.append(data_part)
+            return None
 
         self._data_lines.clear()
         return MetricsModelConverter.parse_stream_payload(stripped)

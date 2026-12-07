@@ -210,7 +210,7 @@ async def test_async_watch_metrics_raises_api_exception_on_http_error(
 def test_sync_watch_metrics_parses_sse_ndjson_and_closes_on_break() -> None:
     stream = _TrackingSyncStream(
         [
-            b'data: {"cpu_count":1,"cpu_used_pct":5.5,"mem_total_mib":512,"mem_used_mib":64,"timestamp":10,"extra":"ok"}\n',
+            b'data: {"cpu_count":1,"cpu_used_pct":5.5,"mem_total_mib":512,"mem_used_mib":64,"timestamp":10,"extra":"ok"}\n\n',
             b'{"cpu_count":2,"cpu_used_pct":15.5,"mem_total_mib":512,"mem_used_mib":128,"timestamp":20}\n',
         ],
         infinite_tail=True,
@@ -394,3 +394,68 @@ def test_sync_sandbox_watch_metrics_guards_custom_get_only_metrics_service() -> 
     sandbox._metrics_service = streaming_service
     assert list(sandbox.watch_metrics()) == [sample]
     assert streaming_service.watched_ids == ["sbx-legacy-sync"]
+
+
+@pytest.mark.asyncio
+async def test_watch_metrics_buffers_multiline_sse_split_scalar_and_nested_object() -> (
+    None
+):
+    multiline_payload = (
+        b"data: {\n"
+        b'data:   "cpu_used_pct": 12.5,\n'
+        b'data:   "mem_total_mib": 1024,\n'
+        b'data:   "mem_used_mib": 256,\n'
+        b'data:   "timestamp": 4000,\n'
+        b'data:   "cpu_count":\n'
+        b"data:   2\n"
+        b"data: }\n\n"
+        b"data: {\n"
+        b'data:   "cpu_count": 4,\n'
+        b'data:   "cpu_used_pct": 50.0,\n'
+        b'data:   "mem_total_mib": 2048,\n'
+        b'data:   "mem_used_mib": 512,\n'
+        b'data:   "timestamp": 5000,\n'
+        b'data:   "future_field":\n'
+        b'data:   {"nested": true}\n'
+        b"data: }"
+    )
+
+    async_stream = _TrackingAsyncStream([multiline_payload])
+    async_cfg = ConnectionConfig(
+        protocol="http",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=async_stream,
+            )
+        ),
+    )
+    async_adapter = MetricsAdapter(async_cfg, _make_endpoint())
+    try:
+        async_got = [m async for m in async_adapter.watch_metrics("sbx-multiline")]
+    finally:
+        await async_adapter._httpx_client.aclose()
+        await async_adapter._sse_client.aclose()
+
+    assert [(m.cpu_count, m.timestamp) for m in async_got] == [(2.0, 4000), (4.0, 5000)]
+
+    sync_stream = _TrackingSyncStream([multiline_payload])
+    sync_cfg = ConnectionConfigSync(
+        protocol="http",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=sync_stream,
+            )
+        ),
+    )
+    sync_adapter = MetricsAdapterSync(sync_cfg, _make_endpoint())
+    try:
+        sync_got = list(sync_adapter.watch_metrics("sbx-multiline"))
+    finally:
+        sync_adapter._httpx_client.close()
+        sync_adapter._sse_client.close()
+
+    assert [(m.cpu_count, m.timestamp) for m in sync_got] == [(2.0, 4000), (4.0, 5000)]

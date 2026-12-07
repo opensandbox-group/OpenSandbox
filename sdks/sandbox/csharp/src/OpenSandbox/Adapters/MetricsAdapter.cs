@@ -181,45 +181,7 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
                 dataPart = dataPart.Substring(1);
             }
 
-            var dataTrimmed = dataPart.Trim();
-            if (dataTrimmed.Length == 0)
-            {
-                return null;
-            }
-
-            if (dataLines.Count > 0)
-            {
-                var combined = string.Join("\n", dataLines) + "\n" + dataPart;
-                if (TryDeserializeWirePayload(combined, out var combinedPayload))
-                {
-                    dataLines.Clear();
-                    return ConvertWirePayload(combinedPayload!);
-                }
-
-                if (TryDeserializeWirePayload(dataTrimmed, out var singlePayload))
-                {
-                    dataLines.Clear();
-                    return ConvertWirePayload(singlePayload!);
-                }
-
-                dataLines.Add(dataPart);
-                return null;
-            }
-
-            if (TryDeserializeWirePayload(dataTrimmed, out var payload))
-            {
-                return ConvertWirePayload(payload!);
-            }
-
-            if (dataTrimmed.StartsWith("{", StringComparison.Ordinal))
-            {
-                dataLines.Add(dataPart);
-            }
-            else
-            {
-                _logger.LogWarning("Skipping malformed JSON in metrics stream");
-            }
-
+            dataLines.Add(dataPart);
             return null;
         }
 

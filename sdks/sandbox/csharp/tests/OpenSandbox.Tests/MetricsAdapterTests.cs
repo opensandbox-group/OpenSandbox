@@ -192,6 +192,57 @@ public class MetricsAdapterTests
         act.Should().Throw<NotSupportedException>();
     }
 
+    [Fact]
+    public async Task WatchMetricsAsync_BuffersMultilineSseSplitScalarAndNestedObjectUntilEventBoundary()
+    {
+        var payload = Encoding.UTF8.GetBytes(
+            "data: {\n" +
+            "data:   \"cpu_used_pct\": 12.5,\n" +
+            "data:   \"mem_total_mib\": 1024.0,\n" +
+            "data:   \"mem_used_mib\": 256.0,\n" +
+            "data:   \"timestamp\": 4000,\n" +
+            "data:   \"cpu_count\":\n" +
+            "data:   2\n" +
+            "data: }\n\n" +
+            "data: {\n" +
+            "data:   \"cpu_count\": 4.0,\n" +
+            "data:   \"cpu_used_pct\": 50.0,\n" +
+            "data:   \"mem_total_mib\": 2048.0,\n" +
+            "data:   \"mem_used_mib\": 512.0,\n" +
+            "data:   \"timestamp\": 5000,\n" +
+            "data:   \"future_field\":\n" +
+            "data:   {\"nested\": true}\n" +
+            "data: }");
+        using var stream = new ChunkedTestStream(new[] { payload }, hangAfterChunks: false);
+
+        var handler = new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(stream)
+            }));
+
+        IExecdMetrics adapter = CreateAdapter(handler);
+        var got = new List<SandboxMetrics>();
+
+        await foreach (var metric in adapter.WatchMetricsAsync())
+        {
+            got.Add(metric);
+        }
+
+        got.Should().HaveCount(2);
+        got[0].CpuCount.Should().Be(2);
+        got[0].CpuUsedPercentage.Should().Be(12.5);
+        got[0].MemoryTotalMiB.Should().Be(1024.0);
+        got[0].MemoryUsedMiB.Should().Be(256.0);
+        got[0].Timestamp.Should().Be(4000L);
+
+        got[1].CpuCount.Should().Be(4);
+        got[1].CpuUsedPercentage.Should().Be(50.0);
+        got[1].MemoryTotalMiB.Should().Be(2048.0);
+        got[1].MemoryUsedMiB.Should().Be(512.0);
+        got[1].Timestamp.Should().Be(5000L);
+    }
+
     private sealed class LegacyMetricsAdapter : IExecdMetrics
     {
         public Task<SandboxMetrics> GetMetricsAsync(CancellationToken cancellationToken = default) =>

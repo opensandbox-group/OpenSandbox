@@ -196,32 +196,7 @@ export class MetricsAdapter implements ExecdStreamingMetrics {
         if (dataPart.startsWith(" ")) {
           dataPart = dataPart.slice(1);
         }
-        const trimmed = dataPart.trim();
-        if (!trimmed) return undefined;
-
-        if (dataLines.length > 0) {
-          const combined = [...dataLines, dataPart].join("\n");
-          const combinedParsed = tryParseJson(combined);
-          if (combinedParsed !== undefined) {
-            dataLines = [];
-            return tryNormalizeStreamMetrics(combinedParsed);
-          }
-          const singleParsed = tryParseJson(trimmed);
-          if (singleParsed !== undefined) {
-            dataLines = [];
-            return tryNormalizeStreamMetrics(singleParsed);
-          }
-          dataLines.push(dataPart);
-          return undefined;
-        }
-
-        const parsed = tryParseJson(trimmed);
-        if (parsed !== undefined) {
-          return tryNormalizeStreamMetrics(parsed);
-        }
-        if (trimmed.startsWith("{")) {
-          dataLines.push(dataPart);
-        }
+        dataLines.push(dataPart);
         return undefined;
       }
 

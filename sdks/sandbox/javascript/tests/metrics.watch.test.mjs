@@ -334,6 +334,70 @@ test("MetricsAdapter.watchMetrics preserves multiline SSE across CRLF and split 
   ]);
 });
 
+test("MetricsAdapter.watchMetrics buffers multiline SSE split scalar and nested object until event boundary", async () => {
+  const encoder = new TextEncoder();
+  const payload = encoder.encode(
+    "data: {\n" +
+      'data:   "cpu_used_pct": 12.5,\n' +
+      'data:   "mem_total_mib": 1024,\n' +
+      'data:   "mem_used_mib": 256,\n' +
+      'data:   "timestamp": 4000,\n' +
+      'data:   "cpu_count":\n' +
+      "data:   2\n" +
+      "data: }\n\n" +
+      "data: {\n" +
+      'data:   "cpu_count": 4,\n' +
+      'data:   "cpu_used_pct": 50.0,\n' +
+      'data:   "mem_total_mib": 2048,\n' +
+      'data:   "mem_used_mib": 512,\n' +
+      'data:   "timestamp": 5000,\n' +
+      'data:   "future_field":\n' +
+      'data:   {"nested": true}\n' +
+      "data: }",
+  );
+
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(payload);
+      controller.close();
+    },
+  });
+
+  const adapter = new MetricsAdapter(
+    {},
+    {
+      baseUrl: "http://127.0.0.1:44772",
+      fetch: async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    },
+  );
+
+  const got = [];
+  for await (const m of adapter.watchMetrics()) {
+    got.push(m);
+  }
+
+  assert.deepEqual(got, [
+    {
+      cpuCount: 2,
+      cpuUsedPercentage: 12.5,
+      memoryTotalMiB: 1024,
+      memoryUsedMiB: 256,
+      timestamp: 4000,
+    },
+    {
+      cpuCount: 4,
+      cpuUsedPercentage: 50,
+      memoryTotalMiB: 2048,
+      memoryUsedMiB: 512,
+      timestamp: 5000,
+    },
+  ]);
+});
+
 test("Custom ExecdMetrics implementing only getMetrics remains source- and runtime-compatible", async () => {
   const pkgRoot = fileURLToPath(new URL("..", import.meta.url));
   const require = createRequire(import.meta.url);
