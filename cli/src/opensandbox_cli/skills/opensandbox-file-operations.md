@@ -1,6 +1,6 @@
 ---
 name: file-operations
-description: Use OpenSandbox file commands to read, write, upload, download, search, replace, move, delete, and inspect files or directories inside a sandbox. Trigger when users want exact sandbox file manipulation commands instead of generic shell guidance.
+description: Use OpenSandbox file commands to list, read, write, upload, download, search, replace, move, delete, and inspect files or directories inside a sandbox. Trigger when users want exact sandbox file manipulation commands instead of generic shell guidance.
 ---
 
 # OpenSandbox File Operations
@@ -9,7 +9,7 @@ Manipulate sandbox files with `osb file` commands. Choose the operation mode fir
 
 ## When To Use
 
-- the user wants to read or write a file inside a sandbox
+- the user wants to list a directory or read/write a file inside a sandbox
 - the user needs to upload a local file into a sandbox or download a sandbox file back to the host
 - the user wants to search, replace, move, chmod, or inspect paths
 - the user needs directory creation or cleanup
@@ -40,12 +40,12 @@ osb config show -o json
 
 Treat these as distinct categories:
 
-- sandbox-only content operations `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
+- sandbox-only content operations `ls`, `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
 - host-to-sandbox transfer `upload`
 - sandbox-to-host transfer `download`
-- discovery before modification `search`, then `info`
+- discovery before modification `ls`, `search`, then `info`
 
-If the path is uncertain, search first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
+If the directory layout is unfamiliar, run `ls` (optionally with `--depth`) or `search` first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
 
 ## Golden Paths
 
@@ -66,6 +66,7 @@ osb file cat <sandbox-id> /workspace/local.txt -o raw
 Search before editing:
 
 ```bash
+osb file ls <sandbox-id> /workspace -o json
 osb file search <sandbox-id> /workspace --pattern "*.py" -o json
 osb file info <sandbox-id> /workspace/main.py -o json
 ```
@@ -120,7 +121,14 @@ Rules:
 - stdout aliases such as `/dev/stdout` stream file bytes without a success message in any output format; errors go to stderr, and failures can leave partial output
 - use `write` and `cat` only when the operation stays entirely inside the sandbox
 
-## Metadata and Permissions
+## Directory Listing, Metadata, and Permissions
+
+List directory entries:
+
+```bash
+osb file ls <sandbox-id> /workspace -o json
+osb file ls <sandbox-id> /workspace --depth 2 -o json
+```
 
 Inspect metadata:
 
