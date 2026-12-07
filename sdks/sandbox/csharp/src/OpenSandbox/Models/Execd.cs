@@ -310,11 +310,28 @@ public static class SupportedLanguages
 /// </summary>
 public class Metrics
 {
+    private double? _cpuCores;
+
     /// <summary>
-    /// Gets or sets the CPU count.
+    /// Gets or sets the integral CPU count (truncated when fractional).
+    /// Prefer <see cref="CpuCores"/> when fractional CPU quotas may be configured.
+    /// </summary>
+    [JsonIgnore]
+    public int? CpuCount
+    {
+        get => _cpuCores.HasValue ? SandboxMetrics.ToIntCpuCount(_cpuCores.Value) : (int?)null;
+        set => _cpuCores = value;
+    }
+
+    /// <summary>
+    /// Gets or sets the CPU core allocation, preserving fractional cgroup quotas.
     /// </summary>
     [JsonPropertyName("cpu_count")]
-    public double? CpuCount { get; set; }
+    public double? CpuCores
+    {
+        get => _cpuCores;
+        set => _cpuCores = value;
+    }
 
     /// <summary>
     /// Gets or sets the CPU usage percentage.
@@ -346,10 +363,41 @@ public class Metrics
 /// </summary>
 public class SandboxMetrics
 {
+    private int? _explicitCpuCount;
+    private double? _explicitCpuCores;
+
     /// <summary>
-    /// Gets or sets the CPU count.
+    /// Gets or sets the integral CPU count (truncated when fractional).
+    /// Prefer <see cref="CpuCores"/> when fractional CPU quotas may be configured.
     /// </summary>
-    public double CpuCount { get; set; }
+    public int CpuCount
+    {
+        get => _explicitCpuCount ?? (_explicitCpuCores.HasValue ? ToIntCpuCount(_explicitCpuCores.Value) : 0);
+        set
+        {
+            _explicitCpuCount = value;
+            if (!_explicitCpuCores.HasValue || ToIntCpuCount(_explicitCpuCores.Value) != value)
+            {
+                _explicitCpuCores = value;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the CPU core allocation, preserving fractional cgroup quotas.
+    /// </summary>
+    public double CpuCores
+    {
+        get => _explicitCpuCores ?? (_explicitCpuCount.HasValue ? (double)_explicitCpuCount.Value : 0d);
+        set
+        {
+            _explicitCpuCores = value;
+            _explicitCpuCount = ToIntCpuCount(value);
+        }
+    }
+
+    internal static int ToIntCpuCount(double value) =>
+        double.IsNaN(value) ? 0 : value >= int.MaxValue ? int.MaxValue : value <= int.MinValue ? int.MinValue : (int)value;
 
     /// <summary>
     /// Gets or sets the CPU usage percentage.

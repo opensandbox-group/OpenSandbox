@@ -429,7 +429,7 @@ foreach (var s in list.Items)
 
 ### Resource metrics
 
-Read current sandbox resource usage with `await sandbox.Metrics.GetMetricsAsync()`, or stream live updates (~1s cadence) with `sandbox.WatchMetricsAsync(cancellationToken)` (`sandbox.Metrics.WatchMetricsAsync(cancellationToken)` with `using OpenSandbox.Services;`). Breaking out of `await foreach` or cancelling the token disposes the underlying HTTP stream immediately. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `await sandbox.Metrics.GetMetricsAsync()`, or stream live updates (~1s cadence) with `sandbox.WatchMetricsAsync(cancellationToken)` (`sandbox.Metrics.WatchMetricsAsync(cancellationToken)` with `using OpenSandbox.Services;`). Read `SandboxMetrics.CpuCores` (`double`) when fractional cgroup CPU quotas may be configured (`CpuCount` retains its `int` type for compatibility). Breaking out of `await foreach` or cancelling the token disposes the underlying HTTP stream immediately. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
 
 ```csharp
 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));

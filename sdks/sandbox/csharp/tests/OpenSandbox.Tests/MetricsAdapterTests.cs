@@ -186,14 +186,16 @@ public class MetricsAdapterTests
         IExecdMetrics legacy = new LegacyMetricsAdapter();
 
         var snapshot = await legacy.GetMetricsAsync();
-        snapshot.CpuCount.Should().Be(2);
+        int legacyCount = snapshot.CpuCount;
+        legacyCount.Should().Be(2);
+        snapshot.CpuCores.Should().Be(2.0);
 
         Action act = () => legacy.WatchMetricsAsync();
         act.Should().Throw<NotSupportedException>();
     }
 
     [Fact]
-    public async Task GetMetricsAsync_PreservesFractionalCpuCount()
+    public async Task GetMetricsAsync_PreservesFractionalCpuCoresAndIntegralCpuCount()
     {
         var handler = new StubHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -205,13 +207,15 @@ public class MetricsAdapterTests
             }));
 
         var snapshot = await CreateAdapter(handler).GetMetricsAsync();
-        snapshot.CpuCount.Should().Be(0.5);
+        int legacyCount = snapshot.CpuCount;
+        legacyCount.Should().Be(0);
+        snapshot.CpuCores.Should().Be(0.5);
         snapshot.CpuUsedPercentage.Should().Be(25.0);
         snapshot.Timestamp.Should().Be(900L);
     }
 
     [Fact]
-    public async Task WatchMetricsAsync_BuffersMultilineSseWithUnknownFieldsAndFractionalCpuCount()
+    public async Task WatchMetricsAsync_BuffersMultilineSseWithUnknownFieldsAndFractionalCpuCores()
     {
         var payload = Encoding.UTF8.GetBytes(
             "data: {\n" +
@@ -241,13 +245,17 @@ public class MetricsAdapterTests
         }
 
         got.Should().HaveCount(2);
-        got[0].CpuCount.Should().Be(0.5);
+        int firstIntCount = got[0].CpuCount;
+        firstIntCount.Should().Be(0);
+        got[0].CpuCores.Should().Be(0.5);
         got[0].CpuUsedPercentage.Should().Be(12.5);
         got[0].MemoryTotalMiB.Should().Be(1024.0);
         got[0].MemoryUsedMiB.Should().Be(256.0);
         got[0].Timestamp.Should().Be(4000L);
 
-        got[1].CpuCount.Should().Be(1.5);
+        int secondIntCount = got[1].CpuCount;
+        secondIntCount.Should().Be(1);
+        got[1].CpuCores.Should().Be(1.5);
         got[1].CpuUsedPercentage.Should().Be(50.0);
         got[1].MemoryTotalMiB.Should().Be(2048.0);
         got[1].MemoryUsedMiB.Should().Be(512.0);

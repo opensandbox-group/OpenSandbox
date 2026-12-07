@@ -368,11 +368,25 @@ public class ModelsTests
             Timestamp = 1234567890
         };
 
-        metrics.CpuCount.Should().Be(4);
+        int legacyCpuCount = metrics.CpuCount;
+        legacyCpuCount.Should().Be(4);
+        metrics.CpuCores.Should().Be(4.0);
         metrics.CpuUsedPercentage.Should().Be(25.5);
         metrics.MemoryTotalMiB.Should().Be(8192);
         metrics.MemoryUsedMiB.Should().Be(2048);
         metrics.Timestamp.Should().Be(1234567890);
+
+        var fractional = new SandboxMetrics { CpuCores = 1.5 };
+        int truncated = fractional.CpuCount;
+        truncated.Should().Be(1);
+        fractional.CpuCores.Should().Be(1.5);
+
+        var raw = JsonSerializer.Deserialize<Metrics>("{\"cpu_count\":0.5,\"timestamp\":100}")!;
+        int? rawInt = raw.CpuCount;
+        rawInt.Should().Be(0);
+        raw.CpuCores.Should().Be(0.5);
+
+        JsonSerializer.Serialize(new Metrics { CpuCount = 4 }).Should().Contain("\"cpu_count\":4");
     }
 
     [Fact]

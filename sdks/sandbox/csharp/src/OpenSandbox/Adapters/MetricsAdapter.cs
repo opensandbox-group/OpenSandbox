@@ -255,7 +255,7 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
 
         return new SandboxMetrics
         {
-            CpuCount = payload.CpuCount.Value,
+            CpuCores = payload.CpuCount.Value,
             CpuUsedPercentage = payload.CpuUsedPct.Value,
             MemoryTotalMiB = payload.MemTotalMib.Value,
             MemoryUsedMiB = payload.MemUsedMib.Value,
@@ -314,9 +314,10 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
 
     private static SandboxMetrics NormalizeMetrics(Metrics m)
     {
+        var cpuCores = m.CpuCores.HasValue && IsFinite(m.CpuCores.Value) ? m.CpuCores.Value : 0d;
         return new SandboxMetrics
         {
-            CpuCount = m.CpuCount ?? 0,
+            CpuCores = cpuCores,
             CpuUsedPercentage = m.CpuUsedPct ?? 0,
             MemoryTotalMiB = m.MemTotalMib ?? 0,
             MemoryUsedMiB = m.MemUsedMib ?? 0,
