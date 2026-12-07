@@ -61,7 +61,8 @@ def test_renew_expiration_rejects_invalid_payload(
         json={"expiresAt": "not-a-datetime"},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
+    assert response.json()["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 @pytest.mark.parametrize(
@@ -89,15 +90,10 @@ def test_renew_expiration_rejects_unknown_fields(
         json=body,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.json() == {
-        "detail": [
-            {
-                "type": "extra_forbidden",
-                "loc": ["body", unknown_field],
-                "msg": "Extra inputs are not permitted",
-            }
-        ]
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": f"body.{unknown_field}: Extra inputs are not permitted",
     }
     renew.assert_not_called()
 

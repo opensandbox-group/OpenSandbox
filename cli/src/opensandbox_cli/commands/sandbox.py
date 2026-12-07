@@ -104,6 +104,11 @@ def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
     help="Snapshot ID to restore the sandbox from. Mutually exclusive with --image and --template.",
 )
 @click.option(
+    "--inherit-snapshot-resources",
+    is_flag=True,
+    help="Omit resource limits so the backend can inherit them from the snapshot. Requires --snapshot-id; conflicts with --resource.",
+)
+@click.option(
     "--file",
     "-f",
     "request_file",
@@ -153,6 +158,7 @@ def sandbox_create(
     image_auth_password: str | None,
     template: str | None,
     snapshot_id: str | None,
+    inherit_snapshot_resources: bool,
     request_file: str | None,
     timeout_raw: str | None,
     envs: tuple[tuple[str, str], ...],
@@ -182,6 +188,8 @@ def sandbox_create(
             file_conflicts.append("--template")
         if snapshot_id:
             file_conflicts.append("--snapshot-id")
+        if inherit_snapshot_resources:
+            file_conflicts.append("--inherit-snapshot-resources")
         if timeout_raw is not None:
             file_conflicts.append("--timeout")
         if envs:
@@ -236,6 +244,10 @@ def sandbox_create(
         secure_access = file_req["secure_access"]
         lifecycle = file_req["lifecycle"]
     else:
+        if inherit_snapshot_resources and not snapshot_id:
+            raise click.ClickException("--inherit-snapshot-resources requires --snapshot-id.")
+        if inherit_snapshot_resources and resources_kv:
+            raise click.ClickException("--inherit-snapshot-resources and --resource are mutually exclusive.")
         if template and snapshot_id:
             raise click.ClickException("--template and --snapshot-id are mutually exclusive.")
 
@@ -372,6 +384,8 @@ def sandbox_create(
             }
             if snapshot_id:
                 kwargs["snapshot_id"] = snapshot_id
+            if inherit_snapshot_resources:
+                kwargs["inherit_snapshot_resources"] = True
             if timeout_is_set:
                 kwargs["timeout"] = timeout
             if ready_timeout is not None:

@@ -36,6 +36,7 @@ from opensandbox_server.config import (
     EGRESS_MODE_DNS_NFT,
     EGRESS_MODE_FORWARD,
     EgressConfig,
+    EgressScanConfig,
     EgressUpstreamProxyConfig,
     KubernetesRuntimeConfig,
     RuntimeConfig,
@@ -56,6 +57,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_TENANT_NAME,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    SandboxErrorCodes,
 )
 from opensandbox_server.services.fast_sandbox import FastSandboxService
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
@@ -753,3 +755,189 @@ async def test_composite_service_rejects_fast_sandbox_in_forward_mode(mock_k8s_c
 
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
     assert "fast sandboxes" in exc.value.detail["message"]
+
+
+@pytest.mark.parametrize("provider_name", ["batchsandbox", "agent-sandbox"])
+@pytest.mark.parametrize("egress_mode", ["dns+nft", "forward"])
+@pytest.mark.parametrize("scan_mode", ["detect", "quarantine"])
+def test_scan_settings_from_server_reach_final_k8s_spec(mock_k8s_client, provider_name, egress_mode, scan_mode):
+    from opensandbox_server.config import EgressScanConfig
+    from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
+    from opensandbox_server.services.k8s.egress_helper import validate_scan_sidecar_spec
+
+    scan = EgressScanConfig(mode=scan_mode)
+    egress = _forward_egress(scan_detection=scan) if egress_mode == "forward" else EgressConfig(image="egress:test", mode="dns+nft", scan_detection=scan)
+    app = _k8s_app_config(workload_provider=provider_name, egress=egress)
+    request = _create_request(env={"OPENSANDBOX_EGRESS_DROP_TELEMETRY": "off"})
+    if egress_mode != "forward":
+        request.network_policy = NetworkPolicy(default_action="deny", egress=[])
+    context = _build_create_workload_context(app, request, "sbx-scan", datetime.now(timezone.utc), lambda: "token", lambda: "unused", sandbox_namespace="team-ns")
+    assert context.egress_settings is not None
+    provider_class = BatchSandboxProvider if provider_name == "batchsandbox" else AgentSandboxProvider
+    provider = provider_class(mock_k8s_client, app)
+    mock_k8s_client.create_custom_object.return_value = {"metadata": {"name": "sbx-scan", "uid": "scan-uid"}}
+    provider.create_workload(sandbox_id="sbx-scan", namespace="team-ns", image_spec=ImageSpec(uri="python:test", auth=None), entrypoint=["python"], env={}, resource_limits={}, labels={}, expires_at=None, execd_image="execd:test", egress_settings=context.egress_settings)
+    body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+    pod = body["spec"]["template" if provider_name == "batchsandbox" else "podTemplate"]["spec"]
+    workload = next(c for c in pod["containers"] if c["name"] == "sandbox")
+    dropped = workload["securityContext"]["capabilities"]["drop"]
+    assert ("NET_RAW" in dropped) == (egress_mode == "forward" or scan_mode == "quarantine")
+    sidecar = next(c for c in pod["containers"] if c["name"] == "egress")
+    assert [e for e in sidecar["env"] if e["name"] == "OPENSANDBOX_EGRESS_DROP_TELEMETRY"] == [{"name": "OPENSANDBOX_EGRESS_DROP_TELEMETRY", "value": "sample"}]
+    assert sidecar["readinessProbe"]["httpGet"]["path"] == "/scan/ready/" + scan_mode
+    for item in sidecar["env"]:
+        if item["name"] == "OPENSANDBOX_EGRESS_SCAN_DETECTION":
+            item["value"] = "off"
+    with pytest.raises(ValueError, match="cannot override administrator scan"):
+        validate_scan_sidecar_spec(pod, context.egress_settings)
+
+    # Exercise the provider's actual post-merge gate, not only the validator.
+    def overridden_manifest(runtime):
+        from copy import deepcopy
+        bad = deepcopy(runtime)
+        spec = bad["spec"]["template" if provider_name == "batchsandbox" else "podTemplate"]["spec"]
+        sidecar = next(c for c in spec["containers"] if c["name"] == "egress")
+        next(e for e in sidecar["env"] if e["name"] == "OPENSANDBOX_EGRESS_SCAN_DETECTION")["value"] = "off"
+        return bad
+
+    mock_k8s_client.create_custom_object.reset_mock()
+    with patch.object(provider.template_manager, "merge_with_runtime_values", side_effect=overridden_manifest), pytest.raises(ValueError, match="cannot override administrator scan"):
+        provider.create_workload(sandbox_id="sbx-scan", namespace="team-ns", image_spec=ImageSpec(uri="python:test", auth=None), entrypoint=["python"], env={}, resource_limits={}, labels={}, expires_at=None, execd_image="execd:test", egress_settings=context.egress_settings)
+    mock_k8s_client.create_custom_object.assert_not_called()
+    if scan_mode == "quarantine":
+        def unsafe_manifest(runtime):
+            from copy import deepcopy
+            bad = deepcopy(runtime)
+            spec = bad["spec"]["template" if provider_name == "batchsandbox" else "podTemplate"]["spec"]
+            workload = next(c for c in spec["containers"] if c["name"] == "sandbox")
+            workload["securityContext"]["privileged"] = True
+            return bad
+
+        with patch.object(provider.template_manager, "merge_with_runtime_values", side_effect=unsafe_manifest), pytest.raises(ValueError, match="privileged"):
+            provider.create_workload(sandbox_id="sbx-scan", namespace="team-ns", image_spec=ImageSpec(uri="python:test", auth=None), entrypoint=["python"], env={}, resource_limits={}, labels={}, expires_at=None, execd_image="execd:test", egress_settings=context.egress_settings)
+        mock_k8s_client.create_custom_object.assert_not_called()
+
+
+@pytest.mark.parametrize("provider_name", ["batchsandbox", "agent-sandbox"])
+@pytest.mark.parametrize("scan_mode", ["off", "detect", "quarantine"])
+@pytest.mark.parametrize("change", ["hostNetwork", "init_sys_admin", "init_privileged", "init_named_egress", "workload_named_installer", "installer_image", "inplace_installer_image", "installer_security", "bootstrap_command", "duplicate_init", "safe_init", "detect_permissions"])
+def test_scan_final_admission_after_merge(mock_k8s_client, provider_name, scan_mode, change):
+    from copy import deepcopy
+    from opensandbox_server.config import EgressScanConfig
+    from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
+
+    egress = EgressConfig(image="egress:test", mode="dns+nft", disable_ipv6=True, scan_detection=EgressScanConfig(mode=scan_mode))
+    app = _k8s_app_config(workload_provider=provider_name, egress=egress)
+    request = _create_request()
+    request.network_policy = NetworkPolicy(default_action="deny", egress=[])
+    context = _build_create_workload_context(app, request, "sbx-admission", datetime.now(timezone.utc), lambda: "token", lambda: "unused", sandbox_namespace="team-ns")
+    assert context.egress_settings is not None
+    provider_class = BatchSandboxProvider if provider_name == "batchsandbox" else AgentSandboxProvider
+    provider = provider_class(mock_k8s_client, app)
+    mock_k8s_client.create_custom_object.return_value = {"metadata": {"name": "sbx-admission", "uid": "admission-uid"}}
+
+    def merged_manifest(runtime):
+        result = runtime if change == "inplace_installer_image" else deepcopy(runtime)
+        pod = result["spec"]["template" if provider_name == "batchsandbox" else "podTemplate"]["spec"]
+        dropped = {"capabilities": {"drop": ["NET_ADMIN", "NET_RAW"]}}
+        extra = {"name": "diagnostic", "image": "diagnostic:test", "securityContext": deepcopy(dropped)}
+        installer = next(c for c in pod["initContainers"] if c["name"] == "execd-installer")
+        if change == "hostNetwork":
+            pod["hostNetwork"] = True
+        elif change == "init_sys_admin":
+            extra["securityContext"]["capabilities"]["add"] = ["SYS_ADMIN"]
+            pod["initContainers"].append(extra)
+        elif change == "init_privileged":
+            extra["securityContext"]["privileged"] = True
+            pod["initContainers"].append(extra)
+        elif change == "init_named_egress":
+            extra["name"] = "egress"
+            extra["securityContext"]["capabilities"]["add"] = ["NET_ADMIN"]
+            pod["initContainers"].append(extra)
+        elif change == "workload_named_installer":
+            extra["name"] = "execd-installer"
+            extra["securityContext"]["capabilities"]["add"] = ["SYS_ADMIN"]
+            pod["containers"].append(extra)
+        elif change in ("installer_image", "inplace_installer_image"):
+            installer["image"] = "other:test"
+        elif change == "installer_security":
+            installer["securityContext"] = {"capabilities": {"add": ["SYS_ADMIN"]}}
+        elif change == "bootstrap_command":
+            # Off does not generate the bootstrap init; scan-enabled modes do.
+            bootstrap = next((c for c in pod["initContainers"] if c["name"] == "egress-init"), None)
+            if bootstrap is not None:
+                bootstrap["command"] = ["/other-bootstrap"]
+        elif change == "duplicate_init":
+            pod["initContainers"].append(deepcopy(installer))
+        elif change == "safe_init":
+            pod["initContainers"].append(extra)
+        elif change == "detect_permissions":
+            pod["hostPID"] = True
+            pod["shareProcessNamespace"] = True
+            workload = next(c for c in pod["containers"] if c["name"] == "sandbox")
+            workload["securityContext"]["capabilities"]["add"] = ["NET_RAW"]
+        return result
+
+    def create():
+        provider.create_workload(sandbox_id="sbx-admission", namespace="team-ns", image_spec=ImageSpec(uri="python:test", auth=None), entrypoint=["python"], env={}, resource_limits={}, labels={}, expires_at=None, execd_image="execd:test", egress_settings=context.egress_settings)
+
+    rejected = (change == "hostNetwork" and scan_mode != "off") or (scan_mode == "quarantine" and change != "safe_init")
+    with patch.object(provider.template_manager, "merge_with_runtime_values", side_effect=merged_manifest):
+        if rejected:
+            with pytest.raises(ValueError):
+                create()
+            mock_k8s_client.create_custom_object.assert_not_called()
+        else:
+            create()
+            mock_k8s_client.create_custom_object.assert_called_once()
+            body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+            pod = body["spec"]["template" if provider_name == "batchsandbox" else "podTemplate"]["spec"]
+            if change == "safe_init" and scan_mode == "quarantine":
+                installer = next(c for c in pod["initContainers"] if c["name"] == "execd-installer")
+                assert installer["securityContext"]["privileged"] is True
+
+
+@pytest.mark.parametrize("provider_class,template_key", [
+    (BatchSandboxProvider, "template"),
+    (AgentSandboxProvider, "podTemplate"),
+])
+@pytest.mark.parametrize("operation", ["pause", "resume"])
+@pytest.mark.parametrize("stored_mode", [None, "off", "detect", "quarantine"], ids=["legacy", "off", "detect", "quarantine"])
+def test_pause_resume_uses_persisted_scan_mode(
+    k8s_service, mock_k8s_client, provider_class, template_key, operation, stored_mode
+):
+    # The service configuration can change between creation and a lifecycle request.
+    current_mode = "off" if stored_mode == "quarantine" else "quarantine"
+    egress = EgressConfig(mode="dns+nft", image="egress:test", scan_detection=EgressScanConfig(mode=current_mode))
+    app = _k8s_app_config(egress=egress)
+    k8s_service.workload_provider = provider_class(mock_k8s_client, app)
+    mode_key = "OPENSANDBOX_EGRESS_SCAN_DETECTION"
+    containers = [{"name": "sandbox", "env": [{"name": mode_key, "value": "quarantine"}]}]
+    if stored_mode is not None:
+        containers.append({"name": "egress", "env": [{"name": mode_key, "value": stored_mode}]})
+    pausing = operation == "pause"
+    mock_k8s_client.get_custom_object.return_value = {
+        "metadata": {"name": "test-id"},
+        "spec": {template_key: {"spec": {"containers": containers}}},
+        "status": {
+            "phase": "Succeed" if pausing else "Paused",
+            "conditions": [{"type": "Ready" if pausing else "Suspended", "status": "True"}],
+        },
+    }
+    mock_k8s_client.read_pod.return_value = {"spec": {}, "status": {"phase": "Running"}}
+    invoke = k8s_service.pause_sandbox if pausing else k8s_service.resume_sandbox
+    if stored_mode == "quarantine":
+        with pytest.raises(HTTPException) as exc:
+            invoke("test-id")
+        assert exc.value.status_code == 409
+        assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+        assert "quarantine" in exc.value.detail["message"]
+        mock_k8s_client.patch_custom_object.assert_not_called()
+    else:
+        invoke("test-id")
+        mock_k8s_client.patch_custom_object.assert_called_once()
+        spec = mock_k8s_client.patch_custom_object.call_args.kwargs["body"]["spec"]
+        if provider_class is BatchSandboxProvider:
+            assert spec == {"pause": pausing}
+        else:
+            assert spec == {"operatingMode": "Suspended" if pausing else "Running"}

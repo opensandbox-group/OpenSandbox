@@ -63,7 +63,7 @@ function utf8ByteLength(text: string): number {
 export interface IsolatedSessionsAdapterOptions {
   baseUrl: string;
   fetch?: typeof fetch;
-  /** Unbounded-timeout fetch for SSE streaming (run endpoint). Falls back to `fetch`. */
+  /** Fetch for SSE streaming (run endpoint): bounds headers, leaves body open. Falls back to `fetch`. */
   sseFetch?: typeof fetch;
   /**
    * No-overall-timeout fetch for uploads of caller-provided bodies. See

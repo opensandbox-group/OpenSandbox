@@ -131,6 +131,7 @@ Use these options deliberately:
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
 - `--template <tpl-id>`: create from a `Succeeded` template; mutually exclusive with `--image` and `--snapshot-id`; requires an explicit `--timeout`
 - `--snapshot-id <snap-id>`: restore a sandbox from a snapshot; mutually exclusive with `--image` and `--template`
+- `--inherit-snapshot-resources`: with `--snapshot-id`, omit the SDK's default limits when the backend supports inheriting the snapshot's resources.
 - `-f <request-file>`: read the full request from a JSON file in the public `CreateSandboxRequest` wire format (camelCase: `image`/`templateId`/`snapshotId`, `timeout` in seconds or `null`, `resourceLimits`, `networkPolicy`, `volumes`, `lifecycle`, ...); mutually exclusive with request-building flags (`--skip-health-check`, `--ready-timeout`, `-o` still apply). Prefer this when the user already has a request document or needs fields without dedicated flags.
 
 If the user does not specify an image, recommend one that matches the runtime they need instead of guessing silently.
