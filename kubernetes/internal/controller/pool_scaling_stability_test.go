@@ -431,6 +431,50 @@ func TestScalePoolUnsatisfiedExpectationIsNotAnError(t *testing.T) {
 	}
 }
 
+func TestScalePoolPendingDeleteAllowsBoundedReplacement(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(map[bool]string{false: "capacity available", true: "pool max reached"}[full], func(t *testing.T) {
+			poolScaleExpectations = expectations.NewScaleExpectations()
+			t.Cleanup(func() { poolScaleExpectations = expectations.NewScaleExpectations() })
+			pool := stabilityTestPool(intstr.FromInt(1))
+			pool.Spec.Template = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "sandbox", Image: "test"}}}}
+			pool.Spec.CapacitySpec.PoolMax = 3
+			if full {
+				pool.Spec.CapacitySpec.PoolMax = 2
+			}
+			active := stabilityTestPod("active", true, time.Now())
+			terminating := stabilityTestPod("terminating", true, time.Now())
+			deletion := metav1.Now()
+			terminating.DeletionTimestamp = &deletion
+			terminating.Finalizers = []string{"test/hold"}
+			r := stabilityTestReconciler(t, active, terminating)
+			key := controllerutils.GetControllerKey(pool)
+			poolScaleExpectations.ExpectScale(key, expectations.Delete, terminating.Name)
+			args := &scaleArgs{pods: []*corev1.Pod{active}, totalPodCnt: 2, allocatedCnt: 1, supplyCnt: 1}
+			for range 2 {
+				pending, err := r.scalePool(context.Background(), pool, args)
+				if err != nil || !pending {
+					t.Fatalf("scalePool() = %v, %v; want pending cleanup without an error", pending, err)
+				}
+			}
+			var pods corev1.PodList
+			if err := r.List(context.Background(), &pods); err != nil {
+				t.Fatal(err)
+			}
+			want := 3
+			if full {
+				want = 2
+			}
+			if len(pods.Items) != want {
+				t.Fatalf("pod count = %d, want %d; deletion must not block bounded replacement or duplicate creates", len(pods.Items), want)
+			}
+			if !poolScaleExpectations.GetExpectations(key)[expectations.Delete].Has(terminating.Name) {
+				t.Fatal("replacement cleared the pending deletion")
+			}
+		})
+	}
+}
+
 type stabilityAllocator struct {
 	*stubAllocator
 }

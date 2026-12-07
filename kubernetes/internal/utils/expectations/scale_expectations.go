@@ -24,6 +24,9 @@ import (
 // scaleAction is the action of scale, like create and delete.
 type scaleAction string
 
+// ScaleAction은 action별 기대 상태를 조회하는 호출자가 사용할 수 있는 기존 action type의 alias다.
+type ScaleAction = scaleAction
+
 const (
 	Create scaleAction = "create"
 	Delete scaleAction = "delete"
@@ -34,6 +37,7 @@ type scaleExpectations interface {
 	ExpectScale(controllerKey string, action scaleAction, name string)
 	ObserveScale(controllerKey string, action scaleAction, name string)
 	SatisfiedExpectations(controllerKey string) (bool, time.Duration, map[scaleAction][]string)
+	SatisfiedExpectationsForAction(controllerKey string, action scaleAction) (bool, time.Duration, []string)
 	DeleteExpectations(controllerKey string)
 	GetExpectations(controllerKey string) map[scaleAction]sets.String
 }
@@ -53,8 +57,9 @@ type realScaleExpectations struct {
 
 type realControllerScaleExpectations struct {
 	// item: name for this object
-	objsCache                 map[scaleAction]sets.String
-	firstUnsatisfiedTimestamp time.Time
+	objsCache                   map[scaleAction]sets.String
+	firstUnsatisfiedTimestamp   time.Time
+	actionUnsatisfiedTimestamps map[scaleAction]time.Time
 }
 
 func (r *realScaleExpectations) GetExpectations(controllerKey string) map[scaleAction]sets.String {
@@ -81,7 +86,8 @@ func (r *realScaleExpectations) ExpectScale(controllerKey string, action scaleAc
 	expectations := r.controllerCache[controllerKey]
 	if expectations == nil {
 		expectations = &realControllerScaleExpectations{
-			objsCache: make(map[scaleAction]sets.String),
+			objsCache:                   make(map[scaleAction]sets.String),
+			actionUnsatisfiedTimestamps: make(map[scaleAction]time.Time),
 		}
 		r.controllerCache[controllerKey] = expectations
 	}
@@ -107,6 +113,9 @@ func (r *realScaleExpectations) ObserveScale(controllerKey string, action scaleA
 		return
 	}
 	s.Delete(name)
+	if s.Len() == 0 {
+		delete(expectations.actionUnsatisfiedTimestamps, action)
+	}
 
 	for _, s := range expectations.objsCache {
 		if s.Len() > 0 {
@@ -142,4 +151,20 @@ func (r *realScaleExpectations) DeleteExpectations(controllerKey string) {
 	r.Lock()
 	defer r.Unlock()
 	delete(r.controllerCache, controllerKey)
+}
+
+// 생성·삭제 batch의 timeout을 분리해 오래된 삭제가 새 생성 기대를 만료시키지 않게 한다.
+func (r *realScaleExpectations) SatisfiedExpectationsForAction(controllerKey string, action scaleAction) (bool, time.Duration, []string) {
+	r.Lock()
+	defer r.Unlock()
+	expected := r.controllerCache[controllerKey]
+	if expected == nil || expected.objsCache[action].Len() == 0 {
+		return true, 0, nil
+	}
+	started := expected.actionUnsatisfiedTimestamps[action]
+	if started.IsZero() {
+		started = time.Now()
+		expected.actionUnsatisfiedTimestamps[action] = started
+	}
+	return false, time.Since(started), expected.objsCache[action].List()
 }

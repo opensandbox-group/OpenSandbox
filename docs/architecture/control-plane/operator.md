@@ -72,6 +72,8 @@ The pool maintains a **two-level capacity model**:
 
 Scaling is deliberately paced: each reconcile creates or deletes at most `maxUnavailable` pods (minus the ones already not-ready), so a burst of allocations produces a measured ramp of new pods, not a thundering herd.
 
+A pending Pod deletion delays further scale-down, but does not stop scale-up within `poolMax`. Terminating non-terminal Pods still occupy that capacity budget. The controller waits for newly created Pods to appear in its cache before creating another batch, and tracks creation and deletion timeouts separately so an old deletion cannot expire a new creation batch.
+
 **Allocation and return.** Allocating is a constant-time claim on a warm pod: the pool reconciler schedules pods to waiting sandboxes, then persists the assignment via the allocation annotations. When the sandbox using a pod goes away, the pod returns to the pool and the `recycleStrategy` decides its fate:
 
 - `Delete` (default) — the returned pod is replaced with a fresh one, so every allocation starts from the template's clean state.

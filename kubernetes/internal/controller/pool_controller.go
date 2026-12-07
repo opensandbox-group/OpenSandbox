@@ -1309,15 +1309,25 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	log := logf.FromContext(ctx)
 	errs := make([]error, 0)
 	pods := args.pods
-	if satisfied, unsatisfiedDuration, dirtyPods := poolScaleExpectations.SatisfiedExpectations(controllerutils.GetControllerKey(pool)); !satisfied {
-		if unsatisfiedDuration >= expectations.ExpectationTimeout {
-			log.Info("Pool scale expectations timed out, clearing stale expectations",
-				"unsatisfiedDuration", unsatisfiedDuration, "dirtyPods", dirtyPods)
-			poolScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(pool))
-		} else {
-			log.Info("Pool scale is not ready, requeue", "unsatisfiedDuration", unsatisfiedDuration, "dirtyPods", dirtyPods)
+	controllerKey := controllerutils.GetControllerKey(pool)
+	deletePending := false
+	for _, action := range []expectations.ScaleAction{expectations.Create, expectations.Delete} {
+		satisfied, age, names := poolScaleExpectations.SatisfiedExpectationsForAction(controllerKey, action)
+		if satisfied {
+			continue
+		}
+		if age >= expectations.ExpectationTimeout {
+			log.Info("Pool scale expectations timed out, clearing stale expectations", "action", action, "unsatisfiedDuration", age, "dirtyPods", names)
+			for _, name := range names {
+				poolScaleExpectations.ObserveScale(controllerKey, action, name)
+			}
+			continue
+		}
+		if action == expectations.Create {
+			// 미관측 create는 중복 생성과 poolMax 초과를 막기 위해 계속 기다린다.
 			return true, nil
 		}
+		deletePending = true
 	}
 	// A pod that already finished - evicted, or run to completion - can never
 	// serve a sandbox again. Counting it as schedulable hides capacity the pool
@@ -1381,6 +1391,10 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		}
 	}
 
+	if deletePending {
+		// 삭제 지연은 용량 보충을 막지 않으며 추가 scale-down만 보류한다.
+		return true, gerrors.Join(errs...)
+	}
 	scaleIn := int32(0)
 	if desiredSchedulableCnt < schedulableCnt {
 		scaleIn = schedulableCnt - desiredSchedulableCnt
