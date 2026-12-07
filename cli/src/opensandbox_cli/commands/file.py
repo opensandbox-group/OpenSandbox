@@ -218,16 +218,74 @@ def _open_rel_regular_file(
         raise
 
 
-def _has_case_insensitive_collision(
+def _split_windows_remote_components(path: str) -> tuple[str, bool, list[str]]:
+    """Split a remote path into ``(prefix, leading_sep, components)`` under Win32 rules."""
+    norm = unicodedata.normalize("NFC", path).replace("/", "\\")
+    if norm.startswith("\\\\"):
+        parts = [p for p in norm.lstrip("\\").split("\\") if p]
+        if len(parts) >= 2:
+            return f"\\\\{parts[0]}\\{parts[1]}", True, parts[2:]
+        return "\\\\" + "\\".join(parts), True, []
+    if _WINDOWS_DRIVE_RE.match(norm):
+        return norm[:2], True, [p for p in norm[2:].lstrip("\\").split("\\") if p]
+    if re.match(r"^[A-Za-z]:", norm):
+        return norm[:2], False, [p for p in norm[2:].split("\\") if p]
+    if norm.startswith("\\"):
+        return "", True, [p for p in norm.lstrip("\\").split("\\") if p]
+    return "", False, [p for p in norm.split("\\") if p]
+
+
+def _find_invalid_windows_component(path: str) -> str | None:
+    """Return any non-dot path segment that Win32 trailing-dot/space stripping reduces to empty."""
+    _, _, comps = _split_windows_remote_components(path)
+    for comp in comps:
+        if comp in (".", ".."):
+            continue
+        if comp.rstrip(". ") == "":
+            return comp
+    return None
+
+
+def _canonicalize_windows_remote_path_key(path: str) -> str:
+    """Canonicalize a remote path under Win32 component rules (case + trailing dots/spaces)."""
+    prefix, leading_sep, raw_comps = _split_windows_remote_components(path)
+    canon_comps: list[str] = []
+    for comp in raw_comps:
+        if comp in (".", ".."):
+            canon_comps.append(comp)
+        else:
+            stripped = comp.rstrip(". ")
+            canon_comps.append(stripped if stripped else comp)
+
+    if leading_sep:
+        if canon_comps:
+            joined = f"{prefix}\\" + "\\".join(canon_comps)
+        else:
+            joined = prefix if prefix.startswith("\\\\") else f"{prefix}\\"
+    elif prefix:
+        joined = f"{prefix}" + "\\".join(canon_comps)
+    else:
+        joined = "\\".join(canon_comps) if canon_comps else "."
+
+    return joined.casefold()
+
+
+def _has_windows_upload_collision(
     planned_dirs: list[str], planned_files: list[str]
 ) -> bool:
     seen: set[str] = set()
     for path in (*planned_dirs, *planned_files):
-        key = unicodedata.normalize("NFC", path.replace("/", "\\")).casefold()
+        if _find_invalid_windows_component(path) is not None:
+            return True
+        key = _canonicalize_windows_remote_path_key(path)
         if key in seen:
             return True
         seen.add(key)
     return False
+
+
+# Backwards-compatible alias for internal callers/tests.
+_has_case_insensitive_collision = _has_windows_upload_collision
 
 
 def _validate_no_upload_target_collisions(
@@ -237,29 +295,141 @@ def _validate_no_upload_target_collisions(
     case_insensitive: bool,
     remote_display: str,
 ) -> None:
-    """Reject duplicate or (on Windows) case-colliding remote upload paths before writes."""
+    """Reject duplicate or (on Windows) colliding/aliased remote upload paths before writes."""
     seen: dict[str, tuple[str, str]] = {}
     for kind, path in (
         *(("directory", d) for d in planned_dirs),
         *(("file", f) for f in planned_files),
     ):
-        key = (
-            unicodedata.normalize("NFC", path.replace("/", "\\")).casefold()
-            if case_insensitive
-            else path
-        )
+        if case_insensitive:
+            bad_comp = _find_invalid_windows_component(path)
+            if bad_comp is not None:
+                raise click.ClickException(
+                    f"Invalid Windows remote upload destination '{path}' under '{remote_display}': "
+                    f"component '{bad_comp}' consists only of dots or spaces which Win32 strips."
+                )
+            key = _canonicalize_windows_remote_path_key(path)
+        else:
+            key = path
         prev = seen.get(key)
         if prev is not None:
             prev_kind, prev_path = prev
             if case_insensitive:
+                prev_fold = unicodedata.normalize(
+                    "NFC", prev_path.replace("/", "\\")
+                ).casefold()
+                curr_fold = unicodedata.normalize(
+                    "NFC", path.replace("/", "\\")
+                ).casefold()
+                if prev_fold == curr_fold:
+                    raise click.ClickException(
+                        f"Case-colliding remote upload destinations '{prev_path}' ({prev_kind}) and "
+                        f"'{path}' ({kind}) cannot both be uploaded to case-insensitive destination '{remote_display}'."
+                    )
                 raise click.ClickException(
-                    f"Case-colliding remote upload destinations '{prev_path}' ({prev_kind}) and "
-                    f"'{path}' ({kind}) cannot both be uploaded to case-insensitive destination '{remote_display}'."
+                    f"Colliding Windows remote upload destinations '{prev_path}' ({prev_kind}) and "
+                    f"'{path}' ({kind}) alias to the same Win32 path under '{remote_display}'."
                 )
             raise click.ClickException(
                 f"Duplicate remote upload destination '{path}' under '{remote_display}'."
             )
         seen[key] = (kind, path)
+
+
+def _probe_remote_is_windows(sandbox: Any) -> tuple[bool, bool]:
+    """Probe ``get_file_info(['.'])`` to determine ``(is_windows, platform_known)``."""
+    from opensandbox.exceptions import SandboxException
+    from opensandbox.models.filesystem import EntryInfo
+
+    try:
+        cwd_map = sandbox.files.get_file_info(["."])
+    except SandboxException:
+        return False, False
+    if not isinstance(cwd_map, dict) or not cwd_map:
+        return False, False
+    cwd_info = cwd_map.get(".") or next(iter(cwd_map.values()))
+    if isinstance(cwd_info, EntryInfo) and cwd_info.path:
+        return _is_windows_remote_path(cwd_info.path), True
+    return False, False
+
+
+def _build_remote_prefix_chain(
+    remote_root: str, *, is_win_remote: bool, _allow_clean: bool = True
+) -> list[str]:
+    """Return ordered remote path prefixes from shallowest ancestor to ``remote_root``."""
+    if remote_root in ("/", ".", "~") or (is_win_remote and remote_root == "\\"):
+        return [remote_root]
+
+    raw_prefixes: list[str] = []
+    segments: list[str] = []
+
+    if _WINDOWS_DRIVE_RE.match(remote_root):
+        if re.fullmatch(r"[A-Za-z]:[\\/]+", remote_root):
+            return [remote_root]
+        sep = "/" if ("/" in remote_root and "\\" not in remote_root) else "\\"
+        drive = remote_root[:2]
+        segments = [s for s in re.split(r"[\\/]+", remote_root[2:]) if s]
+        for i in range(1, len(segments)):
+            raw_prefixes.append(f"{drive}{sep}" + sep.join(segments[:i]))
+        raw_prefixes.append(remote_root)
+    elif remote_root.startswith("\\\\"):
+        parts = [s for s in re.split(r"[\\/]+", remote_root.lstrip("\\/")) if s]
+        if len(parts) <= 2:
+            return [remote_root]
+        base = f"\\\\{parts[0]}\\{parts[1]}"
+        segments = parts[2:]
+        for i in range(1, len(segments)):
+            raw_prefixes.append(base + "\\" + "\\".join(segments[:i]))
+        raw_prefixes.append(remote_root)
+    elif remote_root.startswith("/") or (
+        is_win_remote and remote_root.startswith("\\")
+    ):
+        sep_re = r"[\\/]+" if is_win_remote else r"/+"
+        stripped = remote_root.lstrip("\\/" if is_win_remote else "/")
+        if not stripped:
+            return [remote_root]
+        lead = "\\" if (is_win_remote and remote_root.startswith("\\")) else "/"
+        segments = [s for s in re.split(sep_re, stripped) if s]
+        for i in range(1, len(segments)):
+            raw_prefixes.append(lead + lead.join(segments[:i]))
+        raw_prefixes.append(remote_root)
+    else:
+        sep_re = r"[\\/]+" if is_win_remote else r"/+"
+        join_sep = (
+            "\\"
+            if (is_win_remote and "\\" in remote_root and "/" not in remote_root)
+            else "/"
+        )
+        segments = [s for s in re.split(sep_re, remote_root) if s]
+        if len(segments) <= 1:
+            return [remote_root]
+        for i in range(1, len(segments)):
+            raw_prefixes.append(join_sep.join(segments[:i]))
+        raw_prefixes.append(remote_root)
+
+    if _allow_clean and ".." in segments:
+        norm_fn = ntpath.normpath if is_win_remote else posixpath.normpath
+        cleaned = norm_fn(remote_root)
+        if is_win_remote and "/" in remote_root and "\\" not in remote_root:
+            cleaned = cleaned.replace("\\", "/")
+        if cleaned != remote_root:
+            for cp in _build_remote_prefix_chain(
+                cleaned, is_win_remote=is_win_remote, _allow_clean=False
+            ):
+                if cp not in raw_prefixes:
+                    raw_prefixes.insert(-1, cp)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in raw_prefixes:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return deduped
+
+
+def _same_trimmed_remote_path(a: str, b: str) -> bool:
+    return (a.rstrip("\\/") or a[:1]) == (b.rstrip("\\/") or b[:1])
 
 
 def _verify_remote_destination_no_symlinks(
@@ -270,61 +440,113 @@ def _verify_remote_destination_no_symlinks(
     *,
     remote_display: str,
 ) -> None:
-    """Reject pre-existing remote symlinks or file/directory collisions under ``remote_root``."""
+    """Reject pre-existing remote symlinks (including ancestors) or collisions under ``remote_root``."""
     from opensandbox.exceptions import SandboxException
     from opensandbox.models.filesystem import DirectoryListEntry, EntryInfo
 
-    try:
-        info_map = sandbox.files.get_file_info([remote_root])
-    except SandboxException as exc:
-        if _is_remote_not_found_error(exc):
-            if (
-                not _is_windows_remote_path(remote_root)
-                and not remote_root.startswith("/")
-                and _has_case_insensitive_collision(planned_dirs, planned_files)
-            ):
-                try:
-                    cwd_map = sandbox.files.get_file_info(["."])
-                except SandboxException:
-                    cwd_map = None
-                if isinstance(cwd_map, dict) and cwd_map:
-                    cwd_info = cwd_map.get(".") or next(iter(cwd_map.values()))
-                    if (
-                        isinstance(cwd_info, EntryInfo)
-                        and cwd_info.path
-                        and _is_windows_remote_path(cwd_info.path)
-                    ):
-                        _validate_no_upload_target_collisions(
-                            planned_dirs,
-                            planned_files,
-                            case_insensitive=True,
-                            remote_display=remote_display,
-                        )
-            return
-        raise
+    is_win_remote = _is_windows_remote_path(remote_root)
+    platform_known = is_win_remote
 
-    if not isinstance(info_map, dict) or not info_map:
-        return
+    if not platform_known and "\\" in remote_root:
+        probed_win, probed_known = _probe_remote_is_windows(sandbox)
+        if probed_known:
+            platform_known = True
+            is_win_remote = probed_win
 
-    root_info = info_map.get(remote_root)
-    if root_info is None and len(info_map) == 1:
-        root_info = next(iter(info_map.values()))
-    if not isinstance(root_info, EntryInfo):
-        return
+    norm_fn = ntpath.normpath if is_win_remote else posixpath.normpath
+    cleaned_root = norm_fn(remote_root)
+    if is_win_remote and "/" in remote_root and "\\" not in remote_root:
+        cleaned_root = cleaned_root.replace("\\", "/")
+    root_aliases = {remote_root, cleaned_root}
 
-    if root_info.entry_type == "symlink":
-        raise click.ClickException(
-            f"Remote destination '{remote_root}' is a symbolic link; refusing recursive upload."
-        )
-    if root_info.entry_type is not None and root_info.entry_type != "directory":
-        raise click.ClickException(
-            f"Remote destination '{remote_root}' exists and is not a directory."
-        )
-
-    # Walk existing remote directories that overlap with planned_dirs / planned_files.
-    is_win_remote = _is_windows_remote_path(remote_root) or (
-        bool(root_info.path) and _is_windows_remote_path(root_info.path)
+    prefix_chain = _build_remote_prefix_chain(
+        remote_root, is_win_remote=is_win_remote
     )
+    queried_prefixes: set[str] = set()
+    queue = list(prefix_chain)
+    root_info: EntryInfo | None = None
+
+    while queue:
+        prefix = queue.pop(0)
+        if prefix in queried_prefixes:
+            continue
+        queried_prefixes.add(prefix)
+
+        try:
+            info_map = sandbox.files.get_file_info([prefix])
+        except SandboxException as exc:
+            if _is_remote_not_found_error(exc):
+                continue
+            raise
+
+        if not isinstance(info_map, dict) or not info_map:
+            break
+
+        for candidate_val in info_map.values():
+            if isinstance(candidate_val, EntryInfo) and candidate_val.path:
+                platform_known = True
+                if _is_windows_remote_path(candidate_val.path):
+                    is_win_remote = True
+
+        prefix_info = info_map.get(prefix)
+        if prefix_info is None and len(info_map) == 1:
+            only_key, only_val = next(iter(info_map.items()))
+            if not (only_key == "." and prefix != ".") and (
+                prefix in root_aliases
+                or not any(
+                    _same_trimmed_remote_path(only_key, r) for r in root_aliases
+                )
+            ):
+                prefix_info = only_val
+
+        if not isinstance(prefix_info, EntryInfo):
+            continue
+
+        if prefix_info.entry_type == "symlink":
+            if prefix in root_aliases:
+                raise click.ClickException(
+                    f"Remote destination '{remote_root}' is a symbolic link; refusing recursive upload."
+                )
+            raise click.ClickException(
+                f"Remote destination '{remote_root}' has symbolic link ancestor '{prefix}'; refusing recursive upload."
+            )
+        if prefix_info.entry_type is not None and prefix_info.entry_type != "directory":
+            if prefix in root_aliases:
+                raise click.ClickException(
+                    f"Remote destination '{remote_root}' exists and is not a directory."
+                )
+            raise click.ClickException(
+                f"Remote destination '{remote_root}' has non-directory ancestor '{prefix}'."
+            )
+
+        # If a prefix contained $VAR / ${VAR} or ~, execd expanded it before Lstat
+        # on the expanded leaf; inspect ancestors of the expanded path as well.
+        if (
+            (_EXECD_ENV_VAR_RE.search(prefix) is not None or prefix == "~")
+            and prefix_info.path
+            and prefix_info.path != prefix
+        ):
+            expanded_ancestors = _build_remote_prefix_chain(
+                prefix_info.path,
+                is_win_remote=is_win_remote or _is_windows_remote_path(prefix_info.path),
+            )
+            front = [
+                ep for ep in expanded_ancestors if ep not in queried_prefixes
+            ]
+            if front:
+                queue = front + queue
+
+        if prefix in root_aliases:
+            root_info = prefix_info
+
+    if not platform_known and _has_windows_upload_collision(
+        planned_dirs, planned_files
+    ):
+        probed_win, probed_known = _probe_remote_is_windows(sandbox)
+        if probed_known:
+            platform_known = True
+            is_win_remote = is_win_remote or probed_win
+
     if is_win_remote:
         _validate_no_upload_target_collisions(
             planned_dirs,
@@ -333,9 +555,12 @@ def _verify_remote_destination_no_symlinks(
             remote_display=remote_display,
         )
 
+    if root_info is None:
+        return
+
     def _key(p: str) -> str:
         if is_win_remote:
-            return unicodedata.normalize("NFC", p.replace("/", "\\")).casefold()
+            return _canonicalize_windows_remote_path_key(p)
         return p
 
     planned_dir_map: dict[str, str] = {_key(d): d for d in planned_dirs}
@@ -686,10 +911,10 @@ def _extract_direct_child_name(
         else:
             win_prefix = win_parent.rstrip("\\") + "\\"
         fwd_prefix = win_prefix.replace("\\", "/")
-        if entry_path.startswith(win_prefix):
-            prefix = win_prefix
-        elif entry_path.startswith(fwd_prefix):
-            prefix = fwd_prefix
+        if entry_path[: len(win_prefix)].casefold() == win_prefix.casefold():
+            prefix = entry_path[: len(win_prefix)]
+        elif entry_path[: len(fwd_prefix)].casefold() == fwd_prefix.casefold():
+            prefix = entry_path[: len(fwd_prefix)]
         else:
             raise click.ClickException(
                 f"Unsafe remote entry path '{entry_path}' outside '{parent_remote}'."
@@ -820,6 +1045,18 @@ def _is_directory_norm_insensitive(dest_dir: Path, dir_fd: int | None) -> bool:
     )
 
 
+def _is_directory_trailing_dot_space_insensitive(
+    dest_dir: Path, dir_fd: int | None
+) -> bool:
+    """Return True if ``dest_dir`` aliases trailing dots/spaces on entry names (Win32)."""
+    return _probe_directory_name_alias(
+        dest_dir,
+        dir_fd,
+        create_suffix="",
+        lookup_transform=lambda s: f"{s}.",
+    )
+
+
 def _validate_no_download_sibling_collisions(
     entries_with_names: list[tuple[Any, str]],
     *,
@@ -846,7 +1083,7 @@ def _validate_no_download_sibling_collisions(
                 f"Duplicate remote entry '{entry.path}' collides with '{prev_exact}' under '{local_root_display}'."
             )
         seen_exact[name] = entry.path
-        folded_key = unicodedata.normalize("NFC", name).casefold()
+        folded_key = unicodedata.normalize("NFC", name).rstrip(". ").casefold()
         folded_groups.setdefault(folded_key, []).append((entry, name))
 
     candidate_groups = [grp for grp in folded_groups.values() if len(grp) > 1]
@@ -869,32 +1106,64 @@ def _validate_no_download_sibling_collisions(
 
         case_insensitive: bool | None = None
         norm_insensitive: bool | None = None
+        trailing_insensitive: bool | None = None
 
         for grp in candidate_groups:
-            first_entry, first_name = grp[0]
-            first_nfc = unicodedata.normalize("NFC", first_name)
-            for other_entry, other_name in grp[1:]:
-                other_nfc = unicodedata.normalize("NFC", other_name)
-                if first_nfc == other_nfc and first_name != other_name:
-                    if norm_insensitive is None:
-                        norm_insensitive = _is_directory_norm_insensitive(
-                            local_dir_path, local_dir_fd
-                        )
-                    if norm_insensitive:
-                        raise click.ClickException(
-                            f"Colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
-                            f"map to the same Unicode-normalized local destination under '{local_root_display}'."
-                        )
-                if first_nfc != other_nfc and first_nfc.casefold() == other_nfc.casefold():
-                    if case_insensitive is None:
-                        case_insensitive = _is_directory_case_insensitive(
-                            local_dir_path, local_dir_fd
-                        )
-                    if case_insensitive:
-                        raise click.ClickException(
-                            f"Case-colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
-                            f"map to the same local destination under '{local_root_display}'."
-                        )
+            for idx, (first_entry, first_name) in enumerate(grp):
+                first_nfc = unicodedata.normalize("NFC", first_name)
+                first_stripped = first_nfc.rstrip(". ")
+                for other_entry, other_name in grp[idx + 1 :]:
+                    other_nfc = unicodedata.normalize("NFC", other_name)
+                    other_stripped = other_nfc.rstrip(". ")
+                    if first_nfc == other_nfc and first_name != other_name:
+                        if norm_insensitive is None:
+                            norm_insensitive = _is_directory_norm_insensitive(
+                                local_dir_path, local_dir_fd
+                            )
+                        if norm_insensitive:
+                            raise click.ClickException(
+                                f"Colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                                f"map to the same Unicode-normalized local destination under '{local_root_display}'."
+                            )
+                    elif first_nfc != other_nfc and first_nfc.casefold() == other_nfc.casefold():
+                        if case_insensitive is None:
+                            case_insensitive = _is_directory_case_insensitive(
+                                local_dir_path, local_dir_fd
+                            )
+                        if case_insensitive:
+                            raise click.ClickException(
+                                f"Case-colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                                f"map to the same local destination under '{local_root_display}'."
+                            )
+                    elif first_stripped == other_stripped:
+                        if trailing_insensitive is None:
+                            trailing_insensitive = (
+                                _is_directory_trailing_dot_space_insensitive(
+                                    local_dir_path, local_dir_fd
+                                )
+                            )
+                        if trailing_insensitive:
+                            raise click.ClickException(
+                                f"Colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                                f"map to the same Win32 destination under '{local_root_display}'."
+                            )
+                    elif first_stripped.casefold() == other_stripped.casefold():
+                        if case_insensitive is None:
+                            case_insensitive = _is_directory_case_insensitive(
+                                local_dir_path, local_dir_fd
+                            )
+                        if case_insensitive:
+                            if trailing_insensitive is None:
+                                trailing_insensitive = (
+                                    _is_directory_trailing_dot_space_insensitive(
+                                        local_dir_path, local_dir_fd
+                                    )
+                                )
+                            if trailing_insensitive:
+                                raise click.ClickException(
+                                    f"Colliding remote paths '{first_entry.path}' and '{other_entry.path}' "
+                                    f"map to the same Win32 destination under '{local_root_display}'."
+                                )
     finally:
         if local_dir_fd is not None:
             os.close(local_dir_fd)

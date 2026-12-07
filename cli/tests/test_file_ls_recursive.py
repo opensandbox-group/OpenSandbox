@@ -495,6 +495,333 @@ class TestRecursiveUpload:
             remote_display="/workspace/dst",
         )
 
+    @pytest.mark.parametrize(
+        ("first_name", "second_name"),
+        [
+            ("a", "a."),
+            ("a", "a.."),
+            ("a", "a "),
+            ("A.", "a "),
+            (".hidden", ".hidden."),
+        ],
+    )
+    def test_upload_recursive_rejects_windows_trailing_dot_and_space_aliases(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        first_name: str,
+        second_name: str,
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+
+        if os.name != "nt":
+            (src_dir / first_name).write_bytes(b"first")
+            (src_dir / second_name).write_bytes(b"second")
+            mock_sb = MagicMock()
+            mock_sb.files.get_file_info.side_effect = SandboxApiException(
+                message="not found", status_code=404
+            )
+            res = _invoke(
+                runner,
+                ["file", "upload", "-r", "sb-1", str(src_dir), "C:\\workspace\\dst"],
+                sandbox=mock_sb,
+            )
+            assert res.exit_code != 0
+            assert "alias to the same Win32 path" in res.output
+            mock_sb.files.create_directories.assert_not_called()
+            mock_sb.files.write_file.assert_not_called()
+
+        # Cross-platform check including directory component aliases and invalid dot/space-only names.
+        with pytest.raises(Exception, match="alias to the same Win32 path"):
+            file_mod._validate_no_upload_target_collisions(
+                ["C:\\dst"],
+                [f"C:\\dst\\{first_name}", f"C:\\dst\\{second_name}"],
+                case_insensitive=True,
+                remote_display="C:\\dst",
+            )
+        with pytest.raises(Exception, match="alias to the same Win32 path"):
+            file_mod._validate_no_upload_target_collisions(
+                ["C:\\dst", "C:\\dst\\dir", "C:\\dst\\dir."],
+                ["C:\\dst\\dir\\x.txt", "C:\\dst\\dir.\\y.txt"],
+                case_insensitive=True,
+                remote_display="C:\\dst",
+            )
+        for bad_only in ("...", "   ", ".. "):
+            with pytest.raises(Exception, match="consists only of dots or spaces"):
+                file_mod._validate_no_upload_target_collisions(
+                    ["C:\\dst"],
+                    [f"C:\\dst\\{bad_only}"],
+                    case_insensitive=True,
+                    remote_display="C:\\dst",
+                )
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX trailing-dot filename test")
+    def test_upload_recursive_rejects_trailing_dot_over_existing_windows_remote_symlink(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "config.").write_bytes(b"payload")
+
+        mock_sb = MagicMock()
+        mock_sb.files.get_file_info.return_value = {
+            "C:\\dest": _entry("C:\\dest", entry_type="directory", mode=755)
+        }
+        mock_sb.files.list_directory.return_value = [
+            _entry("C:\\dest\\config", entry_type="symlink")
+        ]
+
+        res = _invoke(
+            runner,
+            ["file", "upload", "-r", "sb-1", str(src_dir), "C:\\dest"],
+            sandbox=mock_sb,
+        )
+        assert res.exit_code != 0
+        assert "remote symbolic link" in res.output.lower()
+        mock_sb.files.create_directories.assert_not_called()
+        mock_sb.files.write_file.assert_not_called()
+
+    def test_upload_recursive_probes_missing_slash_rooted_targets_for_windows(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        real_file = src_dir / "real.txt"
+        real_file.write_bytes(b"hello")
+        file_stat = os.lstat(real_file)
+
+        class _FakeEntry:
+            def __init__(self, name: str, st: os.stat_result) -> None:
+                self.name = name
+                self._st = st
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                return self._st
+
+        class _FakeScandir:
+            def __init__(self, entries: list[_FakeEntry]) -> None:
+                self._entries = entries
+
+            def __enter__(self) -> list[_FakeEntry]:
+                return self._entries
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        # 1) Both /workspace and /workspace/new are 404; '.' probe reveals Windows C:\workspace.
+        for pair, expected_msg in (
+            (["A.txt", "a.txt"], "Case-colliding remote upload destinations"),
+            (["a", "a."], "alias to the same Win32 path"),
+        ):
+            fake_entries = [_FakeEntry(n, file_stat) for n in pair]
+            mock_sb_missing = MagicMock()
+
+            def _missing_then_win_cwd(paths: list[str]):
+                if paths == ["."]:
+                    return {
+                        ".": _entry(
+                            "C:\\workspace", entry_type="directory", mode=755
+                        )
+                    }
+                raise SandboxApiException(message="not found", status_code=404)
+
+            mock_sb_missing.files.get_file_info.side_effect = _missing_then_win_cwd
+
+            with patch.object(file_mod, "_SUPPORTS_DIR_FD", False), patch.object(
+                file_mod.os, "scandir", return_value=_FakeScandir(fake_entries)
+            ):
+                res = _invoke(
+                    runner,
+                    ["file", "upload", "-r", "sb-1", str(src_dir), "/workspace/new"],
+                    sandbox=mock_sb_missing,
+                )
+            assert res.exit_code != 0
+            assert expected_msg in res.output
+            mock_sb_missing.files.create_directories.assert_not_called()
+            mock_sb_missing.files.write_file.assert_not_called()
+
+        # 2) Existing /workspace ancestor returns C:\workspace directly while /workspace/new is 404.
+        mock_sb_anc = MagicMock()
+
+        def _existing_win_parent(paths: list[str]):
+            if paths == ["/workspace"]:
+                return {
+                    "/workspace": _entry(
+                        "C:\\workspace", entry_type="directory", mode=755
+                    )
+                }
+            raise SandboxApiException(message="not found", status_code=404)
+
+        mock_sb_anc.files.get_file_info.side_effect = _existing_win_parent
+        with patch.object(file_mod, "_SUPPORTS_DIR_FD", False), patch.object(
+            file_mod.os,
+            "scandir",
+            return_value=_FakeScandir(
+                [_FakeEntry("A.txt", file_stat), _FakeEntry("a.txt", file_stat)]
+            ),
+        ):
+            res_anc = _invoke(
+                runner,
+                ["file", "upload", "-r", "sb-1", str(src_dir), "/workspace/new"],
+                sandbox=mock_sb_anc,
+            )
+        assert res_anc.exit_code != 0
+        assert "Case-colliding remote upload destinations" in res_anc.output
+        mock_sb_anc.files.create_directories.assert_not_called()
+        mock_sb_anc.files.write_file.assert_not_called()
+
+        # 3) On a POSIX sandbox ('.' -> '/workspace'), missing /workspace/new allows A.txt + a.txt and a + a.
+        import io
+
+        posix_entries = [
+            _FakeEntry("A.txt", file_stat),
+            _FakeEntry("a.txt", file_stat),
+            _FakeEntry("a", file_stat),
+            _FakeEntry("a.", file_stat),
+        ]
+        mock_sb_posix = MagicMock()
+        uploaded_posix: list[str] = []
+        mock_sb_posix.files.write_file.side_effect = (
+            lambda rp, data: uploaded_posix.append(rp)
+        )
+
+        def _missing_then_posix_cwd(paths: list[str]):
+            if paths == ["."]:
+                return {
+                    ".": _entry("/workspace", entry_type="directory", mode=755)
+                }
+            raise SandboxApiException(message="not found", status_code=404)
+
+        mock_sb_posix.files.get_file_info.side_effect = _missing_then_posix_cwd
+        with patch.object(file_mod, "_SUPPORTS_DIR_FD", False), patch.object(
+            file_mod.os, "scandir", return_value=_FakeScandir(posix_entries)
+        ), patch.object(
+            file_mod,
+            "_open_rel_regular_file",
+            side_effect=lambda *_a, **_kw: io.BytesIO(b"ok"),
+        ):
+            res_posix = _invoke(
+                runner,
+                ["file", "upload", "-r", "sb-1", str(src_dir), "/workspace/new"],
+                sandbox=mock_sb_posix,
+            )
+        assert res_posix.exit_code == 0, res_posix.output
+        assert sorted(uploaded_posix) == [
+            "/workspace/new/A.txt",
+            "/workspace/new/a",
+            "/workspace/new/a.",
+            "/workspace/new/a.txt",
+        ]
+
+    @pytest.mark.parametrize(
+        ("remote_target", "info_entries", "expected_fragment"),
+        [
+            (
+                "/workspace/link/new",
+                {
+                    "/workspace": ("directory", "/workspace"),
+                    "/workspace/link": ("symlink", "/workspace/link"),
+                },
+                "symbolic link ancestor '/workspace/link'",
+            ),
+            (
+                "/workspace/link/existing",
+                {
+                    "/workspace": ("directory", "/workspace"),
+                    "/workspace/link": ("symlink", "/workspace/link"),
+                    "/workspace/link/existing": ("directory", "/workspace/link/existing"),
+                },
+                "symbolic link ancestor '/workspace/link'",
+            ),
+            (
+                "link/new",
+                {
+                    "link": ("symlink", "/workspace/link"),
+                },
+                "symbolic link ancestor 'link'",
+            ),
+            (
+                "~/link/new",
+                {
+                    "~": ("directory", "/home/user"),
+                    "~/link": ("symlink", "/home/user/link"),
+                },
+                "symbolic link ancestor '~/link'",
+            ),
+            (
+                "/workspace/missing/../link/new",
+                {
+                    "/workspace": ("directory", "/workspace"),
+                    "/workspace/link": ("symlink", "/workspace/link"),
+                },
+                "symbolic link ancestor",
+            ),
+            (
+                "C:\\workspace\\link\\new",
+                {
+                    "C:\\workspace": ("directory", "C:\\workspace"),
+                    "C:\\workspace\\link": ("symlink", "C:\\workspace\\link"),
+                },
+                "symbolic link ancestor 'C:\\workspace\\link'",
+            ),
+            (
+                "$TARGET_ROOT/new",
+                {
+                    "$TARGET_ROOT": ("directory", "/workspace/link/sub"),
+                    "/workspace": ("directory", "/workspace"),
+                    "/workspace/link": ("symlink", "/workspace/link"),
+                },
+                "symbolic link ancestor '/workspace/link'",
+            ),
+            (
+                "/workspace/file.txt/new",
+                {
+                    "/workspace": ("directory", "/workspace"),
+                    "/workspace/file.txt": ("file", "/workspace/file.txt"),
+                },
+                "non-directory ancestor '/workspace/file.txt'",
+            ),
+        ],
+    )
+    def test_upload_recursive_rejects_symlink_or_non_dir_in_remote_root_ancestors(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        remote_target: str,
+        info_entries: dict[str, tuple[str, str]],
+        expected_fragment: str,
+    ) -> None:
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        (src_dir / "hello.txt").write_bytes(b"hello")
+
+        mock_sb = MagicMock()
+
+        def _fake_get_info(paths: list[str]):
+            p = paths[0]
+            if p in info_entries:
+                etype, resolved_path = info_entries[p]
+                return {p: _entry(resolved_path, entry_type=etype, mode=755)}
+            raise SandboxApiException(message="not found", status_code=404)
+
+        mock_sb.files.get_file_info.side_effect = _fake_get_info
+
+        res = _invoke(
+            runner,
+            ["file", "upload", "-r", "sb-1", str(src_dir), remote_target],
+            sandbox=mock_sb,
+        )
+        assert res.exit_code != 0
+        assert expected_fragment in res.output
+        mock_sb.files.list_directory.assert_not_called()
+        mock_sb.files.create_directories.assert_not_called()
+        mock_sb.files.write_file.assert_not_called()
+
 
 class TestRecursiveDownload:
     def test_download_remote_directory_without_recursive_fails_clearly(
@@ -886,3 +1213,46 @@ class TestRecursiveDownload:
             assert res_real.exit_code != 0
             assert "Case-colliding remote paths" in res_real.output
             mock_sb_real.files.read_bytes_stream.assert_not_called()
+
+    def test_download_recursive_rejects_trailing_dot_aliases_when_win32_aliasing_active(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        from opensandbox_cli.commands import file as file_mod
+
+        mock_sb = MagicMock()
+        mock_sb.files.get_file_info.return_value = {
+            "/workspace/out": _entry("/workspace/out", entry_type="directory", mode=755)
+        }
+        mock_sb.files.list_directory.return_value = [
+            _entry("/workspace/out/a", entry_type="file"),
+            _entry("/workspace/out/a.", entry_type="file"),
+        ]
+
+        dest_win = tmp_path / "win32_dest"
+        with patch.object(
+            file_mod, "_is_directory_trailing_dot_space_insensitive", return_value=True
+        ):
+            res_win = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest_win)],
+                sandbox=mock_sb,
+            )
+        assert res_win.exit_code != 0
+        assert "same Win32 destination" in res_win.output
+        mock_sb.files.read_bytes_stream.assert_not_called()
+
+        if os.name != "nt":
+            payloads = {
+                "/workspace/out/a": [b"plain"],
+                "/workspace/out/a.": [b"dotted"],
+            }
+            mock_sb.files.read_bytes_stream.side_effect = lambda p: iter(payloads[p])
+            dest_posix = tmp_path / "posix_dot_dest"
+            res_posix = _invoke(
+                runner,
+                ["file", "download", "-r", "sb-1", "/workspace/out", str(dest_posix)],
+                sandbox=mock_sb,
+            )
+            assert res_posix.exit_code == 0, res_posix.output
+            assert (dest_posix / "a").read_bytes() == b"plain"
+            assert (dest_posix / "a.").read_bytes() == b"dotted"
