@@ -3,7 +3,7 @@ title: Filesystem Watch API
 authors:
   - "@acodercat"
 creation-date: 2026-12-03
-last-updated: 2026-12-03
+last-updated: 2026-12-07
 status: draft
 ---
 
@@ -85,7 +85,7 @@ Content-Type: text/event-stream
 {"type":"rename","path":"/workspace/a.txt","new_path":"/workspace/b.txt","is_dir":false,"timestamp":1764748805001}
 ```
 
-The server resolves and checks `path` the way `/directories/list` does, then arms an inotify watcher. The first event is `init`, so a client knows the watch is live before it triggers any work. Events then follow as they happen, with the existing 3 s `ping` in between. The stream ends when the client disconnects, when the watched directory itself goes away (removed, moved, or its filesystem unmounted), or when execd shuts down.
+The server resolves and checks `path` the way `/directories/list` does, then arms an inotify watcher. The first event is `init`, so a client knows the watch is live before it triggers any work. Events then follow as they happen, with the existing 3 s `ping` in between. The stream ends when the client disconnects, when the watched directory itself goes away (removed, moved, or its filesystem unmounted), when `POST /internal/init` moves the sandbox to a new allocation or rotates its access token, or when execd shuts down.
 
 The same handler is mounted under `/v1/filesystem/{uid}/{gid}/files/watch`. That prefix runs each request in a worker process with the caller's credentials and streams the response back through a reverse proxy, so the watch only sees directories that user can read. For a watch, that worker lives as long as the stream.
 
@@ -119,6 +119,7 @@ async with sandbox.files.watch("/workspace", recursive=True) as events:
 | A slow client causes unbounded buffering | A bounded per-stream queue. When it is full, change events are dropped and one `overflow` is sent once there is room. Kernel `IN_Q_OVERFLOW` maps to the same event. Events that end the stream are never dropped. |
 | Event storms from tight write loops | `write` events are merged only while they wait in the queue: if the newest queued event is a `write` for the same path, the new one is folded into it. Nothing is delayed by a timer and order across paths is unchanged. |
 | A watch leaks information across users | Identity routes run the watcher with the caller's uid/gid, so the kernel refuses watches on unreadable directories, and a watched directory whose permissions change is rechecked and dropped if access is gone. The root routes keep today's semantics: they can already list any directory execd can read. |
+| A watch outlives a re-allocation or token rotation and keeps streaming to a caller the new binding wouldn't admit | Streams are tied to the binding they were admitted under and end when `POST /internal/init` changes the allocation or the access token hash, using the same check as `/metrics/watch` (see Runtime binding changes). |
 | Open watches delay execd shutdown | Watch streams are tied to a server-level context that is cancelled when shutdown starts, so they end promptly instead of waiting for the shutdown timeout. |
 
 ## Design Details
@@ -162,7 +163,9 @@ Clients must ignore unknown event types and fields, as the spec already asks of 
 
 The controller only turns those events into stream events and applies the `events` filter.
 
-**Identity routes.** The parent execd process admits the request before starting the worker and passes the effective per-stream limits to the worker on its command line, because the worker runs with a cleared environment and doesn't read execd's flags. The parent can't see how many directories a worker is watching, so an identity-route stream reserves its full per-stream limit from the global directory budget for as long as it runs; streams on the root routes are charged for the directories they actually watch. The worker lives until the stream ends.
+**Identity routes.** The parent execd process admits the request before starting the worker and passes the effective per-stream limits to the worker on its command line, because the worker runs with a cleared environment and doesn't read execd's flags. The parent can't see how many directories a worker is watching, so a recursive identity-route stream reserves its full per-stream limit from the global directory budget for as long as it runs. A non-recursive one watches only its root, so it reserves 1 and passes 1 to the worker as its directory limit; with the defaults, non-recursive identity watches then run into the stream cap, not the directory budget. Streams on the root routes are charged for the directories they actually watch. The worker lives until the stream ends.
+
+**Runtime binding changes.** The access token is checked only when a request starts, but a watch can outlive a `POST /internal/init` that hands the sandbox to a new allocation or rotates its access token. The parent execd process keeps the binding snapshot it admitted the stream under and ends the stream as soon as the current binding fails the check `/metrics/watch` applies before each frame: a different allocation, or a different access token hash. A renewal of the same allocation with the same credentials keeps the stream. So that this doesn't wait for the next event, the `binding` package gains a change notification that `Apply` fires; the root routes then send `error` and end, and identity routes cancel the proxied request, which stops the worker and closes the stream.
 
 **Configuration.** Following execd's `EXECD_<NAME>` env and kebab-case flag convention in `pkg/flag`:
 
@@ -197,8 +200,8 @@ The initial request is an idempotent GET with nothing delivered yet, so SDKs may
 | Area | Cases |
 |---|---|
 | `pkg/watch` unit tests (Linux) | Each event type for files and directories, with `is_dir`; rename within, out of and into the tree; a rename whose halves are separated by unrelated events still paired, with order kept; a directory moved within the tree, then a file written in its subdirectory, reported at the new path; a directory moved out, with no later events from it; recursion picking up a new subdirectory and files created in it before its watch was added; staging-name filtering for a staged upload; queue merging of `write`; queue and kernel overflow each producing one `overflow` and leaving recursion complete, including a directory moved out during the overflow whose watch is removed; per-stream, global and `ENOSPC` limits; the root removed, moved and unmounted each ending the stream with the documented event. |
-| Controller tests | Pre-stream errors (missing, not a directory, symlink root, bad `events`, caps) return JSON with the documented status; `init` is the first event; pings arrive at the interval; an `events` filter does not stop subdirectory tracking; client disconnect and execd shutdown both release the watcher and the stream slot promptly. |
-| Identity routes | Watching a directory the given uid can't read fails before the stream starts; events for a readable directory arrive through the worker; a watched subdirectory chmodded away from the uid is dropped with `overflow`, and the root chmodded away ends the stream with `error`; identity streams count against the parent's stream cap and reserve their per-stream limit from the global budget; the worker exits when the client disconnects. |
+| Controller tests | Pre-stream errors (missing, not a directory, symlink root, bad `events`, caps) return JSON with the documented status; `init` is the first event; pings arrive at the interval; an `events` filter does not stop subdirectory tracking; client disconnect and execd shutdown both release the watcher and the stream slot promptly; `POST /internal/init` with a new allocation or a rotated token ends an open stream with `error`, while a renewal with the same credentials keeps it. |
+| Identity routes | Watching a directory the given uid can't read fails before the stream starts; events for a readable directory arrive through the worker; a watched subdirectory chmodded away from the uid is dropped with `overflow`, and the root chmodded away ends the stream with `error`; identity streams count against the parent's stream cap; a recursive one reserves its per-stream limit from the global budget and a non-recursive one reserves 1, so with the defaults a fifth non-recursive identity watch still starts; a binding change stops the worker and closes the stream; the worker exits when the client disconnects. |
 | Runtimes | Run the controller and SDK e2e tests on runc, gVisor and Kata where CI has them, and inside a Fast Sandbox guest; record which runtimes see changes on host-backed volumes. |
 | SDKs | Parsing of every event type and of unknown types; cancellation releases the HTTP connection; `overflow` is surfaced, not swallowed; no retry after `init`; an e2e test per SDK that starts a watch, writes a file through the files API and receives the event. |
 
