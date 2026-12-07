@@ -22,11 +22,34 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"golang.org/x/sys/unix"
 )
+
+const dirSyncLockCount = 64
+
+type parentDirKey struct {
+	dev uint64
+	ino uint64
+}
+
+var (
+	dirCreateLocks [dirSyncLockCount]sync.Mutex
+	unsyncedDirs   sync.Map // parentDirKey -> struct{}: parents whose new entries are not yet fsynced
+)
+
+func dirCreateLock(key parentDirKey) *sync.Mutex {
+	hash := key.dev*1099511628211 ^ key.ino
+	return &dirCreateLocks[hash%dirSyncLockCount]
+}
+
+func isDirUnsynced(key parentDirKey) bool {
+	_, ok := unsyncedDirs.Load(key)
+	return ok
+}
 
 func openNoFollow(path string) (*os.File, error) {
 	return openNoFollowWithFlags(path, unix.O_CREAT|unix.O_RDWR|unix.O_APPEND|unix.O_NONBLOCK, 0o640)
@@ -133,17 +156,29 @@ func mkdirAllNoFollowWithSync(path string, mode os.FileMode, syncFD func(int) er
 		if part == "." || part == ".." {
 			return api.Permanent(fmt.Errorf("durable directory path %q has an unsafe component", clean))
 		}
+		var parentStat unix.Stat_t
+		if err := unix.Fstat(dirFD, &parentStat); err != nil {
+			return classifyPathError("stat durable directory", clean, err)
+		}
+		parentKey := parentDirKey{dev: uint64(parentStat.Dev), ino: uint64(parentStat.Ino)}
+		lock := dirCreateLock(parentKey)
+		lock.Lock()
 		created := false
 		if err := unix.Mkdirat(dirFD, part, uint32(mode.Perm())); err == nil {
 			created = true
+			unsyncedDirs.Store(parentKey, struct{}{})
 		} else if !errors.Is(err, unix.EEXIST) {
+			lock.Unlock()
 			return classifyPathError("create durable directory", clean, err)
 		}
-		if created {
+		if created || isDirUnsynced(parentKey) {
 			if err := syncDirectoryFD(dirFD, clean, syncFD); err != nil {
+				lock.Unlock()
 				return err
 			}
+			unsyncedDirs.Delete(parentKey)
 		}
+		lock.Unlock()
 		nextFD, err := unix.Openat(dirFD, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return classifyPathError("open durable directory", clean, err)
@@ -191,6 +226,21 @@ func renameNoReplace(oldPath, newPath string) error {
 	}
 	if removeErr := unix.Unlinkat(oldDirFD, oldName, 0); removeErr != nil {
 		return classifyPathError("remove temporary finalization marker", cleanOldPath, removeErr)
+	}
+	return nil
+}
+
+func removeFile(path string) error {
+	dirFD, name, clean, err := openParentNoFollow(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+	if err := unix.Unlinkat(dirFD, name, 0); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return os.ErrNotExist
+		}
+		return classifyPathError("remove durable file", clean, err)
 	}
 	return nil
 }
