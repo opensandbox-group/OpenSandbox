@@ -702,7 +702,7 @@ func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
 	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.200")))
 
 	// Carried drops stay relevant when re-applied under the same split policy.
-	kept := drops.stillRelevant(newPol, nil)
+	kept := drops.stillRelevant(newPol)
 	require.True(t, kept.Matches(netip.MustParseAddr("203.0.113.100")))
 	require.False(t, kept.Matches(netip.MustParseAddr("203.0.113.10")))
 
@@ -735,7 +735,7 @@ func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
 	require.True(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
 	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.200"), 443))
 
-	keptPort := portDrops.stillRelevant(newPort, nil)
+	keptPort := portDrops.stillRelevant(newPort)
 	require.True(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
 	require.False(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
 }
