@@ -91,9 +91,10 @@ type Options struct {
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
+var errStaticPlanExpired = errors.New("nftables replacement expired before submission")
 
 type Manager struct {
-	run          runner
+	run          runner // Raw nft runner; full table writes add telemetry at submission.
 	opts         Options
 	mu           sync.Mutex
 	quiesced     atomic.Bool
@@ -134,7 +135,7 @@ func newManager(r runner, opts Options) *Manager {
 		opts.ConnectionRefreshInterval = defaultConnectionRefreshInterval
 	}
 	return &Manager{
-		run:     runner(opts.DropTelemetry.Wrap(droptelemetry.Runner(r), dropReason)),
+		run:     r,
 		opts:    opts,
 		tracker: newConnectionTracker(),
 		domains: make(map[string]*resolvedDomain),
@@ -151,31 +152,15 @@ func (m *Manager) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) erro
 	var buildDrops staticDropBuilder
 	if !m.lastDrops.Empty() && m.now().Sub(m.lastDropsAt) < establishedCarryTTL() {
 		buildDrops = func(at time.Time) (EstablishedDrops, time.Time) {
-			learned, expiry := m.liveLearnedAddrsLocked(at)
-			drops := m.lastDrops.stillRelevant(p, learned)
-			return drops, expiry
-		}
-	}
-	_, err := m.applyStaticDropEstablishedLocked(ctx, p, buildDrops, nil, m.lastDropsAt)
-	return err
-}
-
-// liveLearnedAddrsLocked returns live DNS addresses and their earliest expiry.
-func (m *Manager) liveLearnedAddrsLocked(now time.Time) (addrs []netip.Addr, nextExpiry time.Time) {
-	for _, entry := range m.domains {
-		if entry == nil {
-			continue
-		}
-		for addr, lease := range entry.addresses {
-			if expiry := lease.deadline(); expiry.After(now) {
-				addrs = append(addrs, addr)
-				if nextExpiry.IsZero() || expiry.Before(nextExpiry) {
-					nextExpiry = expiry
-				}
+			expiry := m.lastDropsAt.Add(establishedCarryTTL())
+			if !expiry.After(at) {
+				return EstablishedDrops{}, time.Time{}
 			}
+			return m.lastDrops.stillRelevant(p), expiry
 		}
 	}
-	return addrs, nextExpiry
+	_, err := m.applyStaticDropEstablishedLocked(ctx, p, buildDrops, nil, m.lastDropsAt, dropReason)
+	return err
 }
 
 // applyStaticDropEstablished applies p like ApplyStatic, and when drops is
@@ -197,7 +182,7 @@ func (m *Manager) applyStaticDropEstablished(ctx context.Context, p *policy.Netw
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	fixedDrops := func(time.Time) (EstablishedDrops, time.Time) { return drops, time.Time{} }
-	return m.applyStaticDropEstablishedLocked(ctx, p, fixedDrops, flows, m.now())
+	return m.applyStaticDropEstablishedLocked(ctx, p, fixedDrops, flows, m.now(), dropReason)
 }
 
 // ApplyStaticComputingEstablishedDrops snapshots DNS leases, computes the
@@ -220,7 +205,7 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 		prior, live := m.snapshotResolvedDomainsLocked(at)
 		return computeEstablishedDrops(oldPol, newPol, prior, live), time.Time{}
 	}
-	return m.applyStaticDropEstablishedLocked(ctx, newPol, buildDrops, flows, m.now())
+	return m.applyStaticDropEstablishedLocked(ctx, newPol, buildDrops, flows, m.now(), dropReason)
 }
 
 func snapshotTeardownFlows() []byte {
@@ -232,7 +217,6 @@ func snapshotTeardownFlows() []byte {
 }
 
 type staticApplyPlan struct {
-	script         string
 	drops          EstablishedDrops
 	domains        map[string]*resolvedDomain
 	leases         map[netip.Addr]time.Time
@@ -241,11 +225,9 @@ type staticApplyPlan struct {
 	nextExpiry     time.Time
 }
 
-// In addition to carried grants, plain reloads may consult live addresses
-// from removed sources to avoid tearing down flows without an explicit opt-in.
 type staticDropBuilder func(time.Time) (EstablishedDrops, time.Time)
 
-func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, flows []byte, committedAt time.Time) (int, error) {
+func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, flows []byte, committedAt time.Time, classify func(string) droptelemetry.Reason) (int, error) {
 	if m.quiesced.Load() {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
 	}
@@ -257,19 +239,11 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
-	plan, err := m.prepareStaticApplyLocked(ctx, p, buildDrops, true)
-	if err != nil {
-		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
-	}
-	if _, err = m.run(ctx, plan.script); IsMissingTableError(err, tableName) {
+	plan, err := m.runStaticApplyLocked(ctx, p, buildDrops, true, classify)
+	if IsMissingTableError(err, tableName) {
 		// The first batch may have spent part or all of a lease. Re-plan before
 		// retrying instead of reusing relative timeouts or stale keeps.
-		fallback, retryErr := m.prepareStaticApplyLocked(ctx, p, buildDrops, false)
-		if retryErr != nil {
-			retryErr = &ApplyError{Effect: ApplyUnchanged, Err: retryErr}
-		} else {
-			_, retryErr = m.run(ctx, fallback.script)
-		}
+		fallback, retryErr := m.runStaticApplyLocked(ctx, p, buildDrops, false, classify)
 		if retryErr == nil {
 			plan, err = fallback, nil
 		} else {
@@ -314,9 +288,9 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	return matched, nil
 }
 
-func (m *Manager) prepareStaticApplyLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, replace bool) (staticApplyPlan, error) {
-	// Reserve space for decimal seconds so we can fill timeouts after all
-	// address formatting and fallback rewriting. Spaces are nft whitespace.
+func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, replace bool, classify func(string) droptelemetry.Reason) (staticApplyPlan, error) {
+	// Reserve space for timeouts so address formatting and telemetry
+	// instrumentation both finish before the final expiry check.
 	const timeoutSlot = "          " // Enough digits for a time.Duration in seconds.
 	type timedElement struct {
 		offset int
@@ -325,7 +299,7 @@ func (m *Manager) prepareStaticApplyLocked(ctx context.Context, p *policy.Networ
 	at := m.tracker.now()
 	for {
 		if err := ctx.Err(); err != nil {
-			return staticApplyPlan{}, err
+			return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
 		}
 		plan := m.retainedDomainLeasesLocked(p, at, buildDrops != nil)
 		if buildDrops != nil {
@@ -334,10 +308,19 @@ func (m *Manager) prepareStaticApplyLocked(ctx context.Context, p *policy.Networ
 			if !dropExpiry.IsZero() && (plan.nextExpiry.IsZero() || dropExpiry.Before(plan.nextExpiry)) {
 				plan.nextExpiry = dropExpiry
 			}
+			if plan.drops.guardWholeDNS {
+				if err := m.keepOrdinaryWholeDNSLocked(&plan, p, at); err != nil {
+					at = m.tracker.now()
+					if !plan.nextExpiry.After(at) {
+						continue
+					}
+					return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
+				}
+			}
 		}
 		script, err := buildRuleset(p, m.opts, plan.drops)
 		if err != nil {
-			return staticApplyPlan{}, err
+			return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
 		}
 		renderedAt := m.tracker.now()
 		if !plan.nextExpiry.IsZero() && !plan.nextExpiry.After(renderedAt) {
@@ -359,18 +342,17 @@ func (m *Manager) prepareStaticApplyLocked(ctx context.Context, p *policy.Networ
 				b.WriteString(timeoutSlot + "s }\n")
 			}
 		}
-		if !plan.nextExpiry.IsZero() {
-			readyAt := m.tracker.now()
-			if !plan.nextExpiry.After(readyAt) {
-				// Recompute both grants and teardown when membership changes.
-				at = readyAt
-				continue
-			}
-			if len(elements) != 0 {
+		// Wrap renders telemetry first, then calls this submitter.
+		submit := m.opts.DropTelemetry.Wrap(func(ctx context.Context, rendered string) ([]byte, error) {
+			if !plan.nextExpiry.IsZero() {
+				at = m.tracker.now()
+				if !plan.nextExpiry.After(at) {
+					return nil, errStaticPlanExpired
+				}
 				raw := b.Bytes()
 				var digits [len(timeoutSlot)]byte
 				for _, elem := range elements {
-					remaining := elem.expiry.Sub(readyAt)
+					remaining := elem.expiry.Sub(at)
 					seconds := remaining / time.Second
 					if remaining%time.Second != 0 {
 						seconds++
@@ -379,11 +361,19 @@ func (m *Manager) prepareStaticApplyLocked(ctx context.Context, p *policy.Networ
 					end := elem.offset + len(timeoutSlot)
 					copy(raw[end-len(ttl):end], ttl)
 				}
-				script += string(raw)
+				if len(raw) != 0 {
+					rendered += string(raw)
+					at = m.tracker.now()
+					if !plan.nextExpiry.After(at) {
+						return nil, errStaticPlanExpired
+					}
+				}
 			}
+			return m.run(ctx, rendered)
+		}, classify)
+		if _, err := submit(ctx, script); err != errStaticPlanExpired {
+			return plan, err
 		}
-		plan.script = script
-		return plan, nil
 	}
 }
 
@@ -397,8 +387,8 @@ func (m *Manager) retainedDomainLeasesLocked(p *policy.NetworkPolicy, now time.T
 		return plan
 	}
 	for name, current := range m.domains {
-		// Revocations use historical addresses. Only sources the replacement
-		// still allows can change the teardown decision when they expire.
+		// Only permitted DNS names contribute to lease replay and name-based
+		// teardown. Ordinary default-allow capture handles direct IP admission separately.
 		if p.Evaluate(name) != policy.ActionAllow {
 			continue
 		}
@@ -542,7 +532,7 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	script := fmt.Sprintf("delete table inet %s\n", tableName)
-	_, err := m.run(ctx, script)
+	_, err := m.opts.DropTelemetry.Wrap(droptelemetry.Runner(m.run), dropReason)(ctx, script)
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if !strings.Contains(msg, "no such file") && !strings.Contains(msg, "does not exist") {
@@ -666,9 +656,8 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 		b.WriteString(buildTelemetryStatic(tableName, ep))
 	}
 	portDeny, portAllow := p.PortScopedRules()
-	// Explicit denies come before the DNS-learned accepts, mirroring the
-	// new-connection path: an allowed domain that re-resolves to an explicitly
-	// denied IP (shared CDN) must not resurrect a flow the caller asked to kill.
+	// Explicit withdrawals precede DNS accepts so a shared address
+	// cannot resurrect a flow the caller asked to kill.
 	writeEstablishedTargets(&b, drops.DenyAddrs, drops.DenyPrefixes, drops.DenyPortDrops, "drop")
 	wholeVerdict := "accept"
 	if drops.guardWholeDNS && (opts.BlockDoT || opts.BlockDoH443 || len(portDeny)+len(denyV4)+len(denyV6) != 0) {
@@ -681,9 +670,10 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV4Set, wholeVerdict)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV6Set, wholeVerdict)
-	// Then still-allowed destinations (keeps and the static allow sets), then
-	// removed allows, then the blanket verdict.
 	writeEstablishedTargets(&b, drops.KeepAddrs, drops.KeepPrefixes, drops.KeepPorts, "accept")
+	if len(drops.wholeDNSKeeps) != 0 {
+		writeWholeDNSEstablishedKeeps(&b, drops.wholeDNSKeeps, opts.BlockDoT)
+	}
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, chainName, allowV4Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, allowV6Set)
 	writeEstablishedTargets(&b, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
