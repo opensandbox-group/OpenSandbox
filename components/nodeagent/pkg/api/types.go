@@ -263,6 +263,12 @@ type Source interface {
 	Stop(context.Context) error
 }
 
+// FinalizeReplayFence fences startup StreamEnd emission behind finalize replay.
+type FinalizeReplayFence interface{ HoldFinalizeReplay() func() }
+
+// EndAckChecker reports whether an in-flight StreamEnd token is already ACKed.
+type EndAckChecker interface{ IsEndAcknowledged(EndToken) bool }
+
 // RetryableError classifies whether retrying an operation with unchanged
 // inputs and configuration can succeed.
 type RetryableError interface {

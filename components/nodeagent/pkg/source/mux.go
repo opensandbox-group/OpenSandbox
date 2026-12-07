@@ -34,6 +34,11 @@ type Child struct {
 	Source api.Source
 }
 
+type inflightEnd struct {
+	token   api.EndToken
+	retract chan struct{}
+}
+
 // Mux fans several Sources into one event channel, routes acknowledgements
 // back to the emitting Source, and enforces per-Source stream namespacing. It
 // implements api.Source.
@@ -49,6 +54,7 @@ type Mux struct {
 	cancel  context.CancelFunc
 	active  []Child
 	done    chan struct{}
+	ends    map[string]*inflightEnd
 }
 
 // NewMux validates the child set: names must be unique, non-empty, and
@@ -170,13 +176,45 @@ func (m *Mux) Acknowledge(ctx context.Context, results []api.AckResult) error {
 	return child.Acknowledge(ctx, results)
 }
 
-// AcknowledgeEnd routes a stream-end acknowledgement to the emitting child.
+// HoldFinalizeReplay installs a startup finalize-replay fence on supporting children.
+func (m *Mux) HoldFinalizeReplay() func() {
+	var releases []func()
+	for _, child := range m.children {
+		if fenced, ok := child.Source.(api.FinalizeReplayFence); ok {
+			releases = append(releases, fenced.HoldFinalizeReplay())
+		}
+	}
+	return sync.OnceFunc(func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+}
+
+// AcknowledgeEnd routes a stream-end acknowledgement and retracts any parked StreamEnd.
 func (m *Mux) AcknowledgeEnd(ctx context.Context, token api.EndToken) error {
 	child := m.byName[token.Source]
 	if child == nil {
 		return api.Permanent(fmt.Errorf("end token refers to unknown Source %q", token.Source))
 	}
-	return child.AcknowledgeEnd(ctx, token)
+	if err := child.AcknowledgeEnd(ctx, token); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if slot := m.ends[token.Source]; slot != nil && slot.token.Equal(token) {
+		delete(m.ends, token.Source)
+		close(slot.retract)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Mux) clearInflightEnd(source string, slot *inflightEnd) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ends[source] == slot {
+		delete(m.ends, source)
+	}
 }
 
 // Stop cancels the run context, stops every active child, and waits for the
@@ -218,6 +256,28 @@ func (m *Mux) forward(ctx context.Context, child Child, events <-chan api.Source
 			if err != nil {
 				m.fail(err)
 				return
+			}
+			if normalized.End != nil {
+				slot := &inflightEnd{token: normalized.End.EndToken.Clone(), retract: make(chan struct{})}
+				m.mu.Lock()
+				if checker, ok := child.Source.(api.EndAckChecker); ok && checker.IsEndAcknowledged(slot.token) {
+					m.mu.Unlock()
+					continue
+				}
+				if m.ends == nil {
+					m.ends = make(map[string]*inflightEnd, len(m.children))
+				}
+				m.ends[child.Name] = slot
+				m.mu.Unlock()
+				select {
+				case out <- normalized:
+				case <-slot.retract:
+				case <-ctx.Done():
+					m.clearInflightEnd(child.Name, slot)
+					return
+				}
+				m.clearInflightEnd(child.Name, slot)
+				continue
 			}
 			select {
 			case out <- normalized:
