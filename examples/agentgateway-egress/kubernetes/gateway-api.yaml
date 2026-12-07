@@ -1,8 +1,8 @@
-# Kubernetes Gateway API manifests for agentgateway v1.7.0+ with OpenSandbox
+# Kubernetes Gateway API manifests for agentgateway v1.8.0+ with OpenSandbox
 # Egress Forward Mode.
 #
-# Requires Kubernetes >= 1.30 with Gateway API v1.6.3 standard CRDs (serving
-# gateway.networking.k8s.io/v1 TLSRoute) and the agentgateway v1.7.0+ controller.
+# Requires Kubernetes >= 1.30 with Gateway API v1.7.0 standard CRDs (serving
+# gateway.networking.k8s.io/v1 TLSRoute) and the agentgateway v1.8.0+ controller.
 # For Kubernetes < 1.30 or CRD-free deployments, use standalone-https.yaml instead.
 #
 # Replace the demo Proxy-Authorization token before production use.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional OpenTelemetry integration for Server and SDK metrics."""
+"""Optional OpenTelemetry integration for Server metrics and distributed tracing."""
 
 from opensandbox_server.integrations.otel.metrics import (
     record_http_request_duration,
@@ -20,10 +20,24 @@ from opensandbox_server.integrations.otel.metrics import (
     setup_otel_metrics,
     shutdown_otel_metrics,
 )
+from opensandbox_server.integrations.otel.tracing import (
+    extract_http_context,
+    get_tracer,
+    inject_grpc_metadata,
+    is_tracing_enabled,
+    setup_otel_tracing,
+    shutdown_otel_tracing,
+)
 
 __all__ = [
+    "extract_http_context",
+    "get_tracer",
+    "inject_grpc_metadata",
+    "is_tracing_enabled",
     "record_http_request_duration",
     "record_sandbox_create_duration",
     "setup_otel_metrics",
+    "setup_otel_tracing",
     "shutdown_otel_metrics",
+    "shutdown_otel_tracing",
 ]

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/resources"
 )
 
@@ -54,28 +55,24 @@ func TestDiskIORebaser(t *testing.T) {
 }
 
 func TestCoreMetricsAndResourceFailures(t *testing.T) {
-	originalProcess, originalCPU, originalMemory, originalNetwork := systemProcessCount, systemCPUUsagePercent, systemMemoryStats, systemNetworkIOBytes
+	originalProcess, originalNetwork := systemProcessCount, systemNetworkIOBytes
 	originalDiskUsage, originalDiskIO, originalIsolation := systemDiskUsages, systemDiskIO, isolationStatsProvider
 	t.Cleanup(func() {
-		systemProcessCount, systemCPUUsagePercent, systemMemoryStats, systemNetworkIOBytes = originalProcess, originalCPU, originalMemory, originalNetwork
+		systemProcessCount, systemNetworkIOBytes = originalProcess, originalNetwork
 		systemDiskUsages, systemDiskIO, isolationStatsProvider = originalDiskUsage, originalDiskIO, originalIsolation
 	})
 
 	var readErr error
-	var memoryReads int
 	systemProcessCount = func() (int64, error) { return 0, readErr }
-	systemCPUUsagePercent = func() (float64, error) { return 0, readErr }
-	systemMemoryStats = func() (resources.MemoryUsage, error) {
-		memoryReads++
-		return resources.MemoryUsage{UsedBytes: 0, TotalBytes: 1024}, readErr
-	}
 	systemNetworkIOBytes = func() (int64, int64, error) { return 0, 0, readErr }
 	systemDiskUsages = func() []resources.DiskUsage {
 		return []resources.DiskUsage{{Mountpoint: "/", FSType: "ext4", Source: "/dev/vda", UsedBytes: 256, TotalBytes: 1024}}
 	}
 	systemDiskIO = func() (resources.DiskIO, bool) { return resources.DiskIO{ReadBytes: 10, WrittenBytes: 20}, true }
 	SetIsolationStatsProvider(func() IsolationStats { return IsolationStats{ActiveSessions: 1} })
-	reader := setupMetricsReader(t)
+	reader := setupMetricsReaderWithSnapshot(t, func() (resources.Snapshot, bool) {
+		return resources.Snapshot{CPUErr: readErr, MemoryErr: readErr}, true
+	})
 	ctx := context.Background()
 	RecordHTTPRequest(ctx, "GET", "/files", 200, 1)
 	RecordExecutionDuration(ctx, "run_code", "success", 1)
@@ -93,7 +90,6 @@ func TestCoreMetricsAndResourceFailures(t *testing.T) {
 	for _, name := range wantNames {
 		require.Contains(t, metrics, name)
 	}
-	require.Equal(t, 1, memoryReads)
 
 	affected := []string{"execd.system.process.count", "execd.system.cpu.usage", "execd.system.memory.usage_bytes", "execd.system.memory.limit_bytes", "execd.system.network.io.bytes"}
 	readErr = errors.New("sample unavailable")
@@ -102,19 +98,75 @@ func TestCoreMetricsAndResourceFailures(t *testing.T) {
 		require.NotContains(t, metrics, name)
 	}
 	require.Contains(t, metrics, "execd.system.disk.usage_bytes")
-	require.Equal(t, 2, memoryReads)
 
 	readErr = nil
 	metrics = collectMetrics(t, reader)
 	for _, name := range affected {
 		require.Contains(t, metrics, name)
 	}
-	require.Equal(t, 3, memoryReads)
-	usage := metrics["execd.system.memory.usage_bytes"].Data.(metricdata.Gauge[int64])
-	limit := metrics["execd.system.memory.limit_bytes"].Data.(metricdata.Gauge[int64])
+}
+
+func TestResourceMetricsReadOneSnapshotPerCollection(t *testing.T) {
+	const (
+		cpuName   = "execd.system.cpu.usage"
+		usageName = "execd.system.memory.usage_bytes"
+		limitName = "execd.system.memory.limit_bytes"
+	)
+	sample := resources.Snapshot{
+		Memory: resources.MemoryUsage{TotalBytes: 1024},
+		Binding: &binding.RuntimeBinding{
+			SandboxID: "sampled", Generation: 3, TelemetryAttrs: map[string]string{"tenant": "sandbox-tenant"},
+		},
+	}
+	previous := binding.Current()
+	t.Cleanup(func() { binding.Apply(previous) })
+	var reads int
+	var published bool
+	reader := setupMetricsReaderWithSnapshot(t, func() (resources.Snapshot, bool) {
+		reads++
+		// Simulate rebind directly after reading the snapshot. The gauges
+		// must all be attributed to the binding that owned the sample.
+		binding.Apply(&binding.RuntimeBinding{SandboxID: "rebound", Generation: 4})
+		return sample, published
+	})
+	collect := func() map[string]metricdata.Metrics {
+		t.Helper()
+		before := reads
+		result := collectMetrics(t, reader)
+		require.Equal(t, before+1, reads)
+		return result
+	}
+	metrics := collect()
+	for _, name := range []string{cpuName, usageName, limitName} {
+		require.NotContains(t, metrics, name)
+	}
+
+	published = true
+	sample.CPUErr = errors.New("CPU unavailable")
+	metrics = collect()
+	require.NotContains(t, metrics, cpuName)
+	usage := metrics[usageName].Data.(metricdata.Gauge[int64])
+	limit := metrics[limitName].Data.(metricdata.Gauge[int64])
 	require.Len(t, usage.DataPoints, 1)
 	require.Len(t, limit.DataPoints, 1)
 	require.Zero(t, usage.DataPoints[0].Value)
 	require.Equal(t, int64(1024), limit.DataPoints[0].Value)
 	require.Equal(t, usage.DataPoints[0].Attributes, limit.DataPoints[0].Attributes)
+
+	sample.CPUErr = nil
+	sample.MemoryErr = errors.New("memory unavailable")
+	metrics = collect()
+	require.NotContains(t, metrics, usageName)
+	require.NotContains(t, metrics, limitName)
+	cpu := metrics[cpuName].Data.(metricdata.Gauge[float64])
+	require.Len(t, cpu.DataPoints, 1)
+	require.Zero(t, cpu.DataPoints[0].Value)
+	attrs := cpu.DataPoints[0].Attributes
+	require.Equal(t, usage.DataPoints[0].Attributes, attrs)
+	sandboxID, _ := attrs.Value("sandbox_id")
+	generation, _ := attrs.Value("generation")
+	tenant, _ := attrs.Value("tenant")
+	require.Equal(t, "sampled", sandboxID.AsString())
+	require.Equal(t, int64(3), generation.AsInt64())
+	require.Equal(t, "sandbox-tenant", tenant.AsString())
 }

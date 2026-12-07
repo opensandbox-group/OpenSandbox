@@ -52,8 +52,8 @@
 # All Kubernetes resources come from the charts via `helm template` + plain
 # `kubectl apply` (no helm release state); the only env-owned manifests are
 # the kind cluster config and the SandboxPool. The verify stages drive the
-# server through the published opensandbox CLI ("osb", installed fresh from
-# PyPI; OSB_BIN overrides); raw curl remains only for the calls the CLI
+# server through the published opensandbox CLI ("osb", built from the
+# checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
 # cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
@@ -98,7 +98,7 @@
 #                    registers the credential-bound verify stage on both
 #                    lanes; overlaybd runs the real exchange verification
 #   XFS_STATEROOT / XFS_SIZE  reflink StateRoot on/off and virtual size
-#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (latest from PyPI / preinstalled binary)
+#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (current checkout / preinstalled binary)
 #   SKIP_TOOL_INSTALL / SKIP_LEFTOVER_CLEAN / INOTIFY_VALUE
 #   IDLE_PAUSE=1     OSEP-0024 idle-pause/wake profile: Redis, server
 #                    [automation.idle_pause], gateway activity+wake flags,
@@ -107,9 +107,9 @@
 #   IDLE_PAUSE_PARK_BUDGET  gateway wake park budget (default 5s; set e.g. 100ms to
 #                    force every wake through the marked-503 + client-retry path)
 #   REDIS_IMAGE      Redis image for the idle-pause profile (default redis:7-alpine)
-#   OCI_STACK        OverlayBD OCI profile, default 1: in-cluster TLS
+#   OCI_STACK        OverlayBD profile, default 1: in-cluster TLS
 #                    registry (CA baked into the fsb images), the chart's
-#                    runtime.oci node stack, and a full overlaybd verify
+#                    runtime.overlaybd node stack, and a full overlaybd verify
 #                    pass beside native. Nodes need ublk support. 0 = native-only.
 #   ROOTFS_ONLY      0 = skip the FSEP-0001 rootfs-only snapshot verify on
 #                    both template lanes (native and overlaybd). On by
@@ -237,9 +237,9 @@ IMG_OCI_TOOLS="${IMAGE_OCI_TOOLS:-opensandbox/oci-tools:dev}"
 IMG_RUNTIME="${IMAGE_RUNTIME:-opensandbox/fsb-firecracker-runtime:dev}"
 IMG_EGRESS="${EGRESS_IMAGE:-docker.io/opensandbox/egress:latest}"
 
-# OverlayBD OCI stack, default on: one cluster serves both template paths.
+# OverlayBD stack, default on: one cluster serves both template paths.
 # Requires node ublk support (CONFIG_BLK_DEV_UBLK). Enables the in-cluster
-# TLS registry (CA baked into the fsb images), the chart's runtime.oci node
+# TLS registry (CA baked into the fsb images), the chart's runtime.overlaybd node
 # stack, the registry credentials/server setting, and the overlaybd verify
 # pass. OCI_STACK=0 is the native-only escape hatch.
 OCI_STACK="${OCI_STACK:-1}"
@@ -323,7 +323,7 @@ KUBECTL_VERSION="${KUBECTL_VERSION:-v1.31.0}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 
 # opensandbox CLI for the verify stages; installed by ensure_osb.
-OSB_PACKAGE="${OSB_PACKAGE:-opensandbox-cli}"
+OSB_PACKAGE="${OSB_PACKAGE:-$OSB_ROOT/cli}"
 OSB_BIN="${OSB_BIN:-}"
 OSB_VENV="$WORK/tools/osb-venv"
 
@@ -901,7 +901,7 @@ ensure_osb() {
 		fi
 		command -v uv >/dev/null 2>&1 \
 			|| die "uv is required to install the opensandbox CLI (or set OSB_BIN)"
-		log "installing the latest $OSB_PACKAGE into $OSB_VENV (uv)"
+		log "installing $OSB_PACKAGE into $OSB_VENV (uv)"
 		: > "$LOGS_DIR/osb-install.log"
 		rm -rf "$OSB_VENV"
 		# Fresh venv at its final path: venv console-script shebangs embed the
@@ -1765,10 +1765,16 @@ control_plane_up() {
 		--set runtime.image.tag="$(image_tag "$IMG_RUNTIME")" \
 		--set artifactStore.store="s3://$RUSTFS_BUCKET/publish" \
 		--set artifactStore.endpoint="$RUSTFS_ENDPOINT" \
-		--set runtime.oci.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
-		--set runtime.oci.poolLow=4 \
-		--set runtime.oci.poolHigh=8 \
-		--set runtime.oci.poolSizeGB=2
+		--set runtime.overlaybd.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
+		--set runtime.overlaybd.poolLow=4 \
+		--set runtime.overlaybd.poolHigh=8 \
+		--set runtime.overlaybd.poolSizeGB=2 \
+		--set runtime.resources.agent.requests.cpu=250m \
+		--set runtime.resources.agent.requests.memory=256Mi \
+		--set runtime.resources.janitor.requests.cpu=50m \
+		--set runtime.resources.janitor.requests.memory=64Mi \
+		--set runtime.resources.ublkd.requests.cpu=100m \
+		--set runtime.resources.ublkd.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
@@ -4681,7 +4687,7 @@ rootfs_only_verify() {
 		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
 	else
 		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
-			--resource cpu=1 --resource memory=512Mi --resource pids=128 \
+			--inherit-snapshot-resources \
 			--skip-health-check -o json 2>/dev/null)" \
 			|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
 	fi
@@ -4712,6 +4718,14 @@ rootfs_only_verify() {
 		[[ "$guest_kib" =~ ^[0-9]+$ ]] && (( guest_kib > 640 * 1024 && guest_kib <= 768 * 1024 )) \
 			|| fail "unexpected guest MemTotal: '$guest_kib' KiB for a 768Mi restore"
 		pass "memory-only restore retained source marker and 2 CPU quota; guest MemTotal=${guest_kib} KiB"
+	elif [[ "$POOL_MODE" == resource-aware ]]; then
+		local dimension source_limit restored_limit
+		for dimension in cpu memory; do
+			source_limit="$(kubectl_get "sandbox/$source_id" "{.spec.resources.limits.$dimension}")"
+			restored_limit="$(kubectl_get "sandbox/$restore_id" "{.spec.resources.limits.$dimension}")"
+			[[ -n "$source_limit" && "$restored_limit" == "$source_limit" ]] \
+				|| fail "restored $dimension limit '$restored_limit' differs from source '$source_limit'"
+		done
 	fi
 	pass "rootfs-only restore: sandbox cold-booted from the artifact (Running + /ping)"
 	dump_latency_evidence "$restore_id" "$rootfs_log_label cold boot" || true
@@ -5714,7 +5728,7 @@ case "$ACTION" in
 		fi
 		trap 'on_error up' ERR
 		run_stage "preflight + tooling" preflight
-		run_stage "opensandbox CLI (osb, latest from PyPI)" ensure_osb
+		run_stage "opensandbox CLI (osb, ${OSB_BIN:-$OSB_PACKAGE})" ensure_osb
 		run_stage "sysctl (fs.inotify)" sysctl_set
 		run_stage "fast-sandbox checkout @ pinned commit" ensure_fsb
 		run_stage "OCI registry CA + serving certificate" registry_ca_up

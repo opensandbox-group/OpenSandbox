@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
@@ -112,6 +113,63 @@ func (h *resolveHarness) postResolve(body string) *httptest.ResponseRecorder {
 func validResolveBody() string {
 	return `{"binding":"internal-api","sni":"api.internal.example.com",` +
 		`"request":{"scheme":"https","host":"api.internal.example.com","port":443,"method":"GET","path":"/v1/foo"}}`
+}
+
+func TestResolveGroupSendsBodyDigestOnlyToOptedInBindings(t *testing.T) {
+	store := testResolverReadyStore()
+	create := testExchangeVaultRequest()
+	legacy := create.Bindings[0]
+	legacy.Name = "legacy"
+	create.Bindings[0].Auth.BodyDigest = "sha256"
+	create.Bindings = append(create.Bindings, legacy)
+	state, err := store.Create(create, testExchangePolicy(t))
+	require.NoError(t, err)
+	require.Equal(t, "sha256", state.Bindings[0].Auth.BodyDigest)
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer", BodyDigest: "sha256"}, snapshot.Bindings[0].Exchange)
+
+	handler := NewResolveHandler(func(*http.Request) (ResolveAccess, *ResolveAccessError) {
+		return ResolveAccess{SandboxID: "sbx_digest", Store: store}, nil
+	})
+	handler.audit = func(ResolveAuditEvent) {}
+	frames := map[string]ResolveInput{}
+	var framesMu sync.Mutex
+	handler.newClient = func(string) (ResolverClient, error) {
+		return testResolverClientFunc(func(_ context.Context, input ResolveInput) (*ResolverDecision, error) {
+			framesMu.Lock()
+			frames[input.Binding] = input
+			framesMu.Unlock()
+			header := "x-" + input.Binding
+			return &ResolverDecision{
+				Headers:  map[string]string{header: "signed"},
+				Suppress: map[string]struct{}{header: {}},
+			}, nil
+		}), nil
+	}
+	body := strings.Replace(validResolveBody(), `"binding":"internal-api"`, `"bindings":["legacy","internal-api"]`, 1)
+	post := func(body string) *httptest.ResponseRecorder {
+		return (&resolveHarness{handler: handler}).postResolve(body)
+	}
+	require.Equal(t, http.StatusBadRequest, post(body).Code)
+	require.Empty(t, frames)
+
+	digest := strings.Repeat("12ab", 16)
+	withDigest := func(value string) string {
+		return strings.Replace(body, `"request":{`, `"request":{"bodySha256":"`+value+`",`, 1)
+	}
+	require.Equal(t, http.StatusBadRequest, post(withDigest(strings.ToUpper(digest))).Code)
+	require.Empty(t, frames)
+
+	response := post(withDigest(digest))
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Len(t, frames, 2)
+	optedIn, err := marshalResolveInput(frames["internal-api"])
+	require.NoError(t, err)
+	require.Contains(t, string(optedIn), `"bodySha256":"`+digest+`"`)
+	unchanged, err := marshalResolveInput(frames["legacy"])
+	require.NoError(t, err)
+	require.NotContains(t, string(unchanged), "bodySha256")
 }
 
 func TestResolveHandlerHappyPath(t *testing.T) {
@@ -549,6 +607,8 @@ func TestResolveHandlerScopedInvalidationBindingTouchedFails(t *testing.T) {
 }
 
 func TestResolveHandlerSubjectReplacementInvalidates(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "4")
+	t.Setenv(constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox, "2")
 	storeA := testResolverReadyStore()
 	_, createErrA := storeA.Create(testExchangeVaultRequest(), testExchangePolicy(t))
 	require.NoError(t, createErrA)
@@ -558,7 +618,7 @@ func TestResolveHandlerSubjectReplacementInvalidates(t *testing.T) {
 
 	mu := sync.Mutex{}
 	current := ResolveAccess{SandboxID: "sbx-original", Store: storeA}
-	handler := NewResolveHandler(func(*http.Request) (ResolveAccess, *ResolveAccessError) {
+	handler := NewFastSandboxResolveHandler(func(*http.Request) (ResolveAccess, *ResolveAccessError) {
 		mu.Lock()
 		defer mu.Unlock()
 		return current, nil
@@ -567,14 +627,15 @@ func TestResolveHandlerSubjectReplacementInvalidates(t *testing.T) {
 	handler.newClient = func(string) (ResolverClient, error) { return client, nil }
 	client.decision = &ResolverDecision{Headers: map[string]string{}, Redactions: []string{}}
 
-	completed := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
+	resolve := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/credential-vault/_resolve", strings.NewReader(validResolveBody()))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
-		completed <- rec
-	}()
+		return rec
+	}
+	completed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { completed <- resolve() }()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && len(client.recorded()) == 0 {
 		time.Sleep(5 * time.Millisecond)
@@ -594,6 +655,11 @@ func TestResolveHandlerSubjectReplacementInvalidates(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("resolve did not complete")
 	}
+	require.Empty(t, handler.sandboxSlots)
+	require.Empty(t, handler.semaphore)
+	require.Equal(t, http.StatusOK, resolve().Code)
+	require.Empty(t, handler.sandboxSlots)
+	require.Empty(t, handler.semaphore)
 }
 
 func TestResolveHandlerFailureMapping(t *testing.T) {
@@ -890,6 +956,392 @@ type testResolverClientFunc func(context.Context, ResolveInput) (*ResolverDecisi
 
 func (f testResolverClientFunc) Resolve(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
 	return f(ctx, input)
+}
+
+func TestFastSandboxResolveHandlerConcurrencyConfig(t *testing.T) {
+	key := constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox
+	for _, tc := range []struct {
+		name, global, local string
+		want                int
+	}{
+		{name: "unset", global: "4"},
+		{name: "zero", global: "4", local: "0"},
+		{name: "enabled", global: "4", local: "2", want: 2},
+		{name: "malformed", global: "4", local: "2.5"},
+		{name: "negative", global: "4", local: "-1"},
+		{name: "equal to global", global: "4", local: "4"},
+		{name: "above global", global: "4", local: "5"},
+		{name: "global one", global: "1", local: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(constants.EnvCredentialResolverMaxConcurrency, tc.global)
+			t.Setenv(key, tc.local)
+			if tc.name == "unset" {
+				require.NoError(t, os.Unsetenv(key))
+			}
+
+			fast := NewFastSandboxResolveHandler(nil)
+			require.Equal(t, tc.want, fast.sandboxLimit)
+			if tc.want == 0 {
+				require.Nil(t, fast.sandboxSlots)
+			}
+			sidecar := NewResolveHandler(nil)
+			require.Equal(t, ResolverMaxConcurrencyFromEnv(), cap(fast.semaphore))
+			require.Equal(t, cap(fast.semaphore), cap(sidecar.semaphore))
+			require.Zero(t, sidecar.sandboxLimit)
+			require.Nil(t, sidecar.sandboxSlots)
+		})
+	}
+}
+
+func newLimitedResolveHandler(t *testing.T, resolver testResolverClientFunc) *ResolveHandler {
+	t.Helper()
+	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "4")
+	t.Setenv(constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox, "2")
+	t.Setenv(constants.EnvCredentialResolverTimeout, "2")
+
+	vault := testExchangeVaultRequest()
+	extra := vault.Bindings[0]
+	extra.Name = "extra-api"
+	extra.Match.Paths = []string{"/v1/*"}
+	third := extra
+	third.Name = "third-api"
+	sibling := extra
+	sibling.Name = "static-api"
+	sibling.Auth = Auth{Type: "apiKey", Name: "X-Static", Credential: "static"}
+	vault.Credentials = append(vault.Credentials, Credential{
+		Name: "static", Source: mustMarshal(map[string]string{"type": "inline", "value": "example"}),
+	})
+	vault.Bindings = append(vault.Bindings, extra, third, sibling)
+	store := testResolverReadyStore()
+	_, err := store.Create(vault, testExchangePolicy(t))
+	require.NoError(t, err)
+
+	h := NewFastSandboxResolveHandler(func(r *http.Request) (ResolveAccess, *ResolveAccessError) {
+		return ResolveAccess{SandboxID: r.URL.Query().Get("sandbox"), Store: store}, nil
+	})
+	h.newClient = func(string) (ResolverClient, error) { return resolver, nil }
+	h.audit = func(ResolveAuditEvent) {}
+	return h
+}
+
+func limitedResolveGroupBody(bindings ...string) string {
+	return strings.Replace(validResolveBody(), `"binding":"internal-api"`,
+		`"bindings":["`+strings.Join(bindings, `","`)+`"],"siblingBindings":["static-api"]`, 1)
+}
+
+func postLimitedResolve(ctx context.Context, h *ResolveHandler, sandbox, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/credential-vault/_resolve?sandbox="+sandbox, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		singlePermit := make(chan struct{}, 1)
+		groupPermits := make(chan struct{}, 2)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan ResolveInput, 4)
+		h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+			entered <- input
+			if input.Subject == "a" {
+				permit := singlePermit
+				if input.Request.Path == "/v1/group" {
+					permit = groupPermits
+				}
+				select {
+				case <-permit:
+				case <-ctx.Done():
+					return nil, &ResolverError{Kind: ResolverTimeout}
+				}
+			}
+			return &ResolverDecision{}, nil
+		})
+		singleDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { singleDone <- postLimitedResolve(ctx, h, "a", validResolveBody()) }()
+		synctest.Wait()
+		require.Len(t, entered, 1)
+		require.Equal(t, "a", (<-entered).Subject)
+		entry := h.sandboxSlots["a"]
+		require.NotNil(t, entry)
+
+		groupBody := strings.Replace(limitedResolveGroupBody("internal-api", "extra-api", "third-api"), "/v1/foo", "/v1/group", 1)
+		groupDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { groupDone <- postLimitedResolve(ctx, h, "a", groupBody) }()
+		synctest.Wait()
+		require.Len(t, entered, 1, "only one grouped exchange fits beside the single resolve")
+		first := <-entered
+		require.Equal(t, "a", first.Subject)
+		require.Equal(t, 4, entry.refs)
+		require.Len(t, h.semaphore, 2)
+
+		rec := postLimitedResolve(ctx, h, "b", validResolveBody())
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, "b", (<-entered).Subject)
+		require.Len(t, singleDone, 0)
+		require.Len(t, groupDone, 0)
+
+		singlePermit <- struct{}{}
+		require.Equal(t, http.StatusOK, (<-singleDone).Code)
+		synctest.Wait()
+		require.Len(t, entered, 1)
+		second := <-entered
+		require.Same(t, entry, h.sandboxSlots["a"])
+		require.Equal(t, 3, entry.refs)
+		require.Len(t, h.semaphore, 2)
+
+		groupPermits <- struct{}{}
+		synctest.Wait()
+		require.Len(t, entered, 1)
+		third := <-entered
+		require.ElementsMatch(t, []string{"internal-api", "extra-api", "third-api"}, []string{first.Binding, second.Binding, third.Binding})
+		require.Len(t, h.semaphore, 2)
+
+		groupPermits <- struct{}{}
+		groupPermits <- struct{}{}
+		rec = <-groupDone
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Empty(t, h.sandboxSlots)
+		require.Empty(t, h.semaphore)
+	})
+}
+
+func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
+	for _, tc := range []struct {
+		name, sandbox string
+		wantRefs      int
+		wantSlots     int
+		cancel        bool
+	}{
+		{"cancel at sandbox limit", "a", 3, 2, true},
+		{"deadline at sandbox limit", "a", 3, 2, false},
+		{"cancel at global limit", "c", 1, 1, true},
+		{"deadline at global limit", "c", 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{}, 1)
+				entered := make(chan string, 5)
+				h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+					entered <- input.Subject
+					select {
+					case <-release:
+						return &ResolverDecision{}, nil
+					case <-ctx.Done():
+						return nil, &ResolverError{Kind: ResolverTimeout}
+					}
+				})
+				holders, cancelHolders := context.WithCancel(context.Background())
+				defer cancelHolders()
+				for _, sandbox := range []string{"a", "a", "b", "b"} {
+					go postLimitedResolve(holders, h, sandbox, validResolveBody())
+				}
+				synctest.Wait()
+				require.Len(t, entered, 4)
+				require.Len(t, h.semaphore, 4)
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				waiter := make(chan *httptest.ResponseRecorder, 1)
+				go func() { waiter <- postLimitedResolve(ctx, h, tc.sandbox, validResolveBody()) }()
+				synctest.Wait()
+				require.Len(t, entered, 4)
+				require.Len(t, waiter, 0)
+				h.sandboxMu.Lock()
+				entry := h.sandboxSlots[tc.sandbox]
+				var refs, slots int
+				if entry != nil {
+					refs = entry.refs
+					slots = len(entry.semaphore)
+				}
+				h.sandboxMu.Unlock()
+				require.NotNil(t, entry)
+				require.Equal(t, tc.wantRefs, refs)
+				require.Equal(t, tc.wantSlots, slots)
+
+				if tc.cancel {
+					cancel()
+				}
+				rec := <-waiter
+				require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+				require.Equal(t, "resolver timeout", strings.TrimSpace(rec.Body.String()))
+				synctest.Wait()
+				require.Len(t, h.semaphore, 4)
+				require.Equal(t, tc.wantRefs-1, entry.refs)
+				require.Len(t, h.sandboxSlots, 2)
+
+				cancelHolders()
+				synctest.Wait()
+				require.Empty(t, h.sandboxSlots)
+				require.Empty(t, h.semaphore)
+				release <- struct{}{}
+				rec = postLimitedResolve(context.Background(), h, tc.sandbox, validResolveBody())
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				require.Len(t, entered, 5, "the retry reached the resolver")
+				require.Empty(t, h.sandboxSlots)
+				require.Empty(t, h.semaphore)
+			})
+		})
+	}
+}
+
+func TestResolveHandlerGroupFailureCause(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bindings    []string
+		failureKind ResolverErrorKind
+		siblingKind ResolverErrorKind
+		status      int
+		reason      string
+	}{
+		{"denied first", []string{"internal-api", "extra-api"}, ResolverDenied, "", http.StatusForbidden, "forbidden"},
+		{"denied last", []string{"extra-api", "internal-api"}, ResolverDenied, "", http.StatusForbidden, "forbidden"},
+		{"unavailable first", []string{"internal-api", "extra-api"}, ResolverUnavailable, "", http.StatusServiceUnavailable, "resolver unavailable"},
+		{"unavailable last", []string{"extra-api", "internal-api"}, ResolverUnavailable, "", http.StatusServiceUnavailable, "resolver unavailable"},
+		{"independent failures in binding order", []string{"extra-api", "internal-api"}, ResolverDenied, ResolverUnavailable, http.StatusServiceUnavailable, "resolver unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				siblingEntered := make(chan struct{})
+				h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+					if input.Binding == "internal-api" {
+						<-siblingEntered
+						return nil, &ResolverError{Kind: tc.failureKind}
+					}
+					close(siblingEntered)
+					<-ctx.Done()
+					if tc.siblingKind != "" {
+						return nil, &ResolverError{Kind: tc.siblingKind}
+					}
+					return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
+				})
+				var outcomes []string
+				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
+
+				rec := postLimitedResolve(context.Background(), h, "a", limitedResolveGroupBody(tc.bindings...))
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
+				require.Equal(t, []string{"denied", "denied"}, outcomes)
+			})
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		status  int
+		reason  string
+		outcome string
+	}{
+		{"failure with queued binding", http.StatusForbidden, "forbidden", "denied"},
+		{"deadline with queued binding", http.StatusGatewayTimeout, "resolver timeout", "timeout"},
+		{"parent cancellation with queued binding", http.StatusGatewayTimeout, "resolver timeout", "timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fail := make(chan struct{}, 1)
+				entered := make(chan struct{}, 3)
+				h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+					entered <- struct{}{}
+					if input.Request.Path == "/v1/retry" {
+						return &ResolverDecision{}, nil
+					}
+					select {
+					case <-fail:
+						return nil, &ResolverError{Kind: ResolverDenied}
+					case <-ctx.Done():
+						return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
+					}
+				})
+				var outcomes []string
+				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				body := limitedResolveGroupBody("internal-api", "extra-api", "third-api")
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- postLimitedResolve(ctx, h, "a", body) }()
+				synctest.Wait()
+				require.Len(t, entered, 2)
+				require.Empty(t, done)
+
+				switch tc.name {
+				case "failure with queued binding":
+					fail <- struct{}{}
+				case "deadline with queued binding":
+					time.Sleep(h.timeout)
+				case "parent cancellation with queued binding":
+					cancel()
+				}
+				synctest.Wait()
+				require.Len(t, done, 1, "the group finished at the current virtual time")
+				rec := <-done
+				require.Len(t, entered, 2, "the queued binding never reached the resolver")
+				require.Empty(t, h.sandboxSlots)
+				require.Empty(t, h.semaphore)
+				retry := strings.Replace(validResolveBody(), "/v1/foo", "/v1/retry", 1)
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
+				require.Equal(t, []string{tc.outcome, tc.outcome, tc.outcome}, outcomes)
+				require.Equal(t, http.StatusOK, postLimitedResolve(context.Background(), h, "a", retry).Code)
+				require.Len(t, entered, 3, "the retry reached the resolver")
+			})
+		})
+	}
+}
+
+func TestResolveHandlerClearsSandboxSlotsAfterResolverFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		siblingEntered := make(chan struct{})
+		siblingCanceled := make(chan struct{})
+		h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+			switch input.Request.Path {
+			case "/v1/timeout":
+				<-ctx.Done()
+				return nil, &ResolverError{Kind: ResolverTimeout}
+			case "/v1/denied":
+				return nil, &ResolverError{Kind: ResolverDenied}
+			case "/v1/group":
+				if input.Binding == "extra-api" {
+					close(siblingEntered)
+					<-ctx.Done()
+					close(siblingCanceled)
+					return nil, &ResolverError{Kind: ResolverTimeout}
+				}
+				<-siblingEntered
+				return nil, &ResolverError{Kind: ResolverDenied}
+			default:
+				return &ResolverDecision{}, nil
+			}
+		})
+		ctx := context.Background()
+		for _, tc := range []struct {
+			body   string
+			status int
+			reason string
+		}{
+			{strings.Replace(validResolveBody(), "/v1/foo", "/v1/timeout", 1), http.StatusGatewayTimeout, "resolver timeout"},
+			{strings.Replace(validResolveBody(), "/v1/foo", "/v1/denied", 1), http.StatusForbidden, "forbidden"},
+			{strings.Replace(limitedResolveGroupBody("internal-api", "extra-api"), "/v1/foo", "/v1/group", 1), http.StatusForbidden, "forbidden"},
+		} {
+			rec := postLimitedResolve(ctx, h, "a", tc.body)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
+			require.Empty(t, h.sandboxSlots)
+			require.Empty(t, h.semaphore)
+			rec = postLimitedResolve(ctx, h, "a", validResolveBody())
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Empty(t, h.sandboxSlots)
+			require.Empty(t, h.semaphore)
+		}
+		select {
+		case <-siblingCanceled:
+		default:
+			t.Fatal("the failed group did not cancel the in-flight sibling")
+		}
+	})
 }
 
 func TestResolveHandlerGroupRecheckInvalidationAndUnrelatedMutation(t *testing.T) {
