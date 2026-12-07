@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -928,4 +930,53 @@ func TestBuildCommitJob_InternalQEMUSnapshotLeavesSourceFrozen(t *testing.T) {
 	var request snapshotcontract.Request
 	require.NoError(t, json.Unmarshal(requestData, &request))
 	assert.True(t, request.LeaveSourceFrozen)
+}
+
+func TestBuildJobs_LongSnapshotNameStaysWithinLabelLimits(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      strings.Repeat("a", 60) + "-pause",
+			Namespace: "default",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			SourcePodName:  "test-pod",
+			SourceNodeName: "node-1",
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry.example.com/test:tag"},
+			},
+		},
+	}
+	r := newTestSnapshotReconciler(snapshot)
+
+	commitJob, err := r.buildCommitJob(snapshot, "", "")
+	require.NoError(t, err)
+	unpauseJob, err := r.buildUnpauseJob(snapshot)
+	require.NoError(t, err)
+
+	for _, job := range []*batchv1.Job{commitJob, unpauseJob} {
+		// The Job controller copies the Job name into a Pod label, so the API
+		// server rejects Job names that are not valid DNS-1123 labels.
+		assert.Empty(t, validation.IsDNS1123Label(job.Name), job.Name)
+		for key, value := range job.Labels {
+			assert.Empty(t, validation.IsValidLabelValue(value), key)
+		}
+	}
+	assert.True(t, strings.HasSuffix(commitJob.Name, "-commit"), commitJob.Name)
+	assert.True(t, strings.HasSuffix(unpauseJob.Name, "-unpause"), unpauseJob.Name)
+	assert.NotEqual(t, commitJob.Name, r.getJobName(&sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 60) + "-pausf"},
+	}))
+}
+
+func TestBoundedName(t *testing.T) {
+	assert.Equal(t, "test-snapshot-commit", boundedName("test-snapshot", "-commit", 63))
+	assert.Equal(t, strings.Repeat("a", 56)+"-commit", boundedName(strings.Repeat("a", 56), "-commit", 63))
+
+	long := boundedName(strings.Repeat("a", 57), "-commit", 63)
+	assert.Len(t, long, 63)
+	assert.Empty(t, validation.IsDNS1123Label(long))
+	assert.Equal(t, long, boundedName(strings.Repeat("a", 57), "-commit", 63))
+
+	trimmed := boundedName(strings.Repeat("a", 46)+"-.b"+strings.Repeat("c", 20), "-commit", 63)
+	assert.Empty(t, validation.IsDNS1123Label(trimmed), trimmed)
 }

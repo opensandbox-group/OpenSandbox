@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -52,8 +53,7 @@ const (
 )
 
 func internalPauseSnapshotName(batchSandboxName string) string {
-	// TODO: handle Kubernetes resource name length limits for long BatchSandbox names.
-	return batchSandboxName + internalPauseSnapshotSuffix
+	return boundedName(batchSandboxName, internalPauseSnapshotSuffix, validation.DNS1123SubdomainMaxLength)
 }
 
 func unsupportedPauseReplicasMessage(replicas *int32) string {
