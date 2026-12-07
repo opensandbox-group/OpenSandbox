@@ -398,6 +398,17 @@ func (sch *defaultTaskScheduler) canAwaitReplacement(tNode *taskNode) bool {
 	return sch.replacement.PinnedPods[tNode.Name] == tNode.PodName
 }
 
+// controlledByPool reports whether rebind mode may bind a task to the Pod:
+// the Pool must control it, since anyone can create a Pod under a free name.
+// Without rebind mode every Pod is accepted, as before.
+func (sch *defaultTaskScheduler) controlledByPool(pod *corev1.Pod) bool {
+	if sch.replacement == nil {
+		return true
+	}
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.UID == sch.replacement.PoolUID
+}
+
 // awaitMissingPinnedPods starts the replacement budget for unbound tasks whose
 // pinned Pod is gone, e.g. deleted while the controller was down. A Pod under
 // the pinned name that the Pool does not control never gets the task, so it
@@ -408,7 +419,7 @@ func (sch *defaultTaskScheduler) awaitMissingPinnedPods() {
 	}
 	present := make(map[string]bool, len(sch.allPods))
 	for _, pod := range sch.allPods {
-		if owner := metav1.GetControllerOf(pod); owner != nil && owner.UID == sch.replacement.PoolUID {
+		if sch.controlledByPool(pod) {
 			present[pod.Name] = true
 		}
 	}

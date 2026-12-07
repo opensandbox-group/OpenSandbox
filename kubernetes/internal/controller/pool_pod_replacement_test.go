@@ -83,25 +83,33 @@ func TestReplacementCandidates(t *testing.T) {
 		replacementTestSandbox("moved", func(s *sandboxv1alpha1.BatchSandbox) {
 			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-moved"],"poolRef":"other-pool"}`
 		}),
+		replacementTestSandbox("recreated-pool", func(s *sandboxv1alpha1.BatchSandbox) {
+			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-recreated-pool"],"poolRef":"pool","poolUID":"old-pool-uid"}`
+		}),
+		replacementTestSandbox("unverified", func(s *sandboxv1alpha1.BatchSandbox) {
+			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-unverified"],"poolRef":"pool"}`
+		}),
 		replacementTestSandbox("legacy", func(s *sandboxv1alpha1.BatchSandbox) {
 			s.Annotations[annoAllocStatusKey] = `{"pods":["pod-legacy"]}`
 		}),
 	}
 	allocation := map[string]string{
-		"pod-running":    "running",
-		"pod-deleting":   "deleting",
-		"pod-paused":     "paused",
-		"pod-failed":     "failed",
-		"pod-succeeded":  "succeeded",
-		"pod-releasing":  "releasing",
-		"pod-released":   "released",
-		"pod-unreadable": "unreadable",
-		"pod-orphan":     "gone",
-		"pod-taskless":   "taskless",
-		"pod-moved":      "moved",
-		"pod-legacy":     "legacy",
+		"pod-running":        "running",
+		"pod-deleting":       "deleting",
+		"pod-paused":         "paused",
+		"pod-failed":         "failed",
+		"pod-succeeded":      "succeeded",
+		"pod-releasing":      "releasing",
+		"pod-released":       "released",
+		"pod-unreadable":     "unreadable",
+		"pod-orphan":         "gone",
+		"pod-taskless":       "taskless",
+		"pod-moved":          "moved",
+		"pod-legacy":         "legacy",
+		"pod-recreated-pool": "recreated-pool",
+		"pod-unverified":     "unverified",
 	}
-	missing := []string{"pod-running", "pod-deleting", "pod-paused", "pod-failed", "pod-succeeded", "pod-releasing", "pod-released", "pod-unreadable", "pod-orphan", "pod-taskless", "pod-moved", "pod-legacy"}
+	missing := []string{"pod-running", "pod-deleting", "pod-paused", "pod-failed", "pod-succeeded", "pod-releasing", "pod-released", "pod-unreadable", "pod-orphan", "pod-taskless", "pod-moved", "pod-legacy", "pod-recreated-pool", "pod-unverified"}
 
 	assert.Equal(t, []string{"pod-running"}, replacementCandidates(recreate, missing, allocation, sandboxes))
 
@@ -260,7 +268,9 @@ func TestPodReplacementForSkipsAllocationFromAnotherPool(t *testing.T) {
 		allocation string
 		wantPinned bool
 	}{
-		{"same Pool incarnation", `{"pods":["pool-a"],"poolRef":"pool","poolUID":"pool-uid"}`, true},
+		{"same Pool", `{"pods":["pool-a"],"poolRef":"pool","poolUID":"pool-uid"}`, true},
+		{"same-name Pool recreated", `{"pods":["pool-a"],"poolRef":"pool","poolUID":"old-pool-uid"}`, false},
+		{"record without UID", `{"pods":["pool-a"],"poolRef":"pool"}`, false},
 		{"another Pool", `{"pods":["pool-a"],"poolRef":"other-pool"}`, false},
 		{"legacy record", `{"pods":["pool-a"]}`, false},
 	} {

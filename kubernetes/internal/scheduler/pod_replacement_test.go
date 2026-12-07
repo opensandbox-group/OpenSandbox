@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -340,4 +341,40 @@ func TestPodReplacement_DisabledWhileWaitingKeepsReleasedPodName(t *testing.T) {
 	assert.True(t, task.IsResourceReleased())
 	assert.Equal(t, "pool-a", task.GetPodName(), "the released task hands back its own Pod, not the free one")
 	assert.Zero(t, executors.setCount("10.0.0.3"))
+}
+
+func TestPodReplacement_RecoveryRejectsForeignPod(t *testing.T) {
+	foreign := replacementPod("pool-a", "x-1", "10.0.0.9")
+	foreign.OwnerReferences = nil
+	newScheduler := func(cfg *PodReplacement, pod *corev1.Pod) *defaultTaskScheduler {
+		ctl := gomock.NewController(t)
+		collector := NewMocktaskStatusCollector(ctl)
+		// The executor claims to run the sandbox task.
+		collector.EXPECT().Collect(gomock.Any(), []string{pod.Status.PodIP}).Return(map[string]*api.Task{
+			pod.Status.PodIP: {Name: "sbx-0", ProcessStatus: &api.ProcessStatus{Running: &api.Running{}}},
+		}, nil).MaxTimes(1)
+		nodes, err := initTaskNodes([]*api.Task{{Name: "sbx-0"}})
+		require.NoError(t, err)
+		return &defaultTaskScheduler{
+			allPods:             []*corev1.Pod{pod},
+			taskNodes:           nodes,
+			taskNodeByNameIndex: indexByName(nodes),
+			taskStatusCollector: collector,
+			replacement:         cfg,
+			logger:              testLogger,
+		}
+	}
+
+	rebind := newScheduler(pinnedReplacement(3, time.Hour), foreign)
+	require.NoError(t, rebind.recover())
+	assert.Empty(t, rebind.taskNodes[0].IP, "rebind mode never binds a Pod the Pool does not control")
+
+	// sbx-0 is pinned to pool-a; a Pool Pod under another name must not take it.
+	unpinned := newScheduler(pinnedReplacement(3, time.Hour), replacementPod("pool-b", "b-1", "10.0.0.2"))
+	require.NoError(t, unpinned.recover())
+	assert.Empty(t, unpinned.taskNodes[0].IP, "rebind mode only recovers a task from its pinned Pod")
+
+	never := newScheduler(nil, foreign)
+	require.NoError(t, never.recover())
+	assert.Equal(t, "10.0.0.9", never.taskNodes[0].IP, "Never mode keeps the existing recovery")
 }

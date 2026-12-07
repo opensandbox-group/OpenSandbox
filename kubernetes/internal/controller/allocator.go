@@ -273,11 +273,6 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
 	allocation.PoolRef = sandbox.Spec.PoolRef
 	allocation.Generation = sandbox.Generation
-	pool := &sandboxv1alpha1.Pool{}
-	if err := syncer.client.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: sandbox.Spec.PoolRef}, pool); err != nil {
-		return fmt.Errorf("failed to get pool %s/%s for allocation: %w", sandbox.Namespace, sandbox.Spec.PoolRef, err)
-	}
-	allocation.PoolUID = string(pool.UID)
 	js, err := json.Marshal(allocation)
 	if err != nil {
 		return err
@@ -424,7 +419,7 @@ type Allocator interface {
 	// ReleasePodsAllocation releases the in-memory allocation for the given pods directly,
 	// without persisting to an annotation. Used for orphan pods whose sandbox no longer exists.
 	ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string)
-	SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error
+	SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, poolUID types.UID, pods []string) error
 	SyncSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error
 	GetSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error)
 	GetSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error)
@@ -611,7 +606,7 @@ func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns
 
 // SyncSandboxAllocation updates the in-memory allocation store and then persists to the sandbox annotation.
 // If annotation sync fails, the in-memory store is rolled back to the previous state to maintain consistency.
-func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
+func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, poolUID types.UID, pods []string) error {
 	log := logf.FromContext(ctx)
 	log.Info("Syncing sandbox allocation", "sandbox", sandbox.Name, "pods", pods)
 	poolRef := sandbox.Spec.PoolRef
@@ -626,7 +621,13 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
 
 	// Phase 2: persist to sandbox annotation.
-	allocation := &sandboxAllocation{Pods: pods}
+	allocation := &sandboxAllocation{Pods: pods, PoolUID: poolUID}
+	if len(oldState.Pods) > 0 {
+		// Keep the UID of the existing record: Pods allocated by an earlier
+		// same-name Pool, or before the UID was recorded, must not be stamped
+		// with this Pool's UID.
+		allocation.PoolUID = oldState.PoolUID
+	}
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
 		// Rollback in-memory store to the previous state.
 		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)

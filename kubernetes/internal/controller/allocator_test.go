@@ -28,6 +28,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
@@ -317,8 +318,7 @@ func TestGetPoolAllocation_Empty(t *testing.T) {
 func newTestSyncer(sandbox *sandboxv1alpha1.BatchSandbox) (*annoAllocationSyncer, *sandboxv1alpha1.BatchSandbox) {
 	scheme := runtime.NewScheme()
 	_ = sandboxv1alpha1.AddToScheme(scheme)
-	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: sandbox.Spec.PoolRef, Namespace: sandbox.Namespace, UID: types.UID("pool-uid")}}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox, pool).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sandbox).Build()
 	return &annoAllocationSyncer{client: fakeClient, apiReader: fakeClient}, sandbox
 }
 
@@ -436,11 +436,40 @@ func TestSyncSandboxAllocation_Success(t *testing.T) {
 	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
 		func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
 			assert.Equal(t, newPods, alloc.Pods)
+			assert.Equal(t, types.UID("pool-uid"), alloc.PoolUID, "a fresh allocation records the allocating Pool")
 			return nil
 		}).Times(1)
 
-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
+	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, "pool-uid", newPods)
 	assert.NoError(t, err)
+}
+
+func TestSyncSandboxAllocation_KeepsRecordedPoolUID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded types.UID
+	}{
+		{"earlier same-name Pool", "old-pool-uid"},
+		{"record without UID", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			allocator, store, syncer := newTestAllocator(ctrl)
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sbx1", Namespace: "ns1"},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool1"},
+			}
+			syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: []string{"pod1"}, PoolUID: tc.recorded}, nil)
+			store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", gomock.Any())
+			syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
+					assert.Equal(t, tc.recorded, alloc.PoolUID, "appended Pods must not vouch for the earlier ones")
+					return nil
+				})
+
+			require.NoError(t, allocator.SyncSandboxAllocation(context.Background(), sandbox, "pool-uid", []string{"pod1", "pod2"}))
+		})
+	}
 }
 
 func TestSyncSandboxAllocation_GetFailed(t *testing.T) {
@@ -456,7 +485,7 @@ func TestSyncSandboxAllocation_GetFailed(t *testing.T) {
 	// GetAllocation fails: should return early without touching store or SetAllocation.
 	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(nil, assert.AnError).Times(1)
 
-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, []string{"pod1"})
+	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, "pool-uid", []string{"pod1"})
 	assert.Error(t, err)
 }
 
@@ -479,7 +508,7 @@ func TestSyncSandboxAllocation_SetFailed_Rollback(t *testing.T) {
 	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).Return(assert.AnError).Times(1)
 	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", oldPods).Times(1)
 
-	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
+	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, "pool-uid", newPods)
 	assert.Error(t, err)
 }
 

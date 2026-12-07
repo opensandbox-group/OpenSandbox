@@ -350,7 +350,7 @@ func (a *backfillReconcileAllocator) ClearPoolAllocation(context.Context, string
 func (a *backfillReconcileAllocator) ReleasePodsAllocation(context.Context, string, string, []string) {
 }
 
-func (a *backfillReconcileAllocator) SyncSandboxAllocation(context.Context, *sandboxv1alpha1.BatchSandbox, []string) error {
+func (a *backfillReconcileAllocator) SyncSandboxAllocation(context.Context, *sandboxv1alpha1.BatchSandbox, types.UID, []string) error {
 	return nil
 }
 

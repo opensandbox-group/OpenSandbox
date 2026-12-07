@@ -20,7 +20,6 @@ import (
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
 )
@@ -43,10 +42,10 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 		if !hasTaskEndpoint(pod) {
 			continue
 		}
-		if sch.replacement != nil {
-			if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != sch.replacement.PoolUID {
-				continue
-			}
+		if !sch.controlledByPool(pod) {
+			// A foreign Pod under an allocated name must not get a task back.
+			sch.logger.Info("skip recovering tasks from a Pod the Pool does not control", "podName", pod.Name)
+			continue
 		}
 		ips = append(ips, pod.Status.PodIP)
 		pods = append(pods, pod)

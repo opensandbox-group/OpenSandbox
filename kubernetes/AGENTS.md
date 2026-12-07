@@ -46,7 +46,7 @@ For E2E test failure diagnosis, see [docs/E2E-TROUBLESHOOTING.md](./docs/E2E-TRO
 
 The controller communicates allocation state through annotations on BatchSandbox objects. These are treated as internal but stability-sensitive:
 
-- `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy pods-only JSON such as `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes add `poolRef`, `poolUID`, and `generation`: `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","poolUID":"...","generation":42}`. `poolUID` fences same-name Pool recreation; `generation` traces the BatchSandbox generation for the write and is not an evidence-freshness predicate.
+- `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy pods-only JSON such as `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes add `poolRef`, `poolUID`, and `generation`: `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","poolUID":"...","generation":42}`. `poolUID` is the UID of the Pool that first allocated Pods to the sandbox; appends keep the recorded value, and pool allocated Pod replacement only trusts records whose `poolRef` and `poolUID` match the current Pool, which fences same-name Pool recreation. `generation` traces the BatchSandbox generation for the write and is not an evidence-freshness predicate.
 - `sandbox.opensandbox.io/alloc-release`: JSON `{"pods":["pod-3"]}` — pods released back to pool
 - `sandbox.opensandbox.io/endpoints`: JSON endpoint list consumed by server-side endpoint resolution
 

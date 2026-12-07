@@ -484,7 +484,7 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 	}
 
 	allocation.PoolRef = pool.Name
-	allocation.PoolUID = string(pool.UID)
+	allocation.PoolUID = pool.UID
 	allocation.Generation = sandbox.Generation
 	rawAllocation, err := json.Marshal(allocation)
 	if err != nil {
@@ -734,7 +734,10 @@ func (r *PoolReconciler) doAllocate(ctx context.Context, pool *sandboxv1alpha1.P
 
 	// 2. Concurrently sync each sandbox's Allocated annotation (AddFinalizer is called inside SyncSandboxAllocation).
 	syncStart := time.Now()
-	err := r.syncSandboxConcurrently(ctx, batchSandboxes, toSyncMap, r.Allocator.SyncSandboxAllocation, "allocated")
+	syncAllocation := func(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
+		return r.Allocator.SyncSandboxAllocation(ctx, sandbox, pool.UID, pods)
+	}
+	err := r.syncSandboxConcurrently(ctx, batchSandboxes, toSyncMap, syncAllocation, "allocated")
 	// Skip no-op rounds (nothing to sync) so idle reconciles don't skew the histogram.
 	if len(toSyncMap) > 0 {
 		recordAllocatorSyncAllocResultDuration(ctx, pool, time.Since(syncStart), err)

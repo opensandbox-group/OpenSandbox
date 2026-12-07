@@ -11,6 +11,7 @@ import (
 	v1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	algorithm "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	gomock "github.com/golang/mock/gomock"
+	types "k8s.io/apimachinery/pkg/types"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -336,17 +337,17 @@ func (mr *MockAllocatorMockRecorder) Schedule(ctx, spec interface{}) *gomock.Cal
 }
 
 // SyncSandboxAllocation mocks base method.
-func (m *MockAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *v1alpha1.BatchSandbox, pods []string) error {
+func (m *MockAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *v1alpha1.BatchSandbox, poolUID types.UID, pods []string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SyncSandboxAllocation", ctx, sandbox, pods)
+	ret := m.ctrl.Call(m, "SyncSandboxAllocation", ctx, sandbox, poolUID, pods)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SyncSandboxAllocation indicates an expected call of SyncSandboxAllocation.
-func (mr *MockAllocatorMockRecorder) SyncSandboxAllocation(ctx, sandbox, pods interface{}) *gomock.Call {
+func (mr *MockAllocatorMockRecorder) SyncSandboxAllocation(ctx, sandbox, poolUID, pods interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncSandboxAllocation", reflect.TypeOf((*MockAllocator)(nil).SyncSandboxAllocation), ctx, sandbox, pods)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncSandboxAllocation", reflect.TypeOf((*MockAllocator)(nil).SyncSandboxAllocation), ctx, sandbox, poolUID, pods)
 }
 
 // SyncSandboxReleased mocks base method.

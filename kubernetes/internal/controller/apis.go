@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	pkgutils "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/utils"
 )
@@ -40,8 +41,10 @@ var annotationSandboxEndpoints = pkgutils.AnnotationEndpoints
 type sandboxAllocation struct {
 	Pods       []string `json:"pods"`
 	PoolRef    string   `json:"poolRef"`
-	PoolUID    string   `json:"poolUID"`
 	Generation int64    `json:"generation"`
+	// PoolUID is the Pool that allocated the Pods. A same-name Pool recreated
+	// later has another UID and must not recreate these Pods.
+	PoolUID types.UID `json:"poolUID,omitempty"`
 }
 
 type allocationRelease struct {
