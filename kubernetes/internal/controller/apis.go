@@ -74,3 +74,13 @@ func parseSandboxReleased(obj metav1.Object) (allocationRelease, error) {
 	}
 	return ret, nil
 }
+
+func parseSandboxAllocReleased(obj metav1.Object) (allocationReleased, error) {
+	ret := allocationReleased{}
+	if raw := obj.GetAnnotations()[annoAllocReleasedKey]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &ret); err != nil {
+			return ret, err
+		}
+	}
+	return ret, nil
+}
