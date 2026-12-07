@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -66,14 +67,17 @@ type Resource struct {
 // informer and fans out per-Source views. A terminated Pod's identity is
 // retained until every Source view has released it.
 type Store struct {
-	nodeName  string
-	clusterID string
-	informer  cache.SharedIndexInformer
+	nodeName        string
+	clusterID       string
+	informer        cache.SharedIndexInformer
+	registration    cache.ResourceEventHandlerRegistration
+	registrationErr error
 
 	mu            sync.RWMutex
 	resources     map[string]Resource
 	subscribers   map[string]*sourceView
 	released      map[string]map[string]struct{}
+	evictable     map[string]struct{}
 	watchFailedAt time.Time
 }
 
@@ -92,6 +96,7 @@ func New(client kubernetes.Interface, nodeName, clusterID string) *Store {
 		resources:   make(map[string]Resource),
 		subscribers: make(map[string]*sourceView),
 		released:    make(map[string]map[string]struct{}),
+		evictable:   make(map[string]struct{}),
 	}
 	selector := fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
 	lw := &cache.ListWatch{
@@ -117,19 +122,28 @@ func New(client kubernetes.Interface, nodeName, clusterID string) *Store {
 		},
 	}
 	s.informer = cache.NewSharedIndexInformer(lw, &corev1.Pod{}, 0, cache.Indexers{})
-	_, _ = s.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj any) { s.upsert(obj) },
-		UpdateFunc: func(_, current any) { s.upsert(current) },
+	registration, regErr := s.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    s.upsert,
+		UpdateFunc: s.updated,
 		DeleteFunc: s.deleted,
 	})
-	_ = s.informer.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) { s.markWatchFailed() })
+	watchErr := s.informer.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) { s.markWatchFailed() })
+	s.registration = registration
+	s.registrationErr = errors.Join(regErr, watchErr)
 	return s
 }
 
-// Start launches the informer and waits for its initial sync.
+// Start launches the informer and waits for both the shared cache and the
+// Store's own event handler registration to finish their initial sync.
 func (s *Store) Start(ctx context.Context) error {
+	if s.registrationErr != nil {
+		return fmt.Errorf("register pod informer handlers: %w", s.registrationErr)
+	}
+	if s.registration == nil {
+		return errors.New("pod event handler registration is nil")
+	}
 	go s.informer.Run(ctx.Done())
-	if !cache.WaitForCacheSync(ctx.Done(), s.informer.HasSynced) {
+	if !cache.WaitForCacheSync(ctx.Done(), s.informer.HasSynced, s.registration.HasSynced) {
 		return fmt.Errorf("pod informer did not sync")
 	}
 	return nil
@@ -185,12 +199,30 @@ func (s *Store) forget(source, uid string) {
 			s.released[uid] = released
 		}
 		released[source] = struct{}{}
-		if len(released) == len(s.subscribers) {
-			delete(s.resources, uid)
-			delete(s.released, uid)
+		if _, canEvict := s.evictable[uid]; canEvict && s.allSubscribersReleasedLocked(uid) {
+			s.evictLocked(uid)
 		}
 	}
 	s.mu.Unlock()
+}
+
+func (s *Store) allSubscribersReleasedLocked(uid string) bool {
+	released := s.released[uid]
+	if len(s.subscribers) == 0 || len(released) < len(s.subscribers) {
+		return false
+	}
+	for name := range s.subscribers {
+		if _, ok := released[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) evictLocked(uid string) {
+	delete(s.resources, uid)
+	delete(s.released, uid)
+	delete(s.evictable, uid)
 }
 
 func (v *sourceView) List() []Resource {
@@ -227,11 +259,14 @@ func (s *Store) upsert(obj any) {
 	}
 	sandboxID := pod.Labels[sandboxIDLabel]
 	_, pooled := pod.Labels[poolNameLabel]
-	if sandboxID == "" || pooled || !hasContainer(pod, containerName) {
-		s.markTerminated(string(pod.UID))
+	containerSpec, hasSpec := findContainer(pod, containerName)
+	if sandboxID == "" || pooled || !hasSpec {
+		s.markTerminated(string(pod.UID), false)
 		return
 	}
-	terminated := pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	status, hasStatus := findContainerStatus(pod, containerName)
+	runtimeName, containerID, restartCount := parseContainerStatus(status)
+	terminated := isSandboxTerminated(pod, containerSpec, status, hasStatus, containerID)
 	resource := Resource{
 		Resource: api.Resource{
 			SandboxID:   sandboxID,
@@ -242,44 +277,76 @@ func (s *Store) upsert(obj any) {
 			NodeName:    pod.Spec.NodeName,
 			Container:   containerName,
 		},
-		Terminated: terminated,
+		Terminated:            terminated,
+		ContainerRuntime:      runtimeName,
+		ContainerID:           containerID,
+		ContainerRestartCount: restartCount,
 	}
-	resource.ContainerRuntime, resource.ContainerID, resource.ContainerRestartCount = containerStatus(pod, containerName)
 	s.mu.Lock()
 	if previous, exists := s.resources[resource.PodUID]; exists && previous.SandboxID != resource.SandboxID {
 		previous.Terminated = true
 		s.resources[resource.PodUID] = previous
 	} else {
-		s.resources[resource.PodUID] = resource
-		if !resource.Terminated {
-			delete(s.released, resource.PodUID)
+		// Reopening a terminated UID, even with a new container ID, would
+		// reuse the same syscalls stream ID and collide with its revision 1 end.
+		if exists && previous.Terminated {
+			resource.Terminated = true
 		}
+		if exists && resource.Terminated && resource.ContainerID == "" && previous.ContainerID != "" {
+			resource.ContainerRuntime = previous.ContainerRuntime
+			resource.ContainerID = previous.ContainerID
+			resource.ContainerRestartCount = previous.ContainerRestartCount
+		}
+		s.resources[resource.PodUID] = resource
 	}
 	s.mu.Unlock()
 	s.notify()
 }
 
-func (s *Store) deleted(obj any) {
-	pod, ok := obj.(*corev1.Pod)
-	if !ok {
-		if tombstone, tombstoneOK := obj.(cache.DeletedFinalStateUnknown); tombstoneOK {
-			pod, ok = tombstone.Obj.(*corev1.Pod)
-		}
+func podFromEvent(obj any) *corev1.Pod {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
 	}
-	if ok {
-		s.markTerminated(string(pod.UID))
+	pod, _ := obj.(*corev1.Pod)
+	return pod
+}
+
+func (s *Store) updated(old, current any) {
+	currentPod, ok := current.(*corev1.Pod)
+	if !ok || currentPod == nil {
+		return
+	}
+	// A relist can report a replacement at the same namespace/name as an update.
+	if oldPod := podFromEvent(old); oldPod != nil && oldPod.UID != "" && oldPod.UID != currentPod.UID {
+		s.deleted(oldPod)
+	}
+	s.upsert(currentPod)
+}
+
+func (s *Store) deleted(obj any) {
+	if pod := podFromEvent(obj); pod != nil {
+		s.markTerminated(string(pod.UID), true)
 	}
 }
 
-func (s *Store) markTerminated(uid string) {
+func (s *Store) markTerminated(uid string, fromDelete bool) {
 	s.mu.Lock()
 	resource, ok := s.resources[uid]
+	notify := false
 	if ok {
 		resource.Terminated = true
+		if fromDelete {
+			s.evictable[uid] = struct{}{}
+		}
 		s.resources[uid] = resource
+		if _, canEvict := s.evictable[uid]; canEvict && s.allSubscribersReleasedLocked(uid) {
+			s.evictLocked(uid)
+		} else {
+			notify = true
+		}
 	}
 	s.mu.Unlock()
-	if ok {
+	if notify {
 		s.notify()
 	}
 }
@@ -295,25 +362,83 @@ func (s *Store) notify() {
 	}
 }
 
-func hasContainer(pod *corev1.Pod, name string) bool {
+func findContainer(pod *corev1.Pod, name string) (corev1.Container, bool) {
 	for _, container := range pod.Spec.Containers {
 		if container.Name == name {
+			return container, true
+		}
+	}
+	return corev1.Container{}, false
+}
+
+func findContainerStatus(pod *corev1.Pod, name string) (corev1.ContainerStatus, bool) {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name {
+			return status, true
+		}
+	}
+	return corev1.ContainerStatus{}, false
+}
+
+func parseContainerStatus(status corev1.ContainerStatus) (runtimeName, containerID string, restartCount int32) {
+	runtimeName, containerID, _ = strings.Cut(status.ContainerID, "://")
+	if containerID == "" {
+		runtimeName = ""
+	}
+	return runtimeName, containerID, status.RestartCount
+}
+
+func isSandboxTerminated(pod *corev1.Pod, container corev1.Container, status corev1.ContainerStatus, hasStatus bool, containerID string) bool {
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return true
+	}
+	if hasStatus && status.State.Terminated != nil {
+		if pod.DeletionTimestamp == nil && willSandboxContainerRestart(pod, container, status.State.Terminated.ExitCode) {
+			return false
+		}
+		return true
+	}
+	if pod.DeletionTimestamp != nil {
+		if hasStatus && status.State.Waiting != nil {
+			return true
+		}
+		if status.State.Running == nil && containerID == "" {
 			return true
 		}
 	}
 	return false
 }
 
-func containerStatus(pod *corev1.Pod, name string) (runtimeName, containerID string, restartCount int32) {
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name != name {
-			continue
+func willSandboxContainerRestart(pod *corev1.Pod, container corev1.Container, exitCode int32) bool {
+	for _, rule := range container.RestartPolicyRules {
+		if matchesExitCodeRule(rule.ExitCodes, exitCode) {
+			return rule.Action == corev1.ContainerRestartRuleActionRestart
 		}
-		runtimeName, containerID, _ = strings.Cut(status.ContainerID, "://")
-		if containerID == "" {
-			runtimeName = ""
-		}
-		return runtimeName, containerID, status.RestartCount
 	}
-	return "", "", 0
+	policy := pod.Spec.RestartPolicy
+	if container.RestartPolicy != nil && *container.RestartPolicy != "" {
+		policy = corev1.RestartPolicy(*container.RestartPolicy)
+	}
+	switch policy {
+	case corev1.RestartPolicyAlways:
+		return true
+	case corev1.RestartPolicyOnFailure:
+		return exitCode != 0
+	default:
+		return false
+	}
+}
+
+func matchesExitCodeRule(cond *corev1.ContainerRestartRuleOnExitCodes, exitCode int32) bool {
+	if cond == nil {
+		return false
+	}
+	switch cond.Operator {
+	case corev1.ContainerRestartRuleOnExitCodesOpIn:
+		return slices.Contains(cond.Values, exitCode)
+	case corev1.ContainerRestartRuleOnExitCodesOpNotIn:
+		return !slices.Contains(cond.Values, exitCode)
+	default:
+		return false
+	}
 }
