@@ -1,0 +1,29 @@
+name: Umbrella Release Regression Tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/umbrella-release-test.yml'
+      - '.github/workflows/release-umbrella.yml'
+      - 'manifests/release/umbrella-*'
+      - 'manifests/release/create-umbrella-release.sh'
+      - 'manifests/release/build-fast-sandbox.sh'
+      - 'manifests/release/tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: imjasonh/setup-crane@v0.3
+      - name: Verify release tree and publication eligibility
+        run: bash manifests/release/tests/umbrella-git.sh
+      - name: Verify image promotion and recovery
+        run: bash manifests/release/tests/umbrella-images.sh
