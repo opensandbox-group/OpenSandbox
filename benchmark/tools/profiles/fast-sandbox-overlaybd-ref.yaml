@@ -29,7 +29,7 @@ stack:
   chartPath: manifests/charts/opensandbox
   fastSandbox:
     runtime:
-      oci:
+      overlaybd:
         enabled: true
         cacheSizeGB: 64
         poolLow: 64

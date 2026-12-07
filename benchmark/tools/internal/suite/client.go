@@ -381,7 +381,7 @@ func (c *BenchClient) ResolveTemplateID(ctx context.Context, prof *profile.Bench
 		wantImage = prof.Stack.Template.BaseImage
 		wantDiskGiB = prof.Stack.Template.DiskGiB
 		if wantDiskGiB <= 0 {
-			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+			wantDiskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 		}
 	}
 	return PickBestSucceededTemplate(resp.Items, wantImage, wantDiskGiB), nil

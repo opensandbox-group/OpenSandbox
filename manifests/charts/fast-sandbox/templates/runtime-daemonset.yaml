@@ -2,24 +2,24 @@
 {{- $ns := include "fast-sandbox.namespace" . }}
 {{- $dartDiscover := printf "dns:dart.%s.svc.cluster.local:%d" $ns (int .Values.runtime.dartPeerPort) }}
 {{- $probeCmd := printf "curl -fsS -X POST --unix-socket %s/runtime.sock -H 'Content-Type: application/json' -d \"{\\\"podUid\\\":\\\"$POD_UID\\\",\\\"namespace\\\":\\\"%s\\\"}\" http://firecracker-agent/v1/health | grep -q '\"ok\":true'" .Values.runtime.socketDir $ns }}
-{{- $ociRecoveryMode := "auto" }}
-{{- $ociRecoveryTimeout := 60 }}
-{{- if .Values.runtime.oci.enabled }}
-{{-   $ociRecoveryMode = default "auto" .Values.runtime.oci.recoveryMode }}
-{{-   if not (has $ociRecoveryMode (list "off" "auto" "manual")) }}
-{{-     fail (printf "runtime.oci.recoveryMode must be off, auto, or manual (got %v)" $ociRecoveryMode) }}
+{{- $overlaybdRecoveryMode := "auto" }}
+{{- $overlaybdRecoveryTimeout := 60 }}
+{{- if .Values.runtime.overlaybd.enabled }}
+{{-   $overlaybdRecoveryMode = default "auto" .Values.runtime.overlaybd.recoveryMode }}
+{{-   if not (has $overlaybdRecoveryMode (list "off" "auto" "manual")) }}
+{{-     fail (printf "runtime.overlaybd.recoveryMode must be off, auto, or manual (got %v)" $overlaybdRecoveryMode) }}
 {{-   end }}
-{{-   if hasKey .Values.runtime.oci "recoveryTimeout" }}
-{{-     if not (kindIs "invalid" .Values.runtime.oci.recoveryTimeout) }}
-{{-       $rawTimeout := printf "%v" .Values.runtime.oci.recoveryTimeout }}
+{{-   if hasKey .Values.runtime.overlaybd "recoveryTimeout" }}
+{{-     if not (kindIs "invalid" .Values.runtime.overlaybd.recoveryTimeout) }}
+{{-       $rawTimeout := printf "%v" .Values.runtime.overlaybd.recoveryTimeout }}
 {{-       if not (regexMatch "^[1-9][0-9]*$" $rawTimeout) }}
-{{-         fail (printf "runtime.oci.recoveryTimeout must be an integer between 1 and 600 (got %v)" .Values.runtime.oci.recoveryTimeout) }}
+{{-         fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %v)" .Values.runtime.overlaybd.recoveryTimeout) }}
 {{-       end }}
-{{-       $ociRecoveryTimeout = int .Values.runtime.oci.recoveryTimeout }}
+{{-       $overlaybdRecoveryTimeout = int .Values.runtime.overlaybd.recoveryTimeout }}
 {{-     end }}
 {{-   end }}
-{{-   if or (lt $ociRecoveryTimeout 1) (gt $ociRecoveryTimeout 600) }}
-{{-     fail (printf "runtime.oci.recoveryTimeout must be an integer between 1 and 600 (got %d)" $ociRecoveryTimeout) }}
+{{-   if or (lt $overlaybdRecoveryTimeout 1) (gt $overlaybdRecoveryTimeout 600) }}
+{{-     fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %d)" $overlaybdRecoveryTimeout) }}
 {{-   end }}
 {{- end }}
 ---
@@ -236,29 +236,29 @@ spec:
       # The runtime runs on the cluster network (NOT hostNetwork): its dart
       # child needs the cluster DNS to resolve the headless Service peers,
       # and a regular Pod identity for the stable HRW node hostname file.
-      {{- if .Values.runtime.oci.enabled }}
-      # Installs the OCI tools bundle under the shared node hostPath;
+      {{- if .Values.runtime.overlaybd.enabled }}
+      # Installs the OverlayBD tools bundle under the shared node hostPath;
       # agent, overlaybd-ublkd, janitor and Fastlet Pods consume it read-only.
       initContainers:
-      - name: install-oci-tools
+      - name: install-overlaybd-tools
         image: {{ include "fast-sandbox.image" (dict "repository" .Values.runtime.image.repository "tag" .Values.runtime.image.tag "appVersion" .Chart.AppVersion) }}
         imagePullPolicy: {{ .Values.runtime.image.pullPolicy }}
         command: ["/usr/local/bin/install-oci-tools"]
         volumeMounts:
-        - name: oci-tools
+        - name: overlaybd-tools
           mountPath: /opt/fast-sandbox/oci
       {{- end }}
       containers:
       - name: firecracker-agent
         image: {{ include "fast-sandbox.image" (dict "repository" .Values.runtime.image.repository "tag" .Values.runtime.image.tag "appVersion" .Chart.AppVersion) }}
         imagePullPolicy: {{ .Values.runtime.image.pullPolicy }}
-        {{- if .Values.runtime.oci.enabled }}
+        {{- if .Values.runtime.overlaybd.enabled }}
         # The first host-readiness pass pings the node ublkd socket once;
         # gate on it so the check doesn't race the sidecar's startup (including
         # startup ublk recovery and pool prewarm when recovery is enabled).
         {{- $sockWaitIters := 300 }}
-        {{- if ne $ociRecoveryMode "off" }}
-        {{-   $sockWaitIters = mul (add $ociRecoveryTimeout 30) 5 }}
+        {{- if ne $overlaybdRecoveryMode "off" }}
+        {{-   $sockWaitIters = mul (add $overlaybdRecoveryTimeout 30) 5 }}
         {{- end }}
         command: ["/bin/sh", "-ec"]
         args:
@@ -276,16 +276,16 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
-        {{- if .Values.runtime.oci.enabled }}
+        {{- if .Values.runtime.overlaybd.enabled }}
         # Relaxes the XFS/reflink node readiness requirement.
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "true"
         # Keep in sync with overlaybd-ublkd so readiness waits through the full
         # startup recovery window when recoveryTimeout is customized.
         - name: OVERLAYBD_RECOVERY_MODE
-          value: {{ $ociRecoveryMode | quote }}
+          value: {{ $overlaybdRecoveryMode | quote }}
         - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $ociRecoveryTimeout | quote }}
+          value: {{ $overlaybdRecoveryTimeout | quote }}
         {{- end }}
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
@@ -344,14 +344,14 @@ spec:
           readOnly: true
         - name: fc-assets
           mountPath: /opt/fast-sandbox/firecracker
-        {{- if .Values.runtime.oci.enabled }}
-        - name: oci-tools
+        {{- if .Values.runtime.overlaybd.enabled }}
+        - name: overlaybd-tools
           mountPath: /opt/fast-sandbox/oci
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         {{- end }}
-      {{- if .Values.runtime.oci.enabled }}
+      {{- if .Values.runtime.overlaybd.enabled }}
       # One shared ublkd per node: fsb-vm connects directly over the socket;
       # StateRoot and host /dev must match the agent's view.
       - name: overlaybd-ublkd
@@ -368,24 +368,24 @@ spec:
         - name: FAST_SANDBOX_STATE_ROOT
           value: {{ .Values.runtime.stateRoot }}
         - name: OVERLAYBD_CACHE_SIZE_GB
-          value: {{ .Values.runtime.oci.cacheSizeGB | quote }}
+          value: {{ .Values.runtime.overlaybd.cacheSizeGB | quote }}
         - name: OVERLAYBD_POOL_LOW
-          value: {{ .Values.runtime.oci.poolLow | quote }}
+          value: {{ .Values.runtime.overlaybd.poolLow | quote }}
         - name: OVERLAYBD_POOL_HIGH
-          value: {{ .Values.runtime.oci.poolHigh | quote }}
+          value: {{ .Values.runtime.overlaybd.poolHigh | quote }}
         - name: OVERLAYBD_POOL_SIZE_GB
-          value: {{ .Values.runtime.oci.poolSizeGB | quote }}
+          value: {{ .Values.runtime.overlaybd.poolSizeGB | quote }}
         - name: OVERLAYBD_RECOVERY_MODE
-          value: {{ $ociRecoveryMode | quote }}
+          value: {{ $overlaybdRecoveryMode | quote }}
         - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $ociRecoveryTimeout | quote }}
+          value: {{ $overlaybdRecoveryTimeout | quote }}
         securityContext:
           privileged: true
         {{- with .Values.runtime.resources.ublkd }}
         resources:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-        {{- if ne $ociRecoveryMode "off" }}
+        {{- if ne $overlaybdRecoveryMode "off" }}
         # overlaybd-ublkd completes startup recovery and pool prewarm before
         # binding ublkd.sock; hold off livenessProbe across the configured
         # recovery window plus headroom so kubelet does not kill a recovering daemon.
@@ -397,7 +397,7 @@ spec:
             - curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping
           periodSeconds: 5
           timeoutSeconds: 3
-          failureThreshold: {{ div (add $ociRecoveryTimeout 34) 5 }}
+          failureThreshold: {{ div (add $overlaybdRecoveryTimeout 34) 5 }}
         {{- end }}
         readinessProbe:
           exec:
@@ -423,10 +423,10 @@ spec:
           timeoutSeconds: 5
           failureThreshold: 6
         volumeMounts:
-        - name: oci-tools
+        - name: overlaybd-tools
           mountPath: /opt/fast-sandbox/oci
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         - name: agent-state
           mountPath: {{ .Values.runtime.stateRoot }}
@@ -443,7 +443,7 @@ spec:
             (printf "--scan-interval=%s" .Values.janitor.scanInterval)
             (printf "--orphan-timeout=%s" .Values.janitor.orphanTimeout)
             "--containerd-socket=" }}
-      {{- if .Values.runtime.oci.enabled }}
+      {{- if .Values.runtime.overlaybd.enabled }}
       {{- $janitorArgs = append $janitorArgs (printf "--oci-state-root=%s" .Values.runtime.stateRoot) }}
       {{- end }}
       - name: janitor
@@ -478,12 +478,12 @@ spec:
         - name: runtime-environments
           mountPath: /etc/fast-sandbox/runtime-environments
           readOnly: true
-        {{- if .Values.runtime.oci.enabled }}
+        {{- if .Values.runtime.overlaybd.enabled }}
         # fsb-vm cleanup of devices and checkpoint packs left by deleted Pods.
-        - name: oci-tools
+        - name: overlaybd-tools
           mountPath: /opt/fast-sandbox/oci
           readOnly: true
-        - name: oci-socket
+        - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         - name: host-dev
           mountPath: /dev
@@ -547,13 +547,13 @@ spec:
           # janitor falls back to its defaults (containerd backend is
           # disabled via --containerd-socket= anyway).
           optional: true
-      {{- if .Values.runtime.oci.enabled }}
-      - name: oci-tools
+      {{- if .Values.runtime.overlaybd.enabled }}
+      - name: overlaybd-tools
         hostPath:
           path: /opt/fast-sandbox/oci
           type: DirectoryOrCreate
       # Root-only ublkd control socket shared with Fastlet Pods.
-      - name: oci-socket
+      - name: overlaybd-socket
         hostPath:
           path: /run/fast-sandbox/overlaybd
           type: DirectoryOrCreate

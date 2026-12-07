@@ -308,7 +308,7 @@ runtime:
         cpu: 200m
         memory: 256Mi
     # -- Resources for the overlaybd-ublkd sidecar container
-    # (runtime.oci.enabled only).
+    # (runtime.overlaybd.enabled only).
     ublkd:
       requests:
         cpu: "2"
@@ -336,18 +336,18 @@ runtime:
   # startup-only; the nodeReadiness section (fcVersion, interval,
   # minFree, minMemory) hot-reloads on every readiness pass.
   config: ""
-  # -- OverlayBD OCI on-demand loading: installs the fsb-vm + OverlayBD
-  # tools bundle (init container), sets FAST_SANDBOX_OCI_ENABLED on the
-  # agent, and runs one overlaybd-ublkd sidecar per node. Nodes need KVM
-  # plus kernel ublk support. Pool fastlets set the flag separately
-  # (pools are not managed by this chart).
-  oci:
-    # -- Whether the node OCI stack (tools init + overlaybd-ublkd sidecar
-    # + agent flag + janitor oci-state-root) is installed
+  # -- OverlayBD on-demand block loading: installs the fsb-vm + OverlayBD
+  # tools bundle (init container), enables OverlayBD mode on the agent, and
+  # runs one overlaybd-ublkd sidecar per node. Nodes need KVM plus kernel ublk
+  # support. Pool fastlets enable OverlayBD separately (pools are not managed
+  # by this chart).
+  overlaybd:
+    # -- Whether the node OverlayBD stack (tools init + overlaybd-ublkd sidecar
+    # + agent flag + janitor state-root cleanup) is installed
     enabled: false
     # -- Shared overlaybd block cache capacity (OVERLAYBD_CACHE_SIZE_GB).
     cacheSizeGB: 16
-    # -- Target idle ublk device count when OCI is enabled. Set to 0 to disable pooling.
+    # -- Target idle ublk device count when OverlayBD is enabled. Set to 0 to disable pooling.
     poolLow: 4
     # -- Maximum idle ublk devices retained on release; not a Sandbox count limit. Must be >= poolLow.
     poolHigh: 8
@@ -358,7 +358,7 @@ runtime:
     # Check machine.rootfsSizeMiB in the snapfiles artifact's manifest.json:
     # for whole-GiB templates,
     # poolSizeGB = rootfsSizeMiB / 1024. This is unrelated to image layer size,
-    # disk usage or runtime.oci.cacheSizeGB, and is not inferred by Helm.
+    # disk usage or runtime.overlaybd.cacheSizeGB, and is not inferred by Helm.
     poolSizeGB: 2
     # -- OverlayBD ublk user-recovery mode (OVERLAYBD_RECOVERY_MODE). "auto"
     # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
