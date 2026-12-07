@@ -329,4 +329,48 @@ class MetricsAdapterTest {
         assertEquals(256.0f, snapshots[0].memoryUsedInMiB)
         assertEquals(4000L, snapshots[0].timestamp)
     }
+
+    @Test
+    fun `getMetrics and watchMetrics strip proxy API key and execd token on cross-origin redirect`() {
+        val body = "{\"cpu_count\":2.0,\"cpu_used_pct\":15.0,\"mem_total_mib\":512.0,\"mem_used_mib\":64.0,\"timestamp\":777}\n"
+        MockWebServer().use { target ->
+            target.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "application/json").setBody(body))
+            target.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody(body))
+
+            mockWebServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target.url("/metrics")))
+            mockWebServer.enqueue(MockResponse().setResponseCode(302).setHeader("Location", target.url("/metrics/watch")))
+
+            val hostPort = "${mockWebServer.hostName}:${mockWebServer.port}"
+            val endpoint = SandboxEndpoint(hostPort, mapOf("X-EXECD-ACCESS-TOKEN" to "tok-proxy"))
+
+            @Suppress("DEPRECATION")
+            val proxyConfig =
+                ConnectionConfig.builder()
+                    .domain(hostPort)
+                    .protocol("http")
+                    .apiKey("proxy-api-key")
+                    .useServerProxy(true)
+                    .build()
+
+            HttpClientProvider(proxyConfig).use { provider ->
+                val adapter = MetricsAdapter(provider, endpoint)
+                val point = adapter.getMetrics("sbx-redir")
+                assertEquals(777L, point.timestamp)
+
+                val streamed = adapter.watchMetrics("sbx-redir").use { it.toList() }
+                assertEquals(1, streamed.size)
+                assertEquals(777L, streamed[0].timestamp)
+            }
+
+            repeat(2) {
+                val originReq = mockWebServer.takeRequest(5, TimeUnit.SECONDS)!!
+                assertEquals("proxy-api-key", originReq.getHeader("OPEN-SANDBOX-API-KEY"))
+                assertEquals("tok-proxy", originReq.getHeader("X-EXECD-ACCESS-TOKEN"))
+
+                val redirectedReq = target.takeRequest(5, TimeUnit.SECONDS)!!
+                assertNull(redirectedReq.getHeader("OPEN-SANDBOX-API-KEY"))
+                assertNull(redirectedReq.getHeader("X-EXECD-ACCESS-TOKEN"))
+            }
+        }
+    }
 }

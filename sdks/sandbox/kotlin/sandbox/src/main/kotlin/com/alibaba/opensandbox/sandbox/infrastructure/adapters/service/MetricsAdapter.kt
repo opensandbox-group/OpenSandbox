@@ -57,25 +57,7 @@ internal class MetricsAdapter(
     private val logger = LoggerFactory.getLogger(MetricsAdapter::class.java)
     private val execdBaseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
     private val requestHeaders = buildExecdRequestHeaders()
-    private val sseClient =
-        httpClientProvider.sseClient.newBuilder()
-            .addNetworkInterceptor { chain ->
-                val request = chain.request()
-                if (request.header(API_KEY_HEADER) == null) {
-                    return@addNetworkInterceptor chain.proceed(request)
-                }
-                val origin = chain.call().request().url
-                val sameOrigin =
-                    origin.scheme == request.url.scheme &&
-                        origin.host == request.url.host &&
-                        origin.port == request.url.port
-                if (sameOrigin) {
-                    chain.proceed(request)
-                } else {
-                    chain.proceed(request.newBuilder().removeHeader(API_KEY_HEADER).build())
-                }
-            }
-            .build()
+    private val sseClient = httpClientProvider.sseClient
     private val api =
         MetricApi(
             execdBaseUrl,

@@ -215,14 +215,21 @@ class HttpClientProviderTest {
                             Request.Builder()
                                 .url(source.url("/ping"))
                                 .header(EXECD_ACCESS_TOKEN_HEADER, "endpoint-secret")
+                                .header("OPEN-SANDBOX-API-KEY", "proxy-api-key")
                                 .build()
                         client.newCall(request).execute().use { response ->
                             assertEquals(200, response.code, label)
                         }
 
-                        assertEquals("endpoint-secret", source.takeRequest().getHeader(EXECD_ACCESS_TOKEN_HEADER), label)
-                        assertNull(target.takeRequest().getHeader(EXECD_ACCESS_TOKEN_HEADER), "$label /hop")
-                        assertNull(target.takeRequest().getHeader(EXECD_ACCESS_TOKEN_HEADER), "$label /final")
+                        val sourceReq = source.takeRequest()
+                        assertEquals("endpoint-secret", sourceReq.getHeader(EXECD_ACCESS_TOKEN_HEADER), label)
+                        assertEquals("proxy-api-key", sourceReq.getHeader("OPEN-SANDBOX-API-KEY"), label)
+                        val hopReq = target.takeRequest()
+                        assertNull(hopReq.getHeader(EXECD_ACCESS_TOKEN_HEADER), "$label /hop")
+                        assertNull(hopReq.getHeader("OPEN-SANDBOX-API-KEY"), "$label /hop apiKey")
+                        val finalReq = target.takeRequest()
+                        assertNull(finalReq.getHeader(EXECD_ACCESS_TOKEN_HEADER), "$label /final")
+                        assertNull(finalReq.getHeader("OPEN-SANDBOX-API-KEY"), "$label /final apiKey")
                     }
                 }
             }
