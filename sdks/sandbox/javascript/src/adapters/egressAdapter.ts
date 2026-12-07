@@ -145,11 +145,12 @@ function sanitizeCredentialAuthMetadata(
     }
     return auth;
   }
-  // Typeless exchange form: credential reference only.
   if (raw.credential != null) {
-    return {
+    const auth: NonNullable<CredentialBindingMetadata["auth"]> = {
       credential: expectString(raw.credential, `${context}.credential`),
     };
+    if (raw.bodyDigest === "sha256") auth.bodyDigest = raw.bodyDigest;
+    return auth;
   }
   throw new Error(`${context}: expected "type" or "credential"`);
 }

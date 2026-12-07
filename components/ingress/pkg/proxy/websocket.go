@@ -26,6 +26,7 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/coder/websocket"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -83,6 +84,7 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if w.director != nil {
 		w.director(r, requestHeader)
 	}
+	ingressTracePropagator.Inject(r.Context(), propagation.HeaderCarrier(requestHeader))
 
 	dialCtx, cancelDial := context.WithTimeout(r.Context(), backendHandshakeTimeout)
 	defer cancelDial()

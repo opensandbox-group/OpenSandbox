@@ -294,8 +294,10 @@ func (r *IsolatedRunner) preflightBackgroundLogDir(
 	paths backgroundRunPaths,
 ) error {
 	probeName := ".probe-" + uuid.New().String()
-	probeScript := backgroundRunDirScript(paths) +
-		"\nif [ -w \"$D\" ]; then echo 0; else echo 1; fi >\"$D/" + probeName + "\"\n"
+	// The probe runs in a subshell so its $D cannot replace a variable of the
+	// session shell that foreground runs share.
+	probeScript := "( " + backgroundRunDirScript(paths) +
+		"\nif [ -w \"$D\" ]; then echo 0; else echo 1; fi >\"$D/" + probeName + "\" )\n"
 
 	if _, err := io.WriteString(stdin, probeScript); err != nil {
 		return fmt.Errorf("write preflight probe: %w", err)

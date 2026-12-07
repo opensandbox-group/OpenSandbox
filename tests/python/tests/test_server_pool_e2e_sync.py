@@ -43,8 +43,6 @@ from opensandbox import SandboxSync
 
 from tests.base_e2e_test import (
     create_connection_config_sync,
-    get_e2e_sandbox_resource,
-    get_sandbox_image,
     is_kubernetes_runtime,
 )
 
@@ -132,8 +130,6 @@ class TestServerPoolLifecycleE2ESync:
 
     def _create_pooled_sandbox(self, pool: dict) -> SandboxSync:
         sandbox = SandboxSync.create(
-            image=get_sandbox_image(),
-            resource=get_e2e_sandbox_resource(),
             timeout=None,
             extensions={"poolRef": POOL_NAME},
             connection_config=create_connection_config_sync(),

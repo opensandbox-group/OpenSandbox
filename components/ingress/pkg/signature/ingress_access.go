@@ -49,11 +49,8 @@ func SecureAccessHeaderInfo(r *http.Request) (present bool, value string) {
 }
 
 func secureAccessTokenEqualConstantTime(a, b string) bool {
-	if len(a) != len(b) {
+	if len(a) == 0 || len(a) != len(b) {
 		return false
-	}
-	if len(a) == 0 {
-		return true
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
@@ -81,7 +78,7 @@ func CheckIngressSecureAccess(in IngressAccessInput) error {
 
 	at := strings.TrimSpace(in.ExpectedAccessToken)
 	if in.SecureAccessHeaderPresent {
-		if secureAccessTokenEqualConstantTime(in.RequestedAccessToken, at) {
+		if at != "" && secureAccessTokenEqualConstantTime(strings.TrimSpace(in.RequestedAccessToken), at) {
 			return nil
 		}
 		return ErrSecureHeaderMismatch

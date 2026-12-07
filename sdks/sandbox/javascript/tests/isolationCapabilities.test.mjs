@@ -27,8 +27,6 @@ test("capabilities exposes uid mode availability", async () => {
           isolator: "bwrap",
           setpriv_available: false,
           userns_available: true,
-          commit_supported: false,
-          diff_supported: false,
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       ),
@@ -48,8 +46,6 @@ test("capabilities defaults missing uid mode availability to false", async () =>
       new Response(
         JSON.stringify({
           available: true,
-          commit_supported: false,
-          diff_supported: false,
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       ),

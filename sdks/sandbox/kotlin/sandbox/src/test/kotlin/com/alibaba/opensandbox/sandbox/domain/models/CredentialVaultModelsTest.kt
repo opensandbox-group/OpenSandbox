@@ -125,4 +125,14 @@ class CredentialVaultModelsTest {
         assertNull(auth.headers)
         assertNull(auth.substitutions)
     }
+
+    @Test
+    fun `body digest accepts only sha256 for typeless exchange auth`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CredentialAuth.builder().credential("spi-signer").bodyDigest("sha512").build()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CredentialAuth.builder().type(CredentialAuth.Type.BEARER).credential("token").bodyDigest("sha256").build()
+        }
+    }
 }

@@ -25,6 +25,8 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from opentelemetry.sdk.resources import Resource
 
+from opensandbox_server.integrations.otel.tracing import resolve_otlp_http_endpoint
+
 if TYPE_CHECKING:
     from opensandbox_server.config import OtelConfig
 
@@ -114,7 +116,7 @@ def setup_otel_metrics(config: OtelConfig) -> None:
             "opentelemetry-exporter-otlp-proto-http is required when [otel] enabled=true"
         ) from exc
 
-    endpoint = (config.endpoint or "").strip() or None
+    endpoint = resolve_otlp_http_endpoint(config.endpoint, "/v1/metrics")
     exporter_kwargs = {}
     if endpoint:
         exporter_kwargs["endpoint"] = endpoint

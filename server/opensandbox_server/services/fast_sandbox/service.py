@@ -440,6 +440,8 @@ class FastSandboxService(SandboxService, ExtensionService):
             request.timeout,
             self._app_config.server.max_sandbox_timeout_seconds,
         )
+        if self._app_config.egress and self._app_config.egress.scan_detection.mode != "off":
+            raise HTTPException(status_code=400, detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "sidecar scan detection is not yet supported for fast sandboxes"})
         if is_egress_forward_mode(self._app_config.egress):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -746,12 +748,14 @@ class FastSandboxService(SandboxService, ExtensionService):
         """Persist the absolute expiry on the Sandbox CRD."""
         namespace = self._resolve_namespace_for_lookup(sandbox_id)
         normalized = ensure_future_expiration(request.expires_at)
+        # The CRD stores whole seconds; report that value, as create does.
+        expires_at_unix_seconds = int(normalized.timestamp())
         try:
             current = self._fastpath.get_sandbox(namespace, sandbox_id)
             self._fastpath.update_expiration(
                 namespace,
                 sandbox_id,
-                int(normalized.timestamp()),
+                expires_at_unix_seconds,
                 expected_uid=current.sandbox.identity.uid,
                 expected_generation=current.generation,
             )
@@ -759,7 +763,9 @@ class FastSandboxService(SandboxService, ExtensionService):
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.invalidate(namespace)
-        return RenewSandboxExpirationResponse(expiresAt=normalized)
+        return RenewSandboxExpirationResponse(
+            expiresAt=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
+        )
 
     def patch_sandbox_metadata(
         self,

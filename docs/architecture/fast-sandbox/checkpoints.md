@@ -49,6 +49,14 @@ A snapshot turns a running sandbox's state into a durable, reusable artifact set
 
 Snapshot names are cluster-wide index keys with last-writer-wins semantics, so FastPath rejects a non-terminal holder of a name before accepting a new one. Deleting a snapshot record does not delete the pushed artifacts — store retention is operator policy (see [Storage](/architecture/fast-sandbox/storage)).
 
+## Rootfs-only snapshots
+
+In addition to default `full` snapshots (which dump guest RAM and microVM device state), Fast Sandbox supports `mode: "rootfsOnly"` snapshots that persist only the writable root filesystem and cold-boot new sandboxes from disk:
+
+- **Compact disk-only artifacts:** On the OverlayBD path, `rootfsOnly` snapshots publish a single `<id>_rootfs` OCI image whose image config carries `VMManifest` and optional state files (`vault.json`, `policy.json`), eliminating the separate `_snapfiles` image and ublk metadata mount on create (historical two-image `rootfsOnly` pairs remain readable and deletable). On the native S3 path, `rootfsOnly` snapshots omit `vmstate` and `memory` from the artifact set and store only the rootfs image and manifest.
+- **Online pre-flush and strict reflink:** Before freezing the guest root filesystem (`FIFREEZE` via `fsb-guest-control`) and pausing vCPUs, Fastlet drains dirty upper pages online in bounded chunks while the VM keeps serving traffic, then executes an authoritative delta `fsync` and strict XFS `FICLONE` reflink copy inside a millisecond `VM.Pause` window before resuming the VM and publishing asynchronously.
+- **Cold-boot portability and consistency trade-off:** Because RAM and process state are discarded, `rootfsOnly` snapshots boot across same-architecture CPU generations and support per-restore CPU/memory overrides on ResourceAware pools, but provide a filesystem-consistent disk boundary rather than the atomic process-and-memory continuity of `pause` or `full` snapshots. See the [Rootfs-Only Snapshots guide](/guides/rootfs-only-snapshots) for usage examples and the consistency SLA.
+
 ## Why copy-on-write is safe here
 
 - **Checkpoints are immutable artifacts.** Resume and restore never trust a mutable tag; every artifact set is referenced by manifest digest and verifiable against `SHA256SUMS`.

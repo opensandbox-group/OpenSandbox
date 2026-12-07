@@ -61,19 +61,38 @@ type oomProc struct {
 	StartTicks int64 // starttime field of /proc/<pid>/stat, in clock ticks
 }
 
-// oomSample is one read of the cgroup OOM counters. counters carries the
-// full memory.events key set (oom, oom_kill, oom_group_kill, ...);
-// oom_kill drives detection and is the kill total of the whole watched
-// cgroup subtree. local counts kills of processes belonging to the watched
-// cgroup itself, without descendants (cgroup v2 only).
+// oomSample holds the event counters from one poll. When the base has no
+// memory.events, subtreeCounters holds the hierarchical counters by child
+// cgroup name so resets in one subtree cannot mask increases in another.
 type oomSample struct {
-	counters  map[string]int64
-	local     int64
-	haveLocal bool
+	counters        map[string]int64
+	local           int64
+	haveLocal       bool
+	subtreeCounters map[string]map[string]int64
 }
 
-func (s oomSample) killTotal() int64 {
-	return s.counters["oom_kill"]
+func (s oomSample) counterDelta(prev oomSample, key string) (int64, bool) {
+	if s.subtreeCounters == nil {
+		count, ok := s.counters[key]
+		return monotonicDelta(prev.counters[key], count), ok
+	}
+	var total int64
+	var present bool
+	for name, counters := range s.subtreeCounters {
+		if count, ok := counters[key]; ok {
+			total += monotonicDelta(prev.subtreeCounters[name][key], count)
+			present = true
+		}
+	}
+	return total, present
+}
+
+func (s oomSample) subtreeKillCounts() map[string]int64 {
+	counts := make(map[string]int64, len(s.subtreeCounters))
+	for name, counters := range s.subtreeCounters {
+		counts[name] = counters["oom_kill"]
+	}
+	return counts
 }
 
 // oomDelta is the change between two samples.
@@ -102,7 +121,7 @@ type oomExited struct {
 // counter is treated as a reset and counted from zero.
 func diffOOMSample(prev, cur oomSample) oomDelta {
 	delta := oomDelta{haveLocal: cur.haveLocal}
-	delta.total = monotonicDelta(prev.killTotal(), cur.killTotal())
+	delta.total, _ = cur.counterDelta(prev, "oom_kill")
 	if cur.haveLocal {
 		delta.local = monotonicDelta(prev.local, cur.local)
 		// memory.events and memory.events.local are read separately; a kill
@@ -187,18 +206,6 @@ func victimAge(bootTime, startTicks, now int64) int64 {
 	return age
 }
 
-// bindingFingerprint identifies the RuntimeBinding in effect right now, so
-// the watcher can drop counter intervals crossing a /internal/init handoff:
-// the cgroup counters are continuous across rebinds while their attribution
-// switches to the new sandbox.
-func bindingFingerprint() string {
-	b := binding.Current()
-	if b == nil {
-		return ""
-	}
-	return strconv.FormatUint(b.Generation, 10) + "/" + b.SandboxID
-}
-
 // killCgroupNames returns the child cgroups whose subtree received kills in
 // the last interval: hierarchical counts that incremented, or newly seen
 // children with a positive count. A fresh child with zero kills is not
@@ -238,10 +245,9 @@ func formatEventsDelta(prev, cur oomSample) string {
 	}
 	parts := make([]string, 0, 3)
 	for _, key := range []string{"oom", "oom_kill", "oom_group_kill"} {
-		if _, present := cur.counters[key]; !present {
-			continue
+		if delta, present := cur.counterDelta(prev, key); present {
+			parts = append(parts, fmt.Sprintf("%s=%d", key, delta))
 		}
-		parts = append(parts, fmt.Sprintf("%s=%d", key, monotonicDelta(prev.counters[key], cur.counters[key])))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -252,17 +258,18 @@ func formatEventsDelta(prev, cur oomSample) string {
 // emitOOMKill reports one detection: metric increments plus a log line.
 // Metric attributes stay low-cardinality (level only); process attribution
 // lives in the log because pids churn and comms are user-controlled.
-func emitOOMKill(ctx context.Context, src oomEventSource, context string, delta oomDelta, exited []oomExited, bootTime, now int64) {
+func emitOOMKill(ctx context.Context, b *binding.RuntimeBinding, src oomEventSource, context string, delta oomDelta, exited []oomExited, bootTime, now int64) {
 	if oomKills != nil && delta.total > 0 {
+		attrs := sharedAttrsForBinding(b)
 		if delta.haveLocal {
 			if delta.local > 0 {
-				oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs("local")...))
+				oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs(attrs, "local")...))
 			}
 			if delta.descendant > 0 {
-				oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs("descendant")...))
+				oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs(attrs, "descendant")...))
 			}
 		} else {
-			oomKills.Add(ctx, delta.total, metric.WithAttributes(sharedAttrs()...))
+			oomKills.Add(ctx, delta.total, metric.WithAttributes(attrs...))
 		}
 	}
 
@@ -276,9 +283,8 @@ func emitOOMKill(ctx context.Context, src oomEventSource, context string, delta 
 	}
 }
 
-func oomLevelAttrs(level string) []attribute.KeyValue {
-	attrs := append([]attribute.KeyValue{}, sharedAttrs()...)
-	return append(attrs, attribute.String("level", level))
+func oomLevelAttrs(attrs []attribute.KeyValue, level string) []attribute.KeyValue {
+	return append(attrs[:len(attrs):len(attrs)], attribute.String("level", level))
 }
 
 // formatExited renders exited processes for the log line, capped at

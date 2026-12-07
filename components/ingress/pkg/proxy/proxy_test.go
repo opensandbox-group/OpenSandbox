@@ -241,6 +241,30 @@ func TestServeHTTPAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) {
 	}
 }
 
+func TestServeHTTPKeepsHTTP2ConnectionOpenWhenRequestBodyIsLeftUnread(t *testing.T) {
+	// On HTTP/2 net/http turns "Connection: close" into a GOAWAY that tears the
+	// client's connection down, so only HTTP/1.1 responses may announce it.
+	for _, protoMajor := range []int{1, 2} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "http://gateway/", nil)
+		request.ProtoMajor, request.ProtoMinor, request.Proto = protoMajor, 0, "HTTP/1.1"
+		if protoMajor == 2 {
+			request.Proto = "HTTP/2.0"
+		}
+		request.Body = io.NopCloser(strings.NewReader("x"))
+		request.ContentLength = 300 << 10
+
+		NewProxy(context.Background(), stubNoSecureProvider{}, ModeHeader, nil, nil, nil).ServeHTTP(recorder, request)
+
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+		if protoMajor == 1 {
+			require.Equal(t, "close", recorder.Header().Get("Connection"))
+		} else {
+			require.Empty(t, recorder.Header().Get("Connection"))
+		}
+	}
+}
+
 func TestGetClientIP(t *testing.T) {
 	proxy := &Proxy{}
 

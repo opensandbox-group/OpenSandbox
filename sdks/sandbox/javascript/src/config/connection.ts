@@ -315,50 +315,50 @@ function createTimedFetch(opts: {
           )
         : undefined;
 
-    // Caller cancellation covers the response body too; only the SDK's
-    // response-header deadline is cleared when fetch resolves.
-    const signal = requestSignal
-      ? AbortSignal.any([requestSignal, ac.signal])
-      : ac.signal;
-
-    // Cross-origin redirects suppress the client IP to avoid exposing an intranet address.
-    const suppressClientIp =
-      (init as Record<PropertyKey, unknown> | undefined)?.[SUPPRESS_CLIENT_IP] === true;
-
-    let reqInput: RequestInfo | URL = input;
-    let effectiveInit: RequestInit | undefined = init;
-    if (!suppressClientIp) {
-      await ensureClientIpReady();
-      const withIp = withClientIp(input, init);
-      reqInput = withIp.input;
-      effectiveInit = withIp.init;
-    }
-    const mergedInit: RequestInit = {
-      ...(effectiveInit ?? {}),
-      signal,
-    };
-
-    if (debug) {
-      const outgoing = new Headers(
-        effectiveInit?.headers ??
-          (typeof Request !== "undefined" && reqInput instanceof Request
-            ? reqInput.headers
-            : undefined)
-      );
-      const mergedHeaders: Record<string, string> = { ...defaultHeaders };
-      outgoing.forEach((value, key) => {
-        mergedHeaders[key] = value;
-      });
-      // eslint-disable-next-line no-console
-      console.log(
-        `[opensandbox:${label}] ->`,
-        method,
-        url,
-        redactHeaders(mergedHeaders)
-      );
-    }
-
     try {
+      // Caller cancellation covers the response body too; only the SDK's
+      // response-header deadline is cleared when fetch resolves.
+      const signal = requestSignal
+        ? AbortSignal.any([requestSignal, ac.signal])
+        : ac.signal;
+
+      // Cross-origin redirects suppress the client IP to avoid exposing an intranet address.
+      const suppressClientIp =
+        (init as Record<PropertyKey, unknown> | undefined)?.[SUPPRESS_CLIENT_IP] === true;
+
+      let reqInput: RequestInfo | URL = input;
+      let effectiveInit: RequestInit | undefined = init;
+      if (!suppressClientIp) {
+        await ensureClientIpReady();
+        const withIp = withClientIp(input, init);
+        reqInput = withIp.input;
+        effectiveInit = withIp.init;
+      }
+      const mergedInit: RequestInit = {
+        ...(effectiveInit ?? {}),
+        signal,
+      };
+
+      if (debug) {
+        const outgoing = new Headers(
+          effectiveInit?.headers ??
+            (typeof Request !== "undefined" && reqInput instanceof Request
+              ? reqInput.headers
+              : undefined)
+        );
+        const mergedHeaders: Record<string, string> = { ...defaultHeaders };
+        outgoing.forEach((value, key) => {
+          mergedHeaders[key] = value;
+        });
+        // eslint-disable-next-line no-console
+        console.log(
+          `[opensandbox:${label}] ->`,
+          method,
+          url,
+          redactHeaders(mergedHeaders)
+        );
+      }
+
       const res = await baseFetch(reqInput, mergedInit);
       if (debug) {
         // eslint-disable-next-line no-console
@@ -524,7 +524,7 @@ export class ConnectionConfig {
     });
     const timedSseFetch = createTimedFetch({
       baseFetch,
-      timeoutSeconds: 0,
+      timeoutSeconds: this.requestTimeoutSeconds,
       debug: this.debug,
       defaultHeaders: this.headers,
       label: "sse",

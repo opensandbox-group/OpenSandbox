@@ -59,6 +59,9 @@ services:
       - "8090:8090"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # Persist expiration/metadata overrides, the SQLite store, and snapshots
+      # across container recreation (for example `up --force-recreate`).
+      - opensandbox-state:/root/.opensandbox
     configs:
       - source: opensandbox-config
         target: /etc/opensandbox/config.toml
@@ -80,3 +83,6 @@ services:
 networks:
   opensandbox-net:
     driver: bridge
+
+volumes:
+  opensandbox-state:

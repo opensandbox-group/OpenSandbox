@@ -39,7 +39,7 @@ class CredentialBindingMetadata:
         revision (int):
         match (CredentialMatch | Unset):
         auth (CredentialAuthMetadata | Unset): Sanitized auth shape — `type` (plus `name` for `apiKey`) for static
-            kinds; `credential` only for the typeless exchange form.
+            kinds; `credential` and optional `bodyDigest` for the typeless exchange form.
     """
 
     name: str

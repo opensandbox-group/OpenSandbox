@@ -35,6 +35,7 @@ Tracking issue: [#1713](https://github.com/opensandbox-group/OpenSandbox/issues/
   - [Failure Semantics](#failure-semantics)
   - [Sidecar and Fast Sandbox Profiles](#sidecar-and-fast-sandbox-profiles)
     - [Fast Sandbox integration contract](#fast-sandbox-integration-contract)
+      - [Actions v2 strict-domain design for review](#actions-v2-strict-domain-design-for-review)
   - [SNI, ECH, and Destination Identity](#sni-ech-and-destination-identity)
   - [Security and Privacy Model](#security-and-privacy-model)
   - [Observability](#observability)
@@ -394,6 +395,14 @@ The fast-sandbox profile additionally fences every snapshot with the subject run
 
 This proposal depends on the fail-closed active-vault lookup and destination- identity invariants tracked by the related work above. It must not be implemented by returning pass-through on every lookup exception or by trusting HTTP authority independently of SNI/original destination.
 
+#### Plaintext HTTP destination evidence
+
+An explicit HTTP binding on Fast Sandbox also needs the transparent connection's original destination on port 80. The DNS proxy can retain the positive address records it delivered for the exact queried hostname under a subject's registration and effective decision revision. It follows up to 16 CNAME links, uses the shortest TTL across the chain and terminal RRset, and caps each observation at five minutes. A replacement RRset withdraws omitted addresses. A negative answer for the name withdraws both address families. Local synthetic answers and infrastructure-only lookups do not establish an HTTP origin.
+
+At connection acceptance, pin the original address to an already observed, unexpired and unambiguous name. Each credentialed request must still match that pin, the strictly parsed HTTP authority and the current subject revision and binding. Revoke the evidence scope when its owner or decision changes. Overlapping names at one address suspend authorization until the ambiguous evidence expires. Each scope holds at most 128 addresses. Exhausting this budget invalidates existing pins and suspends authorization until discarded evidence expires.
+
+This foundation supplies DNS evidence to a trusted caller. Enabling HTTP credential injection also requires connection ownership, original-destination capture and per-request admission in the transparent proxy. Plain HTTP provides no server authentication.
+
 ### Sidecar and Fast Sandbox Profiles
 
 The sidecar profile owns one decision snapshot and one connection registry.
@@ -478,9 +487,9 @@ Reconcile the owner, verified writer lineage and sequence, effective policy epoc
 
 Derive the readiness signal for the v2 data-plane hook and the paired manager from the exact active acknowledgement. Installation or readback may wait outside global and per-subject action locks. Revalidate owner, writer state and generation after the wait. A delayed acknowledgement must never release a newer or retiring subject. Policy and Vault writers retain their conditional persistence and readback guarantees. Receipt of a durable write and readiness for that same revision are separate milestones. Where the public write contract promises a usable revision, return success only after the admission fence has acknowledged it. If it cannot be confirmed, expose the existing retry/readback semantics to the caller.
 
-During credential resolution, compare the stream's admitted owner fence and snapshot to the current authority before and after the external resolver call. The peer address only locates a transport at admission. Strict writer invalidation, suspending the runtime, removing the owner or losing subject authority must close admission promptly and drive subject teardown before an address or route becomes reusable. An uncertain retirement remains terminally fenced. Report it as pending recovery until owner and transport cleanup are confirmed. Retain the durable v2 retirement record so an old SET cannot restore service.
+During credential resolution, compare the request's admitted owner fence and snapshot to the current authority before and after the external resolver call. Discard a returned credential if the owner lost authority while the call was in flight. The peer address only locates a transport at admission. Strict writer invalidation, suspending the runtime, removing the owner or losing subject authority must close admission promptly and drive subject teardown before an address or route becomes reusable. An uncertain retirement remains terminally fenced. Report it as pending recovery until owner and transport cleanup are confirmed. Retain the durable v2 retirement record so an old SET cannot restore service.
 
-Test duplicate and out-of-order SET, REMOVE and readiness messages, back-to-back writer state sequences, delayed IPC acknowledgement, policy and Vault updates racing readiness or removal, unrelated subject progress, and restart with lost or stale owner and writer state. Runtime acceptance uses a paired Actions v2 Fast Sandbox deployment and records exact image, owner mode, negotiation, teardown and identity reuse evidence. Keep the v1 recovery matrix separate. Scope HTTP/2 acceptance to [#3204](https://github.com/opensandbox-group/OpenSandbox/issues/3204).
+Test duplicate and out-of-order SET, REMOVE and readiness messages, back-to-back writer state sequences, delayed IPC acknowledgement, policy and Vault updates racing readiness or removal, unrelated subject progress, and restart with lost or stale owner and writer state. Block a resolver reply across owner retirement and verify that the origin never receives the returned credential. Runtime acceptance uses a paired Actions v2 Fast Sandbox deployment and records exact image, owner mode, negotiation, teardown and identity reuse evidence. Keep the v1 recovery matrix separate. Scope HTTP/2 acceptance to [#3204](https://github.com/opensandbox-group/OpenSandbox/issues/3204).
 
 ### SNI, ECH, and Destination Identity
 

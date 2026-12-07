@@ -19,6 +19,7 @@ Agent-sandbox workload provider implementation.
 import hashlib
 import logging
 import re
+from copy import deepcopy
 from datetime import datetime
 from typing import Callable, Dict, List, Any, Optional
 
@@ -37,7 +38,10 @@ from opensandbox_server.services.validators import ensure_egress_runtime_compati
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
+    validate_scan_quarantine_pod_spec,
+    validate_scan_sidecar_spec,
 )
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
@@ -217,6 +221,7 @@ class AgentSandboxProvider(WorkloadProvider):
         if annotations:
             runtime_manifest["metadata"]["annotations"] = annotations
 
+        trusted_scan_init = deepcopy(pod_spec.get("initContainers") or [])
         sandbox = self.template_manager.merge_with_runtime_values(runtime_manifest)
         if expires_at is None:
             sandbox["spec"].pop("shutdownTime", None)
@@ -237,6 +242,10 @@ class AgentSandboxProvider(WorkloadProvider):
         )
         if egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD:
             validate_forward_mode_pod_spec(merged_pod_spec)
+        if egress_settings is not None:
+            validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
+        if egress_settings is not None and egress_settings.scan_quarantine:
+            validate_scan_quarantine_pod_spec(merged_pod_spec, trusted_scan_init)
         if platform is not None:
             WorkloadProvider.ensure_platform_compatible_with_affinity(merged_pod_spec, platform)
 
@@ -347,7 +356,7 @@ class AgentSandboxProvider(WorkloadProvider):
             env=main_env,
             resource_limits=resource_limits,
             has_network_policy=has_egress,
-            drop_net_raw=is_forward,
+            drop_net_raw=is_forward or (egress_settings is not None and egress_settings.scan_quarantine),
             isolation_enabled=(extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable",
             resource_requests=resource_requests,
         )
@@ -541,6 +550,7 @@ class AgentSandboxProvider(WorkloadProvider):
         A patch-time 404 (CR deleted between the read and the patch) maps
         to the public not-found error.
         """
+        reject_quarantine_pause_resume(sandbox, "podTemplate")
         try:
             self.k8s_client.patch_custom_object(
                 group=self.group,

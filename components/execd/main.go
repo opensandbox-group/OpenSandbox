@@ -36,6 +36,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/resources"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/telemetry"
 	"github.com/alibaba/opensandbox/execd/pkg/web"
@@ -47,6 +48,8 @@ const (
 	// synchronous and may already consume its own bounded wait.
 	isolatedRunnerCloseRetryTimeout  = 5 * time.Second
 	isolatedRunnerCloseRetryInterval = 100 * time.Millisecond
+	resourceSnapshotStartupTimeout   = 250 * time.Millisecond
+	resourceSamplerShutdownTimeout   = 250 * time.Millisecond
 )
 
 var errStartupShutdown = errors.New("startup interrupted by shutdown")
@@ -56,7 +59,7 @@ type isolatedRunnerCloser interface {
 }
 
 func main() {
-	os.Exit(run())
+	os.Exit(run(resources.StartSampler))
 }
 
 func runInternalSubcommand(args []string) (int, bool) {
@@ -83,7 +86,7 @@ func runInternalSubcommand(args []string) (int, bool) {
 	}
 }
 
-func run() int {
+func run(startSampler func(context.Context) <-chan struct{}) int {
 	if code, handled := runInternalSubcommand(os.Args); handled {
 		return code
 	}
@@ -117,6 +120,17 @@ func run() int {
 		log.Error("qos.cgroup: %v", err)
 		return 1
 	}
+	sampleCtx, stopSampling := context.WithCancel(context.Background())
+	samplingDone := startSampler(sampleCtx)
+	stopAndWaitForSampling := func() {
+		stopSampling()
+		select {
+		case <-samplingDone:
+		case <-time.After(resourceSamplerShutdownTimeout):
+			log.Warn("resources: sampler did not stop before shutdown deadline")
+		}
+	}
+	defer stopAndWaitForSampling()
 	if (isoCfg.QoS.Enabled || isoCfg.QoS.Cgroup.Enabled) && !flag.InitMode {
 		log.Warn("qos: init mode is off (EXECD_INIT unset); the bootstrap ENTRYPOINT is outside QoS coverage")
 	}
@@ -155,7 +169,10 @@ func run() int {
 		initStartupCtx, stopInitStartupSignals = signal.NotifyContext(
 			context.Background(), os.Interrupt, syscall.SIGTERM,
 		)
-		startInitEntrypoint = runtime.PrepareInitMode()
+		startInitEntrypoint = runtime.PrepareInitMode(func(code int) {
+			stopAndWaitForSampling()
+			os.Exit(code)
+		})
 		defer stopInitStartupSignals()
 	}
 
@@ -219,13 +236,21 @@ func run() int {
 	oomWatchStop := telemetry.StartOOMWatch(context.Background())
 	defer oomWatchStop()
 
+	waitForResourceSnapshot := func() {
+		ctx, cancel := context.WithTimeout(sampleCtx, resourceSnapshotStartupTimeout)
+		defer cancel()
+		if err := resources.WaitForSnapshot(ctx); errors.Is(err, context.DeadlineExceeded) {
+			log.Warn("resources: initial snapshot unavailable at startup: %v", err)
+		}
+	}
 	initManager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{
-		Ctrl:              ctrl,
-		IsolatedResetter:  isolatedRunner,
-		LaunchEntrypoint:  entryLauncher(startInitEntrypoint),
-		EntrypointArgs:    flag.Args(),
-		TemplateLifecycle: lifecycleConfig,
-		InitialSandboxID:  os.Getenv("OPENSANDBOX_ID"),
+		Ctrl:                    ctrl,
+		IsolatedResetter:        isolatedRunner,
+		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
+		EntrypointArgs:          flag.Args(),
+		TemplateLifecycle:       lifecycleConfig,
+		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
+		WaitForResourceSnapshot: waitForResourceSnapshot,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},
@@ -233,6 +258,10 @@ func run() int {
 	defer initManager.StopPeriodic()
 
 	engine := web.NewRouter(flag.ServerAccessToken)
+	if !flag.RuntimeInit {
+		// The default SDK starts issuing business requests after /ping succeeds.
+		waitForResourceSnapshot()
+	}
 	if err := runHTTPServer(
 		engine,
 		startInitEntrypoint,

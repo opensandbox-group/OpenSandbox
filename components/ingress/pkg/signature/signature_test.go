@@ -205,6 +205,22 @@ func TestCheckIngressSecureAccess(t *testing.T) {
 	}), ErrSignatureRequired)
 }
 
+func TestCheckIngressSecureAccess_EmptyExpectedTokenNeverMatchesEmptyHeader(t *testing.T) {
+	for _, expected := range []string{"", "   "} {
+		for _, requested := range []string{"", "   "} {
+			err := CheckIngressSecureAccess(IngressAccessInput{
+				Secure:                    true,
+				ExpectedAccessToken:       expected,
+				SecureAccessHeaderPresent: true,
+				RequestedAccessToken:      requested,
+				SandboxID:                 "sb",
+				Port:                      8080,
+			})
+			assert.ErrorIs(t, err, ErrSecureHeaderMismatch, "expected=%q requested=%q", expected, requested)
+		}
+	}
+}
+
 func TestParseKeys(t *testing.T) {
 	raw := []byte{0xab, 0xcd}
 	keys, err := ParseKeys("k=" + base64.StdEncoding.EncodeToString(raw))
