@@ -1051,10 +1051,38 @@ func TestUpperManager_RemoveWaitsForConcurrentCollect(t *testing.T) {
 		t.Fatal("Collect() did not enter removeAll")
 	}
 
+	// Flip InUse as a deterministic rendezvous flag: Collect() has already
+	// claimed the entry and is blocked in removeAll, while Remove() resets
+	// InUse=false and grabs cleanDone in the same m.mu critical section before
+	// waiting on cleanDone.
+	mgr.mu.Lock()
+	mgr.entries[id].InUse = true
+	mgr.mu.Unlock()
+
 	removeDone := make(chan error, 1)
 	go func() {
 		removeDone <- mgr.Remove(id)
 	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mgr.mu.Lock()
+		entered := !mgr.entries[id].InUse
+		mgr.mu.Unlock()
+		if entered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Remove() did not enter cleanup wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case err := <-removeDone:
+		t.Fatalf("Remove() returned prematurely before Collect() finished: %v", err)
+	default:
+	}
 
 	close(releaseCollect)
 	freed := <-collectDone
