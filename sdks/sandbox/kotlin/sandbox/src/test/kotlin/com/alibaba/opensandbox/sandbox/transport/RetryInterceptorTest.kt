@@ -18,9 +18,12 @@ package com.alibaba.opensandbox.sandbox.transport
 
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import okio.BufferedSink
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertSame
@@ -28,8 +31,12 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.Random
 import java.util.concurrent.TimeUnit
@@ -231,6 +238,86 @@ class RetryInterceptorTest {
         assertEquals(1, attempts.get())
         assertEquals(0, server.requestCount)
     }
+
+    @ParameterizedTest
+    @CsvSource("true, timeout", "true, reset", "true, tls", "false, timeout", "false, reset", "false, tls")
+    fun `PUT does not replay consumed body after transport failure`(
+        oneShot: Boolean,
+        failure: String,
+    ) {
+        val original = transportFailure(failure)
+        val attempts = AtomicInteger()
+        val writes = AtomicInteger()
+        val retries = AtomicInteger()
+        val source = Buffer().writeUtf8("payload")
+        val body =
+            object : RequestBody() {
+                override fun contentType() = null
+
+                override fun contentLength() = if (oneShot) 7L else -1L
+
+                override fun isOneShot() = oneShot
+
+                override fun writeTo(sink: BufferedSink) {
+                    writes.incrementAndGet()
+                    sink.writeAll(source)
+                }
+            }
+        val client =
+            client(RetryPolicy(onRetry = { retries.incrementAndGet() }))
+                .newBuilder()
+                .addInterceptor { chain ->
+                    attempts.incrementAndGet()
+                    val sent = Buffer()
+                    chain.request().body!!.writeTo(sent)
+                    assertEquals("payload", sent.readUtf8())
+                    throw original
+                }
+                .build()
+        val request = Request.Builder().url(server.url("/")).put(body).build()
+
+        val thrown = assertThrows(IOException::class.java) { client.newCall(request).execute() }
+
+        assertSame(original, thrown)
+        assertEquals(1, attempts.get())
+        assertEquals(1, writes.get())
+        assertEquals(0, retries.get())
+        assertEquals(0L, source.size)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["timeout", "reset", "tls"])
+    fun `PUT retries replayable body after transport failure`(failure: String) {
+        server.enqueue(MockResponse().setResponseCode(200))
+        val attempts = AtomicInteger()
+        val client =
+            client(RetryPolicy())
+                .newBuilder()
+                .addInterceptor { chain ->
+                    if (attempts.incrementAndGet() == 1) {
+                        val sent = Buffer()
+                        chain.request().body!!.writeTo(sent)
+                        assertEquals("payload", sent.readUtf8())
+                        throw transportFailure(failure)
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+        val request = Request.Builder().url(server.url("/")).put("payload".toRequestBody()).build()
+
+        client.newCall(request).execute().use { assertEquals(200, it.code) }
+
+        assertEquals(2, attempts.get())
+        assertEquals(1, server.requestCount)
+        assertEquals("payload", server.takeRequest().body.readUtf8())
+    }
+
+    private fun transportFailure(failure: String): IOException =
+        when (failure) {
+            "timeout" -> SocketTimeoutException("read timed out")
+            "tls" -> SSLException("mid-stream TLS failure")
+            else -> IOException("connection reset")
+        }
 
     @Test
     fun `backoff interruption preserves thread interrupt flag`() {

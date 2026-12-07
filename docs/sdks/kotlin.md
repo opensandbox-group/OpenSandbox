@@ -562,6 +562,7 @@ Default behavior:
 
 - **Enabled by default.** Idempotent methods (`GET/HEAD/PUT/DELETE/OPTIONS`) are retried on `429`, `502`, `503`, and on pre-send transport failures (DNS, TCP connect, TLS handshake).
 - **`POST`/`PATCH` are never retried on a status code by default**, since the request may already have been applied server-side. Pre-send transport failures (before any byte is written) are still retried for these methods.
+- **Post-send transport failures require an idempotent method and a replayable request body.** One-shot bodies and bodies with unknown content length are not retried after a read timeout or an opaque transport failure, even for `PUT`. Their first pre-send failure may still be retried once because no body bytes have been written.
 - Up to `3` retries with decorrelated-jitter exponential backoff, honoring a server `Retry-After` header (capped at 60s).
 - **SSE / streaming requests bypass all automatic retry** because their bodies are not safely replayable. The SSE client also disables OkHttp's built-in connection recovery to prevent a streaming command POST from being replayed.
 

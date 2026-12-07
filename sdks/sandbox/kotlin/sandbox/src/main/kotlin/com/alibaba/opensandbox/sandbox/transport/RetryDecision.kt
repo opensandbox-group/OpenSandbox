@@ -38,11 +38,11 @@ internal data class Outcome(
  *
  * Checks budget/deadline/cancellation first, then the transport-vs-status branch.
  * Pre-send transport failures retry on any method; post-send and opaque transport
- * failures retry on idempotent methods only.
+ * failures require both an idempotent method and a replayable body.
  *
- * [bodyReplayable] guards non-idempotent uploads: when the request body cannot be
+ * [bodyReplayable] guards uploads regardless of method: when the request body cannot be
  * re-sent (one-shot [okhttp3.RequestBody]), re-dispatching would send a truncated
- * body. A status-code retry always consumes the body first, so it is suppressed for
+ * body. Status-code and post-send transport retries are suppressed for
  * non-replayable bodies. A pre-send failure writes no bytes on the *first* attempt,
  * so it may still be retried once; beyond that, the stream may be partially consumed
  * and pre-send retries are also suppressed.
@@ -70,7 +70,7 @@ internal fun shouldRetry(
             if (!bodyReplayable && retriesUsed >= 1) return false
             return true
         }
-        return idempotent
+        return idempotent && bodyReplayable
     }
 
     val statusCode = outcome.statusCode ?: return false
