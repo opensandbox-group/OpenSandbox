@@ -122,6 +122,20 @@ class RetryDecisionTest {
     }
 
     @Test
+    fun `non-replayable body suppresses post-send transport retries for idempotent methods`() {
+        val opaqueTransport = Outcome(isTransportError = true, isOpaqueTransport = true, cause = RetryCause.OPAQUE_TRANSPORT)
+        for (method in listOf("GET", "HEAD", "PUT", "DELETE", "OPTIONS")) {
+            for (outcome in listOf(readTimeout, opaqueTransport)) {
+                assertFalse(
+                    shouldRetry(method, outcome, 0, defaultPolicy, Duration.ZERO, bodyReplayable = false),
+                    "$method should not retry a consumed body after ${outcome.cause}",
+                )
+                assertTrue(shouldRetry(method, outcome, 0, defaultPolicy, Duration.ZERO, bodyReplayable = true))
+            }
+        }
+    }
+
+    @Test
     fun `parse retry-after delta seconds`() {
         assertEquals(Duration.ofSeconds(2), parseRetryAfter("2"))
         assertEquals(Duration.ZERO, parseRetryAfter("-5"))
