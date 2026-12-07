@@ -2,6 +2,26 @@
 {{- $ns := include "fast-sandbox.namespace" . }}
 {{- $dartDiscover := printf "dns:dart.%s.svc.cluster.local:%d" $ns (int .Values.runtime.dartPeerPort) }}
 {{- $probeCmd := printf "curl -fsS -X POST --unix-socket %s/runtime.sock -H 'Content-Type: application/json' -d \"{\\\"podUid\\\":\\\"$POD_UID\\\",\\\"namespace\\\":\\\"%s\\\"}\" http://firecracker-agent/v1/health | grep -q '\"ok\":true'" .Values.runtime.socketDir $ns }}
+{{- $ociRecoveryMode := "auto" }}
+{{- $ociRecoveryTimeout := 60 }}
+{{- if .Values.runtime.oci.enabled }}
+{{-   $ociRecoveryMode = default "auto" .Values.runtime.oci.recoveryMode }}
+{{-   if not (has $ociRecoveryMode (list "off" "auto" "manual")) }}
+{{-     fail (printf "runtime.oci.recoveryMode must be off, auto, or manual (got %v)" $ociRecoveryMode) }}
+{{-   end }}
+{{-   if hasKey .Values.runtime.oci "recoveryTimeout" }}
+{{-     if not (kindIs "invalid" .Values.runtime.oci.recoveryTimeout) }}
+{{-       $rawTimeout := printf "%v" .Values.runtime.oci.recoveryTimeout }}
+{{-       if not (regexMatch "^[1-9][0-9]*$" $rawTimeout) }}
+{{-         fail (printf "runtime.oci.recoveryTimeout must be an integer between 1 and 600 (got %v)" .Values.runtime.oci.recoveryTimeout) }}
+{{-       end }}
+{{-       $ociRecoveryTimeout = int .Values.runtime.oci.recoveryTimeout }}
+{{-     end }}
+{{-   end }}
+{{-   if or (lt $ociRecoveryTimeout 1) (gt $ociRecoveryTimeout 600) }}
+{{-     fail (printf "runtime.oci.recoveryTimeout must be an integer between 1 and 600 (got %d)" $ociRecoveryTimeout) }}
+{{-   end }}
+{{- end }}
 ---
 # Node-level firecracker runtime: serves the UDS management API (artifact
 # pull + lease state) the fastlet firecracker driver talks to, runs the
@@ -150,6 +170,14 @@ metadata:
     app: fast-sandbox
     component: firecracker-runtime
 spec:
+  # Stop the old Pod before starting its replacement so overlaybd-ublkd can
+  # gracefully detach active ublk devices and release daemon.lock before the
+  # new daemon acquires it and runs startup recovery.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
   selector:
     matchLabels:
       app: fast-sandbox
@@ -176,6 +204,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: fast-sandbox-firecracker-runtime
+      # Allow active RW ublk devices time to drain, fdatasync(), and detach on
+      # SIGTERM before kubelet falls back to SIGKILL.
+      terminationGracePeriodSeconds: 60
       # The janitor sidecar needs host PID visibility to kill leaked VMM
       # processes (fastlets delegate exact-ID cleanup over the node-cleanup
       # UDS socket). The agent container does not use it.
@@ -216,11 +247,16 @@ spec:
         imagePullPolicy: {{ .Values.runtime.image.pullPolicy }}
         {{- if .Values.runtime.oci.enabled }}
         # The first host-readiness pass pings the node ublkd socket once;
-        # gate on it so the check doesn't race the sidecar's startup.
+        # gate on it so the check doesn't race the sidecar's startup (including
+        # startup ublk recovery and pool prewarm when recovery is enabled).
+        {{- $sockWaitIters := 300 }}
+        {{- if ne $ociRecoveryMode "off" }}
+        {{-   $sockWaitIters = mul (add $ociRecoveryTimeout 30) 5 }}
+        {{- end }}
         command: ["/bin/sh", "-ec"]
         args:
         - |-
-          for i in $(seq 1 300); do
+          for i in $(seq 1 {{ $sockWaitIters }}); do
             [ -S /run/fast-sandbox/overlaybd/ublkd.sock ] && break
             sleep 0.2
           done
@@ -237,6 +273,12 @@ spec:
         # Relaxes the XFS/reflink node readiness requirement.
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "true"
+        # Keep in sync with overlaybd-ublkd so readiness waits through the full
+        # startup recovery window when recoveryTimeout is customized.
+        - name: OVERLAYBD_RECOVERY_MODE
+          value: {{ $ociRecoveryMode | quote }}
+        - name: OVERLAYBD_RECOVERY_TIMEOUT
+          value: {{ $ociRecoveryTimeout | quote }}
         {{- end }}
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
@@ -312,6 +354,10 @@ spec:
         env:
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "true"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
         - name: FAST_SANDBOX_STATE_ROOT
           value: {{ .Values.runtime.stateRoot }}
         - name: OVERLAYBD_CACHE_SIZE_GB
@@ -322,11 +368,29 @@ spec:
           value: {{ .Values.runtime.oci.poolHigh | quote }}
         - name: OVERLAYBD_POOL_SIZE_GB
           value: {{ .Values.runtime.oci.poolSizeGB | quote }}
+        - name: OVERLAYBD_RECOVERY_MODE
+          value: {{ $ociRecoveryMode | quote }}
+        - name: OVERLAYBD_RECOVERY_TIMEOUT
+          value: {{ $ociRecoveryTimeout | quote }}
         securityContext:
           privileged: true
         {{- with .Values.runtime.resources.ublkd }}
         resources:
           {{- toYaml . | nindent 10 }}
+        {{- end }}
+        {{- if ne $ociRecoveryMode "off" }}
+        # overlaybd-ublkd completes startup recovery and pool prewarm before
+        # binding ublkd.sock; hold off livenessProbe across the configured
+        # recovery window plus headroom so kubelet does not kill a recovering daemon.
+        startupProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -ec
+            - curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: {{ div (add $ociRecoveryTimeout 34) 5 }}
         {{- end }}
         readinessProbe:
           exec:

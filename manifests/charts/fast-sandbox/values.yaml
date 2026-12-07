@@ -342,3 +342,14 @@ runtime:
     # poolSizeGB = rootfsSizeMiB / 1024. This is unrelated to image layer size,
     # disk usage or runtime.oci.cacheSizeGB, and is not inferred by Helm.
     poolSizeGB: 2
+    # -- OverlayBD ublk user-recovery mode (OVERLAYBD_RECOVERY_MODE). "auto"
+    # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
+    # and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY and
+    # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
+    # on pre-6.6 nodes). Allowed values: "off", "auto", "manual".
+    recoveryMode: "auto"
+    # -- Seconds to wait for ublk user-recovery at overlaybd-ublkd startup
+    # (OVERLAYBD_RECOVERY_TIMEOUT). Integer between 1 and 600. Also scales the
+    # firecracker-agent readiness timeout and overlaybd-ublkd startupProbe
+    # window when recoveryMode is not "off".
+    recoveryTimeout: 60
