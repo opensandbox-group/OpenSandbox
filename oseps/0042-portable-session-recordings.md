@@ -3,7 +3,7 @@ title: Portable Sandbox Session Recordings
 authors:
   - "@yangjj-iso"
 creation-date: 2026-12-01
-last-updated: 2026-12-01
+last-updated: 2026-12-07
 status: draft
 ---
 
@@ -12,6 +12,8 @@ status: draft
 ## Summary
 
 Let an authorized caller explicitly record a sandbox session and download a portable artifact for offline replay and review. A recording captures observed events and terminal output with bounded retention. This proposal addresses [#1286](https://github.com/opensandbox-group/OpenSandbox/issues/1286) and uses the collection primitives described in [OSEP-0019](0019-node-agent-sandbox-collection.md) where available.
+
+OSEP-0019 covers container stdout and stderr for non-pooled Pods. A source that reuses its collection pipeline still needs an explicit session binding before it can add events to a recording. Per-command output, terminal streams and pooled workloads each need a source that can prove that binding.
 
 ## Capture and consent
 
@@ -42,7 +44,8 @@ Start with one execution source and metadata-only exports. Enable terminal captu
 - Verify ordering, explicit gaps, bounded capture, resume after an interrupted upload and deterministic export after retries.
 - Test cross-tenant denial, authorization changes after sandbox deletion, retention expiry, deletion, and concurrent finalization and download.
 - Check that canary credentials do not appear in metadata and permitted outputs. Exercise file paths, command arguments, slow storage, malformed archives and terminal control sequences.
-- Use a real sandbox session for command execution, an observed file operation and terminal output. Stop capture, delete the sandbox, then use the authorized export and offline replay paths. Verify that the manifest records any unsupported source or interrupted capture.
+- For the metadata release, run a real sandbox session with a command and an observed file operation. Stop capture, delete the sandbox, and verify that the authorized export preserves the observed timeline and declares any missing sources.
+- For the terminal release, repeat the workflow with an authorized terminal session and verify that offline replay renders the supported output and reports any interrupted capture.
 
 ## Review decisions
 

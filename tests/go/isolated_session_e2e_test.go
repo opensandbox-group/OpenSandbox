@@ -735,11 +735,13 @@ func TestIsolationROFilesAPIListDirectory(t *testing.T) {
 
 func skipIfOverlayNotSupported(t *testing.T, ctx context.Context, sb *opensandbox.Sandbox) {
 	t.Helper()
-	caps, err := sb.IsolationCapabilities(ctx)
-	require.NoError(t, err)
-	if !caps.CommitSupported && !caps.DiffSupported {
-		t.Skip("overlay mode not available")
+	probe, err := sb.IsolationCreate(ctx, opensandbox.CreateIsolatedSessionRequest{
+		Workspace: &opensandbox.IsolatedWorkspaceSpec{Path: "/tmp", Mode: "overlay"},
+	})
+	if err != nil {
+		t.Skipf("overlay mode not available: %v", err)
 	}
+	_ = probe.Delete(ctx)
 }
 
 func TestIsolationOverlayWritesNotVisibleOnHost(t *testing.T) {

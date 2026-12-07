@@ -31,9 +31,7 @@ func TestIsolatedCapabilities_ModeAvailabilityWireFormat(t *testing.T) {
 	err := json.Unmarshal([]byte(`{
 		"available": true,
 		"setpriv_available": false,
-		"userns_available": true,
-		"commit_supported": false,
-		"diff_supported": false
+		"userns_available": true
 	}`), &caps)
 	if err != nil {
 		t.Fatal(err)

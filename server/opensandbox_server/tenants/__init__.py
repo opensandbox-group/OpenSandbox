@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
 from opensandbox_server.tenants.context import get_current_tenant, set_current_tenant
 from opensandbox_server.tenants.file_provider import (
     DEFAULT_TENANTS_CONFIG_PATH,
@@ -145,6 +146,7 @@ __all__ = [
     "FileTenantProvider",
     "HTTPTenantProvider",
     "HTTPTenantProviderConfig",
+    "ConfigMapTenantProvider",
     "DEFAULT_TENANTS_CONFIG_PATH",
     "TENANTS_CONFIG_ENV_VAR",
     "get_current_tenant",

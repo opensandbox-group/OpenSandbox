@@ -28,7 +28,6 @@ import (
 type Config struct {
 	UpperRoot       string   `toml:"upper_root"`
 	UpperMaxBytes   int64    `toml:"upper_max_bytes"`
-	DiffMaxBytes    int64    `toml:"diff_max_bytes"`
 	AllowedWritable []string `toml:"allowed_writable"`
 
 	// Seccomp overrides the built-in syscall denylist. When nil (i.e. the
@@ -175,7 +174,6 @@ func DefaultConfig() Config {
 	return Config{
 		UpperRoot:       "/var/lib/execd/isolation",
 		UpperMaxBytes:   8 * 1024 * 1024 * 1024, // 8 GiB
-		DiffMaxBytes:    4 * 1024 * 1024 * 1024, // 4 GiB
 		AllowedWritable: []string{"/workspace", "/mnt", "/media", "/data"},
 		Seccomp:         nil,
 		Hardening:       nil,

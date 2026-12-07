@@ -74,11 +74,17 @@ type ptySession struct {
 	closing bool
 
 	// Process tracking (guarded by mu)
-	pid          int           // PID of the running bash process (0 = not running)
-	lastExitCode int           // exit code; -1 until process exits
-	doneCh       chan struct{} // closed when process exits (non-nil after Start*)
-	outputDoneCh chan struct{} // closed after output broadcasters finish writing to replay
-	proc         *managedProcess
+	pid           int           // PID of the running bash process (0 = not running)
+	lastExitCode  int           // exit code; -1 until process exits
+	doneCh        chan struct{} // closed when process exits (non-nil after Start*)
+	outputDoneCh  chan struct{} // closed after output broadcasters finish writing to replay
+	proc          *managedProcess
+	closeDone     bool // set once close() finishes killing jobs so late onExit reaps immediately
+	residualPID   int  // exited shell PID reserved via WNOWAIT until close/restart
+	residualIsPTY bool
+	reapCh        chan struct{} // closed to release the WNOWAIT reap barrier
+	reapDone      chan struct{} // closed after the exited shell is reaped
+	cleanupDone   chan struct{} // non-nil while an out-of-lock residual cleanup is running
 
 	// Stdin (PTY master in PTY mode; write end of os.Pipe in pipe mode)
 	stdin io.WriteCloser
@@ -190,6 +196,8 @@ func (s *ptySession) IsRunning() bool {
 
 // IsPTY returns true when the session was started in PTY mode.
 func (s *ptySession) IsPTY() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.isPTY
 }
 
@@ -263,6 +271,9 @@ func ptySessionEnv() []string {
 // StartPTY launches the preferred shell via pty.StartWithSize.
 // Must be called with the WS lock held.
 func (s *ptySession) StartPTY() error {
+	if err := s.prepareStart(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -323,6 +334,9 @@ func (s *ptySession) StartPTY() error {
 // StartPipe launches the preferred shell with plain stdin/stdout/stderr os.Pipes.
 // Must be called with the WS lock held.
 func (s *ptySession) StartPipe() error {
+	if err := s.prepareStart(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -459,48 +473,150 @@ func (s *ptySession) writeAndFanout(chunk []byte, isStdout bool) {
 // after the shell exits, in case an attached client stopped reading.
 const ptyDrainTimeout = 2 * time.Second
 
-// waitAndExit waits for the PTY-mode process and updates session state on exit.
-func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <-chan struct{}) {
-	_ = mp.Wait()
+func (s *ptySession) popResidualLocked() (int, bool, chan struct{}, chan struct{}) {
+	pid := s.residualPID
+	isPTY := s.residualIsPTY
+	reapCh := s.reapCh
+	reapDone := s.reapDone
+	s.residualPID = 0
+	s.residualIsPTY = false
+	s.reapCh = nil
+	s.reapDone = nil
+	return pid, isPTY, reapCh, reapDone
+}
 
-	// The shell is reaped and its PID may be reused, so stop signalling it
-	// before waiting for its output below.
-	s.mu.Lock()
-	exitCode := mp.ExitCode()
+func (s *ptySession) prepareStart() error {
+	for {
+		s.mu.Lock()
+		if s.pid != 0 {
+			s.mu.Unlock()
+			return errors.New("pty session already started")
+		}
+		if s.closing {
+			s.mu.Unlock()
+			return errors.New("pty session is closing")
+		}
+		if waitCh := s.cleanupDone; waitCh != nil {
+			s.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		resPID, resIsPTY, reapCh, reapDone := s.popResidualLocked()
+		if resPID == 0 && reapCh == nil {
+			s.mu.Unlock()
+			return nil
+		}
+		cleanupDone := make(chan struct{})
+		s.cleanupDone = cleanupDone
+		s.mu.Unlock()
+
+		cleanupResidualPTY(resPID, resIsPTY, reapCh, reapDone)
+
+		s.mu.Lock()
+		s.cleanupDone = nil
+		s.mu.Unlock()
+		close(cleanupDone)
+	}
+}
+
+func cleanupResidualPTY(pid int, isPTY bool, reapCh, reapDone chan struct{}) {
+	if pid != 0 {
+		killResidualPTYJobs(pid, isPTY)
+	}
+	if reapCh != nil {
+		close(reapCh)
+	}
+	if reapDone != nil {
+		select {
+		case <-reapDone:
+		case <-time.After(ptyDrainTimeout + 2*time.Second):
+		}
+	}
+}
+
+func (s *ptySession) recordExitLocked(exitCode int, canHoldReap, hasResidual bool) (doneCh, reapCh, reapDone chan struct{}, hold bool) {
+	exitedPID := s.pid
+	isPTY := s.isPTY
 	s.lastExitCode = exitCode
 	s.pid = 0
-	doneCh := s.doneCh
-	s.mu.Unlock()
-
-	// Output the shell wrote before exiting can still be buffered in the
-	// master, and closing it discards that output. The broadcast goroutine
-	// stops once it has read everything (the master then returns EIO), so
-	// wait for it, but not past ptyDrainTimeout: it blocks while an attached
-	// client is not reading.
-	select {
-	case <-outputDone:
-	case <-time.After(ptyDrainTimeout):
+	doneCh = s.doneCh
+	// Hold the WNOWAIT reap barrier only when either (a) live background jobs
+	// remain to be cleaned up on close()/restart, or (b) close() is actively
+	// running hangUp/killResidualPTYJobs and needs exitedPID reserved until it
+	// finishes. Sessions with no background jobs reap immediately.
+	if canHoldReap && exitedPID != 0 && !s.closeDone && (hasResidual || s.closing) {
+		reapCh = make(chan struct{})
+		reapDone = make(chan struct{})
+		s.residualPID = exitedPID
+		s.residualIsPTY = isPTY
+		s.reapCh = reapCh
+		s.reapDone = reapDone
+		hold = true
 	}
-	_ = ptmx.Close()
+	return doneCh, reapCh, reapDone, hold
+}
 
-	close(doneCh)
+// waitAndExit waits for the PTY-mode process and updates session state on exit.
+func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <-chan struct{}) {
+	var (
+		reapCh   chan struct{}
+		reapDone chan struct{}
+	)
+	defer func() {
+		if reapDone != nil {
+			close(reapDone)
+		}
+	}()
+	waitPTYProcessExitBarrier(mp, true, func(exitCode int, canHoldReap, hasResidual bool) bool {
+		s.mu.Lock()
+		var doneCh chan struct{}
+		var hold bool
+		doneCh, reapCh, reapDone, hold = s.recordExitLocked(exitCode, canHoldReap, hasResidual)
+		s.mu.Unlock()
+
+		select {
+		case <-outputDone:
+		case <-time.After(ptyDrainTimeout):
+		}
+		_ = ptmx.Close()
+
+		close(doneCh)
+		return hold
+	}, func() {
+		if reapCh != nil {
+			<-reapCh
+		}
+	})
 }
 
 // waitAndExitPipe waits for the pipe-mode process and updates session state on exit.
 func (s *ptySession) waitAndExitPipe(mp *managedProcess, stdinW, stdoutR, stderrR *os.File) {
-	_ = mp.Wait()
+	var (
+		reapCh   chan struct{}
+		reapDone chan struct{}
+	)
+	defer func() {
+		if reapDone != nil {
+			close(reapDone)
+		}
+	}()
+	waitPTYProcessExitBarrier(mp, false, func(exitCode int, canHoldReap, hasResidual bool) bool {
+		// Close stdin write-end so the child (if still running) sees EOF.
+		_ = stdinW.Close()
 
-	// Close stdin write-end so the child (if still running) sees EOF.
-	_ = stdinW.Close()
+		s.mu.Lock()
+		var doneCh chan struct{}
+		var hold bool
+		doneCh, reapCh, reapDone, hold = s.recordExitLocked(exitCode, canHoldReap, hasResidual)
+		s.mu.Unlock()
 
-	s.mu.Lock()
-	exitCode := mp.ExitCode()
-	s.lastExitCode = exitCode
-	s.pid = 0
-	doneCh := s.doneCh
-	s.mu.Unlock()
-
-	close(doneCh)
+		close(doneCh)
+		return hold
+	}, func() {
+		if reapCh != nil {
+			<-reapCh
+		}
+	})
 }
 
 // WriteStdin writes p to shell stdin (PTY master or pipe write-end).
@@ -678,23 +794,12 @@ func (s *ptySession) close() {
 	ptmx := s.ptmx
 	stdin := s.stdin
 	isPTY := s.isPTY
+	prevCleanup := s.cleanupDone
+	resPID, resIsPTY, reapCh, reapDone := s.popResidualLocked()
 	s.mu.Unlock()
 
-	if pid != 0 {
-		if isPTY {
-			s.hangUp(pid)
-		}
-		// Kill whatever is left in the shell's group even if the shell has
-		// exited: a group id is not reused while any member is alive.
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}
-	if ptmx != nil {
-		_ = ptmx.Close()
-	} else if stdin != nil {
-		_ = stdin.Close()
-	}
-
-	// Detach any active WS output pipe so pump goroutines unblock.
+	// Detach any active WS output pipe first so blocked broadcast goroutines
+	// unblock immediately instead of stalling for ptyDrainTimeout.
 	s.outMu.Lock()
 	stdoutW := s.stdoutW
 	stderrW := s.stderrW
@@ -706,6 +811,34 @@ func (s *ptySession) close() {
 	}
 	if stderrW != nil {
 		_ = stderrW.Close()
+	}
+
+	if prevCleanup != nil {
+		<-prevCleanup
+	}
+
+	if pid != 0 {
+		if isPTY {
+			s.hangUp(pid)
+		}
+		killResidualPTYJobs(pid, isPTY)
+	}
+	if ptmx != nil {
+		_ = ptmx.Close()
+	} else if stdin != nil {
+		_ = stdin.Close()
+	}
+
+	// Mark closeDone and pop any reap barrier registered while hangUp/kill ran.
+	s.mu.Lock()
+	s.closeDone = true
+	if resPID == 0 && reapCh == nil {
+		resPID, resIsPTY, reapCh, reapDone = s.popResidualLocked()
+	}
+	s.mu.Unlock()
+
+	if resPID != 0 || reapCh != nil {
+		cleanupResidualPTY(resPID, resIsPTY, reapCh, reapDone)
 	}
 }
 

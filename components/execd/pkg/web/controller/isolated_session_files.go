@@ -415,17 +415,17 @@ func (c *IsolatedSessionController) ReplaceContent() {
 		return
 	}
 
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	var results map[string]model.ReplaceFileContentResult
 	if verbose {
 		results = make(map[string]model.ReplaceFileContentResult)
 	}
 
 	for file, item := range request {
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
-			return
-		}
-
 		data, err := mv.ReadFile(file)
 		if err != nil {
 			if os.IsNotExist(err) {

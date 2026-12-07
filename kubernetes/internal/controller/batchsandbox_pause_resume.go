@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -109,6 +110,7 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 
 	spec := *pod.Spec.DeepCopy()
 	spec.NodeName = ""
+	pinPodNameSubPaths(&spec, pod.Name)
 
 	return &corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -117,6 +119,69 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 		},
 		Spec: spec,
 	}
+}
+
+// pinPodNameSubPaths freezes subPathExpr values derived from metadata.name. The
+// resumed Pod gets a different name, so an unresolved $(POD_NAME) would mount a
+// different directory than the paused Pod used. Volumes created per Pod start
+// empty on resume, so their mounts keep following the new Pod name.
+func pinPodNameSubPaths(spec *corev1.PodSpec, podName string) {
+	podScoped := map[string]bool{}
+	for _, volume := range spec.Volumes {
+		podScoped[volume.Name] = volume.EmptyDir != nil || volume.Ephemeral != nil || volume.CSI != nil
+	}
+	for i := range spec.InitContainers {
+		pinContainerPodNameSubPaths(&spec.InitContainers[i], podName, podScoped)
+	}
+	for i := range spec.Containers {
+		pinContainerPodNameSubPaths(&spec.Containers[i], podName, podScoped)
+	}
+}
+
+func pinContainerPodNameSubPaths(container *corev1.Container, podName string, podScoped map[string]bool) {
+	// The last definition of a name wins, as in kubelet env resolution.
+	podNameVars := map[string]bool{}
+	for _, env := range container.Env {
+		podNameVars[env.Name] = env.ValueFrom != nil && env.ValueFrom.FieldRef != nil &&
+			env.ValueFrom.FieldRef.FieldPath == "metadata.name"
+	}
+	for i := range container.VolumeMounts {
+		mount := &container.VolumeMounts[i]
+		if mount.SubPathExpr == "" || podScoped[mount.Name] {
+			continue
+		}
+		if resolved, ok := resolvePodNameSubPathExpr(mount.SubPathExpr, podNameVars, podName); ok {
+			// Kubernetes rejects a mount that sets both fields.
+			mount.SubPath = resolved
+			mount.SubPathExpr = ""
+		}
+	}
+}
+
+// resolvePodNameSubPathExpr resolves expressions made of literal text and
+// $(VAR) references to metadata.name env vars. Anything else, including $$
+// escapes and other variables, is reported as unsupported and left to kubelet.
+func resolvePodNameSubPathExpr(expr string, podNameVars map[string]bool, podName string) (string, bool) {
+	var resolved strings.Builder
+	for rest := expr; rest != ""; {
+		start := strings.IndexByte(rest, '$')
+		if start < 0 {
+			resolved.WriteString(rest)
+			break
+		}
+		resolved.WriteString(rest[:start])
+		rest = rest[start:]
+		if !strings.HasPrefix(rest, "$(") {
+			return "", false
+		}
+		end := strings.IndexByte(rest, ')')
+		if end < 0 || !podNameVars[rest[2:end]] {
+			return "", false
+		}
+		resolved.WriteString(podName)
+		rest = rest[end+1:]
+	}
+	return resolved.String(), true
 }
 
 func (r *BatchSandboxReconciler) deleteInternalPauseSnapshot(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) error {
@@ -173,7 +238,7 @@ func (r *BatchSandboxReconciler) hasReadyResumePod(ctx context.Context, bs *sand
 	}
 
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: fmt.Sprintf("%s-%d", bs.Name, batchSandboxFirstPodIndex)}, pod); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: batchSandboxPodName(bs, batchSandboxFirstPodIndex)}, pod); err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
 		}

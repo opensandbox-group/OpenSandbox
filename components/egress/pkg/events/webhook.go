@@ -36,12 +36,13 @@ const (
 )
 
 type WebhookSubscriber struct {
-	url        string
-	client     *http.Client
-	timeout    time.Duration
-	maxRetries int
-	backoff    time.Duration
-	sandboxID  string
+	redactErrors bool
+	url          string
+	client       *http.Client
+	timeout      time.Duration
+	maxRetries   int
+	backoff      time.Duration
+	sandboxID    string
 }
 
 type webhookPayload struct {
@@ -79,6 +80,10 @@ func (w *WebhookSubscriber) HandleBlocked(ctx context.Context, ev BlockedEvent) 
 		return
 	}
 
+	w.send(ctx, body, payload.Hostname)
+}
+
+func (w *WebhookSubscriber) send(ctx context.Context, body []byte, label string) {
 	var lastErr error
 	for attempt := 0; attempt <= w.maxRetries; attempt++ {
 		if ctx.Err() != nil {
@@ -108,7 +113,7 @@ func (w *WebhookSubscriber) HandleBlocked(ctx context.Context, ev BlockedEvent) 
 			}
 			if resp.StatusCode < 500 {
 				cancel()
-				log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, payload.Hostname)
+				log.Warnf("[webhook] non-retriable status %d for hostname %s", resp.StatusCode, label)
 				return
 			}
 			err = fmt.Errorf("status %d", resp.StatusCode)
@@ -127,7 +132,11 @@ func (w *WebhookSubscriber) HandleBlocked(ctx context.Context, ev BlockedEvent) 
 		}
 	}
 
+	if lastErr != nil && w.redactErrors {
+		log.Warnf("[webhook] failed to notify %s after retries", label)
+		return
+	}
 	if lastErr != nil {
-		log.Warnf("[webhook] failed to notify hostname %s after retries: %v", payload.Hostname, lastErr)
+		log.Warnf("[webhook] failed to notify hostname %s after retries: %v", label, lastErr)
 	}
 }
