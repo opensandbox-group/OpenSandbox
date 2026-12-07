@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
@@ -32,6 +33,12 @@ const cleanupRegistryName = ".execd-cleanup"
 
 // tmpDirName is the per-session directory backing the namespace /tmp bind.
 const tmpDirName = "tmp"
+
+// usageScanInterval bounds how often allocation refreshes the cached usage
+// measurement in the background. Recursive scans are expensive on network
+// filesystems (virtiofs/FUSE), so they must not run inside the allocation
+// critical section or on every create.
+const usageScanInterval = 30 * time.Second
 
 // UpperManager manages upper directories for overlay workspaces.
 type UpperManager struct {
@@ -42,6 +49,11 @@ type UpperManager struct {
 	removeRecord func(string) error
 	mu           sync.Mutex
 	entries      map[string]*UpperEntry
+	// lastUsageScan and usageScanErr track the cached, background-refreshed
+	// usage measurement used for quota admission. All fields are guarded by mu.
+	lastUsageScan time.Time
+	usageScanning bool
+	usageScanErr  error
 }
 
 // UpperDirPair is one allocated upper + work directory pair for a single
@@ -56,6 +68,11 @@ type UpperEntry struct {
 	Pairs []UpperDirPair
 	InUse bool
 	dir   string
+	// size is the byte count from the most recent successful usage scan.
+	// cleaning marks an entry whose filesystem teardown is in progress
+	// outside mu.
+	size     int64
+	cleaning bool
 }
 
 // NewUpperManager creates an upper directory manager. A durable cleanup
@@ -74,12 +91,13 @@ func NewUpperManager(root string, maxBytes int64) (*UpperManager, error) {
 		return nil, fmt.Errorf("upper: initialize cleanup registry %s: %w", cleanupRoot, err)
 	}
 	m := &UpperManager{
-		root:         root,
-		cleanupRoot:  cleanupRoot,
-		maxBytes:     maxBytes,
-		removeAll:    os.RemoveAll,
-		removeRecord: os.Remove,
-		entries:      make(map[string]*UpperEntry),
+		root:          root,
+		cleanupRoot:   cleanupRoot,
+		maxBytes:      maxBytes,
+		removeAll:     os.RemoveAll,
+		removeRecord:  os.Remove,
+		entries:       make(map[string]*UpperEntry),
+		lastUsageScan: time.Now(),
 	}
 	if err := m.reclaimStale(); err != nil {
 		return nil, err
@@ -125,11 +143,12 @@ func (m *UpperManager) reclaimStale() error {
 			dir:   sessionDir,
 		}
 		m.entries[id] = entry
-		if err := m.cleanupEntryLocked(id, entry); err != nil {
+		if err := m.finishCleanup(upperCleanup{id: id, entry: entry, dir: sessionDir}); err != nil {
 			failed++
 			log.Warn("upper: reclaim recorded session dir %s: %v", sessionDir, err)
 			continue
 		}
+		delete(m.entries, id)
 		removed++
 	}
 	if removed > 0 || failed > 0 || skipped > 0 {
@@ -185,7 +204,8 @@ func (m *UpperManager) AllocateSessionDir() (sessionID string, err error) {
 	defer m.mu.Unlock()
 
 	if m.maxBytes > 0 {
-		usage, usageErr := m.usageLocked()
+		m.startUsageScanLocked()
+		usage, usageErr := m.cachedUsageLocked()
 		if usageErr != nil {
 			return "", fmt.Errorf("upper: measure usage before allocation: %w", usageErr)
 		}
@@ -227,7 +247,8 @@ func (m *UpperManager) AllocateN(n int) (sessionID string, pairs []UpperDirPair,
 	defer m.mu.Unlock()
 
 	if m.maxBytes > 0 {
-		usage, usageErr := m.usageLocked()
+		m.startUsageScanLocked()
+		usage, usageErr := m.cachedUsageLocked()
 		if usageErr != nil {
 			return "", nil, fmt.Errorf("upper: measure usage before allocation: %w", usageErr)
 		}
@@ -298,16 +319,29 @@ func (e *UpperEntry) sessionDir() string {
 
 // Remove immediately deletes a session directory and retires its cleanup
 // record. Failures leave the released entry and record tracked for retry.
+// Filesystem teardown runs outside m.mu so large session trees cannot stall
+// concurrent allocations.
 func (m *UpperManager) Remove(sessionID string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	e, ok := m.entries[sessionID]
 	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("upper: session %s not found", sessionID)
 	}
-	if err := m.cleanupEntryLocked(sessionID, e); err != nil {
-		return fmt.Errorf("upper: remove session %s: %w", sessionID, err)
+	if e.cleaning {
+		m.mu.Unlock()
+		return fmt.Errorf("upper: session %s is already being removed", sessionID)
+	}
+	work := m.beginCleanupLocked(sessionID, e)
+	m.mu.Unlock()
+
+	cleanupErr := m.finishCleanup(work)
+
+	m.mu.Lock()
+	m.completeCleanupLocked(work, cleanupErr)
+	m.mu.Unlock()
+	if cleanupErr != nil {
+		return fmt.Errorf("upper: remove session %s: %w", sessionID, cleanupErr)
 	}
 	return nil
 }
@@ -320,65 +354,130 @@ func (m *UpperManager) Collect() []string {
 
 // CollectWithErrors runs one garbage collection pass and reports every
 // released entry that could not be cleaned or retired. Failed entries remain
-// tracked for a later retry.
+// tracked for a later retry. Entries are detached under m.mu, then their
+// filesystem subtrees are removed without holding it.
 func (m *UpperManager) CollectWithErrors() ([]string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	works := make([]upperCleanup, 0, len(m.entries))
+	for id, e := range m.entries {
+		if e.InUse || e.cleaning {
+			continue
+		}
+		works = append(works, m.beginCleanupLocked(id, e))
+	}
+	m.mu.Unlock()
 
 	var freed []string
 	var cleanupErr error
-	for id, e := range m.entries {
-		if e.InUse {
-			continue
-		}
-		if err := m.cleanupEntryLocked(id, e); err != nil {
+	for _, work := range works {
+		err := m.finishCleanup(work)
+		m.mu.Lock()
+		if m.completeCleanupLocked(work, err) {
+			freed = append(freed, work.id)
+		} else {
 			cleanupErr = errors.Join(
 				cleanupErr,
-				fmt.Errorf("upper: collect session %s: %w", id, err),
+				fmt.Errorf("upper: collect session %s: %w", work.id, err),
 			)
-			continue
 		}
-		freed = append(freed, id)
+		m.mu.Unlock()
 	}
 	return freed, cleanupErr
 }
 
 // Usage returns the current total size of all upper directories in bytes.
+// It performs a synchronous scan and refreshes the cached measurement.
 func (m *UpperManager) Usage() (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.usageLocked()
+	return m.measureUsageLocked()
 }
 
-// usageLocked calculates usage without acquiring the mutex. Caller must hold m.mu.
-// Missing released upper directories are tolerated as cleanup residue. A missing
-// in-use upper makes the measurement invalid instead of reporting false zero.
-// The /tmp backing dir counts toward usage so maxBytes bounds its growth.
-func (m *UpperManager) usageLocked() (int64, error) {
+// measureUsageLocked scans every tracked session and refreshes the per-entry
+// cached sizes. Caller must hold m.mu. Missing released upper directories are
+// tolerated as cleanup residue; a missing in-use upper makes the measurement
+// invalid instead of reporting false zero. The /tmp backing dir counts toward
+// usage so maxBytes bounds its growth.
+func (m *UpperManager) measureUsageLocked() (int64, error) {
 	var total int64
 	for _, e := range m.entries {
-		for _, p := range e.Pairs {
-			size, err := dirSize(p.UpperDir)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) && !e.InUse {
-					continue
-				}
-				return 0, err
-			}
-			total += size
+		if e.cleaning {
+			continue
 		}
-		if dir := e.sessionDir(); dir != "" {
-			size, err := dirSize(filepath.Join(dir, tmpDirName))
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) && !e.InUse {
-					continue
-				}
+		size, err := measureEntryUsage(e)
+		if err != nil {
+			return 0, err
+		}
+		e.size = size
+		total += size
+	}
+	m.lastUsageScan = time.Now()
+	m.usageScanErr = nil
+	return total, nil
+}
+
+// cachedUsageLocked returns the last scanned usage without walking session
+// trees. Only cheap existence checks run here so a session whose upper root
+// vanished is still rejected instead of silently bypassing the quota.
+func (m *UpperManager) cachedUsageLocked() (int64, error) {
+	if m.usageScanErr != nil {
+		return 0, m.usageScanErr
+	}
+	var total int64
+	for _, e := range m.entries {
+		if e.cleaning {
+			continue
+		}
+		if err := checkEntryRoots(e); err != nil {
+			return 0, err
+		}
+		total += e.size
+	}
+	return total, nil
+}
+
+func measureEntryUsage(e *UpperEntry) (int64, error) {
+	var total int64
+	for _, p := range e.Pairs {
+		size, err := dirSize(p.UpperDir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && !e.InUse {
+				continue
+			}
+			return 0, err
+		}
+		total += size
+	}
+	if dir := e.sessionDir(); dir != "" {
+		size, err := dirSize(filepath.Join(dir, tmpDirName))
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) || e.InUse {
 				return 0, err
 			}
+		} else {
 			total += size
 		}
 	}
 	return total, nil
+}
+
+func checkEntryRoots(e *UpperEntry) error {
+	for _, p := range e.Pairs {
+		if _, err := os.Lstat(p.UpperDir); err != nil {
+			if errors.Is(err, fs.ErrNotExist) && !e.InUse {
+				continue
+			}
+			return err
+		}
+	}
+	if dir := e.sessionDir(); dir != "" {
+		if _, err := os.Lstat(filepath.Join(dir, tmpDirName)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) || e.InUse {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *UpperManager) Root() string {
@@ -389,20 +488,131 @@ func (m *UpperManager) MaxBytes() int64 {
 	return m.maxBytes
 }
 
-func (m *UpperManager) cleanupEntryLocked(id string, e *UpperEntry) error {
+// usageScanTarget is an immutable snapshot of one session's directories so the
+// background scanner can walk them without holding m.mu.
+type usageScanTarget struct {
+	id    string
+	entry *UpperEntry
+	inUse bool
+	dirs  []string
+}
+
+// startUsageScanLocked launches at most one background usage scan when the
+// cached measurement is stale. Caller must hold m.mu. The scan walks the
+// session trees outside the lock and refreshes per-entry sizes on completion.
+func (m *UpperManager) startUsageScanLocked() {
+	if m.usageScanning || time.Since(m.lastUsageScan) < usageScanInterval {
+		return
+	}
+	targets := make([]usageScanTarget, 0, len(m.entries))
+	for id, e := range m.entries {
+		if e.cleaning {
+			continue
+		}
+		targets = append(targets, usageScanTarget{
+			id:    id,
+			entry: e,
+			inUse: e.InUse,
+			dirs:  entryDirs(e),
+		})
+	}
+	m.usageScanning = true
+	go m.scanUsage(targets)
+}
+
+func entryDirs(e *UpperEntry) []string {
+	dirs := make([]string, 0, len(e.Pairs)+1)
+	for _, p := range e.Pairs {
+		dirs = append(dirs, p.UpperDir)
+	}
+	if dir := e.sessionDir(); dir != "" {
+		dirs = append(dirs, filepath.Join(dir, tmpDirName))
+	}
+	return dirs
+}
+
+func (m *UpperManager) scanUsage(targets []usageScanTarget) {
+	type scanResult struct {
+		target usageScanTarget
+		size   int64
+		err    error
+	}
+	results := make([]scanResult, 0, len(targets))
+	for _, target := range targets {
+		var size int64
+		var scanErr error
+		for _, dir := range target.dirs {
+			dirBytes, err := dirSize(dir)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) && !target.inUse {
+					continue
+				}
+				scanErr = err
+				break
+			}
+			size += dirBytes
+		}
+		results = append(results, scanResult{target: target, size: size, err: scanErr})
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.usageScanning = false
+	m.lastUsageScan = time.Now()
+
+	var scanErr error
+	for _, result := range results {
+		current, ok := m.entries[result.target.id]
+		if !ok || current != result.target.entry || current.cleaning {
+			continue
+		}
+		if result.err != nil {
+			if errors.Is(result.err, fs.ErrNotExist) && !current.InUse {
+				continue
+			}
+			scanErr = errors.Join(scanErr, result.err)
+			continue
+		}
+		current.size = result.size
+	}
+	m.usageScanErr = scanErr
+}
+
+// upperCleanup is an entry detached for filesystem teardown outside m.mu.
+type upperCleanup struct {
+	id    string
+	entry *UpperEntry
+	dir   string
+}
+
+func (m *UpperManager) beginCleanupLocked(id string, e *UpperEntry) upperCleanup {
 	// Mark the entry released before filesystem cleanup. It is only forgotten
 	// after both the session subtree and its durable identity are gone.
 	e.InUse = false
-	if sessionDir := e.sessionDir(); sessionDir != "" {
-		if err := m.removeAll(sessionDir); err != nil {
-			return fmt.Errorf("remove session directory %s: %w", sessionDir, err)
+	e.cleaning = true
+	return upperCleanup{id: id, entry: e, dir: e.sessionDir()}
+}
+
+func (m *UpperManager) finishCleanup(work upperCleanup) error {
+	if work.dir != "" {
+		if err := m.removeAll(work.dir); err != nil {
+			return fmt.Errorf("remove session directory %s: %w", work.dir, err)
 		}
 	}
-	if err := m.retireCleanupRecord(id); err != nil {
-		return err
+	return m.retireCleanupRecord(work.id)
+}
+
+// completeCleanupLocked reconciles an entry after its filesystem teardown.
+// Caller must hold m.mu. It reports whether the entry was fully retired.
+func (m *UpperManager) completeCleanupLocked(work upperCleanup, cleanupErr error) bool {
+	work.entry.cleaning = false
+	if cleanupErr != nil {
+		return false
 	}
-	delete(m.entries, id)
-	return nil
+	if m.entries[work.id] == work.entry {
+		delete(m.entries, work.id)
+	}
+	return true
 }
 
 func (m *UpperManager) createCleanupRecordLocked() (string, error) {

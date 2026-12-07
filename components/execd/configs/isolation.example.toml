@@ -25,7 +25,8 @@
 upper_root = "/var/lib/execd/isolation"
 
 # Allocation-time threshold for total overlay upper-directory size (bytes).
-# Existing sessions can write beyond this value.
+# Usage is sampled in the background, so session creation does not walk
+# existing session trees. Existing sessions can write beyond this value.
 # Default: 8 GiB. Set to 0 to disable the allocation check.
 upper_max_bytes = 8589934592  # 8 GiB
 

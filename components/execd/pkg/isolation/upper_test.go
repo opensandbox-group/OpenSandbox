@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestNewUpperManager(t *testing.T) {
@@ -325,6 +326,9 @@ func TestUpperManager_AllocateRejectsInvalidUsageWithLimit(t *testing.T) {
 	if err := os.MkdirAll(missingUpper, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := mgr.AllocateN(1); !errors.Is(err, ErrUpperLimitExceeded) {
 		t.Fatalf("AllocateN() error = %v, want ErrUpperLimitExceeded", err)
 	}
@@ -457,6 +461,9 @@ func TestUpperManager_AllocateN_UsageSumsAllPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(lp[0].UpperDir, "big.bin"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := limited.Usage(); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := limited.AllocateN(1); !errors.Is(err, ErrUpperLimitExceeded) {
@@ -688,6 +695,9 @@ func TestUpperManager_AllocateLimitExceeded(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(upper, "big.bin"), make([]byte, 200), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
 
 	_, _, _, err = mgr.Allocate()
 	if err == nil {
@@ -849,5 +859,84 @@ func TestUsageCountsTmpDir(t *testing.T) {
 	}
 	if after-before < 1024 {
 		t.Fatalf("usage grew by %d bytes, want >= 1024 (tmp dir must count)", after-before)
+	}
+}
+
+// TestUpperManager_AllocateSkipsExistingSessionTrees guards the allocation
+// fast path: admission must not recursively read the file trees accumulated by
+// existing sessions while holding m.mu. An unreadable subtree under an
+// existing upper makes the old full-tree scan fail even though the trees are
+// irrelevant to creating a new, empty session.
+func TestUpperManager_AllocateSkipsExistingSessionTrees(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged UID so the unreadable subtree blocks a recursive walk")
+	}
+
+	mgr := newTestUpperManager(t)
+	_, upper, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(upper, "blocked")
+	if err := os.MkdirAll(blocked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "payload.bin"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
+
+	if _, _, err := mgr.AllocateN(1); err != nil {
+		t.Fatalf("AllocateN() must not walk existing session trees: %v", err)
+	}
+}
+
+// TestUpperManager_RemoveDoesNotBlockAllocation guards teardown: deleting a
+// session may remove tens of thousands of files, but that filesystem work must
+// not run while m.mu is held or it serializes every concurrent session create.
+func TestUpperManager_RemoveDoesNotBlockAllocation(t *testing.T) {
+	mgr := newTestUpperManager(t)
+	id, _, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mgr.removeAll = func(string) error {
+		close(started)
+		<-release
+		return nil
+	}
+
+	removed := make(chan error, 1)
+	go func() { removed <- mgr.Remove(id) }()
+	<-started
+
+	allocated := make(chan error, 1)
+	go func() {
+		_, _, allocErr := mgr.AllocateN(1)
+		allocated <- allocErr
+	}()
+
+	select {
+	case err := <-allocated:
+		if err != nil {
+			close(release)
+			<-removed
+			t.Fatalf("AllocateN() failed during Remove: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-removed
+		t.Fatal("AllocateN() blocked behind Remove's filesystem cleanup")
+	}
+
+	close(release)
+	if err := <-removed; err != nil {
+		t.Fatal(err)
 	}
 }
