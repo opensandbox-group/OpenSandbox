@@ -204,6 +204,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: fast-sandbox-firecracker-runtime
+      {{- $runtimePriorityClass := "system-node-critical" }}
+      {{- if hasKey .Values.runtime "priorityClassName" }}
+      {{-   $runtimePriorityClass = .Values.runtime.priorityClassName | default "" }}
+      {{- end }}
+      {{- with $runtimePriorityClass }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       # Allow active RW ublk devices time to drain, fdatasync(), and detach on
       # SIGTERM before kubelet falls back to SIGKILL.
       terminationGracePeriodSeconds: 60

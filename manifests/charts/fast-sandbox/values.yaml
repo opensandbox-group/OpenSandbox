@@ -282,22 +282,37 @@ runtime:
   # whole agent.yaml.
   p2p:
     enabled: true
-  # -- Container resources for the DaemonSet. Setting requests matters more
-  # than limits here: without them the pod is BestEffort and is evicted
-  # first under node pressure, taking down the management API for every
-  # fastlet on the node. Limits stay off by default so artifact pulls and
-  # the readiness loop are not throttled or OOM-killed at their spikes.
+  # -- PriorityClassName for the firecracker-runtime DaemonSet pod. Defaults to
+  # the built-in system-node-critical class so node runtime and block-storage
+  # daemons are not evicted ahead of tenant workloads under node pressure. Set
+  # to "" to omit priorityClassName (for example on clusters whose ResourceQuota
+  # restricts system-node-critical outside kube-system).
+  priorityClassName: system-node-critical
+  # -- Container resources for the DaemonSet. Defaults are sized for
+  # high-density production nodes (200-1,000 sandboxes/node, ublk warm pool
+  # 64-80); lower them for small dev/Kind clusters. Setting requests matters
+  # more than limits here: without them the pod is BestEffort and is evicted
+  # first under node pressure, taking down the management API and block data
+  # path for every fastlet on the node. Limits stay off by default so artifact
+  # pulls, ublk block IO, and the readiness loop are not throttled or
+  # OOM-killed at their spikes.
   resources:
     # -- Resources for the firecracker-runtime agent container.
-    agent: {}
+    agent:
+      requests:
+        cpu: "1"
+        memory: 1Gi
     # -- Resources for the janitor sidecar container.
-    janitor: {}
+    janitor:
+      requests:
+        cpu: 200m
+        memory: 256Mi
     # -- Resources for the overlaybd-ublkd sidecar container
     # (runtime.oci.enabled only).
     ublkd:
       requests:
-        cpu: 100m
-        memory: 128Mi
+        cpu: "2"
+        memory: 2Gi
   # -- Secret carrying the compiled agent registry configuration
   # (registry.json key with artifact-store pull credentials); must be
   # provisioned by the operator.
