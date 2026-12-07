@@ -546,7 +546,7 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
     .build();
 ```
 
-OkHttp follows redirects automatically. The SDK compares each redirect hop with the request that started the call by scheme, host, and effective port. A hop that stays on the same origin keeps all headers. On a different origin, the SDK removes, case-insensitively, every header whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-` (for example `OPEN-SANDBOX-API-KEY` and `OpenSandbox-Secure-Access`) as well as `X-EXECD-ACCESS-TOKEN`; unrelated custom headers are kept. The same filter applies to the default lifecycle metrics reporting client.
+OkHttp follows redirects automatically. The SDK compares each redirect hop with the request that started the call by scheme, host, and effective port. Same-origin hops keep all headers. On a different origin, every hop strips, case-insensitively, headers whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-` (for example `OPEN-SANDBOX-API-KEY` and `OpenSandbox-Secure-Access`) and `X-EXECD-ACCESS-TOKEN`; unrelated custom headers pass through, except `Authorization`, which OkHttp drops on its own for cross-origin redirects. The same filter is installed on the default lifecycle metrics reporting client.
 
 ::: tip SDK Telemetry
 `Sandbox.builder()...build()` reports create latency to `POST /v1/metrics/events` by default. Call `ConnectionConfig.builder().disableMetrics(true)` or export `OPENSANDBOX_DISABLE_METRICS=1` to opt out. See [SDK Telemetry](/sdks/observability#creation-metrics).
