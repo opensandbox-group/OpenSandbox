@@ -19,6 +19,8 @@ import struct
 from contextlib import suppress
 from typing import Any
 
+from cryptography.hazmat.primitives import serialization
+
 CA_FD_ENV = "OPENSANDBOX_EGRESS_SIGNER_CA_FD"
 MAX_CA_BYTES = 64 << 10
 REPORTER_NAME = "opensandbox-signer-ca"
@@ -78,8 +80,13 @@ def report_signer_ca(context: Any) -> None:
             raise ValueError("invalid descriptor")
         descriptor = int(value)
         # The reporter's root running hook follows TlsConfig.running.
-        # Read the in-memory signer, never the public certificate file.
-        certificate = context.master.addons.get("tlsconfig").certstore.default_ca.to_pem()
+        # Check the loaded pair before reporting only the public certificate.
+        store = context.master.addons.get("tlsconfig").certstore
+        ca = store.default_ca
+        key_format = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        if store.default_privatekey.public_key().public_bytes(*key_format) != ca.public_key().public_bytes(*key_format):
+            raise ValueError("signer CA does not match signing key")
+        certificate = ca.to_pem()
         if not isinstance(certificate, bytes) or not 0 < len(certificate) <= MAX_CA_BYTES:
             raise ValueError("invalid public certificate")
         with os.fdopen(descriptor, "wb") as output:
