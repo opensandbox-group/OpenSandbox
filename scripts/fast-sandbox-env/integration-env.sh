@@ -107,9 +107,9 @@
 #   IDLE_PAUSE_PARK_BUDGET  gateway wake park budget (default 5s; set e.g. 100ms to
 #                    force every wake through the marked-503 + client-retry path)
 #   REDIS_IMAGE      Redis image for the idle-pause profile (default redis:7-alpine)
-#   OCI_STACK        OverlayBD OCI profile, default 1: in-cluster TLS
+#   OCI_STACK        OverlayBD profile, default 1: in-cluster TLS
 #                    registry (CA baked into the fsb images), the chart's
-#                    runtime.oci node stack, and a full overlaybd verify
+#                    runtime.overlaybd node stack, and a full overlaybd verify
 #                    pass beside native. Nodes need ublk support. 0 = native-only.
 #   ROOTFS_ONLY      0 = skip the FSEP-0001 rootfs-only snapshot verify on
 #                    both template lanes (native and overlaybd). On by
@@ -237,9 +237,9 @@ IMG_OCI_TOOLS="${IMAGE_OCI_TOOLS:-opensandbox/oci-tools:dev}"
 IMG_RUNTIME="${IMAGE_RUNTIME:-opensandbox/fsb-firecracker-runtime:dev}"
 IMG_EGRESS="${EGRESS_IMAGE:-docker.io/opensandbox/egress:latest}"
 
-# OverlayBD OCI stack, default on: one cluster serves both template paths.
+# OverlayBD stack, default on: one cluster serves both template paths.
 # Requires node ublk support (CONFIG_BLK_DEV_UBLK). Enables the in-cluster
-# TLS registry (CA baked into the fsb images), the chart's runtime.oci node
+# TLS registry (CA baked into the fsb images), the chart's runtime.overlaybd node
 # stack, the registry credentials/server setting, and the overlaybd verify
 # pass. OCI_STACK=0 is the native-only escape hatch.
 OCI_STACK="${OCI_STACK:-1}"
@@ -1765,10 +1765,16 @@ control_plane_up() {
 		--set runtime.image.tag="$(image_tag "$IMG_RUNTIME")" \
 		--set artifactStore.store="s3://$RUSTFS_BUCKET/publish" \
 		--set artifactStore.endpoint="$RUSTFS_ENDPOINT" \
-		--set runtime.oci.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
-		--set runtime.oci.poolLow=4 \
-		--set runtime.oci.poolHigh=8 \
-		--set runtime.oci.poolSizeGB=2
+		--set runtime.overlaybd.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
+		--set runtime.overlaybd.poolLow=4 \
+		--set runtime.overlaybd.poolHigh=8 \
+		--set runtime.overlaybd.poolSizeGB=2 \
+		--set runtime.resources.agent.requests.cpu=250m \
+		--set runtime.resources.agent.requests.memory=256Mi \
+		--set runtime.resources.janitor.requests.cpu=50m \
+		--set runtime.resources.janitor.requests.memory=64Mi \
+		--set runtime.resources.ublkd.requests.cpu=100m \
+		--set runtime.resources.ublkd.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \

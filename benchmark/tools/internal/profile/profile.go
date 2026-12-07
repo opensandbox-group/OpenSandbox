@@ -119,10 +119,10 @@ type FastSandboxSpec struct {
 }
 
 type FastSandboxRuntimeSpec struct {
-	OCI OCIRuntimeSpec `yaml:"oci" json:"oci"`
+	OverlayBD OverlayBDRuntimeSpec `yaml:"overlaybd" json:"overlaybd"`
 }
 
-type OCIRuntimeSpec struct {
+type OverlayBDRuntimeSpec struct {
 	Enabled     bool `yaml:"enabled" json:"enabled"`
 	CacheSizeGB int  `yaml:"cacheSizeGB" json:"cacheSizeGB"`
 	PoolLow     int  `yaml:"poolLow" json:"poolLow"`
@@ -515,22 +515,22 @@ func (p *BenchmarkProfile) Validate() error {
 	}
 
 	if p.Runtime == RuntimeFastSandboxOverlayBD {
-		oci := p.Stack.FastSandbox.Runtime.OCI
-		if !oci.Enabled {
-			errs = append(errs, errors.New("stack.fastSandbox.runtime.oci.enabled must be true for fast-sandbox-overlaybd runtime"))
+		obd := p.Stack.FastSandbox.Runtime.OverlayBD
+		if !obd.Enabled {
+			errs = append(errs, errors.New("stack.fastSandbox.runtime.overlaybd.enabled must be true for fast-sandbox-overlaybd runtime"))
 		}
-		if oci.PoolSizeGB <= 0 {
-			errs = append(errs, fmt.Errorf("stack.fastSandbox.runtime.oci.poolSizeGB must be > 0, got %d", oci.PoolSizeGB))
+		if obd.PoolSizeGB <= 0 {
+			errs = append(errs, fmt.Errorf("stack.fastSandbox.runtime.overlaybd.poolSizeGB must be > 0, got %d", obd.PoolSizeGB))
 		}
-		if oci.PoolLow < 0 || oci.PoolHigh < oci.PoolLow {
-			errs = append(errs, fmt.Errorf("invalid ublk pool bounds: poolLow=%d poolHigh=%d", oci.PoolLow, oci.PoolHigh))
+		if obd.PoolLow < 0 || obd.PoolHigh < obd.PoolLow {
+			errs = append(errs, fmt.Errorf("invalid ublk pool bounds: poolLow=%d poolHigh=%d", obd.PoolLow, obd.PoolHigh))
 		}
 		if p.Stack.Template.DiskGiB <= 0 {
 			errs = append(errs, fmt.Errorf("stack.template.diskGiB must be > 0, got %d", p.Stack.Template.DiskGiB))
 		}
 		// OSEP-0034 invariant: overlaybd-ublkd warm pool devices only match when poolSizeGB == template.diskGiB.
-		if oci.PoolSizeGB > 0 && p.Stack.Template.DiskGiB > 0 && oci.PoolSizeGB != p.Stack.Template.DiskGiB {
-			errs = append(errs, fmt.Errorf("stack.template.diskGiB (%d) must strictly equal stack.fastSandbox.runtime.oci.poolSizeGB (%d) to prevent silent ublk warm-pool fallback", p.Stack.Template.DiskGiB, oci.PoolSizeGB))
+		if obd.PoolSizeGB > 0 && p.Stack.Template.DiskGiB > 0 && obd.PoolSizeGB != p.Stack.Template.DiskGiB {
+			errs = append(errs, fmt.Errorf("stack.template.diskGiB (%d) must strictly equal stack.fastSandbox.runtime.overlaybd.poolSizeGB (%d) to prevent silent ublk warm-pool fallback", p.Stack.Template.DiskGiB, obd.PoolSizeGB))
 		}
 		pool := p.Stack.FastSandbox.Pool
 		switch pool.Mode {
