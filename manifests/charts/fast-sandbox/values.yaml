@@ -294,7 +294,10 @@ runtime:
     janitor: {}
     # -- Resources for the overlaybd-ublkd sidecar container
     # (runtime.oci.enabled only).
-    ublkd: {}
+    ublkd:
+      requests:
+        cpu: 100m
+        memory: 128Mi
   # -- Secret carrying the compiled agent registry configuration
   # (registry.json key with artifact-store pull credentials); must be
   # provisioned by the operator.
