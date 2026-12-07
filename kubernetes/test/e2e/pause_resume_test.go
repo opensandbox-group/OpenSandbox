@@ -121,6 +121,11 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(output).To(Equal("1"))
 		}, 2*time.Minute).Should(Succeed())
+
+		if utils.IsKind() {
+			By("configuring Kind nodes to pull from the in-cluster registry")
+			Expect(configureKindRegistry(pauseResumeNamespace, registryServiceAddr)).To(Succeed())
+		}
 	})
 
 	AfterAll(func() {
@@ -970,7 +975,8 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			}
 			const disconnectRegistry = `{"spec":{"selector":{"pause-resume-test":"disconnected"}}}`
 			const reconnectRegistry = `{"spec":{"selector":{"pause-resume-test":null}}}`
-			DeferCleanup(func() { Expect(patchRegistry(reconnectRegistry)).To(Succeed()) })
+			// Restore the selector before AfterAll deletes the registry Service.
+			defer func() { Expect(patchRegistry(reconnectRegistry)).To(Succeed()) }()
 
 			By("making the snapshot registry temporarily unreachable")
 			Expect(patchRegistry(disconnectRegistry)).To(Succeed())
@@ -1087,6 +1093,72 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 
 	})
 })
+
+func configureKindRegistry(namespace, address string) error {
+	host := "docker-registry." + namespace + ".svc.cluster.local"
+	if address != host+":5000" {
+		return nil
+	}
+
+	output, err := utils.Run(exec.Command("kubectl", "get", "service", "docker-registry",
+		"-n", namespace, "-o", "jsonpath={.spec.clusterIP}"))
+	if err != nil {
+		return err
+	}
+	clusterIP := strings.TrimSpace(output)
+	if clusterIP == "" || clusterIP == "None" {
+		return fmt.Errorf("registry Service has no ClusterIP: %q", clusterIP)
+	}
+
+	cluster := os.Getenv("KIND_CLUSTER")
+	if cluster == "" {
+		cluster = "kind"
+	}
+	output, err = utils.Run(exec.Command("kind", "get", "nodes", "--name", cluster))
+	if err != nil {
+		return err
+	}
+	nodes := strings.Fields(output)
+	if len(nodes) == 0 {
+		return fmt.Errorf("Kind cluster %q has no nodes", cluster)
+	}
+
+	// The committer uses cluster DNS, but containerd runs outside Pod DNS.
+	// Use the Service IP so disconnecting its endpoints still interrupts pulls.
+	const configureNode = `set -eu
+config=/etc/containerd/config.toml
+dump=$(containerd config dump)
+hosts_dir=$(printf '%s\n' "$dump" | sed -nE "s/^[[:space:]]*config_path = ['\"]([^'\"]+)['\"].*/\1/p" | head -n 1)
+restart=false
+if [ -z "$hosts_dir" ]; then
+  hosts_dir=/etc/containerd/certs.d
+  plugin=io.containerd.grpc.v1.cri
+  if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*3([[:space:]]|$)' "$config"; then
+    plugin=io.containerd.cri.v1.images
+  fi
+  printf '\n[plugins."%s".registry]\n  config_path = "%s"\n' "$plugin" "$hosts_dir" >> "$config"
+  restart=true
+fi
+hosts_dir=${hosts_dir%%:*}/$2
+mkdir -p "$hosts_dir"
+printf 'server = "http://%s"\n' "$2" > "$hosts_dir/hosts.toml"
+awk -v host="$1" '$2 != host' /etc/hosts > /tmp/pause-resume-hosts
+printf '%s %s\n' "$3" "$1" >> /tmp/pause-resume-hosts
+cat /tmp/pause-resume-hosts > /etc/hosts
+rm /tmp/pause-resume-hosts
+if [ "$restart" = true ]; then
+  systemctl restart containerd
+fi
+`
+	for _, node := range nodes {
+		_, err := utils.Run(exec.Command("docker", "exec", node, "sh", "-c", configureNode,
+			"sh", host, address, clusterIP))
+		if err != nil {
+			return fmt.Errorf("configure registry on Kind node %s: %w", node, err)
+		}
+	}
+	return nil
+}
 
 // Docker Registry v2 only supports bcrypt hashes, not MD5 ($apr1$) or SHA1.
 func createHtpasswdSecret(namespace string) error {
