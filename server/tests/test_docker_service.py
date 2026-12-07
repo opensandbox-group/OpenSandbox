@@ -44,6 +44,7 @@ from opensandbox_server.services.constants import (
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
+    OPENSANDBOX_LIFECYCLE,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_EGRESS_TOKEN,
 )
@@ -81,6 +82,7 @@ from opensandbox_server.api.schema import (
     NetworkPolicy,
     OSSFS,
     PaginationRequest,
+    PeriodicLifecycleHook,
     PlatformSpec,
     PVC,
     ResourceLimits,
@@ -592,27 +594,48 @@ async def test_create_sandbox_rejects_pool_ref_on_docker(mock_docker):
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_rejects_lifecycle_hooks_on_docker(mock_docker):
+async def test_create_sandbox_transports_lifecycle_hooks_on_docker(mock_docker):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = MagicMock()
     mock_docker.from_env.return_value = mock_client
 
     service = DockerSandboxService(config=_app_config())
+    hook = PeriodicLifecycleHook(
+        name="checkpoint", schedule="*/5 * * * *", command=["/opt/hooks/checkpoint.sh"]
+    )
     request = CreateSandboxRequest(
         image=ImageSpec(uri="python:3.11"),
         entrypoint=["python"],
         resourceLimits=ResourceLimits(root={}),
+        env={"USER_ENV": "value"},
         lifecycle=SandboxLifecycle(
-            preStart=LifecycleHook(command=["true"]),
+            preStart=LifecycleHook(command=["/opt/hooks/restore.sh"], timeoutSeconds=30),
+            periodic=[hook],
         ),
     )
-
-    with pytest.raises(HTTPException) as exc:
+    ports = {"44772": ("0.0.0.0", 40001), "8080": ("0.0.0.0", 40002)}
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime"),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value=ports,
+        ),
+    ):
         await service.create_sandbox(request)
 
-    assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
-    mock_client.containers.create.assert_not_called()
+    environment = mock_client.api.create_container.call_args.kwargs["environment"]
+    env_map = dict(item.split("=", 1) for item in environment)
+    assert env_map["USER_ENV"] == "value"
+    assert json.loads(env_map[OPENSANDBOX_LIFECYCLE]) == {
+        "preStart": {"command": ["/opt/hooks/restore.sh"], "timeoutSeconds": 30},
+        "periodic": [
+            {"name": "checkpoint", "schedule": "*/5 * * * *", "command": ["/opt/hooks/checkpoint.sh"]}
+        ],
+    }
 
 
 @pytest.mark.asyncio
@@ -2944,20 +2967,75 @@ def test_build_labels_stores_renewal_policy_from_lifecycle():
     assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
 
 
-def test_docker_create_rejects_lifecycle_hooks():
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_docker_build_labels_and_env_handles_lifecycle_hooks_and_reserved_env(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
+
+    def _req(*, env=None, lifecycle=None):
+        return CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            resourceLimits=ResourceLimits(root={}),
+            env=env or {},
+            entrypoint=["python"],
+            lifecycle=lifecycle,
+        )
+
+    config = _app_config()
+    config.docker = DockerConfig(
+        sandbox_env={
+            OPENSANDBOX_LIFECYCLE: '{"preStart":{"command":["smuggled"]}}',
+            OPENSANDBOX_LIFECYCLE.lower(): '{"preStart":{"command":["lower"]}}',
+            f"{OPENSANDBOX_LIFECYCLE}=smuggled": "x",
+            "KEEP_ME": "1",
+        }
+    )
+    service = DockerSandboxService(config=config)
+    renew = SandboxLifecycle(renewalPolicy={"extendSeconds": 3600})
+    for sid, lc in [("sbx-none", None), ("sbx-renew", renew)]:
+        labels, env_list = service._build_labels_and_env(sid, _req(lifecycle=lc), None)
+        assert "KEEP_ME=1" in env_list
+        assert not any(i.split("=", 1)[0].upper() == OPENSANDBOX_LIFECYCLE for i in env_list)
+        if lc is not None:
+            assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+
+    combo = SandboxLifecycle(
+        preStart=LifecycleHook(command=["/opt/hooks/restore.sh"]),
+        renewalPolicy={"extendSeconds": 3600},
+    )
+    labels, env_list = service._build_labels_and_env(
+        "sbx-combo", _req(env={"FOO": "bar"}, lifecycle=combo), None
+    )
+    assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+    assert sum(i.split("=", 1)[0].upper() == OPENSANDBOX_LIFECYCLE for i in env_list) == 1
+    env_map = dict(item.split("=", 1) for item in env_list)
+    assert env_map["FOO"] == "bar" and env_map["KEEP_ME"] == "1"
+    assert json.loads(env_map[OPENSANDBOX_LIFECYCLE]) == {
+        "preStart": {"command": ["/opt/hooks/restore.sh"]}
+    }
+
+
+@pytest.mark.parametrize("os_name", ["windows", "WINDOWS"])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_docker_create_rejects_lifecycle_hooks_on_windows_profile(mock_docker, os_name):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
     service = DockerSandboxService(config=_app_config())
     request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        resourceLimits=ResourceLimits(root={}),
-        env={},
-        entrypoint=["python"],
+        image=ImageSpec(uri="dockurr/windows:latest"),
+        resourceLimits=ResourceLimits(root={"cpu": "2", "memory": "4Gi", "disk": "64Gi"}),
+        entrypoint=["cmd", "/c", "echo hi"],
+        platform=PlatformSpec(os=os_name, arch="amd64"),
         lifecycle=SandboxLifecycle(preStart=LifecycleHook(command=["true"])),
     )
-
     with pytest.raises(HTTPException) as exc:
         asyncio.run(service.create_sandbox(request))
     assert exc.value.status_code == 400
-    assert "hooks" in exc.value.detail["message"]
+    assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "Windows sandbox profile" in exc.value.detail["message"]
+    mock_client.api.create_container.assert_not_called()
 
 
 def test_docker_create_rejects_idle_policy():
@@ -6131,7 +6209,7 @@ def _run_lifecycle_interleaving(first_operation, second_operation, first_blocked
 
     first_thread = threading.Thread(target=run, args=(first_operation,), daemon=True)
     second_thread = threading.Thread(target=run_second, daemon=True)
-    with patch("opensandbox_server.services.docker.docker_service.Lock", ObservedLock):
+    with patch("opensandbox_server.services.docker.container_ops.Lock", ObservedLock):
         first_thread.start()
         try:
             assert first_blocked.wait(5), "First operation did not reach the test gate"

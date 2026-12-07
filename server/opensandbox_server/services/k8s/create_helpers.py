@@ -119,6 +119,11 @@ def _build_create_workload_context(
         # the X-EXECD-ACCESS-TOKEN endpoint header and forwarded by the proxy.
         sandbox_env[EXECD_ACCESS_TOKEN_ENV] = secure_access_token
     if request.lifecycle is not None and request.lifecycle.has_hooks:
+        if is_windows_profile(request.platform):
+            raise ValueError(
+                "Windows sandbox profile does not support lifecycle.preStart "
+                "or lifecycle.periodic hooks"
+            )
         # Transport hooks only. idlePolicy/renewalPolicy are control-plane
         # state; an empty payload would still overwrite hooks persisted in
         # the image/snapshot, so policy-only lifecycles inject nothing.

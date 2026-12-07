@@ -15,10 +15,13 @@
 package lifecycle
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -212,4 +215,44 @@ func TestLoadConfigWithoutHome(t *testing.T) {
 
 	assert.Nil(t, cfg)
 	require.ErrorContains(t, err, "resolve lifecycle config home directory")
+}
+
+func TestLoadConfigLogsPersistedAndResolvedSymlinkPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink permissions vary on Windows")
+	}
+	baseDir := t.TempDir()
+	realDir := filepath.Join(baseDir, "mounted-vol")
+	require.NoError(t, os.MkdirAll(realDir, 0o700))
+	linkDir := filepath.Join(baseDir, "link-execd")
+	require.NoError(t, os.Symlink(realDir, linkDir))
+
+	logPath := filepath.Join(baseDir, "execd.log")
+	t.Setenv("EXECD_LOG_FILE", logPath)
+	log.Init(6)
+	t.Cleanup(func() {
+		_ = os.Unsetenv("EXECD_LOG_FILE")
+		log.Init(6)
+	})
+
+	configuredPath := filepath.Join(linkDir, "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, configuredPath)
+	t.Setenv(ConfigEnv, `{"preStart":{"command":["true"]}}`)
+
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+
+	absConfigured, err := filepath.Abs(configuredPath)
+	require.NoError(t, err)
+	realTarget, err := filepath.EvalSymlinks(absConfigured)
+	require.NoError(t, err)
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	expectedMarker := "lifecycle: persisted config path_b64=" +
+		base64.StdEncoding.EncodeToString([]byte(absConfigured)) +
+		" real_path_b64=" +
+		base64.StdEncoding.EncodeToString([]byte(realTarget))
+	assert.Contains(t, string(logBytes), expectedMarker)
 }

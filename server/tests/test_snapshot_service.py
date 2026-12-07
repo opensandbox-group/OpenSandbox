@@ -46,7 +46,7 @@ from opensandbox_server.services.snapshot_service import (
     PostgreSQLKubernetesSnapshotService,
     create_snapshot_service,
 )
-from opensandbox_server.services.constants import SnapshotErrorCodes
+from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SnapshotErrorCodes
 
 
 class StubSandboxService:
@@ -1862,6 +1862,27 @@ def test_docker_recovery_rechecks_image_after_inspect_error(tmp_path, error) -> 
     assert recovered is not None
     assert recovered.status.state == SnapshotState.READY
     assert recovered.restore_config.image == "opensandbox-snapshots:snap-retry"
+
+
+def test_startup_thaws_owned_freeze_from_failed_snapshot(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("opensandbox_server.services.docker.snapshot_runtime.SNAPSHOT_FREEZE_DIR", tmp_path / "freezes")
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    failed = _snapshot_record("snap-failed", SnapshotState.FAILED)
+    repo.create(failed)
+    owned = Mock(attrs={"State": {"Paused": True}, "Config": {"Labels": {SANDBOX_ID_LABEL: failed.source_sandbox_id}}})
+    user_paused = Mock(attrs={"State": {"Paused": True}})
+    client = Mock()
+    client.containers.get.side_effect = {"owned": owned, "user-paused": user_paused}.__getitem__
+    runtime = DockerSnapshotRuntime(client)
+    marker = runtime._freeze_marker(failed.id, failed.source_sandbox_id)
+    marker.parent.mkdir(parents=True)
+    marker.write_text("owned", encoding="utf-8")
+
+    PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=runtime)
+
+    owned.unpause.assert_called_once_with()
+    user_paused.unpause.assert_not_called()
+    assert not marker.exists() and repo.get(failed.id) == failed
 
 
 def test_snapshot_service_recovers_creating_snapshot_without_artifact(tmp_path) -> None:

@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 	toml "github.com/pelletier/go-toml/v2"
 	"github.com/robfig/cron/v3"
 )
@@ -98,6 +100,24 @@ func LoadConfig() (*Config, error) {
 		}
 		if err := persistConfig(path, cfg); err != nil {
 			return nil, err
+		}
+		absPath, realPath := resolvePersistedPaths(path)
+		rawB64 := base64.StdEncoding.EncodeToString([]byte(absPath))
+		realB64 := base64.StdEncoding.EncodeToString([]byte(realPath))
+		log.Info(
+			"lifecycle: persisted config path_b64=%s real_path_b64=%s path=%s",
+			rawB64,
+			realB64,
+			absPath,
+		)
+		if !log.HasConsoleInfoOutput() {
+			_, _ = fmt.Fprintf(
+				os.Stderr,
+				"lifecycle: persisted config path_b64=%s real_path_b64=%s path=%s\n",
+				rawB64,
+				realB64,
+				absPath,
+			)
 		}
 		return cfg, nil
 	}
@@ -227,6 +247,18 @@ func resolveConfigPath() (string, error) {
 		return "", fmt.Errorf("resolve lifecycle config home directory: %w", err)
 	}
 	return filepath.Join(home, ".execd", "lifecycle.toml"), nil
+}
+
+func resolvePersistedPaths(path string) (string, string) {
+	absPath := filepath.Clean(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		absPath = abs
+	}
+	realPath := absPath
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		realPath = resolved
+	}
+	return absPath, realPath
 }
 
 func persistConfig(path string, cfg *Config) error {

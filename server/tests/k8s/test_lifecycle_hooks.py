@@ -15,10 +15,13 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from opensandbox_server.api.schema import (
     IdlePolicy,
     LifecycleHook,
     PeriodicLifecycleHook,
+    PlatformSpec,
     SandboxLifecycle,
 )
 from opensandbox_server.services.constants import OPENSANDBOX_LIFECYCLE
@@ -135,3 +138,23 @@ def test_create_context_skips_lifecycle_env_for_policy_only_lifecycle(
     )
 
     assert OPENSANDBOX_LIFECYCLE not in context.sandbox_env
+
+
+def test_create_context_rejects_lifecycle_hooks_on_windows_profile(
+    k8s_app_config,
+    create_sandbox_request,
+):
+    create_sandbox_request.platform = PlatformSpec(os="windows", arch="amd64")
+    create_sandbox_request.lifecycle = SandboxLifecycle(
+        preStart=LifecycleHook(command=["/opt/hooks/restore.sh"]),
+    )
+
+    with pytest.raises(ValueError, match="Windows sandbox profile does not support"):
+        _build_create_workload_context(
+            k8s_app_config,
+            create_sandbox_request,
+            "sandbox-1",
+            datetime.now(timezone.utc),
+            lambda: "egress-token",
+            lambda: "secure-token",
+        )

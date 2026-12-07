@@ -28,6 +28,7 @@ import logging
 import threading
 from contextlib import suppress
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -43,6 +44,11 @@ _NON_USER_LABEL_PREFIXES = (
 )
 
 DEFAULT_STORE_DIR = Path.home() / ".opensandbox" / "metadata"
+SNAPSHOT_FREEZE_DIR = DEFAULT_STORE_DIR / "_snapshot_freezes"
+
+
+def snapshot_freeze_dir(sandbox_id: str, root: Path = SNAPSHOT_FREEZE_DIR) -> Path:
+    return root / sha256(sandbox_id.encode()).hexdigest()
 
 
 def _is_user_label(key: str) -> bool:

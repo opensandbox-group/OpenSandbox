@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -28,8 +29,9 @@ import (
 const logFileEnvKey = "EXECD_LOG_FILE"
 
 type loggerState struct {
-	legacy slogger.Logger
-	native *zap.Logger
+	legacy        slogger.Logger
+	native        *zap.Logger
+	consoleOutput bool
 }
 
 var current *loggerState
@@ -60,16 +62,37 @@ func newLogger(level string) *loggerState {
 	cfg := slogger.Config{
 		Level: level,
 	}
+	consoleOutput := false
 	if logFile := os.Getenv(logFileEnvKey); logFile != "" {
 		cfg.OutputPaths = []string{logFile}
 		cfg.ErrorOutputPaths = cfg.OutputPaths
+	} else if envOut := strings.TrimSpace(os.Getenv("OPENSANDBOX_LOG_OUTPUT")); envOut != "" {
+		for _, part := range strings.Split(envOut, ",") {
+			target := strings.TrimSpace(part)
+			if target == "stdout" || target == "stderr" {
+				consoleOutput = true
+				break
+			}
+		}
+	} else {
+		consoleOutput = true
 	}
 	legacy := slogger.MustNew(cfg)
 	sugar, ok := slogger.AsZapSugared(legacy)
 	if !ok {
 		panic("execd log: constructed logger has no native Zap accessor")
 	}
-	return &loggerState{legacy: legacy, native: sugar.Desugar()}
+	return &loggerState{
+		legacy:        legacy,
+		native:        sugar.Desugar(),
+		consoleOutput: consoleOutput,
+	}
+}
+
+// HasConsoleInfoOutput reports whether Info logs reach stdout or stderr.
+func HasConsoleInfoOutput() bool {
+	state := getLogger()
+	return state.consoleOutput && state.native.Core().Enabled(zap.InfoLevel)
 }
 
 func getLogger() *loggerState {

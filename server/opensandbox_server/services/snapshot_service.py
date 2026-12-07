@@ -762,6 +762,9 @@ class PersistedSnapshotService(SnapshotService):
             )
 
     def recover_unfinished_snapshots(self) -> None:
+        reconcile_freezes = getattr(self._snapshot_runtime, "reconcile_pending_freezes", None)
+        if reconcile_freezes is not None:
+            reconcile_freezes()
         # Walk every unfinished row once with a (created_at, id) keyset cursor.
         # Offset pages are not stable here: recovery itself (inline retries,
         # completed deletes, publishing convergence) and concurrent workers move
