@@ -47,9 +47,10 @@ type CommitStats struct {
 	EntriesDeleted int
 }
 
-// CommitFaultHookForTesting, when non-nil in tests, is invoked immediately
-// before staging each regular file during CommitUpper/CommitUpperToFD to
-// exercise mid-merge ENOSPC/I/O recovery and idempotent retry behavior.
+// CommitFaultHookForTesting, when non-nil in tests, is invoked while staging a
+// regular file or symlink (before replacing the lower target) during
+// CommitUpper/CommitUpperToFD to exercise mid-merge ENOSPC/I/O recovery and
+// idempotent retry behavior.
 var CommitFaultHookForTesting func(entryName string) error
 
 // OverlayPathDepth counts segments of a cleaned absolute mount path:

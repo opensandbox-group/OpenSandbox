@@ -510,3 +510,154 @@ func TestIsolatedSessionCommit_MidMergeFailurePreservesUpperAndRetriesWithReset(
 	require.NoError(t, err)
 	assert.Equal(t, "s1", string(subBytes))
 }
+
+func TestIsolatedSessionDiffAndCommit_BlocksSurvivingDescendants(t *testing.T) {
+	runner := newRealDirTestRunner(t, 64<<10)
+	t.Cleanup(runner.StopGC)
+
+	wsRW := realTempDir(t)
+	wsOverlay := realTempDir(t)
+	ctrlDir := realTempDir(t)
+
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		Profile: "balanced",
+		Overlays: []IsolatedOverlayOptions{
+			{Path: wsRW, Mode: "rw"},
+			{Path: wsOverlay, Mode: "overlay"},
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
+
+	sess := runner.lookup(id)
+	require.NotNil(t, sess)
+	var upperDir string
+	for _, ov := range sess.overlays {
+		if ov.path == wsOverlay {
+			upperDir = ov.upperDir
+		}
+	}
+	require.NotEmpty(t, upperDir)
+
+	// 1. Foreground run spawns a backgrounded child that outlives the foreground run's end marker.
+	fgReady := filepath.Join(ctrlDir, "fg.ready")
+	fgRelease := filepath.Join(ctrlDir, "fg.release")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	fgScript := `( : > "$FG_READY"; while [ ! -f "$FG_RELEASE" ]; do sleep 0.02; done; printf 'fg-child-done' > "$UPPER_DIR/fg_out.txt" ) </dev/null >/dev/null 2>&1 &`
+	require.NoError(t, runner.RunInIsolatedSession(ctx, id, fgScript, map[string]string{
+		"FG_READY":   fgReady,
+		"FG_RELEASE": fgRelease,
+		"UPPER_DIR":  upperDir,
+	}, nil))
+
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(fgReady)
+		return statErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Zero(t, sess.activeBackgroundRuns.Load())
+
+	_, _, err = runner.PrepareIsolatedSessionDiff(id, wsOverlay)
+	require.ErrorIs(t, err, ErrSessionBusy)
+	_, err = runner.CommitIsolatedSession(id, IsolatedCommitOptions{Paths: []string{wsOverlay}})
+	require.ErrorIs(t, err, ErrSessionBusy)
+
+	// Release the backgrounded child and confirm Diff/Commit succeed once it exits.
+	require.NoError(t, os.WriteFile(fgRelease, []byte("ok"), 0o644))
+	var streamFn func(context.Context, io.Writer) error
+	var releaseDiff func()
+	require.Eventually(t, func() bool {
+		var prepErr error
+		streamFn, releaseDiff, prepErr = runner.PrepareIsolatedSessionDiff(id, wsOverlay)
+		return prepErr == nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	var diffBuf bytes.Buffer
+	require.NoError(t, streamFn(ctx, &diffBuf))
+	releaseDiff()
+	assert.Equal(t, []string{"fg_out.txt"}, readTarNames(t, diffBuf.Bytes()))
+
+	// 2. Tracked background run wrapper exits (activeBackgroundRuns returns to 0)
+	// while a detached grandchild survives and continues mutating upper.
+	gcReady := filepath.Join(ctrlDir, "gc.ready")
+	gcRelease := filepath.Join(ctrlDir, "gc.release")
+	bgScript := `( : > "$GC_READY"; while [ ! -f "$GC_RELEASE" ]; do sleep 0.02; done; printf 'grandchild-done' > "$UPPER_DIR/gc_out.txt" ) </dev/null >/dev/null 2>&1 &`
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, bgScript, map[string]string{
+		"GC_READY":   gcReady,
+		"GC_RELEASE": gcRelease,
+		"UPPER_DIR":  upperDir,
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		snap, snapErr := runner.GetIsolatedBackgroundRun(id, runID)
+		_, readyErr := os.Stat(gcReady)
+		return snapErr == nil && !snap.Running && sess.activeBackgroundRuns.Load() == 0 && readyErr == nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	_, _, err = runner.PrepareIsolatedSessionDiff(id, wsOverlay)
+	require.ErrorIs(t, err, ErrSessionBusy)
+	_, err = runner.CommitIsolatedSession(id, IsolatedCommitOptions{Paths: []string{wsOverlay}})
+	require.ErrorIs(t, err, ErrSessionBusy)
+
+	require.NoError(t, os.WriteFile(gcRelease, []byte("ok"), 0o644))
+	var commitRes *IsolatedCommitResult
+	require.Eventually(t, func() bool {
+		var commitErr error
+		commitRes, commitErr = runner.CommitIsolatedSession(id, IsolatedCommitOptions{Paths: []string{wsOverlay}})
+		return commitErr == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, 2, commitRes.FilesWritten)
+
+	fgCommitted, err := os.ReadFile(filepath.Join(wsOverlay, "fg_out.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "fg-child-done", string(fgCommitted))
+	gcCommitted, err := os.ReadFile(filepath.Join(wsOverlay, "gc_out.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "grandchild-done", string(gcCommitted))
+}
+
+func TestMatchSurvivingProcess_GraphAndNamespaceCases(t *testing.T) {
+	bwrapRoots := sessionProcessRoots{cmdPID: 100, sandboxPID: 101, workloadPID: 102}
+	stubRoots := sessionProcessRoots{cmdPID: 200, sandboxPID: 1, workloadPID: 200}
+
+	// Idle bwrap session (outer bwrap + PID-ns init + persistent shell) is quiescent.
+	assert.False(t, matchSurvivingProcess([]procEntry{
+		{pid: 1, ppid: 0, pgid: 1},
+		{pid: 100, ppid: 50, pgid: 100},
+		{pid: 101, ppid: 100, pgid: 100, pidNSInode: 999},
+		{pid: 102, ppid: 101, pgid: 102, pidNSInode: 999},
+	}, bwrapRoots, 999))
+
+	// Idle stub session with SandboxPID=1 must NOT treat unrelated host processes under PID 1 as descendants.
+	assert.False(t, matchSurvivingProcess([]procEntry{
+		{pid: 1, ppid: 0, pgid: 1},
+		{pid: 200, ppid: 50, pgid: 200},
+		{pid: 300, ppid: 1, pgid: 300},
+	}, stubRoots, 0))
+
+	// Double-forked setsid daemon inside bwrap reparented to sandboxPID=101 is detected via ancestry.
+	assert.True(t, matchSurvivingProcess([]procEntry{
+		{pid: 100, ppid: 50, pgid: 100},
+		{pid: 101, ppid: 100, pgid: 100},
+		{pid: 102, ppid: 101, pgid: 102},
+		{pid: 555, ppid: 101, pgid: 555},
+	}, bwrapRoots, 0))
+
+	// Dedicated Linux PID namespace catches any non-infrastructure live task sharing isolatedPIDNS.
+	assert.True(t, matchSurvivingProcess([]procEntry{
+		{pid: 777, ppid: 1, pgid: 777, pidNSInode: 999},
+	}, bwrapRoots, 999))
+
+	// Exited zombie child does not block artifact operations, unless it has a live grandchild.
+	assert.False(t, matchSurvivingProcess([]procEntry{
+		{pid: 102, ppid: 101, pgid: 102},
+		{pid: 103, ppid: 102, pgid: 102, dead: true},
+	}, bwrapRoots, 0))
+	assert.True(t, matchSurvivingProcess([]procEntry{
+		{pid: 102, ppid: 101, pgid: 102},
+		{pid: 103, ppid: 102, pgid: 888, dead: true},
+		{pid: 104, ppid: 103, pgid: 888, dead: false},
+	}, bwrapRoots, 0))
+}

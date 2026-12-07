@@ -91,11 +91,14 @@ func (p *DiffPlan) WriteTarGz(ctx context.Context, w io.Writer) error {
 	if p == nil || p.root == nil {
 		return errors.New("isolation: nil diff plan")
 	}
-	upperRootFD, err := openRealDirRoot(p.upperDir)
+	upperRootFD, _, restoreUpperRoot, err := openDirRootForScan(p.upperDir)
 	if err != nil {
 		return fmt.Errorf("isolation: open upper root %s: %w", p.upperDir, err)
 	}
-	defer func() { _ = unix.Close(upperRootFD) }()
+	defer func() {
+		restoreUpperRoot()
+		_ = unix.Close(upperRootFD)
+	}()
 
 	gzw := gzip.NewWriter(w)
 	tw := tar.NewWriter(gzw)
@@ -394,11 +397,14 @@ func CommitUpperToFD(upperDir string, lowerRootFD int, filter ArtifactFilter) (C
 		return CommitStats{}, err
 	}
 
-	upperRootFD, err := openRealDirRoot(upperDir)
+	upperRootFD, _, restoreUpperRoot, err := openDirRootForScan(upperDir)
 	if err != nil {
 		return CommitStats{}, fmt.Errorf("isolation: open upper root %s: %w", upperDir, err)
 	}
-	defer func() { _ = unix.Close(upperRootFD) }()
+	defer func() {
+		restoreUpperRoot()
+		_ = unix.Close(upperRootFD)
+	}()
 
 	var stats CommitStats
 	if err := applyCommitDir(upperRootFD, lowerRootFD, rootNode, true, &stats); err != nil {
@@ -414,31 +420,41 @@ func ClearDirContents(dirPath string) error {
 	if dirPath == "" {
 		return nil
 	}
-	dirFD, err := openRealDirRoot(dirPath)
+	dirFD, _, restoreDir, err := openDirRootForScan(dirPath)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
 		return fmt.Errorf("isolation: open directory %s: %w", dirPath, err)
 	}
-	defer func() { _ = unix.Close(dirFD) }()
+	defer func() {
+		restoreDir()
+		_ = unix.Close(dirFD)
+	}()
 
 	_, err = clearOpenDirContents(dirFD)
 	return err
 }
 
 func scanUpperTree(upperDir string, maxBytes int64, filter ArtifactFilter) (*upperNode, int64, error) {
-	rootFD, err := openRealDirRoot(upperDir)
+	rootFD, rootSt, restoreRoot, err := openDirRootForScan(upperDir)
 	if err != nil {
 		return nil, 0, fmt.Errorf("isolation: open upper root %s: %w", upperDir, err)
 	}
-	defer func() { _ = unix.Close(rootFD) }()
+	defer func() {
+		restoreRoot()
+		_ = unix.Close(rootFD)
+	}()
 
 	var totalBytes int64
 	root, _, err := scanUpperDir(rootFD, "", maxBytes, &totalBytes, filter)
 	if err != nil {
 		return nil, 0, err
 	}
+	// Preserve the true pre-unlock mode/mtime captured before openDirRootForScan
+	// temporarily granted owner 0700 access on an unreadable upper root.
+	root.mode = uint32(rootSt.Mode)
+	root.modTime = statModTime(&rootSt)
 	return root, totalBytes, nil
 }
 
@@ -768,21 +784,12 @@ func applyCommitRegularFile(
 	if err := validateSingleComponent(child.name); err != nil {
 		return err
 	}
-	if hook := CommitFaultHookForTesting; hook != nil {
-		if err := hook(child.name); err != nil {
-			return err
-		}
-	}
 	srcFile, _, restoreSrc, err := openRegularAtForRead(upperParentFD, child.name)
 	if err != nil {
 		return fmt.Errorf("isolation: open upper file %s: %w", child.name, err)
 	}
 	defer srcFile.Close()
 	defer restoreSrc()
-
-	if err := removeIfDirectoryAt(lowerParentFD, child.name, stats); err != nil {
-		return err
-	}
 
 	return withWritableDirFD(lowerParentFD, func() error {
 		tmpName, tmpFile, err := createStagedTempFileAt(lowerParentFD)
@@ -800,6 +807,11 @@ func applyCommitRegularFile(
 			}
 		}()
 
+		if hook := CommitFaultHookForTesting; hook != nil {
+			if err := hook(child.name); err != nil {
+				return err
+			}
+		}
 		if _, err := io.Copy(tmpFile, srcFile); err != nil {
 			return fmt.Errorf("isolation: copy upper file %s: %w", child.name, err)
 		}
@@ -811,14 +823,13 @@ func applyCommitRegularFile(
 		if err := tmpFile.Sync(); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) {
 			return fmt.Errorf("isolation: sync staged file %s: %w", child.name, err)
 		}
-		if err := unix.Renameat(lowerParentFD, tmpName, lowerParentFD, child.name); err != nil {
-			return fmt.Errorf("isolation: commit staged file %s: %w", child.name, err)
-		}
-		committed = true
 		closed = true
-		_ = tmpFile.Close()
-		stats.FilesWritten++
-		return nil
+		if err := tmpFile.Close(); err != nil {
+			return fmt.Errorf("isolation: close staged file %s: %w", child.name, err)
+		}
+		var replaceErr error
+		committed, replaceErr = replaceLowerEntryWithStagedAt(lowerParentFD, tmpName, child.name, stats)
+		return replaceErr
 	})
 }
 
@@ -828,9 +839,6 @@ func applyCommitSymlink(
 	stats *CommitStats,
 ) error {
 	if err := validateSingleComponent(child.name); err != nil {
-		return err
-	}
-	if err := removeIfDirectoryAt(lowerParentFD, child.name, stats); err != nil {
 		return err
 	}
 
@@ -846,35 +854,117 @@ func applyCommitSymlink(
 			}
 		}()
 
+		if hook := CommitFaultHookForTesting; hook != nil {
+			if err := hook(child.name); err != nil {
+				return err
+			}
+		}
 		if err := fchownatNoFollowBestEffort(lowerParentFD, tmpName, child.uid, child.gid); err != nil {
 			return fmt.Errorf("isolation: chown lower symlink %s: %w", child.name, err)
 		}
-		if err := unix.Renameat(lowerParentFD, tmpName, lowerParentFD, child.name); err != nil {
-			return fmt.Errorf("isolation: commit staged symlink %s: %w", child.name, err)
-		}
-		committed = true
-		stats.FilesWritten++
-		return nil
+		var replaceErr error
+		committed, replaceErr = replaceLowerEntryWithStagedAt(lowerParentFD, tmpName, child.name, stats)
+		return replaceErr
 	})
 }
 
-func removeIfDirectoryAt(parentFD int, name string, stats *CommitStats) error {
+// replaceLowerEntryWithStagedAt installs an already-staged regular file or
+// symlink tmpName onto targetName inside lowerParentFD. When targetName is an
+// existing directory, the directory is atomically exchanged (Linux
+// RENAME_EXCHANGE) or moved to a sibling backup before installing tmpName (with
+// rollback if installing tmpName fails) and only deleted after targetName holds
+// the replacement entry.
+func replaceLowerEntryWithStagedAt(
+	lowerParentFD int,
+	tmpName string,
+	targetName string,
+	stats *CommitStats,
+) (bool, error) {
 	var st unix.Stat_t
-	err := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
+	statErr := unix.Fstatat(lowerParentFD, targetName, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if statErr != nil && !errors.Is(statErr, unix.ENOENT) {
+		return false, fmt.Errorf("isolation: lstat lower %s: %w", targetName, statErr)
+	}
+	if statErr != nil || (uint32(st.Mode)&unix.S_IFMT) != unix.S_IFDIR {
+		if err := unix.Renameat(lowerParentFD, tmpName, lowerParentFD, targetName); err != nil {
+			if !errors.Is(err, unix.EISDIR) {
+				return false, fmt.Errorf("isolation: commit staged entry %s: %w", targetName, err)
+			}
+		} else {
+			stats.FilesWritten++
+			return true, nil
 		}
-		return fmt.Errorf("isolation: lstat lower %s: %w", name, err)
 	}
-	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFDIR {
-		return nil
+
+	exchanged, exchErr := tryAtomicExchangeAt(lowerParentFD, tmpName, targetName)
+	if exchErr != nil {
+		return false, fmt.Errorf("isolation: exchange staged entry %s: %w", targetName, exchErr)
 	}
-	if _, err := removeEntryIfExistsAt(parentFD, name); err != nil {
-		return err
+	if exchanged {
+		stats.FilesWritten++
+		existed, rmErr := removeEntryIfExistsAt(lowerParentFD, tmpName)
+		if existed {
+			stats.EntriesDeleted++
+		}
+		if rmErr != nil {
+			return true, fmt.Errorf("isolation: remove replaced lower directory %s: %w", targetName, rmErr)
+		}
+		return true, nil
 	}
-	stats.EntriesDeleted++
-	return nil
+
+	return replaceDirectoryViaBackupAt(lowerParentFD, tmpName, targetName, stats, unix.Renameat)
+}
+
+func replaceDirectoryViaBackupAt(
+	lowerParentFD int,
+	tmpName string,
+	targetName string,
+	stats *CommitStats,
+	renameFn func(olddirfd int, oldpath string, newdirfd int, newpath string) error,
+) (bool, error) {
+	backupName, err := allocateUnusedStagingNameAt(lowerParentFD)
+	if err != nil {
+		return false, err
+	}
+	if err := renameFn(lowerParentFD, targetName, lowerParentFD, backupName); err != nil {
+		return false, fmt.Errorf("isolation: backup lower directory %s: %w", targetName, err)
+	}
+	if err := renameFn(lowerParentFD, tmpName, lowerParentFD, targetName); err != nil {
+		if rbErr := renameFn(lowerParentFD, backupName, lowerParentFD, targetName); rbErr != nil {
+			return false, errors.Join(
+				fmt.Errorf("isolation: commit staged entry %s: %w", targetName, err),
+				fmt.Errorf("isolation: rollback lower directory %s: %w", targetName, rbErr),
+			)
+		}
+		return false, fmt.Errorf("isolation: commit staged entry %s: %w", targetName, err)
+	}
+	stats.FilesWritten++
+	existed, rmErr := removeEntryIfExistsAt(lowerParentFD, backupName)
+	if existed {
+		stats.EntriesDeleted++
+	}
+	if rmErr != nil {
+		return true, fmt.Errorf("isolation: remove replaced lower directory %s: %w", targetName, rmErr)
+	}
+	return true, nil
+}
+
+func allocateUnusedStagingNameAt(dirFD int) (string, error) {
+	var st unix.Stat_t
+	for range 16 {
+		name, err := randomStagingName()
+		if err != nil {
+			return "", err
+		}
+		err = unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", errors.New("could not allocate unique backup directory name")
 }
 
 func clearOpenDirContents(dirFD int) (int, error) {
@@ -961,6 +1051,34 @@ func openRealDirRoot(dirPath string) (int, error) {
 		return -1, unix.ENOTDIR
 	}
 	return fd, nil
+}
+
+func openDirRootForScan(dirPath string) (int, unix.Stat_t, func(), error) {
+	var st unix.Stat_t
+	fd, err := openRealDirRoot(dirPath)
+	if err == nil {
+		if statErr := unix.Fstat(fd, &st); statErr != nil {
+			_ = unix.Close(fd)
+			return -1, st, nil, statErr
+		}
+		origPerm := uint32(st.Mode) & 0o7777
+		if origPerm&0o700 != 0o700 {
+			if unix.Fchmod(fd, origPerm|0o700) == nil {
+				restored := false
+				return fd, st, func() {
+					if !restored {
+						restored = true
+						_ = unix.Fchmod(fd, origPerm)
+					}
+				}, nil
+			}
+		}
+		return fd, st, func() {}, nil
+	}
+	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) {
+		return -1, st, nil, err
+	}
+	return openUnreadableDirRootVerified(dirPath)
 }
 
 func openChildDirNoFollow(parentFD int, name string) (int, error) {

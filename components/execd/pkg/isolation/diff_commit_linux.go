@@ -17,6 +17,7 @@
 package isolation
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -102,6 +103,77 @@ func openUnreadableChildDirVerified(
 		}
 	}
 	return dirFD, restore, nil
+}
+
+// openUnreadableDirRootVerified opens an unreadable (e.g. mode-0000) root
+// directory without following symlinks by pinning it with
+// O_PATH|O_DIRECTORY|O_NOFOLLOW, recording its pre-unlock stat, temporarily
+// adding owner rwx (0700) via /proc/self/fd, verifying (dev, ino), and
+// returning an idempotent restore closure that resets origPerm via Fchmod.
+func openUnreadableDirRootVerified(dirPath string) (int, unix.Stat_t, func(), error) {
+	var pathSt unix.Stat_t
+	pathFD, err := unix.Open(dirPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, pathSt, nil, err
+	}
+	if err := unix.Fstat(pathFD, &pathSt); err != nil {
+		_ = unix.Close(pathFD)
+		return -1, pathSt, nil, err
+	}
+	if (uint32(pathSt.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		_ = unix.Close(pathFD)
+		return -1, pathSt, nil, unix.ENOTDIR
+	}
+
+	origPerm := uint32(pathSt.Mode) & 0o7777
+	procFDPath := fmt.Sprintf("/proc/self/fd/%d", pathFD)
+	if err := unix.Chmod(procFDPath, origPerm|0o700); err != nil {
+		_ = unix.Close(pathFD)
+		return -1, pathSt, nil, err
+	}
+	dirFD, err := unix.Open(procFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Chmod(procFDPath, origPerm)
+		_ = unix.Close(pathFD)
+		return -1, pathSt, nil, err
+	}
+	_ = unix.Close(pathFD)
+
+	var openSt unix.Stat_t
+	if err := unix.Fstat(dirFD, &openSt); err != nil || openSt.Dev != pathSt.Dev || openSt.Ino != pathSt.Ino {
+		_ = unix.Fchmod(dirFD, origPerm)
+		_ = unix.Close(dirFD)
+		if err != nil {
+			return -1, pathSt, nil, err
+		}
+		return -1, pathSt, nil, unix.ELOOP
+	}
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			_ = unix.Fchmod(dirFD, origPerm)
+		}
+	}
+	return dirFD, pathSt, restore, nil
+}
+
+// tryAtomicExchangeAt atomically swaps tmpName and targetName inside dirFD when
+// the kernel and filesystem support renameat2(RENAME_EXCHANGE). Returns
+// (false, nil) when RENAME_EXCHANGE is unsupported so callers fall back to a
+// sibling backup rename with rollback.
+func tryAtomicExchangeAt(dirFD int, tmpName, targetName string) (bool, error) {
+	err := unix.Renameat2(dirFD, tmpName, dirFD, targetName, unix.RENAME_EXCHANGE)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.ENOTSUP) ||
+		errors.Is(err, unix.EOPNOTSUPP) {
+		return false, nil
+	}
+	return false, err
 }
 
 // openUnreadableRegularVerified opens an unreadable (e.g. mode-0000) regular

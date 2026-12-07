@@ -19,6 +19,7 @@ package isolation
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -88,6 +89,63 @@ func openUnreadableChildDirVerified(
 		}
 	}
 	return dirFD, restore, nil
+}
+
+// openUnreadableDirRootVerified unlocks an unreadable root directory on
+// BSD/macOS without following symlinks by pinning its parent directory and
+// using AT_SYMLINK_NOFOLLOW + O_DIRECTORY|O_NOFOLLOW with (dev, ino) verification.
+func openUnreadableDirRootVerified(dirPath string) (int, unix.Stat_t, func(), error) {
+	var st unix.Stat_t
+	cleaned := filepath.Clean(dirPath)
+	if cleaned == "/" {
+		if err := unix.Fstatat(unix.AT_FDCWD, "/", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return -1, st, nil, err
+		}
+		if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+			return -1, st, nil, unix.ENOTDIR
+		}
+		origPerm := uint32(st.Mode) & 0o7777
+		if err := unix.Fchmodat(unix.AT_FDCWD, "/", origPerm|0o700, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return -1, st, nil, err
+		}
+		dirFD, err := openRealDirRoot("/")
+		if err != nil {
+			_ = unix.Fchmodat(unix.AT_FDCWD, "/", origPerm, unix.AT_SYMLINK_NOFOLLOW)
+			return -1, st, nil, err
+		}
+		restored := false
+		return dirFD, st, func() {
+			if !restored {
+				restored = true
+				_ = unix.Fchmod(dirFD, origPerm)
+			}
+		}, nil
+	}
+
+	parentFD, err := openRealDirRoot(filepath.Dir(cleaned))
+	if err != nil {
+		return -1, st, nil, err
+	}
+	defer func() { _ = unix.Close(parentFD) }()
+
+	base := filepath.Base(cleaned)
+	if err := unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return -1, st, nil, err
+	}
+	if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		return -1, st, nil, unix.ENOTDIR
+	}
+	dirFD, restore, err := openUnreadableChildDirVerified(parentFD, base, &st)
+	if err != nil {
+		return -1, st, nil, err
+	}
+	return dirFD, st, restore, nil
+}
+
+// tryAtomicExchangeAt reports unsupported on BSD/macOS so directory-to-non-dir
+// replacements use the sibling backup rename + rollback path.
+func tryAtomicExchangeAt(_ int, _, _ string) (bool, error) {
+	return false, nil
 }
 
 // openUnreadableRegularVerified unlocks an unreadable regular file on BSD/macOS

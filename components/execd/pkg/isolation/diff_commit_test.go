@@ -30,6 +30,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 type tarRecord struct {
@@ -520,4 +521,218 @@ func TestCommitUpper_MidMergeFailurePreservesUpperAndRetriesIdempotently(t *test
 	secondBytes, err := os.ReadFile(filepath.Join(lower, "02_second.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "second", string(secondBytes))
+}
+
+func TestDiffAndCommit_UnprivilegedMode0000UpperRoot(t *testing.T) {
+	lower := realTempDir(t)
+	upper := realTempDir(t)
+
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "keep.txt"), []byte("keep"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(lower, "stale.txt"), []byte("stale"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "added.txt"), []byte("from-0000-root"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(upper, ".wh.stale.txt"), nil, 0o600))
+	require.NoError(t, os.Symlink("added.txt", filepath.Join(upper, "root_link")))
+	subZero := filepath.Join(upper, "sub_zero")
+	require.NoError(t, os.MkdirAll(subZero, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(subZero, "nested.txt"), []byte("nested"), 0o644))
+	require.NoError(t, os.Chmod(subZero, 0o000))
+	require.NoError(t, os.Chmod(upper, 0o000))
+
+	t.Cleanup(func() {
+		_ = os.Chmod(upper, 0o755)
+		_ = os.Chmod(subZero, 0o755)
+		_ = os.Chmod(filepath.Join(lower, "sub_zero"), 0o755)
+	})
+
+	// Directly exercise openUnreadableDirRootVerified so root-UID CI runners also
+	// cover the pinned O_PATH / AT_SYMLINK_NOFOLLOW unlock-and-restore path, and
+	// verify symlink roots are rejected without mutating target permissions.
+	rootFD, rootSt, restoreRoot, err := openUnreadableDirRootVerified(upper)
+	require.NoError(t, err)
+	assert.Equal(t, uint32(0), uint32(rootSt.Mode)&0o777)
+	restoreRoot()
+	require.NoError(t, unix.Close(rootFD))
+
+	upperInfo, err := os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+
+	symParent := realTempDir(t)
+	symTarget := filepath.Join(symParent, "real_dir")
+	require.NoError(t, os.MkdirAll(symTarget, 0o755))
+	require.NoError(t, os.Chmod(symTarget, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(symTarget, 0o755) })
+	symRoot := filepath.Join(symParent, "link_root")
+	require.NoError(t, os.Symlink(symTarget, symRoot))
+	badFD, _, _, symErr := openUnreadableDirRootVerified(symRoot)
+	require.Error(t, symErr)
+	assert.Equal(t, -1, badFD)
+	symTargetInfo, err := os.Lstat(symTarget)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o500), symTargetInfo.Mode().Perm())
+
+	// PrepareUpperDiff + WriteTarGz must succeed on a mode-0000 upper root and
+	// leave the root's 0000 permissions restored afterward.
+	plan, err := PrepareUpperDiff(upper, 0, ArtifactFilter{})
+	require.NoError(t, err)
+	upperInfo, err = os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+
+	var buf bytes.Buffer
+	require.NoError(t, plan.WriteTarGz(context.Background(), &buf))
+	upperInfo, err = os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+
+	records := decodeTarGz(t, buf.Bytes())
+	var gotNames []string
+	for _, rec := range records {
+		gotNames = append(gotNames, rec.Name)
+	}
+	assert.Equal(t, []string{
+		".wh.stale.txt",
+		"added.txt",
+		"root_link",
+		"sub_zero/",
+		"sub_zero/nested.txt",
+	}, gotNames)
+
+	// ValidateCommitSource and CommitUpper must also succeed and preserve 0000 on upper.
+	require.NoError(t, ValidateCommitSource(upper, ArtifactFilter{}, "untouched_submount"))
+	upperInfo, err = os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+
+	stats, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 4, stats.FilesWritten)
+	assert.Equal(t, 1, stats.EntriesDeleted)
+
+	upperInfo, err = os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+
+	addedBytes, err := os.ReadFile(filepath.Join(lower, "added.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "from-0000-root", string(addedBytes))
+	_, err = os.Lstat(filepath.Join(lower, "stale.txt"))
+	assert.True(t, os.IsNotExist(err))
+	linkDest, err := os.Readlink(filepath.Join(lower, "root_link"))
+	require.NoError(t, err)
+	assert.Equal(t, "added.txt", linkDest)
+
+	// ClearDirContents (used by reset_upper_after) must also handle a mode-0000 upper root.
+	require.NoError(t, ClearDirContents(upper))
+	upperInfo, err = os.Lstat(upper)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0), upperInfo.Mode().Perm())
+	require.NoError(t, os.Chmod(upper, 0o755))
+	remaining, err := os.ReadDir(upper)
+	require.NoError(t, err)
+	assert.Empty(t, remaining)
+}
+
+func assertNoStagingArtifacts(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		assert.NotContains(t, entry.Name(), stagingPrefix, "unexpected leftover staging entry %q", entry.Name())
+	}
+}
+
+func TestCommitUpper_TypeChangingFileAndSymlinkStageBeforeRemovingDirectory(t *testing.T) {
+	lower := realTempDir(t)
+	upper := realTempDir(t)
+
+	// Populate two lower directories that upper replaces with a regular file and a symlink.
+	dirToFile := filepath.Join(lower, "01_dir_to_file")
+	dirToSymlink := filepath.Join(lower, "02_dir_to_symlink")
+	require.NoError(t, os.MkdirAll(filepath.Join(dirToFile, "nested"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dirToFile, "nested", "keep.txt"), []byte("preserve-dir-1"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dirToSymlink, "nested"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dirToSymlink, "nested", "keep.txt"), []byte("preserve-dir-2"), 0o644))
+
+	require.NoError(t, os.WriteFile(filepath.Join(upper, "01_dir_to_file"), []byte("replacement-regular"), 0o640))
+	require.NoError(t, os.Symlink("01_dir_to_file", filepath.Join(upper, "02_dir_to_symlink")))
+	t.Cleanup(func() { CommitFaultHookForTesting = nil })
+
+	// 1. Fail while staging the regular file: lower/01_dir_to_file must stay intact!
+	CommitFaultHookForTesting = func(entryName string) error {
+		if entryName == "01_dir_to_file" {
+			return syscall.ENOSPC
+		}
+		return nil
+	}
+	_, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.ErrorIs(t, err, syscall.ENOSPC)
+
+	keep1, err := os.ReadFile(filepath.Join(dirToFile, "nested", "keep.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "preserve-dir-1", string(keep1))
+	assertNoStagingArtifacts(t, lower)
+
+	// 2. Let regular file succeed, fail while staging the symlink: lower/02_dir_to_symlink must stay intact!
+	CommitFaultHookForTesting = func(entryName string) error {
+		if entryName == "02_dir_to_symlink" {
+			return syscall.ENOSPC
+		}
+		return nil
+	}
+	_, err = CommitUpper(upper, lower, ArtifactFilter{})
+	require.ErrorIs(t, err, syscall.ENOSPC)
+
+	file1Bytes, err := os.ReadFile(dirToFile)
+	require.NoError(t, err)
+	assert.Equal(t, "replacement-regular", string(file1Bytes))
+	keep2, err := os.ReadFile(filepath.Join(dirToSymlink, "nested", "keep.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "preserve-dir-2", string(keep2))
+	assertNoStagingArtifacts(t, lower)
+
+	// 3. Clear fault and retry commit idempotently: symlink now atomically replaces lower/02_dir_to_symlink.
+	CommitFaultHookForTesting = nil
+	stats, err := CommitUpper(upper, lower, ArtifactFilter{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, stats.FilesWritten)
+	assert.Equal(t, 1, stats.EntriesDeleted)
+
+	linkTarget, err := os.Readlink(dirToSymlink)
+	require.NoError(t, err)
+	assert.Equal(t, "01_dir_to_file", linkTarget)
+	assertNoStagingArtifacts(t, lower)
+
+	// 4. Directly verify backup-rename rollback when installing tmpName onto targetName fails.
+	rbDir := realTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(rbDir, "target_dir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rbDir, "target_dir", "important.txt"), []byte("intact"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rbDir, ".osb-staging-manual"), []byte("staged"), 0o600))
+
+	rbFD, err := openRealDirRoot(rbDir)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(rbFD) }()
+
+	var rbStats CommitStats
+	committed, err := replaceDirectoryViaBackupAt(
+		rbFD,
+		".osb-staging-manual",
+		"target_dir",
+		&rbStats,
+		func(olddirfd int, oldpath string, newdirfd int, newpath string) error {
+			if oldpath == ".osb-staging-manual" && newpath == "target_dir" {
+				return unix.EIO
+			}
+			return unix.Renameat(olddirfd, oldpath, newdirfd, newpath)
+		},
+	)
+	require.ErrorIs(t, err, unix.EIO)
+	assert.False(t, committed)
+	assert.Zero(t, rbStats.FilesWritten)
+	assert.Zero(t, rbStats.EntriesDeleted)
+
+	restoredBytes, err := os.ReadFile(filepath.Join(rbDir, "target_dir", "important.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "intact", string(restoredBytes))
 }

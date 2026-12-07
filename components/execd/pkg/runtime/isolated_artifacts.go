@@ -93,8 +93,10 @@ func (r *IsolatedRunner) PrepareIsolatedSessionDiff(
 	s.mu.Lock()
 	dead := s.dead()
 	var overlays []sessionOverlay
+	var procRoots sessionProcessRoots
 	if !dead {
 		overlays = append([]sessionOverlay(nil), s.overlays...)
+		procRoots = s.snapshotProcessRootsLocked()
 		s.lastRunAt = time.Now()
 	}
 	s.mu.Unlock()
@@ -109,6 +111,9 @@ func (r *IsolatedRunner) PrepareIsolatedSessionDiff(
 
 	if s.activeBackgroundRuns.Load() > 0 {
 		return nil, nil, ErrSessionBusy
+	}
+	if err := s.ensureNoSurvivingWorkloadProcesses(procRoots); err != nil {
+		return nil, nil, err
 	}
 
 	target, err := selectDiffOverlay(overlays, targetPath)
@@ -177,6 +182,9 @@ func (r *IsolatedRunner) CommitIsolatedSession(
 	}
 	if s.activeBackgroundRuns.Load() > 0 {
 		return nil, ErrSessionBusy
+	}
+	if err := s.ensureNoSurvivingWorkloadProcesses(s.snapshotProcessRootsLocked()); err != nil {
+		return nil, err
 	}
 	if err := s.waitForOperations(isolatedSessionStopTimeout); err != nil {
 		return nil, err
