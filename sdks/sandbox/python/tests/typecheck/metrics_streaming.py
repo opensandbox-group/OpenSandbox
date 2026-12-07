@@ -14,6 +14,7 @@
 
 """Type-check public metrics protocols for backward compatibility and streaming narrowing."""
 
+from contextlib import aclosing, closing
 from typing import Protocol
 
 from opensandbox.adapters.metrics_adapter import MetricsAdapter
@@ -60,18 +61,22 @@ def accept_builtin_streaming_adapters(
 
 
 async def consume_async_streaming(sandbox: Sandbox, metrics: Metrics) -> None:
-    async for _sample in sandbox.watch_metrics():
-        break
+    async with aclosing(sandbox.watch_metrics()) as stream:
+        async for _sample in stream:
+            break
 
     if isinstance(metrics, StreamingMetrics):
-        async for _sample in metrics.watch_metrics(sandbox.id):
-            break
+        async with aclosing(metrics.watch_metrics(sandbox.id)) as stream:
+            async for _sample in stream:
+                break
 
 
 def consume_sync_streaming(sandbox: SandboxSync, metrics: MetricsSync) -> None:
-    for _sample in sandbox.watch_metrics():
-        break
+    with closing(sandbox.watch_metrics()) as stream:
+        for _sample in stream:
+            break
 
     if isinstance(metrics, StreamingMetricsSync):
-        for _sample in metrics.watch_metrics(sandbox.id):
-            break
+        with closing(metrics.watch_metrics(sandbox.id)) as stream:
+            for _sample in stream:
+                break

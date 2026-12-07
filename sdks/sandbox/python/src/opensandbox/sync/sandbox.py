@@ -19,7 +19,7 @@ Synchronous Sandbox client implementation.
 
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -295,7 +295,7 @@ class SandboxSync:
         """
         return self._metrics_service.get_metrics(self.id)
 
-    def watch_metrics(self) -> Iterator[SandboxMetrics]:
+    def watch_metrics(self) -> Generator[SandboxMetrics, None, None]:
         """
         Stream real-time resource usage metrics for this sandbox.
 

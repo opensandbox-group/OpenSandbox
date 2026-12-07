@@ -20,7 +20,7 @@ Main Sandbox client implementation.
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
@@ -303,7 +303,7 @@ class Sandbox:
         """
         return await self._metrics_service.get_metrics(self.id)
 
-    def watch_metrics(self) -> AsyncIterator[SandboxMetrics]:
+    def watch_metrics(self) -> AsyncGenerator[SandboxMetrics, None]:
         """
         Stream real-time resource usage metrics for this sandbox.
 

@@ -20,7 +20,7 @@ Implementation of MetricsService that adapts openapi-python-client generated Met
 """
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 
 import httpx
 
@@ -145,7 +145,9 @@ class MetricsAdapter(StreamingMetrics):
             logger.debug(f"Failed to get metrics for sandbox {sandbox_id}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    async def watch_metrics(self, sandbox_id: str = "") -> AsyncIterator[SandboxMetrics]:
+    async def watch_metrics(
+        self, sandbox_id: str = ""
+    ) -> AsyncGenerator[SandboxMetrics, None]:
         """Stream real-time resource usage metrics for a sandbox via SSE/NDJSON."""
         logger.debug(f"Watching sandbox metrics for {sandbox_id}")
         client = await self._get_sse_client()

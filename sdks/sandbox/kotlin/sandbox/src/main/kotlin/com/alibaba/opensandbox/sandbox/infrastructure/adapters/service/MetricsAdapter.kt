@@ -227,32 +227,30 @@ private class OkHttpMetricsStream(
                 }
             }
 
-            private fun consumeLine(line: String): SandboxMetrics? {
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) {
+            private fun consumeLine(rawLine: String): SandboxMetrics? {
+                val line = rawLine.trimEnd('\r', '\n')
+                if (line.isEmpty()) {
                     return flushDataLines()
                 }
-                if (
-                    trimmed.startsWith(":") ||
-                    trimmed.startsWith("event:") ||
-                    trimmed.startsWith("id:") ||
-                    trimmed.startsWith("retry:")
-                ) {
+                if (line.startsWith(":")) {
                     return null
                 }
-                if (trimmed.startsWith("data:")) {
-                    val dataPart = trimmed.drop(5).removePrefix(" ")
-                    dataLines.add(dataPart)
-                    return null
+                val trimmed = line.trim()
+                if (dataLines.isEmpty() && trimmed.startsWith("{")) {
+                    val parsed = tryParseJsonElement(trimmed)
+                    if (parsed == null) {
+                        logger.warn("Skipping malformed JSON in metrics stream: {}", rawLine)
+                        return null
+                    }
+                    return decodeMetricsElement(parsed, trimmed)
                 }
-
-                dataLines.clear()
-                val parsed = tryParseJsonElement(trimmed)
-                if (parsed == null) {
-                    logger.warn("Skipping malformed JSON in metrics stream: {}", line)
-                    return null
+                val colon = line.indexOf(':')
+                val field = if (colon >= 0) line.substring(0, colon) else line
+                val value = (if (colon >= 0) line.substring(colon + 1) else "").removePrefix(" ")
+                if (field == "data") {
+                    dataLines.add(value)
                 }
-                return decodeMetricsElement(parsed, trimmed)
+                return null
             }
 
             private fun flushDataLines(): SandboxMetrics? {

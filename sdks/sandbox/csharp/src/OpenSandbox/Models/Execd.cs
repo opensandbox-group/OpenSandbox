@@ -314,7 +314,7 @@ public class Metrics
     /// Gets or sets the CPU count.
     /// </summary>
     [JsonPropertyName("cpu_count")]
-    public int? CpuCount { get; set; }
+    public double? CpuCount { get; set; }
 
     /// <summary>
     /// Gets or sets the CPU usage percentage.
@@ -349,7 +349,7 @@ public class SandboxMetrics
     /// <summary>
     /// Gets or sets the CPU count.
     /// </summary>
-    public int CpuCount { get; set; }
+    public double CpuCount { get; set; }
 
     /// <summary>
     /// Gets or sets the CPU usage percentage.

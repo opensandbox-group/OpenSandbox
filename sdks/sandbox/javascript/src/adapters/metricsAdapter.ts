@@ -171,10 +171,12 @@ export class MetricsAdapter implements ExecdStreamingMetrics {
     let dataLines: string[] = [];
 
     const consumeLine = (rawLine: string): SandboxMetrics | undefined => {
-      const normalized = firstLine ? rawLine.replace(/^\uFEFF/, "") : rawLine;
+      const normalized = (firstLine ? rawLine.replace(/^\uFEFF/, "") : rawLine).replace(
+        /[\r\n]+$/,
+        "",
+      );
       firstLine = false;
-      const line = normalized.trim();
-      if (!line) {
+      if (!normalized) {
         if (!dataLines.length) return undefined;
         const joined = dataLines.join("\n").trim();
         dataLines = [];
@@ -182,26 +184,25 @@ export class MetricsAdapter implements ExecdStreamingMetrics {
         return tryNormalizeStreamMetrics(parsed);
       }
 
-      if (
-        line.startsWith(":") ||
-        line.startsWith("event:") ||
-        line.startsWith("id:") ||
-        line.startsWith("retry:")
-      ) {
+      if (normalized.startsWith(":")) {
         return undefined;
       }
 
-      if (line.startsWith("data:")) {
-        let dataPart = line.slice("data:".length);
-        if (dataPart.startsWith(" ")) {
-          dataPart = dataPart.slice(1);
-        }
-        dataLines.push(dataPart);
-        return undefined;
+      const trimmed = normalized.trim();
+      if (dataLines.length === 0 && trimmed.startsWith("{")) {
+        return tryNormalizeStreamMetrics(tryParseJson(trimmed));
       }
 
-      dataLines = [];
-      return tryNormalizeStreamMetrics(tryParseJson(line));
+      const colon = normalized.indexOf(":");
+      const field = colon >= 0 ? normalized.slice(0, colon) : normalized;
+      let value = colon >= 0 ? normalized.slice(colon + 1) : "";
+      if (value.startsWith(" ")) {
+        value = value.slice(1);
+      }
+      if (field === "data") {
+        dataLines.push(value);
+      }
+      return undefined;
     };
 
     try {

@@ -117,22 +117,23 @@ class MetricsStreamParser:
             line = line.lstrip("\ufeff")
             self._first_line = False
 
-        stripped = line.strip()
-        if not stripped:
+        line = line.rstrip("\r\n")
+        if not line:
             return self.flush()
 
-        if stripped.startswith((":", "event:", "id:", "retry:")):
+        if line.startswith(":"):
             return None
 
-        if stripped.startswith("data:"):
-            data_part = stripped[5:]
-            if data_part.startswith(" "):
-                data_part = data_part[1:]
-            self._data_lines.append(data_part)
-            return None
+        stripped = line.strip()
+        if not self._data_lines and stripped.startswith("{"):
+            return MetricsModelConverter.parse_stream_payload(stripped)
 
-        self._data_lines.clear()
-        return MetricsModelConverter.parse_stream_payload(stripped)
+        field, sep, value = line.partition(":")
+        if sep and value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            self._data_lines.append(value)
+        return None
 
     def flush(self) -> SandboxMetrics | None:
         if not self._data_lines:

@@ -15,7 +15,7 @@
 #
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from contextlib import aclosing, closing
 
 import httpx
@@ -283,7 +283,7 @@ async def test_async_sandbox_watch_metrics_guards_get_only_service() -> None:
 
         async def watch_metrics(
             self, sandbox_id: str = ""
-        ) -> AsyncIterator[SandboxMetrics]:
+        ) -> AsyncGenerator[SandboxMetrics, None]:
             self.watched_ids.append(sandbox_id)
             yield sample
 
@@ -352,7 +352,9 @@ def test_sync_sandbox_watch_metrics_guards_custom_get_only_metrics_service() -> 
         def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
             return sample
 
-        def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
+        def watch_metrics(
+            self, sandbox_id: str = ""
+        ) -> Generator[SandboxMetrics, None, None]:
             self.watched_ids.append(sandbox_id)
             yield sample
 
@@ -397,39 +399,31 @@ def test_sync_sandbox_watch_metrics_guards_custom_get_only_metrics_service() -> 
 
 
 @pytest.mark.asyncio
-async def test_watch_metrics_buffers_multiline_sse_split_scalar_and_nested_object() -> (
-    None
-):
+async def test_watch_metrics_buffers_multiline_sse_with_interleaved_unknown_fields() -> None:
     multiline_payload = (
         b"data: {\n"
-        b'data:   "cpu_used_pct": 12.5,\n'
-        b'data:   "mem_total_mib": 1024,\n'
-        b'data:   "mem_used_mib": 256,\n'
-        b'data:   "timestamp": 4000,\n'
-        b'data:   "cpu_count":\n'
-        b"data:   2\n"
+        b"custom: proxy-metadata\n"
+        b'x-trace: {"hop": 1}\n'
+        b": mid-event comment\n"
+        b"unknown_flag\n"
+        b'data:   "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256,\n'
+        b'data:   "timestamp": 4000, "cpu_count":\n'
+        b"event: metric\n"
+        b"data:   0.5\n"
         b"data: }\n\n"
         b"data: {\n"
-        b'data:   "cpu_count": 4,\n'
-        b'data:   "cpu_used_pct": 50.0,\n'
-        b'data:   "mem_total_mib": 2048,\n'
-        b'data:   "mem_used_mib": 512,\n'
-        b'data:   "timestamp": 5000,\n'
-        b'data:   "future_field":\n'
+        b'data:   "cpu_count": 4, "cpu_used_pct": 50.0, "mem_total_mib": 2048,\n'
+        b'data:   "mem_used_mib": 512, "timestamp": 5000, "future_field":\n'
         b'data:   {"nested": true}\n'
         b"data: }"
     )
 
-    async_stream = _TrackingAsyncStream([multiline_payload])
+    def _resp(s: httpx.AsyncByteStream | httpx.SyncByteStream) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=s)
+
     async_cfg = ConnectionConfig(
         protocol="http",
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                stream=async_stream,
-            )
-        ),
+        transport=httpx.MockTransport(lambda _r: _resp(_TrackingAsyncStream([multiline_payload]))),
     )
     async_adapter = MetricsAdapter(async_cfg, _make_endpoint())
     try:
@@ -437,19 +431,11 @@ async def test_watch_metrics_buffers_multiline_sse_split_scalar_and_nested_objec
     finally:
         await async_adapter._httpx_client.aclose()
         await async_adapter._sse_client.aclose()
+    assert [(m.cpu_count, m.timestamp) for m in async_got] == [(0.5, 4000), (4.0, 5000)]
 
-    assert [(m.cpu_count, m.timestamp) for m in async_got] == [(2.0, 4000), (4.0, 5000)]
-
-    sync_stream = _TrackingSyncStream([multiline_payload])
     sync_cfg = ConnectionConfigSync(
         protocol="http",
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                stream=sync_stream,
-            )
-        ),
+        transport=httpx.MockTransport(lambda _r: _resp(_TrackingSyncStream([multiline_payload]))),
     )
     sync_adapter = MetricsAdapterSync(sync_cfg, _make_endpoint())
     try:
@@ -457,5 +443,4 @@ async def test_watch_metrics_buffers_multiline_sse_split_scalar_and_nested_objec
     finally:
         sync_adapter._httpx_client.close()
         sync_adapter._sse_client.close()
-
-    assert [(m.cpu_count, m.timestamp) for m in sync_got] == [(2.0, 4000), (4.0, 5000)]
+    assert [(m.cpu_count, m.timestamp) for m in sync_got] == [(0.5, 4000), (4.0, 5000)]

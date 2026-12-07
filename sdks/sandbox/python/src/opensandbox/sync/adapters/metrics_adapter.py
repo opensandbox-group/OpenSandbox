@@ -18,7 +18,7 @@ Synchronous metrics service adapter implementation.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator
 
 import httpx
 
@@ -98,7 +98,9 @@ class MetricsAdapterSync(StreamingMetricsSync):
             logger.debug(f"Failed to get metrics for sandbox {sandbox_id}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
+    def watch_metrics(
+        self, sandbox_id: str = ""
+    ) -> Generator[SandboxMetrics, None, None]:
         logger.debug(f"Watching sandbox metrics for {sandbox_id}")
         parser = MetricsStreamParser()
 

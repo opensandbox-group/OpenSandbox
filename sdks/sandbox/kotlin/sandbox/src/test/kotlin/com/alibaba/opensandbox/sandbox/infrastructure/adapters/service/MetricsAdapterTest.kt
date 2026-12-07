@@ -300,15 +300,17 @@ class MetricsAdapterTest {
     }
 
     @Test
-    fun `watchMetrics buffers multiline SSE data lines until blank event boundary`() {
+    fun `watchMetrics buffers multiline SSE data lines and ignores interleaved unknown SSE fields`() {
         val bodyText =
             "data: {\n" +
-                "data:   \"cpu_used_pct\": 12.5,\n" +
-                "data:   \"mem_total_mib\": 1024.0,\n" +
-                "data:   \"mem_used_mib\": 256.0,\n" +
-                "data:   \"timestamp\": 4000,\n" +
-                "data:   \"cpu_count\":\n" +
-                "data:   2\n" +
+                "custom: proxy-metadata\n" +
+                "x-trace: {\"hop\": 1}\n" +
+                ": mid-event comment\n" +
+                "unknown_flag\n" +
+                "data:   \"cpu_used_pct\": 12.5, \"mem_total_mib\": 1024.0, \"mem_used_mib\": 256.0,\n" +
+                "data:   \"timestamp\": 4000, \"cpu_count\":\n" +
+                "event: metric\n" +
+                "data:   0.5\n" +
                 "data: }\n\n"
 
         mockWebServer.enqueue(
@@ -318,13 +320,10 @@ class MetricsAdapterTest {
                 .setBody(bodyText),
         )
 
-        val snapshots =
-            metricsAdapter.watchMetrics("sbx-multiline").use { stream ->
-                stream.toList()
-            }
+        val snapshots = metricsAdapter.watchMetrics("sbx-multiline").use { it.toList() }
 
         assertEquals(1, snapshots.size)
-        assertEquals(2.0f, snapshots[0].cpuCount)
+        assertEquals(0.5f, snapshots[0].cpuCount)
         assertEquals(12.5f, snapshots[0].cpuUsedPercentage)
         assertEquals(1024.0f, snapshots[0].memoryTotalInMiB)
         assertEquals(256.0f, snapshots[0].memoryUsedInMiB)

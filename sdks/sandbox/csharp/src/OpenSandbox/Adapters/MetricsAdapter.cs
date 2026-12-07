@@ -159,39 +159,42 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
 
     private SandboxMetrics? ConsumeLine(string rawLine, List<string> dataLines)
     {
-        var trimmed = rawLine.Trim();
-        if (trimmed.Length == 0)
+        var line = rawLine.TrimEnd('\r', '\n');
+        if (line.Length == 0)
         {
             return FlushDataLines(dataLines);
         }
 
-        if (trimmed.StartsWith(":", StringComparison.Ordinal) ||
-            trimmed.StartsWith("event:", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("id:", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("retry:", StringComparison.OrdinalIgnoreCase))
+        if (line.StartsWith(":", StringComparison.Ordinal))
         {
             return null;
         }
 
-        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        var trimmed = line.Trim();
+        if (dataLines.Count == 0 && trimmed.StartsWith("{", StringComparison.Ordinal))
         {
-            var dataPart = trimmed.Substring(5);
-            if (dataPart.StartsWith(" ", StringComparison.Ordinal))
+            if (TryDeserializeWirePayload(trimmed, out var ndjsonPayload))
             {
-                dataPart = dataPart.Substring(1);
+                return ConvertWirePayload(ndjsonPayload!);
             }
 
-            dataLines.Add(dataPart);
+            _logger.LogWarning("Skipping malformed JSON in metrics stream");
             return null;
         }
 
-        dataLines.Clear();
-        if (TryDeserializeWirePayload(trimmed, out var ndjsonPayload))
+        var colon = line.IndexOf(':');
+        var field = colon >= 0 ? line.Substring(0, colon) : line;
+        var value = colon >= 0 ? line.Substring(colon + 1) : string.Empty;
+        if (value.StartsWith(" ", StringComparison.Ordinal))
         {
-            return ConvertWirePayload(ndjsonPayload!);
+            value = value.Substring(1);
         }
 
-        _logger.LogWarning("Skipping malformed JSON in metrics stream");
+        if (string.Equals(field, "data", StringComparison.Ordinal))
+        {
+            dataLines.Add(value);
+        }
+
         return null;
     }
 
@@ -252,7 +255,7 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
 
         return new SandboxMetrics
         {
-            CpuCount = (int)payload.CpuCount.Value,
+            CpuCount = payload.CpuCount.Value,
             CpuUsedPercentage = payload.CpuUsedPct.Value,
             MemoryTotalMiB = payload.MemTotalMib.Value,
             MemoryUsedMiB = payload.MemUsedMib.Value,
