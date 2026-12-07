@@ -44,11 +44,12 @@ class MetricsAdapterTest {
                         if (expected[0] == null) {
                             ""
                         } else {
-                            """,
-                                "cpu_nr_throttled":${expected[0]},
-                                "cpu_throttled_usec":${expected[1]},
-                                "workload_cpu_nr_throttled":${expected[2]},
-                                "workload_cpu_throttled_usec":${expected[3]}
+                            """
+                            ,
+                            "cpu_nr_throttled":${expected[0]},
+                            "cpu_throttled_usec":${expected[1]},
+                            "workload_cpu_nr_throttled":${expected[2]},
+                            "workload_cpu_throttled_usec":${expected[3]}
                             """.trimIndent()
                         }
                     server.enqueue(
@@ -108,7 +109,17 @@ class MetricsAdapterTest {
         assertNull(legacy.cpuNrThrottled)
 
         val payload =
-            """{"cpu_count":2.0,"cpu_used_pct":12.5,"mem_total_mib":1024.0,"mem_used_mib":300.0,"timestamp":100,"cpu_nr_throttled":0,"workload_cpu_throttled_usec":80}"""
+            """
+            {
+                "cpu_count": 2.0,
+                "cpu_used_pct": 12.5,
+                "mem_total_mib": 1024.0,
+                "mem_used_mib": 300.0,
+                "timestamp": 100,
+                "cpu_nr_throttled": 0,
+                "workload_cpu_throttled_usec": 80
+            }
+            """.trimIndent()
         val measured = Json.decodeFromString(Metrics.serializer(), payload)
         assertEquals(Json.parseToJsonElement(payload), Json.encodeToJsonElement(Metrics.serializer(), measured))
         val copied = type.getMethod("copy", *parameters).invoke(measured, *args)
