@@ -34,7 +34,7 @@ export OTEL_EXPORTER_OTLP_METRICS_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector.observability:4317
 ```
 
-Protocol selection applies to metrics from these Go components. It does not enable OTLP trace or log export.
+Protocol selection applies to metrics from these Go components, and also to traces for components that opt in to trace export (currently `egress` in the `fast-sandbox` profile and `ingress`, via `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`; traces never use node-IP or DNS fallback). Because traces share `OTEL_EXPORTER_OTLP_ENDPOINT` and default to `ParentBased(AlwaysOn)` sampling, metrics-only deployments that set `OTEL_EXPORTER_OTLP_ENDPOINT` should either set `OTEL_TRACES_EXPORTER=none` or configure ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`. It does not enable OTLP log export.
 
 ### Disabling metrics
 
@@ -61,7 +61,7 @@ Set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` to select the exporter's
 
 Values are case-insensitive. An invalid nonempty value uses the upstream exporter's cumulative default and produces its configuration warning. Gauges remain instantaneous measurements.
 
-Prometheus-style backends expect cumulative counters and histograms. Either set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the component environment, or configure the Collector's `deltatocumulative` processor when ingesting delta metrics. Choose the setting before component startup; these environment variables are not hot-reloaded.
+Prometheus-style backends (including OTel Collector `prometheusexporter`) expect cumulative counters and histograms — otherwise intermittent traffic gaps across export intervals can produce `Misaligned starting timestamps` warnings and reset accumulated counter series. Either set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` in the component environment, or configure the Collector's `deltatocumulative` processor when ingesting delta metrics. Choose the setting before component startup; these environment variables are not hot-reloaded.
 
 ## Lifecycle server
 
@@ -71,10 +71,12 @@ Configuration keys under `[otel]` (see the [server configuration reference](http
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable OTLP metrics export. |
-| `endpoint` | string \| omitted | `null` | OTLP HTTP metrics endpoint. When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. |
-| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute. |
-| `export_interval_millis` | integer | `60000` | Periodic export interval (≥ 1000). |
+| `enabled` | boolean | `false` | Master switch for OTLP metrics and traces export. |
+| `endpoint` | string \| omitted | `null` | Shared OTLP HTTP collector endpoint (e.g. `http://otel-collector:4318`; `/v1/metrics` and `/v1/traces` are appended automatically, and a `/v1/metrics` URL also derives `/v1/traces`). When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. |
+| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute (`OTEL_SERVICE_NAME` overrides it for traces when set). |
+| `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
+
+For distributed tracing, the server extracts inbound W3C `traceparent`/`tracestate` headers (or starts a new root SERVER span when absent, skipping `/health` and `/version`), attaches `X-Request-ID` independently as `opensandbox.request_id`, applies conditional sampling to high-frequency status polling routes (`GET (/v1)?/sandboxes/{sandbox_id}` and `GET (/v1)?/snapshots/{snapshot_id}` export only when slow `>= 500ms`, non-2xx, failing, or caller-sampled), and injects lowercase W3C metadata on outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) as well as background `idle_pause.pause` and `renew_intent.renew` operations. Even when trace export is disabled, inbound `traceparent`/`tracestate` headers pass through transparently to FastPath. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
 
 Exported metrics:
 
@@ -209,18 +211,20 @@ Disk I/O is reported as cumulative counters and aggregated over the sandbox (no 
 
 ### OOM kill observation
 
-Execd polls its own cgroup every 5 seconds and diffs the kernel OOM kill counter: `memory.events` (`oom_kill`) on cgroup v2, `memory.oom_control` on cgroup v1. Coverage spans the whole sandbox cgroup subtree — user and business processes and nested cgroups (e.g. isolated sessions), not only the sandbox main process. cgroup v2 hosts are covered fully; cgroup v1 reports a single increment without `level`. Kernel logs (dmesg) are intentionally not used: the sandbox container has no `CAP_SYSLOG`, and the kernel ring buffer is not sandbox-scoped.
+Execd polls the sandbox cgroup every 5 seconds. On cgroup v2, the sandbox base's `memory.events` reports `oom_kill` for the entire subtree, including nested cgroups such as isolated sessions. On cgroup v1, `memory.oom_control` supplies a per-cgroup increment without `level`. Kernel logs (dmesg) are intentionally not used because the kernel ring buffer is shared across sandboxes and sandbox containers lack `CAP_SYSLOG`.
+
+In a guest with cgroup QoS enabled, the sandbox base can be the cgroup v2 root, which has no `memory.events`. Execd then reads the hierarchical counters of the registered system, workload, and optional external cgroups that expose `memory.events` at startup. This includes nested workload cgroups through their parent counter and excludes unregistered root children. Kills in the registered subtrees are reported with `level=descendant` relative to the sandbox base. The `kill_cgroups` log field names the registered subtrees whose counters increased in the sampled interval.
 
 Every detection produces two signals:
 
 - Metric `execd.system.oom.kills` with a `level` attribute: `local` for kills of processes in the sandbox cgroup itself, `descendant` for kills in nested cgroups.
 - A structured warn log line on the container stdout (or the file configured with `EXECD_LOG_FILE`) with troubleshooting context:
-  - `memory=<used>/<limit> peak=<peak>` — where memory stood against the cgroup limit when the detection fired
+  - `memory=<used>/<limit> peak=<peak>` — memory usage at detection time, included when available. The `memory=` field is omitted when the sandbox base is a cgroup v2 root without `memory.current`. The `peak=` value is reported when available.
   - `events=[oom=N oom_kill=N oom_group_kill=N]` — deltas of the `memory.events` sub-counters (cgroup v2 only)
   - `kill_cgroups=a,b` — first-level child cgroups whose subtree received the kills
   - `exited=[pid=N comm=x ppid=N rss=N age=Ns, ...]` — processes that disappeared from `/proc` between the polls surrounding the event (candidates for victims; bounded by the kill count, capped at 5 entries)
 
-On warm sandboxes rebound by `POST /internal/init`, the counter interval that crosses a binding handoff is dropped rather than attributed to the new sandbox identity.
+On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter intervals that cross a binding handoff. The first complete sample taken under a stable new binding establishes the new baseline.
 
 ### Shared attributes
 
@@ -265,6 +269,10 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 | `egress.process.cpu.time` | Observable Counter | `s` | CPU seconds consumed by the sidecar's own cgroup. Only present when cgroupfs is readable. |
 
 The drop instruments are registered with egress metrics initialization. When metrics export is enabled, `egress.drop_telemetry.sampler_up` reports `0` with `cause=disabled` even when [kernel drop telemetry](/guides/egress-drop-telemetry) is off; the counters export observations only when drops or samples are recorded. All three retain the shared `sandbox_id` and configured extra metric attributes. Unknown reasons or causes become `unknown`; sampler causes are `bind`, `ruleset`, `receive`, `disabled`, or empty when healthy. A successful sample clears a transient receive failure.
+
+### Fast Sandbox Action Handler tracing
+
+In the `fast-sandbox` profile, egress opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`; sidecar profiles remain metrics-only) and extracts W3C `traceparent`/`tracestate` injected by Fastlet's `action.handler.{relay,invoke}` client spans. Each Action Handler dispatch (`/_fastlet/v{1,2}/actions`), policy relay (`/policy/{uid}`, `/_fastlet/v2/relay/policy/{uid}`), and vault relay (`/vault/{uid}`, `/vault-state/{uid}`, `/_fastlet/v2/relay/vault/{uid}`, `/_fastlet/v2/relay/vault-state/{uid}`) records an HTTP SERVER span with `http.request.method`, `http.route`, `http.response.status_code`, and `fast_sandbox.sandbox_uid` (from `X-Sandbox-Uid` or the path segment), while skipping `/healthz` and untraced status probes.
 
 ### Experimental TLS admission decisions
 
@@ -382,6 +390,8 @@ Egress structured logs are emitted by zap (typically to stdout). OTLP log export
 
 Meter: `opensandbox/ingress` · Service name: `opensandbox-ingress-<version>`.
 
+For distributed tracing, `ingress` opts in to OTLP trace export (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL` supporting `http/protobuf` or `grpc`), extracts inbound W3C `traceparent`/`tracestate` headers into an HTTP SERVER span (`{method}`, carrying `fast_sandbox.sandbox_name`), propagates lowercase W3C metadata on outgoing FastPath gRPC calls (`ResolveEndpoint`, `GetSandbox`, `ResumeSandbox` — including wake-on-access `ingress.wake.flight` background restores while detaching caller cancellation), and injects `traceparent`/`tracestate` into upstream HTTP/WebSocket proxy requests toward `fast-sandbox-proxy`. For WebSocket upgrades, the ingress SERVER span stays open for the lifetime of the session and is exported when the connection closes. Sampling defaults to `ParentBased(AlwaysOn)` and can be tuned with `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` or disabled via `OTEL_TRACES_EXPORTER=none`.
+
 ### HTTP requests & routing
 
 | Metric | Type | Unit | Attributes | Description |
@@ -485,3 +495,7 @@ See [node agent configuration](/guides/node-agent) for the full agent setup.
 ## SDK metrics
 
 The SDKs report sandbox creation latency to the lifecycle server (`POST /v1/metrics/events`), which the server exports as `opensandbox.sandbox.create.duration` when `[otel]` is enabled, and can emit pool warmup traces through the application's own OpenTelemetry provider. Client-side enablement and disablement are covered in [SDK observability](/sdks/observability).
+
+### Scan containment
+
+Optional [scan detection and quarantine](/guides/scan-detection) emits `egress.quarantine.total{profile,trigger}` after positively confirmed containment, and `egress.quarantine.active` for current or restored isolation. Monitor `egress.drop_telemetry.sampler_up`: counter-only degradation does not provide scan detection. Audit evidence and the independent notification webhook are bounded; they do not change the DNS denied-hostname webhook.

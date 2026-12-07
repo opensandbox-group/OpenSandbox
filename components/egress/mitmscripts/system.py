@@ -31,13 +31,13 @@
 #      Exchange bindings (OSEP-0025) carry only a marker in the snapshot:
 #      the async `requestheaders` hook resolves them per request on the
 #      active socket `_resolve` endpoint and fails closed (407/kill) on any
-#      failure; static bindings stay inline and never suspend the hook.
+#      failure. Requests with an opted-in body digest resolve in `request`
+#      after the proxy buffers the body. Static bindings stay inline.
 #      Processing is split across hooks because stream_large_bodies=1m streams
 #      bodies above 1 MiB upstream before the `request` hook fires: binding
 #      match, path/query/header rewrites and header injection run in
-#      `requestheaders` (before the upstream connection is made); only body
-#      substitutions, which need the full body, run in `request` and are
-#      skipped for streamed requests.
+#      `requestheaders` for requests that do not require a digest. Body
+#      substitutions run in `request` and are skipped for streamed requests.
 #   3. Implements SNI-aware ignore_hosts for transparent mode. mitmproxy's
 #      built-in ignore_hosts check in transparent mode matches against the
 #      destination IP first; the SNI hostname is only available inside the TLS
@@ -65,6 +65,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import http.client as http_client
 import ipaddress
 import json
@@ -106,6 +107,12 @@ MAX_RESOLVE_RESPONSE_BYTES = 256 * 1024
 # fields are excluded, and the caps mirror the Go `_resolve` endpoint — the
 # addon fails closed on all of them first, payload size included.
 MAX_RESOLVE_REQUEST_BYTES = 64 * 1024
+MAX_DIGEST_BODY_BYTES = 1024 * 1024
+_SCRIPT_DIRECTORY = os.path.dirname(os.path.realpath(__file__))
+BODY_DIGEST_BUILTIN_SCRIPTS = {
+    os.path.join(_SCRIPT_DIRECTORY, filename)
+    for filename in ("system.py", "upstream_proxy.py", "subject_runtime.py")
+}
 MAX_RESOLVE_REQUEST_HEADERS = 64
 MAX_RESOLVE_REQUEST_HEADER_VALUE_BYTES = 8 * 1024
 RESOLVE_REQUEST_HEADER_DENYLIST = {
@@ -132,6 +139,7 @@ FLOW_SUBJECT_KEY = "opensandbox_credential_subject"
 FLOW_SUBJECT_REQUEST_KEY = "opensandbox_subject_request"
 FLOW_REQUEST_HANDLE_KEY = "opensandbox_credential_request_handle"
 FLOW_H2_AUTHORITY_KEY = "opensandbox_credential_h2_authority"
+FLOW_BODY_RESOLVE_KEY = "opensandbox_credential_body_resolve"
 HEADER_SUBSTITUTION_DENYLIST = {
     "host",
     "content-length",
@@ -989,29 +997,30 @@ def _parse_active_vault(payload: Any) -> ActiveVault:
 
 
 def _parse_active_vault_exchange(binding: dict[str, Any], index: int) -> dict[str, str] | None:
-    """Validate the optional exchange marker: exactly ``{"credential": name}``
-    with explicitly empty ``headers``/``substitutions``; any present value
-    (including ``null``) other than that shape fails the snapshot closed.
-    """
+    """Validate marker-only exchange bindings and their opt-in digest mode."""
     if "exchange" not in binding:
         return None
     raw_exchange = binding["exchange"]
-    if not isinstance(raw_exchange, dict) or set(raw_exchange) != {"credential"}:
+    if not isinstance(raw_exchange, dict) or set(raw_exchange) not in (
+        {"credential"}, {"credential", "bodyDigest"},
+    ):
         raise ActiveVaultLookupError(
-            f"active vault binding {index} exchange must contain only credential"
+            f"active vault binding {index} exchange has invalid fields"
         )
     credential = raw_exchange["credential"]
     if not isinstance(credential, str) or not credential.strip():
         raise ActiveVaultLookupError(
             f"active vault binding {index} exchange credential must be a non-empty string"
         )
+    if "bodyDigest" in raw_exchange and raw_exchange["bodyDigest"] != "sha256":
+        raise ActiveVaultLookupError(f"active vault binding {index} has invalid bodyDigest")
     for field in ("headers", "substitutions"):
         if binding.get(field) != []:
             raise ActiveVaultLookupError(
                 f"active vault binding {index} with exchange must carry an "
                 f"empty {field} list"
             )
-    return {"credential": credential}
+    return dict(raw_exchange)
 
 
 def _normalize_active_vault_strings(
@@ -1541,6 +1550,8 @@ def _reject_request(
     flow: http.HTTPFlow,
     body: bytes,
     status_code: int = 403,
+    *,
+    kill: bool = False,
 ) -> None:
     """Terminate a request before it is forwarded upstream.
 
@@ -1554,7 +1565,7 @@ def _reject_request(
     connection without forwarding anything.
     """
     flow.metadata[FLOW_REJECTION_KEY] = True
-    if _request_may_be_streamed(flow):
+    if kill or _request_may_be_streamed(flow):
         if flow.killable:
             flow.kill()
         return
@@ -2128,6 +2139,7 @@ def _requestheaders_live_h2(live: Any, flow: http.HTTPFlow) -> Awaitable[None] |
 
 def _finish_live_request(flow: http.HTTPFlow) -> None:
     """H1 hooks finish immediately; H2 retains transport output obligations."""
+    flow.metadata.pop(FLOW_BODY_RESOLVE_KEY, None)
     handle = flow.metadata.get(FLOW_REQUEST_HANDLE_KEY)
     live = (
         _subject_admission_runtime()
@@ -2196,9 +2208,9 @@ def _requestheaders_pull(flow: http.HTTPFlow) -> Awaitable[None] | None:
 async def requestheaders(flow: http.HTTPFlow) -> None:
     """Credential proxy phase 1: binding match and request metadata rewrite.
 
-    Header injection must happen here, before the upstream connection is
-    made: with ``stream_large_bodies=1m`` the ``request`` hook fires only
-    after a body above 1 MiB has been streamed upstream.
+    Resolve ordinary exchange bindings before streaming can begin. Bindings
+    requiring a digest may defer until ``request`` only after confirming the
+    request body will remain buffered.
 
     In live credential-bound mode the vault comes from the admitted decision
     snapshot (see :func:`_requestheaders_live`) instead of the pull cache.
@@ -2451,9 +2463,74 @@ def _apply_exchange_bindings(
             f"{_flow_identity_suffix(flow)}"
         )
         return None
+    if any("bodyDigest" in bindings[index]["exchange"] for index in exchange_indices):
+        length = _digest_body_length(flow)
+        if length is None:
+            _reject_request(
+                flow, b"credential resolution unavailable\n", status_code=407, kill=True
+            )
+            return None
+        if any(
+            "exchange" not in binding and _has_substitutions_on(binding, {"body"})
+            for binding in bindings
+        ):
+            _reject_request(flow, b"credential resolution unavailable\n", status_code=407)
+            return None
+        flow.metadata[FLOW_BODY_RESOLVE_KEY] = (
+            vault, bindings, exchange_indices, sni, live, length
+        )
+        return None
     return _resolve_exchange_bindings(
         flow, vault, bindings, exchange_indices, sni, live
     )
+
+
+def _digest_body_length(flow: http.HTTPFlow) -> int | None:
+    """Accept only a frame that mitmproxy will keep buffered through request()."""
+    if _request_may_be_streamed(flow) or "transfer-encoding" in flow.request.headers:
+        return None
+    scripts = getattr(ctx.options, "scripts", None) or ()
+    if any(os.path.realpath(path) not in BODY_DIGEST_BUILTIN_SCRIPTS for path in scripts):
+        return None
+    lengths = [
+        value
+        for name, value in flow.request.headers.items(multi=True)
+        if name.lower() == "content-length"
+    ]
+    if not lengths:
+        return 0  # HTTP/1 without length or transfer coding has no body.
+    if len(lengths) != 1 or re.fullmatch(r"[0-9]{1,19}", lengths[0]) is None:
+        return None
+    length = int(lengths[0])
+    if length > MAX_DIGEST_BODY_BYTES:
+        return None
+    return length
+
+
+async def _resolve_buffered_exchange(
+    flow: http.HTTPFlow,
+    vault: ActiveVault,
+    bindings: list[dict[str, Any]],
+    exchange_indices: list[int],
+    sni: str,
+    live: Any | None,
+    length: int,
+) -> None:
+    body = flow.request.raw_content
+    if (
+        body is None
+        or len(body) != length
+        or getattr(flow.request, "trailers", None)
+        or _request_may_be_streamed(flow)
+    ):
+        _reject_request(flow, b"credential resolution unavailable\n", status_code=407)
+    else:
+        await _resolve_exchange_bindings(flow, vault, bindings, exchange_indices, sni, live, body=body)
+    if _flow_rejected(flow) and flow.metadata.get(FLOW_SUBJECT_REQUEST_KEY):
+        _finish_live_request(flow)
+        flow.response = None
+        if flow.killable:
+            flow.kill()
 
 
 async def _resolve_exchange_bindings(
@@ -2463,6 +2540,8 @@ async def _resolve_exchange_bindings(
     exchange_indices: list[int],
     sni: str,
     live: Any | None = None,
+    *,
+    body: bytes | None = None,
 ) -> None:
     """Resolve all matched exchange bindings on the active socket and commit.
 
@@ -2548,6 +2627,8 @@ async def _resolve_exchange_bindings(
         "path": flow.request.path or "/",
         "headers": request_headers,
     }
+    if body is not None:
+        request_frame["bodySha256"] = hashlib.sha256(body).hexdigest()
     exchange_names = [str(bindings[index].get("name") or "") for index in exchange_indices]
     exchange_index_set = set(exchange_indices)
     sibling_static_bindings = [
@@ -2615,7 +2696,9 @@ async def _resolve_exchange_bindings(
             }
         else:
             decisions_by_idx = {exchange_indices[0]: response}
-        if live is not None:
+        if body is not None and flow.request.raw_content != body:
+            raise CredentialResolveError("body_changed")
+        if live is not None or body is not None:
             for decision in decisions_by_idx.values():
                 if decision["revision"] != vault.revision:
                     raise CredentialResolveError("revision_mismatch")
@@ -2804,13 +2887,16 @@ def _commit_bindings(
         )
 
 
-def request(flow: http.HTTPFlow) -> None:
-    """Credential proxy phase 2: body substitutions.
+def request(flow: http.HTTPFlow) -> Awaitable[None] | None:
+    """Resolve opted-in bindings and apply legacy body substitutions.
 
     Needs the full body, so it cannot run in ``requestheaders``. Streamed
     requests are skipped: the body was already forwarded upstream and is no
     longer available or modifiable.
     """
+    pending = flow.metadata.pop(FLOW_BODY_RESOLVE_KEY, None)
+    if pending is not None:
+        return _resolve_buffered_exchange(flow, *pending)
     bindings = flow.metadata.get(FLOW_BINDINGS_KEY)
     if bindings is None:
         single = flow.metadata.get(FLOW_BINDING_KEY)

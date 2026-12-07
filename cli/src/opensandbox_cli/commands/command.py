@@ -66,7 +66,14 @@ def _stream_handlers() -> tuple[ExecutionHandlersSync, Callable[[], None]]:
             sys.stdout.write("\n")
             sys.stdout.flush()
 
-    return ExecutionHandlersSync(on_stdout=on_stdout, on_stderr=on_stderr), flush_newline
+    return (
+        ExecutionHandlersSync(
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            skip_accumulation=True,
+        ),
+        flush_newline,
+    )
 
 
 def _run_command(

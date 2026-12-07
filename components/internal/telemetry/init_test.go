@@ -669,11 +669,14 @@ func TestInitAppliesDialControlWithMTLS(t *testing.T) {
 
 func preserveTelemetryGlobals(t *testing.T) {
 	t.Helper()
-	mp, tp, flush := otel.GetMeterProvider(), otel.GetTracerProvider(), meterProvider.Load()
+	mp, tp, prop := otel.GetMeterProvider(), otel.GetTracerProvider(), otel.GetTextMapPropagator()
+	flushM, flushT := meterProvider.Load(), tracerProvider.Load()
 	t.Cleanup(func() {
 		otel.SetMeterProvider(mp)
 		otel.SetTracerProvider(tp)
-		meterProvider.Store(flush)
+		otel.SetTextMapPropagator(prop)
+		meterProvider.Store(flushM)
+		tracerProvider.Store(flushT)
 	})
 }
 

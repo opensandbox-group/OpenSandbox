@@ -39,8 +39,8 @@ class FileInfo:
         size (int): File size in bytes Example: 2048.
         modified_at (datetime.datetime): Last modification time Example: 2025-11-16 14:30:45+00:00.
         created_at (datetime.datetime): File creation time Example: 2025-11-16 14:30:45+00:00.
-        owner (str): File owner username Example: admin.
-        group (str): File group name Example: admin.
+        owner (str): File owner name, or a decimal UID string if unmapped on Unix Example: admin.
+        group (str): File group name, or a decimal GID string if unmapped on Unix Example: admin.
         mode (int): File permissions in octal format Example: 755.
         type_ (FileInfoType | Unset): Entry type Example: file.
     """

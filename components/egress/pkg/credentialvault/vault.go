@@ -178,6 +178,7 @@ type Match struct {
 type Auth struct {
 	Type          string              `json:"type,omitempty"`
 	Credential    string              `json:"credential,omitempty"`
+	BodyDigest    string              `json:"bodyDigest,omitempty"`
 	Name          string              `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry `json:"headers,omitempty"`
 	Substitutions []Substitution      `json:"substitutions,omitempty"`
@@ -227,6 +228,7 @@ type AuthMetadata struct {
 	Type       string `json:"type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
 type ActiveSnapshot struct {
@@ -240,6 +242,7 @@ type ActiveSnapshot struct {
 // consults (always exchange-sourced, per the cross-lock).
 type ExchangeRef struct {
 	Credential string `json:"credential"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
 type ActiveBinding struct {
@@ -721,6 +724,9 @@ func normalizeMatch(m *Match) error {
 
 func normalizeAuth(a *Auth) error {
 	a.Type = strings.TrimSpace(a.Type)
+	if a.BodyDigest != "" && (a.Type != "" || a.BodyDigest != "sha256") {
+		return fmt.Errorf("bodyDigest must be sha256 and is only supported for typeless exchange auth")
+	}
 	switch a.Type {
 	case "bearer", "basic":
 		a.Credential = strings.TrimSpace(a.Credential)
@@ -1038,6 +1044,7 @@ func sanitizeAuth(auth Auth) AuthMetadata {
 		meta.Name = auth.Name
 	case "":
 		meta.Credential = auth.Credential
+		meta.BodyDigest = auth.BodyDigest
 	}
 	return meta
 }

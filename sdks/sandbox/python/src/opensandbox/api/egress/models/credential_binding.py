@@ -42,7 +42,7 @@ class CredentialBinding:
             - `apiKey`: `type: apiKey` plus `name` and `credential`.
             - `customHeaders`: `type: customHeaders` plus `headers`.
             - `passthrough`: `type: passthrough`, no credential reference.
-            - typeless exchange: `type` omitted with only `credential` set. The
+            - typeless exchange: `type` omitted with `credential` set. The
               referenced credential must be exchange-sourced; egress resolves the
               header set per request from the credential's endpoint.
 
