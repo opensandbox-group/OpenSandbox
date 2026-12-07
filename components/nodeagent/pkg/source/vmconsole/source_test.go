@@ -19,15 +19,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/pipeline"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 )
@@ -473,14 +478,21 @@ func TestReplacementDrainsBeforeSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			acknowledge(t, s, first)
-			tail, err := s.read(st, tc.ended)
-			if err != nil {
-				t.Fatal(err)
+			drained := append([]byte(nil), first.Delivery.Record.Body...)
+			for len(drained) < len(payload) {
+				tail, err := s.read(st, tc.ended)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tail == nil || tail.Delivery == nil || len(tail.Delivery.Record.Body) == 0 {
+					t.Fatalf("replacement discarded readable old tail after %d/%d bytes", len(drained), len(payload))
+				}
+				drained = append(drained, tail.Delivery.Record.Body...)
+				acknowledge(t, s, tail)
 			}
-			if tail == nil || !bytes.Equal(tail.Delivery.Record.Body, payload[len(first.Delivery.Record.Body):]) {
-				t.Fatal("replacement discarded readable old tail")
+			if !bytes.Equal(drained, payload) {
+				t.Fatal("replacement corrupted readable old tail")
 			}
-			acknowledge(t, s, tail)
 			if _, err := s.read(st, tc.ended); err != nil {
 				t.Fatal(err)
 			}
@@ -733,5 +745,439 @@ func TestRepeatedEndAcknowledgementKeepsRetentionBoundary(t *testing.T) {
 	invalid.ID = "invalid"
 	if err := s.AcknowledgeEnd(context.Background(), invalid); err == nil {
 		t.Fatal("ended stream accepted invalid token")
+	}
+}
+
+func TestPipelinedChunksCommitContiguousPrefixOnOutOfOrderDropAck(t *testing.T) {
+	requireFileIdentity(t)
+	s, st, filename := fixture(t)
+	payload := bytes.Repeat([]byte("z"), 200<<10)
+	if err := os.WriteFile(filename, payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var events []*api.SourceEvent
+	for range 3 {
+		ev, err := s.read(st, false)
+		if err != nil || ev == nil || ev.Delivery == nil {
+			t.Fatalf("read pipelined chunk err=%v ev=%+v", err, ev)
+		}
+		events = append(events, ev)
+	}
+	if st.Offset != 0 {
+		t.Fatalf("unacknowledged pipelined read advanced checkpoint offset=%d", st.Offset)
+	}
+	// Acknowledge chunk 1 (middle chunk) as an intentional drop BEFORE chunk 0!
+	// Checkpoint Offset must stay at 0 so crash recovery does not skip chunk 0.
+	if err := s.Acknowledge(context.Background(), []api.AckResult{{
+		Token:       events[1].Delivery.AckToken,
+		Disposition: api.AckIntentionalDrop,
+		Reason:      "pipeline-rate-limit",
+		Guarantee:   api.GuaranteeDurable,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if st.Offset != 0 || st.Outcome.HadDrops {
+		t.Fatalf("out-of-order ACK crossed unacknowledged prefix: offset=%d outcome=%+v", st.Offset, st.Outcome)
+	}
+
+	// Now acknowledge chunk 0: both chunk 0 and chunk 1 commit atomically!
+	acknowledge(t, s, events[0])
+	wantAfterTwo := int64(len(events[0].Delivery.Record.Body) + len(events[1].Delivery.Record.Body))
+	if st.Offset != wantAfterTwo || !st.Outcome.HadDrops || !slices.Contains(st.Outcome.LossReasons, "pipeline-rate-limit") {
+		t.Fatalf("contiguous prefix did not commit chunk0+chunk1: offset=%d want=%d outcome=%+v", st.Offset, wantAfterTwo, st.Outcome)
+	}
+
+	// Idempotent duplicate ACK of already-committed chunk 0 must succeed without error.
+	acknowledge(t, s, events[0])
+
+	// Acknowledge chunk 2.
+	acknowledge(t, s, events[2])
+	wantAfterThree := wantAfterTwo + int64(len(events[2].Delivery.Record.Body))
+	if st.Offset != wantAfterThree {
+		t.Fatalf("offset=%d, want %d", st.Offset, wantAfterThree)
+	}
+}
+
+func Test100IdleVMsAndActive4MiBDoesNotStormDiscovery(t *testing.T) {
+	requireFileIdentity(t)
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "test", 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	private, err := db.SourceState(api.SourceNameVMConsole)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const idleVMs = 100
+	for i := range idleVMs {
+		uid := fmt.Sprintf("idle-vm-%04d", i)
+		logPath := filepath.Join(root, "sandboxes", uid, "firecracker.log")
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		writeMetadata(t, logPath, &streamRuntime{stream: stream{UID: uid, Resource: api.Resource{SandboxID: uid, Namespace: "ns"}}}, 1)
+		if err := os.WriteFile(logPath, nil, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	activeUID := "active-vm-4mib"
+	activeLog := filepath.Join(root, "sandboxes", activeUID, "firecracker.log")
+	if err := os.MkdirAll(filepath.Dir(activeLog), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeMetadata(t, activeLog, &streamRuntime{stream: stream{UID: activeUID, Resource: api.Resource{SandboxID: activeUID, Namespace: "ns"}}}, 1)
+	const activeBytes = 4 << 20 // 4 MiB = 64 chunks of 64 KiB
+	wantActive := make([]byte, activeBytes)
+	for i := range wantActive {
+		wantActive[i] = byte('a' + (i % 26))
+	}
+	if err := os.WriteFile(activeLog, wantActive, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &source{
+		cfg:     config.Config{VMConsoleRoot: root, PerSandboxQueueBytes: 2 << 20, NodeName: "node-a", ClusterID: "test"},
+		state:   private,
+		streams: make(map[string]*streamRuntime),
+		dirty:   make(map[string]struct{}),
+		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+	}
+	out := make(chan api.SourceEvent, 32)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		if err := s.Stop(stopCtx); err != nil {
+			t.Errorf("Stop() error=%v", err)
+		}
+	}()
+
+	started := time.Now()
+	if err := s.Start(ctx, out); err != nil {
+		t.Fatal(err)
+	}
+
+	gotActive := make([]byte, 0, activeBytes)
+	idleDeliveries := 0
+	targetRef := streamRef(activeUID)
+	var batch []api.AckResult
+	flushBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if err := s.Acknowledge(context.Background(), batch); err != nil {
+			t.Fatal(err)
+		}
+		batch = batch[:0]
+	}
+	for len(gotActive) < activeBytes {
+		select {
+		case ev := <-out:
+			if ev.Delivery == nil {
+				t.Fatalf("unexpected non-delivery event: %+v", ev)
+			}
+			if ev.Delivery.StreamRef == targetRef {
+				gotActive = append(gotActive, ev.Delivery.Record.Body...)
+			} else {
+				idleDeliveries++
+			}
+			batch = append(batch, api.AckResult{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable})
+			// Drain any immediately pipelined deliveries into the same batch ACK, matching Pipeline worker batching.
+			for len(batch) < maxInFlightChunks {
+				select {
+				case nextEv := <-out:
+					if nextEv.Delivery == nil {
+						t.Fatalf("unexpected non-delivery event: %+v", nextEv)
+					}
+					if nextEv.Delivery.StreamRef == targetRef {
+						gotActive = append(gotActive, nextEv.Delivery.Record.Body...)
+					} else {
+						idleDeliveries++
+					}
+					batch = append(batch, api.AckResult{Token: nextEv.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable})
+				default:
+					goto readyToFlush
+				}
+			}
+		readyToFlush:
+			flushBatch()
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out draining 4 MiB: gotActive=%d idleDeliveries=%d", len(gotActive), idleDeliveries)
+		}
+	}
+	elapsed := time.Since(started)
+	opens := s.metadataOpens.Load()
+	mbPerSec := (float64(activeBytes) / (1 << 20)) / elapsed.Seconds()
+	t.Logf("100 idle VMs + 1 active 4 MiB VM: elapsed=%v (%.1f MiB/s), fast-sandbox.json opens=%d (old behavior: >=6,464 opens)", elapsed, mbPerSec, opens)
+
+	if !bytes.Equal(gotActive, wantActive) {
+		t.Fatal("4 MiB active VM payload corrupted or reordered")
+	}
+	// Before fix, 64 active chunks + 100 idle chunks triggered >= 64 * 101 = 6,464+ metadata opens.
+	// With dirty-only wake draining, metadata opens happen only once per 1s discovery tick (~101 opens).
+	maxExpectedOpens := int64((idleVMs + 1) * (int(elapsed/time.Second) + 2))
+	if opens > maxExpectedOpens {
+		t.Fatalf("discovery storm regression: fast-sandbox.json opens=%d, want <= %d", opens, maxExpectedOpens)
+	}
+}
+
+func BenchmarkVMConsole100IdlePlusActive4MiB(b *testing.B) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		b.Skip("file identity requires Linux or Darwin")
+	}
+	const idleVMs = 100
+	const activeBytes = 4 << 20
+	payload := bytes.Repeat([]byte("x"), activeBytes)
+	b.SetBytes(activeBytes)
+	b.ReportAllocs()
+
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		root := b.TempDir()
+		db, err := state.Open(b.TempDir(), "bench", 16<<20)
+		if err != nil {
+			b.Fatal(err)
+		}
+		private, err := db.SourceState(api.SourceNameVMConsole)
+		if err != nil {
+			_ = db.Close()
+			b.Fatal(err)
+		}
+		for i := range idleVMs {
+			uid := fmt.Sprintf("idle-vm-%04d", i)
+			logPath := filepath.Join(root, "sandboxes", uid, "firecracker.log")
+			if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
+				b.Fatal(err)
+			}
+			meta, _ := json.Marshal(vmMetadata{Version: 1, UID: uid, Namespace: "ns", Name: uid, PlacementAttempt: 1})
+			if err := os.WriteFile(filepath.Join(filepath.Dir(logPath), "fast-sandbox.json"), meta, 0o640); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.WriteFile(logPath, nil, 0o640); err != nil {
+				b.Fatal(err)
+			}
+		}
+		activeUID := "active-vm-4mib"
+		activeLog := filepath.Join(root, "sandboxes", activeUID, "firecracker.log")
+		if err := os.MkdirAll(filepath.Dir(activeLog), 0o750); err != nil {
+			b.Fatal(err)
+		}
+		meta, _ := json.Marshal(vmMetadata{Version: 1, UID: activeUID, Namespace: "ns", Name: activeUID, PlacementAttempt: 1})
+		if err := os.WriteFile(filepath.Join(filepath.Dir(activeLog), "fast-sandbox.json"), meta, 0o640); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(activeLog, nil, 0o640); err != nil {
+			b.Fatal(err)
+		}
+		s := &source{
+			cfg:     config.Config{VMConsoleRoot: root, PerSandboxQueueBytes: 2 << 20, NodeName: "node-a", ClusterID: "bench"},
+			state:   private,
+			streams: make(map[string]*streamRuntime),
+			dirty:   make(map[string]struct{}),
+			done:    make(chan struct{}),
+			wake:    make(chan struct{}, 1),
+		}
+		out := make(chan api.SourceEvent, 32)
+		s.out = out
+		if err := s.scan(context.Background()); err != nil {
+			b.Fatal(err)
+		}
+		s.metadataOpens.Store(0)
+		if err := os.WriteFile(activeLog, payload, 0o640); err != nil {
+			b.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		b.StartTimer()
+		if err := s.Start(ctx, out); err != nil {
+			b.Fatal(err)
+		}
+		received := 0
+		var batch []api.AckResult
+		for received < activeBytes {
+			ev := <-out
+			received += len(ev.Delivery.Record.Body)
+			batch = append(batch, api.AckResult{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable})
+			for len(batch) < maxInFlightChunks && received < activeBytes {
+				select {
+				case nextEv := <-out:
+					received += len(nextEv.Delivery.Record.Body)
+					batch = append(batch, api.AckResult{Token: nextEv.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable})
+				default:
+					goto ackBatch
+				}
+			}
+		ackBatch:
+			if err := s.Acknowledge(context.Background(), batch); err != nil {
+				b.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+		b.ReportMetric(float64(s.metadataOpens.Load()), "metadata_opens/op")
+		b.StopTimer()
+		cancel()
+		_ = s.Stop(context.Background())
+		_ = db.Close()
+	}
+}
+
+type pipelineCaptureSink struct {
+	mu      sync.Mutex
+	payload []byte
+	batches int
+	done    chan struct{}
+	target  int
+}
+
+func (s *pipelineCaptureSink) Capabilities() api.Capabilities {
+	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindVMConsole}}
+}
+
+func (s *pipelineCaptureSink) Guarantee() api.DeliveryGuarantee {
+	return api.GuaranteeDurable
+}
+
+func (s *pipelineCaptureSink) Consume(_ context.Context, batch api.Batch) error {
+	s.mu.Lock()
+	for _, item := range batch.Items {
+		s.payload = append(s.payload, item.Record.Body...)
+	}
+	s.batches++
+	reached := len(s.payload) >= s.target
+	s.mu.Unlock()
+	if reached {
+		select {
+		case <-s.done:
+		default:
+			close(s.done)
+		}
+	}
+	return nil
+}
+
+func (s *pipelineCaptureSink) Finalize(context.Context, api.FinalizeRequest) error { return nil }
+func (s *pipelineCaptureSink) Close(context.Context) error                         { return nil }
+
+func TestVMConsoleInFlightWindowTriggersPipelineBatchFlushWithoutTimerWait(t *testing.T) {
+	requireFileIdentity(t)
+	root := t.TempDir()
+	db, err := state.Open(t.TempDir(), "vmconsole-pipeline", 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	private, err := db.SourceState(api.SourceNameVMConsole)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const totalBytes = 4 << 20 // 4 MiB = 512 chunks of 8 KiB = 2 full 256-item batches
+	want := make([]byte, totalBytes)
+	for i := range want {
+		want[i] = byte('a' + (i % 26))
+	}
+	uid := "vm-throughput-4mib"
+	logPath := filepath.Join(root, "sandboxes", uid, "firecracker.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeMetadata(t, logPath, &streamRuntime{stream: stream{UID: uid, Resource: api.Resource{SandboxID: "sb-4mib", Namespace: "ns"}}}, 1)
+	if err := os.WriteFile(logPath, want, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &source{
+		cfg:     config.Config{VMConsoleRoot: root, PerSandboxQueueBytes: 4 << 20, NodeName: "node-a", ClusterID: "test"},
+		state:   private,
+		streams: make(map[string]*streamRuntime),
+		dirty:   make(map[string]struct{}),
+		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+	}
+	sink := &pipelineCaptureSink{
+		payload: make([]byte, 0, totalBytes),
+		done:    make(chan struct{}),
+		target:  totalBytes,
+	}
+	log := logger.MustNew(logger.Config{Level: "error"})
+	pipe, err := pipeline.New(pipeline.Config{
+		BatchMaxItems:        config.InternalBatchMaxItems,
+		FlushInterval:        config.InternalBatchFlushInterval,
+		SinkTimeout:          5 * time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    16 << 20,
+		PerSandboxQueueBytes: 4 << 20,
+		DropPolicy:           "block",
+	}, src, sink, db, "vmconsole-pipeline", log, func(err error) {
+		t.Errorf("unexpected pipeline error: %v", err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan api.SourceEvent, 32)
+	runCtx, cancel := context.WithCancel(context.Background())
+	pipeDone := make(chan error, 1)
+	started := time.Now()
+	if err := src.Start(runCtx, events); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		pipeDone <- pipe.Run(runCtx, events)
+	}()
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		_ = src.Stop(stopCtx)
+		<-pipeDone
+		_ = pipe.Close(stopCtx)
+	}()
+
+	select {
+	case <-sink.done:
+	case <-time.After(2 * time.Second):
+		sink.mu.Lock()
+		gotLen := len(sink.payload)
+		sink.mu.Unlock()
+		t.Fatalf("timed out waiting for 4 MiB pipeline flush: got %d/%d bytes", gotLen, totalBytes)
+	}
+
+	// Wait for the final batch ACK to advance st.Offset in vmconsole to 4 MiB.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		st := src.lookup(uid)
+		if st != nil {
+			st.mu.Lock()
+			ackedOffset := st.Offset
+			st.mu.Unlock()
+			if ackedOffset == totalBytes {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for 4 MiB ACK to commit in vmconsole")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	elapsed := time.Since(started)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("4 MiB VM console stream took %v (>= 500ms); item-count batch flush did not bypass 1s FlushInterval", elapsed)
+	}
+
+	sink.mu.Lock()
+	gotPayload := slices.Clone(sink.payload)
+	batches := sink.batches
+	sink.mu.Unlock()
+	if !bytes.Equal(gotPayload, want) {
+		t.Fatal("4 MiB VM console payload corrupted through pipeline")
+	}
+	if batches < 2 {
+		t.Fatalf("expected >= 2 full 256-item batches for 4 MiB, got %d", batches)
 	}
 }
