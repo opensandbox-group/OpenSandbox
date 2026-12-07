@@ -35,7 +35,7 @@ from opensandbox.adapters.converter.response_handler import (
     require_parsed,
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -341,7 +341,14 @@ class CodesAdapterSync(CodesSync):
             execution.exit_code = infer_foreground_exit_code(execution)
             return execution
         except Exception as e:
-            logger.debug(f"Failed to run code (length: {len(code)})", exc_info=e)
+            http_status = (
+                f", HTTP {e.status_code}"
+                if isinstance(e, SandboxApiException) and e.status_code is not None
+                else ""
+            )
+            logger.debug(
+                "Failed to run code (length: %d%s)", len(code), http_status, exc_info=e
+            )
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def interrupt(self, execution_id: str) -> None:

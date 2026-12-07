@@ -48,7 +48,13 @@ async def test_propagated_failures_are_logged_once_at_debug(
 
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            404, json={"code": "NOT_FOUND", "message": "No such resource"}
+            404,
+            headers={"X-Request-ID": "req-code-404"},
+            json={
+                "code": "NOT_FOUND",
+                "message": "No such resource",
+                "extra": "synthetic-body-only-marker",
+            },
         )
 
     with caplog.at_level(logging.DEBUG, logger="code_interpreter"):
@@ -76,3 +82,9 @@ async def test_propagated_failures_are_logged_once_at_debug(
     ]
     assert [record.levelno for record in records] == [logging.DEBUG]
     assert records[0].exc_info is not None
+    if method == "run":
+        assert "HTTP 404" in records[0].getMessage()
+        assert "[NOT_FOUND] No such resource" in caplog.text
+        assert "request_id=req-code-404" in caplog.text
+        assert "synthetic-body-only-marker" not in caplog.text
+        assert b"synthetic-body-only-marker" in exc_info.value.response_body
