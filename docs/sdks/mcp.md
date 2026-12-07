@@ -136,6 +136,8 @@ The MCP server exposes the tool set below, not the complete Python SDK. It does 
 - `file_read`: read a text file
 - `file_write`: write a text file
 - `file_delete`: delete files
+- `file_list_directory`: list directory entries with metadata (optional bounded `depth` and `max_entries` with truncation metadata)
+- `file_get_info`: fetch metadata for one or more file/directory paths
 - `file_search`: search for files by glob
 - `file_create_directories`: create directories
 - `file_delete_directories`: delete directories
