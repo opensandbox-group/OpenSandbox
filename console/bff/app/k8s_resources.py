@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from typing import Any
 
+from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config.config_exception import ConfigException
 
@@ -25,6 +27,7 @@ from app.k8s_client import load_core_v1
 from app.tenants import load_tenants
 
 SANDBOX_ID_LABEL = "opensandbox.io/id"
+BATCHSANDBOX_NAME_LABEL = "batch-sandbox.sandbox.opensandbox.io/name"
 
 
 def primary_pod_name_for_sandbox(sandbox_id: str) -> str:
@@ -68,7 +71,7 @@ def _pod_row(pod: Any, tenant: str, namespace: str) -> dict[str, Any]:
         "tenant": tenant,
         "namespace": namespace,
         "name": pod.metadata.name,
-        "sandboxId": labels.get(SANDBOX_ID_LABEL),
+        "sandboxId": labels.get(SANDBOX_ID_LABEL) or labels.get(BATCHSANDBOX_NAME_LABEL),
         "phase": phase,
         "nodeName": pod.spec.node_name,
         "podIP": status.pod_ip if status else None,
@@ -76,6 +79,19 @@ def _pod_row(pod: Any, tenant: str, namespace: str) -> dict[str, Any]:
         "ready": ready,
         "labels": {k: v for k, v in labels.items() if k.startswith("opensandbox.io/") or k.startswith("app.kubernetes.io/")},
     }
+
+
+def _list_sandbox_pods(v1: Any, namespace: str, sandbox_id: str, *, limit: int | None = None) -> list[client.V1Pod]:
+    by_name: dict[str, client.V1Pod] = {}
+    for label in (SANDBOX_ID_LABEL, BATCHSANDBOX_NAME_LABEL):
+        pods = v1.list_namespaced_pod(namespace=namespace, label_selector=f"{label}={sandbox_id}", limit=limit)
+        for pod in pods.items:
+            if not pod.metadata.name or (pod.metadata.labels or {}).get(label) != sandbox_id:
+                continue
+            by_name[pod.metadata.name] = pod
+            if limit is not None and len(by_name) >= limit:
+                return list(by_name.values())
+    return list(by_name.values())
 
 
 def _list_workloads_sync(
@@ -91,29 +107,23 @@ def _list_workloads_sync(
     for tenant_name, namespace in _target_namespaces(settings, tenant_filter):
         if namespace_filter and namespace != namespace_filter:
             continue
-        label_selector = None
         if sandbox_id:
-            label_selector = f"{SANDBOX_ID_LABEL}={sandbox_id}"
-        pods = v1.list_namespaced_pod(namespace=namespace, label_selector=label_selector, limit=limit)
-        matched = 0
-        for pod in pods.items:
-            if sandbox_id and (pod.metadata.labels or {}).get(SANDBOX_ID_LABEL) != sandbox_id:
-                continue
-            rows.append(_pod_row(pod, tenant_name, namespace))
-            matched += 1
-            if len(rows) >= limit:
-                return rows
-        # Pod 名多为 `<sandboxId>-0`，且未必带 opensandbox.io/id 标签
-        if sandbox_id and matched == 0:
+            pods = _list_sandbox_pods(v1, namespace, sandbox_id, limit=limit - len(rows))
+        else:
+            pods = v1.list_namespaced_pod(namespace=namespace, limit=limit).items
+        # Older Pods may only be identifiable by their original sandbox-based name.
+        if sandbox_id and not pods:
             for pod_name in pod_name_candidates_for_sandbox(sandbox_id):
                 try:
                     pod = v1.read_namespaced_pod(name=pod_name, namespace=namespace)
                 except Exception:
                     continue
-                rows.append(_pod_row(pod, tenant_name, namespace))
-                if len(rows) >= limit:
-                    return rows
+                pods.append(pod)
                 break
+        for pod in pods:
+            rows.append(_pod_row(pod, tenant_name, namespace))
+            if len(rows) >= limit:
+                return rows
     return rows
 
 
@@ -166,20 +176,39 @@ def _list_namespace_events(v1: Any, namespace: str, *, page_size: int, max_pages
     return collected
 
 
+def _paused_dedicated_pod_name(v1: Any, namespace: str, sandbox_id: str) -> str | None:
+    try:
+        snapshot = client.CustomObjectsApi(v1.api_client).get_namespaced_custom_object(
+            "sandbox.opensandbox.io", "v1alpha1", namespace, "sandboxsnapshots", f"{sandbox_id}-pause",
+        )
+    except ApiException as exc:
+        if exc.status in (403, 404):
+            return None  # Snapshot access is optional on older installations.
+        raise
+    source = snapshot.get("status", {}).get("sourcePodName")
+    if not source or snapshot.get("spec", {}).get("sandboxName") != sandbox_id:
+        return None
+    for ref in snapshot["metadata"].get("ownerReferences", []):
+        if ref.get("controller") and ref["kind"] == "BatchSandbox" and ref["name"] == sandbox_id:
+            # Pool Pods can be reassigned. Only a dedicated replica's name carries
+            # its BatchSandbox UID hash, and pause is supported for replica zero.
+            suffix = hashlib.sha256(ref["uid"].encode()).hexdigest()[:16]
+            if source.endswith(f"-{suffix}-0"):
+                return source
+    return None
+
+
 def _pod_names_for_sandbox(v1: Any, namespace: str, sandbox_id: str) -> set[str]:
     names = set(pod_name_candidates_for_sandbox(sandbox_id))
     try:
-        pods = v1.list_namespaced_pod(
-            namespace=namespace,
-            label_selector=f"{SANDBOX_ID_LABEL}={sandbox_id}",
-        )
-        for pod in pods.items:
-            if pod.metadata.name:
-                names.add(pod.metadata.name)
+        pods = _list_sandbox_pods(v1, namespace, sandbox_id)
+        names.update(pod.metadata.name for pod in pods)
     except ApiException:
         raise
     except Exception:
-        pass
+        return names
+    if not pods and (paused_name := _paused_dedicated_pod_name(v1, namespace, sandbox_id)):
+        names.add(paused_name)
     return names
 
 

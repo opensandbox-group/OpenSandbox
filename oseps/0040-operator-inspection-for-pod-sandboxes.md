@@ -3,7 +3,7 @@ title: Operator-Owned TLS Inspection for Pod Sandboxes
 authors:
   - "@yangjj-iso"
 creation-date: 2026-12-01
-last-updated: 2026-12-01
+last-updated: 2026-12-07
 status: draft
 ---
 
@@ -46,6 +46,8 @@ Apply network policy and validate the fenced sandbox identity and original desti
 A force-selected connection stays decrypted across Vault mutations, including removal of the final binding. New requests use the current snapshot and credentials apply only after the scheme, authority, method and path checks. Force-selected traffic can be inspected with an authoritative empty Vault snapshot. Apply per-sandbox admission and connection budgets to all decrypted traffic. Reserve capacity or cap forced admissions independently if testing shows forced traffic can exhaust credential-bound admission capacity.
 
 Required addons need a capability contract for each enabled protocol and content type. Installation, configuration acknowledgement and request disposition must be observable. Addons must receive the data required by their inspection policy before forwarding anything that policy could deny. Deny streamed or over-limit requests when the policy needs the full body. A required addon error, timeout or restart denies affected traffic. Apply existing redaction rules and emit bounded decision reasons without recording selectors, credentials or payloads.
+
+For each admitted request or stream, require a disposition from the required inspection chain for the same configuration generation before forwarding the request to the origin. An acknowledgement that the addon loaded is sufficient for startup validation only. Test an addon that remains loaded but stops reporting dispositions.
 
 HTTP/1.1 must admit each request on keep-alive connections against the current generation. HTTP/2 must admit each stream independently, validate `:authority` against the TLS connection's identity and isolate failures and credential state across concurrent streams. After a revision cutover, admitted requests and streams may drain within the OSEP-0023 limit. Reject new admissions against retired epochs, send GOAWAY with the highest already admitted stream ID where required, and close overdue connections. An inspection-only connection remains subject to the forced list when its binding is removed. Changing the operator configuration requires a fenced restart that closes old connections before new traffic is admitted.
 

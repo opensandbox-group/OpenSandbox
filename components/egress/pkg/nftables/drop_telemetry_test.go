@@ -62,7 +62,7 @@ func TestDropTelemetryEveryDrop(t *testing.T) {
 	for _, script := range dropFixture(t) {
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		got, err := droptelemetry.Instrument(script, cfg, dropReason)
+		got, err := droptelemetry.Instrument(script, tableName, cfg, dropReason)
 		require.NoError(t, err)
 		for _, line := range strings.Split(script, "\n") {
 			if !strings.HasPrefix(line, "add rule ") || !strings.HasSuffix(line, " drop") {
@@ -114,7 +114,7 @@ func TestDropTelemetryAlternateDropForms(t *testing.T) {
 		require.Equal(t, reason, dropReason(line))
 		cfg := droptelemetry.DefaultConfig()
 		cfg.Mode = droptelemetry.Sample
-		out, err := droptelemetry.Instrument(line+"\n", cfg, dropReason)
+		out, err := droptelemetry.Instrument(line+"\n", tableName, cfg, dropReason)
 		require.NoError(t, err)
 		require.Contains(t, out, "counter name")
 		if reason == droptelemetry.EstablishedRevoke {
@@ -167,6 +167,55 @@ func TestDropTelemetryReadsBeforeSidecarLeasePlanning(t *testing.T) {
 			require.FileExists(t, marker, "the counter read must execute")
 			require.NotContains(t, submitted, short.String(), "a lease expiring during the read must not be restored")
 			require.Regexp(t, `192\.0\.2\.11 timeout +59s`, submitted, "the surviving lease uses the post-read clock")
+		})
+	}
+}
+
+func TestDropTelemetryReplansExpiredHistoryBeforeSubmission(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing_table=%v", missing), func(t *testing.T) {
+			counterReadMarker(t)
+			ctx, now := t.Context(), time.Unix(1000, 0)
+			rt := droptelemetry.New(droptelemetry.Config{Mode: droptelemetry.Counter}, tableName)
+			m, w := staticHistoryManager(&now, Options{DropTelemetry: rt})
+			p := mustPolicy(t, `{"egress":[{"action":"allow","target":"leases.example"}]}`)
+			require.NoError(t, m.ApplyStatic(ctx, p))
+			history := staticHistory(1, wholeDNSEstablishedKeep{ports: allTCP, other: true})
+			m.setLastDropsLocked(history, now)
+			short, long := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")
+			require.NoError(t, m.AddResolvedDomain(ctx, "leases.example", []ResolvedIP{{Addr: short, TTL: time.Minute}, {Addr: long, TTL: 2 * time.Minute}}))
+			now = now.Add(119 * time.Second)
+			wantWrites := w.writes + 1
+			if missing {
+				wantWrites++
+			}
+			m.run = func(ctx context.Context, script string) ([]byte, error) {
+				if w.writes < wantWrites-1 {
+					w.writes++
+					return nil, &ApplyError{Effect: ApplyUnchanged, Err: fmt.Errorf("No such file or directory: delete table inet %s", tableName)}
+				}
+				require.NotContains(t, script, short.String(), "stale grant or history reached the runner")
+				return w.run(ctx, script)
+			}
+			expiry := now.Add(2 * time.Second)
+			classify := func(line string) droptelemetry.Reason {
+				if w.writes == wantWrites-1 {
+					now = expiry
+				}
+				return dropReason(line)
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			_, err := m.applyStaticDropEstablishedLocked(ctx, p, func(time.Time) (EstablishedDrops, time.Time) {
+				return history, m.lastDropsAt.Add(establishedCarryTTL())
+			}, nil, m.lastDropsAt, classify)
+			require.NoError(t, err)
+			require.Equal(t, wantWrites, w.writes)
+			require.Contains(t, w.last, "counter name")
+			require.Contains(t, w.last, staticHistoryAddress(0).String()+" : jump ")
+			require.Contains(t, w.last, long.String()+" : jump ")
+			require.Regexp(t, `192\.0\.2\.11 timeout +59s`, w.last)
+			require.True(t, m.lastDrops.MatchesFlow(short, 8443))
 		})
 	}
 }
@@ -232,4 +281,28 @@ func TestDynamicLeaseDoesNotWaitForCounterRead(t *testing.T) {
 	require.LessOrEqual(t, time.Duration(seconds)*time.Second, base.Add(ClampTTL(2*time.Minute)).Sub(got.at), "queued timeout must not outlive the planned deadline")
 	<-readDone
 	require.FileExists(t, advanced)
+}
+
+func TestDropTelemetryExactPortTokens(t *testing.T) {
+	for _, port := range []string{"4433", "8530"} {
+		for _, match := range []string{"tcp dport", "ct status dnat meta l4proto tcp ct original proto-dst"} {
+			line := "add rule inet " + tableName + " " + chainName + " " + match + " " + port + " drop"
+			require.Empty(t, dropReason(line), line)
+		}
+		line := "add rule inet " + tableName + " " + chainName + " tcp dport { " + port + " } drop"
+		require.Equal(t, droptelemetry.PortDeny, dropReason(line), line)
+		line = "add rule inet " + tableName + " " + chainName + " ip daddr @deny_v4 tcp dport " + port + " drop"
+		require.Equal(t, droptelemetry.DenySet, dropReason(line), line)
+	}
+	for _, tc := range []struct {
+		port string
+		want droptelemetry.Reason
+	}{{"443", droptelemetry.DoH}, {"853", droptelemetry.DoT}} {
+		for _, match := range []string{"tcp dport", "ct status dnat meta l4proto tcp ct original proto-dst"} {
+			line := "add rule inet " + tableName + " " + chainName + " " + match + "\t" + tc.port + " drop"
+			require.Equal(t, tc.want, dropReason(line), line)
+		}
+		line := "add rule inet " + tableName + " " + chainName + " ct status dnat tcp dport " + tc.port + " ct original proto-dst { 1-21 } drop"
+		require.Equal(t, droptelemetry.PortDeny, dropReason(line), line)
+	}
 }

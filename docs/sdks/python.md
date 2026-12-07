@@ -692,10 +692,10 @@ The `Sandbox.create()` allows configuring the sandbox environment.
 
 | Parameter       | Description                              | Default                         |
 | --------------- | ---------------------------------------- | ------------------------------- |
-| `image`    | Docker image specification               | One of image or snapshot ID |
+| `image`    | Docker image specification               | Optional for snapshot restore or pool-only allocation |
 | `timeout`       | Automatic termination timeout            | 10 minutes                      |
-| `entrypoint`    | Container entrypoint command             | `["tail", "-f", "/dev/null"]`   |
-| `resource`      | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
+| `entrypoint`    | Container entrypoint command             | `["tail", "-f", "/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`      | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}`, provider-defined for pool-only allocation |
 | `env`           | Environment variables                    | Empty                           |
 | `metadata`      | Custom metadata tags                     | Empty                           |
 | `network_policy` | Optional outbound network policy (egress) | -                             |
@@ -708,6 +708,14 @@ The `Sandbox.create()` allows configuring the sandbox environment.
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secure_access` | Require endpoint access credentials | `False` |
 | `skip_health_check` | Skip health checks; endpoint publication is still awaited | `False` |
+
+With a provider that supports pool-only allocation, pass the pool name to `Sandbox.create()` or `SandboxSync.create()`.
+
+```python
+sandbox = await Sandbox.create(extensions={"poolRef": "python-pool"})
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.

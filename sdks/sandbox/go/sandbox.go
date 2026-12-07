@@ -58,7 +58,7 @@ type SandboxCreateOptions struct {
 	// SnapshotID restores the sandbox from a previously created snapshot.
 	SnapshotID string
 
-	// Entrypoint is the command to run. Defaults to DefaultEntrypoint.
+	// Entrypoint is the command to run. Image creation defaults to DefaultEntrypoint.
 	Entrypoint []string
 
 	// Resource limits (e.g. {"cpu": "500m", "memory": "256Mi"}).
@@ -172,7 +172,7 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 	}
 
 	entrypoint := opts.Entrypoint
-	if len(entrypoint) == 0 {
+	if opts.Image != "" && len(entrypoint) == 0 {
 		entrypoint = DefaultEntrypoint
 	}
 	limits := opts.ResourceLimits

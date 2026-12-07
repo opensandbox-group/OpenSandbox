@@ -476,7 +476,7 @@ func (p *OverlayBDProvisioner) templateStatus(ctx context.Context, rc *resolvedC
 	if tplClient := rc.templateCatalogClient(systemNS); tplClient != nil {
 		resp, err := tplClient.ListTemplates(ctx, opensandbox.ListTemplatesOptions{PageSize: 200})
 		if err == nil {
-			if tpl := pickMatchingCatalogTemplate(resp.Items, prof.Stack.Template.BaseImage); tpl != nil {
+			if tpl := pickMatchingCatalogTemplate(resp.Items, prof.Stack.Template.BaseImage, desiredTemplateDiskGiB(prof)); tpl != nil {
 				return &TemplateStatus{
 					Source:      "server",
 					ID:          tpl.TemplateID,

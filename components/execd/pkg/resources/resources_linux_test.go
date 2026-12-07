@@ -17,10 +17,14 @@
 package resources
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // overridePaths points the discovery inputs at a fake cgroup tree and
@@ -86,23 +90,8 @@ func TestNewCgroupBackendV2(t *testing.T) {
 		t.Fatalf("memoryStats = %+v, want used=%d total=209715200", stats, want)
 	}
 
-	// Advance the cumulative CPU time by 0.05 core-seconds in the middle of
-	// the 100ms sampling window: half a core on a 1-core quota = ~50%.
-	statPath := filepath.Join(sandbox, "cpu.stat")
-	bumped := make(chan struct{})
-	go func() {
-		defer close(bumped)
-		time.Sleep(25 * time.Millisecond)
-		_ = os.WriteFile(statPath, []byte("usage_usec 1050000\nuser_usec 10\nsystem_usec 10\n"), 0o644)
-	}()
-	percent, err := backend.cpuPercent(100 * time.Millisecond)
-	<-bumped
-	if err != nil {
-		t.Fatalf("cpuPercent: %v", err)
-	}
-	if percent < 25 || percent > 150 {
-		t.Fatalf("cpuPercent = %v, want ~50 (tolerance for scheduling jitter)", percent)
-	}
+	// 0.05 core-seconds in 100ms on a one-core quota uses about 50%.
+	assertCPUWindow(t, backend, filepath.Join(sandbox, "cpu.stat"), "usage_usec 1050000\n", 50)
 }
 
 func TestNewCgroupBackendV2UnlimitedFallsBackToHost(t *testing.T) {
@@ -160,6 +149,8 @@ func TestNewCgroupBackendV1(t *testing.T) {
 	if uSec != 50000 { // 50000000 ns -> 50000 µs
 		t.Fatalf("cpuUSec = %d, want 50000", uSec)
 	}
+	// The same delta uses about 25% of this two-core quota.
+	assertCPUWindow(t, backend, cg.usagePath, "100000000\n", 25)
 }
 
 func TestNewCgroupBackendV1MountRootedAtContainerCgroup(t *testing.T) {
@@ -304,15 +295,12 @@ func TestV1MemoryOnlyBackendDegradesCPUToHost(t *testing.T) {
 	if want := int64(104857600 - 1048576); stats.UsedBytes != want {
 		t.Fatalf("memoryStats.UsedBytes = %d, want working set %d", stats.UsedBytes, want)
 	}
-	percent, err := backend.cpuPercent(0)
+	percent, err := backend.cpuPercent(t.Context(), 10*time.Millisecond)
 	if err != nil {
-		t.Fatalf("cpuPercent(0) should degrade to the host view, got error: %v", err)
+		t.Fatalf("cpuPercent should degrade to the host view, got error: %v", err)
 	}
 	if percent < 0 {
-		t.Fatalf("cpuPercent(0) = %v, want >= 0", percent)
-	}
-	if _, err := backend.cpuPercent(10 * time.Millisecond); err != nil {
-		t.Fatalf("cpuPercent(interval) should degrade to the host view, got error: %v", err)
+		t.Fatalf("cpuPercent = %v, want >= 0", percent)
 	}
 }
 
@@ -331,27 +319,23 @@ func TestCgroupTeardownDegradesToHost(t *testing.T) {
 		t.Fatalf("newCgroupBackend: %v", err)
 	}
 
-	// Sandbox teardown removes the cgroup mid-run; the metrics endpoints
-	// must keep answering with the host view instead of erroring forever.
-	if err := os.RemoveAll(root); err != nil {
-		t.Fatalf("remove cgroup tree: %v", err)
-	}
-	percent, err := backend.cpuPercent(0)
-	if err != nil {
-		t.Fatalf("cpuPercent(0) after teardown = %v, want host fallback", err)
-	}
-	if percent < 0 {
-		t.Fatalf("cpuPercent(0) = %v, want >= 0", percent)
-	}
-	if _, err := backend.cpuPercent(10 * time.Millisecond); err != nil {
-		t.Fatalf("cpuPercent(interval) after teardown = %v, want host fallback", err)
-	}
+	const interval = 100 * time.Millisecond
+	start := time.Now()
+	waiting, results := startCPUWindow(t.Context(), backend, interval)
+	awaitSampleEvent(t, waiting)
+	require.NoError(t, os.Remove(filepath.Join(sandbox, "cpu.stat")))
+	result := awaitSampleEvent(t, results)
+	require.NoError(t, result.err)
+	require.GreaterOrEqual(t, result.percent, 0.0)
+	require.LessOrEqual(t, result.percent, 100.0)
+	require.GreaterOrEqual(t, time.Since(start), 2*interval, "fallback needs its own full CPU window")
+	require.NoError(t, os.Remove(filepath.Join(sandbox, "memory.current")))
 	if _, err := backend.memoryStats(); err != nil {
 		t.Fatalf("memoryStats after teardown = %v, want host fallback", err)
 	}
 }
 
-func TestCPUUSecSinceLastInterval(t *testing.T) {
+func TestCgroupCPUWindowCanBeCancelled(t *testing.T) {
 	root := t.TempDir()
 	sandbox := filepath.Join(root, "sandbox")
 	writeFile(t, filepath.Join(root, "cgroup.controllers"), "")
@@ -365,23 +349,46 @@ func TestCPUUSecSinceLastInterval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCgroupBackend: %v", err)
 	}
-	// First since-last-call reports 0, then the delta against the previous
-	// call: 0.1 core-seconds in a 100ms window = 1 saturated core on a
-	// 1-core quota.
-	first, err := backend.cpuPercent(0)
-	if err != nil {
-		t.Fatalf("cpuPercent(0): %v", err)
-	}
-	if first != 0 {
-		t.Fatalf("first cpuPercent(0) = %v, want 0", first)
-	}
-	writeFile(t, filepath.Join(sandbox, "cpu.stat"), "usage_usec 1100000\n")
-	time.Sleep(100 * time.Millisecond)
-	second, err := backend.cpuPercent(0)
-	if err != nil {
-		t.Fatalf("cpuPercent(0): %v", err)
-	}
-	if second < 50 || second > 200 {
-		t.Fatalf("cpuPercent(0) = %v, want ~100 (tolerance for scheduling jitter)", second)
-	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiting, results := startCPUWindow(ctx, backend, time.Minute)
+	awaitSampleEvent(t, waiting)
+	cancel()
+	require.ErrorIs(t, awaitSampleEvent(t, results).err, context.Canceled)
+}
+
+func assertCPUWindow(t *testing.T, source backend, path, endUsage string, want float64) {
+	t.Helper()
+	waiting, results := startCPUWindow(t.Context(), source, 100*time.Millisecond)
+	awaitSampleEvent(t, waiting)
+	writeFile(t, path, endUsage)
+	result := awaitSampleEvent(t, results)
+	require.NoError(t, result.err)
+	require.InDelta(t, want, result.percent, want/2)
+}
+
+type cpuWindowResult struct {
+	percent float64
+	err     error
+}
+
+type cpuWindowContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *cpuWindowContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func startCPUWindow(ctx context.Context, source backend, interval time.Duration) (<-chan struct{}, <-chan cpuWindowResult) {
+	window := &cpuWindowContext{Context: ctx, waiting: make(chan struct{})}
+	results := make(chan cpuWindowResult, 1)
+	go func() {
+		percent, err := source.cpuPercent(window, interval)
+		results <- cpuWindowResult{percent, err}
+	}()
+	return window.waiting, results
 }

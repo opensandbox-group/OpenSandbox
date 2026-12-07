@@ -6,7 +6,9 @@ Standalone benchmark harness (`opensandbox-bench`), reference profiles, and arch
 
 | Report | Scope | Highlights |
 |--------|-------|------------|
-| [`release-1.3.0-rc.4` ACK OverlayBD Baseline](./reports/release-1.3.0-rc.4-8d26739/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal ACK nodes (`report.json`, `plot.html`, `compare-rc3.html`) | `65.3 ms` P50 serial / `70.9 ms` P50 (`c=16`) create (`t_api_ack`), `800` live MicroVMs per Fastlet, `~10.2 MiB` Firecracker PSS (`~17.5 MiB` host `ΔMemAvail`) per 2 GiB sandbox |
+| [`release-1.3.0` — Firecracker + OverlayBD on Bare-Metal Kubernetes](./reports/release-1.3.0-d3791ea/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal Kubernetes nodes · [Interactive charts](https://open-sandbox.ai/benchmarks/release-1.3.0-d3791ea/) | `100%` burst create across `c=4..512` (`1,536/1,536`, `65.8 ms` P50 at `c=4`, `131.2 RPS` peak at `c=128`), `100%` sustained churn (`9.98 RPS`, `63.4 ms` P50), **1,994** live soak sandboxes (`2.69x`, `0` OOM, `10.57 MiB` FC PSS), `778` live MicroVMs per Fastlet |
+| [`release-1.3.0-rc.4` — Firecracker + OverlayBD on Bare-Metal Kubernetes](./reports/release-1.3.0-rc.4-8d26739/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal Kubernetes nodes · [Interactive charts](https://open-sandbox.ai/benchmarks/release-1.3.0-rc.4-8d26739/) | `65.3 ms` P50 serial / `70.9 ms` P50 (`c=16`) Create API latency, `800` live MicroVMs per Fastlet, `~10.2 MiB` Firecracker PSS (`~17.5 MiB` host memory delta) per 2 GiB sandbox |
+| [`release-1.3.0-rc.3` — Firecracker + OverlayBD on Bare-Metal Kubernetes](./reports/release-1.3.0-rc.3-ad653af/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal Kubernetes nodes · [Interactive charts](https://open-sandbox.ai/benchmarks/release-1.3.0-rc.3-ad653af/) | Three pool configurations covering 120 or 240 slots per Fastlet |
 | [Firecracker Free-Page Reporting (FPR)](./FPR-report.md) | Native vs. OCI/OverlayBD memory reclamation (`virtio-balloon`), admission recovery, snapshots, and OOM boundaries | `93.7%–93.9%` idle PSS reduction after 3 GiB anonymous bursts; `43.5%–45.0%` after Maven heap bursts |
 | [Egress Credential-Bound Interception](./egress-credential-bound-interception-report.md) | Fast Sandbox `credential-bound` vs. `all` TLS interception mode | `54%–57%` lower egress CPU and `~75%` lower per-connection memory at 5% bound traffic |
 
@@ -25,12 +27,13 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
 | `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
 | `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash) |
-| `rootfs-only-restore` | RootfsOnly snapshot create/fork across source stall, warm/cold cache, fan-out, cross-node, and resource overrides |
+| `rootfs-only-restore` | RootfsOnly snapshot create/fork across multi-GiB dirty uppers (`16 / 256 / 1024 / 4096 MiB` on a `20 GiB` sparse rootfs template), continuous external `execd` `/ping` + `/command` health/downtime probing (`source_health`), warm/cold cache, fan-out, cross-node, and resource overrides |
 | `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
 | `high-density-soak` | Multi-node active sandbox capacity, memory oversubscription ratios, Firecracker PSS/RSS, and OOM behavior |
 | `density-ramp` | Single-Fastlet live MicroVM ramp up to bridge/slot limits, tracking `/ping` P99 and host memory deltas |
 | `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
 | `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
+| `rollout-disruption` | **Opt-in** (excluded from `--suite all`; run via `--suite rollout-disruption`): upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
 
 ## Quick Start (`opensandbox-bench`)
 
@@ -92,7 +95,7 @@ Key operational behavior:
 
 - **Runner lifecycle**: Creates `opensandbox-bench-runner-<id>` (avoiding `fast-sandbox.io/firecracker-node=true` nodes) and deletes it automatically on exit unless `--keep-runner` is set; pass `--worker-binary` to skip local cross-compilation. `--runner-pod <name>` reuses (or creates) a named Runner Pod across runs and keeps it on exit unless `--keep-runner=false` is passed explicitly.
 - **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:80` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
-- **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources.
+- **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources (and `rollout-disruption` / `worker rollout` additionally require `daemonsets` `patch`, `sandboxpools` `create`/`update`/`patch`/`delete`, and `pods` `delete`).
 
 ## CLI Contract for Automation
 
@@ -111,7 +114,7 @@ Every command is designed to be composed by an agent or script: each one does a 
 
 ### Environment primitives
 
-`env up` runs a fixed pipeline of idempotent steps, in this order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes`, `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. `prepare-nodes` is opt-in (`--prepare-nodes`); `redis` and `otel` follow the profile.
+`env up` runs a fixed pipeline of idempotent steps, in this order: `namespaces`, `runner-rbac`, `logging-config`, `secure-access-secret`, `prepare-nodes`, `registry`, `registry-config`, `redis`, `otel`, `kernel`, `helm`, `controller-cidr`, `otel-wiring`, `wait-ready`, `pull-secrets`, `overlaybd-creds`, `template`, `pool`. `prepare-nodes` is opt-in (`--prepare-nodes`); `redis` and `otel` follow the profile (`environment.tracing.inCluster: true` by default in the reference profile, deploying the in-cluster OTel Collector + Jaeger gateway in `opensandbox-bench-obs` with `checksum/config` rollout tracking). `otel-wiring` always runs to reconcile OTLP tracing/metrics on `fast-sandbox-controller` and `firecracker-runtime` — upserting `OTEL_*` env vars when tracing is enabled (alongside `opensandbox-server`, `opensandbox-ingress-gateway`, `fastlet`/`fastlet-proxy`, and `egress`), and stripping managed `OTEL_*` keys when tracing is disabled so OTel-OFF baselines leave zero residual exporters. External collectors can configure `environment.tracing.endpoint` (automatically mapped to `:4317` gRPC / `:4318` HTTP) or set `endpointGrpc` and `endpointHttp` explicitly.
 
 ```bash
 # What would run for this profile, and the exact Helm values? (no cluster access)
@@ -146,7 +149,28 @@ A step that fails stops the pipeline; the `--json` result lists every later step
 
 `env audit` has two modes. After `env down` it is the post-teardown audit: any ublk device, Firecracker PID, or OOM kill is a leak. While the stack is still running that would miscount the warm ublk pool and pre-run OOM kills, so it then behaves like `worker leak-audit check`: with `--baseline <file>` (counters captured by `worker leak-audit baseline` before the runs) it reports true deltas; without one it captures the counters immediately before measuring, so the OOM-kill, ublk-device, and clean-slot gates compare the cluster with itself and are reported as `checks.*: "not_evaluated"` with `incomplete: true` and a warning, while residual CRs, deleting slots, Firecracker PIDs, and StateRoot headroom are still judged. When the fastlet image exports no per-state admission slot series, the slot-leak gate cannot be evaluated: the audit then reports `checks.admission_slots: "unknown"` and `incomplete: true` with a warning instead of passing silently.
 
-Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
+Inside the Runner Pod, `opensandbox-bench worker` exposes the remaining steps on their own (all JSON on stdout): `preflight` (RBAC/CRD/exec probe), `template list|ensure`, `cache evict [--node] [--no-rewarm]` (wipes OverlayBD caches and restarts `firecracker-runtime` pods on the target nodes), `node isolate|restore --node` (the `bench.opensandbox.io/isolated` taint used by cross-node suites), `rollout pool|daemonset|colocation` (atomic upgrade/co-location disruption triggers with pending surge-pod storm abort, template rollback, and structured stall diagnostics; exits `2` on stall/timeout/storm), `registry-gc`, and `leak-audit baseline|check`. `env down` also removes any leftover isolation taint, and `env status` reports nodes that still carry one.
+
+### Trace collection & inspection (`opensandbox-bench trace`)
+
+When the OTel gateway is deployed (`environment.tracing.inCluster: true`), `opensandbox-bench trace` supports both offline waterfall inspection and live trace pulling/probing over the Kubernetes API Service Proxy (no manual `port-forward` required):
+
+```bash
+# Pull recent traces from in-cluster Jaeger to a local bundle directory (<out>/traces/<trace_id>.json)
+opensandbox-bench trace pull --kubeconfig ~/.kube/config --output ./traces-dump --lookback 1h --limit 50 --json
+
+# Pull specific trace IDs or filter by service/operation (pass --raw to also save jaeger-raw.json)
+opensandbox-bench trace pull --kubeconfig ~/.kube/config --service opensandbox-server --output ./traces-dump --raw
+
+# Run a lightweight E2E lifecycle trace probe (Create, Ingress /ping, Egress policy, RootfsOnly Snapshot, Delete; add --full for Full Snapshot + Pause/Resume/Wake) and optionally pull the recorded traces locally
+opensandbox-bench trace probe --kubeconfig ~/.kube/config --profile my-profile.yaml --output ./probe-traces --json
+
+# Inspect waterfalls offline from any run bundle or pulled trace directory
+opensandbox-bench trace ./traces-dump --top-slow 5
+opensandbox-bench trace ./traces-dump --trace-id <trace_id> --json
+```
+
+`trace pull` writes normalized `<output>/traces/<trace_id>.json` files (compatible with `opensandbox-bench trace <dir>`) and emits `{output, namespace, jaeger_service, services_queried, traces_pulled, total_spans, files}` with `--json`. `trace probe` exits `2` (`passed: false`) if any probed lifecycle operation fails or, when `--output` is set, if pulling from Jaeger fails or any probed trace ID is missing, and emits `{template_id, passed, operations, pulled_traces}` with `--json`. Capturing end-to-end traces requires tracing-capable component images (for example candidate images built via `opensandbox-bench build --write-values` and passed to `env up --values`); older pinned baseline images (`release-1.3.0-rc.3`) safely ignore the `[otel]` config section and `OTEL_*` variables.
 
 ## Reference ACK Environment
 
