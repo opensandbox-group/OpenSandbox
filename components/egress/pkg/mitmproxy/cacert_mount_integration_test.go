@@ -46,7 +46,7 @@ func TestPrivateCACertDirectoryBindMountRejected(t *testing.T) {
 	require.NoError(t, unix.Mount(shared, alias, "", unix.MS_BIND, ""))
 	t.Cleanup(func() { require.NoError(t, unix.Unmount(alias, unix.MNT_DETACH)) })
 	installed := false
-	err = exportRootCA(alias, "", shared, func([]byte) error { installed = true; return nil })
+	err = exportRootCA(alias, "", shared, cert, func([]byte) error { installed = true; return nil })
 	require.ErrorContains(t, err, "shared CA source")
 	require.False(t, installed, "a second mount of the export directory must not supply upstream trust")
 }

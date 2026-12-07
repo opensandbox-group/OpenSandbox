@@ -180,7 +180,7 @@ func TestSeedPinnedCARejectsMissingOrUnloadableSeed(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "failed seed must not create the confdir")
 }
 
-func TestSeedPinnedCARejectsNonCAOrExpired(t *testing.T) {
+func TestSeedPinnedCARejectsInvalidTrustAnchor(t *testing.T) {
 	confDir := filepath.Join(t.TempDir(), ".mitmproxy")
 
 	seed := func(ca testCA) error {
@@ -195,6 +195,11 @@ func TestSeedPinnedCARejectsNonCAOrExpired(t *testing.T) {
 	})
 	err := seed(leaf)
 	require.ErrorContains(t, err, "is not a CA")
+
+	noUsage := generateTestCAWith(t, "no-usage", func(c *x509.Certificate) {
+		c.KeyUsage = 0
+	})
+	require.ErrorContains(t, seed(noUsage), "keyCertSign")
 
 	future := generateTestCAWith(t, "future", func(c *x509.Certificate) {
 		c.NotBefore = time.Now().Add(time.Hour)

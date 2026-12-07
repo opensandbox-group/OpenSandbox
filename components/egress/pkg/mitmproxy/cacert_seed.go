@@ -19,11 +19,14 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,8 +69,8 @@ func seedPinnedCA(certPEM, keyPEM []byte, confDir string, uid, gid int) (string,
 	if err != nil {
 		return "", fmt.Errorf("pinned CA certificate: %w", err)
 	}
-	if err := validateCACertificate(cert); err != nil {
-		return "", err
+	if err := validateCACertificateAt(cert, time.Now(), true); err != nil {
+		return "", fmt.Errorf("pinned CA: %w", err)
 	}
 	fp := certFingerprint(cert)
 	bundle := combineCAPEM(certPEM, keyPEM)
@@ -145,21 +148,23 @@ func parseCertificatePEM(certPEM []byte) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
-// Keypair and fingerprint consistency alone do not establish a valid interception trust anchor.
-func validateCACertificate(cert *x509.Certificate) error {
+// Fast Sandbox requires an explicit signing usage on its pinned CA. For
+// Classic, only a present Key Usage extension constrains certificate signing.
+func validateCACertificateAt(cert *x509.Certificate, now time.Time, requireKeyUsage bool) error {
 	name := cert.Subject.CommonName
 	if !cert.IsCA {
-		return fmt.Errorf("pinned CA certificate %q is not a CA (basicConstraints IsCA=false)", name)
+		return fmt.Errorf("CA certificate %q is not a CA (basicConstraints IsCA=false)", name)
 	}
-	if cert.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return fmt.Errorf("pinned CA certificate %q lacks the keyCertSign key usage", name)
+	if cert.KeyUsage&x509.KeyUsageCertSign == 0 && (requireKeyUsage || slices.ContainsFunc(cert.Extensions, func(ext pkix.Extension) bool {
+		return ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 15}) // Key Usage
+	})) {
+		return fmt.Errorf("CA certificate %q lacks the keyCertSign key usage", name)
 	}
-	now := time.Now()
 	if now.Before(cert.NotBefore) {
-		return fmt.Errorf("pinned CA certificate %q is not valid until %s", name, cert.NotBefore.UTC().Format(time.RFC3339))
+		return fmt.Errorf("CA certificate %q is not valid until %s", name, cert.NotBefore.UTC().Format(time.RFC3339))
 	}
 	if now.After(cert.NotAfter) {
-		return fmt.Errorf("pinned CA certificate %q expired at %s", name, cert.NotAfter.UTC().Format(time.RFC3339))
+		return fmt.Errorf("CA certificate %q expired at %s", name, cert.NotAfter.UTC().Format(time.RFC3339))
 	}
 	return nil
 }

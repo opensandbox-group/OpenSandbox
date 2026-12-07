@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -154,9 +156,39 @@ func (f *publicationFixture) assertDisposed(t *testing.T, index int) {
 }
 func (f *publicationFixture) launch(t *testing.T) *revisionLaunchResult {
 	t.Helper()
-	result, err := f.mitm.launchAndListen(context.Background(), f.deps)
+	result, err := f.mitm.launchAndListen(context.Background(), f.deps, nil)
 	require.NoError(t, err)
 	return result
+}
+
+func stagePublicationCA(t *testing.T, f *publicationFixture, beforeRename func() error) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	staged, shared := filepath.Join(dir, ".staged-ca"), filepath.Join(dir, "mitmproxy-ca-cert.pem")
+	f.mitm.cfg.RequireSignerCA = true
+	f.deps.ca = func(_ context.Context, _ *mitmproxy.Running, _ string, expected []byte) (mitmCAPreparation, error) {
+		if len(expected) != 0 {
+			return mitmCAPreparation{signer: expected}, nil
+		}
+		cert := []byte("validated public certificate")
+		if err := os.WriteFile(staged, cert, 0o644); err != nil {
+			return mitmCAPreparation{}, err
+		}
+		return mitmCAPreparation{signer: cert, publish: func() error {
+			if beforeRename != nil {
+				if err := beforeRename(); err != nil {
+					return err
+				}
+			}
+			return os.Rename(staged, shared)
+		}, discard: func() error {
+			if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}}, nil
+	}
+	return shared, staged
 }
 
 func TestRevisionRecoveryInitialPublication(t *testing.T) {
@@ -317,13 +349,16 @@ func TestRevisionRecoveryInitialStaleRetry(t *testing.T) {
 	})
 	t.Run("bounded-stale-retries", func(t *testing.T) {
 		f := recoveryPublicationFixture(t)
+		shared, staged := stagePublicationCA(t, f, nil)
 		f.deps.listen = func(context.Context, string, time.Duration) error { f.invalidate(); return nil }
 		prepareCalls := 0
 		err := f.mitm.startInitial(context.Background(), f.deps, func() error { prepareCalls++; return nil })
 		require.ErrorIs(t, err, errStaleRevisionBootstrap)
 		require.Len(t, f.children, 3, "initial startup permits at most three complete attempts")
 		require.Equal(t, 1, prepareCalls)
-		require.Len(t, f.mitm.restartCh, 3, "bounded cleanup must fit before the watcher starts")
+		require.Empty(t, f.mitm.restartCh, "unpublished cleanup must not notify the watcher")
+		require.NoFileExists(t, shared, "stale bootstrap must not release the workload CA latch")
+		require.NoFileExists(t, staged, "abandoned startup must remove its staged CA")
 		for i := range f.children {
 			require.Equal(t, 1, f.stops[f.children[i]])
 			require.Equal(t, 1, f.sessions[i].closeCalls)
@@ -455,8 +490,7 @@ func TestRevisionRecoveryRestartPublication(t *testing.T) {
 		require.Equal(t, revisionRecoveryNone, f.server.revisionRecovery.reason)
 		require.False(t, f.server.mitmGate.MitmPending())
 		f.configs[0].OnExit(nil)
-		ev = <-f.mitm.restartCh
-		f.mitm.closeRevisionSession(ev.gen)
+		require.Empty(t, f.mitm.restartCh, "an obsolete child's duplicate exit must be discarded")
 		require.False(t, f.server.mitmGate.MitmPending())
 		require.Zero(t, f.sessions[1].closeCalls)
 		require.Same(t, f.children[1], f.mitm.running)
@@ -654,4 +688,85 @@ func TestRevisionRecoveryExitAndShutdown(t *testing.T) {
 		require.Equal(t, uint64(2), f.mitm.currentGen)
 		require.Empty(t, f.sessions)
 	})
+}
+
+func TestInitialCACommitSerializesExit(t *testing.T) {
+	for _, mode := range []string{"classic", "revision"} {
+		t.Run(mode, func(t *testing.T) {
+			newFixture := func() *publicationFixture {
+				f := recoveryPublicationFixture(t)
+				if mode == "classic" {
+					f.mitm.revisionOwner = nil
+				}
+				return f
+			}
+			t.Run("exit-before-commit", func(t *testing.T) {
+				f := newFixture()
+				shared, staged := stagePublicationCA(t, f, nil)
+				err := f.mitm.startInitial(context.Background(), f.deps, func() error {
+					f.configs[0].OnExit(nil)
+					return nil
+				})
+				require.ErrorIs(t, err, revision.ErrTransportUnavailable)
+				require.NoFileExists(t, shared)
+				require.NoFileExists(t, staged)
+				require.Nil(t, f.mitm.running)
+				require.Empty(t, f.mitm.restartCh)
+			})
+			t.Run("rename-failure", func(t *testing.T) {
+				f := newFixture()
+				shared, staged := stagePublicationCA(t, f, func() error { return os.ErrPermission })
+				err := f.mitm.startInitial(context.Background(), f.deps, func() error { return nil })
+				require.ErrorIs(t, err, os.ErrPermission)
+				require.NoFileExists(t, shared)
+				require.NoFileExists(t, staged)
+				require.Nil(t, f.mitm.running)
+			})
+			t.Run("exit-during-commit", func(t *testing.T) {
+				f := newFixture()
+				entered, release := make(chan struct{}), make(chan struct{})
+				defer func() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				}()
+				shared, staged := stagePublicationCA(t, f, func() error {
+					close(entered)
+					<-release
+					return nil
+				})
+				published := make(chan error, 1)
+				go func() { published <- f.mitm.startInitial(context.Background(), f.deps, func() error { return nil }) }()
+				<-entered
+				locked := !f.mitm.mu.TryLock()
+				if !locked {
+					f.mitm.mu.Unlock()
+				}
+				require.True(t, locked, "rename and current-child registration must retain the exit-recording lock")
+				require.NoFileExists(t, shared)
+				exiting, exited := make(chan struct{}), make(chan struct{})
+				go func() {
+					close(exiting)
+					f.configs[0].OnExit(nil)
+					close(exited)
+				}()
+				<-exiting
+				close(release)
+				require.NoError(t, <-published, "an exit serialized after commit belongs to the published child")
+				<-exited
+				require.FileExists(t, shared)
+				require.NoFileExists(t, staged)
+				require.Same(t, f.children[0], f.mitm.running)
+				select {
+				case event := <-f.mitm.restartCh:
+					require.Equal(t, f.mitm.currentGen, event.gen)
+				default:
+					t.Fatal("the committed child's exit must reach the restart watcher")
+				}
+				f.mitm.shutdown(time.Second)
+			})
+		})
+	}
 }

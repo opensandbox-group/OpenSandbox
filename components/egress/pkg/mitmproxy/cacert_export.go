@@ -42,7 +42,7 @@ const (
 	mitmCACertName = "mitmproxy-ca-cert.pem"
 	pollInterval   = 200 * time.Millisecond
 	waitCACert     = 20 * time.Second
-	// MAX_CA_CERT_BYTES bounds private input and canonical public output.
+	// MAX_CA_CERT_BYTES bounds private input, signer reports and canonical public output.
 	MAX_CA_CERT_BYTES = 64 << 10
 )
 
@@ -81,50 +81,110 @@ func purgeStaleExportedCAFrom(rootDir string) {
 	}
 }
 
-func SyncRootCA(confDirEnv, home string) error {
-	return SyncRootCAContext(context.Background(), confDirEnv, home)
+// PreparedRootCA owns an unpublished staged public bundle with installed trust.
+// The caller must Close it after either publication or abandonment.
+type PreparedRootCA struct {
+	tmpPath string
+	signer  *x509.Certificate
+	dst     string
 }
 
-// SyncRootCAContext lets a Classic sidecar abandon its wait for a prior trust-store writer.
-func SyncRootCAContext(ctx context.Context, confDirEnv, home string) error {
-	return exportRootCA(confDirEnv, home, constants.OpenSandboxRootDir, func(cert []byte) error {
+// PrepareRootCA validates the running signer's private source and installs trust
+// without releasing workload bootstrap through the shared CA file.
+func PrepareRootCA(ctx context.Context, confDirEnv, home string, signerCA []byte) (*PreparedRootCA, error) {
+	return prepareRootCA(confDirEnv, home, constants.OpenSandboxRootDir, signerCA, func(cert []byte) error {
 		return installMitmCAInSystemTrust(ctx, cert)
 	})
 }
 
-func exportRootCA(confDirEnv, home, rootDir string, installTrust func([]byte) error) error {
+func prepareRootCA(confDirEnv, home, rootDir string, signerCA []byte, installTrust func([]byte) error) (*PreparedRootCA, error) {
 	deadline := time.Now().Add(waitCACert)
+	signer, err := parseSignerCertificate(signerCA)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", rootDir, err)
+		return nil, fmt.Errorf("mkdir %s: %w", rootDir, err)
 	}
 	exportPath, err := filepath.Abs(rootDir)
 	if err != nil {
-		return fmt.Errorf("resolve shared CA export path: %w", err)
+		return nil, fmt.Errorf("resolve shared CA export path: %w", err)
 	}
 	exportRoot, err := filepath.EvalSymlinks(exportPath)
 	if err != nil {
-		return fmt.Errorf("resolve shared CA export directory: %w", err)
+		return nil, fmt.Errorf("resolve shared CA export directory: %w", err)
 	}
 	cert, err := readPrivateCACert(candidateCACertPaths(confDirEnv, home), exportRoot, deadline, (*os.Root).Open)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	certificates, err := parsePublicCertificateBundle(cert)
 	if err != nil {
-		return fmt.Errorf("parse private CA public certificate: %w", err)
+		return nil, fmt.Errorf("parse private CA public certificate: %w", err)
+	}
+	if !bytes.Equal(certificates[0].Raw, signer.Raw) {
+		return nil, fmt.Errorf("private CA does not match running mitmproxy signer")
 	}
 	canonical, err := canonicalCertificateBundle(certificates)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := installTrust(canonical); err != nil {
-		return fmt.Errorf("install mitm CA into system trust store: %w", err)
+		return nil, fmt.Errorf("install mitm CA into system trust store: %w", err)
 	}
 	dst := filepath.Join(rootDir, mitmCACertName)
-	if err := writeCAFile(dst, canonical); err != nil {
-		return fmt.Errorf("publish mitm CA to %s: %w", dst, err)
+	tmpPath, err := stageCAFile(dst, canonical)
+	if err != nil {
+		return nil, fmt.Errorf("stage mitm CA for %s: %w", dst, err)
 	}
+	return &PreparedRootCA{tmpPath: tmpPath, signer: signer, dst: dst}, nil
+}
+
+// Publish commits only the final rename, so the caller can serialize it with
+// child registration and exit recording. Certificate validity is rechecked.
+func (prepared *PreparedRootCA) Publish() error {
+	if prepared == nil || prepared.signer == nil || prepared.dst == "" || prepared.tmpPath == "" {
+		return fmt.Errorf("mitm CA publication was not prepared")
+	}
+	if err := validateCACertificateAt(prepared.signer, time.Now(), false); err != nil {
+		return err
+	}
+	if err := os.Rename(prepared.tmpPath, prepared.dst); err != nil {
+		return fmt.Errorf("publish mitm CA to %s: %w", prepared.dst, err)
+	}
+	prepared.tmpPath = ""
 	return nil
+}
+
+// Close removes an abandoned staged file. It is a no-op after publication.
+func (prepared *PreparedRootCA) Close() error {
+	if prepared == nil || prepared.tmpPath == "" {
+		return nil
+	}
+	if err := os.Remove(prepared.tmpPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	prepared.tmpPath = ""
+	return nil
+}
+
+func parseSignerCertificate(certPEM []byte) (*x509.Certificate, error) {
+	return parseSignerCertificateAt(certPEM, time.Now())
+}
+
+func parseSignerCertificateAt(certPEM []byte, now time.Time) (*x509.Certificate, error) {
+	certificates, err := parsePublicCertificateBundle(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	if len(certificates) != 1 {
+		return nil, fmt.Errorf("mitmproxy signer CA report must contain exactly one certificate")
+	}
+	cert := certificates[0]
+	if err := validateCACertificateAt(cert, now, false); err != nil {
+		return nil, err
+	}
+	return cert, nil
 }
 
 func parsePublicCertificateBundle(certPEM []byte) ([]*x509.Certificate, error) {
@@ -543,22 +603,38 @@ done`, "ca-sources", sources.systemDir)
 }
 
 func writeCAFile(dst string, cert []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+mitmCACertName+".tmp-*")
+	tmpPath, err := stageCAFile(dst, cert)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
+	return os.Rename(tmpPath, dst)
+}
+
+func stageCAFile(dst string, cert []byte) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+mitmCACertName+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	staged := false
+	defer func() {
+		if !staged {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	if _, err := tmp.Write(cert); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Chmod(0o644); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(tmpPath, dst)
+	staged = true
+	return tmpPath, nil
 }
