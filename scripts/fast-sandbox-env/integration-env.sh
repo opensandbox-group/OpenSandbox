@@ -1768,7 +1768,13 @@ control_plane_up() {
 		--set runtime.overlaybd.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
 		--set runtime.overlaybd.poolLow=4 \
 		--set runtime.overlaybd.poolHigh=8 \
-		--set runtime.overlaybd.poolSizeGB=2
+		--set runtime.overlaybd.poolSizeGB=2 \
+		--set runtime.resources.agent.requests.cpu=250m \
+		--set runtime.resources.agent.requests.memory=256Mi \
+		--set runtime.resources.janitor.requests.cpu=50m \
+		--set runtime.resources.janitor.requests.memory=64Mi \
+		--set runtime.resources.ublkd.requests.cpu=100m \
+		--set runtime.resources.ublkd.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
