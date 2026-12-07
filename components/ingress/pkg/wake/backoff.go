@@ -20,9 +20,10 @@ import (
 	"time"
 )
 
-// parkingLot bounds concurrently parked requests. It does not bound
-// restore work: slots belong to requests and are released when a request
-// ends, while a flight outlives it — restores are bounded by permits.
+// parkingLot bounds concurrent wake-path admissions (pre-park probes and
+// policy reads plus parked waiters). It does not bound restore work: slots
+// belong to requests and are released when Wake returns, while a flight
+// outlives it — restores are bounded by permits.
 type parkingLot struct {
 	slots chan struct{}
 }

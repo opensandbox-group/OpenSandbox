@@ -37,8 +37,9 @@ var (
 	// converged; the resume continues, only the wait ends.
 	ErrBudgetExhausted = errors.New("wake park budget exhausted")
 
-	// ErrParkingLotFull means the replica's park bound is reached; the
-	// request is shed before any FastPath lifecycle RPC is issued.
+	// ErrParkingLotFull means the replica's wake admission bound (ParkMax)
+	// is reached; the request is shed before any FastPath lifecycle or
+	// policy RPC is issued.
 	ErrParkingLotFull = errors.New("wake parking lot full")
 )
 
@@ -59,7 +60,9 @@ type Config struct {
 	// ParkBudget is the per-request wait budget across permit queueing and
 	// flight waiting; an active recovery flight outlives individual budgets.
 	ParkBudget time.Duration
-	// ParkMax bounds concurrently parked requests per replica.
+	// ParkMax bounds concurrent wake-path admissions per replica across
+	// pre-park lifecycle probes, idle-policy gate reads, permit queueing,
+	// and flight waiting.
 	ParkMax int
 	// RestoreMax bounds concurrent resume flights (permits are held to
 	// flight terminal). Must not exceed ParkMax.
@@ -190,7 +193,7 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 		policy:        policy,
 		lot:           newParkingLot(cfg.ParkMax),
 		permits:       make(chan struct{}, cfg.RestoreMax),
-		flights:       flightRegistry{flights: make(map[flightKey]*flight), notify: make(chan struct{})},
+		flights:       flightRegistry{flights: make(map[flightKey]*flight), waiters: make(map[flightKey]*flightWaiter)},
 		probes:        make(map[flightKey]*probeFlight),
 		processUnique: hex.EncodeToString(unique),
 		clock:         realClock{},
@@ -209,8 +212,11 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
 func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
-	// Parking-lot admission bounds concurrent wake-path entries before any
-	// FastPath lifecycle RPC so a burst on a saturated replica sheds cleanly.
+	// Wake-lot admission bounds concurrent wake-path entries before active-flight
+	// lookup, GetSandbox probing, or policy reads so a burst on a saturated
+	// replica sheds cleanly without issuing control-plane RPCs. Non-parked
+	// classifications (ready/terminal/not-ready/policy-denied) release their
+	// admission slot on return without incrementing ingress.park.active.
 	if !w.lot.tryAcquire() {
 		telemetry.RecordParkShed()
 		logFor(target).Debugf("wake shed: parking lot full")
@@ -426,7 +432,12 @@ func (w *Waker) runProbeFlight(probeCtx context.Context, key flightKey, target s
 // deadline, and joiners take no permit.
 func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, deadline time.Time) (*flight, bool, error) {
 	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
-	existing, notifyCh := w.flights.lookupOrWatch(key)
+	var waiter *flightWaiter
+	defer func() {
+		w.flights.unwatch(key, waiter)
+	}()
+	existing, nextWaiter := w.flights.lookupOrWatch(key)
+	waiter = nextWaiter
 	if existing != nil {
 		return existing, true, nil
 	}
@@ -472,16 +483,17 @@ func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget
 		case <-deadlineCh:
 			stopRecheck()
 			return nil, false, ErrBudgetExhausted
-		case <-notifyCh:
+		case <-waiter.ch:
 			stopRecheck()
-			existing, notifyCh = w.flights.lookupOrWatch(key)
+			w.flights.unwatch(key, waiter)
+			waiter = nil
+			existing, waiter = w.flights.lookupOrWatch(key)
 			if existing != nil {
 				return existing, true, nil
 			}
 		case <-recheckCh:
 			stopRecheck()
-			existing, notifyCh = w.flights.lookupOrWatch(key)
-			if existing != nil {
+			if existing := w.flights.lookup(key); existing != nil {
 				return existing, true, nil
 			}
 		}

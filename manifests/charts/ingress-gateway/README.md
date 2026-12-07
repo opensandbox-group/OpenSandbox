@@ -73,8 +73,8 @@ Kubernetes: `>=1.22.0-0`
 | gateway.topologySpreadConstraints | list | `[]` | Topology spread constraints for the gateway pod. |
 | gateway.wake.enabled | bool | `false` | Enable wake-on-access. |
 | gateway.wake.maxFlightLifetime | string | `"5m"` | Max lifetime of one wake flight; expiry releases the restore permit while the resume converges server-side. Must exceed parkBudget. |
-| gateway.wake.parkBudget | string | `"5s"` | Park budget per wake flight (must exceed the FastPath wait timeout plus one GetSandbox RPC). |
-| gateway.wake.parkMax | int | `1024` | Parking lot capacity: max concurrently parked requests per replica. |
+| gateway.wake.parkBudget | string | `"5s"` | Per-request park budget while waiting on a shared wake flight (must exceed the FastPath wait timeout plus one GetSandbox RPC). |
+| gateway.wake.parkMax | int | `1024` | Wake admission capacity: max concurrent wake-path requests per replica across pre-park probe/policy checks and parked waits. |
 | gateway.wake.restoreMax | int | `256` | Concurrent restore permits per replica (must be <= parkMax); a flight holds its permit until the restore reaches a terminal outcome. |
 | gateway.wake.retryFactor | string | `"1.3"` | Exponential growth factor of the wake poll interval. |
 | gateway.wake.retryInterval | string | `"50ms"` | First readiness-poll interval of a wake flight. |

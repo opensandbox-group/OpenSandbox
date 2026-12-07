@@ -1356,3 +1356,119 @@ func TestWakeSuccessorPolicyCheckBoundedByParkDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestAcquireFlightPerKeyNotifyAvoidsCrossSandboxWakeups(t *testing.T) {
+	holdResume := make(chan struct{})
+	defer close(holdResume)
+
+	lifecycle := &scriptedLifecycle{
+		probes:     []probeCall{pausedProbe("ckpt-1")},
+		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+		resumeErrs: []error{nil},
+		resumeHook: func() { <-holdResume },
+	}
+	// Use a 1h RetryInterval so recheckCh never fires; only per-key notifications can wake waiters.
+	waker, _ := newTestWaker(t, Config{
+		ParkBudget:        10 * time.Second,
+		ParkMax:           32,
+		RestoreMax:        1,
+		MaxFlightLifetime: time.Minute,
+		RetryInterval:     time.Hour,
+	}, lifecycle)
+
+	// Saturate the single restore permit so all subsequent acquireFlight calls queue.
+	waker.permits <- struct{}{}
+
+	const otherCount = 8
+	otherCtx, cancelOthers := context.WithCancel(context.Background())
+	defer cancelOthers()
+
+	var otherWG sync.WaitGroup
+	for i := range otherCount {
+		otherWG.Add(1)
+		target := sandbox.EndpointTarget{
+			RouteKind: sandbox.RouteKindFastSandbox,
+			Namespace: "tenant-a",
+			SandboxID: fmt.Sprintf("sb-queued-%d", i),
+			Port:      8080,
+		}
+		go func() {
+			defer otherWG.Done()
+			_, _, _ = waker.acquireFlight(otherCtx, target, pausedProbe("ckpt-1").probe, time.Now().Add(10*time.Second))
+		}()
+	}
+
+	// Queue two co-waiters on wakeTarget while RestoreMax is still saturated.
+	targetJoinCh := make(chan *flight, 2)
+	for range 2 {
+		go func() {
+			f, joined, err := waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(10*time.Second))
+			require.NoError(t, err)
+			require.True(t, joined)
+			targetJoinCh <- f
+		}()
+	}
+
+	targetKey := flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID}
+	require.Eventually(t, func() bool {
+		waker.flights.mu.Lock()
+		defer waker.flights.mu.Unlock()
+		tw := waker.flights.waiters[targetKey]
+		return len(waker.flights.waiters) == otherCount+1 && tw != nil && tw.refs == 2
+	}, time.Second, time.Millisecond)
+
+	// Snapshot the waiter channels of all 8 unrelated sandboxes before creating wakeTarget's flight.
+	otherChannels := make([]chan struct{}, otherCount)
+	waker.flights.mu.Lock()
+	for i := range otherCount {
+		k := flightKey{namespace: "tenant-a", sandboxID: fmt.Sprintf("sb-queued-%d", i)}
+		require.NotNil(t, waker.flights.waiters[k])
+		otherChannels[i] = waker.flights.waiters[k].ch
+	}
+	waker.flights.mu.Unlock()
+
+	// Create wakeTarget's flight via getOrCreate: only wakeTarget's co-waiters should be notified.
+	created, joined := waker.flights.getOrCreate(targetKey, func() *flight {
+		return &flight{
+			key:   targetKey,
+			done:  make(chan struct{}),
+			waker: waker,
+		}
+	})
+	require.False(t, joined)
+
+	for range 2 {
+		select {
+		case f := <-targetJoinCh:
+			require.Same(t, created, f)
+		case <-time.After(time.Second):
+			t.Fatal("same-key co-waiters were not notified on getOrCreate")
+		}
+	}
+
+	// None of the unrelated sandboxes' notification channels may be closed or replaced.
+	waker.flights.mu.Lock()
+	for i := range otherCount {
+		k := flightKey{namespace: "tenant-a", sandboxID: fmt.Sprintf("sb-queued-%d", i)}
+		require.NotNil(t, waker.flights.waiters[k])
+		require.Equal(t, otherChannels[i], waker.flights.waiters[k].ch)
+		select {
+		case <-otherChannels[i]:
+			waker.flights.mu.Unlock()
+			t.Fatalf("unrelated waiter %d channel was closed on another sandbox's flight creation", i)
+		default:
+		}
+	}
+	waker.flights.mu.Unlock()
+
+	// Canceling all queued starters must clean up their per-key waiter entries without leaking.
+	cancelOthers()
+	otherWG.Wait()
+
+	waker.flights.mu.Lock()
+	remainingWaiters := len(waker.flights.waiters)
+	delete(waker.flights.flights, targetKey)
+	waker.flights.mu.Unlock()
+	waker.releasePermit()
+	require.Zero(t, remainingWaiters, "canceled queued starters must unwatch and leave zero waiter map entries")
+}

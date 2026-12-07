@@ -369,13 +369,18 @@ func phaseOutcome(phase sandbox.SandboxPhase) error {
 	}
 }
 
+type flightWaiter struct {
+	ch   chan struct{}
+	refs int
+}
+
 // flightRegistry is the per-replica singleflight registry keyed by
 // (namespace, sandbox_id). Cross-replica duplicates are harmless:
 // ResumeSandbox is an idempotent CAS patch, executed once by the controller.
 type flightRegistry struct {
 	mu      sync.Mutex
 	flights map[flightKey]*flight
-	notify  chan struct{}
+	waiters map[flightKey]*flightWaiter
 }
 
 // lookup returns the active flight that may absorb a new arrival, or nil.
@@ -385,16 +390,34 @@ func (r *flightRegistry) lookup(key flightKey) *flight {
 	return r.active(key)
 }
 
-func (r *flightRegistry) lookupOrWatch(key flightKey) (*flight, <-chan struct{}) {
+func (r *flightRegistry) lookupOrWatch(key flightKey) (*flight, *flightWaiter) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if existing := r.active(key); existing != nil {
 		return existing, nil
 	}
-	if r.notify == nil {
-		r.notify = make(chan struct{})
+	if r.waiters == nil {
+		r.waiters = make(map[flightKey]*flightWaiter)
 	}
-	return nil, r.notify
+	w := r.waiters[key]
+	if w == nil {
+		w = &flightWaiter{ch: make(chan struct{})}
+		r.waiters[key] = w
+	}
+	w.refs++
+	return nil, w
+}
+
+func (r *flightRegistry) unwatch(key flightKey, w *flightWaiter) {
+	if w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w.refs--
+	if w.refs <= 0 && r.waiters[key] == w {
+		delete(r.waiters, key)
+	}
 }
 
 func (r *flightRegistry) getOrCreate(key flightKey, build func() *flight) (*flight, bool) {
@@ -405,10 +428,10 @@ func (r *flightRegistry) getOrCreate(key flightKey, build func() *flight) (*flig
 	}
 	f := build()
 	r.flights[key] = f
-	if r.notify != nil {
-		close(r.notify)
+	if w := r.waiters[key]; w != nil {
+		delete(r.waiters, key)
+		close(w.ch)
 	}
-	r.notify = make(chan struct{})
 	return f, false
 }
 
