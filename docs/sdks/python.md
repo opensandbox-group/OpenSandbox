@@ -765,7 +765,7 @@ await sandbox.patch_egress_rules(
 
 ### 5. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `credential_proxy` enabled, then write credentials and bindings through `sandbox.credential_vault`.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.credential_vault` calls through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `credential_proxy` enabled, then write credentials and bindings through `sandbox.credential_vault`.
 
 ```python
 from opensandbox.models.sandboxes import (

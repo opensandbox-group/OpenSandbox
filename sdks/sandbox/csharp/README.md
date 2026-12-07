@@ -392,7 +392,7 @@ var fromTemplate = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTe
 Console.WriteLine(fromTemplate.Origin); // "template"
 ```
 
-Template-backed sandboxes have no sandbox-side egress sidecar: egress policy operations route through the lifecycle control plane automatically, and Credential Vault is unavailable.
+Template-backed sandboxes have no sandbox-side egress sidecar: egress policy and Credential Vault operations route through the lifecycle control plane automatically.
 
 ## Configuration
 
