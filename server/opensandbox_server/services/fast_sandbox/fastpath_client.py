@@ -35,6 +35,10 @@ from opensandbox_server.services.fast_sandbox.auth import (
     CredentialInterceptor,
     TokenSource,
 )
+from opensandbox_server.services.fast_sandbox.tracing import (
+    AsyncTracingInterceptor,
+    TracingInterceptor,
+)
 
 from opensandbox_server.services.fast_sandbox.generated import (
     fastpath_pb2 as fastpath_pb2,
@@ -187,7 +191,10 @@ class FastPathClient:
                 return
             with self._connect_lock:
                 if self._channel is None:
-                    channel = grpc.insecure_channel(self._endpoint)
+                    channel = grpc.intercept_channel(
+                        grpc.insecure_channel(self._endpoint),
+                        TracingInterceptor(),
+                    )
                     self._stub = fastpath_pb2_grpc.FastPathServiceStub(channel)
                     self._channel = channel
             return
@@ -214,10 +221,11 @@ class FastPathClient:
                         "FastPath TokenRequest preflight failed; check Kubernetes credentials, API TLS and caller RBAC",
                     ) from None
                 options = [("grpc.ssl_target_name_override", self._tls_server_name)] if self._tls_server_name else []
-                channel = grpc.intercept_channel(
+                authed_channel = grpc.intercept_channel(
                     grpc.secure_channel(self._endpoint, grpc.ssl_channel_credentials(roots), options=options),
                     CredentialInterceptor(self._token_source),
                 )
+                channel = grpc.intercept_channel(authed_channel, TracingInterceptor())
                 old_channel = self._channel
                 self._stub = fastpath_pb2_grpc.FastPathServiceStub(channel)
                 self._channel = channel
@@ -283,7 +291,10 @@ class FastPathClient:
                 return
             async with state.connect_lock:
                 if state.channel is None:
-                    channel = grpc.aio.insecure_channel(self._endpoint)
+                    channel = grpc.aio.insecure_channel(
+                        self._endpoint,
+                        interceptors=[AsyncTracingInterceptor()],
+                    )
                     state.stub = fastpath_pb2_grpc.FastPathServiceStub(channel)
                     state.channel = channel
             return
@@ -330,7 +341,10 @@ class FastPathClient:
                     self._endpoint,
                     grpc.ssl_channel_credentials(roots),
                     options=options,
-                    interceptors=[AsyncCredentialInterceptor(self._token_source)],
+                    interceptors=[
+                        AsyncTracingInterceptor(),
+                        AsyncCredentialInterceptor(self._token_source),
+                    ],
                 )
                 old_channel = state.channel
                 state.stub = fastpath_pb2_grpc.FastPathServiceStub(channel)

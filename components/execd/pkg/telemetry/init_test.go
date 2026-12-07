@@ -27,6 +27,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	inttelemetry "github.com/alibaba/opensandbox/internal/telemetry"
+
+	"github.com/alibaba/opensandbox/execd/pkg/resources"
 )
 
 func TestNormalizeRoute(t *testing.T) {
@@ -48,13 +50,6 @@ func TestSystemMetricsReaders(t *testing.T) {
 	processCount, err := systemProcessCount()
 	assert.NoError(t, err)
 	assert.GreaterOrEqual(t, processCount, int64(0))
-	cpuUsage, err := systemCPUUsagePercent()
-	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, cpuUsage, 0.0)
-	memory, err := systemMemoryStats()
-	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, memory.UsedBytes, int64(0))
-	assert.Greater(t, memory.TotalBytes, int64(0))
 	inBytes, outBytes, err := systemNetworkIOBytes()
 	assert.NoError(t, err)
 	assert.GreaterOrEqual(t, inBytes, int64(0))
@@ -92,6 +87,11 @@ func TestExecdSharedAttrs(t *testing.T) {
 
 func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader {
 	t.Helper()
+	return setupMetricsReaderWithSnapshot(t, resources.Latest)
+}
+
+func setupMetricsReaderWithSnapshot(t *testing.T, readSnapshot func() (resources.Snapshot, bool)) *sdkmetric.ManualReader {
+	t.Helper()
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	originalProvider := otel.GetMeterProvider()
@@ -102,7 +102,7 @@ func setupMetricsReader(t *testing.T) *sdkmetric.ManualReader {
 		httpRequestDuration, executionDuration, oomKills = originalHTTP, originalDuration, originalOOM
 		require.NoError(t, provider.Shutdown(context.Background()))
 	})
-	require.NoError(t, registerExecdMetrics())
+	require.NoError(t, registerExecdMetrics(readSnapshot))
 	return reader
 }
 

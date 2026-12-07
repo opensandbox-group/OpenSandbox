@@ -22,7 +22,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -129,7 +128,7 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return
@@ -159,7 +158,7 @@ func (s *fastSandboxPolicyServer) handleActionsV2(w http.ResponseWriter, r *http
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to read action body: %v", err), http.StatusBadRequest)
 		return

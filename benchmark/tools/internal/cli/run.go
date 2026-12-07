@@ -55,7 +55,7 @@ func (a *App) newRunCmd() *cobra.Command {
 	var workerBinary, moduleDir, serverDomain, apiKey, runID, runnerPod, templateID string
 	var provision, teardown, keepRunner, allowDegradedTelemetry, noLeakAudit, asJSON bool
 	var cycles, warmup int
-	var leakAuditGrace time.Duration
+	var leakAuditGrace, interSuiteCooldown time.Duration
 
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -78,6 +78,9 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		}
 		if leakAuditGrace < 0 {
 			return fmt.Errorf("--leak-audit-grace must be >= 0, got %s", leakAuditGrace)
+		}
+		if interSuiteCooldown < 0 {
+			return fmt.Errorf("--inter-suite-cooldown must be >= 0, got %s", interSuiteCooldown)
 		}
 		prof, profileBytes, err := loadProfileWithRaw(profilePath)
 		if err != nil {
@@ -273,6 +276,9 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 		if cmd.Flags().Changed("leak-audit-grace") {
 			workerArgs = append(workerArgs, "--leak-audit-grace", leakAuditGrace.String())
 		}
+		if cmd.Flags().Changed("inter-suite-cooldown") {
+			workerArgs = append(workerArgs, "--inter-suite-cooldown", interSuiteCooldown.String())
+		}
 		if cmd.Flags().Changed("warmup") {
 			workerArgs = append(workerArgs, "--warmup", strconv.Itoa(warmup))
 		}
@@ -343,6 +349,7 @@ then the worker result); the worker's exit code is propagated (2 = suite or audi
 	cmd.Flags().BoolVar(&keepRunner, "keep-runner", false, "Keep the in-cluster Runner Pod after execution for debugging (defaults to true when --runner-pod is set)")
 	cmd.Flags().IntVar(&cycles, "cycles", 1, "Number of consecutive benchmark cycles to run and aggregate")
 	cmd.Flags().DurationVar(&leakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit (e.g. 30s, 0s)")
+	cmd.Flags().DurationVar(&interSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (e.g. 15s, 0s)")
 	cmd.Flags().BoolVar(&allowDegradedTelemetry, "allow-degraded-telemetry", false, "Allow benchmark execution when Telemetry Preflight detects missing RBAC or runtime pods (marks report telemetry_status=degraded)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print one JSON object per line on stdout (runner, env up/down, worker result)")
 	return cmd

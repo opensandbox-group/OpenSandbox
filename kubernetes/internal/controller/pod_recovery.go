@@ -317,7 +317,10 @@ func (r *BatchSandboxReconciler) recoverStuckPods(ctx context.Context, batchSbx 
 		}
 		// A never-Ready pod enters failure states within seconds of being
 		// created, so the creation timestamp is a sufficient duration anchor.
-		if now.Sub(pod.CreationTimestamp.Time) < threshold {
+		// A pod that failed terminally emits no further events, so come back
+		// once it has been stuck long enough.
+		if age := now.Sub(pod.CreationTimestamp.Time); age < threshold {
+			durationStore.Push(key, threshold-age)
 			continue
 		}
 		if podRecoveryBudgets.count(key, batchSbx.Generation) >= maxAttempts {

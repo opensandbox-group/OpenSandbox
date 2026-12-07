@@ -26,7 +26,7 @@ export type SandboxId = string;
 
 /**
  * Registry authentication accepts only username and password on the lifecycle API.
- * Additional properties are forwarded as supplied and rejected with HTTP 422.
+ * Additional properties are forwarded as supplied and rejected with HTTP 400.
  */
 export interface ImageAuth extends Record<string, unknown> {
   username?: string;
@@ -180,6 +180,7 @@ export interface CustomHeaderEntry extends Record<string, unknown> {
 
 interface CredentialAuthSubstitutions {
   substitutions?: CredentialSubstitution[];
+  bodyDigest?: never;
 }
 
 export type CredentialAuth =
@@ -207,10 +208,11 @@ export type CredentialAuth =
       type: "passthrough";
     } & CredentialAuthSubstitutions)
   /**
-   * Typeless exchange form: only a credential reference (exchange-sourced).
+   * Typeless exchange form: a credential reference and an optional body digest.
    * Static-only fields are `never` so they stay compile errors here.
    */
   | ({ credential: string } & {
+      bodyDigest?: "sha256";
       type?: never;
       name?: never;
       headers?: never;
@@ -254,6 +256,7 @@ export interface CredentialAuthMetadata {
    * Exchange-sourced credential reference, typeless form only.
    */
   credential?: string;
+  bodyDigest?: "sha256";
 }
 
 export interface CredentialBindingMetadata {

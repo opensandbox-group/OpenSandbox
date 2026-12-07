@@ -55,6 +55,9 @@ class CapabilitiesResponseHardening:
             ebpf (HardeningLayerState | Unset): Whether one hardening layer is actually enforced. state is "active" |
                 "disabled" (not configured) | "degraded" (configured but a prerequisite is missing) | "unsupported"
                 (kernel/build cannot provide it). message gives the concrete reason whenever state is not active.
+            cgroup_qos (HardeningLayerState | Unset): Whether one hardening layer is actually enforced. state is "active" |
+                "disabled" (not configured) | "degraded" (configured but a prerequisite is missing) | "unsupported"
+                (kernel/build cannot provide it). message gives the concrete reason whenever state is not active.
     """
 
     init_mode: CapabilitiesResponseHardeningInitMode | Unset = UNSET

@@ -19,7 +19,9 @@ package droptelemetry_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -30,9 +32,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
 func privateDropNetNS(t *testing.T, ctx context.Context) bool {
@@ -67,7 +72,7 @@ func requireNFLOG(t *testing.T, ctx context.Context, cfg droptelemetry.Config, r
 	t.Helper()
 	var bindErr, probeErr error
 	closeNF := rt.Start(ctx, func(ctx context.Context, s string) ([]byte, error) {
-		out, e := runKernelNft(ctx, s)
+		out, e := fastsandboxnft.DefaultRunner(ctx, s)
 		probeErr = e
 		return out, e
 	}, func(ctx context.Context, c droptelemetry.Config, packet func(droptelemetry.Packet), failure func(error)) (func(), error) {
@@ -107,7 +112,7 @@ func TestDropTelemetryKernel(t *testing.T) {
 		default:
 		}
 	})
-	run := rt.Wrap(runKernelNft, func(line string) droptelemetry.Reason {
+	run := rt.Wrap(fastsandboxnft.DefaultRunner, func(line string) droptelemetry.Reason {
 		if strings.Contains(line, "udp dport") {
 			return droptelemetry.DoT
 		}
@@ -196,7 +201,51 @@ func TestDropTelemetryRulesetKernel(t *testing.T) {
 	require.NoError(t, side.RemoveEnforcement(ctx))
 	_, err = exec.CommandContext(ctx, "nft", "list", "table", "inet", "opensandbox").CombinedOutput()
 	require.Error(t, err, "delete-only removal must remove the instrumented table")
-	t.Log("sidecar delete-only removal passed")
+	fast := fastsandboxnft.NewApplier(nil, fastsandboxnft.Options{DropTelemetry: droptelemetry.New(cfg, fastsandboxnft.TableName), MitmRedirectPort: 18081, BlockDoH443: true, PortFloorDenyRanges: []policy.PortRange{{Lo: 1, Hi: 21}}, UpstreamProxy: &fastsandboxnft.UpstreamProxyEndpoint{Port: 3128}})
+	require.NoError(t, fast.ApplyReset(ctx))
+	s := subject.FromSandboxUID("kernel")
+	att := actionhandler.NetworkAttachment{IP: netip.MustParseAddr("10.0.0.5"), Gateway: netip.MustParseAddr("10.0.0.1"), HostVeth: "veth_test", PrivateCIDR: netip.MustParsePrefix("10.0.0.0/24")}
+	require.NoError(t, fast.ApplyDenyFirst(ctx, s, att))
+	require.NoError(t, fast.ApplyPolicy(ctx, s, pol))
+	require.NoError(t, fast.ApplyPolicy(ctx, s, pol))
+	require.NoError(t, fast.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 20}}, map[subject.Subject]*policy.NetworkPolicy{s: pol}))
+	require.NoError(t, fast.ApplyPolicy(ctx, s, pol))
+	att.IP = netip.MustParseAddr("10.0.0.6")
+	require.NoError(t, fast.ApplyDenyFirst(ctx, s, att))
+	readCounts := func() map[string]uint64 {
+		data, err := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", fastsandboxnft.TableName).CombinedOutput()
+		require.NoError(t, err, "%s", data)
+		counts, err := droptelemetry.ParseCounters(data)
+		require.NoError(t, err)
+		return counts
+	}
+	out, err := exec.CommandContext(ctx, "ip", "link", "set", "lo", "up").CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	sendDrop := func() {
+		probe := "add chain inet opensandbox-fast-sandbox rb1_probe { type filter hook output priority -20; policy accept; }\nadd rule inet opensandbox-fast-sandbox rb1_probe udp dport 15432 jump subj_s_kernel\n"
+		out, err := runKernelNft(ctx, probe)
+		require.NoError(t, err, "%s", out)
+		conn, err := net.Dial("udp4", "127.0.0.1:15432")
+		require.NoError(t, err)
+		_, err = conn.Write([]byte("blocked"))
+		conn.Close()
+		require.True(t, err == nil || errors.Is(err, syscall.EPERM), "%v", err)
+		out, err = runKernelNft(ctx, "flush chain inet opensandbox-fast-sandbox rb1_probe\ndelete chain inet opensandbox-fast-sandbox rb1_probe\n")
+		require.NoError(t, err, "%s", out)
+	}
+	sendDrop()
+	before := readCounts()
+	require.EqualValues(t, 1, before["default_deny"])
+	require.NoError(t, fast.Remove(ctx, s))
+	require.Equal(t, before, readCounts(), "incremental Remove must retain counters and values")
+	require.NoError(t, fast.ApplyDenyFirst(ctx, s, att))
+	sendDrop()
+	after := readCounts()
+	require.Len(t, after, len(before))
+	require.EqualValues(t, 2, after["default_deny"], "recreated Subject continues the same shared counter")
+	t.Logf("shared counters retained after Remove and re-create: %v -> %v", before, after)
+	require.NoError(t, fast.ApplyReset(ctx))
+	t.Log(fmt.Sprint("sidecar delete-only removal and fast-sandbox policy/reload/rebind/reset passed"))
 }
 
 func TestDropTelemetryBindCloseKernel(t *testing.T) {

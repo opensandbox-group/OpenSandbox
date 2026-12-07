@@ -269,8 +269,6 @@ type CapabilitiesResponse struct {
 	// requested mode's flag is false.
 	SetprivNetAvailable bool               `json:"setpriv_net_available"`
 	UsernsNetAvailable  bool               `json:"userns_net_available"`
-	CommitSupported     bool               `json:"commit_supported"`
-	DiffSupported       bool               `json:"diff_supported"`
 	Hardening           *HardeningStatus   `json:"hardening,omitempty"`
 	RuntimeInit         *RuntimeInitStatus `json:"runtimeInit,omitempty"`
 }

@@ -194,10 +194,12 @@ def _binding(value: Any, redactions: set[str]) -> tuple[str, set[str]]:
     if "exchange" in value:
         marker = value["exchange"]
         if (
-            type(marker) is not dict or set(marker) != {"credential"}
+            type(marker) is not dict
+            or set(marker) not in ({"credential"}, {"credential", "bodyDigest"})
             or type(marker["credential"]) is not str
             or not marker["credential"]
             or marker["credential"] != marker["credential"].strip()
+            or ("bodyDigest" in marker and marker["bodyDigest"] != "sha256")
             or value["headers"] != [] or value["substitutions"] != []
         ):
             raise _Invalid

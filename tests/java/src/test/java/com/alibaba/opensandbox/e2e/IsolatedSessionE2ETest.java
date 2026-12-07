@@ -49,6 +49,7 @@ public class IsolatedSessionE2ETest extends BaseE2ETest {
 
     private static final Logger log = LoggerFactory.getLogger(IsolatedSessionE2ETest.class);
     private Sandbox sandbox;
+    private boolean overlaySupported;
 
     private static String stdoutText(Execution exec) {
         return exec.getLogs().getStdout().stream()
@@ -77,6 +78,17 @@ public class IsolatedSessionE2ETest extends BaseE2ETest {
             fail(
                     "Isolation NOT available: "
                             + (caps.getMessage() != null ? caps.getMessage() : "unknown reason"));
+        }
+
+        try {
+            IsolationSession probe = createSession("overlay");
+            try {
+                overlaySupported = true;
+            } finally {
+                probe.delete();
+            }
+        } catch (Exception ignored) {
+            overlaySupported = false;
         }
     }
 
@@ -609,9 +621,8 @@ public class IsolatedSessionE2ETest extends BaseE2ETest {
     }
 
     private void requireOverlay() {
-        IsolatedCapabilities caps = sandbox.isolation().capabilities();
         Assumptions.assumeTrue(
-                caps.getCommitSupported() || caps.getDiffSupported(),
+                overlaySupported,
                 "overlay mode not available in this environment");
     }
 

@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -43,5 +44,5 @@ type EndpointInfo struct {
 }
 
 func (i EndpointInfo) AccessVerificationRequired() bool {
-	return i.SecureAccessToken != ""
+	return strings.TrimSpace(i.SecureAccessToken) != ""
 }

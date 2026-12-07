@@ -151,6 +151,11 @@ func TestCapabilities_ReportsModeSpecificProbeResults(t *testing.T) {
 			t.Errorf("%s = %#v, present=%v; want false and present", key, value, ok)
 		}
 	}
+	for _, removed := range []string{"commit_supported", "diff_supported"} {
+		if value, ok := raw[removed]; ok {
+			t.Errorf("%s = %#v, want absent from capabilities response", removed, value)
+		}
+	}
 }
 
 func TestUnavailableAdmissionDoesNotBlockSessionCleanupRoutes(t *testing.T) {

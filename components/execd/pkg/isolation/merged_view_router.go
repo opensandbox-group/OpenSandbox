@@ -286,17 +286,18 @@ func (m *MultiMergedView) Open(path string) (*os.File, error) {
 	return rt.fs.Open(p)
 }
 
-// Search routes by the search root. Views with a rewritten root (binds)
-// return paths relative to that root, so results are rebased onto the
-// namespace mount path and follow-up Stat/Open calls route back to the
-// same view instead of falling to the workspace relative base.
+// Search routes by the search root. Views return paths relative to their
+// own root, and relative paths route to the relative base, so results from
+// any other view are rebased onto its namespace mount path. Follow-up
+// Stat/Open calls then route back to the same view instead of falling to
+// the workspace relative base.
 func (m *MultiMergedView) Search(root, pattern string) ([]string, error) {
 	rt, p, err := m.route(root)
 	if err != nil {
 		return nil, err
 	}
 	results, err := rt.fs.Search(p, pattern)
-	if err != nil || rt.root == "" || rt.root == rt.prefix {
+	if err != nil || rt.fs == m.relativeBase {
 		return results, err
 	}
 	rebased := make([]string, 0, len(results))

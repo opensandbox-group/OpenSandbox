@@ -19,14 +19,19 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
+import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.assertTimeoutPreemptively
+import java.time.Duration
 
 class HealthAdapterTest {
     private lateinit var server: MockWebServer
@@ -69,18 +74,83 @@ class HealthAdapterTest {
         assertEquals(2, server.requestCount)
     }
 
-    private fun provider(stagedWarmup: Boolean): HttpClientProvider {
+    @Test
+    fun `ping timeout defaults to five seconds`() {
+        provider = provider(stagedWarmup = false)
+
+        val adapter = HealthAdapter(provider, SandboxEndpoint("${server.hostName}:${server.port}"))
+
+        assertEquals(Duration.ofSeconds(5), adapter.pingTimeout)
+    }
+
+    @Test
+    fun `ping timeout must be positive`() {
+        provider = provider(stagedWarmup = false)
+
+        listOf(Duration.ZERO, Duration.ofMillis(-1)).forEach { timeout ->
+            assertThrows<IllegalArgumentException> { adapter(provider, pingTimeout = timeout) }
+        }
+    }
+
+    @Test
+    fun `stalled ping stops at the ping timeout`() {
+        provider = provider(stagedWarmup = true)
+        val adapter = adapter(provider, pingTimeout = Duration.ofMillis(200))
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(5)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
+    @Test
+    fun `stalled ping stops at the ping timeout when the retry policy allows longer attempts`() {
+        provider =
+            provider(
+                stagedWarmup = false,
+                retryPolicy = RetryPolicy(maxRetries = 0, perAttemptTimeout = Duration.ofSeconds(30)),
+            )
+        val adapter = adapter(provider, pingTimeout = Duration.ofMillis(200))
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(5)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
+    @Test
+    fun `stalled ping stops at a request timeout shorter than the cap`() {
+        provider = provider(stagedWarmup = true, requestTimeout = Duration.ofMillis(200))
+        val adapter = adapter(provider)
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+
+        val healthy = assertTimeoutPreemptively(Duration.ofSeconds(2)) { adapter.ping("sandbox-id") }
+
+        assertFalse(healthy)
+    }
+
+    private fun provider(
+        stagedWarmup: Boolean,
+        requestTimeout: Duration? = null,
+        retryPolicy: RetryPolicy? = null,
+    ): HttpClientProvider {
         val config =
             ConnectionConfig.builder()
                 .protocol("http")
+                .apply { if (requestTimeout != null) requestTimeout(requestTimeout) }
+                .apply { if (retryPolicy != null) retryPolicy(retryPolicy) }
                 .build()
                 .let { if (stagedWarmup) it.copyForStagedWarmup() else it }
         return HttpClientProvider(config)
     }
 
-    private fun adapter(provider: HttpClientProvider): HealthAdapter =
+    private fun adapter(
+        provider: HttpClientProvider,
+        pingTimeout: Duration = HealthAdapter.HEALTH_PING_TIMEOUT,
+    ): HealthAdapter =
         HealthAdapter(
             provider,
             SandboxEndpoint("${server.hostName}:${server.port}"),
+            pingTimeout,
         )
 }

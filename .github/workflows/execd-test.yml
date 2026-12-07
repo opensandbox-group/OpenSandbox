@@ -74,6 +74,8 @@ jobs:
           sudo /tmp/execd-filesystem-identity.test -test.run "^TestFilesystemIdentity" -test.v -test.timeout 90s
           go test -c -o /tmp/execd-filesystem-runtime.test ./pkg/runtime
           sudo /tmp/execd-filesystem-runtime.test -test.run "^TestFilesystem" -test.v -test.timeout 90s
+          go test -c -o /tmp/execd-ownership.test ./pkg/web/controller
+          sudo /tmp/execd-ownership.test -test.run "^TestFileOwnershipRoundTripsUnmappedIDs$" -test.v -test.timeout 90s
 
       - name: Verify OOM watcher smoke as root
         working-directory: components/execd
@@ -180,6 +182,8 @@ jobs:
         working-directory: components/execd
         run: |
           bash tests/runtime_init.sh
+          go test -c -o "${RUNNER_TEMP}/execd-init.test" .
+          sudo "${RUNNER_TEMP}/execd-init.test" -test.run '^TestInitModeExitsWithStalledSampler$' -test.v -test.timeout=45s
       - name: SIGTERM forward test
         if: matrix.os == 'ubuntu-latest'
         working-directory: components/execd

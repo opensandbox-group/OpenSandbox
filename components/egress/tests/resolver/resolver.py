@@ -121,7 +121,9 @@ def parse_resolve_request(payload: dict[str, Any]) -> dict[str, str]:
     ):
         raise _BadRequest
     request = payload["request"]
-    if type(request) is not dict or set(request) != _REQUEST_REQUEST_FIELDS:
+    if type(request) is not dict or set(request) not in (
+        _REQUEST_REQUEST_FIELDS, _REQUEST_REQUEST_FIELDS | {"bodySha256"},
+    ):
         raise _BadRequest
     method = request["method"]
     host = request["host"]
@@ -134,7 +136,7 @@ def parse_resolve_request(payload: dict[str, Any]) -> dict[str, str]:
         or not _string_map(request["headers"])
     ):
         raise _BadRequest
-    return {
+    parts = {
         "subject": subject,
         "credential": credential,
         "binding": binding,
@@ -145,6 +147,12 @@ def parse_resolve_request(payload: dict[str, Any]) -> dict[str, str]:
         "host": host,
         "path": path,
     }
+    if "bodySha256" in request:
+        digest = request["bodySha256"]
+        if type(digest) is not str or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            raise _BadRequest
+        parts["bodySha256"] = digest
+    return parts
 
 
 def resolve_headers(parts: dict[str, str]) -> dict[str, str]:
@@ -158,6 +166,8 @@ def resolve_headers(parts: dict[str, str]) -> dict[str, str]:
             parts["path"],
         )
     )
+    if "bodySha256" in parts:
+        signature_source += "|" + parts["bodySha256"]
     return {
         "authorization": "Bearer test-" + parts["credential"],
         "x-test-signature": hashlib.sha256(signature_source.encode()).hexdigest(),

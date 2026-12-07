@@ -49,7 +49,10 @@ def _container_lifecycle_state(container: Any) -> tuple[str, str, str]:
         exit_code = state.get("ExitCode")
         if exit_code == 0:
             return "Terminated", "CONTAINER_EXITED", "Sandbox container exited successfully."
-        return "Failed", "CONTAINER_EXITED_ERROR", f"Sandbox container exited with code {exit_code}."
+        # Docker sets OOMKilled when any process in the container was killed for memory;
+        # 137 (SIGKILL) says the main process was. Same wording as the Kubernetes controller.
+        oom = " (OOMKilled)" if exit_code == 137 and state.get("OOMKilled") else ""
+        return "Failed", "CONTAINER_EXITED_ERROR", f"Sandbox container exited with code {exit_code}{oom}."
     return "Unknown", "CONTAINER_STATE_UNKNOWN", f"Sandbox container is in state '{status_value or 'unknown'}'."
 
 
