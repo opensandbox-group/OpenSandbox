@@ -731,12 +731,18 @@ def test_create_snapshot_scans_past_large_prescript_logs_in_paused_container() -
     ]
 
 
-def _persisted_config_log_line(raw_path: str, real_path: str | None = None) -> bytes:
+def _persisted_config_log_line(
+    raw_path: str,
+    real_path: str | None = None,
+    *,
+    ts: str | None = None,
+) -> bytes:
     effective_real = real_path or raw_path
     raw_b64 = base64.b64encode(raw_path.encode("utf-8")).decode("ascii")
     real_b64 = base64.b64encode(effective_real.encode("utf-8")).decode("ascii")
+    ts_field = f'"ts":"{ts}",' if ts is not None else ""
     return (
-        f'{{"level":"info","msg":"lifecycle: persisted config '
+        f'{{"level":"info",{ts_field}"msg":"lifecycle: persisted config '
         f"path_b64={raw_b64} real_path_b64={real_b64} path={raw_path}\"}}\n"
     ).encode("utf-8")
 
@@ -1118,9 +1124,21 @@ def test_snapshot_rejects_symlinked_prescript_pointing_to_mounted_path() -> None
     assert commits == []
 
 
+def _tar_single_file(name: str, content: bytes, *, mtime: int) -> bytes:
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        info = tarfile.TarInfo(name=name)
+        info.size = len(content)
+        info.mtime = mtime
+        tf.addfile(info, io.BytesIO(content))
+    return tar_buf.getvalue()
+
+
 def test_snapshot_supports_execd_log_file_redirection() -> None:
     """When EXECD_LOG_FILE redirects execd logs away from container stdout,
-    archive inspection of EXECD_LOG_FILE still proves post-LoadConfig completion."""
+    archive inspection of EXECD_LOG_FILE proves post-LoadConfig completion once
+    correlated to the current container start (even within the same ms as
+    RFC3339Nano StartedAt and non-UTC zap +HHMM offsets)."""
     commits: list[tuple[str, str, list[str] | None]] = []
 
     def commit(
@@ -1128,20 +1146,24 @@ def test_snapshot_supports_execd_log_file_redirection() -> None:
     ) -> None:
         commits.append((repository, tag, changes))
 
-    tar_buf = io.BytesIO()
+    # StartedAt is 2026-12-07T06:30:10.512890123Z (epoch 1796625010.512890123);
+    # zap's ISO8601TimeEncoder truncates sub-ms nanoseconds to .512+0800.
+    started_at = "2026-12-07T06:30:10.512890123Z"
     log_content = (
-        _persisted_config_log_line("/root/.execd/lifecycle.toml")
-        + b'{"level":"info","msg":"isolation: available=false isolator=none version="}\n'
+        _persisted_config_log_line(
+            "/root/.execd/lifecycle.toml",
+            ts="2026-12-07T14:30:10.512+0800",
+        )
+        + b'{"level":"info","ts":"2026-12-07T14:30:10.515+0800","msg":"isolation: available=false isolator=none version="}\n'
     )
-    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        info = tarfile.TarInfo(name="execd.log")
-        info.size = len(log_content)
-        tf.addfile(info, io.BytesIO(log_content))
-    tar_bytes = tar_buf.getvalue()
+    tar_bytes = _tar_single_file("execd.log", log_content, mtime=1796625010)
 
     container = _container(
         runtime="runc",
-        diff=[{"Path": "/root/.execd/lifecycle.toml"}],
+        diff=[
+            {"Path": "/root/.execd/lifecycle.toml"},
+            {"Path": "/var/log/execd.log"},
+        ],
         commit=commit,
     )
     container.attrs["Config"] = {
@@ -1149,6 +1171,11 @@ def test_snapshot_supports_execd_log_file_redirection() -> None:
             f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
             "EXECD_LOG_FILE=/var/log/execd.log",
         ]
+    }
+    container.attrs["State"] = {
+        "Running": True,
+        "Paused": False,
+        "StartedAt": started_at,
     }
     container.logs = lambda **kwargs: iter([b"OpenSandbox Execd\n"])
 
@@ -1176,6 +1203,161 @@ def test_snapshot_supports_execd_log_file_redirection() -> None:
             [f"ENV {OPENSANDBOX_LIFECYCLE}="],
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("env_entry", "diff_paths", "mtime", "log_content"),
+    [
+        # Inherited EXECD_LOG_FILE from previous snapshot image, untouched by current start.
+        (
+            "EXECD_LOG_FILE=/var/log/execd.log",
+            [{"Path": "/opt/opensandbox/.env"}],
+            1796624000,
+            _persisted_config_log_line(
+                "/root/.execd/lifecycle.toml",
+                ts="2026-12-07T06:13:20.100Z",
+            )
+            + b'{"level":"info","ts":"2026-12-07T06:13:20.105Z","msg":"isolation: available=false isolator=none version="}\n',
+        ),
+        # Current container already opened/appended pre-LoadConfig logs to inherited
+        # OPENSANDBOX_LOG_OUTPUT file (in diff + fresh mtime), but LoadConfig has not run yet.
+        (
+            "OPENSANDBOX_LOG_OUTPUT=/var/log/execd.log",
+            [{"Path": "/var/log/execd.log"}],
+            1796625011,
+            _persisted_config_log_line(
+                "/root/.execd/lifecycle.toml",
+                ts="2026-12-07T06:13:20.100Z",
+            )
+            + b'{"level":"info","ts":"2026-12-07T06:13:20.105Z","msg":"isolation: available=false isolator=none version="}\n'
+            + b'{"level":"warn","ts":"2026-12-07T06:30:11.010Z","msg":"qos: init mode is off"}\n',
+        ),
+        # Inherited rootfs log file with skewed future timestamp but absent from container diff.
+        (
+            "EXECD_LOG_FILE=/var/log/execd.log",
+            [{"Path": "/opt/opensandbox/.env"}],
+            1796629000,
+            _persisted_config_log_line(
+                "/root/.execd/lifecycle.toml",
+                ts="2026-12-07T07:36:40.000Z",
+            ),
+        ),
+    ],
+)
+def test_snapshot_rejects_inherited_file_log_before_current_execd_load_config(
+    env_entry: str,
+    diff_paths: list[dict[str, str]],
+    mtime: int,
+    log_content: bytes,
+) -> None:
+    """Restoring a snapshot that already contains EXECD_LOG_FILE / OPENSANDBOX_LOG_OUTPUT
+    with replacement hooks must fail closed until the current start logs post-LoadConfig."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    tar_bytes = _tar_single_file("execd.log", log_content, mtime=mtime)
+    container = _container(runtime="runc", diff=diff_paths, commit=commit)
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["echo","replacement"]}}}}',
+            env_entry,
+        ]
+    }
+    container.attrs["State"] = {
+        "Running": True,
+        "Paused": False,
+        "StartedAt": "2026-12-07T06:30:10.500000000Z",
+    }
+    container.logs = lambda **kwargs: iter([b"OpenSandbox Execd\n"])
+
+    def get_archive(path: str):
+        if path == "/var/log/execd.log":
+            return iter([tar_bytes]), {"name": "execd.log", "linkTarget": ""}
+        return iter(()), {"linkTarget": ""}
+
+    container.get_archive = get_archive
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimePreflightError, match="initializing lifecycle hooks"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-stale-file-log", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_not_ready"
+    assert commits == []
+
+
+def test_snapshot_skips_inherited_file_log_paths_and_validates_current_start_path() -> None:
+    """When EXECD_LOG_FILE appends after an inherited marker from an earlier boot,
+    path validation uses the current start's persisted path rather than the stale one."""
+    commits: list[tuple[str, str, list[str] | None]] = []
+
+    def commit(
+        *, repository: str, tag: str, changes: list[str] | None = None
+    ) -> None:
+        commits.append((repository, tag, changes))
+
+    log_content = (
+        _persisted_config_log_line(
+            "/root/.execd/lifecycle.toml",
+            ts="2026-12-07T06:10:00.100Z",
+        )
+        + _persisted_config_log_line(
+            "/mnt/vol/lifecycle.toml",
+            ts="2026-12-07T06:30:11.050Z",
+        )
+    )
+    tar_bytes = _tar_single_file("execd.log", log_content, mtime=1796625011)
+
+    container = _container(
+        runtime="runc",
+        diff=[{"Path": "/var/log/execd.log"}],
+        commit=commit,
+    )
+    container.attrs["Config"] = {
+        "Env": [
+            f'{OPENSANDBOX_LIFECYCLE}={{"preStart":{{"command":["true"]}}}}',
+            "EXECD_BOOTSTRAP_PRE_SCRIPT=/opt/pre.sh",
+            "EXECD_LOG_FILE=/var/log/execd.log",
+        ]
+    }
+    container.attrs["Mounts"] = [{"Type": "volume", "Destination": "/mnt/vol"}]
+    container.attrs["State"] = {
+        "Running": True,
+        "Paused": False,
+        "StartedAt": "2026-12-07T06:30:10.500000000Z",
+    }
+    container.logs = lambda **kwargs: iter([b"sourcing pre-script /opt/pre.sh\n"])
+
+    def get_archive(path: str):
+        if path == "/var/log/execd.log":
+            return iter([tar_bytes]), {"name": "execd.log", "linkTarget": ""}
+        return iter(()), {"linkTarget": ""}
+
+    container.get_archive = get_archive
+    docker_client = _docker_client(
+        containers=[container],
+        runtimes={"runc": {"path": "runc"}},
+    )
+
+    runtime = DockerSnapshotRuntime(docker_client)
+    with pytest.raises(SnapshotRuntimeUnsupportedError, match="docker commit excludes"):
+        runtime.preflight_create_snapshot("sbx-001")
+
+    status = runtime.create_snapshot("snap-appended-mounted", "sbx-001")
+    assert status is not None
+    assert status.state == SnapshotState.FAILED
+    assert status.reason == "snapshot_runtime_unsupported"
+    assert commits == []
 
 def test_create_snapshot_aborts_when_diff_inspection_fails() -> None:
     commits: list[tuple[str, str, list[str] | None]] = []

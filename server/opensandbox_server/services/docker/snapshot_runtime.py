@@ -24,10 +24,12 @@ persisted first and the commit runs in the service's background worker.
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
+import json
 import logging
 import posixpath
 import tarfile
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.utils import decode_json_header
@@ -122,6 +124,95 @@ def _is_gvisor_filestore_only_diff(diff_entries) -> bool:
     )
 
 
+def _parse_iso_timestamp(raw: Any) -> tuple[datetime, int] | None:
+    """Parse an RFC3339 / zap ISO8601 / epoch timestamp strictly into UTC.
+
+    Returns ``(utc_datetime, fractional_digits)`` or ``None`` when absent,
+    zero-valued, naive, or malformed. Compatible with Python 3.10's
+    ``datetime.fromisoformat`` (normalizes ``Z``, ``+HHMM``, and nanosecond
+    fractions).
+    """
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if raw <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(raw, tz=timezone.utc), 6
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    elif len(text) >= 5 and text[-5] in "+-" and text[-4:].isdigit():
+        text = f"{text[:-2]}:{text[-2:]}"
+
+    t_sep = text.find("T")
+    if t_sep == -1:
+        t_sep = text.find(" ")
+    dot_idx = text.find(".", t_sep + 1) if t_sep != -1 else -1
+
+    if dot_idx != -1:
+        main = text[:dot_idx]
+        rest = text[dot_idx + 1 :]
+        tz_pos = -1
+        for sep in ("+", "-"):
+            pos = rest.find(sep)
+            if pos != -1:
+                tz_pos = pos
+                break
+        if tz_pos <= 0:
+            return None
+        frac = rest[:tz_pos]
+        tz = rest[tz_pos:]
+        if not frac.isdigit():
+            return None
+        frac_digits = len(frac)
+        normalized = f"{main}.{frac[:6]:0<6}{tz}"
+    else:
+        frac_digits = 0
+        normalized = text
+
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    utc_dt = parsed.astimezone(timezone.utc)
+    if utc_dt.year <= 1:
+        return None
+    return utc_dt, frac_digits
+
+
+def _timestamp_at_or_after_start(record_ts: Any, started_at: datetime) -> bool:
+    """Return True when ``record_ts`` is at or after ``started_at``.
+
+    Zap's ``ISO8601TimeEncoder`` truncates sub-millisecond nanoseconds to 3
+    decimal digits, whereas Docker's ``State.StartedAt`` uses RFC3339Nano;
+    floor ``started_at`` to the log timestamp's sub-second precision when at
+    least millisecond-granular, never coarser than milliseconds.
+    """
+    parsed = _parse_iso_timestamp(record_ts)
+    if parsed is None:
+        return False
+    record_dt, frac_digits = parsed
+    if frac_digits >= 6:
+        threshold = started_at
+    elif frac_digits >= 3:
+        unit = 10 ** (6 - frac_digits)
+        threshold = started_at.replace(
+            microsecond=(started_at.microsecond // unit) * unit
+        )
+    else:
+        threshold = started_at
+    return record_dt >= threshold
+
+
 class _IterableByteReader:
     """Adapt a chunk iterator from ``get_archive`` into a streaming ``fileobj``."""
 
@@ -202,7 +293,7 @@ class DockerSnapshotRuntime:
                 diff_paths = (
                     self._read_diff_paths_best_effort(container)
                     if not hasattr(container, "top") and not hasattr(container, "logs")
-                    else []
+                    else None
                 )
                 self._validate_lifecycle_snapshot_safety(
                     container, diff_paths, sandbox_id=sandbox_id
@@ -447,7 +538,7 @@ class DockerSnapshotRuntime:
             f"snapshot. Reconfigure the container runtime with --overlay2=none."
         )
 
-    def _read_diff_paths_best_effort(self, container) -> list[str]:
+    def _read_diff_paths_strict(self, container) -> list[str] | None:
         try:
             if hasattr(container, "diff"):
                 return _diff_paths(container.diff())
@@ -456,8 +547,12 @@ class DockerSnapshotRuntime:
             if api is not None and hasattr(api, "diff") and container_id:
                 return _diff_paths(api.diff(container_id))
         except Exception:  # noqa: BLE001
-            return []
-        return []
+            return None
+        return None
+
+    def _read_diff_paths_best_effort(self, container) -> list[str]:
+        diff_paths = self._read_diff_paths_strict(container)
+        return diff_paths if diff_paths is not None else []
 
     @staticmethod
     def _container_env_map(container) -> dict[str, str]:
@@ -716,11 +811,10 @@ class DockerSnapshotRuntime:
             return False
         return any(path.endswith("/.execd/lifecycle.toml") for path in diff_paths)
 
-    @classmethod
     def _validate_lifecycle_snapshot_safety(
-        cls,
+        self,
         container,
-        diff_paths: list[str],
+        diff_paths: list[str] | None,
         *,
         sandbox_id: str,
     ) -> None:
@@ -732,23 +826,31 @@ class DockerSnapshotRuntime:
         when ``/tmp`` is mounted on tmpfs/bind, and relying on static inspect env
         alone misses ``EXECD_BOOTSTRAP_PRE_SCRIPT`` overrides.
         """
-        env_map = cls._container_env_map(container)
+        env_map = self._container_env_map(container)
         pre_script = env_map.get("EXECD_BOOTSTRAP_PRE_SCRIPT", "")
         has_pre_script = bool(pre_script)
-        excluded_mounts = cls._collect_excluded_mount_destinations(container)
-        static_candidates = cls._static_lifecycle_config_candidates(container, env_map)
+        excluded_mounts = self._collect_excluded_mount_destinations(container)
+        static_candidates = self._static_lifecycle_config_candidates(container, env_map)
 
-        materialized, logged_paths = cls._inspect_lifecycle_startup_logs(container)
+        materialized, logged_paths = self._inspect_lifecycle_startup_logs(container)
         if not materialized:
-            materialized, logged_paths = cls._inspect_lifecycle_file_logs(
-                container, env_map
+            effective_diff = (
+                diff_paths
+                if diff_paths is not None
+                else self._read_diff_paths_strict(container)
+            )
+            materialized, logged_paths = self._inspect_lifecycle_file_logs(
+                container,
+                env_map,
+                diff_paths=effective_diff,
+                excluded_mounts=excluded_mounts,
             )
         if not materialized and not has_pre_script:
-            cls._reject_paths_under_mounts(
+            self._reject_paths_under_mounts(
                 container, static_candidates, excluded_mounts, sandbox_id=sandbox_id
             )
-            if cls._minimal_stub_diff_shows_materialized(
-                container, env_map, diff_paths
+            if self._minimal_stub_diff_shows_materialized(
+                container, env_map, diff_paths or []
             ):
                 return
 
@@ -764,12 +866,12 @@ class DockerSnapshotRuntime:
             candidates = (
                 [raw_path] if raw_path == real_path else [raw_path, real_path]
             )
-            cls._reject_paths_under_mounts(
+            self._reject_paths_under_mounts(
                 container, candidates, excluded_mounts, sandbox_id=sandbox_id
             )
             if has_pre_script and raw_path not in static_candidates:
-                pre_script_path = cls._resolve_pre_script_path(container, pre_script)
-                cls._check_path_and_symlinks_against_mounts(
+                pre_script_path = self._resolve_pre_script_path(container, pre_script)
+                self._check_path_and_symlinks_against_mounts(
                     container,
                     pre_script_path,
                     excluded_mounts,
@@ -786,7 +888,7 @@ class DockerSnapshotRuntime:
                 f"path that docker commit excludes."
             )
 
-        cls._reject_paths_under_mounts(
+        self._reject_paths_under_mounts(
             container, static_candidates, excluded_mounts, sandbox_id=sandbox_id
         )
 
@@ -916,13 +1018,177 @@ class DockerSnapshotRuntime:
                 except Exception:  # noqa: BLE001
                     pass
 
+    @staticmethod
+    def _container_started_at(container) -> datetime | None:
+        attrs = getattr(container, "attrs", None) or {}
+        state = attrs.get("State")
+        if not isinstance(state, dict):
+            return None
+        parsed = _parse_iso_timestamp(state.get("StartedAt"))
+        return parsed[0] if parsed is not None else None
+
+    @classmethod
+    def _resolve_existing_container_path(cls, container, target_path: str) -> str | None:
+        normalized = posixpath.normpath(target_path)
+        pending = [part for part in normalized.split("/") if part]
+        current = "/"
+        hops = 0
+        while pending:
+            part = pending.pop(0)
+            candidate = posixpath.normpath(posixpath.join(current, part))
+            try:
+                stat = cls._stat_container_path(container, candidate)
+            except Exception:  # noqa: BLE001
+                return None
+            if stat is None:
+                return normalized
+            link_target = stat.get("linkTarget")
+            if isinstance(link_target, str) and link_target:
+                hops += 1
+                if hops > 40:
+                    return None
+                resolved_link = (
+                    posixpath.normpath(link_target)
+                    if link_target.startswith("/")
+                    else posixpath.normpath(posixpath.join(current, link_target))
+                )
+                pending = [p for p in resolved_link.split("/") if p] + pending
+                current = "/"
+            else:
+                current = candidate
+        return current
+
+    @classmethod
+    def _inspect_current_start_file_log_line(
+        cls, raw_line: bytes, *, started_at: datetime
+    ) -> tuple[bool, tuple[str, str] | None]:
+        if _PERSISTED_CONFIG_LOG_PREFIX not in raw_line and not any(
+            marker in raw_line for marker in _POST_LOAD_CONFIG_MARKERS
+        ):
+            return False, None
+        try:
+            record = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001
+            return False, None
+        if not isinstance(record, dict):
+            return False, None
+        if not _timestamp_at_or_after_start(record.get("ts"), started_at):
+            return False, None
+        msg = record.get("msg")
+        if not isinstance(msg, str):
+            return False, None
+        msg_bytes = msg.encode("utf-8", errors="surrogateescape")
+
+        prefix_idx = msg_bytes.find(_PERSISTED_CONFIG_LOG_PREFIX)
+        post_positions = [
+            pos
+            for marker in _POST_LOAD_CONFIG_MARKERS
+            if (pos := msg_bytes.find(marker)) != -1
+        ]
+        earliest_post_idx = min(post_positions) if post_positions else -1
+
+        if earliest_post_idx != -1 and (
+            prefix_idx == -1 or earliest_post_idx < prefix_idx
+        ):
+            return True, None
+
+        if prefix_idx != -1:
+            fragment = msg_bytes[prefix_idx:].splitlines()[0]
+            parsed = cls._parse_persisted_config_paths(fragment)
+            if parsed is not None:
+                return True, parsed
+        return False, None
+
+    @classmethod
+    def _scan_current_start_file_log_chunks(
+        cls, chunks: Any, *, started_at: datetime
+    ) -> tuple[bool, tuple[str, str] | None]:
+        max_scan_bytes = 128 * 1024 * 1024
+        max_line_bytes = 64 * 1024
+        buf = bytearray()
+        discarding_oversized_line = False
+        scanned = 0
+
+        for chunk in chunks:
+            if isinstance(chunk, str):
+                data = chunk.encode("utf-8", errors="replace")
+            elif isinstance(chunk, (bytes, bytearray)):
+                data = bytes(chunk)
+            else:
+                continue
+            if not data:
+                continue
+            remaining = max_scan_bytes - scanned
+            if remaining <= 0:
+                break
+            if len(data) > remaining:
+                data = data[:remaining]
+            scanned += len(data)
+
+            while b"\n" in data:
+                line_part, data = data.split(b"\n", 1)
+                if discarding_oversized_line:
+                    buf.clear()
+                    discarding_oversized_line = False
+                elif len(buf) + len(line_part) > max_line_bytes:
+                    buf.clear()
+                else:
+                    line = bytes(buf) + line_part if buf else line_part
+                    buf.clear()
+                    materialized, parsed = cls._inspect_current_start_file_log_line(
+                        line, started_at=started_at
+                    )
+                    if materialized:
+                        return True, parsed
+
+            if discarding_oversized_line:
+                pass
+            elif len(buf) + len(data) > max_line_bytes:
+                buf.clear()
+                discarding_oversized_line = True
+            else:
+                buf.extend(data)
+
+            if scanned >= max_scan_bytes:
+                break
+
+        if not discarding_oversized_line and buf:
+            materialized, parsed = cls._inspect_current_start_file_log_line(
+                bytes(buf), started_at=started_at
+            )
+            if materialized:
+                return True, parsed
+        return False, None
+
     @classmethod
     def _inspect_lifecycle_file_logs(
-        cls, container, env_map: dict[str, str]
+        cls,
+        container,
+        env_map: dict[str, str],
+        *,
+        diff_paths: list[str] | None,
+        excluded_mounts: list[str],
     ) -> tuple[bool, tuple[str, str] | None]:
-        """Inspect EXECD_LOG_FILE / OPENSANDBOX_LOG_OUTPUT when console logs have no marker."""
+        """Inspect EXECD_LOG_FILE / OPENSANDBOX_LOG_OUTPUT with current-start proof.
+
+        Snapshot images may already contain file logs from a previous container.
+        Accept file-log markers only when correlated to the current container
+        start: valid ``State.StartedAt``, writable-layer diff evidence for
+        unmounted rootfs log files, archive member mtime at or after the start
+        second, and a structured log ``ts`` at or after ``State.StartedAt``.
+        """
         if not hasattr(container, "get_archive"):
             return False, None
+        started_at = cls._container_started_at(container)
+        if started_at is None:
+            return False, None
+        min_mtime_sec = int(started_at.timestamp())
+        diff_set = (
+            {posixpath.normpath(p) for p in diff_paths}
+            if diff_paths is not None
+            else None
+        )
+
         working_dir = cls._container_working_dir(container)
         log_paths: list[str] = []
         execd_log_file = env_map.get("EXECD_LOG_FILE", "")
@@ -945,19 +1211,31 @@ class DockerSnapshotRuntime:
                         )
 
         for log_path in log_paths:
+            resolved_path = cls._resolve_existing_container_path(container, log_path)
+            if resolved_path is None:
+                continue
+            is_mounted = any(
+                cls._is_path_under_mount(resolved_path, dest)
+                or cls._is_path_under_mount(log_path, dest)
+                for dest in excluded_mounts
+            )
+            if not is_mounted and (diff_set is None or resolved_path not in diff_set):
+                continue
+
             reader = None
             try:
-                raw_stream, _ = container.get_archive(log_path)
+                raw_stream, _ = container.get_archive(resolved_path)
                 reader = _IterableByteReader(raw_stream)
-                with tarfile.open(fileobj=reader, mode="r|*") as archive:
+                with tarfile.open(fileobj=cast(Any, reader), mode="r|*") as archive:
                     for member in archive:
-                        if not member.isfile():
+                        if not member.isfile() or member.mtime < min_mtime_sec:
                             continue
                         member_fp = archive.extractfile(member)
                         if member_fp is None:
                             continue
-                        materialized, parsed = cls._scan_lifecycle_log_chunks(
-                            iter(lambda fp=member_fp: fp.read(65536), b"")
+                        materialized, parsed = cls._scan_current_start_file_log_chunks(
+                            iter(lambda fp=member_fp: fp.read(65536), b""),
+                            started_at=started_at,
                         )
                         if materialized:
                             return True, parsed
