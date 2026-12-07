@@ -1170,10 +1170,10 @@ spec:
                     type: string
                   checkpoint:
                     description: |-
-                      Checkpoint is the artifact-store checkpoint a Paused Sandbox resumes
-                      from. It is authoritative only while State is Pausing, Paused, or
-                      Resuming (see CheckpointActive); in any other state it must be read
-                      as "no checkpoint" and is cleared by the controller. A Paused
+                      Checkpoint is the artifact-store checkpoint a paused Sandbox resumes
+                      from. It is authoritative only while State is Pausing, Publishing,
+                      Paused, or Resuming (see CheckpointActive); in any other state it must
+                      be read as "no checkpoint" and is cleared by the controller. A Paused
                       Sandbox without a checkpoint cannot be resumed and must be reset.
                     properties:
                       artifactDigest:
@@ -1181,6 +1181,9 @@ spec:
                           ArtifactDigest is the sha256 of the manifest document. It addresses
                           the artifact set independently of ManifestRef.
                         type: string
+                      assignmentAttempt:
+                        format: int64
+                        type: integer
                       checkpointID:
                         description: |-
                           CheckpointID is the Fastlet-side task identity that produced the
@@ -1190,8 +1193,9 @@ spec:
                       fastletName:
                         description: |-
                           FastletName/FastletPodUID locate the Fastlet that captured the
-                          checkpoint. Diagnostics only: the Fastlet may already be gone and is
-                          never the resume target contract.
+                          checkpoint. While PublishState is Publishing they pin hard affinity and
+                          detached task observation; once Published they serve as soft affinity
+                          hints and diagnostics.
                         type: string
                       fastletPodUID:
                         description: |-
@@ -1199,15 +1203,34 @@ spec:
                           don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                           intent and helps make sure that UIDs and names do not get conflated.
                         type: string
+                      instanceGeneration:
+                        format: int64
+                        type: integer
                       manifestRef:
                         description: |-
-                          ManifestRef is the s3:// URI of the checkpoint manifest, published in
-                          the standard artifact-set layout (rootfs/vmstate/memory/SHA256SUMS).
+                          ManifestRef is the s3:// URI or immutable oci:// reference of the
+                          checkpoint manifest.
                         type: string
                       pausedAt:
                         description: PausedAt is when the checkpoint became durable
                           in the store.
                         format: date-time
+                        type: string
+                      publishState:
+                        description: |-
+                          PublishState distinguishes a checkpoint still uploading locally on the
+                          producing Fastlet (Publishing) from a remote-durable checkpoint
+                          (Published). Empty normalizes to Published.
+                        enum:
+                        - Publishing
+                        - Published
+                        type: string
+                      runtimeInstanceID:
+                        description: |-
+                          RuntimeInstanceID, InstanceGeneration, and AssignmentAttempt pin the
+                          source Sandbox identity fence captured at pause time so the controller
+                          can observe or clean up the checkpoint task after RuntimePublishing
+                          clears the live assignment.
                         type: string
                       sizeBytes:
                         description: SizeBytes is the total logical size of the published
@@ -1245,6 +1268,7 @@ spec:
                     - Creating
                     - Ready
                     - Pausing
+                    - Publishing
                     - Paused
                     - Resuming
                     - Stopping
@@ -1453,12 +1477,19 @@ spec:
                   don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                   intent and helps make sure that UIDs and names do not get conflated.
                 type: string
+              localConsumable:
+                description: |-
+                  LocalConsumable reports whether the producing Fastlet holds a pinned
+                  local copy of the snapshot artifacts during Publishing so consumers
+                  pinned to that Fastlet can use ManifestRef before remote upload ends.
+                type: boolean
               manifestRef:
                 description: |-
                   ManifestRef is the published s3:// manifest.json or immutable oci://
-                  snapfiles manifest reference. Set on Succeeded, and also on a Failed
-                  snapshot whose publication already completed (e.g. a mode-drift
-                  rejection) so deletion retains ownership of remote cleanup.
+                  snapfiles manifest reference. Set on Succeeded, on Publishing when
+                  LocalConsumable is true, and also on a Failed snapshot whose
+                  publication already completed (e.g. a mode-drift rejection) so deletion
+                  retains ownership of remote cleanup.
                 type: string
               message:
                 description: Message is the latest progress or failure reason.
