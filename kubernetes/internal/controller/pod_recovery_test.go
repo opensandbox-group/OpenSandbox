@@ -308,6 +308,21 @@ func TestReconcilePodRecovery(t *testing.T) {
 		require.False(t, ok)
 	})
 
+	t.Run("requeues a stuck pod until it reaches the threshold", func(t *testing.T) {
+		h := setup(t, "recovery-requeue")
+		h.reconcile()
+		h.sync(h.bs)
+
+		// A pod that failed right after creation produces no further events,
+		// so the reconciler has to come back once the threshold has passed.
+		result, err := h.r.Reconcile(testContext, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(h.bs)})
+		require.NoError(t, err)
+		require.Greater(t, result.RequeueAfter, 30*time.Second)
+		require.LessOrEqual(t, result.RequeueAfter, time.Minute)
+		require.NoError(t, apiClient.Get(testContext, client.ObjectKeyFromObject(h.pod), h.pod))
+		require.Nil(t, h.pod.DeletionTimestamp)
+	})
+
 	t.Run("respects replacement budget and resets on template update", func(t *testing.T) {
 		h := setup(t, "recovery-limit")
 		key := controllerutils.GetControllerKey(h.bs)

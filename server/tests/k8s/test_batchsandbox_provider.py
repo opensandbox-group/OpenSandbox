@@ -1293,7 +1293,10 @@ spec:
         assert resources["limits"] == {"cpu": "1", "memory": "1Gi"}
         assert resources["requests"] == {"cpu": "1", "memory": "1Gi"}
 
-    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "limits", [{"cpu": "2", "memory": "2Gi"}, {}], ids=["with-limits", "without-limits"]
+    )
+    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client, limits):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "sandbox-test", "uid": "uid"}
@@ -1305,7 +1308,7 @@ spec:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={"cpu": "2", "memory": "2Gi"},
+            resource_limits=limits,
             resource_requests={"cpu": "500m", "memory": "512Mi"},
             labels={},
             expires_at=datetime(2025, 12, 31, tzinfo=timezone.utc),
@@ -1315,7 +1318,7 @@ spec:
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         resources = body["spec"]["template"]["spec"]["containers"][0]["resources"]
 
-        assert resources["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert resources.get("limits") == (limits or None)
         assert resources["requests"] == {"cpu": "500m", "memory": "512Mi"}
 
     def test_create_workload_handles_empty_resource_limits(self, mock_k8s_client):
@@ -3161,6 +3164,54 @@ spec:
             "Pod sbx-0 container sandbox exited with code 0 at 2026-11-10T10:05:00Z"
         )
         assert result["last_transition_at"] == "2026-11-10T10:05:00Z"
+
+    @pytest.mark.parametrize(
+        ("phase", "condition_type", "state"),
+        [
+            ("Succeed", "Ready", "Running"),
+            ("Running", "Ready", "Running"),
+            ("Pausing", "Progressing", "Pausing"),
+            ("Paused", "Paused", "Paused"),
+            ("Resuming", "Progressing", "Resuming"),
+            ("Failed", "PodFailed", "Failed"),
+            ("Failed", "ResumeFailed", "Failed"),
+            ("Failed", "PauseFailed", "Failed"),
+        ],
+    )
+    def test_get_status_reports_when_the_phase_was_entered(self, phase, condition_type, state):
+        """The controller keeps only True conditions, stamped when they turn on,
+        so the phase's condition marks the transition, not the creation time."""
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {
+                "phase": phase,
+                "conditions": [
+                    {
+                        "type": condition_type,
+                        "status": "True",
+                        "reason": "Observed",
+                        "lastTransitionTime": "2026-11-10T10:05:00Z",
+                    }
+                ],
+            },
+            "metadata": {"creationTimestamp": "2026-11-10T10:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == state
+        assert result["last_transition_at"] == "2026-11-10T10:05:00Z"
+
+    def test_get_status_falls_back_to_creation_time_without_a_phase_condition(self):
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Paused"},
+            "metadata": {"creationTimestamp": "2026-11-10T10:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["last_transition_at"] == "2026-11-10T10:00:00Z"
 
     def test_get_status_failed_uses_condition_message(self):
         provider = BatchSandboxProvider(MagicMock())
