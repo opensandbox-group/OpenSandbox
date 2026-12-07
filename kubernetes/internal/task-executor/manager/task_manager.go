@@ -36,6 +36,16 @@ const (
 	reasonPostStopHookCompleted = "PostStopHookCompleted"
 )
 
+type startAttempt struct {
+	id        uint64
+	name      string
+	task      *types.Task
+	workTask  *types.Task
+	startCtx  context.Context
+	cancel    context.CancelFunc
+	persisted bool
+}
+
 type taskManager struct {
 	mu    sync.RWMutex
 	tasks map[string]*types.Task // name -> task
@@ -44,7 +54,16 @@ type taskManager struct {
 	executor runtime.Executor
 	config   *config.Config
 
-	stopping map[string]bool
+	pendingDeletes map[string]bool
+
+	starting    map[string]*startAttempt
+	stopping    map[string]bool
+	persisting  map[string]int
+	persistCond *sync.Cond
+	inflightWG  sync.WaitGroup
+	nextStart   uint64
+	started     bool
+	stopped     bool
 
 	stopCh chan struct{}
 	doneCh chan struct{}
@@ -62,15 +81,21 @@ func NewTaskManager(cfg *config.Config, taskStore store.TaskStore, exec runtime.
 		return nil, fmt.Errorf("executor cannot be nil")
 	}
 
-	return &taskManager{
-		tasks:    make(map[string]*types.Task),
-		store:    taskStore,
-		executor: exec,
-		config:   cfg,
-		stopping: make(map[string]bool),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
-	}, nil
+	mgr := &taskManager{
+		tasks:      make(map[string]*types.Task),
+		store:      taskStore,
+		executor:   exec,
+		config:     cfg,
+		starting:   make(map[string]*startAttempt),
+		stopping:   make(map[string]bool),
+		persisting: make(map[string]int),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+
+		pendingDeletes: make(map[string]bool),
+	}
+	mgr.persistCond = sync.NewCond(&mgr.mu)
+	return mgr, nil
 }
 
 // isTaskActive checks if the task is counting towards the concurrency limit
@@ -103,65 +128,18 @@ func (m *taskManager) Create(ctx context.Context, task *types.Task) (*types.Task
 	if task.Name == "" {
 		return nil, fmt.Errorf("task name cannot be empty")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, exists := m.tasks[task.Name]; exists {
-		return nil, fmt.Errorf("task %s already exists", task.Name)
+	attempt, err := m.reserveTaskLocked(ctx, task)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 
-	if m.countActiveTasks() >= maxConcurrentTasks {
-		return nil, fmt.Errorf("maximum concurrent tasks (%d) reached, cannot create new task", maxConcurrentTasks)
-	}
-
-	if err := m.store.Create(ctx, task); err != nil {
-		return nil, fmt.Errorf("failed to persist task: %w", err)
-	}
-
-	if err := m.executor.Start(ctx, task); err != nil {
-		// Persist the task in Failed state so the scheduler can observe the failure
-		// and surface it in BatchSandbox status, rather than silently discarding it.
-		reason := "StartFailed"
-		var startErr *types.StartError
-		if errors.As(err, &startErr) {
-			reason = startErr.Reason
-		}
-		now := time.Now()
-		task.Status = types.Status{
-			State: types.TaskStateFailed,
-			SubStatuses: []types.SubStatus{{
-				Reason:     reason,
-				Message:    err.Error(),
-				ExitCode:   1,
-				FinishedAt: &now,
-			}},
-		}
-		if updateErr := m.store.Update(ctx, task); updateErr != nil {
-			klog.ErrorS(updateErr, "failed to persist failed task status after Start error", "name", task.Name)
-		}
-		m.tasks[task.Name] = task
-		return nil, fmt.Errorf("failed to start task: %w", err)
-	}
-
-	if status, err := m.executor.Inspect(ctx, task); err == nil {
-		task.Status = *status
-		// Persist the PID and initial status
-		if err := m.store.Update(ctx, task); err != nil {
-			klog.ErrorS(err, "failed to persist initial task status", "name", task.Name)
-		}
-	} else {
-		klog.ErrorS(err, "failed to inspect task after start", "name", task.Name)
-	}
-
-	if task.Status.State == "" {
-		task.Status.State = types.TaskStatePending
-	}
-
-	m.tasks[task.Name] = task
-
-	klog.InfoS("task created successfully", "name", task.Name)
-	return task, nil
+	return m.executeStartAttempt(ctx, attempt)
 }
 
 // Sync synchronizes the current task list with the desired state
@@ -169,41 +147,77 @@ func (m *taskManager) Sync(ctx context.Context, desired []*types.Task) ([]*types
 	if desired == nil {
 		return nil, fmt.Errorf("desired task list cannot be nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	desiredMap := make(map[string]*types.Task)
+	desiredMap := make(map[string]*types.Task, len(desired))
 	for _, task := range desired {
 		if task != nil && task.Name != "" {
 			desiredMap[task.Name] = task
 		}
 	}
 
-	var syncErrors []error
+	var (
+		syncErrors     []error
+		deletePersists []*types.Task
+		startAttempts  []*startAttempt
+	)
 
+	m.mu.Lock()
 	for name, task := range m.tasks {
 		if _, ok := desiredMap[name]; !ok {
-			if err := m.softDeleteLocked(ctx, task); err != nil {
-				klog.ErrorS(err, "failed to delete task during sync", "name", name)
-				syncErrors = append(syncErrors, fmt.Errorf("failed to delete task %s: %w", name, err))
+			if target, needPersist := m.markTaskDeletedLocked(name, task); needPersist {
+				deletePersists = append(deletePersists, target)
 			}
 		}
 	}
 
 	for name, task := range desiredMap {
 		if _, exists := m.tasks[name]; !exists {
-			if err := m.createTaskLocked(ctx, task); err != nil {
+			attempt, err := m.reserveTaskLocked(ctx, task)
+			if err != nil {
 				klog.ErrorS(err, "failed to create task during sync", "name", name)
 				syncErrors = append(syncErrors, fmt.Errorf("failed to create task %s: %w", name, err))
+				continue
 			}
+			startAttempts = append(startAttempts, attempt)
 		}
 	}
 
-	if len(syncErrors) > 0 {
-		return m.listTasksLocked(), errors.Join(syncErrors...)
+	if len(deletePersists) == 0 && len(startAttempts) == 0 {
+		current := m.listTasksLocked()
+		m.mu.Unlock()
+		if len(syncErrors) > 0 {
+			return current, errors.Join(syncErrors...)
+		}
+		return current, nil
 	}
-	return m.listTasksLocked(), nil
+	m.mu.Unlock()
+
+	storeCtx := context.WithoutCancel(ctx)
+	for _, target := range deletePersists {
+		if err := m.finishSoftDeletePersist(storeCtx, target.Name, target); err != nil {
+			klog.ErrorS(err, "failed to delete task during sync", "name", target.Name)
+			syncErrors = append(syncErrors, fmt.Errorf("failed to delete task %s: %w", target.Name, err))
+		}
+	}
+
+	for _, attempt := range startAttempts {
+		if _, err := m.executeStartAttempt(ctx, attempt); err != nil {
+			klog.ErrorS(err, "failed to create task during sync", "name", attempt.name)
+			syncErrors = append(syncErrors, fmt.Errorf("failed to create task %s: %w", attempt.name, err))
+		}
+	}
+
+	m.mu.RLock()
+	current := m.listTasksLocked()
+	m.mu.RUnlock()
+
+	if len(syncErrors) > 0 {
+		return current, errors.Join(syncErrors...)
+	}
+	return current, nil
 }
 
 func (m *taskManager) Get(ctx context.Context, name string) (*types.Task, error) {
@@ -212,21 +226,23 @@ func (m *taskManager) Get(ctx context.Context, name string) (*types.Task, error)
 	}
 
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	task, exists := m.tasks[name]
 	if !exists {
+		m.mu.RUnlock()
 		return nil, fmt.Errorf("task %s not found", name)
 	}
+	snapshot := cloneTask(task)
+	m.mu.RUnlock()
 
-	return task, nil
+	return snapshot, nil
 }
 
 func (m *taskManager) List(ctx context.Context) ([]*types.Task, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	tasks := m.listTasksLocked()
+	m.mu.RUnlock()
 
-	return m.listTasksLocked(), nil
+	return tasks, nil
 }
 
 // Delete removes a task by marking it for deletion
@@ -234,32 +250,94 @@ func (m *taskManager) Delete(ctx context.Context, name string) error {
 	if name == "" {
 		return fmt.Errorf("task name cannot be empty")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	task, exists := m.tasks[name]
 	if !exists {
+		m.mu.Unlock()
+		return nil
+	}
+	target, needPersist := m.markTaskDeletedLocked(name, task)
+	m.mu.Unlock()
+
+	if !needPersist {
 		return nil
 	}
 
-	return m.softDeleteLocked(ctx, task)
+	return m.finishSoftDeletePersist(context.WithoutCancel(ctx), name, target)
 }
 
-// softDeleteLocked marks a task for deletion
-func (m *taskManager) softDeleteLocked(ctx context.Context, task *types.Task) error {
+func (m *taskManager) acquirePersistLocked(name string) {
+	for m.persisting[name] > 0 {
+		m.persistCond.Wait()
+	}
+	m.persisting[name] = 1
+}
+
+func (m *taskManager) releasePersistLocked(name string) {
+	delete(m.persisting, name)
+	m.persistCond.Broadcast()
+}
+
+func (m *taskManager) markTaskDeletedLocked(name string, task *types.Task) (*types.Task, bool) {
+	if task == nil {
+		return nil, false
+	}
 	if task.DeletionTimestamp != nil {
-		return nil
+		return task, m.pendingDeletes[name]
 	}
 
 	now := time.Now()
 	task.DeletionTimestamp = &now
 
-	if err := m.store.Update(ctx, task); err != nil {
+	if attempt, starting := m.starting[name]; starting {
+		attempt.cancel()
+		klog.InfoS("in-flight task start canceled for deletion", "name", name)
+		if !attempt.persisted && m.persisting[name] == 0 {
+			delete(m.starting, name)
+			delete(m.tasks, name)
+			return nil, false
+		}
+	}
+
+	// Track the write before releasing the lock so overlapping requests join it.
+	m.pendingDeletes[name] = true
+	return task, true
+}
+
+func (m *taskManager) finishSoftDeletePersist(ctx context.Context, name string, target *types.Task) error {
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	if m.tasks[name] != target || !m.pendingDeletes[name] {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil
+	}
+	if attempt := m.starting[name]; attempt != nil && !attempt.persisted {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil
+	}
+	snap := cloneTask(target)
+	m.mu.Unlock()
+
+	err := m.store.Update(ctx, snap)
+
+	m.mu.Lock()
+	if err == nil {
+		delete(m.pendingDeletes, name)
+	}
+	m.releasePersistLocked(name)
+	m.mu.Unlock()
+
+	if err != nil {
 		return fmt.Errorf("failed to mark task for deletion: %w", err)
 	}
 
-	klog.InfoS("task marked for deletion", "name", task.Name)
+	klog.InfoS("task marked for deletion", "name", name)
 	return nil
 }
 
@@ -271,6 +349,9 @@ func (m *taskManager) Start(ctx context.Context) {
 		klog.ErrorS(err, "failed to recover tasks from store")
 	}
 
+	m.mu.Lock()
+	m.started = true
+	m.mu.Unlock()
 	go m.reconcileLoop(ctx)
 
 	klog.InfoS("task manager started")
@@ -278,75 +359,427 @@ func (m *taskManager) Start(ctx context.Context) {
 
 func (m *taskManager) Stop() {
 	klog.InfoS("stopping task manager")
-	close(m.stopCh)
-	<-m.doneCh
+	m.mu.Lock()
+	if !m.stopped {
+		m.stopped = true
+		close(m.stopCh)
+		for _, attempt := range m.starting {
+			attempt.cancel()
+		}
+	}
+	wasStarted := m.started
+	m.mu.Unlock()
+	if wasStarted {
+		<-m.doneCh
+	}
+	m.inflightWG.Wait()
 	klog.InfoS("task manager stopped")
 }
 
-// createTaskLocked creates a task without acquiring the lock
-func (m *taskManager) createTaskLocked(ctx context.Context, task *types.Task) error {
+func (m *taskManager) reserveTaskLocked(ctx context.Context, task *types.Task) (*startAttempt, error) {
 	if task == nil || task.Name == "" {
-		return fmt.Errorf("invalid task")
+		return nil, fmt.Errorf("invalid task")
+	}
+	if m.stopped {
+		return nil, fmt.Errorf("task manager is stopped")
 	}
 
 	if _, exists := m.tasks[task.Name]; exists {
-		return fmt.Errorf("task %s already exists", task.Name)
+		return nil, fmt.Errorf("task %s already exists", task.Name)
 	}
 
 	if m.countActiveTasks() >= maxConcurrentTasks {
-		return fmt.Errorf("maximum concurrent tasks (%d) reached, cannot create new task", maxConcurrentTasks)
+		return nil, fmt.Errorf("maximum concurrent tasks (%d) reached, cannot create new task", maxConcurrentTasks)
 	}
 
-	if err := m.store.Create(ctx, task); err != nil {
-		return fmt.Errorf("failed to persist task: %w", err)
+	reserved := cloneTask(task)
+	reserved.DeletionTimestamp = nil
+	reserved.Status = types.Status{
+		State: types.TaskStatePending,
 	}
+	workTask := cloneTask(reserved)
 
-	if err := m.executor.Start(ctx, task); err != nil {
-		reason := "StartFailed"
-		var startErr *types.StartError
-		if errors.As(err, &startErr) {
-			reason = startErr.Reason
-		}
-		now := time.Now()
-		task.Status = types.Status{
-			State: types.TaskStateFailed,
-			SubStatuses: []types.SubStatus{{
-				Reason:     reason,
-				Message:    err.Error(),
-				ExitCode:   1,
-				FinishedAt: &now,
-			}},
-		}
-		if updateErr := m.store.Update(ctx, task); updateErr != nil {
-			klog.ErrorS(updateErr, "failed to persist failed task status after Start error", "name", task.Name)
-		}
-		m.tasks[task.Name] = task
-		return fmt.Errorf("failed to start task: %w", err)
+	startCtx, startCancel := context.WithCancel(ctx)
+	m.nextStart++
+	attempt := &startAttempt{
+		id:       m.nextStart,
+		name:     reserved.Name,
+		task:     reserved,
+		workTask: workTask,
+		startCtx: startCtx,
+		cancel:   startCancel,
 	}
-
-	if status, err := m.executor.Inspect(ctx, task); err == nil {
-		task.Status = *status
-		// Persist the PID and initial status
-		if err := m.store.Update(ctx, task); err != nil {
-			klog.ErrorS(err, "failed to persist initial task status", "name", task.Name)
-		}
-	} else {
-		klog.ErrorS(err, "failed to inspect task after start", "name", task.Name)
-	}
-
-	m.tasks[task.Name] = task
-	return nil
+	m.tasks[reserved.Name] = reserved
+	m.starting[reserved.Name] = attempt
+	m.inflightWG.Add(1)
+	return attempt, nil
 }
 
-// listTasksLocked returns all tasks without acquiring the lock
+func (m *taskManager) isAttemptDeleted(name string, attempt *startAttempt) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.starting[name] != attempt || attempt.task.DeletionTimestamp != nil
+}
+
+func (m *taskManager) executeStartAttempt(ctx context.Context, attempt *startAttempt) (*types.Task, error) {
+	defer m.inflightWG.Done()
+	defer attempt.cancel()
+
+	name := attempt.name
+	workTask := attempt.workTask
+	storeCtx := context.WithoutCancel(ctx)
+
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	if m.starting[name] != attempt || attempt.task.DeletionTimestamp != nil {
+		if m.starting[name] == attempt {
+			delete(m.starting, name)
+			delete(m.tasks, name)
+			delete(m.pendingDeletes, name)
+		}
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start task: task %s was deleted before startup", name)
+	}
+	createSnap := cloneTask(workTask)
+	m.mu.Unlock()
+
+	createErr := m.store.Create(storeCtx, createSnap)
+
+	m.mu.Lock()
+	if createErr != nil {
+		if m.starting[name] == attempt {
+			delete(m.starting, name)
+			delete(m.tasks, name)
+			delete(m.pendingDeletes, name)
+		}
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to persist task: %w", createErr)
+	}
+	if m.starting[name] != attempt {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start task: task %s start superseded", name)
+	}
+	attempt.persisted = true
+	deletedDuringCreate := attempt.task.DeletionTimestamp != nil
+	m.releasePersistLocked(name)
+	m.mu.Unlock()
+
+	if deletedDuringCreate {
+		m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, false, true)
+		return nil, fmt.Errorf("failed to start task: task %s was deleted before startup", name)
+	}
+
+	if err := m.executor.Start(attempt.startCtx, workTask); err != nil {
+		return m.handleFailedStartAttempt(storeCtx, name, attempt, workTask, err)
+	}
+
+	if m.isAttemptDeleted(name, attempt) {
+		m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, true, false)
+		return nil, fmt.Errorf("failed to start task: task %s was deleted during startup", name)
+	}
+
+	status, inspectErr := m.executor.Inspect(storeCtx, workTask)
+	if inspectErr != nil {
+		klog.ErrorS(inspectErr, "failed to inspect task after start", "name", name)
+	}
+
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	if m.starting[name] != attempt {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start task: task %s start superseded", name)
+	}
+	if attempt.task.DeletionTimestamp != nil {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, true, false)
+		return nil, fmt.Errorf("failed to start task: task %s was deleted during startup", name)
+	}
+	if inspectErr == nil && status != nil {
+		attempt.task.Status = *status
+	}
+	if attempt.task.Status.State == "" {
+		attempt.task.Status.State = types.TaskStatePending
+	}
+	var persistSnap *types.Task
+	if inspectErr == nil && status != nil {
+		persistSnap = cloneTask(attempt.task)
+	} else {
+		m.releasePersistLocked(name)
+	}
+	m.mu.Unlock()
+
+	if persistSnap != nil {
+		if err := m.store.Update(storeCtx, persistSnap); err != nil {
+			klog.ErrorS(err, "failed to persist initial task status", "name", name)
+		}
+		m.mu.Lock()
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+	}
+
+	m.mu.Lock()
+	if m.starting[name] != attempt {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start task: task %s start superseded", name)
+	}
+	if attempt.task.DeletionTimestamp != nil {
+		m.mu.Unlock()
+		m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, true, true)
+		return nil, fmt.Errorf("failed to start task: task %s was deleted during startup", name)
+	}
+	delete(m.starting, name)
+	result := cloneTask(attempt.task)
+	m.mu.Unlock()
+
+	klog.InfoS("task created successfully", "name", name)
+	return result, nil
+}
+
+func (m *taskManager) handleFailedStartAttempt(
+	storeCtx context.Context,
+	name string,
+	attempt *startAttempt,
+	workTask *types.Task,
+	startErr error,
+) (*types.Task, error) {
+	// Persist the task in Failed state so the scheduler can observe the failure
+	// and surface it in BatchSandbox status, rather than silently discarding it.
+	reason := "StartFailed"
+	var typedErr *types.StartError
+	if errors.As(startErr, &typedErr) {
+		reason = typedErr.Reason
+	}
+	now := time.Now()
+	failedStatus := types.Status{
+		State: types.TaskStateFailed,
+		SubStatuses: []types.SubStatus{{
+			Reason:     reason,
+			Message:    startErr.Error(),
+			ExitCode:   1,
+			FinishedAt: &now,
+		}},
+	}
+
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	if m.starting[name] != attempt {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return nil, fmt.Errorf("failed to start task: %w", startErr)
+	}
+	attempt.task.Status = failedStatus
+	if attempt.task.DeletionTimestamp != nil {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, false, false)
+		return nil, fmt.Errorf("failed to start task: %w", startErr)
+	}
+	persistSnap := cloneTask(attempt.task)
+	m.mu.Unlock()
+
+	if updateErr := m.store.Update(storeCtx, persistSnap); updateErr != nil {
+		klog.ErrorS(updateErr, "failed to persist failed task status after Start error", "name", name)
+	}
+
+	m.mu.Lock()
+	m.releasePersistLocked(name)
+	if m.starting[name] == attempt {
+		if attempt.task.DeletionTimestamp != nil {
+			m.mu.Unlock()
+			m.cleanupCanceledStartAttempt(storeCtx, name, attempt, workTask, false, true)
+			return nil, fmt.Errorf("failed to start task: %w", startErr)
+		}
+		delete(m.starting, name)
+	}
+	m.mu.Unlock()
+
+	return nil, fmt.Errorf("failed to start task: %w", startErr)
+}
+
+func (m *taskManager) cleanupCanceledStartAttempt(
+	storeCtx context.Context,
+	name string,
+	attempt *startAttempt,
+	workTask *types.Task,
+	started bool,
+	ensureDeletionPersisted bool,
+) {
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	var ensureDeletedSnap *types.Task
+	if ensureDeletionPersisted && m.starting[name] == attempt && attempt.persisted {
+		ensureDeletedSnap = cloneTask(attempt.task)
+	} else {
+		m.releasePersistLocked(name)
+	}
+	m.mu.Unlock()
+
+	if ensureDeletedSnap != nil {
+		if err := m.store.Update(storeCtx, ensureDeletedSnap); err != nil {
+			klog.ErrorS(err, "failed to persist deletion timestamp before stop cleanup", "name", name)
+		}
+		m.mu.Lock()
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+	}
+
+	var stopErr error
+	ranStop := false
+	if started || hasPostStopHook(workTask) {
+		ranStop = true
+		if err := m.executor.Stop(storeCtx, workTask); err != nil {
+			stopErr = err
+			klog.ErrorS(err, "failed to stop task after canceled startup", "name", name)
+		}
+	}
+
+	if stopErr != nil {
+		var inspectedStatus *types.Status
+		if started {
+			if st, err := m.executor.Inspect(storeCtx, workTask); err == nil {
+				inspectedStatus = st
+			}
+		}
+		reason := "StopFailed"
+		var typedStopErr *types.StopError
+		if errors.As(stopErr, &typedStopErr) {
+			reason = typedStopErr.Reason
+		}
+
+		m.mu.Lock()
+		m.acquirePersistLocked(name)
+		if m.starting[name] != attempt {
+			m.releasePersistLocked(name)
+			m.mu.Unlock()
+			return
+		}
+		delete(m.starting, name)
+		attempt.persisted = false
+
+		if started && inspectedStatus != nil && !isTerminalState(inspectedStatus.State) && !isPostStopFinishedReason(reason) {
+			attempt.task.Status = *inspectedStatus
+			snap := cloneTask(attempt.task)
+			m.mu.Unlock()
+
+			if err := m.store.Update(storeCtx, snap); err != nil {
+				klog.ErrorS(err, "failed to persist active status after stop failure", "name", name)
+			}
+
+			m.mu.Lock()
+			m.releasePersistLocked(name)
+			m.mu.Unlock()
+			return
+		}
+
+		if started && inspectedStatus != nil {
+			attempt.task.Status = *inspectedStatus
+		}
+		m.persistStopFailureLocked(storeCtx, name, stopErr)
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return
+	}
+
+	m.mu.Lock()
+	m.acquirePersistLocked(name)
+	if m.starting[name] != attempt {
+		m.releasePersistLocked(name)
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if !isTerminalState(attempt.task.Status.State) {
+		attempt.task.Status.State = types.TaskStateFailed
+		if len(attempt.task.Status.SubStatuses) == 0 {
+			attempt.task.Status.SubStatuses = []types.SubStatus{{
+				Reason:     "StartCanceled",
+				Message:    "Task deleted during startup",
+				ExitCode:   1,
+				FinishedAt: &now,
+			}}
+		}
+	}
+	if ranStop && hasPostStopHook(workTask) && !statusHasPostStopFinished(attempt.task.Status) {
+		attempt.task.Status.SubStatuses = append(attempt.task.Status.SubStatuses, types.SubStatus{
+			Reason:     reasonPostStopHookCompleted,
+			FinishedAt: &now,
+		})
+	}
+	attempt.persisted = false
+	persistSnap := cloneTask(attempt.task)
+	m.mu.Unlock()
+
+	// Persist terminal cleanup state (plus postStop completion when applicable)
+	// before attempting the destructive delete so a crash or delete error cannot
+	// strand a deletion-marked Pending task or rerun postStop on recovery.
+	if updateErr := m.store.Update(storeCtx, persistSnap); updateErr != nil {
+		klog.ErrorS(updateErr, "failed to persist terminal status before store delete", "name", name)
+	}
+
+	storeDelErr := m.store.Delete(storeCtx, name)
+	if storeDelErr != nil {
+		klog.ErrorS(storeDelErr, "failed to delete canceled startup task from store", "name", name)
+	}
+
+	m.mu.Lock()
+	m.releasePersistLocked(name)
+	if m.starting[name] != attempt {
+		m.mu.Unlock()
+		return
+	}
+	delete(m.starting, name)
+	if storeDelErr == nil {
+		delete(m.tasks, name)
+		delete(m.pendingDeletes, name)
+		delete(m.stopping, name)
+		m.mu.Unlock()
+		klog.InfoS("task deleted after canceled startup", "name", name)
+		return
+	}
+	m.mu.Unlock()
+}
+
+// listTasksLocked returns cloned snapshots of all tasks without acquiring the lock
 func (m *taskManager) listTasksLocked() []*types.Task {
 	tasks := make([]*types.Task, 0, len(m.tasks))
 	for _, task := range m.tasks {
 		if task != nil {
-			tasks = append(tasks, task)
+			tasks = append(tasks, cloneTask(task))
 		}
 	}
 	return tasks
+}
+
+func cloneTask(task *types.Task) *types.Task {
+	if task == nil {
+		return nil
+	}
+	cp := *task
+	if task.DeletionTimestamp != nil {
+		ts := *task.DeletionTimestamp
+		cp.DeletionTimestamp = &ts
+	}
+	if len(task.Status.SubStatuses) > 0 {
+		subs := make([]types.SubStatus, len(task.Status.SubStatuses))
+		for i, sub := range task.Status.SubStatuses {
+			if sub.StartedAt != nil {
+				startedAt := *sub.StartedAt
+				sub.StartedAt = &startedAt
+			}
+			if sub.FinishedAt != nil {
+				finishedAt := *sub.FinishedAt
+				sub.FinishedAt = &finishedAt
+			}
+			subs[i] = sub
+		}
+		cp.Status.SubStatuses = subs
+	}
+	return &cp
 }
 
 func (m *taskManager) recoverTasks(ctx context.Context) error {
@@ -375,6 +808,26 @@ func (m *taskManager) recoverTasks(ctx context.Context) error {
 		status = &mergedStatus
 		if shouldPreservePersistedStatus(task.Status, *status) {
 			status = &task.Status
+		} else if task.DeletionTimestamp != nil && status.State == types.TaskStatePending {
+			// A deleting task whose runtime reports Pending on recovery never
+			// spawned a process before the restart; normalize it to Failed so
+			// reconcile runs postStop at most once and finalizes deletion.
+			now := time.Now()
+			normalized := types.Status{
+				State: types.TaskStateFailed,
+				SubStatuses: []types.SubStatus{{
+					Reason:     "StartCanceled",
+					Message:    "Task startup did not complete before executor restart",
+					ExitCode:   1,
+					FinishedAt: &now,
+				}},
+			}
+			normalized = mergePostStopFinishedStatus(task.Status, normalized)
+			status = &normalized
+			task.Status = *status
+			if err := m.store.Update(ctx, cloneTask(task)); err != nil {
+				klog.ErrorS(err, "failed to persist normalized status for deleting task during recovery", "name", task.Name)
+			}
 		}
 
 		if shouldDropRecoveredTask(task, persistedState, status.State) {
@@ -438,6 +891,10 @@ func (m *taskManager) reconcileTasks(ctx context.Context) {
 	var tasksToDelete []string
 
 	for name, task := range m.tasks {
+		if m.starting[name] != nil {
+			continue
+		}
+
 		observed, ok := m.observeTaskLocked(ctx, name, task)
 		if !ok {
 			continue
@@ -447,12 +904,14 @@ func (m *taskManager) reconcileTasks(ctx context.Context) {
 			m.enqueueStopLocked(ctx, task, name, observed.state, decision.reason)
 		}
 
-		if shouldFinalizeTaskDeletion(task, observed, m.stopping[name]) {
+		if shouldFinalizeTaskDeletion(task, observed, m.stopping[name]) && m.persisting[name] == 0 {
 			klog.InfoS("task terminated, finalizing deletion", "name", name)
 			tasksToDelete = append(tasksToDelete, name)
 		}
 
-		m.persistObservedStatusLocked(ctx, name, task, observed, m.stopping[name])
+		if m.persisting[name] == 0 {
+			m.persistObservedStatusLocked(ctx, name, task, observed, m.stopping[name])
+		}
 	}
 
 	m.deleteFinalizedTasksLocked(ctx, tasksToDelete)
@@ -542,10 +1001,15 @@ func decideTaskStop(task *types.Task, observed observedTaskStatus, alreadyStoppi
 }
 
 func (m *taskManager) enqueueStopLocked(ctx context.Context, task *types.Task, name string, state types.TaskState, reason string) {
+	if m.stopped {
+		return
+	}
 	klog.InfoS("stopping task", "name", name, "reason", reason, "current_state", state)
 	m.stopping[name] = true
+	m.inflightWG.Add(1)
 
 	go func(t *types.Task, taskName, stopReason string) {
+		defer m.inflightWG.Done()
 		defer func() {
 			m.mu.Lock()
 			delete(m.stopping, taskName)
@@ -556,17 +1020,21 @@ func (m *taskManager) enqueueStopLocked(ctx context.Context, task *types.Task, n
 		if err := m.executor.Stop(ctx, t); err != nil {
 			klog.ErrorS(err, "failed to stop task", "name", taskName)
 			m.mu.Lock()
+			m.acquirePersistLocked(taskName)
 			m.persistStopFailureLocked(ctx, taskName, err)
+			m.releasePersistLocked(taskName)
 			m.mu.Unlock()
 		} else if hasPostStopHook(t) {
 			stoppedStatus := m.inspectAfterStop(ctx, t, taskName)
 
 			m.mu.Lock()
+			m.acquirePersistLocked(taskName)
 			m.persistPostStopSuccessLocked(ctx, taskName, stoppedStatus)
+			m.releasePersistLocked(taskName)
 			m.mu.Unlock()
 		}
 		klog.InfoS("task stopped", "name", taskName)
-	}(task, name, reason)
+	}(cloneTask(task), name, reason)
 }
 
 func (m *taskManager) inspectAfterStop(ctx context.Context, task *types.Task, name string) *types.Status {
@@ -663,6 +1131,7 @@ func (m *taskManager) deleteFinalizedTasksLocked(ctx context.Context, tasksToDel
 		}
 
 		delete(m.tasks, name)
+		delete(m.pendingDeletes, name)
 		delete(m.stopping, name)
 		klog.InfoS("task deleted successfully", "name", name)
 	}
