@@ -4594,14 +4594,26 @@ class TestDockerVolumeValidation:
 
         assert raised is pull_failed
 
-    def test_pvc_volume_auto_created_when_not_found(self, mock_docker):
+    @pytest.mark.parametrize("cleanup", [False, True])
+    @pytest.mark.parametrize("won_creation", [True, False])
+    def test_pvc_volume_creation_tracks_only_the_winner(self, mock_docker, cleanup, won_creation):
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
-        mock_client.api.inspect_volume.side_effect = [
-            DockerNotFound("volume not found"),
-            {"Name": "my-volume", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/my-volume/_data"},
-        ]
-        mock_client.api.create_volume.return_value = {}
+        mock_client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
+
+        def create_volume(name, labels):
+            assert labels["opensandbox.io/volume-managed-by"] == "server"
+            token_key = "opensandbox.io/volume-creation-token" if cleanup else "opensandbox.io/workspace-uid"
+            assert labels[token_key]
+            actual_labels = dict(labels)
+            if not won_creation:
+                actual_labels[token_key] = "another-creator"
+            created = {"Name": name, "Driver": "local", "Labels": actual_labels}
+            mock_client.api.inspect_volume.side_effect = None
+            mock_client.api.inspect_volume.return_value = created
+            return created
+
+        mock_client.api.create_volume.side_effect = create_volume
         mock_docker.from_env.return_value = mock_client
 
         cfg = _app_config()
@@ -4609,18 +4621,18 @@ class TestDockerVolumeValidation:
 
         volume = Volume(
             name="data",
-            pvc=PVC(claim_name="my-volume"),
+            pvc=PVC(claim_name="my-volume", delete_on_sandbox_termination=cleanup),
             mount_path="/mnt/data",
             read_only=False,
         )
         vol_info, auto_created = service._validate_pvc_volume(volume)
 
-        mock_client.api.create_volume.assert_called_once_with(
-            name="my-volume",
-            labels={"opensandbox.io/volume-managed-by": "server"},
-        )
+        mock_client.api.create_volume.assert_called_once()
         assert vol_info["Name"] == "my-volume"
-        assert auto_created is True
+        assert auto_created is won_creation
+        if not cleanup:
+            service._cleanup_managed_volumes("old-sandbox", ["my-volume"])
+            mock_client.api.remove_volume.assert_not_called()
 
     def test_ossfs_inline_credentials_missing_rejected(self, mock_docker):
         mock_client = MagicMock()

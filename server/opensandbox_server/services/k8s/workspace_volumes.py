@@ -96,6 +96,8 @@ def _summary(pvc: Any) -> WorkspaceVolume:
 
 
 class WorkspaceVolumeService:
+    api_errors = staticmethod(volume_api_errors)
+
     def __init__(self, client: K8sClient, resolve_namespace: Callable[[], str], default_size: str):
         self.client = client
         self.resolve_namespace = resolve_namespace

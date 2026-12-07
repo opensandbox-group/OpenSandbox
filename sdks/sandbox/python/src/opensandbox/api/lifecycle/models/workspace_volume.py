@@ -35,8 +35,8 @@ class WorkspaceVolume:
     Attributes:
         claim_name (str):
         uid (str):
-        volume_name (None | str): Name of the bound PV.
-        phase (str): Kubernetes PVC phase.
+        volume_name (None | str): Bound PV name on Kubernetes or named volume on Docker.
+        phase (str): Kubernetes PVC phase or Bound on Docker.
         deletion_pending (bool):
         labels (WorkspaceVolumeLabels):
     """

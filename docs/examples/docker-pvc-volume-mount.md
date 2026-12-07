@@ -15,6 +15,14 @@ The `pvc` backend is a runtime-neutral abstraction. In Kubernetes it maps to a P
 For all Docker volume backends (`host`, `pvc`, and `ossfs`), `mountPath` must resolve to a non-root path, must not contain `:`, and must be unique after POSIX path normalization, both within the request and against paths the server mounts itself (`docker.sandbox_binds` destinations, the execd isolation directory when isolation is enabled, and `/oem` for Windows sandboxes). For example, `/mnt/data`, `/mnt/data/`, and `/mnt/./data` identify the same destination. Invalid destinations return HTTP 400 with `VOLUME::INVALID_MOUNT_PATH` before volume provisioning. Nested destinations such as `/mnt/data` and `/mnt/data/cache`, and the same source mounted at distinct destinations, are supported.
 :::
 
+## Manage retained workspaces through the Lifecycle API
+
+On the single-tenant Docker runtime, use `POST /v1/volumes` with `{"claimName":"task-work","labels":{"task":"example"}}` to create a local named volume before starting a sandbox. Mount it with `pvc.claimName: task-work` and `createIfNotExists: false`. `GET /v1/volumes?labels=task%3Dexample` finds matching volumes after a restart. Docker ignores the Kubernetes provisioning hints `storage`, `storageClass`, and `accessModes`.
+
+The same API can inspect and release new volumes auto-created by a sandbox with `createIfNotExists: true` and `deleteOnSandboxTermination: false`. Task labels are set during explicit volume creation. `GET /v1/volumes/task-work` returns the volume UID, Docker volume name, phase `Bound`, and referencing sandbox IDs. After archiving, call `DELETE /v1/volumes/task-work?uid=<uid>`. A stale UID, a pending sandbox mount, or a referencing container (including a stopped container or a `subPath` bind) returns `409`. Successful deletion and subsequent retries return `204`.
+
+Run a single Lifecycle server process per Docker daemon when managing workspaces. The Docker daemon is the ownership boundary. Docker removes volumes by name, so perform managed-volume lifecycle operations through this server to keep the UID check ordered with deletion. Volumes created outside OpenSandbox, volumes created before workspace UID labels were introduced, and volumes created for automatic termination cleanup retain their existing mount and cleanup behavior. The workspace API does not adopt them. To migrate data from an older retained volume, stop its writers, copy its contents into a newly created workspace, and verify the copy before switching sandboxes.
+
 ## Why Named Volumes over Host Paths?
 
 | | Host path (`host` backend) | Named volume (`pvc` backend) |

@@ -122,7 +122,7 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
 ) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]:
-    """Create a tenant-owned workspace PVC independently of a sandbox
+    """Create a workspace volume independently of a sandbox
 
     Args:
         body (CreateWorkspaceVolumeRequest):
@@ -151,7 +151,7 @@ def sync(
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
 ) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume | None:
-    """Create a tenant-owned workspace PVC independently of a sandbox
+    """Create a workspace volume independently of a sandbox
 
     Args:
         body (CreateWorkspaceVolumeRequest):
@@ -175,7 +175,7 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
 ) -> Response[ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume]:
-    """Create a tenant-owned workspace PVC independently of a sandbox
+    """Create a workspace volume independently of a sandbox
 
     Args:
         body (CreateWorkspaceVolumeRequest):
@@ -202,7 +202,7 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     body: CreateWorkspaceVolumeRequest,
 ) -> ErrorResponse | RequestValidationErrorResponse | WorkspaceVolume | None:
-    """Create a tenant-owned workspace PVC independently of a sandbox
+    """Create a workspace volume independently of a sandbox
 
     Args:
         body (CreateWorkspaceVolumeRequest):

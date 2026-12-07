@@ -45,7 +45,7 @@ tags:
   - name: Sandboxes
     description: Provision and transition sandboxes through their lifecycle
   - name: Volumes
-    description: Manage tenant-owned workspace PVCs on the Kubernetes runtime
+    description: Manage workspace volumes on the Kubernetes and single-tenant Docker runtimes
   - name: Snapshots
     description: Create, list, and delete persistent sandbox snapshots
   - name: Templates
@@ -876,7 +876,7 @@ paths:
     post:
       tags: [Volumes]
       operationId: createWorkspaceVolume
-      summary: Create a tenant-owned workspace PVC independently of a sandbox
+      summary: Create a workspace volume independently of a sandbox
       requestBody:
         required: true
         content:
@@ -885,7 +885,7 @@ paths:
               $ref: '#/components/schemas/CreateWorkspaceVolumeRequest'
       responses:
         '201':
-          description: Claim created. Binding can wait for a consumer.
+          description: Workspace created. Kubernetes binding can wait for a consumer. Docker creates a local named volume and ignores Kubernetes provisioning hints.
           content:
             application/json:
               schema:
@@ -899,7 +899,7 @@ paths:
         '422':
           $ref: '#/components/responses/RequestValidationFailed'
         '501':
-          description: Workspace volume management requires Kubernetes.
+          description: The runtime does not support workspace volume management.
           content:
             application/json:
               schema:
@@ -935,7 +935,7 @@ paths:
         '422':
           $ref: '#/components/responses/RequestValidationFailed'
         '501':
-          description: Workspace volume management requires Kubernetes.
+          description: The runtime does not support workspace volume management.
           content:
             application/json:
               schema:
@@ -954,7 +954,7 @@ paths:
       summary: Inspect a workspace volume and its caller-visible sandbox references
       responses:
         '200':
-          description: Current PVC and sandbox reference information.
+          description: Current workspace volume and sandbox reference information.
           content:
             application/json:
               schema:
@@ -968,7 +968,7 @@ paths:
         '422':
           $ref: '#/components/responses/RequestValidationFailed'
         '501':
-          description: Workspace volume management requires Kubernetes.
+          description: The runtime does not support workspace volume management.
           content:
             application/json:
               schema:
@@ -982,7 +982,7 @@ paths:
       parameters:
         - in: query
           name: uid
-          description: Expected PVC UID. A mismatch returns a conflict.
+          description: Expected workspace volume UID. A mismatch returns a conflict.
           schema: { type: string, format: uuid }
       responses:
         '202':
@@ -1000,7 +1000,7 @@ paths:
         '422':
           $ref: '#/components/responses/RequestValidationFailed'
         '501':
-          description: Workspace volume management requires Kubernetes.
+          description: The runtime does not support workspace volume management.
           content:
             application/json:
               schema:
@@ -1828,8 +1828,8 @@ components:
       properties:
         claimName: { type: string }
         uid: { type: string }
-        volumeName: { type: string, nullable: true, description: Name of the bound PV. }
-        phase: { type: string, description: Kubernetes PVC phase. }
+        volumeName: { type: string, nullable: true, description: Bound PV name on Kubernetes or named volume on Docker. }
+        phase: { type: string, description: Kubernetes PVC phase or Bound on Docker. }
         deletionPending: { type: boolean }
         labels:
           type: object

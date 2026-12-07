@@ -113,6 +113,7 @@ from opensandbox_server.services.helpers import (
     validate_upstream_proxy_request,
 )
 from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
+from opensandbox_server.services.docker.workspace_volumes import DockerWorkspaceVolumeService
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
@@ -187,6 +188,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Failed to initialize Docker service: {str(e)}.{hint}",
                 },
             )
+        self.workspace_volumes = DockerWorkspaceVolumeService(self.docker_client.api)
         self._expiration_lock = Lock()
         self._lifecycle_locks_guard = Lock()
         self._lifecycle_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
@@ -679,12 +681,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)
-                result = self._provision_sandbox(
-                    sandbox_id, request, created_at, expires_at, resource_limits,
-                    pvc_inspect_cache, auto_created_volumes,
-                    sandbox_env=sandbox_env, egress_env=egress_env,
-                )
+                claims = {v.pvc.claim_name for v in request.volumes or [] if v.pvc}
+                with self.workspace_volumes.mounting(claims, sandbox_id):
+                    pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)
+                    result = self._provision_sandbox(
+                        sandbox_id, request, created_at, expires_at, resource_limits,
+                        pvc_inspect_cache, auto_created_volumes,
+                        sandbox_env=sandbox_env, egress_env=egress_env,
+                    )
                 loop.call_soon_threadsafe(future.set_result, result)
             except BaseException as exc:
                 # _provision_sandbox only removes these when it fails inside its

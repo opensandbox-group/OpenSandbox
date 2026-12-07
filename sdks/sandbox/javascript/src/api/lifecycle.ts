@@ -426,7 +426,7 @@ export interface paths {
         /** List the caller's workspace volumes in claim name order */
         get: operations["listWorkspaceVolumes"];
         put?: never;
-        /** Create a tenant-owned workspace PVC independently of a sandbox */
+        /** Create a workspace volume independently of a sandbox */
         post: operations["createWorkspaceVolume"];
         delete?: never;
         options?: never;
@@ -1184,9 +1184,9 @@ export interface components {
         WorkspaceVolume: {
             claimName: string;
             uid: string;
-            /** @description Name of the bound PV. */
+            /** @description Bound PV name on Kubernetes or named volume on Docker. */
             volumeName: string | null;
-            /** @description Kubernetes PVC phase. */
+            /** @description Kubernetes PVC phase or Bound on Docker. */
             phase: string;
             deletionPending: boolean;
             labels: {
@@ -3297,7 +3297,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             422: components["responses"]["RequestValidationFailed"];
-            /** @description Workspace volume management requires Kubernetes. */
+            /** @description The runtime does not support workspace volume management. */
             501: {
                 headers: {
                     [name: string]: unknown;
@@ -3322,7 +3322,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Claim created. Binding can wait for a consumer. */
+            /** @description Workspace created. Kubernetes binding can wait for a consumer. Docker creates a local named volume and ignores Kubernetes provisioning hints. */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -3335,7 +3335,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["RequestValidationFailed"];
-            /** @description Workspace volume management requires Kubernetes. */
+            /** @description The runtime does not support workspace volume management. */
             501: {
                 headers: {
                     [name: string]: unknown;
@@ -3358,7 +3358,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Current PVC and sandbox reference information. */
+            /** @description Current workspace volume and sandbox reference information. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3371,7 +3371,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             422: components["responses"]["RequestValidationFailed"];
-            /** @description Workspace volume management requires Kubernetes. */
+            /** @description The runtime does not support workspace volume management. */
             501: {
                 headers: {
                     [name: string]: unknown;
@@ -3386,7 +3386,7 @@ export interface operations {
     releaseWorkspaceVolume: {
         parameters: {
             query?: {
-                /** @description Expected PVC UID. A mismatch returns a conflict. */
+                /** @description Expected workspace volume UID. A mismatch returns a conflict. */
                 uid?: string;
             };
             header?: never;
@@ -3416,7 +3416,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["RequestValidationFailed"];
-            /** @description Workspace volume management requires Kubernetes. */
+            /** @description The runtime does not support workspace volume management. */
             501: {
                 headers: {
                     [name: string]: unknown;

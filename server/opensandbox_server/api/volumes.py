@@ -26,29 +26,29 @@ from opensandbox_server.api.schema import (
     WorkspaceVolume,
     WorkspaceVolumeDetail,
 )
-from opensandbox_server.services.k8s.workspace_volumes import (
-    WorkspaceVolumeService,
-    volume_api_errors,
-)
+from opensandbox_server.services.docker.workspace_volumes import DockerWorkspaceVolumeService
+from opensandbox_server.services.k8s.workspace_volumes import WorkspaceVolumeService
+
+WorkspaceBackend = WorkspaceVolumeService | DockerWorkspaceVolumeService
 
 router = APIRouter(prefix="/volumes", tags=["Volumes"])
 
 
-def _volume_service() -> Iterator[WorkspaceVolumeService]:
+def _volume_service() -> Iterator[WorkspaceBackend]:
     service = getattr(lifecycle.sandbox_service, "workspace_volumes", None)
     if service is None:
         raise HTTPException(
             501,
             detail={
                 "code": "VOLUME::UNSUPPORTED",
-                "message": "Workspace volumes require Kubernetes.",
+                "message": "This runtime does not support workspace volumes.",
             },
         )
-    with volume_api_errors():
+    with service.api_errors():
         yield service
 
 
-VolumeService = Annotated[WorkspaceVolumeService, Depends(_volume_service)]
+VolumeService = Annotated[WorkspaceBackend, Depends(_volume_service)]
 ClaimPath = Annotated[ClaimName, Path(alias="claimName")]
 
 

@@ -31,6 +31,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.docker.workspace_volumes import WORKSPACE_UID_LABEL, provisioning_labels
 from opensandbox_server.services.docker.windows_profile import (
     WINDOWS_OEM_MOUNT_PATH,
     WINDOWS_OEM_VOLUME_PREFIX,
@@ -245,13 +246,13 @@ class DockerVolumesMixin:
         except DockerNotFound:
             if volume.pvc.create_if_not_exists:
                 try:
-                    self.docker_client.api.create_volume(
-                        name=volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
-                    )
-                    logger.info(f"Auto-created Docker named volume '{volume_name}'")
+                    labels = provisioning_labels(retained=not volume.pvc.delete_on_sandbox_termination)
+                    self.docker_client.api.create_volume(name=volume_name, labels=labels)
                     vol_info = self.docker_client.api.inspect_volume(volume_name)
-                    auto_created = True
+                    actual_labels = vol_info.get("Labels") or {}
+                    auto_created = all(actual_labels.get(key) == value for key, value in labels.items())
+                    if auto_created:
+                        logger.info(f"Auto-created Docker named volume '{volume_name}'")
                 except DockerException as create_exc:
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -463,21 +464,21 @@ class DockerVolumesMixin:
         """
         Remove Docker named volumes that were auto-created for this sandbox.
 
-        Only volumes whose ``opensandbox.io/volume-managed-by`` label equals
-        ``"server"`` are removed.  Pre-existing volumes are never touched.
+        A stale cleanup list must not remove a retained workspace that reused
+        the name. Older termination-managed volumes have no UID label.
         Errors are logged but do not propagate — volume cleanup is best-effort.
         """
         for name in volume_names:
             try:
-                vol_info = self.docker_client.api.inspect_volume(name)
-                vol_labels = vol_info.get("Labels") or {}
-                if vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
-                    logger.debug(
-                        f"sandbox={sandbox_id} | volume '{name}' not managed "
-                        "by server, skipping removal"
-                    )
-                    continue
-                self.docker_client.api.remove_volume(name)
+                with self.workspace_volumes.volume_change(name):
+                    vol_info = self.docker_client.api.inspect_volume(name)
+                    vol_labels = vol_info.get("Labels") or {}
+                    if vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server" or WORKSPACE_UID_LABEL in vol_labels:
+                        logger.debug(
+                            f"sandbox={sandbox_id} | skipping termination cleanup for volume '{name}'"
+                        )
+                        continue
+                    self.docker_client.api.remove_volume(name)
                 logger.info(f"sandbox={sandbox_id} | removed managed volume '{name}'")
             except DockerNotFound:
                 logger.debug(
