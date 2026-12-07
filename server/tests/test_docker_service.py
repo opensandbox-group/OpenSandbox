@@ -6802,6 +6802,140 @@ async def test_create_sandbox_does_not_retry_on_non_port_error(mock_docker):
     mock_release.assert_called_once_with(bindings)
 
 
+def _egress_sidecar_start_error(cause_message: str) -> HTTPException:
+    error = HTTPException(
+        status_code=500,
+        detail={
+            "code": SandboxErrorCodes.CONTAINER_START_FAILED,
+            "message": "Egress sidecar container failed to start.",
+        },
+    )
+    error.__cause__ = DockerException(cause_message)
+    return error
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_retries_egress_sidecar_with_fresh_ports(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="opensandbox/egress:latest")
+    service = DockerSandboxService(config=cfg)
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+        networkPolicy=NetworkPolicy(default_action="deny", egress=[]),
+    )
+
+    reserved_error = _egress_sidecar_start_error(
+        "500 Server Error: ports are not available: exposing port TCP 0.0.0.0:49870: "
+        "listen tcp4 0.0.0.0:49870: bind: An attempt was made to access a socket in a way "
+        "forbidden by its access permissions."
+    )
+    sidecar = MagicMock()
+    sidecar.id = "sidecar-123"
+    started_ports = []
+
+    def mock_start_sidecar(**kwargs):
+        started_ports.append((kwargs["host_execd_port"], kwargs["host_http_port"]))
+        if len(started_ports) == 1:
+            raise reserved_error
+        return sidecar
+
+    first_bindings = {
+        "44772": ("0.0.0.0", 49870),
+        "8080": ("0.0.0.0", 49871),
+        "18080": ("0.0.0.0", 49872),
+    }
+    second_bindings = {
+        "44772": ("0.0.0.0", 41077),
+        "8080": ("0.0.0.0", 41078),
+        "18080": ("0.0.0.0", 41079),
+    }
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_start_egress_sidecar", side_effect=mock_start_sidecar),
+        patch.object(
+            service, "_create_and_start_container", return_value=MagicMock()
+        ) as mock_create,
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            side_effect=[first_bindings, second_bindings],
+        ) as mock_allocate,
+        patch(
+            "opensandbox_server.services.docker.docker_service.release_port_bindings"
+        ) as mock_release,
+    ):
+        await service.create_sandbox(request)
+
+    assert started_ports == [(49870, 49871), (41077, 41078)]
+    assert mock_allocate.call_count == 2
+    # Once for the refused ports, once for the bindings the started sidecar owns.
+    assert mock_release.call_count == 2
+    mock_release.assert_any_call(first_bindings)
+
+    labels = mock_create.call_args.args[3]
+    assert labels["opensandbox.io/embedding-proxy-port"] == "41077"
+    assert labels["opensandbox.io/http-port"] == "41078"
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_does_not_retry_egress_sidecar_on_non_port_error(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="opensandbox/egress:latest")
+    service = DockerSandboxService(config=cfg)
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+        networkPolicy=NetworkPolicy(default_action="deny", egress=[]),
+    )
+
+    start_error = _egress_sidecar_start_error("500 Server Error: driver failed to start container")
+    bindings = {
+        "44772": ("0.0.0.0", 49870),
+        "8080": ("0.0.0.0", 49871),
+        "18080": ("0.0.0.0", 49872),
+    }
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_start_egress_sidecar", side_effect=start_error) as mock_start_sidecar,
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value=bindings,
+        ) as mock_allocate,
+        patch(
+            "opensandbox_server.services.docker.docker_service.release_port_bindings"
+        ) as mock_release,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await service.create_sandbox(request)
+
+    assert exc.value is start_error
+    mock_start_sidecar.assert_called_once()
+    mock_allocate.assert_called_once()
+    mock_release.assert_called_once_with(bindings)
+
+
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])
 def test_delete_preserves_dependencies_until_application_removal(tmp_path, failed_operation):
