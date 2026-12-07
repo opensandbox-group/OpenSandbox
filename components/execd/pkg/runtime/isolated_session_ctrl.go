@@ -952,16 +952,6 @@ func (r *IsolatedRunner) DeleteIsolatedSession(id string) error {
 	return nil
 }
 
-// DiffUpper returns an error (Phase 2).
-func (r *IsolatedRunner) DiffUpper(id string, w io.Writer) error {
-	return fmt.Errorf("diff not implemented yet")
-}
-
-// CommitUpper returns an error (Phase 2).
-func (r *IsolatedRunner) CommitUpper(id string) error {
-	return fmt.Errorf("commit not implemented yet")
-}
-
 // GetMergedView returns a VFS whose individual calls acquire session operation
 // leases. Callers that retain a handle returned by Open must instead use
 // GetMergedViewWithLease so the lease covers the handle's full lifetime.

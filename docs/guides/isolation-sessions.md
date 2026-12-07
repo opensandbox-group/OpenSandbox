@@ -386,16 +386,13 @@ curl -s http://localhost:44772/v1/isolated/capabilities
   "setpriv_available": true,
   "userns_available": false,
   "setpriv_net_available": true,
-  "userns_net_available": false,
-  "commit_supported": false,
-  "diff_supported": false
+  "userns_net_available": false
 }
 ```
 
 - `available: false` — the trusted native workload gate is missing or untrusted, bubblewrap is missing, or the host can't create the required namespaces (missing `CAP_SYS_ADMIN`, restricted user-ns sysctl, etc.).
 - `setpriv_available` / `userns_available` — whether sessions with `uid_mode: "setpriv"` or `"userns"` can be created. `setpriv_available` reflects only execd's **default** UID/GID; a session that requests a different UID/GID may still return `503 NOT_SUPPORTED` when identity switching is unavailable.
 - `setpriv_net_available` / `userns_net_available` — whether the uid mode can also create the private network namespace required by `share_net: false`. In setpriv mode bwrap's loopback setup needs `CAP_NET_ADMIN` in the execd container; userns mode owns its network namespace and usually tracks `userns_available`. When a request asks for `share_net: false` in a mode whose flag is false, execd rejects it up front with `503 NOT_SUPPORTED` and a diagnostic message instead of failing inside bubblewrap with an opaque workload-gate error.
-- `commit_supported` / `diff_supported` — Phase 2 stubs, currently return `503`.
 
 ---
 
@@ -431,13 +428,12 @@ Deleting an overlay session can restore admission once its cleanup succeeds and 
 
 BatchSandbox creation rejects requests that enable execd isolation when the administrator's container template explicitly drops `SYS_ADMIN`. The server does not override the administrator's capability drop.
 
-Note: `/capabilities` reports `available: false` when the native workload gate cannot be opened as a trusted executable or when bwrap itself cannot be started (missing binary or missing namespace capabilities). A missing `overlayfs` does **not** flip `available` — the overlay probe only influences Phase 2 `commit`/`diff` support, and default overlay-mode session creation can still fail at runtime on such hosts. If you rely on `workspace.mode: "overlay"`, verify `overlayfs` support directly on the host.
+Note: `/capabilities` reports `available: false` when the native workload gate cannot be opened as a trusted executable or when bwrap itself cannot be started (missing binary or missing namespace capabilities). `/capabilities` does **not** probe `overlayfs`, so a missing `overlayfs` does not flip `available` and default overlay-mode session creation can still fail at runtime on such hosts. If you rely on `workspace.mode: "overlay"`, verify `overlayfs` support directly on the host.
 
 ---
 
 ## Limitations
 
-- **`diff` / `commit` are Phase 2 stubs**, currently return `503`.
 - **No hardware-level guarantee.** Namespaces + seccomp only; pair with a secure runtime for kernel-exploit defense.
 - **Linux only.** Non-Linux builds return `available: false`.
 - **Serialized runs per session** — create multiple sessions for parallelism.
