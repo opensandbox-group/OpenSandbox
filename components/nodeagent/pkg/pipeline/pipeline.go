@@ -76,6 +76,8 @@ type Pipeline struct {
 	log      logger.Logger
 	onError  func(error)
 
+	releaseReplayFence func()
+
 	mu             sync.Mutex
 	workers        map[string]*worker
 	handoffs       map[string]<-chan struct{}
@@ -184,7 +186,11 @@ func New(cfg Config, source api.Source, sink api.Sink, store finalizeStore, targ
 		cancelWorkers()
 		return nil, err
 	}
-	return &Pipeline{cfg: cfg, source: source, sink: sink, state: store, targetID: targetID, log: log.Named("pipeline"), onError: onError, workers: make(map[string]*worker), handoffs: make(map[string]<-chan struct{}), workerCtx: workerCtx, cancelWorkers: cancelWorkers, workerErrors: make(chan error, 1), sandboxBytes: make(map[string]int64), budgetChanged: make(chan struct{}, 1), limiters: make(map[string]*rate.Limiter), limiterUsers: make(map[string]int), metrics: metrics}, nil
+	var releaseReplayFence func()
+	if fenced, ok := source.(api.FinalizeReplayFence); ok {
+		releaseReplayFence = fenced.HoldFinalizeReplay()
+	}
+	return &Pipeline{cfg: cfg, source: source, sink: sink, state: store, targetID: targetID, log: log.Named("pipeline"), onError: onError, releaseReplayFence: releaseReplayFence, workers: make(map[string]*worker), handoffs: make(map[string]<-chan struct{}), workerCtx: workerCtx, cancelWorkers: cancelWorkers, workerErrors: make(chan error, 1), sandboxBytes: make(map[string]int64), budgetChanged: make(chan struct{}, 1), limiters: make(map[string]*rate.Limiter), limiterUsers: make(map[string]int), metrics: metrics}, nil
 }
 
 // Run first replays interrupted finalizations from the state DB, then routes
@@ -193,6 +199,9 @@ func New(cfg Config, source api.Source, sink api.Sink, store finalizeStore, targ
 func (p *Pipeline) Run(ctx context.Context, events <-chan api.SourceEvent) error {
 	if err := p.reconcileFinalizeIntents(ctx); err != nil {
 		return err
+	}
+	if p.releaseReplayFence != nil {
+		p.releaseReplayFence()
 	}
 	for {
 		select {
@@ -733,6 +742,9 @@ func (p *Pipeline) clearHandoff(worker *worker) {
 // first, workers are canceled and their queued events are released; the
 // returned error joins the deadline and Sink close errors.
 func (p *Pipeline) Close(ctx context.Context) error {
+	if p.releaseReplayFence != nil {
+		p.releaseReplayFence()
+	}
 	p.mu.Lock()
 	shouldClose := false
 	if !p.closed {
