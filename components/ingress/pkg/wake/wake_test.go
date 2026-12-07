@@ -21,11 +21,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 	"github.com/stretchr/testify/require"
@@ -495,33 +497,35 @@ func TestWakeEndsImmediatelyOnPermanentRejection(t *testing.T) {
 	require.Equal(t, 1, resumeCalls) // no retry churn
 }
 
-func TestWakeJoinerSharesRemainingBudget(t *testing.T) {
-	ownerStart := time.Now()
+func TestWakeJoinerUsesIndependentParkBudgetOnSharedFlight(t *testing.T) {
 	ownerReleased := make(chan struct{})
 	lifecycle := &scriptedLifecycle{
-		probes:     []probeCall{pausedProbe("ckpt-1")},
+		probes:     []probeCall{pausedProbe("ckpt-1"), readyProbe()},
 		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
 		resumeErrs: []error{nil},
 	}
 	lifecycle.resumeHook = func() {
 		<-ownerReleased
 	}
-	waker, _ := newTestWaker(t, Config{ParkBudget: 400 * time.Millisecond, ParkMax: 8, RetryInterval: time.Millisecond}, lifecycle)
+	waker, scripted := newTestWaker(t, Config{ParkBudget: 150 * time.Millisecond, ParkMax: 8, RestoreMax: 2, RetryInterval: time.Millisecond}, lifecycle)
 
-	ownerErr := make(chan error, 1)
-	go func() {
-		ownerErr <- waker.Wake(context.Background(), wakeTarget)
-	}()
-	time.Sleep(200 * time.Millisecond) // joiner arrives mid-flight
+	// Owner starts the flight and exhausts its own 150ms ParkBudget while the
+	// background restore remains in flight.
+	require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+	require.Len(t, waker.permits, 1)
 
+	// A subsequent arrival after the owner's budget elapsed joins the same
+	// in-flight restore with its own independent 150ms ParkBudget instead of
+	// acquiring a second permit or issuing a duplicate ResumeSandbox RPC.
+	joinerStart := time.Now()
 	joinerErr := waker.Wake(context.Background(), wakeTarget)
 	require.ErrorIs(t, joinerErr, ErrBudgetExhausted)
-	// The joiner's wait is bounded by the OWNER's budget (~400ms from owner
-	// start), not its own arrival plus the full budget.
-	require.Less(t, time.Since(ownerStart), 600*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(joinerStart), 120*time.Millisecond)
+	require.Len(t, waker.permits, 1)
+	resumeCalls, _ := scripted.snapshot()
+	require.Equal(t, 1, resumeCalls)
 
 	close(ownerReleased)
-	require.ErrorIs(t, <-ownerErr, ErrBudgetExhausted)
 }
 
 func TestWakeCancelsWhenClientLeaves(t *testing.T) {
@@ -580,15 +584,14 @@ func TestAcquireFlightJoinsWhileQueuedOnPermit(t *testing.T) {
 	var joinErr error
 	go func() {
 		defer close(acquired)
-		joined, _, joinErr = waker.acquireFlight(context.Background(), wakeTarget, "ckpt-1", time.Now().Add(time.Second))
+		joined, _, joinErr = waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(time.Second))
 	}()
 	time.Sleep(20 * time.Millisecond) // the starter is now queued on the permit
 
 	// A flight for the same sandbox appears while it waits.
 	live := &flight{
-		key:      flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
-		deadline: time.Now().Add(5 * time.Second),
-		done:     make(chan struct{}),
+		key:  flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID},
+		done: make(chan struct{}),
 	}
 	close(live.done)
 	waker.flights.mu.Lock()
@@ -622,7 +625,7 @@ func TestFlightLifetimeCapsPollingAndFreesPermit(t *testing.T) {
 	}
 	waker, _ := newTestWaker(t, Config{ParkBudget: 10 * time.Millisecond, ParkMax: 8, MaxFlightLifetime: 50 * time.Millisecond, RetryInterval: 10 * time.Millisecond}, lifecycle)
 
-	_, _, err := waker.acquireFlight(context.Background(), wakeTarget, "ckpt-1", time.Now().Add(time.Second))
+	_, _, err := waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(time.Second))
 	require.NoError(t, err)
 	require.Equal(t, 1, len(waker.permits))
 
@@ -1147,3 +1150,664 @@ func TestWakeActivityWrittenWhenFlightObservesReady(t *testing.T) {
 type recorderFunc func(namespace, sandboxID string)
 
 func (f recorderFunc) Record(namespace, sandboxID string) { f(namespace, sandboxID) }
+
+func TestWakePollInformerLagAndUnobservedRePause(t *testing.T) {
+	resuming := probeCall{probe: sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseWakeable, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING, CheckpointID: "ckpt-1"}}
+	pausing := probeCall{probe: sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseWakeable, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING, CheckpointID: "ckpt-1"}}
+	publishing := probeCall{probe: sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseNotReady, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_READY, DataPlaneState: fastpathv2.DataPlaneState_DATA_PLANE_STATE_PUBLISHING}}
+
+	// Normal informer lag on the same checkpoint must not emit a duplicate ResumeSandbox.
+	w1, s1 := newTestWaker(t, Config{ParkBudget: 2 * time.Second, ParkMax: 8, RetryInterval: time.Millisecond}, &scriptedLifecycle{
+		probes: []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-1"), pausedProbe("ckpt-1"), resuming, publishing, readyProbe()}, resumeOut: []sandbox.ResumeOutcome{sandbox.ResumeAccepted}, resumeErrs: []error{nil},
+	})
+	require.NoError(t, w1.Wake(context.Background(), wakeTarget))
+	rc, ckpt := s1.snapshot()
+	require.Equal(t, 1, rc)
+	require.Equal(t, "ckpt-1", ckpt)
+
+	// Unobserved Ready -> re-pause to fresh checkpoint ckpt-2 re-resumes with a new request_id and serves co-waiters.
+	releaseFirstPoll, enteredFirstPoll := make(chan struct{}), make(chan struct{})
+	var pollGateOnce sync.Once
+	var probeCount atomic.Int32
+	w2, s2 := newTestWaker(t, Config{ParkBudget: 2 * time.Second, ParkMax: 8, RestoreMax: 2, MaxFlightLifetime: 5 * time.Minute, RetryInterval: time.Millisecond}, &scriptedLifecycle{
+		probes: []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-2"), pausedProbe("ckpt-2"), readyProbe()}, resumeOut: []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeAccepted}, resumeErrs: []error{nil, nil},
+		probeHook: func() {
+			if probeCount.Add(1) == 2 {
+				pollGateOnce.Do(func() { close(enteredFirstPoll); <-releaseFirstPoll })
+			}
+		},
+	})
+	starterErr, joinerErr := make(chan error, 1), make(chan error, 1)
+	go func() { starterErr <- w2.Wake(context.Background(), wakeTarget) }()
+	<-enteredFirstPoll
+	go func() { joinerErr <- w2.Wake(context.Background(), wakeTarget) }()
+	require.Eventually(t, func() bool { return len(w2.lot.slots) == 2 }, time.Second, time.Millisecond)
+	close(releaseFirstPoll)
+	require.NoError(t, <-starterErr)
+	require.NoError(t, <-joinerErr)
+	rc, ckpt = s2.snapshot()
+	require.Equal(t, 2, rc)
+	require.Equal(t, "ckpt-2", ckpt)
+	s2.mu.Lock()
+	require.NotEqual(t, s2.resumeIDs[0], s2.resumeIDs[1])
+	s2.mu.Unlock()
+
+	w3, s3 := newTestWaker(t, Config{ParkBudget: 2 * time.Second, ParkMax: 8, MaxFlightLifetime: 5 * time.Minute, RetryInterval: time.Millisecond}, &scriptedLifecycle{probes: []probeCall{pausedProbe("ckpt-1"), resuming, pausing, pausing, readyProbe()}, resumeOut: []sandbox.ResumeOutcome{sandbox.ResumeAccepted, sandbox.ResumeAccepted}, resumeErrs: []error{nil, nil}})
+	require.NoError(t, w3.Wake(context.Background(), wakeTarget))
+	rc, ckpt = s3.snapshot()
+	require.Equal(t, 2, rc)
+	require.Equal(t, "", ckpt)
+}
+
+type scriptedPolicySource struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, call int32) bool
+}
+
+func (p *scriptedPolicySource) WakeAllowed(ctx context.Context, _, _ string) bool {
+	return p.fn(ctx, p.calls.Add(1))
+}
+
+func TestWakeStaleProbeRechecksDisabledPolicy(t *testing.T) {
+	firstPolicyRead := make(chan struct{})
+	releaseFirstRead := make(chan struct{})
+	var wakeOnAccess atomic.Bool
+	wakeOnAccess.Store(true)
+	policy := &scriptedPolicySource{fn: func(ctx context.Context, call int32) bool {
+		allowed := wakeOnAccess.Load()
+		if call == 1 {
+			close(firstPolicyRead)
+			select {
+			case <-releaseFirstRead:
+			case <-ctx.Done():
+			}
+		}
+		return allowed
+	}}
+	lifecycle := &scriptedLifecycle{
+		// Two initial probes, the first flight's readiness poll, then a new pause.
+		probes:     []probeCall{pausedProbe("ckpt-1"), pausedProbe("ckpt-1"), readyProbe(), pausedProbe("ckpt-2"), readyProbe()},
+		resumeOut:  []sandbox.ResumeOutcome{sandbox.ResumeAccepted},
+		resumeErrs: []error{nil},
+	}
+	waker, scripted := newTestWakerWithPolicy(t, Config{ParkBudget: 5 * time.Second, ParkMax: 8, RetryInterval: time.Millisecond}, lifecycle, policy)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Hold the first caller's allowed decision until a second caller completes a flight.
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- waker.Wake(ctx, wakeTarget) }()
+	select {
+	case <-firstPolicyRead:
+	case <-ctx.Done():
+		t.Fatal("first caller did not reach the policy gate")
+	}
+	require.NoError(t, waker.Wake(ctx, wakeTarget))
+	wakeOnAccess.Store(false)
+	close(releaseFirstRead)
+
+	err := <-firstErr
+	resumeCalls, _ := scripted.snapshot()
+	require.Equal(t, 1, resumeCalls)
+	require.ErrorIs(t, err, sandbox.ErrSandboxNotReady)
+	require.ErrorContains(t, err, "without a wake-on-access policy")
+}
+
+func TestWakeSuccessorPolicyCheckBoundedByParkDeadline(t *testing.T) {
+	for _, ignoreCancel := range []bool{true, false} {
+		releaseSlowPolicy := make(chan struct{})
+		t.Cleanup(func() { close(releaseSlowPolicy) })
+		policy := &scriptedPolicySource{fn: func(ctx context.Context, call int32) bool {
+			if call == 1 {
+				return true
+			}
+			if ignoreCancel {
+				<-releaseSlowPolicy
+				return true
+			}
+			<-ctx.Done()
+			return false
+		}}
+		lc := &scriptedLifecycle{probes: []probeCall{pausedProbe("ckpt-1")}, resumeOut: []sandbox.ResumeOutcome{sandbox.ResumeAccepted}, resumeErrs: []error{nil}}
+		waker, _ := newTestWakerWithPolicy(t, Config{ParkBudget: 120 * time.Millisecond, ParkMax: 8, RestoreMax: 2, MaxFlightLifetime: 180 * time.Millisecond, RetryInterval: 10 * time.Millisecond}, lc, policy)
+		starterDone := make(chan error, 1)
+		go func() { starterDone <- waker.Wake(context.Background(), wakeTarget) }()
+		require.Eventually(t, func() bool { return len(waker.permits) == 1 }, time.Second, time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
+		t0 := time.Now()
+		require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+		require.ErrorIs(t, <-starterDone, ErrBudgetExhausted)
+		require.Less(t, time.Since(t0), 350*time.Millisecond)
+		require.GreaterOrEqual(t, policy.calls.Load(), int32(2))
+	}
+}
+
+func TestAcquireFlightPerKeyNotifyAvoidsCrossSandboxWakeups(t *testing.T) {
+	holdResume := make(chan struct{})
+	defer close(holdResume)
+	lc := &scriptedLifecycle{probes: []probeCall{pausedProbe("ckpt-1")}, resumeOut: []sandbox.ResumeOutcome{sandbox.ResumeAccepted}, resumeErrs: []error{nil}, resumeHook: func() { <-holdResume }}
+	waker, _ := newTestWaker(t, Config{ParkBudget: 10 * time.Second, ParkMax: 32, RestoreMax: 1, MaxFlightLifetime: time.Minute, RetryInterval: time.Hour}, lc)
+	waker.permits <- struct{}{}
+
+	const otherCount = 8
+	otherCtx, cancelOthers := context.WithCancel(context.Background())
+	defer cancelOthers()
+	otherDone := make(chan struct{})
+	go func() {
+		defer close(otherDone)
+		spawnN(otherCount, func(i int) {
+			_, _, _ = waker.acquireFlight(otherCtx, simTarget(fmt.Sprintf("sb-queued-%d", i)), pausedProbe("ckpt-1").probe, time.Now().Add(10*time.Second))
+		})
+	}()
+	targetJoinCh := make(chan *flight, 2)
+	for range 2 {
+		go func() {
+			f, joined, err := waker.acquireFlight(context.Background(), wakeTarget, pausedProbe("ckpt-1").probe, time.Now().Add(10*time.Second))
+			require.NoError(t, err)
+			require.True(t, joined)
+			targetJoinCh <- f
+		}()
+	}
+	targetKey := flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID}
+	require.Eventually(t, func() bool {
+		waker.flights.mu.Lock()
+		defer waker.flights.mu.Unlock()
+		tw := waker.flights.waiters[targetKey]
+		return len(waker.flights.waiters) == otherCount+1 && tw != nil && tw.refs == 2
+	}, time.Second, time.Millisecond)
+
+	otherCh := make([]chan struct{}, otherCount)
+	waker.flights.mu.Lock()
+	for i := range otherCount {
+		otherCh[i] = waker.flights.waiters[flightKey{namespace: "tenant-a", sandboxID: fmt.Sprintf("sb-queued-%d", i)}].ch
+	}
+	waker.flights.mu.Unlock()
+
+	created, joined := waker.flights.getOrCreate(targetKey, func() *flight { return &flight{key: targetKey, done: make(chan struct{}), waker: waker} })
+	require.False(t, joined)
+	require.Same(t, created, <-targetJoinCh)
+	require.Same(t, created, <-targetJoinCh)
+
+	waker.flights.mu.Lock()
+	for i := range otherCount {
+		require.Equal(t, otherCh[i], waker.flights.waiters[flightKey{namespace: "tenant-a", sandboxID: fmt.Sprintf("sb-queued-%d", i)}].ch)
+		select {
+		case <-otherCh[i]:
+			t.Fatalf("unrelated waiter %d closed", i)
+		default:
+		}
+	}
+	waker.flights.mu.Unlock()
+	cancelOthers()
+	<-otherDone
+	waker.flights.mu.Lock()
+	rem := len(waker.flights.waiters)
+	delete(waker.flights.flights, targetKey)
+	waker.flights.mu.Unlock()
+	waker.releasePermit()
+	require.Zero(t, rem)
+}
+
+type simTimer struct {
+	deadline time.Time
+	ch       chan time.Time
+	onFire   func()
+	stopped  bool
+}
+type simClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*simTimer
+}
+
+func newSimClock(start time.Time) *simClock { return &simClock{now: start} }
+func (c *simClock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *simClock) activeTimers() (n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.timers {
+		if !t.stopped {
+			n++
+		}
+	}
+	return n
+}
+func (c *simClock) addTimer(d time.Duration, ch chan time.Time, onFire func()) *simTimer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &simTimer{deadline: c.now.Add(d), ch: ch, onFire: onFire}
+	c.timers = append(c.timers, t)
+	return t
+}
+func (c *simClock) stopTimer(t *simTimer) { c.mu.Lock(); t.stopped = true; c.mu.Unlock() }
+func (c *simClock) After(d time.Duration) (<-chan time.Time, func()) {
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.Now()
+		return ch, func() {}
+	}
+	t := c.addTimer(d, ch, nil)
+	return ch, func() { c.stopTimer(t) }
+}
+func (c *simClock) WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if d <= 0 {
+		cancel()
+		return ctx, cancel
+	}
+	t := c.addTimer(d, nil, cancel)
+	return ctx, func() { c.stopTimer(t); cancel() }
+}
+func (c *simClock) Advance(step, total time.Duration) {
+	for adv := time.Duration(0); adv < total; adv += min(step, total-adv) {
+		delta := min(step, total-adv)
+		c.mu.Lock()
+		c.now = c.now.Add(delta)
+		now, rem, fire := c.now, c.timers[:0], ([]*simTimer)(nil)
+		for _, t := range c.timers {
+			if !t.stopped && !now.Before(t.deadline) {
+				fire = append(fire, t)
+			} else if !t.stopped {
+				rem = append(rem, t)
+			}
+		}
+		c.timers = rem
+		c.mu.Unlock()
+		for _, t := range fire {
+			if t.ch != nil {
+				t.ch <- now
+			} else if t.onFire != nil {
+				t.onFire()
+			}
+		}
+		for range 8 {
+			runtime.Gosched()
+		}
+	}
+}
+func simTarget(id string) sandbox.EndpointTarget {
+	return sandbox.EndpointTarget{RouteKind: sandbox.RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: id, Port: 8080}
+}
+func spawnN(n int, fn func(int)) {
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(idx int) {
+			defer wg.Done()
+			fn(idx)
+		}(i)
+	}
+	wg.Wait()
+}
+
+type boundaryLifecycle struct {
+	inResume   atomic.Bool
+	onProbe    func(inFlight bool) (sandbox.SandboxProbe, error)
+	onProbeCtx func(ctx context.Context) (sandbox.SandboxProbe, error)
+	onTarget   func(target sandbox.EndpointTarget, resume bool) (sandbox.SandboxProbe, sandbox.ResumeOutcome)
+	onResume   func() (sandbox.ResumeOutcome, error)
+}
+
+func (b *boundaryLifecycle) ProbeSandbox(ctx context.Context, target sandbox.EndpointTarget) (sandbox.SandboxProbe, error) {
+	if b.onTarget != nil {
+		p, _ := b.onTarget(target, false)
+		return p, nil
+	}
+	if b.onProbeCtx != nil {
+		return b.onProbeCtx(ctx)
+	}
+	return b.onProbe(b.inResume.Load())
+}
+
+func (b *boundaryLifecycle) ResumeSandbox(_ context.Context, target sandbox.EndpointTarget, _, _ string) (sandbox.ResumeOutcome, error) {
+	if b.onTarget != nil {
+		_, out := b.onTarget(target, true)
+		return out, nil
+	}
+	b.inResume.Store(true)
+	return b.onResume()
+}
+
+func counterTotal(m *metrics.Metric) (total int64) {
+	for _, point := range m.GetSum().GetDataPoints() {
+		total += point.GetAsInt()
+	}
+	return total
+}
+
+func TestSimulationSlowRestoreAndSuccessorHandoff(t *testing.T) {
+	clk := newSimClock(time.Unix(2_000_000_000, 0))
+	var mu sync.Mutex
+	startedAt, resumesMap := map[string]time.Time{}, map[string]int{}
+	lc := &boundaryLifecycle{onTarget: func(target sandbox.EndpointTarget, resume bool) (sandbox.SandboxProbe, sandbox.ResumeOutcome) {
+		now := clk.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		if resume {
+			resumesMap[target.SandboxID]++
+			if _, ok := startedAt[target.SandboxID]; !ok {
+				startedAt[target.SandboxID] = now
+				return sandbox.SandboxProbe{}, sandbox.ResumeAccepted
+			}
+			return sandbox.SandboxProbe{}, sandbox.ResumeAlreadyRunning
+		}
+		wait := 200 * time.Millisecond
+		if target.SandboxID == "sb-slow" {
+			wait = 30 * time.Second
+		}
+		if t0, ok := startedAt[target.SandboxID]; ok && !now.Before(t0.Add(wait)) {
+			return readyProbe().probe, 0
+		}
+		return pausedProbe("ckpt-" + target.SandboxID).probe, 0
+	}}
+	waker, err := NewWaker(Config{ParkBudget: 5 * time.Second, ParkMax: 64, RestoreMax: 2, MaxFlightLifetime: 5 * time.Minute, RetryInterval: 500 * time.Millisecond, RetryFactor: 1.2}, lc, nil, AllowAll())
+	require.NoError(t, err)
+	waker.clock = clk
+
+	type waveRes struct {
+		sec int
+		err error
+	}
+	resultsCh := make(chan waveRes, 64)
+	var wg sync.WaitGroup
+	t.Cleanup(func() { clk.Advance(time.Second, 10*time.Minute); wg.Wait() })
+
+	for sec := range 30 {
+		if sec >= 5 {
+			want := (sec - 4) * 2
+			require.Eventually(t, func() bool { return len(resultsCh) == want && len(waker.lot.slots) == 8 }, time.Second, 100*time.Microsecond)
+		}
+		parked := min((sec+1)*2, 10)
+		for range 2 {
+			wg.Add(1)
+			s := sec
+			go func() {
+				defer wg.Done()
+				resultsCh <- waveRes{s, waker.Wake(context.Background(), simTarget("sb-slow"))}
+			}()
+		}
+		require.Eventually(t, func() bool {
+			return len(waker.lot.slots) == parked && len(waker.permits) == 1 && clk.activeTimers() == parked+2
+		}, time.Second, 100*time.Microsecond)
+
+		if peerID := map[int]string{12: "sb-peer-1", 20: "sb-peer-2"}[sec]; peerID != "" {
+			peerErr := make(chan error, 1)
+			go func() { peerErr <- waker.Wake(context.Background(), simTarget(peerID)) }()
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				_, ok := startedAt[peerID]
+				mu.Unlock()
+				return ok && clk.activeTimers() >= parked+3
+			}, time.Second, 100*time.Microsecond)
+			clk.Advance(100*time.Millisecond, time.Second)
+			require.NoError(t, <-peerErr)
+			require.Eventually(t, func() bool { return len(waker.permits) == 1 }, time.Second, 100*time.Microsecond)
+			continue
+		}
+		require.Equal(t, uint64(1), waker.flights.lookup(flightKey{namespace: "tenant-a", sandboxID: "sb-slow"}).epoch)
+		clk.Advance(100*time.Millisecond, time.Second)
+	}
+	clk.Advance(100*time.Millisecond, 3*time.Second)
+	wg.Wait()
+	close(resultsCh)
+	require.Eventually(t, func() bool { return len(waker.permits) == 0 && len(waker.lot.slots) == 0 }, time.Second, time.Millisecond)
+	mu.Lock()
+	require.Equal(t, 1, resumesMap["sb-slow"])
+	mu.Unlock()
+	expired, served := 0, 0
+	for res := range resultsCh {
+		if res.sec <= 24 {
+			require.ErrorIs(t, res.err, ErrBudgetExhausted)
+			expired++
+		} else if res.sec >= 28 || res.err == nil {
+			require.NoError(t, res.err)
+			served++
+		} else {
+			require.ErrorIs(t, res.err, ErrBudgetExhausted)
+		}
+	}
+	require.Equal(t, 50, expired)
+	require.GreaterOrEqual(t, served, 4)
+	clk2 := newSimClock(time.Unix(2_000_000_000, 0))
+	readyAt := clk2.Now().Add(21 * time.Second)
+	var resumes atomic.Int32
+	waker2, err := NewWaker(Config{ParkBudget: 5 * time.Second, ParkMax: 16, RestoreMax: 2, MaxFlightLifetime: 20 * time.Second, RetryInterval: 500 * time.Millisecond, RetryFactor: 1.2}, &boundaryLifecycle{
+		onResume: func() (sandbox.ResumeOutcome, error) { return sandbox.ResumeAccepted, inc(&resumes) },
+		onProbe:  func(bool) (sandbox.SandboxProbe, error) { return probeReadyAfter(clk2.Now(), readyAt), nil },
+	}, nil, AllowAll())
+	require.NoError(t, err)
+	waker2.clock = clk2
+	starterErr := make(chan error, 1)
+	go func() { starterErr <- waker2.Wake(context.Background(), wakeTarget) }()
+	require.Eventually(t, func() bool { return resumes.Load() == 1 && clk2.activeTimers() >= 3 }, time.Second, 100*time.Microsecond)
+	clk2.Advance(500*time.Millisecond, 18*time.Second)
+	require.ErrorIs(t, <-starterErr, ErrBudgetExhausted)
+	lateErr := make(chan error, 1)
+	go func() { lateErr <- waker2.Wake(context.Background(), wakeTarget) }()
+	require.Eventually(t, func() bool { return len(waker2.lot.slots) == 1 && clk2.activeTimers() >= 3 }, time.Second, 100*time.Microsecond)
+	clk2.Advance(250*time.Millisecond, 2250*time.Millisecond)
+	require.Eventually(t, func() bool { return resumes.Load() == 2 && clk2.activeTimers() >= 3 }, time.Second, 100*time.Microsecond)
+	clk2.Advance(250*time.Millisecond, 2*time.Second)
+	require.NoError(t, <-lateErr)
+	require.Eventually(t, func() bool { return len(waker2.permits) == 0 }, time.Second, time.Millisecond)
+}
+
+func inc(v *atomic.Int32) error { v.Add(1); return nil }
+
+func probeReadyAfter(now, readyAt time.Time) sandbox.SandboxProbe {
+	if !now.Before(readyAt) {
+		return sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseReady}
+	}
+	return sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseWakeable, RuntimeState: 10, CheckpointID: "ckpt-life"}
+}
+
+func probeWaiters(w *Waker, key flightKey) int {
+	w.probesMu.Lock()
+	defer w.probesMu.Unlock()
+	if pf := w.probes[key]; pf != nil {
+		return pf.waiters
+	}
+	return 0
+}
+
+func TestSimulationContentionSheddingAndPreParkCoalescing(t *testing.T) {
+	for iter := range 10 {
+		failTerminal := iter%2 == 1
+		enteredPoll, releaseFinish := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		var finished atomic.Bool
+		var resumes atomic.Int32
+		waker, err := NewWaker(Config{ParkBudget: 2 * time.Second, ParkMax: 64, RestoreMax: 8, MaxFlightLifetime: 10 * time.Second, RetryInterval: time.Millisecond}, &boundaryLifecycle{
+			onResume: func() (sandbox.ResumeOutcome, error) { return sandbox.ResumeAccepted, inc(&resumes) },
+			onProbe: func(inFlight bool) (sandbox.SandboxProbe, error) {
+				if inFlight {
+					once.Do(func() { close(enteredPoll) })
+					<-releaseFinish
+					finished.Store(true)
+				}
+				if !finished.Load() {
+					return pausedProbe("ckpt-1").probe, nil
+				}
+				if failTerminal {
+					return sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseTerminal}, nil
+				}
+				return readyProbe().probe, nil
+			},
+		}, nil, AllowAll())
+		require.NoError(t, err)
+		ownerErr := make(chan error, 1)
+		go func() { ownerErr <- waker.Wake(context.Background(), wakeTarget) }()
+		<-enteredPoll
+		errs := make([]error, 16)
+		close(releaseFinish)
+		spawnN(len(errs), func(idx int) { errs[idx] = waker.Wake(context.Background(), wakeTarget) })
+		for _, e := range append(errs, <-ownerErr) {
+			if failTerminal {
+				require.ErrorIs(t, e, sandbox.ErrSandboxNotFound)
+			} else {
+				require.NoError(t, e)
+			}
+		}
+		require.Equal(t, int32(1), resumes.Load())
+		require.Eventually(t, func() bool { return len(waker.permits) == 0 }, time.Second, time.Millisecond)
+	}
+	const parkMax, burst = 8, 200
+	before := counterTotal(collectWakeMetrics(t)["ingress.park.shed"])
+	holdOwners := make(chan struct{})
+	var probes, resumes atomic.Int32
+	var shuttingDown atomic.Bool
+	waker, err := NewWaker(Config{ParkBudget: 10 * time.Second, ParkMax: parkMax, RestoreMax: parkMax, MaxFlightLifetime: time.Minute, RetryInterval: 10 * time.Millisecond}, &boundaryLifecycle{
+		onProbe: func(bool) (sandbox.SandboxProbe, error) {
+			if shuttingDown.Load() {
+				return readyProbe().probe, nil
+			}
+			return pausedProbe("ckpt-1").probe, inc(&probes)
+		},
+		onResume: func() (sandbox.ResumeOutcome, error) {
+			_ = inc(&resumes)
+			<-holdOwners
+			return sandbox.ResumeAccepted, nil
+		},
+	}, nil, AllowAll())
+	require.NoError(t, err)
+	ownerCtx, cancelOwners := context.WithCancel(context.Background())
+	var ownerWG sync.WaitGroup
+	ownerWG.Add(1)
+	go func() {
+		defer ownerWG.Done()
+		spawnN(parkMax, func(idx int) { _ = waker.Wake(ownerCtx, simTarget(fmt.Sprintf("owner-%d", idx))) })
+	}()
+	require.Eventually(t, func() bool { return len(waker.lot.slots) == parkMax && resumes.Load() == parkMax }, 2*time.Second, time.Millisecond)
+	p0, r0 := probes.Load(), resumes.Load()
+	spawnN(burst, func(idx int) {
+		require.ErrorIs(t, waker.Wake(context.Background(), simTarget(fmt.Sprintf("owner-%d", idx%parkMax))), ErrParkingLotFull)
+	})
+	require.Equal(t, p0, probes.Load())
+	require.Equal(t, r0, resumes.Load())
+	require.Equal(t, int64(burst), counterTotal(collectWakeMetrics(t)["ingress.park.shed"])-before)
+	shuttingDown.Store(true)
+	cancelOwners()
+	close(holdOwners)
+	ownerWG.Wait()
+
+	const callers = 64
+	probeEntered, releaseProbe := make(chan struct{}), make(chan struct{})
+	var preParkProbes, sfResumes atomic.Int32
+	var probeCtxCanceled atomic.Bool
+	sfWaker, err := NewWaker(Config{ParkBudget: 5 * time.Second, ParkMax: 128, RestoreMax: 16, MaxFlightLifetime: time.Minute, RetryInterval: time.Millisecond}, &boundaryLifecycle{
+		onProbeCtx: func(ctx context.Context) (sandbox.SandboxProbe, error) {
+			if sfResumes.Load() > 0 {
+				return readyProbe().probe, nil
+			}
+			if preParkProbes.Add(1) == 1 {
+				close(probeEntered)
+				<-releaseProbe
+				probeCtxCanceled.Store(ctx.Err() != nil)
+			}
+			return pausedProbe("ckpt-sf").probe, ctx.Err()
+		},
+		onResume: func() (sandbox.ResumeOutcome, error) { return sandbox.ResumeAccepted, inc(&sfResumes) },
+	}, nil, AllowAll())
+	require.NoError(t, err)
+	key := flightKey{namespace: wakeTarget.Namespace, sandboxID: wakeTarget.SandboxID}
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- sfWaker.Wake(firstCtx, wakeTarget) }()
+	<-probeEntered
+	coDone := make(chan struct{})
+	go func() {
+		defer close(coDone)
+		spawnN(callers-1, func(int) { require.NoError(t, sfWaker.Wake(context.Background(), wakeTarget)) })
+	}()
+	require.Eventually(t, func() bool { return probeWaiters(sfWaker, key) == callers }, 2*time.Second, 100*time.Microsecond)
+	cancelFirst()
+	require.ErrorIs(t, <-firstErr, context.Canceled)
+	close(releaseProbe)
+	<-coDone
+	require.False(t, probeCtxCanceled.Load())
+	require.Equal(t, int32(1), preParkProbes.Load())
+	require.Equal(t, int32(1), sfResumes.Load())
+
+	entered2, aborted2 := make(chan struct{}), make(chan struct{})
+	waker3, err := NewWaker(Config{ParkBudget: 5 * time.Second, ParkMax: 16, RestoreMax: 4, MaxFlightLifetime: time.Minute, RetryInterval: time.Millisecond}, &boundaryLifecycle{
+		onProbeCtx: func(ctx context.Context) (sandbox.SandboxProbe, error) {
+			close(entered2)
+			<-ctx.Done()
+			close(aborted2)
+			return sandbox.SandboxProbe{}, ctx.Err()
+		},
+	}, nil, AllowAll())
+	require.NoError(t, err)
+	c1, cancel1 := context.WithCancel(context.Background())
+	c2, cancel2 := context.WithCancel(context.Background())
+	go func() { _ = waker3.Wake(c1, wakeTarget) }()
+	<-entered2
+	go func() { _ = waker3.Wake(c2, wakeTarget) }()
+	require.Eventually(t, func() bool { return probeWaiters(waker3, key) == 2 }, time.Second, 100*time.Microsecond)
+	cancel1()
+	cancel2()
+	<-aborted2
+	require.Eventually(t, func() bool { return len(waker3.lot.slots) == 0 }, time.Second, time.Millisecond)
+}
+
+func TestReResumeRevalidatesWakePolicyAndPerKeyCompletionGenerations(t *testing.T) {
+	var allow atomic.Bool
+	allow.Store(true)
+	var resumes, polls atomic.Int32
+	repauseReady := make(chan struct{})
+	resuming := sandbox.SandboxProbe{Phase: sandbox.SandboxPhaseWakeable, RuntimeState: fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING, CheckpointID: "ckpt-1"}
+	policy := &scriptedPolicySource{fn: func(context.Context, int32) bool { return allow.Load() }}
+	waker, err := NewWaker(Config{ParkBudget: 20 * time.Millisecond, ParkMax: 16, RestoreMax: 2, MaxFlightLifetime: 5 * time.Second, RetryInterval: 2 * time.Millisecond}, &boundaryLifecycle{
+		onResume: func() (sandbox.ResumeOutcome, error) { return sandbox.ResumeAccepted, inc(&resumes) },
+		onProbe: func(inFlight bool) (sandbox.SandboxProbe, error) {
+			if !inFlight {
+				return pausedProbe("ckpt-1").probe, nil
+			}
+			select {
+			case <-repauseReady:
+				polls.Add(1)
+				return pausedProbe("ckpt-2").probe, nil
+			default:
+				return resuming, nil
+			}
+		},
+	}, nil, policy)
+	require.NoError(t, err)
+	require.ErrorIs(t, waker.Wake(context.Background(), wakeTarget), ErrBudgetExhausted)
+	require.Equal(t, int32(1), resumes.Load())
+	allow.Store(false)
+	close(repauseReady)
+	require.Eventually(t, func() bool {
+		waker.flights.mu.Lock()
+		defer waker.flights.mu.Unlock()
+		return len(waker.permits) == 0 && len(waker.flights.gens) == 0
+	}, time.Second, time.Millisecond)
+	require.GreaterOrEqual(t, polls.Load(), int32(1))
+	require.Equal(t, int32(1), resumes.Load())
+	require.GreaterOrEqual(t, policy.calls.Load(), int32(2))
+
+	waker2, err := NewWaker(Config{ParkBudget: 5 * time.Second, ParkMax: 512, RestoreMax: 32, MaxFlightLifetime: 10 * time.Second, RetryInterval: time.Millisecond}, &scriptedLifecycle{probes: []probeCall{readyProbe()}}, nil, AllowAll())
+	require.NoError(t, err)
+	pinnedKey := flightKey{namespace: "tenant-a", sandboxID: "sb-pinned"}
+	pinnedGen := waker2.flights.pinKey(pinnedKey)
+	buildStub := func(k flightKey, id string) func() *flight {
+		return func() *flight {
+			return &flight{key: k, target: simTarget(id), done: make(chan struct{}), waker: waker2}
+		}
+	}
+	spawnN(300, func(idx int) {
+		id := fmt.Sprintf("sb-other-%d", idx)
+		f, _ := waker2.flights.getOrCreate(flightKey{namespace: "tenant-a", sandboxID: id}, buildStub(flightKey{namespace: "tenant-a", sandboxID: id}, id))
+		f.finish(nil)
+	})
+	existing, waiter, stale := waker2.flights.lookupOrWatch(pinnedKey, &pinnedGen)
+	require.False(t, existing != nil || stale)
+	waker2.flights.unwatch(pinnedKey, waiter)
+	fSame, _ := waker2.flights.getOrCreate(pinnedKey, buildStub(pinnedKey, "sb-pinned"))
+	fSame.finish(nil)
+	_, waiter2, stale2 := waker2.flights.lookupOrWatch(pinnedKey, &pinnedGen)
+	require.True(t, stale2)
+	waker2.flights.unwatch(pinnedKey, waiter2)
+	waker2.flights.unpinKey(pinnedKey)
+	require.Empty(t, waker2.flights.gens)
+}

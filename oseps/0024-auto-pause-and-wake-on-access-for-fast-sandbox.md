@@ -92,7 +92,7 @@ Idle-suspend with wake-on-request is the natural operating model for agent sandb
 - A paused sandbox that has passed its expiry must never be resumed; wake fails fast with 404 (modulo one accepted, bounded race — see Caveats).
 - Budget exhaustion must not cancel an already-started resume: the restore is desired state and converges regardless; the request gets 503 with `Retry-After`, and later requests find a `Running` sandbox.
 - Concurrent requests to the same paused sandbox must produce at most one concurrent `ResumeSandbox` call per ingress replica (one flight), with all requests sharing its outcome.
-- The number of concurrently parked requests per ingress replica is bounded by the parking lot (`--wake-park-max`); concurrent restore flights are bounded **separately** by restore permits (`--wake-restore-max`), held to flight terminal. A new flight may not start without a parking slot **and** a restore permit. Overflow is shed with 503 **before** any `ResumeSandbox` is issued.
+- Concurrent wake-path admissions per ingress replica (pre-park `GetSandbox` probes, policy reads, and parked waiters) are bounded by the wake admission lot (`--wake-park-max`); concurrent restore flights are bounded **separately** by restore permits (`--wake-restore-max`), held to flight terminal. A new flight may not start without an admission slot **and** a restore permit. Overflow is shed with 503 **before** any `GetSandbox` or `ResumeSandbox` is issued.
 - Two public contract surfaces, both additive: the optional `lifecycle.idlePolicy` create field (see [Public API Change](#public-api-change-sandboxlifecycleidlepolicy)) and the documented wake-timeout response (503 + marker) on a path that does not exist today (see [Wake Timeout Response and SDK Retry Contract](#wake-timeout-response-and-sdk-retry-contract)). No changes to existing routes, response models, or defaults. `GET /sandboxes/{id}` already exposes `Pausing`/`Paused`/`Resuming`; this OSEP only makes those states reachable automatically.
 
 ## Proposal
@@ -119,19 +119,19 @@ sequenceDiagram
     rect rgb(245, 245, 245)
     Note over C,VM: idle phase (no ingress traffic for X)
     S->>R: read last_active
-    S->>S: gates: opt-in / Running / idle >= X (missing key =<br/>unknown, tombstoned) / not expired / lock / re-verify
+    S->>S: gates: opt-in / Running / idle >= X (missing key = unknown, tombstoned) / not expired / lock / re-verify
     opt activeProbe declared
-        S->>IG: GET {path} on sandbox host (sentinel header:<br/>skip activity recording)
+        S->>IG: GET {path} on sandbox host (sentinel header: skip activity recording)
         IG->>VM: proxy to probe endpoint
         VM-->>IG: {"active": true | false}
         IG-->>S: probe response
         alt active = true
             S--)R: SET activity:{id} = now_ms (a busy answer IS activity)
-            Note over S: candidate dropped for this sweep;<br/>clock reset → probed again at next idle window
+            Note over S: candidate dropped for this sweep; clock reset → probed again at next idle window
         else active = false or probe failed
             Note over S: failed/timeout → no record, drop for this sweep
         end
-        S->>R: re-verify (a real request may have landed<br/>while the probe ran)
+        S->>R: re-verify (a real request may have landed while the probe ran)
     end
     S->>FP: PauseSandbox (desired state, idempotent CAS)
     FP->>VM: checkpoint, then release runtime
@@ -324,11 +324,11 @@ sequenceDiagram
     alt flight owner (first request)
         SF->>FP: ResumeSandbox (expected_checkpoint_id fence, async)
         FP-->>SF: accepted
-        loop poll until Ready or budget Y (50ms x1.3 + jitter)
+        loop poll until Ready or max flight lifetime (50ms x1.3 + jitter)
             SF->>FP: GetSandbox
         end
     else concurrent requests
-        C2->>IG: request (joins flight, shares remaining budget)
+        C2->>IG: request (joins active flight, own park budget Y)
     end
     alt Ready within budget
         IG->>VM: forward (also late joiners)
@@ -366,22 +366,22 @@ A response already in progress is never truncated by the proxy; keeping streams 
 **Resume flight (singleflight).** Keyed by `(namespace, sandbox_id)` in a per-replica in-flight registry:
 
 - The first request for a paused sandbox starts the flight **after acquiring its parking slot and a restore permit** (see Parking): call `ResumeSandbox` (asynchronous desired-state patch; `request_id = wake-{sandbox_id}-{flight_epoch}` for tracing), then poll `GetSandbox` until Runtime and DataPlane are Ready. The flight performs no route warm-up: the first parked request re-resolves on forward through the normal serve path, populating the provider route cache anyway.
-- Concurrent requests for the same sandbox join the flight and share its remaining budget and outcome — N parked requests, one resume RPC, one poll loop.
-- A `FailedPrecondition` ("not paused") from `ResumeSandbox` means someone else already resumed — treat as joined. An `Aborted` (checkpoint changed, i.e. a re-pause raced in) restarts the flight within the remaining budget.
+- Concurrent and subsequent requests for the same sandbox while its flight is active join that flight (acquiring no extra restore permit) while enforcing their own independent per-request park budget — N parked requests, one resume RPC, one poll loop.
+- A `FailedPrecondition` ("not paused") from `ResumeSandbox` means someone else already resumed — treat as joined. An `Aborted` (checkpoint changed, i.e. a re-pause raced in) restarts the flight within its lifetime.
 
 **Parking.** A parked request waits in a bounded **parking lot**:
 
-- **Budget Y** (`--wake-park-budget`, default 5 s) starts when the flight starts; late joiners share the remaining budget (per-flight, not per-request). The budget bounds retries, not a committed resume.
+- **Budget Y** (`--wake-park-budget`, default 5 s) is enforced independently per parked request across permit queueing and flight waiting, while the active recovery flight stays joinable in the registry until Ready, terminal failure, or `--wake-max-flight-lifetime`. Late joiners therefore get their own full budget Y against the already-running restore without issuing duplicate `ResumeSandbox` RPCs or acquiring extra restore permits. The budget bounds a caller's wait, not a committed resume.
 - Retry loop: exponential backoff starting at `--wake-retry-interval` (50 ms), factor 1.3, jitter 0.1, no attempt cap — the budget alone bounds the wait.
 - **Budget exhaustion** → respond the wake-timeout `503` defined in [Wake Timeout Response and SDK Retry Contract](#wake-timeout-response-and-sdk-retry-contract). The flight itself is **never canceled**: `ResumeSandbox` is desired state that fast-sandbox converges regardless, and discarding an in-progress restore would only waste the work. The next request after exhaustion typically finds `Ready` and is served on the fast path.
-- **Parking lot capacity** (`--wake-park-max`, default 1024): admission happens **before flight creation** — a request that would start a new resume flight acquires a slot first, and a full lot sheds it with `503` before any `ResumeSandbox` is issued. The lot bounds held requests (memory, file descriptors, client connections); its slots belong to requests and are released when a request ends — so by itself it does **not** bound restore work. First-attempt hits — the overwhelming majority — never touch the lot, preserving fast-path headroom.
+- **Wake admission capacity** (`--wake-park-max`, default 1024): admission happens **at wake-path entry, before active-flight lookup, `GetSandbox` probing, and policy reads** — a full lot sheds incoming wake entries with `503` before any lifecycle or policy RPC is issued. Slots belong to requests and are released when `Wake` returns, so the pool covers both parked waiters (memory, file descriptors, client connections) and short-lived pre-park checks that eventually classify as `Ready`, `Terminal`, `NotReady`, or policy-denied; by itself it does **not** bound restore work. Size `--wake-park-max` with headroom for concurrent `GetSandbox` and Kubernetes policy reads in addition to expected parked concurrency (under slow probes or policy reads, `opensandbox.ingress.park.shed` can increment — including for active-flight joiners — while `opensandbox.ingress.park.active` remains below `--wake-park-max`). First-attempt route hits — the overwhelming majority — never enter `Wake` and never touch the lot, preserving fast-path headroom.
 - **Restore permits** (`--wake-restore-max`, default 256, validated ≤ `--wake-park-max`): a second admission that bounds concurrent **restores**. A flight acquires its permit after the parking slot and before `ResumeSandbox` is issued, and holds it **until the flight reaches a terminal outcome** (Ready, not-found, or the fence-restart loop ends) — never on client disconnect, budget exhaustion, or parking-slot release, all of which the flight outlives. When no permit is free, flight start queues FIFO; each waiting request stays subject to its own budget, so exhaustion answers `503` + `Retry-After` with no `ResumeSandbox` ever issued. Joiners acquire a parking slot but no permit — the flight holds the single permit. A crashing replica drops its permits with its process; correctness is unaffected (`ResumeSandbox` is desired state the controller converges), so the permit is per-replica resource control, not coordination. Worst case is `restore-max × R` concurrent restores across R replicas; a cluster-wide cap belongs in the fast-sandbox controller as defense in depth (future revision). A flight's establish+poll phase is additionally capped by `--wake-max-flight-lifetime` (default 5m): a stuck restore frees its permit at expiry while the desired-state resume keeps converging server-side.
 - **Mechanics of holding a request.** The ingress is a Go `net/http` server with `httputil.ReverseProxy`; parking means the handler goroutine simply does not invoke the reverse proxy yet. After admission it blocks on a `select` over three signals — the flight's completion channel, the request context's `Done()` (client disconnected), and the remaining-budget timer — then either proceeds through the normal `serve` path (re-resolve, forward) or writes `503 + Retry-After`. Because parking happens before any upstream dial, a parked request holds no upstream connection: its cost is one goroutine plus the held client connection, which is why the lot can be large. The flight itself runs on a background context, never the request's — budget exhaustion or client disconnect must not cancel the resume. Clients experience the park as added latency: no status or body bytes are written during the wait, so Y must stay below typical client response-header timeouts.
 - **Protocol coverage**: parking applies to ordinary HTTP requests and to requests that arrive as WebSocket upgrades — the upgrade completes after wake, against the restored upstream. A connection that is *already established* is never parked mid-stream; only its next request would wake (see the long-connection caveat).
 
 **Latency expectation.** Same-node restore on fast-sandbox is tens of milliseconds, so the common wake should land well under the 500 ms P95 acceptance target (see Test Plan). Cross-node restores can exceed Y; the 503 + `Retry-After` path keeps those honest instead of hanging clients.
 
-**Multi-replica wake (no cross-replica coordination).** The singleflight registry is per replica by design — the asymmetry with the pause side is deliberate. Pause needs a distributed lock because the checkpoint has real cost and must happen once per idle episode; resume needs nothing because duplicates are harmless by construction: `ResumeSandbox` is a compare-and-set desired-state patch, idempotent on replay ("already Running" is a success), so R ingress replicas produce at most R RPCs of which exactly **one** performs the state patch — and the expensive step, the checkpoint restore, is executed **once** by the fast-sandbox controller because it is driven by `spec.state`, not by the number of callers. Dedup comes from convergence, not coordination; there is no lock and no leader on this path. Two details follow: (1) wake flights fence on `expected_checkpoint_id` (the only race that matters — a re-pause slipping in) and omit the generation fence, which changes on every transition and would only add a conflict-retry into the idempotent path; (2) every flight that observes `Ready` writes the shared activity key, so the post-resume idle window starts cleanly regardless of which replica won. The park budget is per flight per replica, starting at that replica's flight start: budgets across replicas are not synchronized, so a client's wait bound depends on which replica received it — bounded by Y either way, and poll amplification stays at one `GetSandbox` loop per replica flight (R loops), never per request.
+**Multi-replica wake (no cross-replica coordination).** The singleflight registry is per replica by design — the asymmetry with the pause side is deliberate. Pause needs a distributed lock because the checkpoint has real cost and must happen once per idle episode; resume needs nothing because duplicates are harmless by construction: `ResumeSandbox` is a compare-and-set desired-state patch, idempotent on replay ("already Running" is a success), so R ingress replicas produce at most R RPCs of which exactly **one** performs the state patch — and the expensive step, the checkpoint restore, is executed **once** by the fast-sandbox controller because it is driven by `spec.state`, not by the number of callers. Dedup comes from convergence, not coordination; there is no lock and no leader on this path. Two details follow: (1) wake flights fence on `expected_checkpoint_id` (the only race that matters — a re-pause slipping in) and omit the generation fence, which changes on every transition and would only add a conflict-retry into the idempotent path; (2) every flight that observes `Ready` writes the shared activity key, so the post-resume idle window starts cleanly regardless of which replica won. Each parked request enforces its own budget Y starting when that request parks, while the recovery flight itself is deduplicated per sandbox per replica up to `--wake-max-flight-lifetime`: a client's wait is bounded by Y regardless of which replica received it, and poll amplification stays at one `GetSandbox` loop per replica flight (R loops), never per request.
 
 ### Wake Timeout Response and SDK Retry Contract
 
@@ -439,7 +439,7 @@ Ingress (flags, mirroring the `--renew-intent-*` family):
 --activity-ttl-seconds                (default 1800; must match the server's activity_ttl_seconds)
 --wake-enabled                        (default false)
 --wake-park-budget                    (default 5s; park budget Y)
---wake-park-max                       (default 1024; parking lot capacity)
+--wake-park-max                       (default 1024; wake-path admission capacity across pre-park checks and parked waits)
 --wake-restore-max                    (default 256; concurrent restore permits; must be ≤ --wake-park-max)
 --wake-retry-interval                 (default 50ms)
 --wake-retry-factor                   (default 1.3)
@@ -484,9 +484,9 @@ Ingress (meter `ingress`):
 | Instrument | Type | Labels | Notes |
 | --- | --- | --- | --- |
 | `opensandbox.ingress.wake.flights` | counter | `outcome` = `triggered`/`joined`/`none` | `none` = sandbox already running on first check; the triggered:joined ratio shows fan-out |
-| `opensandbox.ingress.park.active` | up-down counter | — | currently parked requests |
-| `opensandbox.ingress.park.wait.duration` | histogram (s) | `outcome` = `served`/`budget_exhausted`/`canceled`/`error` | recorded once per parked request at wait end; sub-budget `budget_exhausted` samples are expected for late joiners |
-| `opensandbox.ingress.park.shed` | counter | — | lot full; sustained growth ⇒ capacity or restore-latency problem |
+| `opensandbox.ingress.park.active` | up-down counter | — | currently parked requests (subset of `--wake-park-max` wake admissions that entered a parked wait; excludes pre-park probe/policy checks) |
+| `opensandbox.ingress.park.wait.duration` | histogram (s) | `outcome` = `served`/`budget_exhausted`/`canceled`/`error` | recorded once per parked request at wait end (permit queue + flight wait, bounded per request by Y) |
+| `opensandbox.ingress.park.shed` | counter | — | wake admission lot full; sustained growth with `park.active < --wake-park-max` ⇒ slow `GetSandbox`/policy reads, otherwise capacity or restore-latency pressure |
 | `opensandbox.ingress.wake.restore.active` | up-down counter | — | flights currently holding a restore permit; the concurrent-restore gauge |
 | `opensandbox.ingress.activity.writes_dropped` | counter | — | Redis pressure indicator |
 | `opensandbox.ingress.idlep.policy.reads` | counter | `outcome` = `allowed`/`denied`/`error` | wake-gate decisions; sustained `error` ⇒ RBAC or apiserver problem, `denied` ⇒ sandboxes not opted in |
@@ -522,10 +522,10 @@ Dashboards/alerts: wake P95 (target < 500 ms same-node), shed rate ≈ 0, flap r
    - Wake marker provenance: the ingress proxy strips `OpenSandbox-Wake` from upstream responses before the response reaches the client; the gateway emits it only for its own parked-timeout responses.
    - Idle decision function: boundary at exactly X; stale activity key ⇒ idle by value; missing key ⇒ unknown (tombstone created, sweep skipped); tombstone aged ≥ X ⇒ idle; activity reappearance clears the tombstone; expiry and state gates.
    - Activity write: monotonic max — an older timestamp never overwrites a newer one.
-   - Parking admission: slot acquired before flight creation; full lot sheds before `ResumeSandbox`; first-attempt hits take no slot.
+   - Wake admission: slot acquired at wake entry before `GetSandbox` probe, policy read, and flight creation; full lot sheds before any lifecycle RPC; non-parked classifications release their slot without incrementing `park.active`; first-attempt route hits take no slot.
    - Restore permits: flight start queues when none is free and issues nothing on budget exhaustion; permit released only at flight terminal — client disconnect and slot release never free it; joiners acquire no permit.
-  - Singleflight registry: N concurrent arrivals → one flight, shared budget, late-joiner outcome; `Aborted` fence restart; "not paused" treated as joined.
-  - Parking lot: slot taken only at park transition; shedding at capacity; budget exhaustion returns 503 + `Retry-After` without canceling the flight.
+  - Singleflight registry: N concurrent or staggered arrivals → one flight (single `ResumeSandbox` + poll loop), independent per-request park budgets, late-joiner outcome; `Aborted` fence restart; "not paused" treated as joined.
+  - Parking lot: slot held across pre-park checks and parked wait; shedding at capacity (including active-flight joiners when pre-park checks saturate the lot); budget exhaustion returns 503 + `Retry-After` without canceling the flight.
   - Backoff sequence with factor/jitter bounds.
 - **Integration Tests (Kind + fast-sandbox + MinIO + Redis)**
   - Opted-in sandbox: traffic stop → `Paused` within X + sweep interval; memory released on the Fastlet (runtime gone, CRD retained).

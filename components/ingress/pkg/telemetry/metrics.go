@@ -111,7 +111,7 @@ func registerIngressMetrics() error {
 
 	parkActive, err = meter.Int64UpDownCounter(
 		"ingress.park.active",
-		metric.WithDescription("Currently parked requests"),
+		metric.WithDescription("Currently parked requests (subset of --wake-park-max wake admissions that entered a parked wait)"),
 	)
 	if err != nil {
 		return err
@@ -132,7 +132,7 @@ func registerIngressMetrics() error {
 
 	parkShed, err = meter.Int64Counter(
 		"ingress.park.shed",
-		metric.WithDescription("Requests shed because the parking lot was full"),
+		metric.WithDescription("Requests shed at wake entry because all --wake-park-max wake admission slots were in use"),
 	)
 	if err != nil {
 		return err

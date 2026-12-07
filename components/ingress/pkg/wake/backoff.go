@@ -20,9 +20,10 @@ import (
 	"time"
 )
 
-// parkingLot bounds concurrently parked requests. It does not bound
-// restore work: slots belong to requests and are released when a request
-// ends, while a flight outlives it — restores are bounded by permits.
+// parkingLot bounds concurrent wake-path admissions (pre-park probes and
+// policy reads plus parked waiters). It does not bound restore work: slots
+// belong to requests and are released when Wake returns, while a flight
+// outlives it — restores are bounded by permits.
 type parkingLot struct {
 	slots chan struct{}
 }
@@ -97,12 +98,31 @@ func pow(base float64, exp float64) float64 {
 	return result
 }
 
+type wakeClock interface {
+	Now() time.Time
+	After(d time.Duration) (<-chan time.Time, func())
+	WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc)
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+func (realClock) After(d time.Duration) (<-chan time.Time, func()) {
+	timer := time.NewTimer(d)
+	return timer.C, func() { timer.Stop() }
+}
+
+func (realClock) WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, d)
+}
+
 // sleepBackoff waits one backoff step; reports false only on ctx done.
-func sleepBackoff(ctx context.Context, b *backoff) bool {
-	timer := time.NewTimer(b.next())
-	defer timer.Stop()
+func sleepBackoff(ctx context.Context, clk wakeClock, b *backoff) bool {
+	timerCh, stopTimer := clk.After(b.next())
+	defer stopTimer()
 	select {
-	case <-timer.C:
+	case <-timerCh:
 		return true
 	case <-ctx.Done():
 		return false

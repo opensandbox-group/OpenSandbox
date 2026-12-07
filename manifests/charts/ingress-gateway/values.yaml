@@ -109,10 +109,11 @@ gateway:
   wake:
     # -- Enable wake-on-access.
     enabled: false
-    # -- Park budget per wake flight (must exceed the FastPath wait timeout
-    # plus one GetSandbox RPC).
+    # -- Per-request park budget while waiting on a shared wake flight (must
+    # exceed the FastPath wait timeout plus one GetSandbox RPC).
     parkBudget: "5s"
-    # -- Parking lot capacity: max concurrently parked requests per replica.
+    # -- Wake admission capacity: max concurrent wake-path requests per replica
+    # across pre-park probe/policy checks and parked waits.
     parkMax: 1024
     # -- Concurrent restore permits per replica (must be <= parkMax); a
     # flight holds its permit until the restore reaches a terminal outcome.
