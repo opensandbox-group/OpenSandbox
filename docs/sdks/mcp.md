@@ -106,7 +106,7 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 ## Tools
 
 ::: info
-- Tools that interact with a sandbox use an ID registered by `sandbox_create` or `sandbox_connect`. `sandbox_list` lists server-side sandboxes without an existing local sandbox registration.
+- Tools that interact with a sandbox use an ID registered by `sandbox_create`, `sandbox_connect`, or `sandbox_resume`. `sandbox_list` lists server-side sandboxes without an existing local sandbox registration.
 - `file_read`/`file_write` are text-only; use `encoding` and `range_header` for large files.
 :::
 
@@ -116,6 +116,8 @@ The MCP server exposes the tool set below, not the complete Python SDK. It does 
 
 - `sandbox_create`: create a new sandbox and register it locally
 - `sandbox_connect`: attach to an existing sandbox and register it locally
+- `sandbox_pause`: request a sandbox pause while preserving state and evict any cached local connection (`{"status": "pause_accepted"}` by default, or pass `wait=True` to poll until `{"status": "paused"}` before calling `sandbox_resume`)
+- `sandbox_resume`: resume a paused sandbox and register a fresh client locally
 - `sandbox_kill`: terminate a sandbox by ID
 - `sandbox_get_info`: fetch sandbox info by ID
 - `sandbox_list`: list sandboxes with optional `filter` object

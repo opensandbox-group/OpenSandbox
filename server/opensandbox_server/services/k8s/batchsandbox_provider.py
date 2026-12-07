@@ -92,6 +92,7 @@ from opensandbox_server.services.k8s.provider_common import (
 from opensandbox_server.services.k8s.status_helpers import (
     IMAGE_PULL_CONDITION_REASONS,
     IMAGE_PULL_FAILING_REASON,
+    PAUSE_FAILED_REASON,
     POOL_CAPACITY_EXHAUSTED_REASON,
 )
 from opensandbox_server.services.k8s.windows_profile import (
@@ -1419,6 +1420,32 @@ class BatchSandboxProvider(WorkloadProvider):
             last_transition_at = (
                 self._phase_transition_time(phase, conditions) or creation_timestamp
             )
+            if phase in ("Succeed", "Running") and self._has_true_condition(
+                conditions, "PauseFailed"
+            ):
+                spec_pause = (workload.get("spec") or {}).get("pause")
+                generation = metadata.get("generation")
+                pause_observed_gen = status.get("pauseObservedGeneration")
+                unacked_pause_retry = (
+                    spec_pause is True
+                    and isinstance(generation, int)
+                    and isinstance(pause_observed_gen, int)
+                    and generation > pause_observed_gen
+                )
+                if not unacked_pause_retry:
+                    reason = PAUSE_FAILED_REASON
+                    message = (
+                        self._first_true_condition_text(
+                            conditions, ["PauseFailed"], "message"
+                        )
+                        or "Pause operation failed"
+                    )
+                    last_transition_at = (
+                        self._first_true_condition_text(
+                            conditions, ["PauseFailed"], "lastTransitionTime"
+                        )
+                        or last_transition_at
+                    )
             if phase == "Completed":
                 # Prefer the controller's completion detail (pod, container, exit
                 # code, finishedAt) recorded on the Ready condition, and report the

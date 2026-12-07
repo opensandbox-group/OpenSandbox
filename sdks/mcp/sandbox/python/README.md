@@ -102,13 +102,15 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 Notes:
 
-- All tools operate on a `sandbox_id` returned by `sandbox_create` or `sandbox_connect`.
+- All tools operate on a `sandbox_id` returned by `sandbox_create`, `sandbox_connect`, or `sandbox_resume`.
 - `file_read`/`file_write` are text-only; use `encoding` and `range_header` for large files.
 
 ### Sandbox
 
 - `sandbox_create`: create a new sandbox and register it locally
 - `sandbox_connect`: attach to an existing sandbox and register it locally
+- `sandbox_pause`: request a sandbox pause while preserving state and evict any cached local connection (`{"status": "pause_accepted"}` by default, or pass `wait=True` to poll until `{"status": "paused"}` before calling `sandbox_resume`)
+- `sandbox_resume`: resume a paused sandbox and register a fresh client locally
 - `sandbox_kill`: terminate a sandbox by ID
 - `sandbox_get_info`: fetch sandbox info by ID
 - `sandbox_list`: list sandboxes with optional `filter` object

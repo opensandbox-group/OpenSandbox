@@ -2005,6 +2005,11 @@ components:
             failed pull can recover, so this is a progress report, not a failure; it clears
             once the image is pulled.
 
+            On the Kubernetes runtime, a `Running` sandbox whose most recent pause attempt
+            failed while keeping the Pod running (`PauseFailed=True`) reports "PAUSE_FAILED"
+            with the controller's failure detail in `message`; the state stays `Running`
+            because the sandbox remains usable and pause can be retried.
+
             When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
             `PodFailed` condition reason, passed through unchanged. Examples include
             `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.

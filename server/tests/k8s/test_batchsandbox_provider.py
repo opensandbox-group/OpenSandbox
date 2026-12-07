@@ -3121,6 +3121,42 @@ spec:
         assert result["reason"] == "RUNNING"
         assert result["message"] == "Sandbox is running"
 
+    def test_get_status_succeed_with_pause_failed_surfaces_pause_failed_reason(self):
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "metadata": {"creationTimestamp": "2025-12-24T10:00:00Z", "generation": 2},
+            "spec": {"pause": True},
+            "status": {
+                "phase": "Succeed",
+                "pauseObservedGeneration": 2,
+                "conditions": [
+                    {
+                        "type": "Ready",
+                        "status": "True",
+                        "lastTransitionTime": "2025-12-24T10:01:00Z",
+                    },
+                    {
+                        "type": "PauseFailed",
+                        "status": "True",
+                        "reason": "SnapshotFailed",
+                        "message": "registry push denied",
+                        "lastTransitionTime": "2025-12-24T10:02:00Z",
+                    },
+                ],
+            },
+        }
+        assert provider.get_status(workload) == {
+            "state": "Running",
+            "reason": "PAUSE_FAILED",
+            "message": "registry push denied",
+            "last_transition_at": "2025-12-24T10:02:00Z",
+        }
+
+        # While a new pause retry generation is unacknowledged by the controller,
+        # suppress the prior attempt's stale PauseFailed condition.
+        workload["metadata"]["generation"] = 4
+        assert provider.get_status(workload)["reason"] == "RUNNING"
+
     def test_get_status_completed_phase_maps_to_terminated_state(self):
         """A workload whose main container exited 0 is terminal, not running."""
         provider = BatchSandboxProvider(MagicMock())

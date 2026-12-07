@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import math
+import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -112,6 +115,347 @@ def _borrowed_config(state: ServerState) -> ConnectionConfig:
     return config
 
 
+def _validate_non_blank(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ToolError(f"{field_name} must be a non-blank string.")
+
+
+def _parse_positive_duration(value: int | float, field_name: str, *, unit: str) -> timedelta:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ToolError(f"{field_name} must be a positive finite number.")
+    try:
+        delta = timedelta(seconds=value) if unit == "seconds" else timedelta(milliseconds=value)
+    except (OverflowError, ValueError) as exc:
+        raise ToolError(f"{field_name} is out of supported range.") from exc
+    if delta <= timedelta(0):
+        raise ToolError(f"{field_name} is too small; must be at least 1 microsecond.")
+    return delta
+
+
+def _is_non_mutating_pause_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None) if isinstance(exc, SandboxException) else None
+    return isinstance(status_code, int) and status_code in (400, 401, 403, 501)
+
+
+def _is_not_found_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None) if isinstance(exc, SandboxException) else None
+    return isinstance(status_code, int) and status_code == 404
+
+
+def _is_conflict_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None) if isinstance(exc, SandboxException) else None
+    return isinstance(status_code, int) and status_code == 409
+
+
+def _is_pause_failed_reason(reason_str: str) -> bool:
+    reason_upper = reason_str.upper()
+    return reason_str == "PauseFailed" or ("PAUSE" in reason_upper and "FAIL" in reason_upper)
+
+
+@dataclass
+class _LifecycleLockEntry:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    waiters: int = 0
+
+
+class _LifecycleLockGuard:
+    def __init__(self, locks: dict[str, _LifecycleLockEntry], sandbox_id: str) -> None:
+        self._locks = locks
+        self._sandbox_id = sandbox_id
+        self._entry: _LifecycleLockEntry | None = None
+
+    async def __aenter__(self) -> None:
+        entry = self._locks.setdefault(self._sandbox_id, _LifecycleLockEntry())
+        entry.waiters += 1
+        self._entry = entry
+        try:
+            await entry.lock.acquire()
+        except BaseException:
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._locks.get(self._sandbox_id) is entry:
+                self._locks.pop(self._sandbox_id, None)
+            self._entry = None
+            raise
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        entry, self._entry = self._entry, None
+        if entry is not None:
+            entry.lock.release()
+            entry.waiters -= 1
+            if entry.waiters == 0 and self._locks.get(self._sandbox_id) is entry:
+                self._locks.pop(self._sandbox_id, None)
+
+
+@dataclass
+class _PauseResumeController:
+    """Serializes per-sandbox pause/resume and fences data-plane connects across transitions."""
+
+    locks: dict[str, _LifecycleLockEntry] = field(default_factory=dict)
+    probe_locks: dict[str, _LifecycleLockEntry] = field(default_factory=dict)
+    lifecycle_epochs: dict[str, int] = field(default_factory=dict)
+    pausing_ids: dict[str, int] = field(default_factory=dict)
+    resuming_ids: dict[str, int] = field(default_factory=dict)
+    pause_pending_ids: set[str] = field(default_factory=set)
+    pause_saw_non_running: set[str] = field(default_factory=set)
+    stale_connect_tasks: set[asyncio.Task[object]] = field(default_factory=set)
+    retired_connect_tasks: weakref.WeakSet[asyncio.Task[object]] = field(default_factory=weakref.WeakSet)
+    cleanup_scheduled_tasks: set[asyncio.Task[object]] = field(default_factory=set)
+    closed_sandboxes: weakref.WeakSet[object] = field(default_factory=weakref.WeakSet)
+    explicit_connects: dict[str, set[asyncio.Task[object]]] = field(default_factory=dict)
+    all_explicit_tasks: set[asyncio.Task[object]] = field(default_factory=set)
+    retired_explicit_tasks: set[asyncio.Task[object]] = field(default_factory=set)
+    rejected_sandboxes: dict[asyncio.Task[object], list[Sandbox]] = field(default_factory=dict)
+    background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+    def guard(self, sandbox_id: str) -> _LifecycleLockGuard:
+        return _LifecycleLockGuard(self.locks, sandbox_id)
+
+    def lifecycle_epoch(self, sandbox_id: str) -> int:
+        return self.lifecycle_epochs.get(sandbox_id, 0)
+
+    def _bump_epoch(self, sandbox_id: str) -> None:
+        self.lifecycle_epochs[sandbox_id] = self.lifecycle_epochs.get(sandbox_id, 0) + 1
+
+    def begin_pause_fence(self, sandbox_id: str) -> None:
+        self._bump_epoch(sandbox_id)
+        self.pausing_ids[sandbox_id] = self.pausing_ids.get(sandbox_id, 0) + 1
+
+    def end_pause_fence(self, sandbox_id: str) -> None:
+        if (rem := self.pausing_ids.get(sandbox_id, 0) - 1) > 0:
+            self.pausing_ids[sandbox_id] = rem
+        else:
+            self.pausing_ids.pop(sandbox_id, None)
+
+    def begin_resume_fence(self, sandbox_id: str) -> None:
+        self._bump_epoch(sandbox_id)
+        self.resuming_ids[sandbox_id] = self.resuming_ids.get(sandbox_id, 0) + 1
+
+    def end_resume_fence(self, sandbox_id: str) -> None:
+        if (rem := self.resuming_ids.get(sandbox_id, 0) - 1) > 0:
+            self.resuming_ids[sandbox_id] = rem
+        else:
+            self.resuming_ids.pop(sandbox_id, None)
+
+    def is_fenced(self, sandbox_id: str) -> bool:
+        return sandbox_id in self.pausing_ids or sandbox_id in self.resuming_ids or sandbox_id in self.pause_pending_ids
+
+    def raise_if_active_fence(self, sandbox_id: str, *, include_pending: bool = False) -> None:
+        if sandbox_id in self.resuming_ids:
+            raise ToolError(f"Sandbox {sandbox_id} is currently resuming; wait for sandbox_resume to finish.")
+        if sandbox_id in self.pausing_ids or (include_pending and sandbox_id in self.pause_pending_ids):
+            raise ToolError(
+                f"Sandbox {sandbox_id} is currently pausing; wait for pause to finish and call sandbox_resume."
+            )
+
+    def mark_pause_pending(
+        self, sandbox_id: str, *, allow_settled_running: bool = False
+    ) -> None:
+        self._bump_epoch(sandbox_id)
+        self.pause_pending_ids.add(sandbox_id)
+        if allow_settled_running:
+            self.pause_saw_non_running.add(sandbox_id)
+        else:
+            self.pause_saw_non_running.discard(sandbox_id)
+
+    def clear_pause_pending(self, sandbox_id: str) -> None:
+        self._bump_epoch(sandbox_id)
+        self.pause_pending_ids.discard(sandbox_id)
+        self.pause_saw_non_running.discard(sandbox_id)
+
+    def observe_status(
+        self, sandbox_id: str, info: SandboxInfo, *, expected_epoch: int | None = None
+    ) -> str:
+        if expected_epoch is not None and expected_epoch != self.lifecycle_epoch(sandbox_id):
+            if sandbox_id in self.resuming_ids:
+                return "resuming"
+            return "pausing" if self.is_fenced(sandbox_id) else "ready"
+        if sandbox_id not in self.pause_pending_ids:
+            return "ready"
+        state_str = (getattr(getattr(info, "status", None), "state", "") or "").strip()
+        state_upper = state_str.upper()
+        reason_str = (getattr(getattr(info, "status", None), "reason", "") or "").strip()
+        if _is_pause_failed_reason(reason_str):
+            self.clear_pause_pending(sandbox_id)
+            return "ready"
+        if state_upper in ("FAILED", "TERMINATED", "COMPLETED", "STOPPING"):
+            self.clear_pause_pending(sandbox_id)
+            return "terminal"
+        if state_upper == "PAUSING":
+            self.pause_saw_non_running.add(sandbox_id)
+            return "pausing"
+        if state_upper == "PAUSED":
+            self.pause_saw_non_running.add(sandbox_id)
+            return "paused"
+        if state_upper == "RESUMING":
+            self.pause_saw_non_running.add(sandbox_id)
+            return "resuming"
+        if state_upper == "RUNNING":
+            if sandbox_id in self.pause_saw_non_running:
+                self.clear_pause_pending(sandbox_id)
+                return "ready"
+            return "pausing"
+        if state_upper:
+            self.pause_saw_non_running.add(sandbox_id)
+        return "pausing"
+
+    async def close_sandbox_once(self, sbx: object, *, shield: bool = True) -> None:
+        if sbx is None or isinstance(sbx, BaseException) or sbx in self.closed_sandboxes:
+            return
+        self.closed_sandboxes.add(sbx)
+        close_fn = getattr(sbx, "close", None)
+        if callable(close_fn):
+            maybe_coro = close_fn()
+            if asyncio.iscoroutine(maybe_coro):
+                if shield:
+                    await asyncio.shield(maybe_coro)
+                else:
+                    await maybe_coro
+
+    def retire_explicit_connects(self, sandbox_id: str) -> None:
+        tasks = self.explicit_connects.pop(sandbox_id, None)
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                self.stale_connect_tasks.add(task)
+                self.retired_connect_tasks.add(task)
+                self.retired_explicit_tasks.add(task)
+
+    async def run_explicit_connect(
+        self,
+        func,
+        *args,
+        probe_pending: Callable[[str], Awaitable[None]],
+        **kwargs,
+    ):
+        target_id = args[0] if args else kwargs.get("sandbox_id")
+        current = asyncio.current_task()
+        if not isinstance(target_id, str) or not target_id or current is None:
+            return await func(*args, **kwargs)
+        self.raise_if_active_fence(target_id)
+        if target_id in self.pause_pending_ids:
+            await probe_pending(target_id)
+        self.raise_if_active_fence(target_id, include_pending=True)
+        bucket = self.explicit_connects.setdefault(target_id, set())
+        bucket.add(current)
+        self.all_explicit_tasks.add(current)
+        failed = False
+        try:
+            result = await func(*args, **kwargs)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self.all_explicit_tasks.discard(current)
+            active_bucket = self.explicit_connects.get(target_id)
+            if active_bucket is not None:
+                active_bucket.discard(current)
+                if not active_bucket:
+                    self.explicit_connects.pop(target_id, None)
+            self.stale_connect_tasks.discard(current)
+            was_retired = (
+                current in self.retired_explicit_tasks
+                or self.is_fenced(target_id)
+            )
+            self.retired_explicit_tasks.discard(current)
+            rejected = self.rejected_sandboxes.pop(current, [])
+            for sbx in rejected:
+                await self.close_sandbox_once(sbx, shield=True)
+        if was_retired and not failed:
+            raise ToolError(
+                f"Sandbox {target_id} underwent a pause/resume transition while connecting; retry sandbox_connect if needed."
+            )
+        return result
+
+    def schedule_task_cleanup(self, task: asyncio.Task[object]) -> None:
+        if task in self.all_explicit_tasks or task in self.cleanup_scheduled_tasks:
+            return
+        self.cleanup_scheduled_tasks.add(task)
+        cleanup = asyncio.create_task(self._close_when_done(task))
+        self.background_tasks.add(cleanup)
+        cleanup.add_done_callback(self.background_tasks.discard)
+
+    def mark_stale_connect(
+        self, task: asyncio.Task[Sandbox | Exception]
+    ) -> bool:
+        self.retired_connect_tasks.add(task)
+        if task.done() or task in self.stale_connect_tasks:
+            return False
+        self.stale_connect_tasks.add(task)
+        self.schedule_task_cleanup(task)
+        return True
+
+    async def _close_when_done(self, task: asyncio.Task[object]) -> None:
+        try:
+            result = await task
+        except BaseException:
+            return
+        finally:
+            self.stale_connect_tasks.discard(task)
+            self.cleanup_scheduled_tasks.discard(task)
+            rejected = self.rejected_sandboxes.pop(task, [])
+            for sbx in rejected:
+                await self.close_sandbox_once(sbx, shield=True)
+        await self.close_sandbox_once(result, shield=False)
+
+    async def retire_connect_tasks(
+        self,
+        tasks: list[asyncio.Task[Sandbox | Exception]],
+        *,
+        skip_sandboxes: tuple[Sandbox | None, ...] = (),
+        shield_close: bool = False,
+    ) -> None:
+        done_sandboxes: list[Sandbox] = []
+        for task in tasks:
+            self.retired_connect_tasks.add(task)
+            if task.done():
+                if not task.cancelled() and task.exception() is None:
+                    late = task.result()
+                    if not isinstance(late, BaseException) and all(
+                        late is not skipped for skipped in skip_sandboxes
+                    ):
+                        done_sandboxes.append(late)
+            else:
+                self.mark_stale_connect(task)
+        for late in done_sandboxes:
+            await self.close_sandbox_once(late, shield=shield_close)
+
+
+class _GuardedSandboxDict(dict[str, Sandbox]):
+    """Blocks retired or mid-transition connect tasks from exposing or overwriting registry state."""
+
+    def __init__(
+        self,
+        initial: dict[str, Sandbox],
+        controller: _PauseResumeController,
+    ) -> None:
+        super().__init__(initial)
+        self.controller = controller
+
+    def get(self, key: str, default: object = None) -> object:  # type: ignore[override]
+        if self.controller.is_fenced(key):
+            return default
+        if self.controller.stale_connect_tasks:
+            current = asyncio.current_task()
+            if current is not None and current in self.controller.stale_connect_tasks:
+                return default
+        return super().get(key, default)
+
+    def __setitem__(self, key: str, value: Sandbox) -> None:
+        if self.controller.is_fenced(key):
+            current = asyncio.current_task()
+            if current is not None:
+                self.controller.rejected_sandboxes.setdefault(current, []).append(value)
+                self.controller.schedule_task_cleanup(current)
+            return
+        if self.controller.stale_connect_tasks:
+            current = asyncio.current_task()
+            if current is not None and current in self.controller.stale_connect_tasks:
+                self.controller.rejected_sandboxes.setdefault(current, []).append(value)
+                return
+        super().__setitem__(key, value)
+
+
 def register_tools(
     mcp: MCPServer,
     *,
@@ -123,9 +467,95 @@ def register_tools(
     config = (connection_config or ConnectionConfig()).with_transport_if_missing()
     state = state or ServerState(connection_config=config)
     name_prefix = f"{prefix}_" if prefix else ""
+    if isinstance(state.sandboxes, _GuardedSandboxDict):
+        pause_resume_controller = state.sandboxes.controller
+    else:
+        pause_resume_controller = _PauseResumeController()
+        state.sandboxes = _GuardedSandboxDict(
+            state.sandboxes, pause_resume_controller
+        )
+
+    async def _probe_sandbox_status(
+        sandbox_id: str, manager: SandboxManager | None = None
+    ) -> tuple[SandboxInfo, str]:
+        async with _LifecycleLockGuard(pause_resume_controller.probe_locks, sandbox_id):
+            expected_epoch = pause_resume_controller.lifecycle_epoch(sandbox_id)
+            owned = manager is None
+            mgr = await SandboxManager.create(connection_config=_borrowed_config(state)) if owned else manager
+            assert mgr is not None
+            try:
+                info = await mgr.get_sandbox_info(sandbox_id)
+            finally:
+                if owned:
+                    await mgr.close()
+            return info, pause_resume_controller.observe_status(
+                sandbox_id, info, expected_epoch=expected_epoch
+            )
+
+    async def _ensure_pending_pause_settled_for_connect(sandbox_id: str) -> None:
+        info, disposition = await _probe_sandbox_status(sandbox_id)
+        if disposition == "pausing":
+            raise ToolError(
+                f"Sandbox {sandbox_id} is currently pausing; wait for pause to finish and call sandbox_resume."
+            )
+        if disposition == "resuming":
+            raise ToolError(
+                f"Sandbox {sandbox_id} is currently resuming; wait for resume to finish before connecting."
+            )
+        if disposition == "paused":
+            raise ToolError(
+                f"Sandbox {sandbox_id} is paused; call sandbox_resume before connecting."
+            )
+        if disposition == "terminal":
+            state_label = (getattr(getattr(info, "status", None), "state", "") or "terminal").strip()
+            raise ToolError(
+                f"Sandbox {sandbox_id} is in state {state_label} and cannot be connected."
+            )
+
+    async def _evict_and_retire(
+        target_ids: set[str],
+        *,
+        evict_cached: bool = True,
+        mark_pending_settled_running: bool | None = None,
+        end_pause_for: str | None = None,
+        end_resume_for: str | None = None,
+        skip_sandboxes: tuple[Sandbox | None, ...] = (),
+    ) -> None:
+        evicted_items: list[Sandbox] = []
+        inflight_tasks: list[asyncio.Task[Sandbox | Exception]] = []
+        async with state.lock:
+            for sid in target_ids:
+                pause_resume_controller.retire_explicit_connects(sid)
+                if evict_cached:
+                    popped = dict.pop(state.sandboxes, sid, None)
+                    if popped is not None:
+                        evicted_items.append(popped)
+                task = state.connecting.pop(sid, None)
+                if task is not None:
+                    pause_resume_controller.mark_stale_connect(task)
+                    inflight_tasks.append(task)
+                if mark_pending_settled_running is not None:
+                    pause_resume_controller.mark_pause_pending(
+                        sid, allow_settled_running=mark_pending_settled_running
+                    )
+            if end_pause_for is not None:
+                pause_resume_controller.end_pause_fence(end_pause_for)
+            if end_resume_for is not None:
+                pause_resume_controller.end_resume_fence(end_resume_for)
+        try:
+            for item in evicted_items:
+                if all(item is not s for s in skip_sandboxes):
+                    await pause_resume_controller.close_sandbox_once(item, shield=True)
+        finally:
+            await pause_resume_controller.retire_connect_tasks(
+                inflight_tasks,
+                skip_sandboxes=(*skip_sandboxes, *evicted_items),
+                shield_close=True,
+            )
 
     def tool():
         def decorator(func):
+            raw_name = func.__name__
             if name_prefix:
                 func.__name__ = f"{name_prefix}{func.__name__}"
 
@@ -135,6 +565,13 @@ def register_tools(
             @functools.wraps(func)
             async def wrapper(*args, **kwargs):
                 try:
+                    if raw_name == "sandbox_connect":
+                        return await pause_resume_controller.run_explicit_connect(
+                            func,
+                            *args,
+                            probe_pending=_ensure_pending_pause_settled_for_connect,
+                            **kwargs,
+                        )
                     return await func(*args, **kwargs)
                 except SandboxException as exc:
                     raise ToolError(str(exc)) from exc
@@ -164,7 +601,22 @@ def register_tools(
         # Lock held only for lookup + in-flight dedup; the connect itself
         # runs outside the lock so a slow connect can't stall unrelated
         # tool calls. Same-id connects still coalesce onto one task.
+        need_pending_probe = False
         async with state.lock:
+            pause_resume_controller.raise_if_active_fence(sandbox_id)
+            sandbox = state.sandboxes.get(sandbox_id)
+            if sandbox is not None:
+                return sandbox
+            if sandbox_id in pause_resume_controller.pause_pending_ids:
+                if not connect_if_missing:
+                    pause_resume_controller.raise_if_active_fence(sandbox_id, include_pending=True)
+                need_pending_probe = True
+
+        if need_pending_probe:
+            await _ensure_pending_pause_settled_for_connect(sandbox_id)
+
+        async with state.lock:
+            pause_resume_controller.raise_if_active_fence(sandbox_id, include_pending=True)
             sandbox = state.sandboxes.get(sandbox_id)
             if sandbox is not None:
                 return sandbox
@@ -177,14 +629,18 @@ def register_tools(
                     )
                 task = asyncio.ensure_future(_connect_and_register(sandbox_id))
                 state.connecting[sandbox_id] = task
-                task.add_done_callback(
-                    lambda t: _discard_connecting(state, sandbox_id, t)
-                )
+                task.add_done_callback(lambda t: _discard_connecting(state, sandbox_id, t))
         # Other tool calls may be waiting on the same task, so cancelling this
         # call (e.g. the client cancelled the request) must not cancel it.
         result = await asyncio.shield(task)
         if isinstance(result, Exception):
             raise result
+        if task in pause_resume_controller.retired_connect_tasks or pause_resume_controller.is_fenced(sandbox_id):
+            await pause_resume_controller.close_sandbox_once(result, shield=True)
+            pause_resume_controller.raise_if_active_fence(sandbox_id, include_pending=True)
+            raise ToolError(
+                f"Sandbox {sandbox_id} underwent a pause/resume transition while connecting; retry if needed."
+            )
         return result
 
     @tool()
@@ -279,6 +735,7 @@ def register_tools(
             skip_health_check=skip_health_check,
             connection_config=_borrowed_config(state),
         )
+        pause_resume_controller.clear_pause_pending(sandbox.id)
         await state.add(sandbox)
         if ctx:
             await ctx.report_progress(
@@ -355,6 +812,7 @@ def register_tools(
                 await sandbox.kill()
             finally:
                 await sandbox.close()
+        pause_resume_controller.clear_pause_pending(sandbox_id)
         return StatusResponse(status="killed")
 
     @tool()
@@ -372,13 +830,7 @@ def register_tools(
         sandbox = await state.get(sandbox_id)
         if sandbox is not None:
             return await sandbox.get_info()
-        manager = await SandboxManager.create(
-            connection_config=_borrowed_config(state)
-        )
-        try:
-            info = await manager.get_sandbox_info(sandbox_id)
-        finally:
-            await manager.close()
+        info, _ = await _probe_sandbox_status(sandbox_id)
         return info
 
     @tool()
@@ -444,6 +896,276 @@ def register_tools(
         else:
             response = await sandbox.renew(timedelta(seconds=timeout_seconds))
         return response
+
+    @tool()
+    async def sandbox_pause(
+        sandbox_id: str,
+        *,
+        wait: bool = False,
+        timeout_seconds: float = 300,
+        poll_interval_ms: int = 500,
+    ) -> StatusResponse:
+        """Pause a running sandbox while preserving its state.
+
+        Returns {"status": "pause_accepted"} by default (wait=False) while
+        keeping a local pause-transition fence active until Paused/resume or
+        failure, or polls until {"status": "paused"} when wait=True.
+        """
+        _validate_non_blank(sandbox_id, "sandbox_id")
+        if not isinstance(wait, bool):
+            raise ToolError("wait must be a boolean.")
+        timeout_delta = _parse_positive_duration(timeout_seconds, "timeout_seconds", unit="seconds")
+        poll_delta = _parse_positive_duration(poll_interval_ms, "poll_interval_ms", unit="ms")
+
+        def _timeout_err(last_state: str) -> ToolError:
+            return ToolError(
+                f"Timed out after {timeout_seconds}s waiting for sandbox "
+                f"{sandbox_id} to reach Paused (last state={last_state})."
+            )
+
+        async with pause_resume_controller.guard(sandbox_id):
+            fence_active = False
+            manager: SandboxManager | None = None
+            try:
+                async with state.lock:
+                    cached = dict.get(state.sandboxes, sandbox_id)
+                    pause_resume_controller.begin_pause_fence(sandbox_id)
+                    fence_active = True
+                await _evict_and_retire({sandbox_id}, evict_cached=False)
+
+                should_evict = True
+                pause_accepted = False
+                pending_allow_running: bool | None = True
+                try:
+                    if cached is None:
+                        init_manager = await SandboxManager.create(connection_config=_borrowed_config(state))
+                        try:
+                            await init_manager.pause_sandbox(sandbox_id)
+                        finally:
+                            await asyncio.shield(init_manager.close())
+                    else:
+                        await cached.pause()
+                    pause_accepted = True
+                    pending_allow_running = False
+                except BaseException as exc:
+                    if _is_non_mutating_pause_error(exc):
+                        should_evict = False
+                        pending_allow_running = None
+                    elif _is_not_found_error(exc):
+                        pending_allow_running = None
+                    else:
+                        pending_allow_running = True
+                    raise
+                finally:
+                    if not should_evict:
+                        fence_active = False
+                        async with state.lock:
+                            pause_resume_controller.end_pause_fence(sandbox_id)
+                    else:
+                        release_now = not (pause_accepted and wait)
+                        if release_now:
+                            fence_active = False
+                        await _evict_and_retire(
+                            {sandbox_id},
+                            mark_pending_settled_running=pending_allow_running,
+                            end_pause_for=sandbox_id if release_now else None,
+                        )
+
+                if not wait:
+                    return StatusResponse(status="pause_accepted")
+
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout_delta.total_seconds()
+                poll_seconds = poll_delta.total_seconds()
+                last_state = "unknown"
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise _timeout_err(last_state)
+                try:
+                    manager = await asyncio.wait_for(
+                        SandboxManager.create(connection_config=_borrowed_config(state)),
+                        timeout=remaining,
+                    )
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    raise _timeout_err(last_state) from exc
+                saw_non_running = False
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise _timeout_err(last_state)
+                    try:
+                        info, _ = await asyncio.wait_for(
+                            _probe_sandbox_status(sandbox_id, manager), timeout=remaining
+                        )
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        raise _timeout_err(last_state) from exc
+                    state_str = (info.status.state or "").strip()
+                    state_upper = state_str.upper()
+                    reason_str = (info.status.reason or "").strip()
+                    last_state = state_str or "unknown"
+                    detail = f": {info.status.message}" if info.status.message else ""
+                    if state_upper == "PAUSED":
+                        return StatusResponse(status="paused")
+                    if _is_pause_failed_reason(reason_str) or state_upper in (
+                        "FAILED", "TERMINATED", "COMPLETED", "STOPPING"
+                    ):
+                        raise ToolError(
+                            f"Sandbox {sandbox_id} failed to pause "
+                            f"(state={last_state}, reason={reason_str or 'unknown'}){detail}"
+                        )
+                    if state_upper == "RUNNING":
+                        if saw_non_running:
+                            raise ToolError(
+                                f"Sandbox {sandbox_id} failed to pause: state returned "
+                                f"to {last_state} instead of Paused "
+                                f"(reason={reason_str or 'unknown'}){detail}"
+                            )
+                    elif state_upper:
+                        saw_non_running = True
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise _timeout_err(last_state)
+                    await asyncio.sleep(min(poll_seconds, remaining))
+            finally:
+                try:
+                    if fence_active:
+                        fence_active = False
+                        await _evict_and_retire({sandbox_id}, end_pause_for=sandbox_id)
+                finally:
+                    if manager is not None:
+                        await asyncio.shield(manager.close())
+
+    @tool()
+    async def sandbox_resume(
+        sandbox_id: str,
+        *,
+        resume_timeout_seconds: float = 30,
+        health_check_polling_interval_ms: int = 200,
+        skip_health_check: bool = False,
+    ) -> SandboxInfoResponse:
+        """Resume a paused sandbox, hiding stale cached clients throughout, and register a fresh client."""
+        _validate_non_blank(sandbox_id, "sandbox_id")
+        if not isinstance(skip_health_check, bool):
+            raise ToolError("skip_health_check must be a boolean.")
+        resume_timeout_delta = _parse_positive_duration(
+            resume_timeout_seconds, "resume_timeout_seconds", unit="seconds"
+        )
+        polling_interval_delta = _parse_positive_duration(
+            health_check_polling_interval_ms, "health_check_polling_interval_ms", unit="ms"
+        )
+
+        async with pause_resume_controller.guard(sandbox_id):
+            pause_resume_controller.begin_resume_fence(sandbox_id)
+            resume_fence_active = True
+            sandbox: Sandbox | None = None
+            registered = False
+            previous: Sandbox | None = None
+            stale_alias: Sandbox | None = None
+            post_inflight: list[asyncio.Task[Sandbox | Exception]] = []
+            preserve_pending_on_incomplete = True
+            resume_rejected = False
+            had_strict_pause_pending = (
+                sandbox_id in pause_resume_controller.pause_pending_ids
+                and sandbox_id not in pause_resume_controller.pause_saw_non_running
+            )
+            try:
+                await _evict_and_retire({sandbox_id})
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + resume_timeout_delta.total_seconds()
+                last_state = "unknown"
+
+                def _resume_err() -> ToolError:
+                    msg = (
+                        f"Sandbox {sandbox_id} transitioned back to Paused before resume completed."
+                        if last_state.upper() == "PAUSED"
+                        else f"Sandbox {sandbox_id} did not reach Running after resume (state={last_state})."
+                    )
+                    return ToolError(msg)
+
+                if (remaining := deadline - loop.time()) <= 0:
+                    raise _resume_err()
+                try:
+                    sandbox = await asyncio.wait_for(
+                        Sandbox.resume(
+                            sandbox_id,
+                            connection_config=_borrowed_config(state),
+                            resume_timeout=resume_timeout_delta,
+                            health_check_polling_interval=polling_interval_delta,
+                            skip_health_check=skip_health_check,
+                        ),
+                        timeout=remaining,
+                    )
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    raise _resume_err() from exc
+
+                while True:
+                    if (remaining := deadline - loop.time()) <= 0:
+                        raise _resume_err()
+                    try:
+                        info = await asyncio.wait_for(sandbox.get_info(), timeout=remaining)
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        raise _resume_err() from exc
+                    if loop.time() >= deadline:
+                        raise _resume_err()
+                    resumed_state = (getattr(getattr(info, "status", None), "state", "") or "").strip()
+                    resumed_upper = resumed_state.upper()
+                    last_state = resumed_state or last_state
+                    if resumed_upper in ("", "RUNNING"):
+                        break
+                    if resumed_upper not in ("PAUSED", "PENDING", "RESUMING") or (
+                        remaining := deadline - loop.time()
+                    ) <= 0:
+                        raise _resume_err()
+                    await asyncio.sleep(min(polling_interval_delta.total_seconds(), remaining))
+                async with state.lock:
+                    for sid in {sandbox_id, sandbox.id}:
+                        pause_resume_controller.retire_explicit_connects(sid)
+                        pause_resume_controller.clear_pause_pending(sid)
+                        task = state.connecting.pop(sid, None)
+                        if task is not None:
+                            pause_resume_controller.mark_stale_connect(task)
+                            post_inflight.append(task)
+                    if sandbox.id != sandbox_id:
+                        stale_alias = dict.pop(state.sandboxes, sandbox_id, None)
+                    previous = dict.pop(state.sandboxes, sandbox.id, None)
+                    dict.__setitem__(state.sandboxes, sandbox.id, sandbox)
+                    pause_resume_controller.end_resume_fence(sandbox_id)
+                    resume_fence_active = False
+                    registered = True
+            except BaseException as exc:
+                if _is_not_found_error(exc):
+                    preserve_pending_on_incomplete = False
+                resume_rejected = had_strict_pause_pending and sandbox is None and _is_conflict_error(exc)
+                if not registered and sandbox is not None:
+                    await pause_resume_controller.close_sandbox_once(sandbox, shield=True)
+                raise
+            finally:
+                if resume_fence_active:
+                    resume_fence_active = False
+                    target_ids = {sandbox_id, sandbox.id} if sandbox is not None else {sandbox_id}
+                    await _evict_and_retire(
+                        target_ids,
+                        evict_cached=False,
+                        mark_pending_settled_running=(
+                            not resume_rejected if preserve_pending_on_incomplete else None
+                        ),
+                        end_resume_for=sandbox_id,
+                        skip_sandboxes=(sandbox,),
+                    )
+
+            try:
+                if stale_alias is not sandbox:
+                    await pause_resume_controller.close_sandbox_once(stale_alias, shield=True)
+            finally:
+                try:
+                    if previous is not sandbox:
+                        await pause_resume_controller.close_sandbox_once(previous, shield=True)
+                finally:
+                    await pause_resume_controller.retire_connect_tasks(
+                        post_inflight, skip_sandboxes=(sandbox,), shield_close=True
+                    )
+            assert sandbox is not None
+            return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
     async def sandbox_get_metrics(

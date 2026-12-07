@@ -18,6 +18,7 @@ from typing import Any, Dict
 
 POOL_CAPACITY_EXHAUSTED_REASON = "POOL_CAPACITY_EXHAUSTED"
 IMAGE_PULL_FAILING_REASON = "IMAGE_PULL_FAILING"
+PAUSE_FAILED_REASON = "PAUSE_FAILED"
 # The reasons the controller puts on the Progressing condition of a Pending sandbox.
 IMAGE_PULL_CONDITION_REASONS = frozenset({"ErrImagePull", "ImagePullBackOff"})
 
