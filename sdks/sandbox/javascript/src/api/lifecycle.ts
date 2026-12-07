@@ -285,8 +285,8 @@ export interface paths {
                      */
                     state?: string[];
                     /**
-                     * @description Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-                     *     Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+                     * @description Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+                     *     Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
                      */
                     metadata?: string;
                     /** @description Page number for pagination */
@@ -1051,7 +1051,7 @@ export interface paths {
                 200: {
                     headers: {
                         "X-Request-ID": components["headers"]["XRequestId"];
-                        OpenSandboxOrigin: components["headers"]["SandboxOrigin"];
+                        "OPEN-SANDBOX-ORIGIN": components["headers"]["SandboxOrigin"];
                         [name: string]: unknown;
                     };
                     content: {

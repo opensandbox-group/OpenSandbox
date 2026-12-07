@@ -171,6 +171,55 @@ func TestDropTelemetryReadsBeforeSidecarLeasePlanning(t *testing.T) {
 	}
 }
 
+func TestDropTelemetryReplansExpiredHistoryBeforeSubmission(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing_table=%v", missing), func(t *testing.T) {
+			counterReadMarker(t)
+			ctx, now := t.Context(), time.Unix(1000, 0)
+			rt := droptelemetry.New(droptelemetry.Config{Mode: droptelemetry.Counter}, tableName)
+			m, w := staticHistoryManager(&now, Options{DropTelemetry: rt})
+			p := mustPolicy(t, `{"egress":[{"action":"allow","target":"leases.example"}]}`)
+			require.NoError(t, m.ApplyStatic(ctx, p))
+			history := staticHistory(1, wholeDNSEstablishedKeep{ports: allTCP, other: true})
+			m.setLastDropsLocked(history, now)
+			short, long := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")
+			require.NoError(t, m.AddResolvedDomain(ctx, "leases.example", []ResolvedIP{{Addr: short, TTL: time.Minute}, {Addr: long, TTL: 2 * time.Minute}}))
+			now = now.Add(119 * time.Second)
+			wantWrites := w.writes + 1
+			if missing {
+				wantWrites++
+			}
+			m.run = func(ctx context.Context, script string) ([]byte, error) {
+				if w.writes < wantWrites-1 {
+					w.writes++
+					return nil, &ApplyError{Effect: ApplyUnchanged, Err: fmt.Errorf("No such file or directory: delete table inet %s", tableName)}
+				}
+				require.NotContains(t, script, short.String(), "stale grant or history reached the runner")
+				return w.run(ctx, script)
+			}
+			expiry := now.Add(2 * time.Second)
+			classify := func(line string) droptelemetry.Reason {
+				if w.writes == wantWrites-1 {
+					now = expiry
+				}
+				return dropReason(line)
+			}
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			_, err := m.applyStaticDropEstablishedLocked(ctx, p, func(time.Time) (EstablishedDrops, time.Time) {
+				return history, m.lastDropsAt.Add(establishedCarryTTL())
+			}, nil, m.lastDropsAt, classify)
+			require.NoError(t, err)
+			require.Equal(t, wantWrites, w.writes)
+			require.Contains(t, w.last, "counter name")
+			require.Contains(t, w.last, staticHistoryAddress(0).String()+" : jump ")
+			require.Contains(t, w.last, long.String()+" : jump ")
+			require.Regexp(t, `192\.0\.2\.11 timeout +59s`, w.last)
+			require.True(t, m.lastDrops.MatchesFlow(short, 8443))
+		})
+	}
+}
+
 func TestUnmappedDropHasNoKernelEffect(t *testing.T) {
 	counterReadMarker(t)
 	cfg := droptelemetry.DefaultConfig()

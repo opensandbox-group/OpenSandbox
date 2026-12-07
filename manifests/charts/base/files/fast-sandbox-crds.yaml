@@ -378,8 +378,11 @@ spec:
                 type: object
               warmImages:
                 description: |-
-                  WarmImages are asynchronously pulled and protected from ordinary cache GC.
-                  Fastlet readiness does not wait for this list to finish warming.
+                  WarmImages are prepared asynchronously without delaying Fastlet readiness.
+                  Warm images pulled into the runtime image cache are protected from ordinary
+                  cache GC. For Firecracker OCI templates, prewarming is optional for
+                  Create and prepares only template metadata. The node's metadata LRU can
+                  evict this metadata.
                 items:
                   type: string
                 maxItems: 128
@@ -1769,9 +1772,11 @@ spec:
                 type: string
               kernel:
                 description: |-
-                  Kernel is the guest kernel to embed; it must be present in the builder
-                  image under this name (the builder image embeds one kernel at build
-                  time via the KERNEL_NAME build arg).
+                  Kernel is the guest kernel name or version (e.g. "vmlinux.bin" or
+                  "6.18.36") resolved from the shared node kernel path configured by
+                  firecracker.kernelPath (distributed by firecracker-runtime into
+                  /opt/fast-sandbox/firecracker/kernels; legacy /usr/local/share/firecracker
+                  remains supported as a fallback).
                 type: string
               machine:
                 description: Machine describes the reference machine of the golden

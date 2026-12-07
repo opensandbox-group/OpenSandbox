@@ -299,6 +299,12 @@ func mustPolicy(t *testing.T, raw string) *policy.NetworkPolicy {
 	return p
 }
 
+func withdrawToDefaultDeny(t *testing.T, ctx context.Context, m *Manager, from *policy.NetworkPolicy) {
+	t.Helper()
+	_, err := m.ApplyStaticComputingEstablishedDrops(ctx, from, policy.DefaultDenyPolicy())
+	require.NoError(t, err)
+}
+
 func recordingManager() (*Manager, *[]string) {
 	var scripts []string
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
@@ -313,6 +319,87 @@ func ruleIndex(t *testing.T, script, rule string) int {
 	i := strings.Index(script, "add rule inet opensandbox egress "+rule+"\n")
 	require.GreaterOrEqual(t, i, 0, "missing rule %q in:\n%s", rule, script)
 	return i
+}
+
+func TestOrdinaryReloadConsistentDNSDenies(t *testing.T) {
+	from := mustPolicy(t, `{"egress":[{"action":"allow","target":"192.0.2.20","ports":[8443]}]}`)
+	for _, tc := range []struct {
+		name, action, dohMatch string
+		opts                   Options
+	}{
+		{"global", "deny", "tcp dport 443", Options{}},
+		{"ipv4", "allow", "ip daddr @doh_block_v4 tcp dport 443", Options{DoHBlocklistV4: []string{"192.0.2.0/24"}}},
+		{"ipv6", "allow", "ip6 daddr @doh_block_v6 tcp dport 443", Options{DoHBlocklistV6: []string{"2001:db8::/64"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var script string
+			opts := tc.opts
+			opts.BlockDoH443, opts.BlockDoT = true, true
+			m := NewManagerWithRunnerAndOptions(func(_ context.Context, s string) ([]byte, error) {
+				script = s
+				return nil, nil
+			}, opts)
+			ctx := t.Context()
+			require.NoError(t, m.ApplyStatic(ctx, from))
+			_, err := m.ApplyStaticComputingEstablishedDrops(ctx, from, policy.DefaultDenyPolicy())
+			require.NoError(t, err)
+			current := mustPolicy(t, `{"defaultAction":"`+tc.action+`","egress":[{"action":"deny","ports":[8443]}]}`)
+			require.NoError(t, m.ApplyStatic(ctx, current))
+
+			// Both address families must consult the same current admission policy.
+			_, rest, ok := strings.Cut(script, "add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related jump ")
+			require.True(t, ok, "expected a guarded IPv4 DNS rule")
+			guard, _, _ := strings.Cut(rest, "\n")
+			lateDrop := ruleIndex(t, script, "ip daddr 192.0.2.20 tcp dport { 8443 } ct state established,related drop")
+			require.Less(t, lateDrop, ruleIndex(t, script, "ct state established,related accept"))
+			require.True(t, m.lastDrops.MatchesFlow(netip.MustParseAddr("192.0.2.20"), 8443), "this withdrawal has no separate keep")
+			for _, dest := range []string{"ip daddr @dyn_allow_v4", "ip6 daddr @dyn_allow_v6"} {
+				jump := ruleIndex(t, script, dest+" ct state established,related jump "+guard)
+				require.Less(t, jump, lateDrop, "the guard must return to the carried withdrawal")
+				require.NotContains(t, script, dest+" ct state established,related accept\n")
+			}
+			freshAccept := min(ruleIndex(t, script, "ip daddr @dyn_allow_v4 accept"), ruleIndex(t, script, "ip6 daddr @dyn_allow_v6 accept"))
+			prefix := "add rule inet opensandbox " + guard + " "
+			accept := strings.Index(script, prefix+"accept\n")
+			for _, match := range []string{"ip daddr @deny_v4", "ip6 daddr @deny_v6", "tcp dport { 8443 }", "tcp dport 853", "udp dport 853", tc.dohMatch} {
+				pos := strings.Index(script, prefix+match+" return\n")
+				require.NotEqual(t, -1, pos, match)
+				require.Less(t, pos, accept, match)
+				require.Less(t, ruleIndex(t, script, match+" drop"), freshAccept, match)
+			}
+			require.Equal(t, 2, strings.Count(script, " tcp dport 443 "), "DoH must retain its configured scope in both chains")
+		})
+	}
+}
+
+func TestOrdinaryReloadPreservesOnlyAdmittedDNSPorts(t *testing.T) {
+	ctx := t.Context()
+	m, scripts := recordingManager()
+	const domain = `{"action":"allow","target":"*.svc.example"}`
+	const restricted = domain + `,{"action":"deny","ports":[8443]},{"action":"deny","target":"192.0.2.30"}`
+	before := mustPolicy(t, `{"egress":[`+domain+`]}`)
+	after := mustPolicy(t, `{"egress":[`+restricted+`]}`)
+	unrelated := mustPolicy(t, `{"egress":[`+restricted+`,{"action":"allow","target":"203.0.113.1"}]}`)
+	early := netip.MustParseAddr("192.0.2.10")
+	late := netip.MustParseAddr("192.0.2.20")
+	blocked := netip.MustParseAddr("192.0.2.30")
+
+	_, err := m.ApplyStaticComputingEstablishedDrops(ctx, mustPolicy(t, `{"defaultAction":"allow"}`), before)
+	require.NoError(t, err)
+	require.NoError(t, m.AddResolvedDomain(ctx, "early.svc.example", []ResolvedIP{{Addr: early, TTL: time.Minute}}))
+	require.NoError(t, m.ApplyStatic(ctx, after))
+	require.NoError(t, m.AddResolvedDomain(ctx, "late.svc.example", []ResolvedIP{{Addr: late, TTL: time.Minute}, {Addr: blocked, TTL: time.Minute}}))
+
+	for _, p := range []*policy.NetworkPolicy{after, mustPolicy(t, `{"egress":[`+restricted+`]}`), unrelated} {
+		require.NoError(t, m.ApplyStatic(ctx, p))
+		require.False(t, m.lastDrops.MatchesFlow(early, 8443), "preserve the earlier admission")
+		require.False(t, m.lastDrops.MatchesFlow(late, 443), "preserve the admitted sibling port")
+		require.True(t, m.lastDrops.MatchesFlow(late, 8443), "an ordinary reload must not add a never-admitted port")
+		require.True(t, m.lastDrops.MatchesFlow(blocked, 443), "an address deny is not a DNS exemption")
+		script := (*scripts)[len(*scripts)-1]
+		require.NotContains(t, script, "ip daddr "+late.String()+" ct state established,related accept\n")
+		require.Less(t, ruleIndex(t, script, "tcp dport { 8443 } drop"), ruleIndex(t, script, "ip daddr @dyn_allow_v4 accept"))
+	}
 }
 
 // DNS replies from the :15353 redirect, loopback TCP and marked proxy upstream
@@ -517,14 +604,19 @@ func TestApplyStatic_ReemitsStillRelevantDrops(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, (*scripts)[len(*scripts)-1], dropRule)
 
-	// Plain reapply (e.g. always-rule reload) with a lease learned meanwhile.
-	lease := netip.MustParseAddr("198.51.100.7")
-	require.NoError(t, m.AddResolvedDomain(context.Background(), "example.com", []ResolvedIP{{Addr: lease}}))
+	// Only the live lease inside the withdrawal needs an established exemption.
+	lease := netip.MustParseAddr("203.0.113.10")
+	unaffected := netip.MustParseAddr("198.51.100.7")
+	require.NoError(t, m.AddResolvedDomain(context.Background(), "example.com", []ResolvedIP{{Addr: lease}, {Addr: unaffected}}))
 	require.NoError(t, m.ApplyStatic(context.Background(), newPol))
 	script := (*scripts)[len(*scripts)-1]
 	require.Contains(t, script, dropRule, "plain ApplyStatic must keep the teardown")
-	require.Contains(t, script, "ip daddr 198.51.100.7 ct state established,related accept",
-		"learned lease IPs are kept so the dyn set reset cannot blackhole them")
+	require.NotContains(t, m.lastDrops.KeepAddrs, lease)
+	require.NotContains(t, m.lastDrops.wholeDNSKeeps, unaffected)
+	require.False(t, m.lastDrops.MatchesFlow(unaffected, 443), "no exemption is needed outside the withdrawal")
+	require.False(t, m.lastDrops.MatchesFlow(lease, 443), "the admitted port survives the withdrawal")
+	require.True(t, m.lastDrops.MatchesFlow(lease, 853), "DoT did not get a DNS exemption")
+	require.Contains(t, script, "dyn_allow_v4 { "+lease.String()+" timeout ", "fresh admission still uses a timed grant")
 
 	// Re-allowing the destination retires the drop.
 	require.NoError(t, m.ApplyStatic(context.Background(), oldPol))
@@ -571,6 +663,7 @@ func TestApplyStatic_CarryAgesOutAfterConntrackTimeout(t *testing.T) {
 	m, scripts := recordingManager()
 	now := time.Unix(1_000_000, 0)
 	m.now = func() time.Time { return now }
+	m.tracker.now = m.now
 	oldPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.10"}]}`)
 	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[]}`)
 	_, err := m.ApplyStaticComputingEstablishedDrops(context.Background(), oldPol, newPol)
@@ -589,4 +682,60 @@ func TestApplyStatic_CarryAgesOutAfterConntrackTimeout(t *testing.T) {
 	require.NotContains(t, (*scripts)[len(*scripts)-1], drop, "carry expires after the conntrack established timeout")
 	require.True(t, m.lastDrops.Empty())
 	require.True(t, m.lastDropsAt.IsZero())
+}
+
+func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
+	// Portless CIDR tightened to two non-contiguous endpoint subnets leaves an interior gap.
+	oldPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.0/24"}]}`)
+	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/26"},
+		{"action":"allow","target":"203.0.113.192/26"}
+	]}`)
+
+	drops := ComputeEstablishedDrops(oldPol, newPol, nil)
+	require.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("203.0.113.128/26"),
+		netip.MustParsePrefix("203.0.113.64/26"),
+	}, drops.Prefixes)
+	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.10")))
+	require.True(t, drops.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.200")))
+
+	// Carried drops stay relevant when re-applied under the same split policy.
+	kept := drops.stillRelevant(newPol, nil)
+	require.True(t, kept.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, kept.Matches(netip.MustParseAddr("203.0.113.10")))
+
+	// Portless CIDR tightened to only its first and last single IPs still drops the interior.
+	endpointsOnly := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0"},
+		{"action":"allow","target":"203.0.113.255"}
+	]}`)
+	endpointDrops := ComputeEstablishedDrops(oldPol, endpointsOnly, nil)
+	require.False(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.0")))
+	require.True(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.100")))
+	require.False(t, endpointDrops.Matches(netip.MustParseAddr("203.0.113.255")))
+
+	// Control: two contiguous halves covering the full /24 emit no drops.
+	fullCover := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/25"},
+		{"action":"allow","target":"203.0.113.128/25"}
+	]}`)
+	require.Empty(t, ComputeEstablishedDrops(oldPol, fullCover, nil).Prefixes)
+
+	// Port-scoped CIDR tightened to both endpoints with an interior gap.
+	oldPort := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.0/24","ports":[443]}]}`)
+	newPort := mustPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"203.0.113.0/26","ports":[443]},
+		{"action":"allow","target":"203.0.113.192/26","ports":[443]}
+	]}`)
+	portDrops := ComputeEstablishedDrops(oldPort, newPort, nil)
+	require.Len(t, portDrops.PortDrops, 1)
+	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
+	require.True(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
+	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.200"), 443))
+
+	keptPort := portDrops.stillRelevant(newPort, nil)
+	require.True(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
+	require.False(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
 }

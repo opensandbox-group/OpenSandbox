@@ -702,6 +702,15 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		return fmt.Errorf("session not started")
 	}
 
+	// A run is activity however it ends, so one that is interrupted or
+	// times out does not leave the session to idle GC. This runs before
+	// runMu is released, which idle GC holds while it reads lastRunAt.
+	defer func() {
+		s.mu.Lock()
+		s.lastRunAt = time.Now()
+		s.mu.Unlock()
+	}()
+
 	// A fresh marker separates wrapper completion from ordinary output; it is not an authentication boundary.
 	runMarker := fmt.Sprintf("%s_%s", isolatedRunEndMarkerPrefix, uuid.New().String())
 
@@ -793,10 +802,6 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	if err != nil {
 		return err
 	}
-
-	s.mu.Lock()
-	s.lastRunAt = time.Now()
-	s.mu.Unlock()
 
 	if exitCode != 0 {
 		return &ExitCodeError{Code: exitCode}

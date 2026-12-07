@@ -787,11 +787,18 @@ type collectorNodeIsolator struct {
 }
 
 func (i *collectorNodeIsolator) IsolateNodeFastlets(ctx context.Context, nodeName string) (func(context.Context) error, error) {
-	if _, err := i.ops.IsolateFastletNode(ctx, nodeName); err != nil {
+	state, err := i.ops.IsolateFastletNode(ctx, nodeName)
+	if err != nil {
 		return nil, err
 	}
 	return func(restoreCtx context.Context) error {
-		return i.ops.RestoreFastletNode(restoreCtx, nodeName)
+		if err := i.ops.RestoreFastletNode(restoreCtx, nodeName); err != nil {
+			return err
+		}
+		if state != nil && len(state.DeletedPods) > 0 {
+			return i.ops.WaitForFastletOnNodeReady(restoreCtx, nodeName)
+		}
+		return nil
 	}, nil
 }
 
