@@ -105,22 +105,23 @@ class KeyValueType(click.ParamType):
 KEY_VALUE = KeyValueType()
 
 
-def load_json_object(path: str) -> dict:
-    """Load a JSON object from a file, with CLI-friendly errors."""
+def load_json_file(path: str, kind: str = "request file") -> object:
+    """Load JSON from a file, with CLI-friendly errors naming ``kind``."""
     try:
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+            return json.load(f)
     except json.JSONDecodeError as exc:
-        raise click.ClickException(
-            f"Invalid JSON in request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Invalid JSON in {kind} '{path}': {exc}") from exc
     except (OSError, UnicodeError) as exc:
-        raise click.ClickException(
-            f"Cannot read request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Cannot read {kind} '{path}': {exc}") from exc
+
+
+def load_json_object(path: str, kind: str = "request file") -> dict:
+    """Load a JSON object from a file, with CLI-friendly errors."""
+    data = load_json_file(path, kind)
     if not isinstance(data, dict):
         raise click.ClickException(
-            f"Request file '{path}' must contain a JSON object."
+            f"{kind[:1].upper()}{kind[1:]} '{path}' must contain a JSON object."
         )
     return data
 
