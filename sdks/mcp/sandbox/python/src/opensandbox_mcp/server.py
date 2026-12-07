@@ -116,7 +116,6 @@ def _borrowed_config(state: ServerState) -> ConnectionConfig:
 
 MAX_DIRECTORY_LIST_DEPTH = 16
 MAX_FILE_INFO_PATHS = 100
-PAUSE_ACK_GRACE_SECONDS = 2.0
 
 
 def _validate_non_blank(value: str, field_name: str) -> None:
@@ -166,7 +165,6 @@ def _is_non_mutating_pause_error(exc: BaseException) -> bool:
         400,
         401,
         403,
-        409,
         501,
     )
 
@@ -770,8 +768,8 @@ def register_tools(
         before calling sandbox_resume.
 
         Evicts and closes any cached client for this sandbox once pause is
-        accepted (or on ambiguous errors/cancellations) because sandbox
-        endpoints may change when resumed later.
+        accepted (or on state-conflict/ambiguous errors or cancellations)
+        because sandbox endpoints may change when resumed later.
 
         Parameters:
             sandbox_id: Target sandbox identifier.
@@ -794,68 +792,63 @@ def register_tools(
         )
 
         async with pause_resume_controller.guard(sandbox_id):
-            cached = await state.get(sandbox_id)
-            should_evict = True
-            pause_accepted = False
             fence_active = False
-            try:
-                if cached is None:
-                    manager = await SandboxManager.create(
-                        connection_config=_borrowed_config(state)
-                    )
-                    try:
-                        await manager.pause_sandbox(sandbox_id)
-                    finally:
-                        await manager.close()
-                else:
-                    await cached.pause()
-                pause_accepted = True
-            except BaseException as exc:
-                if _is_non_mutating_pause_error(exc):
-                    should_evict = False
-                raise
-            finally:
-                if should_evict:
-                    if pause_accepted and wait:
-                        pause_resume_controller.begin_pause_fence(sandbox_id)
-                        fence_active = True
-                    evicted: Sandbox | None = None
-                    inflight_tasks: list[asyncio.Task[Sandbox | Exception]] = []
-                    # Synchronous cleanup so CancelledError cannot skip eviction.
-                    pause_resume_controller.retire_explicit_connects(sandbox_id)
-                    evicted = state.sandboxes.pop(sandbox_id, None)
-                    inflight = state.connecting.pop(sandbox_id, None)
-                    if inflight is not None:
-                        pause_resume_controller.mark_stale_connect(inflight)
-                        inflight_tasks.append(inflight)
-                    try:
-                        if evicted is not None:
-                            await asyncio.shield(evicted.close())
-                    finally:
-                        await pause_resume_controller.retire_connect_tasks(
-                            inflight_tasks,
-                            skip_sandboxes=(evicted,),
-                            shield_close=True,
-                        )
-
-            if not wait:
-                return StatusResponse(status="pause_accepted")
-
-            loop = asyncio.get_running_loop()
-            wait_started = loop.time()
-            deadline = wait_started + timeout_delta.total_seconds()
-            poll_seconds = poll_delta.total_seconds()
-            ack_grace_seconds = min(
-                timeout_delta.total_seconds(), PAUSE_ACK_GRACE_SECONDS
-            )
             manager: SandboxManager | None = None
             try:
+                cached = await state.get(sandbox_id)
+                should_evict = True
+                pause_accepted = False
+                try:
+                    if cached is None:
+                        init_manager = await SandboxManager.create(
+                            connection_config=_borrowed_config(state)
+                        )
+                        try:
+                            await init_manager.pause_sandbox(sandbox_id)
+                        finally:
+                            await asyncio.shield(init_manager.close())
+                    else:
+                        await cached.pause()
+                    pause_accepted = True
+                except BaseException as exc:
+                    if _is_non_mutating_pause_error(exc):
+                        should_evict = False
+                    raise
+                finally:
+                    if should_evict:
+                        if pause_accepted and wait:
+                            pause_resume_controller.begin_pause_fence(sandbox_id)
+                            fence_active = True
+                        evicted: Sandbox | None = None
+                        inflight_tasks: list[asyncio.Task[Sandbox | Exception]] = []
+                        # Synchronous cleanup so CancelledError cannot skip eviction.
+                        pause_resume_controller.retire_explicit_connects(sandbox_id)
+                        evicted = dict.pop(state.sandboxes, sandbox_id, None)
+                        inflight = state.connecting.pop(sandbox_id, None)
+                        if inflight is not None:
+                            pause_resume_controller.mark_stale_connect(inflight)
+                            inflight_tasks.append(inflight)
+                        try:
+                            if evicted is not None:
+                                await asyncio.shield(evicted.close())
+                        finally:
+                            await pause_resume_controller.retire_connect_tasks(
+                                inflight_tasks,
+                                skip_sandboxes=(evicted,),
+                                shield_close=True,
+                            )
+
+                if not wait:
+                    return StatusResponse(status="pause_accepted")
+
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout_delta.total_seconds()
+                poll_seconds = poll_delta.total_seconds()
                 manager = await SandboxManager.create(
                     connection_config=_borrowed_config(state)
                 )
                 last_state = "unknown"
                 saw_non_running = False
-                running_polls = 0
                 while True:
                     info = await manager.get_sandbox_info(sandbox_id)
                     state_str = (info.status.state or "").strip()
@@ -883,20 +876,11 @@ def register_tools(
                             f"(state={last_state}, reason={reason_str or 'unknown'}){detail}"
                         )
                     if state_upper == "RUNNING":
-                        running_polls += 1
                         if saw_non_running:
                             raise ToolError(
                                 f"Sandbox {sandbox_id} failed to pause: state returned "
                                 f"to {last_state} instead of Paused "
                                 f"(reason={reason_str or 'unknown'}){detail}"
-                            )
-                        if (
-                            running_polls >= 2
-                            and (loop.time() - wait_started) >= ack_grace_seconds
-                        ):
-                            raise ToolError(
-                                f"Sandbox {sandbox_id} failed to enter Paused state "
-                                f"(remained {last_state}, reason={reason_str or 'unknown'}){detail}"
                             )
                     elif state_upper:
                         saw_non_running = True
@@ -908,29 +892,30 @@ def register_tools(
                         )
                     await asyncio.sleep(min(poll_seconds, remaining))
             finally:
-                # Atomically retire any connects started during wait=True before lifting fence.
-                final_tasks: list[asyncio.Task[Sandbox | Exception]] = []
-                pause_resume_controller.retire_explicit_connects(sandbox_id)
-                final_evicted = dict.pop(state.sandboxes, sandbox_id, None)
-                final_inflight = state.connecting.pop(sandbox_id, None)
-                if final_inflight is not None:
-                    pause_resume_controller.mark_stale_connect(final_inflight)
-                    final_tasks.append(final_inflight)
-                if fence_active:
-                    pause_resume_controller.end_pause_fence(sandbox_id)
                 try:
-                    if final_evicted is not None:
-                        await asyncio.shield(final_evicted.close())
+                    if fence_active:
+                        # Atomically retire any connects started while the fence was active before lifting it.
+                        final_tasks: list[asyncio.Task[Sandbox | Exception]] = []
+                        pause_resume_controller.retire_explicit_connects(sandbox_id)
+                        final_evicted = dict.pop(state.sandboxes, sandbox_id, None)
+                        final_inflight = state.connecting.pop(sandbox_id, None)
+                        if final_inflight is not None:
+                            pause_resume_controller.mark_stale_connect(final_inflight)
+                            final_tasks.append(final_inflight)
+                        pause_resume_controller.end_pause_fence(sandbox_id)
+                        fence_active = False
+                        try:
+                            if final_evicted is not None:
+                                await asyncio.shield(final_evicted.close())
+                        finally:
+                            await pause_resume_controller.retire_connect_tasks(
+                                final_tasks,
+                                skip_sandboxes=(final_evicted,),
+                                shield_close=True,
+                            )
                 finally:
-                    try:
-                        await pause_resume_controller.retire_connect_tasks(
-                            final_tasks,
-                            skip_sandboxes=(final_evicted,),
-                            shield_close=True,
-                        )
-                    finally:
-                        if manager is not None:
-                            await asyncio.shield(manager.close())
+                    if manager is not None:
+                        await asyncio.shield(manager.close())
 
     @tool()
     async def sandbox_resume(

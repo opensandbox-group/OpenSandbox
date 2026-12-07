@@ -500,17 +500,69 @@ async def test_sandbox_pause_uncached_uses_manager_and_closes_it(server) -> None
 
 async def test_sandbox_pause_failure_preserves_running_cached_sandbox(server) -> None:
     fake, state = server
-    cached = _FakeSandbox("sbx-409")
+    cached = _FakeSandbox("sbx-501")
     cached.pause_error = SandboxApiException(
         "pause not supported by runtime", status_code=501
     )
     await state.add(cached)
 
     with pytest.raises(ToolError, match="pause not supported by runtime"):
-        await fake.tools["sandbox_pause"]("sbx-409")
+        await fake.tools["sandbox_pause"]("sbx-501")
 
     assert cached.closed is False
-    assert state.sandboxes.get("sbx-409") is cached
+    assert state.sandboxes.get("sbx-501") is cached
+
+
+@pytest.mark.parametrize(
+    ("conflict_message", "wait_flag"),
+    [
+        ("Cannot pause: operation in progress (phase=Pausing)", False),
+        ("Sandbox is already paused", True),
+        ("Sandbox is not in a running state.", False),
+    ],
+)
+async def test_sandbox_pause_conflict_409_evicts_cached_client_and_retires_connects(
+    server,
+    monkeypatch: pytest.MonkeyPatch,
+    conflict_message: str,
+    wait_flag: bool,
+) -> None:
+    """Regression (PR #3409): HTTP 409 on pause indicates the sandbox has already
+    left Running (e.g. Pausing/Paused on K8s or paused/stopped on Docker), so the
+    cached client and any concurrent pre-conflict connects must be evicted."""
+    fake, state = server
+    cached = _FakeSandbox("sbx-409")
+    cached.pause_error = SandboxApiException(conflict_message, status_code=409)
+    await state.add(cached)
+
+    connect_entered = asyncio.Event()
+    connect_release = asyncio.Event()
+    late_connect = _FakeSandbox("sbx-409")
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            connect_entered.set()
+            await connect_release.wait()
+            return late_connect
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    explicit_task = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-409"))
+    await asyncio.wait_for(connect_entered.wait(), timeout=1)
+
+    with pytest.raises(ToolError, match=conflict_message[:20]):
+        await fake.tools["sandbox_pause"]("sbx-409", wait=wait_flag)
+
+    assert cached.closed is True
+    assert "sbx-409" not in state.sandboxes
+    assert "sbx-409" not in state.sandboxes.controller.pausing_ids
+
+    connect_release.set()
+    with pytest.raises(ToolError, match="pause/resume transition"):
+        await asyncio.wait_for(explicit_task, timeout=1)
+    assert late_connect.closed is True
+    assert "sbx-409" not in state.sandboxes
 
 
 async def test_sandbox_pause_uncached_failure_closes_manager_and_raises_tool_error(
@@ -1149,11 +1201,13 @@ async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
 
 
 async def test_sandbox_pause_wait_true_detects_k8s_batchsandbox_pause_failure(
-    server, monkeypatch: pytest.MonkeyPatch
+    server,
 ) -> None:
     """Regression (PR #3409): on Kubernetes BatchSandbox, a failed pause snapshot
     with a surviving Pod transitions Pausing -> Succeed (PauseFailed=True), which
-    BatchSandboxProvider.get_status maps to state='Running', reason='RUNNING'."""
+    BatchSandboxProvider.get_status maps to state='Running', reason='RUNNING',
+    whereas delayed initial reconciliation (>2s in Running before Pausing) must
+    continue polling up to timeout_seconds rather than failing prematurely."""
     fake, _ = server
 
     def _k8s_status(sandbox_id: str, state: str, reason: str, msg: str) -> SandboxInfo:
@@ -1166,7 +1220,7 @@ async def test_sandbox_pause_wait_true_detects_k8s_batchsandbox_pause_failure(
             expires_at=_FIXED_TS + timedelta(minutes=10),
         )
 
-    # Case 1: Brief initial Running lag -> Pausing -> rollback to Running (reason=RUNNING).
+    # Case 1: Initial Running lag -> Pausing -> rollback to Running (reason=RUNNING).
     _FakeManager.info_sequence = [
         _k8s_status("sbx-k8s-rollback", "Running", "RUNNING", "Sandbox is running"),
         _k8s_status("sbx-k8s-rollback", "Pausing", "PAUSING", "Pausing sandbox"),
@@ -1183,19 +1237,120 @@ async def test_sandbox_pause_wait_true_detects_k8s_batchsandbox_pause_failure(
             timeout=1,
         )
 
-    # Case 2: Immediate K8s rejection (e.g. UnsupportedReplicas) that stays Running
-    # without ever entering Pausing fails after PAUSE_ACK_GRACE_SECONDS instead of 300s.
-    monkeypatch.setattr("opensandbox_mcp.server.PAUSE_ACK_GRACE_SECONDS", 0.01)
+    # Case 2: Delayed controller reconciliation stays Running for >2 seconds across
+    # multiple polls before transitioning Running -> Pausing -> Paused, and succeeds.
     _FakeManager.info_sequence = [
-        _k8s_status("sbx-k8s-stuck", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-delayed", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-delayed", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-delayed", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-delayed", "Running", "RUNNING", "Sandbox is running"),
+        _k8s_status("sbx-k8s-delayed", "Pausing", "PAUSING", "Pausing sandbox"),
+        _k8s_status("sbx-k8s-delayed", "Paused", "PAUSED", "Sandbox is paused"),
     ]
-    with pytest.raises(ToolError, match="failed to enter Paused state"):
+    res = await asyncio.wait_for(
+        fake.tools["sandbox_pause"](
+            "sbx-k8s-delayed",
+            wait=True,
+            timeout_seconds=10,
+            poll_interval_ms=700,
+        ),
+        timeout=5,
+    )
+    assert res.status == "paused"
+
+    # Case 3: Sandbox remaining Running past caller's timeout_seconds raises timeout.
+    _FakeManager.info_sequence = [
+        _k8s_status("sbx-k8s-timeout", "Running", "RUNNING", "Sandbox is running"),
+    ]
+    with pytest.raises(
+        ToolError, match="Timed out after 0.03s waiting for sandbox sbx-k8s-timeout"
+    ):
         await asyncio.wait_for(
             fake.tools["sandbox_pause"](
-                "sbx-k8s-stuck",
+                "sbx-k8s-timeout",
                 wait=True,
-                timeout_seconds=300,
+                timeout_seconds=0.03,
                 poll_interval_ms=5,
             ),
             timeout=1,
         )
+
+
+async def test_sandbox_pause_wait_true_releases_fence_when_pre_poll_close_cancelled_or_fails(
+    server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (PR #3409): cancelling sandbox_pause(..., wait=True) or hitting an
+    exception while initial cleanup awaits shielded evicted.close() must still release
+    the pausing_ids fence so subsequent connect/resume operations are not wedged."""
+    fake, state = server
+    close_entered = asyncio.Event()
+    close_release = asyncio.Event()
+
+    class _SlowCloseSandbox(_FakeSandbox):
+        async def close(self) -> None:
+            close_entered.set()
+            await close_release.wait()
+            await super().close()
+
+    cached = _SlowCloseSandbox("sbx-fence-cancel")
+    await state.add(cached)
+
+    pause_task = asyncio.create_task(
+        fake.tools["sandbox_pause"](
+            "sbx-fence-cancel",
+            wait=True,
+            timeout_seconds=5,
+            poll_interval_ms=5,
+        )
+    )
+    await asyncio.wait_for(close_entered.wait(), timeout=1)
+    assert "sbx-fence-cancel" in state.sandboxes.controller.pausing_ids
+
+    pause_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(pause_task, timeout=1)
+
+    assert "sbx-fence-cancel" not in state.sandboxes.controller.pausing_ids
+    close_release.set()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert cached.closed is True
+
+    resumed = _FakeSandbox("sbx-fence-cancel")
+    reconnected = _FakeSandbox("sbx-fence-cancel")
+
+    class _FakeSandboxModule:
+        @staticmethod
+        async def resume(sandbox_id: str, connection_config=None, **kwargs):
+            return resumed
+
+        @staticmethod
+        async def connect(sandbox_id: str, connection_config=None, **kwargs):
+            return reconnected
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    resume_res = await fake.tools["sandbox_resume"]("sbx-fence-cancel")
+    assert resume_res.sandbox_id == "sbx-fence-cancel"
+    assert await state.get("sbx-fence-cancel") is resumed
+
+    connect_res = await fake.tools["sandbox_connect"]("sbx-fence-cancel")
+    assert connect_res.sandbox_id == "sbx-fence-cancel"
+    assert await state.get("sbx-fence-cancel") is reconnected
+
+    # Also verify close() raising an exception releases the fence.
+    class _FailingCloseSandbox(_FakeSandbox):
+        async def close(self) -> None:
+            raise RuntimeError("close transport failure")
+
+    failing_cached = _FailingCloseSandbox("sbx-fence-err")
+    await state.add(failing_cached)
+
+    with pytest.raises(RuntimeError, match="close transport failure"):
+        await fake.tools["sandbox_pause"](
+            "sbx-fence-err",
+            wait=True,
+            timeout_seconds=5,
+            poll_interval_ms=5,
+        )
+    assert "sbx-fence-err" not in state.sandboxes.controller.pausing_ids
