@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -44,12 +45,23 @@ const (
 	// maxCheckpointHashBytes is the on-disk checkpoint schema limit. Source
 	// fingerprint bounds must not exceed it.
 	maxCheckpointHashBytes = 4096
+	// maxInlineStreamRefBytes is the largest stream identity embedded verbatim in
+	// a stream_index key (<len>:<streamRef>:<tag>:<64-hex-sha256>) within
+	// bolt.MaxKeySize; larger valid identities up to bolt.MaxKeySize use the
+	// disjoint "h:<64-hex-sha256>:<tag>:<64-hex-sha256>" representation.
+	maxInlineStreamRefBytes = bolt.MaxKeySize - len("32768::c:") - sha256.Size*2
+
+	streamIndexTagCheckpoint   byte = 'c'
+	streamIndexTagSourceStream byte = 's'
+	streamIndexTagPipeline     byte = 'p'
+	streamIndexTagSink         byte = 'k'
 )
 
 var (
 	bucketMeta            = []byte("meta")
 	bucketSource          = []byte("source")
 	bucketSourceFileIndex = []byte("source_file_index")
+	bucketStreamIndex     = []byte("stream_index")
 	bucketPipeline        = []byte("pipeline")
 	bucketStreamKind      = []byte("stream_kind")
 	bucketSink            = []byte("sink")
@@ -251,9 +263,10 @@ type FinalizeIntent struct {
 // state written for a different targetID or an incompatible schema. maxBytes
 // bounds the file size; zero means unlimited.
 func Open(dir, targetID string, maxBytes int64) (*DB, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create state directory: %w", err)
-	}
+	return openWithSync(dir, targetID, maxBytes, defaultSyncDir)
+}
+
+func openWithSync(dir, targetID string, maxBytes int64, syncDir func(string) error) (*DB, error) {
 	maxSize := 0
 	if maxBytes > 0 {
 		maxInt := uint64(^uint(0) >> 1)
@@ -262,10 +275,34 @@ func Open(dir, targetID string, maxBytes int64) (*DB, error) {
 		}
 		maxSize = int(maxBytes)
 	}
-	path := filepath.Join(dir, "checkpoint.db")
+	cleanDir, err := ensureStateDir(dir, 0o700, syncDir)
+	if err != nil {
+		return nil, fmt.Errorf("create state directory: %w", err)
+	}
+	path := filepath.Join(cleanDir, "checkpoint.db")
+	_, statErr := os.Stat(path)
+	existed := statErr == nil
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat checkpoint database: %w", statErr)
+	}
 	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: time.Second, MaxSize: maxSize})
 	if err != nil {
 		return nil, fmt.Errorf("open checkpoint database: %w", err)
+	}
+	needsDirSync := !existed
+	if !needsDirSync {
+		if initialized, viewErr := hasInitializedSchema(db); viewErr != nil {
+			_ = db.Close()
+			return nil, viewErr
+		} else if !initialized {
+			needsDirSync = true
+		}
+	}
+	if needsDirSync {
+		if err := syncDirFiltered(cleanDir, syncDir); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("sync state directory: %w", err)
+		}
 	}
 	s := &DB{db: db, targetID: targetID}
 	if err := s.initialize(); err != nil {
@@ -275,13 +312,162 @@ func Open(dir, targetID string, maxBytes int64) (*DB, error) {
 	return s, nil
 }
 
+const pendingDirSyncMarker = ".dir-sync-pending"
+
+func syncPendingMarkerAncestors(cleanDir string, syncDir func(string) error) error {
+	markerPath := filepath.Join(cleanDir, pendingDirSyncMarker)
+	raw, err := os.ReadFile(markerPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		if err := syncDirFiltered(line, syncDir); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDirFiltered(cleanDir, syncDir)
+}
+
+func ensureStateDir(dir string, mode os.FileMode, syncDir func(string) error) (string, error) {
+	if dir == "" {
+		return "", errors.New("state directory is empty")
+	}
+	cleanDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if info, statErr := os.Stat(cleanDir); statErr == nil {
+		if !info.IsDir() {
+			return "", &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+		}
+		if err := syncPendingMarkerAncestors(cleanDir, syncDir); err != nil {
+			return "", err
+		}
+		return cleanDir, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", statErr
+	}
+
+	var missing []string
+	for cur := cleanDir; ; {
+		info, statErr := os.Stat(cur)
+		if statErr == nil {
+			if !info.IsDir() {
+				return "", &os.PathError{Op: "mkdir", Path: cur, Err: syscall.ENOTDIR}
+			}
+			break
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return "", statErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", statErr
+		}
+		missing = append(missing, cur)
+		cur = parent
+	}
+
+	var created []string
+	var parentsToSync []string
+	createdLeaf := false
+	markerPath := filepath.Join(cleanDir, pendingDirSyncMarker)
+	rollback := func() {
+		_ = os.Remove(markerPath)
+		for i := len(created) - 1; i >= 0; i-- {
+			_ = os.Remove(created[i])
+		}
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		target := missing[i]
+		mkdirErr := os.Mkdir(target, mode)
+		if mkdirErr == nil {
+			created = append(created, target)
+			parentsToSync = append(parentsToSync, filepath.Dir(target))
+			if i == 0 {
+				createdLeaf = true
+			}
+			continue
+		}
+		if !errors.Is(mkdirErr, os.ErrExist) {
+			rollback()
+			return "", mkdirErr
+		}
+		info, statErr := os.Stat(target)
+		if statErr != nil || !info.IsDir() {
+			rollback()
+			return "", mkdirErr
+		}
+	}
+	if len(parentsToSync) > 0 {
+		if err := os.WriteFile(markerPath, []byte(strings.Join(parentsToSync, "\n")+"\n"), 0o600); err != nil {
+			rollback()
+			return "", err
+		}
+	}
+	for _, parent := range parentsToSync {
+		if err := syncDirFiltered(parent, syncDir); err != nil {
+			rollback()
+			return "", err
+		}
+	}
+	if len(parentsToSync) > 0 {
+		if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			rollback()
+			return "", err
+		}
+	}
+	if createdLeaf {
+		if err := syncDirFiltered(cleanDir, syncDir); err != nil {
+			rollback()
+			return "", err
+		}
+	}
+	return cleanDir, nil
+}
+
+func syncDirFiltered(path string, syncDir func(string) error) error {
+	if syncDir == nil {
+		return nil
+	}
+	for {
+		err := syncDir(path)
+		if err == nil || isUnsupportedDirSyncError(err) {
+			return nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+func hasInitializedSchema(db *bolt.DB) (bool, error) {
+	initialized := false
+	err := db.View(func(tx *bolt.Tx) error {
+		meta := tx.Bucket(bucketMeta)
+		initialized = meta != nil && meta.Get(keySchema) != nil
+		return nil
+	})
+	return initialized, err
+}
+
 func (d *DB) initialize() error {
 	return d.db.Update(func(tx *bolt.Tx) error {
 		meta, err := tx.CreateBucketIfNotExists(bucketMeta)
 		if err != nil {
 			return err
 		}
-		for _, name := range [][]byte{bucketSource, bucketSourceFileIndex, bucketPipeline, bucketStreamKind, bucketSink, bucketSourcePrivate} {
+		for _, name := range [][]byte{bucketSource, bucketSourceFileIndex, bucketStreamIndex, bucketPipeline, bucketStreamKind, bucketSink, bucketSourcePrivate} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -311,7 +497,10 @@ func (d *DB) initialize() error {
 		if err := validateSourceFileIndex(tx); err != nil {
 			return err
 		}
-		return validateStoredState(tx, d.targetID)
+		if err := validateStoredState(tx, d.targetID); err != nil {
+			return err
+		}
+		return reconcileStreamIndex(tx)
 	})
 }
 
@@ -383,6 +572,21 @@ func (d *DB) BindStreamKind(streamRef api.StreamRef) error {
 	if err := validateStreamRef(streamRef); err != nil {
 		return err
 	}
+	key := []byte(streamRef.ID)
+	bound := false
+	if err := d.db.View(func(tx *bolt.Tx) error {
+		current := tx.Bucket(bucketStreamKind).Get(key)
+		if current == nil {
+			return nil
+		}
+		if string(current) != string(streamRef.Kind) {
+			return fmt.Errorf("stream %q changed record kind from %q to %q", streamRef.ID, current, streamRef.Kind)
+		}
+		bound = true
+		return nil
+	}); err != nil || bound {
+		return err
+	}
 	return d.db.Update(func(tx *bolt.Tx) error {
 		return bindStreamKind(tx.Bucket(bucketStreamKind), streamRef)
 	})
@@ -406,11 +610,21 @@ func validateStreamRef(streamRef api.StreamRef) error {
 	if streamRef.ID == "" || streamRef.Kind == "" {
 		return errors.New("invalid stream kind binding")
 	}
-	if !utf8.ValidString(streamRef.ID) || !utf8.ValidString(string(streamRef.Kind)) {
+	if !utf8.ValidString(string(streamRef.Kind)) {
 		return errors.New("stream reference is not valid UTF-8")
 	}
-	if len(streamRef.ID) > bolt.MaxKeySize {
-		return fmt.Errorf("stream reference is too large: %d bytes", len(streamRef.ID))
+	return validateStreamID(streamRef.ID)
+}
+
+func validateStreamID(id string) error {
+	if id == "" {
+		return errors.New("stream reference is empty")
+	}
+	if !utf8.ValidString(id) {
+		return errors.New("stream reference is not valid UTF-8")
+	}
+	if len(id) > bolt.MaxKeySize {
+		return fmt.Errorf("stream reference is too large: %d bytes", len(id))
 	}
 	return nil
 }
@@ -428,21 +642,39 @@ func (d *DB) GetFileCheckpoint(streamRef, path string) (FileCheckpoint, bool, er
 
 // ListFileCheckpoints returns every valid checkpoint of a stream.
 func (d *DB) ListFileCheckpoints(streamRef string) ([]FileCheckpoint, error) {
+	if err := validateStreamID(streamRef); err != nil {
+		return nil, nil
+	}
+	prefix := streamTagPrefix(streamRef, streamIndexTagCheckpoint)
 	var out []FileCheckpoint
 	err := d.db.View(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketSource).ForEach(func(_, raw []byte) error {
+		source := tx.Bucket(bucketSource)
+		cursor := tx.Bucket(bucketStreamIndex).Cursor()
+		for indexKey, indexVal := cursor.Seek(prefix); bytes.HasPrefix(indexKey, prefix); indexKey, indexVal = cursor.Next() {
+			if len(indexVal) != 0 {
+				return fmt.Errorf("stream index entry %q has unexpected value length %d", indexKey, len(indexVal))
+			}
+			recordKey := indexKey[len(prefix):]
+			if !isLowerHexKey(recordKey) {
+				return fmt.Errorf("non-canonical record key in stream index key %q", indexKey)
+			}
+			raw := source.Get(recordKey)
+			if raw == nil {
+				return fmt.Errorf("stream index entry %q points to a missing source checkpoint", indexKey)
+			}
 			var checkpoint FileCheckpoint
 			if err := json.Unmarshal(raw, &checkpoint); err != nil {
 				return err
 			}
-			if checkpoint.StreamRef == streamRef && checkpoint.Path != "" {
-				if err := validateFileCheckpoint(checkpoint); err != nil {
-					return err
-				}
-				out = append(out, checkpoint)
+			if err := validateFileCheckpoint(checkpoint); err != nil {
+				return err
 			}
-			return nil
-		})
+			if checkpoint.StreamRef != streamRef || !stateKeyEquals(recordKey, checkpoint.StreamRef, checkpoint.Path) {
+				return fmt.Errorf("stream index entry %q points to mismatched source checkpoint stream_ref=%q path=%q", indexKey, checkpoint.StreamRef, checkpoint.Path)
+			}
+			out = append(out, checkpoint)
+		}
+		return nil
 	})
 	return out, err
 }
@@ -461,7 +693,31 @@ func (d *DB) PutSourceStream(stream SourceStream) error {
 	if err := validateSourceStream(stream); err != nil {
 		return err
 	}
-	return d.put(bucketSource, stateKey("stream", stream.StreamRef), stream)
+	raw, err := json.Marshal(stream)
+	if err != nil {
+		return err
+	}
+	return d.db.Update(func(tx *bolt.Tx) error {
+		return putSourceStreamRecord(tx.Bucket(bucketSource), tx.Bucket(bucketStreamIndex), stream.StreamRef, raw)
+	})
+}
+
+func putSourceStreamRecord(source, streamIndex *bolt.Bucket, streamRef string, raw []byte) error {
+	streamKey := stateKey("stream", streamRef)
+	idxKey := streamIndexKey(streamRef, streamIndexTagSourceStream, streamKey)
+	if streamIndex.Get(idxKey) == nil {
+		if existingRaw := source.Get(streamKey); existingRaw != nil {
+			if _, isCheckpoint, err := decodeFileCheckpoint(existingRaw); err != nil {
+				return fmt.Errorf("decode source record for stream %q: %w", streamRef, err)
+			} else if isCheckpoint {
+				return fmt.Errorf("source stream %q collides with an existing file checkpoint", streamRef)
+			}
+		}
+	}
+	if err := source.Put(streamKey, raw); err != nil {
+		return err
+	}
+	return streamIndex.Put(idxKey, []byte{})
 }
 
 // ListSourceStreams returns every valid Source recovery record.
@@ -485,7 +741,7 @@ func (d *DB) ListSourceStreams() ([]SourceStream, error) {
 			if err := validateSourceStream(stream); err != nil {
 				return err
 			}
-			if !bytes.Equal(key, stateKey("stream", stream.StreamRef)) {
+			if !stateKeyEquals(key, "stream", stream.StreamRef) {
 				return fmt.Errorf("source stream %q is stored under a non-canonical key", stream.StreamRef)
 			}
 			out = append(out, stream)
@@ -526,12 +782,13 @@ func (d *DB) CommitSource(checkpoints []FileCheckpoint, stream SourceStream) err
 	return d.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketSource)
 		index := tx.Bucket(bucketSourceFileIndex)
+		streamIndex := tx.Bucket(bucketStreamIndex)
 		for i, checkpoint := range checkpoints {
-			if err := putFileCheckpoint(bucket, index, checkpoint, checkpointBytes[i]); err != nil {
+			if err := putFileCheckpoint(bucket, index, streamIndex, checkpoint, checkpointBytes[i]); err != nil {
 				return err
 			}
 		}
-		return bucket.Put(stateKey("stream", stream.StreamRef), streamBytes)
+		return putSourceStreamRecord(bucket, streamIndex, stream.StreamRef, streamBytes)
 	})
 }
 
@@ -561,7 +818,18 @@ func (d *DB) PutSinkStream(sinkName string, stream SinkStream) error {
 	if err := validateSinkStream(stream); err != nil {
 		return err
 	}
-	return d.put(bucketSink, stateKey(sinkName, stream.StreamRef), stream)
+	raw, err := json.Marshal(stream)
+	if err != nil {
+		return err
+	}
+	key := stateKey(sinkName, stream.StreamRef)
+	idxKey := streamIndexKey(stream.StreamRef, streamIndexTagSink, key)
+	return d.db.Update(func(tx *bolt.Tx) error {
+		if err := tx.Bucket(bucketSink).Put(key, raw); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketStreamIndex).Put(idxKey, []byte{})
+	})
 }
 
 // GetFinalizeIntent returns the two-phase finalize record for one stream
@@ -591,13 +859,18 @@ func (d *DB) PutFinalizeIntent(intent FinalizeIntent) error {
 	if err != nil {
 		return err
 	}
+	key := stateKey(intent.StreamRef, strconv.FormatUint(intent.Revision, 10))
+	idxKey := streamIndexKey(intent.StreamRef, streamIndexTagPipeline, key)
 	return d.db.Update(func(tx *bolt.Tx) error {
 		if intent.StreamKind != "" {
 			if err := bindStreamKind(tx.Bucket(bucketStreamKind), api.StreamRef{ID: intent.StreamRef, Kind: intent.StreamKind}); err != nil {
 				return err
 			}
 		}
-		return tx.Bucket(bucketPipeline).Put(stateKey(intent.StreamRef, strconv.FormatUint(intent.Revision, 10)), raw)
+		if err := tx.Bucket(bucketPipeline).Put(key, raw); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketStreamIndex).Put(idxKey, []byte{})
 	})
 }
 
@@ -626,62 +899,94 @@ func (d *DB) ListFinalizeIntents() ([]FinalizeIntent, error) {
 // DeleteStream removes recovery metadata only after a backend-specific cleanup
 // protocol has made the stream's object family unreachable.
 func (d *DB) DeleteStream(streamRef string) error {
+	if err := validateStreamID(streamRef); err != nil {
+		return nil
+	}
+	prefix := streamPrefix(streamRef)
 	return d.db.Update(func(tx *bolt.Tx) error {
 		source := tx.Bucket(bucketSource)
 		fileIndex := tx.Bucket(bucketSourceFileIndex)
+		pipeline := tx.Bucket(bucketPipeline)
+		sink := tx.Bucket(bucketSink)
+		streamIndex := tx.Bucket(bucketStreamIndex)
+
 		var sourceKeys [][]byte
-		var indexKeys [][]byte
-		if err := source.ForEach(func(key, raw []byte) error {
-			var identity struct {
-				StreamRef string `json:"stream_ref"`
-				FileID    string `json:"file_id"`
-				Path      string `json:"path"`
+		var fileIndexKeys [][]byte
+		var pipelineKeys [][]byte
+		var sinkKeys [][]byte
+		var streamIndexKeys [][]byte
+
+		cursor := streamIndex.Cursor()
+		for indexKey, indexVal := cursor.Seek(prefix); bytes.HasPrefix(indexKey, prefix); indexKey, indexVal = cursor.Next() {
+			if len(indexVal) != 0 {
+				return fmt.Errorf("stream index entry %q has unexpected value length %d", indexKey, len(indexVal))
 			}
-			if err := json.Unmarshal(raw, &identity); err != nil {
-				return err
+			rest := indexKey[len(prefix):]
+			if len(rest) != 2+sha256.Size*2 || rest[1] != ':' || !isLowerHexKey(rest[2:]) {
+				return fmt.Errorf("malformed stream index key %q", indexKey)
 			}
-			if identity.StreamRef != streamRef {
-				return nil
+			tag := rest[0]
+			recordKey := rest[2:]
+			streamIndexKeys = append(streamIndexKeys, append([]byte(nil), indexKey...))
+
+			switch tag {
+			case streamIndexTagCheckpoint:
+				raw := source.Get(recordKey)
+				if raw == nil {
+					return fmt.Errorf("stream index entry %q points to a missing source checkpoint", indexKey)
+				}
+				checkpoint, isCheckpoint, err := decodeFileCheckpoint(raw)
+				if err != nil {
+					return fmt.Errorf("decode indexed source checkpoint %q: %w", indexKey, err)
+				}
+				if !isCheckpoint || checkpoint.StreamRef != streamRef || !stateKeyEquals(recordKey, checkpoint.StreamRef, checkpoint.Path) {
+					return fmt.Errorf("stream index entry %q points to mismatched source checkpoint", indexKey)
+				}
+				sourceKeys = append(sourceKeys, append([]byte(nil), recordKey...))
+				fileIndexKeys = append(fileIndexKeys, sourceFileIndexKey(streamRef, checkpoint.FileID))
+			case streamIndexTagSourceStream:
+				if source.Get(recordKey) == nil || !stateKeyEquals(recordKey, "stream", streamRef) {
+					return fmt.Errorf("stream index entry %q points to missing or non-canonical source stream", indexKey)
+				}
+				sourceKeys = append(sourceKeys, append([]byte(nil), recordKey...))
+			case streamIndexTagPipeline:
+				if pipeline.Get(recordKey) == nil {
+					return fmt.Errorf("stream index entry %q points to a missing finalize intent", indexKey)
+				}
+				pipelineKeys = append(pipelineKeys, append([]byte(nil), recordKey...))
+			case streamIndexTagSink:
+				if sink.Get(recordKey) == nil {
+					return fmt.Errorf("stream index entry %q points to a missing sink stream", indexKey)
+				}
+				sinkKeys = append(sinkKeys, append([]byte(nil), recordKey...))
+			default:
+				return fmt.Errorf("unknown stream index tag %q in key %q", tag, indexKey)
 			}
-			sourceKeys = append(sourceKeys, append([]byte(nil), key...))
-			if identity.Path != "" {
-				indexKeys = append(indexKeys, sourceFileIndexKey(streamRef, identity.FileID))
-			}
-			return nil
-		}); err != nil {
-			return err
 		}
+
 		for _, key := range sourceKeys {
 			if err := source.Delete(key); err != nil {
 				return err
 			}
 		}
-		for _, key := range indexKeys {
+		for _, key := range fileIndexKeys {
 			if err := fileIndex.Delete(key); err != nil {
 				return err
 			}
 		}
-		for _, bucketName := range [][]byte{bucketPipeline, bucketSink} {
-			bucket := tx.Bucket(bucketName)
-			var keys [][]byte
-			if err := bucket.ForEach(func(key, raw []byte) error {
-				var identity struct {
-					StreamRef string `json:"stream_ref"`
-				}
-				if err := json.Unmarshal(raw, &identity); err != nil {
-					return err
-				}
-				if identity.StreamRef == streamRef {
-					keys = append(keys, append([]byte(nil), key...))
-				}
-				return nil
-			}); err != nil {
+		for _, key := range pipelineKeys {
+			if err := pipeline.Delete(key); err != nil {
 				return err
 			}
-			for _, key := range keys {
-				if err := bucket.Delete(key); err != nil {
-					return err
-				}
+		}
+		for _, key := range sinkKeys {
+			if err := sink.Delete(key); err != nil {
+				return err
+			}
+		}
+		for _, key := range streamIndexKeys {
+			if err := streamIndex.Delete(key); err != nil {
+				return err
 			}
 		}
 		return tx.Bucket(bucketStreamKind).Delete([]byte(streamRef))
@@ -727,7 +1032,7 @@ func validateSourceFileIndex(tx *bolt.Tx) error {
 	})
 }
 
-func putFileCheckpoint(source, index *bolt.Bucket, checkpoint FileCheckpoint, raw []byte) error {
+func putFileCheckpoint(source, index, streamIndex *bolt.Bucket, checkpoint FileCheckpoint, raw []byte) error {
 	checkpointKey := stateKey(checkpoint.StreamRef, checkpoint.Path)
 	var existingAtPath FileCheckpoint
 	hasExistingAtPath := false
@@ -736,7 +1041,7 @@ func putFileCheckpoint(source, index *bolt.Bucket, checkpoint FileCheckpoint, ra
 		if err != nil {
 			return fmt.Errorf("decode source record at checkpoint path %q: %w", checkpoint.Path, err)
 		}
-		if !isCheckpoint || !bytes.Equal(stateKey(existing.StreamRef, existing.Path), checkpointKey) {
+		if !isCheckpoint || existing.StreamRef != checkpoint.StreamRef || existing.Path != checkpoint.Path || !stateKeyEquals(checkpointKey, existing.StreamRef, existing.Path) {
 			return fmt.Errorf("source record at checkpoint path %q is not a valid checkpoint", checkpoint.Path)
 		}
 		existingAtPath = existing
@@ -760,6 +1065,9 @@ func putFileCheckpoint(source, index *bolt.Bucket, checkpoint FileCheckpoint, ra
 			if err := source.Delete(indexedKey); err != nil {
 				return err
 			}
+			if err := streamIndex.Delete(streamIndexKey(checkpoint.StreamRef, streamIndexTagCheckpoint, indexedKey)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := index.Put(indexKey, checkpointKey); err != nil {
@@ -773,7 +1081,10 @@ func putFileCheckpoint(source, index *bolt.Bucket, checkpoint FileCheckpoint, ra
 			}
 		}
 	}
-	return source.Put(checkpointKey, raw)
+	if err := source.Put(checkpointKey, raw); err != nil {
+		return err
+	}
+	return streamIndex.Put(streamIndexKey(checkpoint.StreamRef, streamIndexTagCheckpoint, checkpointKey), []byte{})
 }
 
 func checkpointSupersededError(checkpoint, persisted FileCheckpoint) error {
@@ -850,6 +1161,9 @@ func decodeFileCheckpoint(raw []byte) (FileCheckpoint, bool, error) {
 func validateFileCheckpoint(checkpoint FileCheckpoint) error {
 	if checkpoint.StreamRef == "" || checkpoint.FileID == "" || checkpoint.Path == "" || checkpoint.Offset < 0 {
 		return fmt.Errorf("invalid source checkpoint stream_ref=%q file_id=%q path=%q offset=%d", checkpoint.StreamRef, checkpoint.FileID, checkpoint.Path, checkpoint.Offset)
+	}
+	if err := validateStreamID(checkpoint.StreamRef); err != nil {
+		return err
 	}
 	if checkpoint.HashBytes < 0 || checkpoint.HashBytes > maxCheckpointHashBytes {
 		return fmt.Errorf("invalid source checkpoint hash_bytes %d for stream_ref=%q path=%q", checkpoint.HashBytes, checkpoint.StreamRef, checkpoint.Path)
@@ -939,6 +1253,9 @@ func validateStoredState(tx *bolt.Tx, targetID string) error {
 func validateSourceStream(stream SourceStream) error {
 	if stream.StreamRef == "" || stream.Revision == 0 {
 		return fmt.Errorf("invalid source stream identity stream_ref=%q revision=%d", stream.StreamRef, stream.Revision)
+	}
+	if err := validateStreamID(stream.StreamRef); err != nil {
+		return err
 	}
 	resource := stream.Resource
 	if resource.SandboxID == "" || resource.ClusterName == "" || resource.Namespace == "" || resource.PodName == "" || resource.PodUID == "" || resource.NodeName == "" || resource.Container == "" || resource.LogDirectory == "" || !filepath.IsAbs(resource.LogDirectory) {
@@ -1070,6 +1387,9 @@ func validateSinkStream(stream SinkStream) error {
 	if stream.SinkName == "" || stream.StreamRef == "" || stream.Position < 0 {
 		return fmt.Errorf("invalid sink stream identity stream_ref=%q position=%d", stream.StreamRef, stream.Position)
 	}
+	if err := validateStreamID(stream.StreamRef); err != nil {
+		return err
+	}
 	if stream.AppendIntent != nil {
 		intent := stream.AppendIntent
 		if intent.Position != stream.Position || intent.Length <= 0 || intent.Position > (1<<63-1)-intent.Length {
@@ -1102,6 +1422,9 @@ func canonicalUint(value string) bool {
 func validateFinalizeIntent(intent FinalizeIntent) error {
 	if intent.StreamRef == "" || intent.Revision == 0 || intent.FinalizeID == "" || intent.TargetID == "" || intent.CoverageStartedAt.IsZero() || intent.FinalizedAt.IsZero() {
 		return errors.New("invalid finalize intent")
+	}
+	if err := validateStreamID(intent.StreamRef); err != nil {
+		return err
 	}
 	if intent.SourceDone && !intent.SinkDone {
 		return errors.New("finalize intent completed Source before Sink")
@@ -1178,22 +1501,299 @@ func (d *DB) get(bucket, key []byte, out any) (bool, error) {
 	return found, err
 }
 
-func (d *DB) put(bucket, key []byte, value any) error {
-	raw, err := json.Marshal(value)
+// reconcileStreamIndex validates the structure of existing stream_index entries
+// and synchronizes membership with the already-validated primary buckets. This
+// handles both initial v1 backfill (empty bucket) and rollback -> re-upgrade
+// cycles where an older schemaVersion=1 binary mutated primary buckets without
+// maintaining stream_index.
+func reconcileStreamIndex(tx *bolt.Tx) error {
+	expected, err := expectedStreamIndexEntries(tx)
 	if err != nil {
 		return err
 	}
-	return d.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucket).Put(key, raw)
-	})
+	streamIndex := tx.Bucket(bucketStreamIndex)
+	var stale [][]byte
+	if err := streamIndex.ForEach(func(key, value []byte) error {
+		if value == nil {
+			return fmt.Errorf("stream index entry %q is a nested bucket", key)
+		}
+		if len(value) != 0 {
+			return fmt.Errorf("stream index entry %q has unexpected value length %d", key, len(value))
+		}
+		if _, _, _, err := parseStreamIndexKey(key); err != nil {
+			return err
+		}
+		if _, found := expected[string(key)]; found {
+			delete(expected, string(key))
+			return nil
+		}
+		stale = append(stale, append([]byte(nil), key...))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, key := range stale {
+		if err := streamIndex.Delete(key); err != nil {
+			return err
+		}
+	}
+	if len(expected) > 0 {
+		missing := make([]string, 0, len(expected))
+		for key := range expected {
+			missing = append(missing, key)
+		}
+		sort.Strings(missing)
+		for _, key := range missing {
+			if err := streamIndex.Put([]byte(key), []byte{}); err != nil {
+				return err
+			}
+		}
+	}
+	return validateStreamIndex(tx)
+}
+
+func validateStreamIndex(tx *bolt.Tx) error {
+	expected, err := expectedStreamIndexEntries(tx)
+	if err != nil {
+		return err
+	}
+	streamIndex := tx.Bucket(bucketStreamIndex)
+	if err := streamIndex.ForEach(func(key, value []byte) error {
+		if value == nil {
+			return fmt.Errorf("stream index entry %q is a nested bucket", key)
+		}
+		if len(value) != 0 {
+			return fmt.Errorf("stream index entry %q has unexpected value length %d", key, len(value))
+		}
+		if _, _, _, err := parseStreamIndexKey(key); err != nil {
+			return err
+		}
+		if _, found := expected[string(key)]; !found {
+			return fmt.Errorf("stream index entry %q has no matching record", key)
+		}
+		delete(expected, string(key))
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(expected) > 0 {
+		missing := make([]string, 0, len(expected))
+		for key := range expected {
+			missing = append(missing, key)
+		}
+		sort.Strings(missing)
+		return fmt.Errorf("stream index is missing entry %q", missing[0])
+	}
+	return nil
+}
+
+func expectedStreamIndexEntries(tx *bolt.Tx) (map[string]struct{}, error) {
+	expected := make(map[string]struct{})
+	add := func(streamRef string, tag byte, recordKey []byte) error {
+		idxKey := string(streamIndexKey(streamRef, tag, recordKey))
+		if _, dup := expected[idxKey]; dup {
+			return fmt.Errorf("duplicate stream index entry %q", idxKey)
+		}
+		expected[idxKey] = struct{}{}
+		return nil
+	}
+	if err := tx.Bucket(bucketSource).ForEach(func(key, raw []byte) error {
+		var identity struct {
+			StreamRef string `json:"stream_ref"`
+			Path      string `json:"path"`
+		}
+		if err := json.Unmarshal(raw, &identity); err != nil {
+			return fmt.Errorf("decode source state for stream index: %w", err)
+		}
+		tag := streamIndexTagSourceStream
+		if identity.Path != "" {
+			tag = streamIndexTagCheckpoint
+		}
+		return add(identity.StreamRef, tag, key)
+	}); err != nil {
+		return nil, err
+	}
+	if err := tx.Bucket(bucketPipeline).ForEach(func(key, raw []byte) error {
+		var identity struct {
+			StreamRef string `json:"stream_ref"`
+		}
+		if err := json.Unmarshal(raw, &identity); err != nil {
+			return fmt.Errorf("decode finalize intent for stream index: %w", err)
+		}
+		return add(identity.StreamRef, streamIndexTagPipeline, key)
+	}); err != nil {
+		return nil, err
+	}
+	if err := tx.Bucket(bucketSink).ForEach(func(key, raw []byte) error {
+		var identity struct {
+			StreamRef string `json:"stream_ref"`
+		}
+		if err := json.Unmarshal(raw, &identity); err != nil {
+			return fmt.Errorf("decode sink stream for stream index: %w", err)
+		}
+		return add(identity.StreamRef, streamIndexTagSink, key)
+	}); err != nil {
+		return nil, err
+	}
+	return expected, nil
+}
+
+// streamPrefix formats `<len(streamRef)>:<streamRef>:` for inline-sized stream
+// identities (strictly prefix-free across arbitrary UTF-8 including `:` and
+// NUL), or `h:<sha256(streamRef)>:` when len(streamRef) > maxInlineStreamRefBytes
+// so stream identities up to bolt.MaxKeySize remain 100% supported.
+func streamPrefix(streamRef string) []byte {
+	if len(streamRef) > maxInlineStreamRefBytes {
+		hashed := stateKeyArray(streamRef)
+		out := make([]byte, 0, 2+len(hashed)+1)
+		out = append(out, 'h', ':')
+		out = append(out, hashed[:]...)
+		out = append(out, ':')
+		return out
+	}
+	var lenBuf [16]byte
+	lenDigits := strconv.AppendInt(lenBuf[:0], int64(len(streamRef)), 10)
+	out := make([]byte, 0, len(lenDigits)+1+len(streamRef)+1)
+	out = append(out, lenDigits...)
+	out = append(out, ':')
+	out = append(out, streamRef...)
+	out = append(out, ':')
+	return out
+}
+
+func streamTagPrefix(streamRef string, tag byte) []byte {
+	if len(streamRef) > maxInlineStreamRefBytes {
+		hashed := stateKeyArray(streamRef)
+		out := make([]byte, 0, 2+len(hashed)+3)
+		out = append(out, 'h', ':')
+		out = append(out, hashed[:]...)
+		out = append(out, ':', tag, ':')
+		return out
+	}
+	var lenBuf [16]byte
+	lenDigits := strconv.AppendInt(lenBuf[:0], int64(len(streamRef)), 10)
+	out := make([]byte, 0, len(lenDigits)+1+len(streamRef)+3)
+	out = append(out, lenDigits...)
+	out = append(out, ':')
+	out = append(out, streamRef...)
+	out = append(out, ':', tag, ':')
+	return out
+}
+
+func streamIndexKey(streamRef string, tag byte, recordKey []byte) []byte {
+	if len(streamRef) > maxInlineStreamRefBytes {
+		hashed := stateKeyArray(streamRef)
+		out := make([]byte, 0, 2+len(hashed)+3+len(recordKey))
+		out = append(out, 'h', ':')
+		out = append(out, hashed[:]...)
+		out = append(out, ':', tag, ':')
+		out = append(out, recordKey...)
+		return out
+	}
+	var lenBuf [16]byte
+	lenDigits := strconv.AppendInt(lenBuf[:0], int64(len(streamRef)), 10)
+	out := make([]byte, 0, len(lenDigits)+1+len(streamRef)+3+len(recordKey))
+	out = append(out, lenDigits...)
+	out = append(out, ':')
+	out = append(out, streamRef...)
+	out = append(out, ':', tag, ':')
+	out = append(out, recordKey...)
+	return out
+}
+
+func parseStreamIndexKey(indexKey []byte) (string, byte, []byte, error) {
+	const hexKeyLen = sha256.Size * 2
+	if bytes.HasPrefix(indexKey, []byte("h:")) {
+		if len(indexKey) != 2+hexKeyLen+3+hexKeyLen {
+			return "", 0, nil, fmt.Errorf("unexpected hashed stream index key length for %q", indexKey)
+		}
+		if !isLowerHexKey(indexKey[2:2+hexKeyLen]) || indexKey[2+hexKeyLen] != ':' || indexKey[2+hexKeyLen+2] != ':' {
+			return "", 0, nil, fmt.Errorf("malformed hashed stream index key %q", indexKey)
+		}
+		tag := indexKey[2+hexKeyLen+1]
+		switch tag {
+		case streamIndexTagCheckpoint, streamIndexTagSourceStream, streamIndexTagPipeline, streamIndexTagSink:
+		default:
+			return "", 0, nil, fmt.Errorf("unknown stream index tag %q in key %q", tag, indexKey)
+		}
+		recordKey := indexKey[2+hexKeyLen+3:]
+		if !isLowerHexKey(recordKey) {
+			return "", 0, nil, fmt.Errorf("non-canonical record key in stream index key %q", indexKey)
+		}
+		return string(indexKey[2 : 2+hexKeyLen]), tag, recordKey, nil
+	}
+	colon := bytes.IndexByte(indexKey, ':')
+	if colon <= 0 {
+		return "", 0, nil, fmt.Errorf("malformed stream index key %q", indexKey)
+	}
+	lenStr := string(indexKey[:colon])
+	if !canonicalUint(lenStr) {
+		return "", 0, nil, fmt.Errorf("non-canonical stream length in index key %q", indexKey)
+	}
+	streamLen, err := strconv.Atoi(lenStr)
+	if err != nil || streamLen <= 0 || streamLen > maxInlineStreamRefBytes {
+		return "", 0, nil, fmt.Errorf("invalid stream length in index key %q", indexKey)
+	}
+	if len(indexKey) != colon+1+streamLen+3+hexKeyLen {
+		return "", 0, nil, fmt.Errorf("unexpected stream index key length for %q", indexKey)
+	}
+	if indexKey[colon+1+streamLen] != ':' || indexKey[colon+1+streamLen+2] != ':' {
+		return "", 0, nil, fmt.Errorf("malformed delimiters in stream index key %q", indexKey)
+	}
+	tag := indexKey[colon+1+streamLen+1]
+	switch tag {
+	case streamIndexTagCheckpoint, streamIndexTagSourceStream, streamIndexTagPipeline, streamIndexTagSink:
+	default:
+		return "", 0, nil, fmt.Errorf("unknown stream index tag %q in key %q", tag, indexKey)
+	}
+	streamRef := string(indexKey[colon+1 : colon+1+streamLen])
+	if err := validateStreamID(streamRef); err != nil {
+		return "", 0, nil, fmt.Errorf("invalid stream reference in index key %q: %w", indexKey, err)
+	}
+	recordKey := indexKey[colon+1+streamLen+3:]
+	if !isLowerHexKey(recordKey) {
+		return "", 0, nil, fmt.Errorf("non-canonical record key in stream index key %q", indexKey)
+	}
+	return streamRef, tag, recordKey, nil
+}
+
+func isLowerHexKey(key []byte) bool {
+	if len(key) != sha256.Size*2 {
+		return false
+	}
+	for _, b := range key {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func stateKey(parts ...string) []byte {
-	h := sha256.New()
-	for _, part := range parts {
-		_, _ = h.Write([]byte(strconv.Itoa(len(part))))
-		_, _ = h.Write([]byte{':'})
-		_, _ = h.Write([]byte(part))
+	hexKey := stateKeyArray(parts...)
+	out := make([]byte, len(hexKey))
+	copy(out, hexKey[:])
+	return out
+}
+
+func stateKeyEquals(key []byte, parts ...string) bool {
+	if len(key) != sha256.Size*2 {
+		return false
 	}
-	return []byte(hex.EncodeToString(h.Sum(nil)))
+	hexKey := stateKeyArray(parts...)
+	return bytes.Equal(key, hexKey[:])
+}
+
+func stateKeyArray(parts ...string) [sha256.Size * 2]byte {
+	var scratch [512]byte
+	buf := scratch[:0]
+	for _, part := range parts {
+		buf = strconv.AppendInt(buf, int64(len(part)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, part...)
+	}
+	sum := sha256.Sum256(buf)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return out
 }
