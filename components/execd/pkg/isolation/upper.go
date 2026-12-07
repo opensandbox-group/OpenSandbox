@@ -353,6 +353,8 @@ func (m *UpperManager) Remove(sessionID string) error {
 	e.cleanDone = nil
 	if err == nil {
 		m.retireEntryLocked(sessionID)
+	} else {
+		m.usageStale = true
 	}
 	m.mu.Unlock()
 	if done != nil {
@@ -409,6 +411,8 @@ func (m *UpperManager) CollectWithErrors() ([]string, error) {
 		c.entry.cleanDone = nil
 		if err == nil {
 			m.retireEntryLocked(c.id)
+		} else {
+			m.usageStale = true
 		}
 		m.mu.Unlock()
 		if done != nil {
@@ -511,16 +515,6 @@ func (m *UpperManager) triggerUsageRefreshLocked() {
 	}()
 }
 
-// waitUsageRefresh waits for any in-flight background usage refresh to finish.
-func (m *UpperManager) waitUsageRefresh() {
-	m.mu.Lock()
-	done := m.usageRefreshDone
-	m.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-}
-
 func (m *UpperManager) resetEmptyUsageLocked(now time.Time) {
 	m.usageBytes = 0
 	m.usageErr = nil
@@ -537,88 +531,122 @@ func (m *UpperManager) resetEmptyUsageLocked(now time.Time) {
 // map. Missing released upper directories are tolerated as cleanup residue; a
 // missing in-use upper that is still live on commit invalidates the result.
 func (m *UpperManager) measureAndCommitUsage() (int64, error) {
-	m.mu.Lock()
-	scanStart := m.now()
-	dirSizeFn := m.dirSizeFn
-	if len(m.entries) == 0 {
-		m.resetEmptyUsageLocked(scanStart)
-		m.mu.Unlock()
+	seq, scanStart, dirSizeFn, targets, hasEntries := m.snapshotUsageTargets()
+	if !hasEntries {
 		return 0, nil
 	}
-	m.usageScanSeq++
-	seq := m.usageScanSeq
-	targets := make([]usageTarget, 0, len(m.entries))
-	for id, e := range m.entries {
-		if e.cleaning {
-			continue
-		}
-		dirs := make([]string, 0, len(e.Pairs)+1)
-		for _, p := range e.Pairs {
-			dirs = append(dirs, p.UpperDir)
-		}
-		if dir := e.sessionDir(); dir != "" {
-			dirs = append(dirs, filepath.Join(dir, tmpDirName))
-		}
-		targets = append(targets, usageTarget{
-			id:    id,
-			inUse: e.InUse,
-			dirs:  dirs,
-		})
-	}
-	m.mu.Unlock()
+	scanned := scanUsageTargets(targets, dirSizeFn)
+	return m.commitUsageScan(seq, scanStart, scanned)
+}
 
-	scanned := make(map[string]entryScanResult, len(targets))
-	for _, t := range targets {
-		var entryBytes int64
-		var entryErr error
-		var notExist bool
-		for _, d := range t.dirs {
-			size, err := dirSizeFn(d)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					if !t.inUse {
-						continue
-					}
-					entryErr = err
-					notExist = true
-					break
-				}
-				entryErr = err
-				break
-			}
-			entryBytes += size
-		}
-		scanned[t.id] = entryScanResult{
-			bytes:    entryBytes,
-			err:      entryErr,
-			notExist: notExist,
-		}
-	}
-
+func (m *UpperManager) snapshotUsageTargets() (
+	seq uint64,
+	scanStart time.Time,
+	dirSizeFn func(string) (int64, error),
+	targets []usageTarget,
+	hasEntries bool,
+) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	newByEntry := make(map[string]int64, len(scanned))
+	scanStart = m.now()
+	dirSizeFn = m.dirSizeFn
+	if len(m.entries) == 0 {
+		m.resetEmptyUsageLocked(scanStart)
+		return 0, scanStart, dirSizeFn, nil, false
+	}
+
+	m.usageScanSeq++
+	seq = m.usageScanSeq
+	targets = make([]usageTarget, 0, len(m.entries))
+	for id, e := range m.entries {
+		if e.cleaning {
+			// Avoid walking a subtree being unlinked when we already have a
+			// cached size to preserve until cleanup succeeds.
+			if _, hasCached := m.usageByEntry[id]; hasCached {
+				continue
+			}
+		}
+		targets = append(targets, buildUsageTarget(id, e))
+	}
+	return seq, scanStart, dirSizeFn, targets, true
+}
+
+func buildUsageTarget(id string, e *UpperEntry) usageTarget {
+	dirs := make([]string, 0, len(e.Pairs)+1)
+	for _, p := range e.Pairs {
+		dirs = append(dirs, p.UpperDir)
+	}
+	if dir := e.sessionDir(); dir != "" {
+		dirs = append(dirs, filepath.Join(dir, tmpDirName))
+	}
+	return usageTarget{
+		id:    id,
+		inUse: e.InUse,
+		dirs:  dirs,
+	}
+}
+
+func scanUsageTargets(
+	targets []usageTarget,
+	dirSizeFn func(string) (int64, error),
+) map[string]entryScanResult {
+	scanned := make(map[string]entryScanResult, len(targets))
+	for _, t := range targets {
+		scanned[t.id] = scanSingleTarget(t, dirSizeFn)
+	}
+	return scanned
+}
+
+func scanSingleTarget(
+	t usageTarget,
+	dirSizeFn func(string) (int64, error),
+) entryScanResult {
+	var entryBytes int64
+	for _, d := range t.dirs {
+		size, err := dirSizeFn(d)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				if !t.inUse {
+					continue
+				}
+				return entryScanResult{err: err, notExist: true}
+			}
+			return entryScanResult{err: err}
+		}
+		entryBytes += size
+	}
+	return entryScanResult{bytes: entryBytes}
+}
+
+func (m *UpperManager) commitUsageScan(
+	seq uint64,
+	scanStart time.Time,
+	scanned map[string]entryScanResult,
+) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	newByEntry := make(map[string]int64, len(m.entries))
 	var total int64
 	var scanErr error
 	var scanErrEntry string
-	for id, res := range scanned {
-		e, ok := m.entries[id]
-		if !ok || e.cleaning {
-			continue
+	keepStale := false
+
+	for id, e := range m.entries {
+		entryBytes, entryErr, stale := m.reconcileEntryUsageLocked(id, e, scanned)
+		if stale {
+			keepStale = true
 		}
-		if res.err != nil {
-			if res.notExist && !e.InUse {
-				continue
-			}
+		if entryErr != nil {
 			if scanErr == nil {
-				scanErr = res.err
+				scanErr = entryErr
 				scanErrEntry = id
 			}
 			continue
 		}
-		newByEntry[id] = res.bytes
-		total += res.bytes
+		newByEntry[id] = entryBytes
+		total += entryBytes
 	}
 
 	if seq >= m.usageCommittedSeq {
@@ -629,12 +657,53 @@ func (m *UpperManager) measureAndCommitUsage() (int64, error) {
 		m.usageErrEntry = scanErrEntry
 		m.usageUpdatedAt = scanStart
 		m.usageValid = true
-		m.usageStale = false
+		m.usageStale = keepStale
 	}
 	if scanErr != nil {
 		return 0, scanErr
 	}
 	return total, nil
+}
+
+// reconcileEntryUsageLocked resolves one live entry's byte contribution during
+// scan commit. Entries with an in-flight cleanup retain their last known bytes
+// (and keep the cache stale) until cleanup succeeds and retires the entry.
+func (m *UpperManager) reconcileEntryUsageLocked(
+	id string,
+	e *UpperEntry,
+	scanned map[string]entryScanResult,
+) (bytes int64, err error, stale bool) {
+	prev, hasPrev := m.usageByEntry[id]
+	res, wasScanned := scanned[id]
+
+	if e.cleaning {
+		if hasPrev {
+			if wasScanned && res.err == nil && res.bytes > prev {
+				return res.bytes, nil, true
+			}
+			return prev, nil, true
+		}
+		if wasScanned && res.err == nil {
+			return res.bytes, nil, true
+		}
+		return 0, nil, true
+	}
+
+	if !wasScanned {
+		// Either newly allocated during the scan (no previous bytes) or an
+		// entry whose cleanup failed mid-scan (retain prior bytes and rescan).
+		if hasPrev {
+			return prev, nil, true
+		}
+		return 0, nil, false
+	}
+	if res.err != nil {
+		if res.notExist && !e.InUse {
+			return 0, nil, false
+		}
+		return 0, res.err, false
+	}
+	return res.bytes, nil, false
 }
 
 func (m *UpperManager) Root() string {

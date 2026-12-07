@@ -938,11 +938,20 @@ func TestUpperManager_AllocateDoesNotBlockOnUsageWalk(t *testing.T) {
 	}
 
 	close(releaseScan)
-	mgr.waitUsageRefresh()
+	waitUsageRefresh(mgr)
 
 	// After the background refresh commits >= maxBytes, the next allocation is rejected.
 	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
 		t.Fatalf("Allocate() after refresh = %v, want ErrUpperLimitExceeded", err)
+	}
+}
+
+func waitUsageRefresh(m *UpperManager) {
+	m.mu.Lock()
+	done := m.usageRefreshDone
+	m.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -1100,7 +1109,7 @@ func TestUpperManager_RemoveSubtractsCachedUsageImmediately(t *testing.T) {
 	if id3 == "" {
 		t.Fatal("expected non-empty session ID")
 	}
-	mgr.waitUsageRefresh()
+	waitUsageRefresh(mgr)
 }
 
 func TestUpperManager_InFlightUsageIgnoresRemovedEntry(t *testing.T) {
@@ -1144,14 +1153,86 @@ func TestUpperManager_InFlightUsageIgnoresRemovedEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(releaseScan)
-	mgr.waitUsageRefresh()
+	waitUsageRefresh(mgr)
 
 	// The committed cache must neither report ENOENT for the removed session
 	// nor re-add its deleted bytes.
 	if _, _, _, err := mgr.Allocate(); err != nil {
 		t.Fatalf("Allocate() after concurrent Remove during scan = %v, want nil", err)
 	}
-	mgr.waitUsageRefresh()
+	waitUsageRefresh(mgr)
+}
+
+func TestUpperManager_InFlightCleanupRetainsQuotaUntilSuccess(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id1, upper1, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper1, "big.bin"), make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
+
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	removeErr := errors.New("busy mount")
+	mgr.removeAll = func(string) error {
+		close(removeEntered)
+		<-releaseRemove
+		return removeErr
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- mgr.Remove(id1)
+	}()
+	<-removeEntered
+
+	// While cleanup is in flight, Usage() and Allocate() must still account for
+	// the entry's cached bytes instead of restoring admission prematurely.
+	usage, err := mgr.Usage()
+	if err != nil {
+		t.Fatalf("Usage() during in-flight cleanup = %v", err)
+	}
+	if usage < 200 {
+		t.Fatalf("Usage() during in-flight cleanup = %d, want >= 200", usage)
+	}
+	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("Allocate() during in-flight cleanup = %v, want ErrUpperLimitExceeded", err)
+	}
+	waitUsageRefresh(mgr)
+
+	// After the cleanup fails, bytes must remain accounted for and admission
+	// must stay rejected until a retry actually succeeds.
+	close(releaseRemove)
+	if err := <-removeDone; !errors.Is(err, removeErr) {
+		t.Fatalf("Remove() error = %v, want %v", err, removeErr)
+	}
+	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("Allocate() after failed cleanup = %v, want ErrUpperLimitExceeded", err)
+	}
+	waitUsageRefresh(mgr)
+
+	// Once GC retries and succeeds, admission is restored immediately.
+	mgr.removeAll = os.RemoveAll
+	freed, err := mgr.CollectWithErrors()
+	if err != nil {
+		t.Fatalf("CollectWithErrors() retry = %v", err)
+	}
+	if len(freed) != 1 || freed[0] != id1 {
+		t.Fatalf("CollectWithErrors() freed %v, want [%s]", freed, id1)
+	}
+	if _, _, _, err := mgr.Allocate(); err != nil {
+		t.Fatalf("Allocate() after successful cleanup retry = %v, want nil", err)
+	}
 }
 
 func TestDirSize_SymlinksDeepNestingAndFileRoot(t *testing.T) {
