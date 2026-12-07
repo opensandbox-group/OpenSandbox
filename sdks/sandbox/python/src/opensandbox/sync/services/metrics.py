@@ -21,7 +21,7 @@ This is the sync counterpart of :mod:`opensandbox.services.metrics`.
 """
 
 from collections.abc import Iterator
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from opensandbox.models.sandboxes import SandboxMetrics
 
@@ -47,6 +47,11 @@ class MetricsSync(Protocol):
             SandboxException: If the operation fails.
         """
         ...
+
+
+@runtime_checkable
+class StreamingMetricsSync(MetricsSync, Protocol):
+    """Optional synchronous metrics capability for real-time metrics streaming."""
 
     def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
         """

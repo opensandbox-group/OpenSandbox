@@ -298,4 +298,36 @@ class MetricsAdapterTest {
         val directRequest = mockWebServer.takeRequest(5, TimeUnit.SECONDS)!!
         assertNull(directRequest.getHeader("OPEN-SANDBOX-API-KEY"))
     }
+
+    @Test
+    fun `watchMetrics buffers multiline SSE data lines until blank event boundary`() {
+        val bodyText =
+            "data: {\n" +
+                "data:   \"cpu_used_pct\": 12.5,\n" +
+                "data:   \"mem_total_mib\": 1024.0,\n" +
+                "data:   \"mem_used_mib\": 256.0,\n" +
+                "data:   \"timestamp\": 4000,\n" +
+                "data:   \"cpu_count\":\n" +
+                "data:   2\n" +
+                "data: }\n\n"
+
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(bodyText),
+        )
+
+        val snapshots =
+            metricsAdapter.watchMetrics("sbx-multiline").use { stream ->
+                stream.toList()
+            }
+
+        assertEquals(1, snapshots.size)
+        assertEquals(2.0f, snapshots[0].cpuCount)
+        assertEquals(12.5f, snapshots[0].cpuUsedPercentage)
+        assertEquals(1024.0f, snapshots[0].memoryTotalInMiB)
+        assertEquals(256.0f, snapshots[0].memoryUsedInMiB)
+        assertEquals(4000L, snapshots[0].timestamp)
+    }
 }

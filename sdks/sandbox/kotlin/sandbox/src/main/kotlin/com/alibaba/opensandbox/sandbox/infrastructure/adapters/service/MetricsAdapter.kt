@@ -195,7 +195,13 @@ private class OkHttpMetricsStream(
                 val activeReader = reader ?: return null
                 try {
                     while (!closed.get()) {
-                        val rawLine = activeReader.readLine() ?: return flushDataLines()
+                        val rawLine = activeReader.readLine()
+                        if (closed.get()) {
+                            return null
+                        }
+                        if (rawLine == null) {
+                            return flushDataLines()
+                        }
                         val normalized =
                             if (firstLine) {
                                 firstLine = false
@@ -236,35 +242,7 @@ private class OkHttpMetricsStream(
                 }
                 if (trimmed.startsWith("data:")) {
                     val dataPart = trimmed.drop(5).removePrefix(" ")
-                    val dataTrimmed = dataPart.trim()
-                    if (dataTrimmed.isEmpty()) {
-                        return null
-                    }
-                    if (dataLines.isNotEmpty()) {
-                        val combined = (dataLines + dataPart).joinToString("\n")
-                        val combinedElement = tryParseJsonElement(combined)
-                        if (combinedElement != null) {
-                            dataLines.clear()
-                            return decodeMetricsElement(combinedElement, combined)
-                        }
-                        val singleElement = tryParseJsonElement(dataTrimmed)
-                        if (singleElement != null) {
-                            dataLines.clear()
-                            return decodeMetricsElement(singleElement, dataTrimmed)
-                        }
-                        dataLines.add(dataPart)
-                        return null
-                    }
-
-                    val parsed = tryParseJsonElement(dataTrimmed)
-                    if (parsed != null) {
-                        return decodeMetricsElement(parsed, dataTrimmed)
-                    }
-                    if (dataTrimmed.startsWith("{")) {
-                        dataLines.add(dataPart)
-                    } else {
-                        logger.warn("Skipping malformed JSON in metrics stream: {}", line)
-                    }
+                    dataLines.add(dataPart)
                     return null
                 }
 

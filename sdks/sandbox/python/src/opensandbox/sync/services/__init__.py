@@ -26,7 +26,7 @@ from opensandbox.sync.services.isolated import (
     IsolationServiceSync,
     IsolationSessionSync,
 )
-from opensandbox.sync.services.metrics import MetricsSync
+from opensandbox.sync.services.metrics import MetricsSync, StreamingMetricsSync
 from opensandbox.sync.services.sandbox import SandboxesSync
 
 __all__ = [
@@ -41,4 +41,5 @@ __all__ = [
     "IsolationSessionSync",
     "MetricsSync",
     "SandboxesSync",
+    "StreamingMetricsSync",
 ]

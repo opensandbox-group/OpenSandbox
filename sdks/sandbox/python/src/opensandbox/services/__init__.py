@@ -25,7 +25,7 @@ from opensandbox.services.egress import CredentialVault, Egress
 from opensandbox.services.filesystem import DownloadFilesystem, Filesystem
 from opensandbox.services.health import Health
 from opensandbox.services.isolated import IsolationService, IsolationSession
-from opensandbox.services.metrics import Metrics
+from opensandbox.services.metrics import Metrics, StreamingMetrics
 from opensandbox.services.sandbox import Sandboxes
 
 __all__ = [
@@ -40,4 +40,5 @@ __all__ = [
     "IsolationSession",
     "Metrics",
     "Sandboxes",
+    "StreamingMetrics",
 ]

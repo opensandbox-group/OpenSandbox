@@ -65,6 +65,7 @@ from opensandbox.sync.services import (
     IsolationServiceSync,
     MetricsSync,
     SandboxesSync,
+    StreamingMetricsSync,
 )
 
 logger = logging.getLogger(__name__)
@@ -302,8 +303,15 @@ class SandboxSync:
             Live ``SandboxMetrics`` snapshots (~1s cadence) until iteration stops
 
         Raises:
+            NotImplementedError: if the configured metrics service does not support streaming
             SandboxException: if establishing or reading the metrics stream fails
         """
+        if not isinstance(self._metrics_service, StreamingMetricsSync) or not callable(
+            getattr(self._metrics_service, "watch_metrics", None)
+        ):
+            raise NotImplementedError(
+                "The selected metrics adapter does not support streaming metrics"
+            )
         return self._metrics_service.watch_metrics(self.id)
 
     def get_diagnostic_context(self) -> DiagnosticContext:

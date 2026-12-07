@@ -37,13 +37,13 @@ from opensandbox.adapters.converter.response_handler import (
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.models.sandboxes import SandboxEndpoint, SandboxMetrics
-from opensandbox.sync.services.metrics import MetricsSync
+from opensandbox.sync.services.metrics import StreamingMetricsSync
 from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
 
-class MetricsAdapterSync(MetricsSync):
+class MetricsAdapterSync(StreamingMetricsSync):
     WATCH_METRICS_PATH = "/metrics/watch"
 
     def __init__(

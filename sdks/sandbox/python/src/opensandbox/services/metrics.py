@@ -20,7 +20,7 @@ Protocol for sandbox metrics and monitoring operations.
 """
 
 from collections.abc import AsyncIterator
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from opensandbox.models.sandboxes import SandboxMetrics
 
@@ -47,6 +47,11 @@ class Metrics(Protocol):
             SandboxException: if the operation fails
         """
         ...
+
+
+@runtime_checkable
+class StreamingMetrics(Metrics, Protocol):
+    """Optional metrics capability for real-time resource metrics streaming."""
 
     def watch_metrics(self, sandbox_id: str = "") -> AsyncIterator[SandboxMetrics]:
         """

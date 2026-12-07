@@ -39,13 +39,13 @@ from opensandbox.adapters.converter.response_handler import (
 )
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.sandboxes import SandboxEndpoint, SandboxMetrics
-from opensandbox.services.metrics import Metrics
+from opensandbox.services.metrics import StreamingMetrics
 from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
 
-class MetricsAdapter(Metrics):
+class MetricsAdapter(StreamingMetrics):
     """
     Implementation of MetricsService for sandbox resource monitoring.
 

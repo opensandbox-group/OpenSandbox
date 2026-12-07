@@ -25,8 +25,12 @@ from opensandbox.adapters.metrics_adapter import MetricsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.models.sandboxes import SandboxEndpoint, SandboxMetrics
+from opensandbox.sandbox import Sandbox
+from opensandbox.services import Metrics, StreamingMetrics
 from opensandbox.sync.adapters.metrics_adapter import MetricsAdapterSync
+from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.sync.services import MetricsSync, StreamingMetricsSync
 
 
 class _TrackingAsyncStream(httpx.AsyncByteStream):
@@ -250,3 +254,143 @@ def test_sync_watch_metrics_raises_api_exception_on_http_error() -> None:
 
     assert exc_info.value.status_code == 401
     assert "invalid token" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_async_sandbox_watch_metrics_guards_get_only_service() -> None:
+    sample = SandboxMetrics(
+        cpu_count=2.0,
+        cpu_used_percentage=10.0,
+        memory_total_in_mib=512.0,
+        memory_used_in_mib=64.0,
+        timestamp=123,
+    )
+
+    class _GetOnlyMetrics:
+        async def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
+            assert sandbox_id == "sbx-legacy-async"
+            return sample
+
+    class _NullWatchMetrics(_GetOnlyMetrics):
+        watch_metrics = None
+
+    class _CustomStreamingMetrics:
+        def __init__(self) -> None:
+            self.watched_ids: list[str] = []
+
+        async def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
+            return sample
+
+        async def watch_metrics(
+            self, sandbox_id: str = ""
+        ) -> AsyncIterator[SandboxMetrics]:
+            self.watched_ids.append(sandbox_id)
+            yield sample
+
+    cfg = ConnectionConfig(
+        protocol="http",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+    )
+    builtin = MetricsAdapter(cfg, _make_endpoint())
+    try:
+        assert isinstance(builtin, StreamingMetrics)
+        assert Metrics in StreamingMetrics.__mro__
+    finally:
+        await builtin._httpx_client.aclose()
+        await builtin._sse_client.aclose()
+
+    legacy_service: Metrics = _GetOnlyMetrics()
+    assert not isinstance(legacy_service, StreamingMetrics)
+
+    sandbox = object.__new__(Sandbox)
+    sandbox.id = "sbx-legacy-async"
+    sandbox._metrics_service = legacy_service
+
+    assert await sandbox.get_metrics() == sample
+    with pytest.raises(
+        NotImplementedError,
+        match="The selected metrics adapter does not support streaming metrics",
+    ):
+        sandbox.watch_metrics()
+
+    sandbox._metrics_service = _NullWatchMetrics()
+    with pytest.raises(
+        NotImplementedError,
+        match="The selected metrics adapter does not support streaming metrics",
+    ):
+        sandbox.watch_metrics()
+
+    streaming_service = _CustomStreamingMetrics()
+    assert isinstance(streaming_service, StreamingMetrics)
+    sandbox._metrics_service = streaming_service
+    got = [m async for m in sandbox.watch_metrics()]
+    assert got == [sample]
+    assert streaming_service.watched_ids == ["sbx-legacy-async"]
+
+
+def test_sync_sandbox_watch_metrics_guards_custom_get_only_metrics_service() -> None:
+    sample = SandboxMetrics(
+        cpu_count=4.0,
+        cpu_used_percentage=25.0,
+        memory_total_in_mib=1024.0,
+        memory_used_in_mib=256.0,
+        timestamp=456,
+    )
+
+    class _GetOnlyMetricsSync:
+        def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
+            assert sandbox_id == "sbx-legacy-sync"
+            return sample
+
+    class _NullWatchMetricsSync(_GetOnlyMetricsSync):
+        watch_metrics = None
+
+    class _CustomStreamingMetricsSync:
+        def __init__(self) -> None:
+            self.watched_ids: list[str] = []
+
+        def get_metrics(self, sandbox_id: str) -> SandboxMetrics:
+            return sample
+
+        def watch_metrics(self, sandbox_id: str = "") -> Iterator[SandboxMetrics]:
+            self.watched_ids.append(sandbox_id)
+            yield sample
+
+    cfg = ConnectionConfigSync(
+        protocol="http",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+    )
+    builtin = MetricsAdapterSync(cfg, _make_endpoint())
+    try:
+        assert isinstance(builtin, StreamingMetricsSync)
+        assert MetricsSync in StreamingMetricsSync.__mro__
+    finally:
+        builtin._httpx_client.close()
+        builtin._sse_client.close()
+
+    legacy_service: MetricsSync = _GetOnlyMetricsSync()
+    assert not isinstance(legacy_service, StreamingMetricsSync)
+
+    sandbox = object.__new__(SandboxSync)
+    sandbox.id = "sbx-legacy-sync"
+    sandbox._metrics_service = legacy_service
+
+    assert sandbox.get_metrics() == sample
+    with pytest.raises(
+        NotImplementedError,
+        match="The selected metrics adapter does not support streaming metrics",
+    ):
+        sandbox.watch_metrics()
+
+    sandbox._metrics_service = _NullWatchMetricsSync()
+    with pytest.raises(
+        NotImplementedError,
+        match="The selected metrics adapter does not support streaming metrics",
+    ):
+        sandbox.watch_metrics()
+
+    streaming_service = _CustomStreamingMetricsSync()
+    assert isinstance(streaming_service, StreamingMetricsSync)
+    sandbox._metrics_service = streaming_service
+    assert list(sandbox.watch_metrics()) == [sample]
+    assert streaming_service.watched_ids == ["sbx-legacy-sync"]

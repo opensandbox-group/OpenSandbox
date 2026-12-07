@@ -492,7 +492,7 @@ async with await SandboxManager.create(connection_config=config) as manager:
 
 ### Resource metrics
 
-Read current sandbox resource usage with `await sandbox.get_metrics()`, or stream live updates (~1s cadence) with `sandbox.watch_metrics()` (`sandbox.metrics.watch_metrics()`). Both async and synchronous (`SandboxSync`) APIs are supported. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+Read current sandbox resource usage with `await sandbox.get_metrics()`, or stream live updates (~1s cadence) with `sandbox.watch_metrics()` (via the `StreamingMetrics` / `StreamingMetricsSync` service capability). Both async and synchronous (`SandboxSync`) APIs are supported. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
 
 ```python
 from contextlib import aclosing
