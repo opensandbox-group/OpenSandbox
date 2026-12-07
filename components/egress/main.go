@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -105,6 +106,11 @@ func main() {
 	upstreamSpec, err := upstreamProxySpecForProfile(profile)
 	if err != nil {
 		log.Fatalf("invalid upstream proxy configuration: %v", err)
+	}
+
+	meshCompat, meshProxyUID, err := meshCompatFromEnv()
+	if err != nil {
+		log.Fatalf("invalid mesh compat configuration: %v", err)
 	}
 
 	// Fast Sandbox profile: multi-sandbox control plane driven by the
@@ -238,10 +244,27 @@ func main() {
 	if len(exemptDst) > 0 {
 		log.Infof("nameserver exempt list: %v (proxy upstream in this list will not set SO_MARK)", exemptDst)
 	}
-	if err := iptables.SetupRedirect(15353, exemptDst); err != nil {
-		log.Fatalf("failed to install iptables redirect: %v", err)
+	// Mesh compat (#3348): the redirect rules are RELOCATED into the early
+	// -101 mesh chain installed below, not duplicated. Installing the stock
+	// rules too would REDIRECT the mesh proxy's re-originated 80/443 dials
+	// (exempted only in the mesh chain) back into mitmproxy — an infinite
+	// mitm<->Envoy loop.
+	var meshCfg *iptables.MeshCompatConfig
+	if meshCompat {
+		// BlockDoT mirrors the nft renderer's flag (parseNftOptions renders
+		// the dport-853 drops unconditionally whenever nft mode is on): the
+		// mesh's -100 REDIRECT rewrites captured TCP before the filter chain
+		// sees it, so the -101 chain is the only point that can still drop
+		// DoT by its original dport. dns-only mode has no nft chain and
+		// therefore no DoT blocking to relocate.
+		meshCfg = &iptables.MeshCompatConfig{DNSPort: 15353, ExemptDst: exemptDst, MeshProxyUID: meshProxyUID, BlockDoT: nftMgr != nil}
+		log.Infof("mesh compat: skipping stock DNS redirect install; DNS :53 is redirected by the -101 mesh chain only")
+	} else {
+		if err := iptables.SetupRedirect(15353, exemptDst); err != nil {
+			log.Fatalf("failed to install iptables redirect: %v", err)
+		}
+		log.Infof("iptables redirect configured (OUTPUT 53 -> 15353) with SO_MARK bypass for proxy upstream traffic")
 	}
-	log.Infof("iptables redirect configured (OUTPUT 53 -> 15353) with SO_MARK bypass for proxy upstream traffic")
 
 	setupNft(ctx, nftMgr, initialRules, proxy, allowIPs, alwaysDeny, alwaysAllow)
 
@@ -253,13 +276,24 @@ func main() {
 	}
 	log.Infof("policy server listening on %s (POST /policy)", httpAddr)
 
-	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler)
+	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler, meshCfg)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+			waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, meshCompat, policyHandler)
 			return
 		}
 		log.Fatalf("mitmproxy transparent: %v", err)
+	}
+	// Mesh compat (#3348): the DNS and transparent redirects live ONLY in the
+	// early (-101) nat chain — the stock-position installs were skipped above
+	// and in the mitm startup. With transparent MITM enabled the chain was
+	// installed inside the mitm prepare step (before readiness can publish);
+	// without it, install here, before the health gate is marked ready, so a
+	// failure stays fatal and readiness never reports 200 without redirects.
+	if meshCfg != nil && mitm == nil {
+		if err := iptables.SetupMeshCompat(*meshCfg); err != nil {
+			log.Fatalf("mesh compat redirect: %v", err)
+		}
 	}
 	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {
 		mitmGate.MarkStackReady()
@@ -277,7 +311,24 @@ func main() {
 		log.Errorf("startup hooks (post) error: %v", err)
 	}
 
-	waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+	waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, meshCompat, policyHandler)
+}
+
+// meshCompatFromEnv parses OPENSANDBOX_EGRESS_MESH_COMPAT and the mesh proxy
+// UID exemption (default 1337, Istio's conventional proxy UID).
+func meshCompatFromEnv() (bool, uint32, error) {
+	if !constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		return false, 0, nil
+	}
+	uid := uint32(constants.DefaultMeshProxyUID)
+	if raw := strings.TrimSpace(os.Getenv(constants.EnvEgressMeshProxyUID)); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil {
+			return false, 0, fmt.Errorf("invalid %s=%q: must be an unsigned integer UID", constants.EnvEgressMeshProxyUID, raw)
+		}
+		uid = uint32(v)
+	}
+	return true, uid, nil
 }
 
 // validateRevisionRuntimeStartup runs before profile dispatch or network setup.

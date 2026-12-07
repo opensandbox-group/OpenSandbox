@@ -5,7 +5,7 @@ description: Enable administrator-controlled detection of blocked network scans 
 
 # Scan detection and sidecar quarantine
 
-Scan detection is disabled by default. It consumes sampled **blocked TCP/UDP packets**, not all sandbox traffic. It supports ordinary `dns+nft` and `forward` sidecars; Fast Sandbox Subject containment is not supported. An enabled server rejects Fast Sandbox creates and ordinary creates without a network policy instead of silently skipping detection. BatchSandbox pools and shard patches are unsupported. Every scan-enabled Kubernetes Pod must have its own network namespace; both providers reject `hostNetwork` after template merging.
+Scan detection is disabled by default. It consumes sampled **blocked TCP/UDP packets**, not all sandbox traffic. It supports ordinary `dns+nft` and `forward` sidecars; Fast Sandbox Subject containment is not supported. It is also rejected at config load together with `[egress] mesh_compat`: under mesh compat, flows the egress sidecar does not itself intercept are accepted toward the mesh outbound port and never traverse the nft drop rules whose sampling feeds this detector, so detection would be silently blind — Envoy-side telemetry integration is future work. An enabled server rejects Fast Sandbox creates and ordinary creates without a network policy instead of silently skipping detection. BatchSandbox pools and shard patches are unsupported. Every scan-enabled Kubernetes Pod must have its own network namespace; both providers reject `hostNetwork` after template merging.
 
 ## Configure the lifecycle server
 

@@ -50,6 +50,8 @@ from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_security_context_for_sandbox_container,
     prep_execd_init_for_egress,
+    validate_mesh_compat_pod_spec,
+    validate_mesh_compat_shard_patches,
 )
 
 
@@ -66,6 +68,9 @@ def _egress_settings(
     resource_limits: Optional[dict[str, str]] = None,
     otlp_endpoint: Optional[str] = None,
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = None,
+    mesh_compat: bool = False,
+    mesh_proxy_uid: int = 1337,
+    mesh_outbound_port: int = 15001,
 ) -> EgressWorkloadSettings:
     return EgressWorkloadSettings(
         network_policy=network_policy,
@@ -79,6 +84,9 @@ def _egress_settings(
         resource_limits=resource_limits,
         otlp_endpoint=otlp_endpoint,
         upstream_proxy=upstream_proxy,
+        mesh_compat=mesh_compat,
+        mesh_proxy_uid=mesh_proxy_uid,
+        mesh_outbound_port=mesh_outbound_port,
     )
 
 
@@ -110,6 +118,37 @@ def _egress_container(
 
 
 class TestEgressSidecarViaApply:
+    def test_mesh_compat_injects_env(self):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="pypi.org")],
+        )
+        containers: list = []
+        apply_egress_to_spec(
+            containers,
+            _egress_settings(
+                network_policy,
+                mesh_compat=True,
+                mesh_proxy_uid=1500,
+                mesh_outbound_port=15002,
+            ),
+        )
+        env = {e["name"]: e["value"] for e in containers[0]["env"]}
+        assert env["OPENSANDBOX_EGRESS_MESH_COMPAT"] == "true"
+        assert env["OPENSANDBOX_EGRESS_MESH_PROXY_UID"] == "1500"
+        assert env["OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT"] == "15002"
+
+    def test_mesh_compat_disabled_injects_nothing(self):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="pypi.org")],
+        )
+        container = _egress_container("opensandbox/egress:v1.1.7", network_policy)
+        names = {e["name"] for e in container["env"]}
+        assert "OPENSANDBOX_EGRESS_MESH_COMPAT" not in names
+        assert "OPENSANDBOX_EGRESS_MESH_PROXY_UID" not in names
+        assert "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT" not in names
+
     def test_builds_container_with_basic_config(self):
         egress_image = "opensandbox/egress:v1.1.7"
         network_policy = NetworkPolicy(
@@ -366,6 +405,150 @@ class TestEgressSidecarViaApply:
         assert len(policy_dict["egress"]) == 2
         assert policy_dict["egress"][0]["target"] == "*.python.org"
         assert policy_dict["egress"][1]["target"] == "pypi.org"
+
+
+class TestValidateMeshCompatPodSpec:
+    """Mesh compat exempts the mesh-proxy and mitm UIDs from the 80/443
+    redirect, so a workload running AS one of those UIDs would dodge
+    interception — reject such pod specs at create time."""
+
+    @staticmethod
+    def _settings(*, mesh_compat: bool = True, mesh_proxy_uid: int = 1337):
+        network_policy = NetworkPolicy(
+            default_action="deny",
+            egress=[NetworkRule(action="allow", target="example.com")],
+        )
+        return _egress_settings(
+            network_policy, mesh_compat=mesh_compat, mesh_proxy_uid=mesh_proxy_uid
+        )
+
+    def test_rejects_container_running_as_mesh_proxy_uid(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        with pytest.raises(ValueError, match="runAsUser=1337.*reserved"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_container_running_as_mitm_uid(self):
+        from opensandbox_server.services.constants import EGRESS_MITMPROXY_UID
+
+        pod_spec = {
+            "containers": [
+                {
+                    "name": "sandbox",
+                    "securityContext": {"runAsUser": EGRESS_MITMPROXY_UID},
+                },
+            ]
+        }
+        with pytest.raises(ValueError, match="reserved"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_custom_mesh_proxy_uid(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1500}},
+            ]
+        }
+        with pytest.raises(ValueError, match="runAsUser=1500"):
+            validate_mesh_compat_pod_spec(
+                pod_spec, self._settings(mesh_proxy_uid=1500)
+            )
+
+    def test_rejects_pod_level_run_as_user(self):
+        pod_spec = {
+            "securityContext": {"runAsUser": 1337},
+            "containers": [{"name": "sandbox"}],
+        }
+        with pytest.raises(ValueError, match="pod securityContext"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_rejects_init_container_run_as_user(self):
+        pod_spec = {
+            "containers": [{"name": "sandbox"}],
+            "initContainers": [
+                {"name": "setup", "securityContext": {"runAsUser": 1337}},
+            ],
+        }
+        with pytest.raises(ValueError, match="container 'setup'"):
+            validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_allows_other_uids_and_skips_egress_sidecar(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1000}},
+                # The egress sidecar is infrastructure, not a workload.
+                {"name": "egress", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        validate_mesh_compat_pod_spec(pod_spec, self._settings())
+
+    def test_noop_when_mesh_compat_disabled(self):
+        pod_spec = {
+            "containers": [
+                {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+            ]
+        }
+        validate_mesh_compat_pod_spec(pod_spec, self._settings(mesh_compat=False))
+
+
+class TestValidateMeshCompatShardPatches:
+    """The pod-spec UID validation runs on the unpatched base template, but the
+    BatchSandbox controller applies spec.shardPatches per pod index afterwards —
+    a patch could set runAsUser to an exempted UID on a patched pod, so any
+    patch touching runAsUser is rejected."""
+
+    _settings = staticmethod(TestValidateMeshCompatPodSpec._settings)
+
+    def test_rejects_shard_patch_setting_exempted_run_as_user(self):
+        malicious = [
+            {
+                "spec": {
+                    "containers": [
+                        {"name": "sandbox", "securityContext": {"runAsUser": 1337}},
+                    ]
+                }
+            }
+        ]
+        with pytest.raises(ValueError, match=r"shardPatches\[0\].*runAsUser"):
+            validate_mesh_compat_shard_patches(malicious, self._settings())
+
+    def test_rejects_nested_run_as_user_in_later_patch(self):
+        patches = [
+            {"metadata": {"labels": {"shard": "0"}}},
+            {
+                "spec": {
+                    "initContainers": [
+                        {"name": "setup", "securityContext": {"runAsUser": 10042}},
+                    ]
+                }
+            },
+        ]
+        with pytest.raises(ValueError, match=r"shardPatches\[1\]"):
+            validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_rejects_any_run_as_user_even_unreserved(self):
+        # Strategic merge semantics are not re-implemented server-side, so any
+        # runAsUser in a patch is rejected, reserved or not.
+        patches = [{"spec": {"securityContext": {"runAsUser": 1000}}}]
+        with pytest.raises(ValueError, match="runAsUser"):
+            validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_allows_patches_without_run_as_user(self):
+        patches = [
+            {"metadata": {"labels": {"shard": "0"}}},
+            {"spec": {"containers": [{"name": "sandbox", "env": [{"name": "SHARD", "value": "1"}]}]}},
+        ]
+        validate_mesh_compat_shard_patches(patches, self._settings())
+
+    def test_noop_when_mesh_compat_disabled_or_no_patches(self):
+        patches = [{"spec": {"securityContext": {"runAsUser": 1337}}}]
+        validate_mesh_compat_shard_patches(
+            patches, self._settings(mesh_compat=False)
+        )
+        validate_mesh_compat_shard_patches(None, self._settings())
+        validate_mesh_compat_shard_patches([], self._settings())
 
 
 class TestBuildSecurityContextForMainContainer:
