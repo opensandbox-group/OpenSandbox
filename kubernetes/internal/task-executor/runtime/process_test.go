@@ -881,3 +881,121 @@ func TestProcessExecutor_LifecycleHookTimeoutZero_NoDeadline(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Contains(t, string(data), "ok")
 }
+
+func TestProcessExecutor_StartCanceledDuringPreStart(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	timeoutSec := int64(60)
+	readyMarker := filepath.Join(pExecutor.rootDir, "prestart-ready")
+	mainMarker := filepath.Join(pExecutor.rootDir, "main-should-not-run")
+
+	task := &types.Task{
+		Name: "hook-cancel-test",
+		Process: &api.Process{
+			Command: []string{"/bin/sh", "-c", "echo ran > " + mainMarker},
+			Lifecycle: &api.ProcessLifecycle{
+				PreStart: &api.LifecycleHandler{
+					Exec: &api.ExecAction{
+						Command: []string{"/bin/sh", "-c", ": > " + readyMarker + " && sleep 60"},
+					},
+					TimeoutSeconds: &timeoutSec,
+				},
+			},
+		},
+	}
+	taskDir, err := utils.SafeJoin(pExecutor.rootDir, task.Name)
+	assert.NoError(t, err)
+	assert.NoError(t, os.MkdirAll(taskDir, 0755))
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- executor.Start(ctx, task)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(readyMarker); statErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, statErr := os.Stat(readyMarker)
+	assert.NoError(t, statErr, "preStart hook should have started")
+
+	cancelStart := time.Now()
+	cancel()
+
+	select {
+	case err = <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return promptly after context cancellation")
+	}
+
+	assert.Less(t, time.Since(cancelStart), 2*time.Second)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "canceled")
+	assert.NotContains(t, err.Error(), "timed out after 60s")
+
+	var startErr *types.StartError
+	assert.True(t, errors.As(err, &startErr))
+	assert.Equal(t, types.ReasonPreStartHookFailed, startErr.Reason)
+
+	_, pidErr := os.Stat(filepath.Join(taskDir, pidFile))
+	assert.True(t, os.IsNotExist(pidErr), "main process PID file must not exist")
+	_, mainErr := os.Stat(mainMarker)
+	assert.True(t, os.IsNotExist(mainErr), "main process must not have executed")
+}
+
+func TestProcessExecutor_StartAlreadyCanceledContext(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	mainMarker := filepath.Join(pExecutor.rootDir, "already-canceled-main")
+	task := &types.Task{
+		Name: "already-canceled",
+		Process: &api.Process{
+			Command: []string{"/bin/sh", "-c", "echo ran > " + mainMarker},
+		},
+	}
+	taskDir, err := utils.SafeJoin(pExecutor.rootDir, task.Name)
+	assert.NoError(t, err)
+	assert.NoError(t, os.MkdirAll(taskDir, 0755))
+
+	err = executor.Start(ctx, task)
+	assert.Error(t, err)
+	var startErr *types.StartError
+	assert.True(t, errors.As(err, &startErr))
+	assert.Equal(t, types.ReasonProcessStartFailed, startErr.Reason)
+
+	_, mainErr := os.Stat(mainMarker)
+	assert.True(t, os.IsNotExist(mainErr), "main process must not start when context is canceled")
+
+	// Also verify nil context falls back safely to context.Background().
+	nilCtxTask := &types.Task{
+		Name: "nil-ctx-task",
+		Process: &api.Process{
+			Command: []string{"true"},
+			Lifecycle: &api.ProcessLifecycle{
+				PreStart: &api.LifecycleHandler{
+					Exec: &api.ExecAction{Command: []string{"true"}},
+				},
+			},
+		},
+	}
+	nilTaskDir, err := utils.SafeJoin(pExecutor.rootDir, nilCtxTask.Name)
+	assert.NoError(t, err)
+	assert.NoError(t, os.MkdirAll(nilTaskDir, 0755))
+	assert.NoError(t, executor.Start(nil, nilCtxTask)) //nolint:staticcheck // intentionally testing defensive nil context handling
+	time.Sleep(100 * time.Millisecond)
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
 )
@@ -49,6 +50,32 @@ type SubStatus struct {
 	ExitCode   int        `json:"exitCode,omitempty"`
 	StartedAt  *time.Time `json:"startedAt,omitempty"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// ProcessStatus converts the process substatus to its API representation.
+func (s Status) ProcessStatus() *api.ProcessStatus {
+	if len(s.SubStatuses) == 0 {
+		return nil
+	}
+	sub := s.SubStatuses[0]
+	if s.State == TaskStateTimeout || sub.FinishedAt != nil {
+		term := &api.Terminated{Reason: sub.Reason, Message: sub.Message}
+		if sub.StartedAt != nil {
+			term.StartedAt = metav1.NewTime(*sub.StartedAt)
+		}
+		if s.State == TaskStateTimeout {
+			term.ExitCode = 137
+			term.FinishedAt = metav1.Now()
+		} else {
+			term.ExitCode = int32(sub.ExitCode)
+			term.FinishedAt = metav1.NewTime(*sub.FinishedAt)
+		}
+		return &api.ProcessStatus{Terminated: term}
+	}
+	if sub.StartedAt != nil {
+		return &api.ProcessStatus{Running: &api.Running{StartedAt: metav1.NewTime(*sub.StartedAt)}}
+	}
+	return &api.ProcessStatus{Waiting: &api.Waiting{Reason: sub.Reason, Message: sub.Message}}
 }
 
 type Task struct {

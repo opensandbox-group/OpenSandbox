@@ -72,6 +72,15 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 	if task == nil {
 		return fmt.Errorf("task cannot be nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return &types.StartError{
+			Reason:  types.ReasonProcessStartFailed,
+			Message: fmt.Sprintf("task start canceled: %v", err),
+		}
+	}
 
 	// Execute preStart lifecycle hook if present
 	if task.Process != nil && task.Process.Lifecycle != nil && task.Process.Lifecycle.PreStart != nil {
@@ -83,6 +92,17 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 			}
 		}
 		klog.InfoS("preStart lifecycle hook completed", "task", task.Name)
+	}
+
+	if err := ctx.Err(); err != nil {
+		reason := types.ReasonProcessStartFailed
+		if task.Process != nil && task.Process.Lifecycle != nil && task.Process.Lifecycle.PreStart != nil {
+			reason = types.ReasonPreStartHookFailed
+		}
+		return &types.StartError{
+			Reason:  reason,
+			Message: fmt.Sprintf("task start canceled: %v", err),
+		}
 	}
 
 	taskDir, err := utils.SafeJoin(e.rootDir, task.Name)
@@ -471,6 +491,9 @@ func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Tas
 	if hook == nil || hook.Exec == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	cmdList := hook.Exec.Command
 	if len(cmdList) == 0 {
@@ -540,14 +563,18 @@ func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Tas
 	err := cmd.Run()
 	capturedOutput := strings.TrimSpace(output.String())
 	if err != nil {
-		// When a per-hook timeout is configured and the hook context has been
-		// canceled (either DeadlineExceeded or Canceled propagated from the
-		// timeout), treat it as a timeout error.  We avoid comparing with
+		// When a per-hook timeout is configured and the hook context timed out
+		// (rather than the parent context being explicitly canceled, e.g. by task
+		// deletion), treat it as a timeout error.  We avoid comparing with
 		// context.DeadlineExceeded directly because the Go exec package may
 		// wrap or race with the context error after cmd.Cancel fires.
-		if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 && hookCtx.Err() != nil {
+		if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 && hookCtx.Err() != nil &&
+			!errors.Is(ctx.Err(), context.Canceled) {
 			return fmt.Errorf("lifecycle hook timed out after %ds: %w; output: %s",
 				*hook.TimeoutSeconds, context.DeadlineExceeded, capturedOutput)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("lifecycle hook canceled: %w; output: %s", ctxErr, capturedOutput)
 		}
 		return fmt.Errorf("lifecycle hook failed: %w; output: %s", err, capturedOutput)
 	}

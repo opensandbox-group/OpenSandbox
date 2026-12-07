@@ -251,43 +251,8 @@ func convertInternalToAPITask(task *types.Task) *api.Task {
 		PodTemplateSpec: task.PodTemplateSpec,
 	}
 
-	if task.Process != nil && len(task.Status.SubStatuses) > 0 {
-		sub := task.Status.SubStatuses[0]
-		apiStatus := &api.ProcessStatus{}
-
-		if task.Status.State == types.TaskStateTimeout {
-			term := &api.Terminated{
-				ExitCode: 137,
-				Reason:   sub.Reason,
-				Message:  sub.Message,
-			}
-			if sub.StartedAt != nil {
-				term.StartedAt = metav1.NewTime(*sub.StartedAt)
-			}
-			term.FinishedAt = metav1.Now()
-			apiStatus.Terminated = term
-		} else if sub.FinishedAt != nil {
-			term := &api.Terminated{
-				ExitCode: int32(sub.ExitCode),
-				Reason:   sub.Reason,
-				Message:  sub.Message,
-			}
-			term.FinishedAt = metav1.NewTime(*sub.FinishedAt)
-			if sub.StartedAt != nil {
-				term.StartedAt = metav1.NewTime(*sub.StartedAt)
-			}
-			apiStatus.Terminated = term
-		} else if sub.StartedAt != nil {
-			apiStatus.Running = &api.Running{
-				StartedAt: metav1.NewTime(*sub.StartedAt),
-			}
-		} else {
-			apiStatus.Waiting = &api.Waiting{
-				Reason:  sub.Reason,
-				Message: sub.Message,
-			}
-		}
-		apiTask.ProcessStatus = apiStatus
+	if task.Process != nil {
+		apiTask.ProcessStatus = task.Status.ProcessStatus()
 	}
 
 	if task.PodTemplateSpec != nil {
