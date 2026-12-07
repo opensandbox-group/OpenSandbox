@@ -802,3 +802,41 @@ func TestPTYSession_CloseIsolatesConcurrentSessions(t *testing.T) {
 	assert.False(t, processGone(job2), "closing s1 killed unrelated session s2 background job %d", job2)
 	assert.True(t, s2.IsRunning(), "closing s1 stopped unrelated session s2")
 }
+
+func TestPTYSession_CloseStopsBackgroundJobsWhenShellIgnoresSIGHUP(t *testing.T) {
+	requireBash(t)
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("process liveness check needs /proc")
+	}
+
+	dir := t.TempDir()
+	s := newPTYSession(uuidString(), dir, "")
+	require.NoError(t, s.StartPTY())
+	t.Cleanup(func() { s.close() })
+	stdoutR, _, detach := s.AttachOutput()
+	defer detach()
+	safego.Go(func() { _, _ = io.Copy(io.Discard, stdoutR) }) //nolint:errcheck
+
+	shellPidFile := filepath.Join(dir, "shell.pid")
+	jobPidFile := filepath.Join(dir, "job.pid")
+	_, err := s.WriteStdin([]byte("echo $$ > " + shellPidFile + "; trap '' HUP; nohup sleep 300 & echo $! > " + jobPidFile + "\n"))
+	require.NoError(t, err)
+
+	shellPid := readPIDFile(t, shellPidFile)
+	jobPid := readPIDFile(t, jobPidFile)
+	t.Cleanup(func() { _ = syscall.Kill(jobPid, syscall.SIGKILL) })
+
+	require.True(t, s.IsRunning())
+	s.close()
+
+	select {
+	case <-s.Done():
+	case <-time.After(ptyDrainTimeout + 5*time.Second):
+		t.Fatal("session did not end within timeout after close()")
+	}
+
+	assert.Eventually(t, func() bool { return processGone(jobPid) }, 3*time.Second, 25*time.Millisecond,
+		"PTY background job %d survived close() when shell ignored SIGHUP", jobPid)
+	assert.Eventually(t, func() bool { return processReaped(shellPid) }, 3*time.Second, 25*time.Millisecond,
+		"killed PTY shell %d remained unreaped zombie after close()", shellPid)
+}
