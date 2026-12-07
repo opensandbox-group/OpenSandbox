@@ -107,12 +107,14 @@ jobs:
             echo "eBPF capabilities rendered while the syscalls Source is disabled" >&2
             exit 1
           fi
-          for nodeagent_syscall_marker in NODEAGENT_SYSCALL_CGROUP_ROOT 'name: host-cgroup' 'name: host-tracing'; do
+          for nodeagent_syscall_marker in NODEAGENT_SYSCALL_CGROUP_ROOT 'name: host-tracing'; do
             if grep -q "${nodeagent_syscall_marker}" /tmp/nodeagent-default-sources.yaml; then
               echo "syscalls host access rendered while the Source is disabled: ${nodeagent_syscall_marker}" >&2
               exit 1
             fi
           done
+          grep -q 'name: host-cgroup' /tmp/nodeagent-default-sources.yaml
+          grep -A2 'mountPath: /host/sys/fs/cgroup' /tmp/nodeagent-default-sources.yaml | grep -q 'readOnly: true'
           helm template nodeagent manifests/charts/node-agent \
             --set 'config.sources={container-logs,source-a}' \
             > /tmp/nodeagent-mixed-sources.yaml
@@ -161,7 +163,11 @@ jobs:
           helm template nodeagent manifests/charts/node-agent \
             --set 'config.sources={source-a,source-b}' \
             --set hostPaths.cgroup=null \
-            --set hostPaths.tracing=null >/dev/null
+            --set hostPaths.tracing=null > /tmp/nodeagent-no-host-cgroup.yaml
+          if grep -q 'name: host-cgroup' /tmp/nodeagent-no-host-cgroup.yaml; then
+            echo "host-cgroup rendered while hostPaths.cgroup=null and syscalls disabled" >&2
+            exit 1
+          fi
           helm template nodeagent manifests/charts/node-agent \
             --set sink.type=oss \
             --set sink.oss.endpoint=https://oss-cn-hangzhou.aliyuncs.com \

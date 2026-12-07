@@ -56,7 +56,7 @@ The following table lists the configurable parameters of the chart and their def
 | extraEnv | list | `[]` | Additional environment variables for the node agent container. |
 | fullnameOverride | string | `""` | Override the full name of the chart. |
 | hostPaths | object | `{"cgroup":"/sys/fs/cgroup","fileData":"/var/lib/opensandbox/nodeagent-data","logs":"/var/log/pods","state":"/var/lib/opensandbox/nodeagent","tracing":"/sys/kernel/tracing","vmConsole":"/var/lib/fast-sandbox/firecracker"}` | Host paths available to the node agent; enabled Sources and Sinks select mounts. |
-| hostPaths.cgroup | string | `"/sys/fs/cgroup"` | Host cgroup v2 hierarchy used only by the syscalls Source. |
+| hostPaths.cgroup | string | `"/sys/fs/cgroup"` | Host cgroup hierarchy mounted read-only for cgroup memory-limit validation and the syscalls Source. |
 | hostPaths.fileData | string | `"/var/lib/opensandbox/nodeagent-data"` | Host path for file sink data (must match sink.file.path). |
 | hostPaths.logs | string | `"/var/log/pods"` | Pod-log host path used only by the container-logs Source. |
 | hostPaths.state | string | `"/var/lib/opensandbox/nodeagent"` | Host path for checkpoint state (must match config.stateDir). |

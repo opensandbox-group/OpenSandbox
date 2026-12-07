@@ -162,10 +162,12 @@ spec:
               mountPath: {{ required "hostPaths.logs is required when the container-logs Source is enabled" .Values.hostPaths.logs | quote }}
               readOnly: true
             {{- end }}
-            {{- if $syscallsEnabled }}
+            {{- if or $syscallsEnabled .Values.hostPaths.cgroup }}
             - name: host-cgroup
               mountPath: /host/sys/fs/cgroup
               readOnly: true
+            {{- end }}
+            {{- if $syscallsEnabled }}
             - name: host-tracing
               mountPath: /sys/kernel/tracing
               readOnly: true
@@ -197,6 +199,11 @@ spec:
         - name: host-tracing
           hostPath:
             path: {{ required "hostPaths.tracing is required when the syscalls Source is enabled" .Values.hostPaths.tracing | quote }}
+            type: Directory
+        {{- else if .Values.hostPaths.cgroup }}
+        - name: host-cgroup
+          hostPath:
+            path: {{ .Values.hostPaths.cgroup | quote }}
             type: Directory
         {{- end }}
         - name: state
