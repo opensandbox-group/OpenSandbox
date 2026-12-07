@@ -24,7 +24,6 @@ This roadmap describes the intended project direction for roughly the next 12 mo
 | Fast Sandbox ultra-high density and memory oversubscription | Implementing | [OSEP-0026](oseps/0026-resource-oversubscription-accounting-for-fast-sandbox.md), [resource-aware scheduling](docs/guides/resource-aware-scheduling.md), [PR #2915](https://github.com/opensandbox-group/OpenSandbox/pull/2915) | Extend the implemented overcommit accounting and virtio-balloon free-page reporting with working-set-aware admission, bounded active reclaim, KML-based memory sharing/reuse, and OOM-isolation guarantees. |
 | Dynamic sandbox resource and rootfs resizing | Planned | TBD / OSEP needed | Evaluate CPU/memory resizing and configurable or expandable rootfs sizing for running or paused sandboxes. |
 | In-sandbox privilege reduction and process QoS | Implementing | [OSEP-0018](oseps/0018-execd-as-sandbox-init.md), [OSEP-0031](oseps/0031-in-sandbox-process-qos-and-saturation-diagnostics.md), [privilege reduction guide](docs/guides/privilege-reduction.md) | Build on default-on `execd`-as-init hardening with server-managed `execd-ebpf` observation wiring, Fast Sandbox default hardening, and cgroup v2 process QoS isolation. |
-| Isolated execution sessions | Implementing | [OSEP-0013](oseps/0013-isolated-execution-api.md), [isolation sessions guide](docs/guides/isolation-sessions.md) | Complete remaining phase 2 artifact diff and commit workflows on top of the implemented bubblewrap isolated-session runtime and SDK APIs. |
 
 ### Scheduling and Control Plane
 
