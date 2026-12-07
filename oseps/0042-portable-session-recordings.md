@@ -19,6 +19,8 @@ OSEP-0019 covers container stdout and stderr for non-pooled Pods. A source that 
 
 Recording is disabled by default. Platform policy controls availability, data categories, storage and retention. A caller with recording permission can start or stop capture for a session it may manage. Session participants must be able to see when recording starts, what categories it includes and how long it is kept. After confirmation, capture starts at an acknowledged session boundary. Events from before the boundary are outside the recording.
 
+Reattaching to the same active session preserves its recording state and sequence. A replacement session or sandbox generation needs fresh authorization before capture starts.
+
 Start with platform-observed command starts and exits, managed session status and file API operation metadata. Collect terminal output only for an explicitly authorized session with a supported capture source. Terminal input, raw file contents, environment variables, authorization headers, credential material and request or response bodies are excluded from the first release. Command arguments, file paths and terminal output can still contain secrets. Limit argument and path detail by default, classify raw terminal output as sensitive before enabling it, and permit the platform to disable its export. Add optional network summaries only when egress can safely correlate the request to the same session. Limit that category to approved destination and disposition metadata. Egress must never export injected credentials, headers, query strings or payloads.
 
 Capture is scoped to instrumented interfaces. Filesystem operations run by an arbitrary child process and traffic outside the supported egress path can escape observation. Report which sources were active and when. Treat the artifact as an observed session timeline for review and debugging.
@@ -41,7 +43,7 @@ The lifecycle API should return metadata or an authenticated export stream, with
 
 Start with one execution source and metadata-only exports. Enable terminal capture only after its consent, storage quota, redaction and rendering behavior is tested. Network attribution and an operator-approved sharing flow can follow as separate additions. Document supported runtimes, capture boundaries, schema changes and operator retention defaults.
 
-- Verify ordering, explicit gaps, bounded capture, resume after an interrupted upload and deterministic export after retries.
+- Verify ordering, explicit gaps, bounded capture, reattachment to the same session, fresh authorization for a replacement, resume after an interrupted upload and deterministic export after retries.
 - Test cross-tenant denial, authorization changes after sandbox deletion, retention expiry, deletion, and concurrent finalization and download.
 - Check that canary credentials do not appear in metadata and permitted outputs. Exercise file paths, command arguments, slow storage, malformed archives and terminal control sequences.
 - For the metadata release, run a real sandbox session with a command and an observed file operation. Stop capture, delete the sandbox, and verify that the authorized export preserves the observed timeline and declares any missing sources.
