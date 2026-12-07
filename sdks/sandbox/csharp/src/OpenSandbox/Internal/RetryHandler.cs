@@ -140,10 +140,10 @@ internal sealed class RetryHandler(
                 response?.Dispose();
                 token.ThrowIfCancellationRequested();
                 logger.LogWarning("Retrying HTTP request: attempt={Attempt}, method={Method}, cause={Cause}, backoff={Backoff}, requestId={RequestId}",
-                    used + 1, method, cause, wait, requestId);
+                    used + 2, method, cause, wait, requestId);
                 try
                 {
-                    policy.OnRetry?.Invoke(new RetryEvent(used + 1, used, method, request.RequestUri, cause, statusCode, wait, requestId, failure));
+                    policy.OnRetry?.Invoke(new RetryEvent(used + 2, used, method, request.RequestUri, cause, statusCode, wait, requestId, failure));
                 }
                 catch (Exception ex)
                 {

@@ -74,6 +74,9 @@ type RuntimeInitConfig struct {
 	// watchdog file (no-op when no status file is configured).
 	AppendStartupStatus func(string) error
 
+	// WaitForResourceSnapshot allows startup to prime the shared metrics cache.
+	WaitForResourceSnapshot func()
+
 	// InitialSandboxID is the template/container OPENSANDBOX_ID captured at
 	// startup so a failed first /internal/init can restore eBPF attribution.
 	InitialSandboxID string
@@ -145,6 +148,13 @@ func (m *RuntimeInitManager) MarkReady() {
 		return
 	}
 	m.ready.Store(true)
+}
+
+func (m *RuntimeInitManager) markBindingReady() {
+	if m.cfg.WaitForResourceSnapshot != nil {
+		m.cfg.WaitForResourceSnapshot()
+	}
+	m.MarkReady()
 }
 
 // Ready reports whether the apply sequence completed. The runtime-init gate
@@ -279,8 +289,11 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		}
 	}
 	if req.PreserveRuntimeState {
+		if prevBinding == nil || prevBinding.SandboxID != req.SandboxID {
+			m.ready.Store(false)
+		}
 		m.applyBinding(req, tokenHash, hasToken)
-		m.MarkReady()
+		m.markBindingReady()
 		log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 		return warnings, "", http.StatusOK, nil
 	}
@@ -354,7 +367,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		warnings = append(warnings, "entrypointPolicy=keep: template entrypoint was not started")
 	}
 
-	m.MarkReady()
+	m.markBindingReady()
 	return warnings, "", http.StatusOK, nil
 }
 
@@ -398,7 +411,11 @@ func (m *RuntimeInitManager) applyBinding(req *model.RuntimeInitRequest, tokenHa
 	if req.Telemetry != nil {
 		newBinding.TelemetryAttrs = req.Telemetry.Attributes
 	}
-	binding.Apply(newBinding)
+	if req.PreserveRuntimeState {
+		binding.ApplyPreservingRuntime(newBinding)
+	} else {
+		binding.Apply(newBinding)
+	}
 
 	// Sandbox attribution for the eBPF observation layer (no-op for builds
 	// without it).

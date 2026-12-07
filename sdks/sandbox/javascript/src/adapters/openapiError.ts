@@ -75,7 +75,7 @@ export function throwOnOpenApiFetchError(
   };
   if (status === 429) {
     const wait = parseRetryAfterMs(result.response.headers.get("retry-after"));
-    throw new SandboxRateLimitException(options, wait === null ? undefined : Math.min(wait, RETRY_AFTER_CAP_MS));
+    throw new SandboxRateLimitException(options, wait === null ? undefined : Math.min(wait, RETRY_AFTER_CAP_MS) / 1000);
   }
   throw new SandboxApiException(options);
 }

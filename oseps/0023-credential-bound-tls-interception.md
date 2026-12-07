@@ -394,6 +394,14 @@ The fast-sandbox profile additionally fences every snapshot with the subject run
 
 This proposal depends on the fail-closed active-vault lookup and destination- identity invariants tracked by the related work above. It must not be implemented by returning pass-through on every lookup exception or by trusting HTTP authority independently of SNI/original destination.
 
+#### Plaintext HTTP destination evidence
+
+An explicit HTTP binding on Fast Sandbox also needs the transparent connection's original destination on port 80. The DNS proxy can retain the positive address records it delivered for the exact queried hostname under a subject's registration and effective decision revision. It follows up to 16 CNAME links, uses the shortest TTL across the chain and terminal RRset, and caps each observation at five minutes. A replacement RRset withdraws omitted addresses. A negative answer for the name withdraws both address families. Local synthetic answers and infrastructure-only lookups do not establish an HTTP origin.
+
+At connection acceptance, pin the original address to an already observed, unexpired and unambiguous name. Each credentialed request must still match that pin, the strictly parsed HTTP authority and the current subject revision and binding. Revoke the evidence scope when its owner or decision changes. Overlapping names at one address suspend authorization until the ambiguous evidence expires. Each scope holds at most 128 addresses. Exhausting this budget invalidates existing pins and suspends authorization until discarded evidence expires.
+
+This foundation supplies DNS evidence to a trusted caller. Enabling HTTP credential injection also requires connection ownership, original-destination capture and per-request admission in the transparent proxy. Plain HTTP provides no server authentication.
+
 ### Sidecar and Fast Sandbox Profiles
 
 The sidecar profile owns one decision snapshot and one connection registry.

@@ -141,7 +141,7 @@ const sandbox = await Sandbox.create({
 
 `ConnectionConfig` accepts a `retryPolicy`. By default, replayable `GET`, `HEAD`, `PUT`, `DELETE` and `OPTIONS` requests retry transient connection failures and HTTP `408`, `425`, `429`, `500`, `502`, `503` and `504` up to three times. `POST` and `PATCH` do not retry those statuses unless they are listed in `retryableStatusCodesNonIdempotent`. Only opt in for operations that can tolerate duplicate execution. A proven pre-send failure can be retried on a single HTTP hop; an opaque fetch failure or a failure reported after native redirect handling cannot establish that a mutation was never sent. Pass `retryPolicy: RetryPolicy.disabled()` to opt out.
 
-Retries use decorrelated backoff starting at 500 ms and capped at 30 seconds. A valid `Retry-After` overrides the computed delay, up to 60 seconds. `perAttemptTimeoutMs` controls the wait for response headers per attempt, and `overallDeadlineMs` bounds a hop's retry loop. Existing caller and redirect deadlines still apply. `onRetry` receives the failed attempt and scheduled delay. General retries do not apply to SSE or one-shot upload bodies and do not retry failed response-body reads.
+Retries use decorrelated backoff starting at 500 ms and capped at 30 seconds. A valid `Retry-After` overrides the computed delay, up to 60 seconds. `perAttemptTimeoutSeconds` controls the wait for response headers per attempt, and `overallDeadlineSeconds` bounds a hop's retry loop. Existing caller and redirect deadlines still apply. `onRetry` receives the upcoming attempt number (2 for the first retry) and `backoffSeconds`. General retries do not apply to SSE or one-shot upload bodies and do not retry failed response-body reads.
 
 ### Wake retry
 

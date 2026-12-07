@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { requestBodies } from "./replayableRequest.js";
 import { SandboxWakeTimeoutException } from "../core/exceptions.js";
 
 /**
@@ -210,6 +211,21 @@ export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> 
 }
 
 /**
+ * Internal hook passed by `createRedirectSafeFetch` on same-origin hops so
+ * per-hop wake retries pause the outer redirect-chain timer across wake sleeps
+ * and reset a fresh attempt budget on each wake retry without replaying earlier
+ * redirect hops.
+ */
+export interface WakeRetryBudgetHooks {
+  pause(): void;
+  resume(): void;
+}
+
+export const WAKE_BUDGET_HOOKS: unique symbol = Symbol(
+  "opensandbox.wakeBudgetHooks",
+);
+
+/**
  * Wrap a fetch with the OSEP-0024 wake retry contract.
  *
  * The first dispatch always passes the caller's original arguments through
@@ -233,6 +249,9 @@ export function createWakeRetryFetch(opts: {
     if (!policy.enabled) {
       return baseFetch(input, init);
     }
+    const budgetHooks = (init as Record<PropertyKey, unknown> | undefined)?.[
+      WAKE_BUDGET_HOOKS
+    ] as WakeRetryBudgetHooks | undefined;
     // Callers may carry the abort signal on the Request itself (openapi-fetch
     // constructs a Request and passes only extra fields as init), so resolve
     // the signal the same way createTimedFetch does.
@@ -281,6 +300,10 @@ export function createWakeRetryFetch(opts: {
           retryInit.keepalive = input.keepalive;
         }
         const retryRequest = new Request(replay.requestInit.url, retryInit);
+        // Preserve general-retry eligibility for serialized SDK bodies only.
+        if (input instanceof Request && requestBodies.has(input) && replay.bufferedBody) {
+          requestBodies.set(retryRequest, replay.bufferedBody);
+        }
         const outerInit: RequestInit = { ...init, signal };
         delete outerInit.body;
         return baseFetch(retryRequest, outerInit);
@@ -295,6 +318,7 @@ export function createWakeRetryFetch(opts: {
         return res;
       }
 
+      budgetHooks?.pause();
       wakeAttemptsUsed += 1;
       const elapsedMs = performance.now() - startedAt;
       const remainingMs =
@@ -321,6 +345,7 @@ export function createWakeRetryFetch(opts: {
       // Release the marked response's connection before waiting.
       void res.body?.cancel().catch(() => undefined);
       await sleepWithAbort(retryAfterMs, signal);
+      budgetHooks?.resume();
     }
   };
 }

@@ -87,6 +87,8 @@ public class RedirectCredentialTests
         Assert.Empty(result.Items);
         Assert.Equal(2, (await server.Captured).Count);
         Assert.Equal("READ_TIMEOUT", observed?.Cause);
+        Assert.Equal(2, observed?.Attempt);
+        Assert.Equal(0, observed?.RetriesUsed);
         Assert.IsType<SandboxTimeoutException>(observed!.Exception);
     }
 

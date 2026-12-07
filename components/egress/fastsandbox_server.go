@@ -337,7 +337,7 @@ func (s *fastSandboxPolicyServer) Handler() http.Handler {
 		mux.HandleFunc(constants.PolicyRelayPathPrefix, s.handlePolicyRelay)
 	}
 	mux.HandleFunc("/healthz", s.handleHealthz)
-	return mux
+	return traceFastSandboxHTTP(mux)
 }
 
 // healthzResponse is the /healthz body: status plus the pinned-CA

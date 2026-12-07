@@ -67,7 +67,7 @@ public sealed class RetryOptions
     }
 }
 
-/// <summary>A scheduled retry. Attempt is the number of the failed attempt, starting at one.</summary>
+/// <summary>A scheduled retry. Attempt is the number of the upcoming attempt; the first retry is attempt two.</summary>
 public sealed record RetryEvent(
     int Attempt, int RetriesUsed, string Method, Uri? Url, string Cause,
     int? StatusCode, TimeSpan Backoff, string? RequestId, Exception? Exception);

@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkRule
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxOrigin
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
@@ -31,6 +32,39 @@ import org.junit.jupiter.api.Test
 import java.time.Duration
 
 class SandboxTemplateLaunchTest {
+    @Test
+    fun `create only sends a default entrypoint for an image`() {
+        fun assertRequest(
+            builder: Sandbox.Builder,
+            expected: List<String>?,
+        ) {
+            MockWebServer().use { server ->
+                server.start()
+                server.enqueue(
+                    MockResponse().setResponseCode(202)
+                        .setBody("""{"id":"sbx","status":{"state":"Running"},"createdAt":"2026-09-17T10:00:00Z","entrypoint":[]}"""),
+                )
+                server.enqueue(
+                    MockResponse().setHeader(SandboxOrigin.HEADER_NAME, SandboxOrigin.TEMPLATE)
+                        .setBody("""{"endpoint":"localhost:${server.port}"}"""),
+                )
+                val config = ConnectionConfig.builder().domain(server.url("/").toString()).disableMetrics().build()
+                builder.connectionConfig(config).skipHealthCheck().build().use {
+                    val request = server.takeRequest()
+                    assertEquals("/v1/sandboxes", request.path)
+                    val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                    assertEquals(expected, body["entrypoint"]?.jsonArray?.map { arg -> arg.jsonPrimitive.content })
+                }
+            }
+        }
+
+        assertRequest(Sandbox.builder().image("python:3.12"), listOf("tail", "-f", "/dev/null"))
+        assertRequest(Sandbox.builder().snapshotId("snap"), null)
+        assertRequest(Sandbox.builder().snapshotId("snap").entrypoint(emptyList()), emptyList())
+        val command = listOf("python", "app.py")
+        assertRequest(Sandbox.builder().entrypoint(command).snapshotId("snap"), command)
+    }
+
     @Test
     fun `create from template routes egress through the lifecycle control plane`() {
         MockWebServer().use { server ->

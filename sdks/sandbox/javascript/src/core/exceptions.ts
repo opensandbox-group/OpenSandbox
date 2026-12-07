@@ -120,7 +120,7 @@ export class SandboxInternalException extends SandboxException {
 export class SandboxRateLimitException extends SandboxApiException {
   readonly name: string = "SandboxRateLimitException";
 
-  constructor(opts: ConstructorParameters<typeof SandboxApiException>[0], readonly retryAfterMs?: number) {
+  constructor(opts: ConstructorParameters<typeof SandboxApiException>[0], readonly retryAfterSeconds?: number) {
     super({ ...opts, statusCode: 429 });
   }
 }

@@ -52,8 +52,8 @@
 # All Kubernetes resources come from the charts via `helm template` + plain
 # `kubectl apply` (no helm release state); the only env-owned manifests are
 # the kind cluster config and the SandboxPool. The verify stages drive the
-# server through the published opensandbox CLI ("osb", installed fresh from
-# PyPI; OSB_BIN overrides); raw curl remains only for the calls the CLI
+# server through the published opensandbox CLI ("osb", built from the
+# checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
 # cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
@@ -98,7 +98,7 @@
 #                    registers the credential-bound verify stage on both
 #                    lanes; overlaybd runs the real exchange verification
 #   XFS_STATEROOT / XFS_SIZE  reflink StateRoot on/off and virtual size
-#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (latest from PyPI / preinstalled binary)
+#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (current checkout / preinstalled binary)
 #   SKIP_TOOL_INSTALL / SKIP_LEFTOVER_CLEAN / INOTIFY_VALUE
 #   IDLE_PAUSE=1     OSEP-0024 idle-pause/wake profile: Redis, server
 #                    [automation.idle_pause], gateway activity+wake flags,
@@ -323,7 +323,7 @@ KUBECTL_VERSION="${KUBECTL_VERSION:-v1.31.0}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 
 # opensandbox CLI for the verify stages; installed by ensure_osb.
-OSB_PACKAGE="${OSB_PACKAGE:-opensandbox-cli}"
+OSB_PACKAGE="${OSB_PACKAGE:-$OSB_ROOT/cli}"
 OSB_BIN="${OSB_BIN:-}"
 OSB_VENV="$WORK/tools/osb-venv"
 
@@ -901,7 +901,7 @@ ensure_osb() {
 		fi
 		command -v uv >/dev/null 2>&1 \
 			|| die "uv is required to install the opensandbox CLI (or set OSB_BIN)"
-		log "installing the latest $OSB_PACKAGE into $OSB_VENV (uv)"
+		log "installing $OSB_PACKAGE into $OSB_VENV (uv)"
 		: > "$LOGS_DIR/osb-install.log"
 		rm -rf "$OSB_VENV"
 		# Fresh venv at its final path: venv console-script shebangs embed the
@@ -4681,7 +4681,7 @@ rootfs_only_verify() {
 		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
 	else
 		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
-			--resource cpu=1 --resource memory=512Mi --resource pids=128 \
+			--inherit-snapshot-resources \
 			--skip-health-check -o json 2>/dev/null)" \
 			|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
 	fi
@@ -4712,6 +4712,14 @@ rootfs_only_verify() {
 		[[ "$guest_kib" =~ ^[0-9]+$ ]] && (( guest_kib > 640 * 1024 && guest_kib <= 768 * 1024 )) \
 			|| fail "unexpected guest MemTotal: '$guest_kib' KiB for a 768Mi restore"
 		pass "memory-only restore retained source marker and 2 CPU quota; guest MemTotal=${guest_kib} KiB"
+	elif [[ "$POOL_MODE" == resource-aware ]]; then
+		local dimension source_limit restored_limit
+		for dimension in cpu memory; do
+			source_limit="$(kubectl_get "sandbox/$source_id" "{.spec.resources.limits.$dimension}")"
+			restored_limit="$(kubectl_get "sandbox/$restore_id" "{.spec.resources.limits.$dimension}")"
+			[[ -n "$source_limit" && "$restored_limit" == "$source_limit" ]] \
+				|| fail "restored $dimension limit '$restored_limit' differs from source '$source_limit'"
+		done
 	fi
 	pass "rootfs-only restore: sandbox cold-booted from the artifact (Running + /ping)"
 	dump_latency_evidence "$restore_id" "$rootfs_log_label cold boot" || true
@@ -5714,7 +5722,7 @@ case "$ACTION" in
 		fi
 		trap 'on_error up' ERR
 		run_stage "preflight + tooling" preflight
-		run_stage "opensandbox CLI (osb, latest from PyPI)" ensure_osb
+		run_stage "opensandbox CLI (osb, ${OSB_BIN:-$OSB_PACKAGE})" ensure_osb
 		run_stage "sysctl (fs.inotify)" sysctl_set
 		run_stage "fast-sandbox checkout @ pinned commit" ensure_fsb
 		run_stage "OCI registry CA + serving certificate" registry_ca_up

@@ -39,6 +39,19 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
 
+type unavailablePoolPodReader struct {
+	kclient.Reader
+	podKey types.NamespacedName
+	err    error
+}
+
+func (r unavailablePoolPodReader) Get(ctx context.Context, key kclient.ObjectKey, obj kclient.Object, opts ...kclient.GetOption) error {
+	if key == r.podKey {
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
 var _ = Describe("Pool scale", func() {
 	var (
 		timeout  = 10 * time.Second
@@ -792,7 +805,7 @@ var _ = Describe("Pool deletion and recreation", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 
-		DescribeTable("I-3: isolates allocations when a same-name Pool is recreated with its old Pods still present", func(orphan bool) {
+		DescribeTable("I-3: isolates allocations when a same-name Pool is recreated with its old Pods still present", func(orphan, failRead bool) {
 			oldPool := &sandboxv1alpha1.Pool{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, oldPool)).To(Succeed())
 
@@ -848,6 +861,30 @@ var _ = Describe("Pool deletion and recreation", func() {
 			}, Spec: oldPool.Spec}
 			Expect(k8sClient.Create(ctx, newPool)).To(Succeed())
 			Expect(newPool.UID).NotTo(Equal(oldPool.UID))
+			if failRead {
+				By("deferring handback until the uncached lookup can verify the old Pod's owner")
+				reader := k8sManager.GetAPIReader()
+				unavailable := errors.NewServiceUnavailable("ownership temporarily unknown")
+				reconciler := &PoolReconciler{
+					Client: k8sClient,
+					APIReader: unavailablePoolPodReader{
+						Reader: reader,
+						podKey: kclient.ObjectKeyFromObject(&oldPod),
+						err:    unavailable,
+					},
+				}
+				toRecycle := map[string][]string{oldSandbox.Name: {oldPod.Name}}
+				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				Expect(err).To(MatchError(unavailable))
+				Expect(outcome.succeeded).To(BeEmpty())
+				Expect(outcome.toDelete).To(BeEmpty())
+
+				reconciler.APIReader = reader
+				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(outcome.succeeded).To(Equal(toRecycle))
+				Expect(outcome.toDelete).To(BeEmpty())
+			}
 			reconcileAllocations := func(a Allocator, sandboxes []*sandboxv1alpha1.BatchSandbox, pods []*v1.Pod) map[string]string {
 				GinkgoHelper()
 				r := &PoolReconciler{
@@ -878,8 +915,9 @@ var _ = Describe("Pool deletion and recreation", func() {
 			Expect(k8sClient.Get(ctx, kclient.ObjectKeyFromObject(&oldPod), &oldPod)).To(Succeed())
 			Expect(oldPod.DeletionTimestamp).To(BeNil())
 		},
-			Entry("with the old controller reference", false),
-			Entry("with an orphaned Pod", true),
+			Entry("with the old controller reference", false, false),
+			Entry("with an orphaned Pod", true, false),
+			Entry("after the uncached ownership lookup recovers", false, true),
 		)
 
 		It("should clear allocation when recreating a Pool with the same name", func() {

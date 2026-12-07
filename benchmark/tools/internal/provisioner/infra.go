@@ -17,10 +17,21 @@ package provisioner
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -79,8 +90,13 @@ func (p *OverlayBDProvisioner) ensureRunnerRBAC(ctx context.Context, client kube
 			},
 			{
 				APIGroups: []string{"apps"},
-				Resources: []string{"deployments", "daemonsets"},
+				Resources: []string{"deployments"},
 				Verbs:     []string{"get", "list", "watch"},
+			},
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"daemonsets"},
+				Verbs:     []string{"get", "list", "watch", "patch"},
 			},
 			{
 				APIGroups: []string{"sandbox.fast.io"},
@@ -172,6 +188,80 @@ func (p *OverlayBDProvisioner) ensureSecureAccessSecret(ctx context.Context, cli
 	}
 	if _, err := client.CoreV1().Secrets(systemNS).Create(ctx, sec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create secret %s/%s: %w", systemNS, secureAccessSecretName, err)
+	}
+	return nil
+}
+
+// ensureEgressMitmCASeedSecret creates a self-signed CA Secret in resourceNS
+// with tls.crt + tls.key (for the egress mitm-ca-seed mount) and ca.crt
+// (certificate-only entry for opensandbox-server template_mitm_ca_secret baking).
+func (p *OverlayBDProvisioner) ensureEgressMitmCASeedSecret(ctx context.Context, client kubernetes.Interface, resourceNS string) error {
+	if existing, err := client.CoreV1().Secrets(resourceNS).Get(ctx, egressMitmCASeedSecretName, metav1.GetOptions{}); err == nil {
+		if len(existing.Data[egressMitmCASeedCertKey]) == 0 && len(existing.Data[corev1.TLSCertKey]) > 0 {
+			updated := existing.DeepCopy()
+			if updated.Data == nil {
+				updated.Data = map[string][]byte{}
+			}
+			updated.Data[egressMitmCASeedCertKey] = existing.Data[corev1.TLSCertKey]
+			if _, err := client.CoreV1().Secrets(resourceNS).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+				return fmt.Errorf("update secret %s/%s with %s: %w", resourceNS, egressMitmCASeedSecretName, egressMitmCASeedCertKey, err)
+			}
+		}
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get secret %s/%s: %w", resourceNS, egressMitmCASeedSecretName, err)
+	}
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return fmt.Errorf("generate egress MITM CA key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return fmt.Errorf("generate egress MITM CA serial: %w", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   egressMitmCASeedSecretName,
+			Organization: []string{"OpenSandbox Benchmark"},
+		},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &privKey.PublicKey, privKey)
+	if err != nil {
+		return fmt.Errorf("create egress MITM CA certificate: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		return fmt.Errorf("marshal egress MITM CA key: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      egressMitmCASeedSecretName,
+			Namespace: resourceNS,
+			Labels: map[string]string{
+				managedByLabelKey: managedByLabelValue,
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       certPEM,
+			corev1.TLSPrivateKeyKey: keyPEM,
+			egressMitmCASeedCertKey: certPEM,
+		},
+	}
+	if _, err := client.CoreV1().Secrets(resourceNS).Create(ctx, sec, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create secret %s/%s: %w", resourceNS, egressMitmCASeedSecretName, err)
 	}
 	return nil
 }
@@ -636,21 +726,156 @@ func (p *OverlayBDProvisioner) deployRedis(ctx context.Context, rc *resolvedClie
 	return p.waitForDeploymentReady(ctx, rc, benchNS, ephemeralRedisName)
 }
 
+var managedFastSandboxOTelEnvKeys = []string{
+	"OTEL_EXPORTER_OTLP_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_PROTOCOL",
+	"OTEL_EXPORTER_OTLP_INSECURE",
+	"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+	"OTEL_METRIC_EXPORT_INTERVAL",
+	"OTEL_SDK_DISABLED",
+	"OTEL_SERVICE_NAME",
+	"OTEL_TRACES_SAMPLER",
+	"OTEL_TRACES_SAMPLER_ARG",
+}
+
+func tracingEnabled(prof *profile.BenchmarkProfile) bool {
+	if prof == nil {
+		return false
+	}
+	t := prof.Environment.Tracing
+	return t.InCluster ||
+		strings.TrimSpace(t.Endpoint) != "" ||
+		strings.TrimSpace(t.EndpointGRPC) != "" ||
+		strings.TrimSpace(t.EndpointHTTP) != ""
+}
+
 func otelCollectorOTLPEndpoint() string {
 	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPGRPCPort)
 }
 
-func otelMetricsEnvMaps() []any {
-	return []any{
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_ENDPOINT",
-			"value": otelCollectorOTLPEndpoint(),
-		},
-		map[string]any{
-			"name":  "OTEL_EXPORTER_OTLP_PROTOCOL",
-			"value": "grpc",
-		},
+func otelCollectorOTLPHTTPEndpoint() string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", otelCollectorName, otelObsNamespace, otelCollectorOTLPHTTPPort)
+}
+
+// deriveOTLPEndpoint resolves an OTLP endpoint for the requested protocol port
+// (4317 for gRPC, 4318 for HTTP). Explicit protocol-specific fields (endpointGrpc /
+// endpointHttp) take precedence; otherwise a shared environment.tracing.endpoint
+// is normalized and mapped between standard OTLP ports (:4317 <-> :4318).
+func deriveOTLPEndpoint(explicit, shared string, inCluster bool, targetPort int, defaultInCluster string) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
 	}
+	raw := strings.TrimSpace(shared)
+	if raw == "" {
+		if inCluster {
+			return defaultInCluster
+		}
+		return ""
+	}
+	parseInput := raw
+	if !strings.Contains(raw, "://") {
+		parseInput = "http://" + raw
+	}
+	u, err := url.Parse(parseInput)
+	if err != nil || u.Hostname() == "" {
+		return raw
+	}
+	port := u.Port()
+	if port == "" || port == strconv.Itoa(otelCollectorOTLPGRPCPort) || port == strconv.Itoa(otelCollectorOTLPHTTPPort) {
+		u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(targetPort))
+	}
+	return u.String()
+}
+
+func otelEffectiveGRPCEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointGRPC, t.Endpoint, t.InCluster, otelCollectorOTLPGRPCPort, otelCollectorOTLPEndpoint())
+}
+
+func otelEffectiveHTTPEndpoint(prof *profile.BenchmarkProfile) string {
+	if prof == nil {
+		return ""
+	}
+	t := prof.Environment.Tracing
+	return deriveOTLPEndpoint(t.EndpointHTTP, t.Endpoint, t.InCluster, otelCollectorOTLPHTTPPort, otelCollectorOTLPHTTPEndpoint())
+}
+
+func otelEndpointIsInsecure(endpoint string) bool {
+	return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "https://")
+}
+
+func otelSamplerEnvPairs(prof *profile.BenchmarkProfile) [][2]string {
+	if prof == nil {
+		return nil
+	}
+	var pairs [][2]string
+	if sampler := strings.TrimSpace(prof.Environment.Tracing.Sampler); sampler != "" {
+		pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER", sampler})
+		if strings.Contains(sampler, "ratio") {
+			pairs = append(pairs, [2]string{"OTEL_TRACES_SAMPLER_ARG", strconv.FormatFloat(prof.Environment.Tracing.DefaultSamplerArg, 'f', -1, 64)})
+		}
+	}
+	return pairs
+}
+
+// otelGoComponentEnvMaps returns OTLP gRPC tracing and cumulative Prometheus-friendly
+// metrics env vars for OpenSandbox Go components (ingress-gateway, egress).
+func otelGoComponentEnvMaps(prof *profile.BenchmarkProfile) []any {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	out := []any{
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": endpoint},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "grpc"},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_INSECURE", "value": strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+		map[string]any{"name": "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "value": "cumulative"},
+		map[string]any{"name": "OTEL_METRIC_EXPORT_INTERVAL", "value": "5000"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+// otelFastSandboxEnvPairs returns OTLP gRPC tracing env vars for fast-sandbox Go components
+// (controller, firecracker-runtime, fastlet; fastlet-proxy inherits OTEL_* from fastlet).
+func otelFastSandboxEnvPairs(prof *profile.BenchmarkProfile, serviceName string) [][2]string {
+	endpoint := otelEffectiveGRPCEndpoint(prof)
+	if endpoint == "" {
+		return nil
+	}
+	pairs := [][2]string{
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", endpoint},
+		{"OTEL_EXPORTER_OTLP_INSECURE", strconv.FormatBool(otelEndpointIsInsecure(endpoint))},
+	}
+	if strings.TrimSpace(serviceName) != "" {
+		pairs = append(pairs, [2]string{"OTEL_SERVICE_NAME", serviceName})
+	}
+	pairs = append(pairs, otelSamplerEnvPairs(prof)...)
+	return pairs
+}
+
+func otelFastSandboxEnvMaps(prof *profile.BenchmarkProfile, serviceName string) []any {
+	pairs := otelFastSandboxEnvPairs(prof, serviceName)
+	out := make([]any, 0, len(pairs))
+	for _, kv := range pairs {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
+}
+
+func otelServerEnvMaps(prof *profile.BenchmarkProfile) []any {
+	out := []any{
+		map[string]any{"name": "OTEL_SERVICE_NAME", "value": "opensandbox-server"},
+	}
+	for _, kv := range otelSamplerEnvPairs(prof) {
+		out = append(out, map[string]any{"name": kv[0], "value": kv[1]})
+	}
+	return out
 }
 
 func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile) error {
@@ -751,6 +976,7 @@ func (p *OverlayBDProvisioner) deployOTelStack(ctx context.Context, rc *resolved
     protocols:
       grpc:
         endpoint: 0.0.0.0:%d
+        max_recv_msg_size_mib: 32
       http:
         endpoint: 0.0.0.0:%d
 processors:
@@ -758,10 +984,14 @@ processors:
     check_interval: 1s
     limit_mib: 1536
     spike_limit_mib: 384
-  batch: {}
+  batch:
+    send_batch_size: 1024
+    timeout: 1s
 exporters:
   prometheus:
     endpoint: 0.0.0.0:%d
+    resource_to_telemetry_conversion:
+      enabled: true
   otlp/jaeger:
     endpoint: %s:%d
     tls:
@@ -792,6 +1022,9 @@ service:
 		return err
 	}
 
+	collectorConfigSum := sha256.Sum256([]byte(collectorConfigYAML))
+	collectorConfigChecksum := hex.EncodeToString(collectorConfigSum[:])
+
 	collectorImage := applyImageMirror(prof, otelCollectorImage)
 	collectorDep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -806,6 +1039,7 @@ service:
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: collectorLabels,
 					Annotations: map[string]string{
+						"checksum/config":      collectorConfigChecksum,
 						"prometheus.io/scrape": "true",
 						"prometheus.io/port":   fmt.Sprintf("%d", otelCollectorPrometheusPort),
 					},
@@ -917,7 +1151,10 @@ func (p *OverlayBDProvisioner) waitForDeploymentReady(ctx context.Context, rc *r
 		if dep.Spec.Replicas != nil {
 			desired = *dep.Spec.Replicas
 		}
-		return dep.Status.ReadyReplicas >= desired && dep.Status.AvailableReplicas >= desired, nil
+		return dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas >= desired &&
+			dep.Status.ReadyReplicas >= desired &&
+			dep.Status.AvailableReplicas >= desired, nil
 	})
 }
 
@@ -930,7 +1167,10 @@ func (p *OverlayBDProvisioner) waitForDaemonSetReady(ctx context.Context, rc *re
 		if err != nil {
 			return false, fmt.Errorf("poll daemonset %s/%s: %w", namespace, name, err)
 		}
-		return ds.Status.DesiredNumberScheduled > 0 && ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled, nil
+		return ds.Status.ObservedGeneration >= ds.Generation &&
+			ds.Status.DesiredNumberScheduled > 0 &&
+			ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled &&
+			ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled, nil
 	})
 }
 

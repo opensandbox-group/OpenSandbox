@@ -15,8 +15,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ConnectionConfig, SandboxManager } from "../dist/index.js";
-import { createLifecycleClient, _setClientIpForTest, _resetClientIpCacheForTest } from "../dist/internal.js";
+import { ConnectionConfig, RetryPolicy, SandboxManager, SandboxRateLimitException } from "../dist/index.js";
+import { createEgressClient, createLifecycleClient, _setClientIpForTest, _resetClientIpCacheForTest } from "../dist/internal.js";
 
 test("transport retry: lifecycle GET recovers from an unmarked 503", async (t) => {
   const requests = [];
@@ -68,7 +68,9 @@ test("transport retry: cloned manager policy requires PATCH status opt-in and re
     assert.equal(bodies[2], bodies[1]);
     assert.equal(events.length, 1);
     assert.equal(events[0].requestId, "attempt-id");
-    assert.equal(events[0].backoffMs, 0);
+    assert.equal(events[0].attempt, 2);
+    assert.equal(events[0].retriesUsed, 0);
+    assert.equal(events[0].backoffSeconds, 0);
   } finally {
     await defaults.close();
     await optedIn.close();
@@ -76,13 +78,13 @@ test("transport retry: cloned manager policy requires PATCH status opt-in and re
 });
 
 test("transport retry: opaque failures retry GET but not POST and can be disabled", async (t) => {
-  const { RetryPolicy, SandboxConnectionException } = await import("../dist/index.js");
+  const { SandboxConnectionException } = await import("../dist/index.js");
   let calls = 0;
   t.mock.method(globalThis, "fetch", async () => {
     if (++calls % 2 === 1) throw new TypeError("Failed to fetch");
     return new Response(null, { status: 204 });
   });
-  const config = new ConnectionConfig({ retryPolicy: { initialBackoffMs: 0 } }).withFreshTransport();
+  const config = new ConnectionConfig({ retryPolicy: { initialBackoffSeconds: 0 } }).withFreshTransport();
   const disabled = new ConnectionConfig({ retryPolicy: RetryPolicy.disabled() }).withFreshTransport();
   try {
     assert.equal((await config.fetch("http://example.test")).status, 204);
@@ -130,9 +132,9 @@ test("transport retry: deadline interrupts Retry-After and caller cancellation i
   const controller = new AbortController();
   const reason = new Error("stop now");
   let backoff;
-  const config = new ConnectionConfig({ retryPolicy: { overallDeadlineMs: 500 } }).withFreshTransport();
+  const config = new ConnectionConfig({ retryPolicy: { overallDeadlineSeconds: 0.5 } }).withFreshTransport();
   const cancelled = new ConnectionConfig({ retryPolicy: { onRetry(event) {
-    backoff = event.backoffMs;
+    backoff = event.backoffSeconds;
     controller.abort(reason);
   } } }).withFreshTransport();
   try {
@@ -140,10 +142,47 @@ test("transport retry: deadline interrupts Retry-After and caller cancellation i
     assert.equal(calls, 1);
     await assert.rejects(cancelled.fetch("http://example.test", { signal: controller.signal }), (err) => err === reason);
     assert.equal(calls, 2);
-    assert.equal(backoff, 60_000);
+    assert.equal(backoff, 60);
   } finally {
     await config.closeTransport();
     await cancelled.closeTransport();
+  }
+});
+
+test("transport retry: a serialized DELETE survives wake replay and a transient failure", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    requests.push([request.method, await request.json()]);
+    if (requests.length === 1) {
+      return new Response(null, { status: 503, headers: { "opensandbox-wake": "expired", "retry-after": "0" } });
+    }
+    if (requests.length === 2) {
+      return new Response(null, { status: 503, headers: { "retry-after": "0" } });
+    }
+    return new Response(null, { status: 204 });
+  });
+  const config = new ConnectionConfig({ wakeRetryEnabled: true, retryPolicy: { maxRetries: 1 } }).withFreshTransport();
+  try {
+    const client = createEgressClient({ baseUrl: "http://example.test", fetch: config.fetch });
+    const body = { rules: [{ target: "example.test" }] };
+    const result = await client.DELETE("/policy", { body });
+    assert.equal(result.response.status, 204);
+    assert.deepEqual(requests, Array.from({ length: 3 }, () => ["DELETE", body]));
+  } finally {
+    await config.closeTransport();
+  }
+});
+
+test("transport retry: a terminal rate limit reports Retry-After in seconds", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response(null, { status: 429, headers: { "retry-after": "3" } }));
+  const manager = SandboxManager.create({ connectionConfig: { retryPolicy: RetryPolicy.disabled() } });
+  try {
+    await assert.rejects(manager.listSandboxInfos(), (error) =>
+      error instanceof SandboxRateLimitException && error.retryAfterSeconds === 3);
+  } finally {
+    await manager.close();
   }
 });
 

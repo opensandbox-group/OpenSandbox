@@ -42,14 +42,12 @@ type EstablishedPortDrop struct {
 // order, and MatchesFlow mirrors it:
 //
 //  1. infrastructure accepts (mark, loopback, DNS redirect, ::1, upstream proxy)
-//  2. dyn_allow_v4/v6 established accepts
-//  3. Deny*: destinations the new policy explicitly denies — dropped
-//     unconditionally, so an overlapping allow can never shield them
-//  4. Keep*: destinations the new policy still allows (static allows minus
-//     portless denies, surviving domain-lease IPs, port-scoped allows) plus
-//     the static allow sets — accepted
-//  5. Addrs/Prefixes/PortDrops: allows the change removed — dropped
-//  6. CatchAll ? blanket established drop : blanket established accept
+//  2. explicit Deny* withdrawals, ahead of dyn_allow_v4/v6 established accepts
+//     (on an ordinary carry, the DNS bypass also checks fresh-flow denies)
+//  3. Keep*: surviving keeps and static allows, plus eligible established-only
+//     DNS history on an ordinary carry
+//  4. Addrs/Prefixes/PortDrops: allows the change removed — dropped
+//  5. CatchAll ? blanket established drop : blanket established accept
 type EstablishedDrops struct {
 	DenyAddrs     []netip.Addr
 	DenyPrefixes  []netip.Prefix
@@ -63,6 +61,9 @@ type EstablishedDrops struct {
 	KeepAddrs    []netip.Addr
 	KeepPrefixes []netip.Prefix
 	KeepPorts    []EstablishedPortDrop
+
+	guardWholeDNS bool
+	wholeDNSKeeps map[netip.Addr]wholeDNSEstablishedKeep // established-only history
 }
 
 // Empty reports whether there is nothing to drop. Keep entries alone never
@@ -95,6 +96,10 @@ func (d EstablishedDrops) MatchesFlow(addr netip.Addr, dport int) bool {
 		return true
 	}
 	if targetsMatch(d.KeepAddrs, d.KeepPrefixes, d.KeepPorts, addr, dport) {
+		return false
+	}
+	keep := d.wholeDNSKeeps[addr]
+	if keep.ports.contains(dport) || dport == 0 && keep.other {
 		return false
 	}
 	if d.CatchAll {
@@ -356,11 +361,9 @@ func computeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains,
 // stillRelevant returns the part of a previously applied teardown set that
 // must be re-emitted when p is applied without dropEstablished, so the next
 // full ruleset rebuild does not silently reopen flows a dropEstablished commit
-// closed. Destinations p allows again stop being dropped, and keeps accumulate
-// (p's allows plus the currently learned domain IPs) so a destination that was
-// allowed at any point after the commit is never torn down by a later plain
-// apply the caller did not opt in to.
-func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip.Addr) EstablishedDrops {
+// closed. Keeps accumulate from static allows; DNS history is carried
+// separately so it cannot revive denied siblings.
+func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy) EstablishedDrops {
 	if d.Empty() {
 		return EstablishedDrops{}
 	}
@@ -438,12 +441,9 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		return EstablishedDrops{}
 	}
 
-	// Keeps accumulate: previous keeps ∪ p's allows ∪ learned domain IPs.
+	// Keeps accumulate: previous keeps ∪ p's static allows.
 	keepAddrs := newAddrSet()
 	for _, a := range d.KeepAddrs {
-		keepAddrs.add(a)
-	}
-	for _, a := range learned {
 		keepAddrs.add(a)
 	}
 	keepPrefixes := newPrefixSet()
@@ -469,6 +469,11 @@ func (d EstablishedDrops) stillRelevant(p *policy.NetworkPolicy, learned []netip
 		if !dup {
 			out.KeepPorts = append(out.KeepPorts, cur)
 		}
+	}
+	if out.CatchAll || len(out.Addrs)+len(out.Prefixes)+len(out.PortDrops) != 0 {
+		out.guardWholeDNS = true
+		// Borrow the confirmed history; static planning projects it before writing.
+		out.wholeDNSKeeps = d.wholeDNSKeeps
 	}
 	return out
 }
@@ -661,30 +666,11 @@ func removedPrefixParts(ipPolicy portlessIPPolicy, oldPfx netip.Prefix) []netip.
 	if ipPolicy.policy != nil && ipPolicy.policy.DefaultAction == policy.ActionAllow {
 		return nil
 	}
-	if prefixFullyAllowedPortless(ipPolicy, oldPfx) {
-		return nil
-	}
 	keepers := overlappingPortlessAllows(ipPolicy, oldPfx)
 	if len(keepers) == 0 {
 		return []netip.Prefix{oldPfx}
 	}
 	return prefixDiff(oldPfx, keepers)
-}
-
-func prefixFullyAllowedPortless(ipPolicy portlessIPPolicy, pfx netip.Prefix) bool {
-	if !pfx.IsValid() || !ipPolicy.allows(pfx.Addr()) {
-		return false
-	}
-	for _, deny := range ipPolicy.deny {
-		if deny.Overlaps(pfx) {
-			return false
-		}
-	}
-	last := lastAddr(pfx)
-	if last.IsValid() && last != pfx.Addr() && !ipPolicy.allows(last) {
-		return false
-	}
-	return true
 }
 
 // overlappingPortlessAllows returns newPol's portless allows inside/overlapping
@@ -842,11 +828,20 @@ func (f *teardownPortFilter) portsFullyAllowedOnPrefix(pfx netip.Prefix, ports [
 		for _, r := range f.policy.Egress {
 			t := tcpPrefix(r.Target)
 			if t.IsValid() && t.Overlaps(pfx) {
-				if pfx.Contains(t.Addr()) {
-					samples = append(samples, t.Addr())
+				// Sample both each overlapping rule's interior endpoints and the
+				// adjacent addresses outside it so gaps between non-contiguous
+				// retained subnets are always probed.
+				if first := t.Addr(); pfx.Contains(first) {
+					samples = append(samples, first)
+					if prev := first.Prev(); pfx.Contains(prev) {
+						samples = append(samples, prev)
+					}
 				}
-				if l := lastAddr(t); pfx.Contains(l) {
-					samples = append(samples, l)
+				if last := lastAddr(t); pfx.Contains(last) {
+					samples = append(samples, last)
+					if next := last.Next(); pfx.Contains(next) {
+						samples = append(samples, next)
+					}
 				}
 			}
 		}

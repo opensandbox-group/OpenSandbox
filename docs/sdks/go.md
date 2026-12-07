@@ -697,6 +697,8 @@ if _, err := sandbox.PatchMetadata(ctx, opensandbox.MetadataPatch{
 
 Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 
+For `ListSandboxes`, `ListSnapshots`, and `ListTemplates`, Go's zero values for `Page` and `PageSize` omit the corresponding query parameters and use the server defaults. Negative values return a validation error before an HTTP request is sent. The server enforces its page-size limit.
+
 Successful `PauseSandbox`, `ResumeSandbox`, and `DeleteSandbox` requests remove cached endpoints for that sandbox from the client's endpoint cache, so subsequent lookups fetch current endpoint information. Failed requests leave cached entries intact; other sandboxes are unaffected.
 
 | Method | Description |
@@ -805,6 +807,8 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 The stream parser accepts LF, CRLF, and CR line endings for both standard SSE and execd's legacy bare-JSON frames, including when a line ending is split across network reads.
 
 One leading UTF-8 byte order mark (BOM) is ignored at the start of each response, including when its bytes arrive in separate reads. A BOM inside event data or later in the stream is preserved.
+
+If reading the stream fails, the SDK discards any unfinished SSE event or raw JSON event without a line ending and returns the read error. Complete events already received remain delivered. A normal EOF retains the existing behavior of delivering pending event data.
 
 Methods that stream output (`RunCommand`, `ExecuteCode`, `RunInSession`, `WatchMetrics`) accept an `EventHandler` callback:
 

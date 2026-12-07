@@ -13,17 +13,20 @@
 // limitations under the License.
 
 import { SandboxConnectionException, SandboxTimeoutException } from "../core/exceptions.js";
+import { isReplayableBody, requestBodies } from "./replayableRequest.js";
 import { isWakeTimeoutResponse, parseRetryAfterMs, RETRY_AFTER_CAP_MS, sleepWithAbort } from "./wakeRetry.js";
 
+export { ReplayableRequest } from "./replayableRequest.js";
+
 export interface RetryEvent {
-  /** Number of the failed attempt, starting at one. */
+  /** Number of the upcoming attempt; the first retry is attempt two. */
   attempt: number;
   retriesUsed: number;
   method: string;
   url: string;
   cause: string;
   statusCode?: number;
-  backoffMs: number;
+  backoffSeconds: number;
   requestId?: string;
   exception?: unknown;
 }
@@ -31,14 +34,14 @@ export interface RetryEvent {
 /** Transport retries. Set maxRetries to zero for fast-fail behavior. */
 export interface RetryPolicy {
   maxRetries?: number;
-  initialBackoffMs?: number;
-  maxBackoffMs?: number;
+  initialBackoffSeconds?: number;
+  maxBackoffSeconds?: number;
   backoffMultiplier?: number;
   jitter?: "none" | "full" | "decorrelated";
   retryableStatusCodesIdempotent?: readonly number[];
   retryableStatusCodesNonIdempotent?: readonly number[];
-  perAttemptTimeoutMs?: number;
-  overallDeadlineMs?: number;
+  perAttemptTimeoutSeconds?: number;
+  overallDeadlineSeconds?: number;
   onRetry?: (event: RetryEvent) => void;
 }
 
@@ -49,45 +52,25 @@ export const RetryPolicy = {
 export function resolveRetryPolicy(options: RetryPolicy = {}) {
   const policy = {
     maxRetries: options.maxRetries ?? 3,
-    initialBackoffMs: options.initialBackoffMs ?? 500,
-    maxBackoffMs: options.maxBackoffMs ?? 30_000,
+    initialBackoffSeconds: options.initialBackoffSeconds ?? 0.5,
+    maxBackoffSeconds: options.maxBackoffSeconds ?? 30,
     backoffMultiplier: options.backoffMultiplier ?? 2,
     jitter: options.jitter ?? "decorrelated",
     retryableStatusCodesIdempotent: Object.freeze([...(options.retryableStatusCodesIdempotent ?? [408, 425, 429, 500, 502, 503, 504])]),
     retryableStatusCodesNonIdempotent: Object.freeze([...(options.retryableStatusCodesNonIdempotent ?? [])]),
-    perAttemptTimeoutMs: options.perAttemptTimeoutMs,
-    overallDeadlineMs: options.overallDeadlineMs,
+    perAttemptTimeoutSeconds: options.perAttemptTimeoutSeconds,
+    overallDeadlineSeconds: options.overallDeadlineSeconds,
     onRetry: options.onRetry,
   };
-  const timerMax = 2_147_483_647;
+  const timerMaxSeconds = 2_147_483_647 / 1000;
   if (!Number.isSafeInteger(policy.maxRetries) || policy.maxRetries < 0 ||
-      !(policy.initialBackoffMs >= 0 && policy.initialBackoffMs <= policy.maxBackoffMs && policy.maxBackoffMs <= timerMax) ||
+      !(policy.initialBackoffSeconds >= 0 && policy.initialBackoffSeconds <= policy.maxBackoffSeconds && policy.maxBackoffSeconds <= timerMaxSeconds) ||
       !Number.isFinite(policy.backoffMultiplier) || policy.backoffMultiplier < 1 ||
       !["none", "full", "decorrelated"].includes(policy.jitter) ||
-      [policy.perAttemptTimeoutMs, policy.overallDeadlineMs].some((ms) => ms !== undefined && !(ms > 0 && ms <= timerMax))) {
+      [policy.perAttemptTimeoutSeconds, policy.overallDeadlineSeconds].some((seconds) => seconds !== undefined && !(seconds > 0 && seconds <= timerMaxSeconds))) {
     throw new RangeError("Invalid transport retry policy");
   }
   return Object.freeze(policy);
-}
-
-function isReplayableBody(body: BodyInit | null | undefined): boolean {
-  return body == null || typeof body === "string" || body instanceof ArrayBuffer ||
-    ArrayBuffer.isView(body) || body instanceof Blob || body instanceof FormData || body instanceof URLSearchParams;
-}
-
-const requestBodies = new WeakMap<Request, BodyInit>();
-
-// openapi-fetch converts even an in-memory serialized body to a stream on
-// Request. Capture the actual input at construction; never tee arbitrary streams.
-export class ReplayableRequest extends Request {
-  constructor(input: RequestInfo | URL, init?: RequestInit) {
-    super(input, init);
-    // Re-encoding Request-owned FormData would generate a different boundary
-    // than the one already present in the Request's Content-Type header.
-    if (init?.body != null && !(init.body instanceof FormData) && isReplayableBody(init.body)) {
-      requestBodies.set(this, init.body);
-    }
-  }
 }
 
 const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE", "OPTIONS"]);
@@ -104,12 +87,15 @@ export function createRetryFetch(baseFetch: typeof fetch, policy: ReturnType<typ
     const idempotent = IDEMPOTENT.has(method);
     const statuses = idempotent ? policy.retryableStatusCodesIdempotent : policy.retryableStatusCodesNonIdempotent;
     const caller = init?.signal ?? request?.signal ?? undefined;
-    const deadline = policy.overallDeadlineMs === undefined ? undefined : new AbortController();
-    const timer = deadline && setTimeout(() => deadline.abort(new SandboxTimeoutException({
+    const deadlineSeconds = policy.overallDeadlineSeconds;
+    const deadline = deadlineSeconds === undefined ? undefined : new AbortController();
+    const timer = deadline && deadlineSeconds !== undefined ? setTimeout(() => deadline.abort(new SandboxTimeoutException({
       message: "The HTTP retry deadline expired",
-    })), policy.overallDeadlineMs);
+    })), deadlineSeconds * 1000) : undefined;
     const signal = deadline && caller ? AbortSignal.any([caller, deadline.signal]) : deadline?.signal ?? caller;
-    let previous = policy.initialBackoffMs;
+    const initial = policy.initialBackoffSeconds * 1000;
+    const max = policy.maxBackoffSeconds * 1000;
+    let previous = initial;
     try {
       for (let used = 0; ; used++) {
         caller?.throwIfAborted();
@@ -155,8 +141,6 @@ export function createRetryFetch(baseFetch: typeof fetch, policy: ReturnType<typ
           if (response) return response;
           throw exception;
         }
-        const initial = policy.initialBackoffMs;
-        const max = policy.maxBackoffMs;
         const exponential = initial === 0 ? 0 : Math.min(max, initial * policy.backoffMultiplier ** used);
         previous = policy.jitter === "none" ? exponential : policy.jitter === "full" ? Math.random() * exponential :
           (used === 0 || initial === 0 ? initial : Math.min(max, initial + Math.random() * (previous * policy.backoffMultiplier - initial)));
@@ -165,10 +149,10 @@ export function createRetryFetch(baseFetch: typeof fetch, policy: ReturnType<typ
         const requestId = response?.headers.get("x-request-id") ?? undefined;
         void response?.body?.cancel().catch(() => undefined);
         // eslint-disable-next-line no-console
-        console.warn("[opensandbox] HTTP retry", { attempt: used + 1, method, cause, backoffMs, requestId });
+        console.warn("[opensandbox] HTTP retry", { attempt: used + 2, method, cause, backoffMs, requestId });
         try {
-          policy.onRetry?.({ attempt: used + 1, retriesUsed: used, method, url, cause,
-            statusCode: response?.status, backoffMs, requestId, exception });
+          policy.onRetry?.({ attempt: used + 2, retriesUsed: used, method, url, cause,
+            statusCode: response?.status, backoffSeconds: backoffMs / 1000, requestId, exception });
         } catch {
           // eslint-disable-next-line no-console
           console.warn("[opensandbox] HTTP retry callback failed");

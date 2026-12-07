@@ -226,6 +226,7 @@ export default withMermaid(defineConfig({
               text: "Kernel Drop Telemetry",
               link: "/guides/egress-drop-telemetry",
             },
+            { text: "Scan Detection and Quarantine", link: "/guides/scan-detection" },
             { text: "Secure Access", link: "/guides/secure-access" },
             {
               text: "Fast Sandbox System Authentication",
@@ -240,6 +241,10 @@ export default withMermaid(defineConfig({
             { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
             { text: "In-Sandbox Privilege Reduction", link: "/guides/privilege-reduction" },
             { text: "Pause & Resume", link: "/guides/pause-resume" },
+            {
+              text: "Rootfs-Only Snapshots",
+              link: "/guides/rootfs-only-snapshots",
+            },
             { text: "OCI Templates", link: "/guides/oci-templates" },
             {
               text: "Auto-Pause & Wake-on-Access",
