@@ -148,6 +148,63 @@ func TestBuildMitmdumpArgsNoUpstreamProxyKeepsOrder(t *testing.T) {
 	require.NotContains(t, args, upstreamProxyScriptPath)
 }
 
+func TestBuildMitmdumpArgsMeshCompatDoHBlockScript(t *testing.T) {
+	// Under mesh compat the nft DoH-443 drop rules cannot see the original
+	// destination of mitm upstream dials (the mesh rewrites them first), so
+	// the blocklist addon must be loaded right after the system addon.
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	args := buildMitmdumpArgs(Config{
+		ListenPort:  18081,
+		ScriptPaths: []string{"/scripts/auth.py"},
+	})
+	scripts := []string{}
+	for i, a := range args {
+		if a == "-s" {
+			scripts = append(scripts, args[i+1])
+		}
+	}
+	require.Equal(t, []string{systemScriptPath, policyVerdictScriptPath, dohBlockScriptPath, "/scripts/auth.py"}, scripts)
+}
+
+func TestBuildMitmdumpArgsNoDoHBlockScriptWithoutBothSwitches(t *testing.T) {
+	// Without mesh compat the nft rules enforce the DoH blocklist themselves;
+	// without the DoH switch there is nothing to enforce.
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), dohBlockScriptPath)
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "")
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), dohBlockScriptPath)
+}
+
+func TestBuildMitmdumpArgsMeshCompatPolicyVerdictScript(t *testing.T) {
+	// Under mesh compat the mesh rewrites mitm upstream dials before the nft
+	// filter chain runs, and the unconditional mesh accept precedes the policy
+	// deny/default-deny rules — the policy verdict addon re-enforces the
+	// egress policy at the dial, so it must load right after the system addon
+	// whenever mesh compat is on (no other switch required).
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	args := buildMitmdumpArgs(Config{
+		ListenPort:  18081,
+		ScriptPaths: []string{"/scripts/auth.py"},
+	})
+	scripts := []string{}
+	for i, a := range args {
+		if a == "-s" {
+			scripts = append(scripts, args[i+1])
+		}
+	}
+	require.Equal(t, []string{systemScriptPath, policyVerdictScriptPath, "/scripts/auth.py"}, scripts)
+}
+
+func TestBuildMitmdumpArgsNoPolicyVerdictScriptWithoutMeshCompat(t *testing.T) {
+	// Without mesh compat the nft egress chain sees the original destination
+	// of every mitm upstream dial and enforces the policy itself.
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), policyVerdictScriptPath)
+	t.Setenv("OPENSANDBOX_EGRESS_BLOCK_DOH_443", "true")
+	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18081}), policyVerdictScriptPath)
+}
+
 func TestLaunchRejectsInvalidUpstreamProxy(t *testing.T) {
 	t.Setenv("OPENSANDBOX_EGRESS_UPSTREAM_PROXY", "not-a-url")
 	_, err := Launch(Config{ListenPort: 18081})
@@ -347,6 +404,62 @@ func TestForwardMitmdumpOutputRoutesInfoAndWarnLevels(t *testing.T) {
 		} else {
 			require.Equal(t, "[mitmproxy] credential proxy: subject request reason=binding_processed", entry.Msg)
 		}
+	}
+}
+
+func TestAddonLogMessageRecognizesAddonLines(t *testing.T) {
+	msg, ok := addonLogMessage("[12:34:56.789] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)")
+	require.True(t, ok)
+	require.Equal(t, "mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (domain rule for blocked.example.com)", msg)
+
+	msg, ok = addonLogMessage("mesh-compat policy verdict: verdict request to the policy API failed; refusing dials (fail closed): connection refused")
+	require.True(t, ok)
+	require.Contains(t, msg, "fail closed")
+
+	// The DoH-443 blocking addon (mitmscripts/doh_block.py) refused-dial lines
+	// are recognized too.
+	msg, ok = addonLogMessage("[12:34:56.789] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443")
+	require.True(t, ok)
+	require.Equal(t, "mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443", msg)
+
+	_, ok = addonLogMessage("[12:34:56.789] 10.0.0.2:50322: GET https://example.com/")
+	require.False(t, ok)
+	_, ok = addonLogMessage("172.17.0.1:50210: GET https://example.com/mesh-compat policy verdict: x")
+	require.False(t, ok)
+	// The addon's startup info line carries a different prefix and stays
+	// filtered: only enforcement output is relayed.
+	_, ok = addonLogMessage("[12:34:56.789] mesh-compat DoH-443 strict blocking enabled: every mitm upstream dial to tcp/443 is refused (no blocklist provided)")
+	require.False(t, ok)
+}
+
+func TestForwardMitmdumpOutputForwardsAddonLinesAtWarn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress.log")
+	previous := log.Logger
+	log.Logger = slogger.MustNew(slogger.Config{Level: "warn", OutputPaths: []string{path}})
+	t.Cleanup(func() { log.Logger = previous })
+
+	forwardMitmdumpOutput(io.NopCloser(strings.NewReader(
+		"[12:34:56.001] 10.0.0.2:12345: GET https://example.com/\n" +
+			"[12:34:56.002] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))\n" +
+			"[12:34:56.003] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443\n",
+	)))
+	require.NoError(t, log.Logger.Sync())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.Len(t, lines, 2, "flow logs stay filtered; the addon denials must be the only forwarded lines")
+	wantMsgs := []string{
+		"[mitmproxy] mesh-compat policy verdict: refused upstream dial to 203.0.113.9:443 (defaultAction (no matching rule))",
+		"[mitmproxy] mesh-compat DoH-443 block: refused upstream dial to 203.0.113.9:443",
+	}
+	for i, line := range lines {
+		var entry struct {
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		require.Equal(t, "warn", entry.Level)
+		require.Equal(t, wantMsgs[i], entry.Msg)
 	}
 }
 

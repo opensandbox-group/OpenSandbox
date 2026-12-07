@@ -1327,12 +1327,11 @@ class EgressConfig(BaseModel):
         description=(
             "Mesh sidecar outbound capture port (the target of Istio's outbound "
             "REDIRECT) that the mesh rewrites all captured outbound TCP to when "
-            "mesh_compat is enabled — destination authority for TCP the egress "
+            "mesh_compat is enabled; the egress nft filter accepts the rewritten "
+            "tuple for every UID — destination authority for TCP the egress "
             "sidecar does not itself intercept deliberately rests with the mesh "
             "(REGISTRY_ONLY/ServiceEntries), while the egress DNS layer still "
-            "gates name resolution; the dns+nft filter accept of the rewritten "
-            "tuple (default-deny delegation parity) arrives with the follow-up "
-            "delegation change of issue #3348. Injected as "
+            "gates name resolution. Injected as "
             "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT when mesh_compat is enabled. "
             "Default 15001 (Istio's conventional outbound port)."
         ),

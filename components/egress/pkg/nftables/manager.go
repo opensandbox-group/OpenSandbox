@@ -88,6 +88,30 @@ type Options struct {
 	// ForwardRedirectPort, when > 0, is the forward-mode forwarder listener
 	// port (OSEP-0030); exempted like MitmRedirectPort for the same reason.
 	ForwardRedirectPort int
+	// MeshOutboundPort, when > 0, is the mesh sidecar's outbound capture port
+	// (Istio's OUTPUT REDIRECT target, conventionally 15001) under mesh-compat
+	// mode: the mesh's -100 nat rules rewrite ALL captured outbound TCP —
+	// workload dials included, not just mitmproxy's re-originated upstream
+	// legs — to 127.0.0.1:<port>, so this chain must accept that rewritten
+	// tuple for every UID or non-intercepted workload TCP (and, with
+	// transparent MITM off, all workload TCP) is dropped. This is a deliberate
+	// semantic of mesh-compat mode: for TCP the egress sidecar does not itself
+	// intercept, destination authority rests with the mesh (REGISTRY_ONLY
+	// outbound policy and ServiceEntries); the egress DNS layer still gates
+	// name resolution, and flows on MITM-intercepted ports are redirected to
+	// the mitm listener before the mesh captures them, so they keep their
+	// verdict path. 0 emits nothing.
+	MeshOutboundPort int
+	// MeshProxyUID, honored whenever MeshOutboundPort is set (0 is a valid UID), is the mesh sidecar
+	// proxy's UID (Istio's conventional 1337). Istio excludes this UID from its
+	// own outbound capture, so the mesh proxy's sockets — pilot-agent/Envoy xDS
+	// and CA dials AND Envoy's re-originated upstream legs — keep their real
+	// destinations and never match the 127.0.0.1:MeshOutboundPort accept; under
+	// default-deny they would all be dropped. The chain therefore accepts every
+	// socket owned by this UID: the mesh is the destination authority for those
+	// flows (see MeshOutboundPort), and the UID itself is protected by the
+	// server-side rejection of workloads running as the exempted UIDs.
+	MeshProxyUID uint32
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -648,6 +672,28 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 	if opts.ForwardRedirectPort > 0 {
 		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.ForwardRedirectPort)
+	}
+	// Mesh compat: the mesh's outbound REDIRECT rewrites ALL captured outbound
+	// TCP — workload dials included, not just mitmproxy's upstream legs — to
+	// 127.0.0.1:MeshOutboundPort, so the accept covers every UID. Deliberate:
+	// with mesh compat, destination authority for TCP this sidecar does not
+	// itself intercept rests with the mesh (REGISTRY_ONLY/ServiceEntries); the
+	// DNS layer still gates name resolution, and MITM-port flows are redirected
+	// to the mitm listener before the mesh captures them, keeping their verdict
+	// path (see the Options field comment). v6 rewrites land on ::1 and are
+	// covered by the ::1 rule above.
+	if opts.MeshOutboundPort > 0 {
+		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.MeshOutboundPort)
+		// The mesh proxy's own sockets are excluded from the mesh's capture
+		// (Istio skips its own UID), so they keep their real destinations and
+		// the accept above never matches them: pilot-agent/Envoy xDS and CA
+		// dials and Envoy's re-originated upstream legs would hit the default
+		// drop. Accept everything the mesh proxy UID owns — completing the
+		// delegation semantic: the mesh holds destination authority, and the
+		// UID's identity is protected by the server-side runAsUser rejection.
+		// Rendered unconditionally within the mesh-compat block: UID 0 is a
+		// valid mesh proxy owner and must not be skipped by a truthiness check.
+		fmt.Fprintf(&b, "add rule inet %s %s meta skuid %d accept\n", tableName, chainName, opts.MeshProxyUID)
 	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))
