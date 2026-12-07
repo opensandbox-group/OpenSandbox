@@ -58,6 +58,7 @@ type UpperManager struct {
 	usageUpdatedAt    time.Time
 	usageValid        bool
 	usageStale        bool
+	usageStaleSeq     uint64
 	usageRefreshing   bool
 	usageRefreshDone  chan struct{}
 	usageScanSeq      uint64
@@ -354,7 +355,7 @@ func (m *UpperManager) Remove(sessionID string) error {
 	if err == nil {
 		m.retireEntryLocked(sessionID)
 	} else {
-		m.usageStale = true
+		m.markUsageStaleLocked()
 	}
 	m.mu.Unlock()
 	if done != nil {
@@ -412,7 +413,7 @@ func (m *UpperManager) CollectWithErrors() ([]string, error) {
 		if err == nil {
 			m.retireEntryLocked(c.id)
 		} else {
-			m.usageStale = true
+			m.markUsageStaleLocked()
 		}
 		m.mu.Unlock()
 		if done != nil {
@@ -515,6 +516,11 @@ func (m *UpperManager) triggerUsageRefreshLocked() {
 	}()
 }
 
+func (m *UpperManager) markUsageStaleLocked() {
+	m.usageStale = true
+	m.usageStaleSeq = m.usageScanSeq
+}
+
 func (m *UpperManager) resetEmptyUsageLocked(now time.Time) {
 	m.usageBytes = 0
 	m.usageErr = nil
@@ -523,6 +529,7 @@ func (m *UpperManager) resetEmptyUsageLocked(now time.Time) {
 	m.usageUpdatedAt = now
 	m.usageValid = true
 	m.usageStale = false
+	m.usageStaleSeq = 0
 	m.usageCommittedSeq = m.usageScanSeq
 }
 
@@ -657,7 +664,7 @@ func (m *UpperManager) commitUsageScan(
 		m.usageErrEntry = scanErrEntry
 		m.usageUpdatedAt = scanStart
 		m.usageValid = true
-		m.usageStale = keepStale
+		m.usageStale = keepStale || (m.usageStale && m.usageStaleSeq >= seq)
 	}
 	if scanErr != nil {
 		return 0, scanErr
@@ -749,7 +756,7 @@ func (m *UpperManager) retireEntryLocked(id string) {
 		m.usageErr = nil
 		m.usageErrEntry = ""
 	}
-	m.usageStale = true
+	m.markUsageStaleLocked()
 }
 
 func (m *UpperManager) cleanupEntryLocked(id string, e *UpperEntry) error {

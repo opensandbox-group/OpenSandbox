@@ -1263,6 +1263,162 @@ func TestUpperManager_InFlightCleanupRetainsQuotaUntilSuccess(t *testing.T) {
 	}
 }
 
+func TestUpperManager_InFlightScanPreservesNewAllocationAndMidScanCleanupFailure(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id1, upper1, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper2, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper1, "heavy.bin"), make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper2, "light.bin"), make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold id1 in cleaning state so the next snapshot skips scanning id1 and
+	// relies on its cached bytes.
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	removeErr := errors.New("transient remove error")
+	mgr.removeAll = func(string) error {
+		close(removeEntered)
+		<-releaseRemove
+		return removeErr
+	}
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- mgr.Remove(id1)
+	}()
+	<-removeEntered
+
+	// Start a background scan and pause it while scanning id2.
+	scanEntered := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var scanOnce sync.Once
+	mgr.dirSizeFn = func(path string) (int64, error) {
+		scanOnce.Do(func() {
+			close(scanEntered)
+			<-releaseScan
+		})
+		return dirSize(path)
+	}
+	mgr.RefreshUsageAsync()
+	<-scanEntered
+
+	// While the scan is in flight:
+	// 1. Allocate id3 after the snapshot (!wasScanned && !hasPrev branch).
+	id3, _, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatalf("Allocate() during in-flight scan = %v", err)
+	}
+	if id3 == "" {
+		t.Fatal("expected non-empty id3")
+	}
+	// 2. Fail id1's cleanup so cleaning flips back to false mid-scan
+	//    (!wasScanned && hasPrev branch + markUsageStaleLocked at current seq).
+	close(releaseRemove)
+	if err := <-removeDone; !errors.Is(err, removeErr) {
+		t.Fatalf("Remove(id1) = %v, want %v", err, removeErr)
+	}
+
+	// Let the earlier scan commit and verify it preserves id1's cached bytes
+	// and does not clear the stale flag set by the mid-scan cleanup failure.
+	close(releaseScan)
+	waitUsageRefresh(mgr)
+
+	mgr.mu.Lock()
+	gotBytes := mgr.usageBytes
+	gotStale := mgr.usageStale
+	_, hasID1 := mgr.usageByEntry[id1]
+	_, hasID3 := mgr.usageByEntry[id3]
+	mgr.mu.Unlock()
+
+	if gotBytes < 210 {
+		t.Fatalf("cached usageBytes = %d, want >= 210 (must retain failed cleanup bytes)", gotBytes)
+	}
+	if !gotStale {
+		t.Fatal("usageStale was cleared by an earlier-started scan after mid-scan cleanup failure")
+	}
+	if !hasID1 {
+		t.Fatal("failed cleanup entry lost its usageByEntry record")
+	}
+	if !hasID3 {
+		t.Fatal("newly allocated entry missing from usageByEntry after commit")
+	}
+}
+
+func TestUpperManager_InFlightCleanupWithoutPriorCacheScansRemainingBytes(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id1, upper1, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper1, "big.bin"), make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Do not call Usage() first: id1 has no cached entry in usageByEntry yet.
+
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	mgr.removeAll = func(path string) error {
+		close(removeEntered)
+		<-releaseRemove
+		return os.RemoveAll(path)
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- mgr.Remove(id1)
+	}()
+	<-removeEntered
+
+	// Scanning while cleaning with no prior cache must still count the
+	// unremoved bytes and keep the snapshot stale until cleanup succeeds.
+	usage, err := mgr.Usage()
+	if err != nil {
+		t.Fatalf("Usage() during uncached cleanup = %v", err)
+	}
+	if usage < 200 {
+		t.Fatalf("Usage() during uncached cleanup = %d, want >= 200", usage)
+	}
+	mgr.mu.Lock()
+	stale := mgr.usageStale
+	mgr.mu.Unlock()
+	if !stale {
+		t.Fatal("usageStale should remain true while cleanup is still in flight")
+	}
+	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("Allocate() during uncached cleanup = %v, want ErrUpperLimitExceeded", err)
+	}
+	waitUsageRefresh(mgr)
+
+	close(releaseRemove)
+	if err := <-removeDone; err != nil {
+		t.Fatalf("Remove(id1) = %v, want nil", err)
+	}
+	if _, _, _, err := mgr.Allocate(); err != nil {
+		t.Fatalf("Allocate() after cleanup succeeded = %v, want nil", err)
+	}
+}
+
 func TestDirSize_SymlinksDeepNestingAndFileRoot(t *testing.T) {
 	root := t.TempDir()
 
