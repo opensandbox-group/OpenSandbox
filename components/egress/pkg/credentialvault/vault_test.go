@@ -374,7 +374,7 @@ func TestCredentialVaultKeepsCompatibilityDefaultsWhenScopedMatchEnforcementIsOf
 
 	state, err := store.Create(req, pol)
 	require.NoError(t, err)
-	require.Equal(t, []string{"GET", "POST", "PUT", "PATCH", "DELETE"}, state.Bindings[0].Match.Methods)
+	require.Equal(t, []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}, state.Bindings[0].Match.Methods)
 	require.Equal(t, []string{"/*"}, state.Bindings[0].Match.Paths)
 }
 

@@ -472,7 +472,7 @@ class CredentialMatch(BaseModel):
     hosts: list[str] = Field(..., min_length=1, description="Host patterns (FQDN or wildcard domain).")
     methods: Optional[list[str]] = Field(
         default=None,
-        description="HTTP methods the binding matches; defaults to GET, POST, PUT, PATCH, DELETE.",
+        description="HTTP methods the binding matches; defaults to GET, HEAD, POST, PUT, PATCH, DELETE.",
     )
     paths: Optional[list[str]] = Field(
         default=None, description="Path patterns the binding matches; defaults to ['/*']."

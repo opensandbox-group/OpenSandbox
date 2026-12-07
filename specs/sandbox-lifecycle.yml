@@ -3003,7 +3003,7 @@ components:
           type: array
           items:
             type: string
-          default: [GET, POST, PUT, PATCH, DELETE]
+          default: [GET, HEAD, POST, PUT, PATCH, DELETE]
         paths:
           type: array
           items:

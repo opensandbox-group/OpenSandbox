@@ -2006,6 +2006,28 @@ class SystemAddonSubstitutionTest(unittest.TestCase):
         self.assertEqual(403, flow.response.status_code)
 
 
+class SystemAddonDefaultMatchTest(unittest.TestCase):
+    def test_head_request_matches_binding_with_default_methods(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            1,
+            [
+                {
+                    "name": "gitlab-api",
+                    "match": {"hosts": ["code.example.com"]},
+                    "headers": [{"name": "Private-Token", "value": "secret-token"}],
+                }
+            ],
+            ["secret-token"],
+        )
+        flow = _Flow()
+        flow.request.method = "HEAD"
+
+        system.requestheaders(flow)
+
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+
+
 class SystemAddonPathTraversalTest(unittest.TestCase):
     """Regression tests for CVE-like path traversal credential injection bypass."""
 

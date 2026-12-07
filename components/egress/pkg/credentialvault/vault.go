@@ -664,7 +664,7 @@ func normalizeMatch(m *Match) error {
 		m.Schemes = []string{"https"}
 	}
 	if len(m.Methods) == 0 {
-		m.Methods = []string{"GET", "POST", "PUT", "PATCH", "DELETE"}
+		m.Methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}
 	}
 	if len(m.Paths) == 0 {
 		m.Paths = []string{"/*"}

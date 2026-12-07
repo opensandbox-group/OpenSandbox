@@ -1462,7 +1462,7 @@ def _path_decoding_changes_binding(
         canonical_port = 443 if scheme == "https" else 80
         if port != canonical_port:
             return False
-        methods = [m.upper() for m in (match.get("methods") or ["GET", "POST", "PUT", "PATCH", "DELETE"])]
+        methods = [m.upper() for m in (match.get("methods") or ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])]
         if method not in methods:
             return False
         for pattern in match.get("hosts") or []:
@@ -1514,7 +1514,7 @@ def _binding_matches(flow: http.HTTPFlow, binding: dict[str, Any]) -> tuple[bool
     canonical_port = 443 if scheme == "https" else 80
     if port != canonical_port:
         return False, 0
-    if method not in [m.upper() for m in (match.get("methods") or ["GET", "POST", "PUT", "PATCH", "DELETE"])]:
+    if method not in [m.upper() for m in (match.get("methods") or ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])]:
         return False, 0
     if not any(_path_matches(path, p) for p in (match.get("paths") or ["/*"])):
         return False, 0
