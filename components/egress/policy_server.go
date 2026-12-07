@@ -147,7 +147,28 @@ func startPolicyServer(
 		}
 	}
 
+	// The mesh-compat MITM addon asks the engine for a per-dial verdict; bind
+	// its domain allows to the nft manager's DNS-lease bookkeeping when the
+	// enforcement mode has one (dns+nft). Without an nft manager (mode="dns")
+	// fall back to the egress DNS proxy's own answered-address records — the
+	// addresses it really handed out, never a fresh spoofable lookup — so
+	// domain-rule allows still work under mesh compat instead of always
+	// denying. With neither source the endpoint fails such verdicts closed
+	// rather than trusting a spoofable SNI/Host.
+	if leases, ok := nft.(interface {
+		DomainLeaseActive(domain string, addr netip.Addr) bool
+	}); ok {
+		handler.domainLeaseActive = leases.DomainLeaseActive
+	} else if answers, ok := proxy.(interface {
+		EnableRecentAnswers()
+		RecentAnswerActive(domain string, addr netip.Addr) bool
+	}); ok {
+		answers.EnableRecentAnswers()
+		handler.domainLeaseActive = answers.RecentAnswerActive
+	}
+
 	mux.HandleFunc("/policy", handler.handlePolicy)
+	mux.HandleFunc("/policy/verdict", handler.handlePolicyVerdict)
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
@@ -232,6 +253,12 @@ type policyServer struct {
 	alwaysLoader     alwaysRulesLoader
 	stopAlwaysReload chan struct{}
 
+	// domainLeaseActive reports whether an address currently holds a
+	// DNS-learned lease for a domain (nftables.Manager.DomainLeaseActive under
+	// dns+nft). GET /policy/verdict binds domain-rule allows through it; nil
+	// (dns-only enforcement) makes such verdicts fail closed.
+	domainLeaseActive func(domain string, addr netip.Addr) bool
+
 	lastAlwaysFP              uint64
 	lastAlwaysFPSet           bool
 	credentialVault           *credentialvault.Store
@@ -285,11 +312,21 @@ func dropEstablishedRequested(r *http.Request) bool {
 
 // dropEstablishedUnsupportedReason returns a non-empty message when the
 // current process cannot honor dropEstablished (chained upstream proxy + MITM
-// tunnels hide the policy destination from nft OUTPUT matching).
+// tunnels hide the policy destination from nft OUTPUT matching, and the mesh
+// compat accepts pass rewritten flows before the teardown drops).
 func (s *policyServer) dropEstablishedUnsupportedReason() string {
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" &&
 		constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return "dropEstablished is not supported when OPENSANDBOX_EGRESS_UPSTREAM_PROXY is set with transparent MITM"
+	}
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		// The mesh's outbound REDIRECT rewrites every captured flow to
+		// 127.0.0.1:<mesh outbound port> and the filter chain's unconditional
+		// mesh accepts sit ahead of the established-drop rules, so a teardown
+		// rule keyed on the original destination never matches a mesh-rewritten
+		// leg. Answering 200 with droppedEstablished would claim a teardown
+		// that cannot happen; refuse instead.
+		return "dropEstablished is not supported with OPENSANDBOX_EGRESS_MESH_COMPAT: the mesh outbound redirect rewrites established flows before the teardown drops can match their destinations"
 	}
 	return ""
 }
@@ -301,7 +338,7 @@ func (s *policyServer) handlePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		s.handleGet(w)
+		s.handleGet(w, r)
 	case http.MethodPost, http.MethodPut:
 		s.handlePost(w, r)
 	case http.MethodPatch:
@@ -718,7 +755,7 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	return credentialvault.ResolveAccess{SandboxID: sandboxID, Store: s.credentialVault, ExpectedRevision: expected}, nil
 }
 
-func (s *policyServer) handleGet(w http.ResponseWriter) {
+func (s *policyServer) handleGet(w http.ResponseWriter, _ *http.Request) {
 	current := s.proxy.CurrentPolicy()
 	mode := modeFromPolicy(current)
 	writeJSON(w, http.StatusOK, policyStatusResponse{

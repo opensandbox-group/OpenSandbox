@@ -89,6 +89,27 @@ type Proxy struct {
 	// refusedFinal returns an upstream REFUSED to the client instead of
 	// failing over to the next resolver. Set before Start.
 	refusedFinal bool
+
+	// recentAnswers, when enabled, records the A/AAAA addresses of
+	// policy-evaluated answers so domain-rule allows can be bound to them in
+	// enforcement modes without an nft manager (mode="dns"). Atomic because
+	// EnableRecentAnswers may run after Start, concurrently with serveDNS.
+	recentAnswers atomic.Pointer[recentAnswers]
+}
+
+// EnableRecentAnswers turns on the proxy's own answered-address bookkeeping
+// (idempotent). The policy server binds GET /policy/verdict domain allows to
+// it under mode="dns", where no nftables DNS-lease state exists.
+func (p *Proxy) EnableRecentAnswers() {
+	p.recentAnswers.CompareAndSwap(nil, newRecentAnswers())
+}
+
+// RecentAnswerActive reports whether addr holds an unexpired answer this proxy
+// really handed out for domain. False when bookkeeping is disabled or the
+// record is absent/expired — callers treat that as fail closed. Signature
+// matches nftables.Manager.DomainLeaseActive.
+func (p *Proxy) RecentAnswerActive(domain string, addr netip.Addr) bool {
+	return p.recentAnswers.Load().active(domain, addr)
 }
 
 // New constructs the DNS proxy: discovers upstreams, default listen 127.0.0.1:15353 if listenAddr is "".
@@ -351,6 +372,13 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		logOutboundDNS(logHost, fail, policyEvaluated, telemetry.DNSReplyStagePolicyError, fmt.Sprintf("policy installation failed: %v", err))
 		p.writeReply(w, r, fail, telemetry.DNSReplyStagePolicyError)
 		return
+	}
+	// Record the addresses this answer really hands out (policy-evaluated
+	// queries only: infra answers never feed sandbox allows). The verdict
+	// endpoint consults these records under mode="dns" instead of the nft
+	// manager's lease state.
+	if c := p.recentAnswers.Load(); c != nil && policyEvaluated {
+		c.record(host, extractResolvedIPs(resp))
 	}
 	if !p.shouldSkipOutboundLog(host) {
 		logOutboundDNS(logHost, resp, policyEvaluated, telemetry.DNSReplyStageAnswer, "")

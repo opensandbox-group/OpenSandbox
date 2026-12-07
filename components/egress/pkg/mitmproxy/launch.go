@@ -84,6 +84,26 @@ const listenHostLoopbackV6 = "::1"
 // (COPY components/egress/mitmscripts /var/egress/mitmscripts). Always loaded.
 const systemScriptPath = "/var/egress/mitmscripts/system.py"
 
+// dohBlockScriptPath: bundled mesh-compat DoH-443 addon (same COPY). Loaded
+// only when mesh compat and DoH-443 blocking are both enabled: the mesh's
+// outbound REDIRECT rewrites mitmproxy's upstream dials before the egress nft
+// DoH drop rules can match the original destination, so the shared blocklist
+// (OPENSANDBOX_EGRESS_DOH_BLOCKLIST, inherited via the child env) is enforced
+// in-process at the mitm upstream dial instead.
+const dohBlockScriptPath = "/var/egress/mitmscripts/doh_block.py"
+
+// policyVerdictScriptPath: bundled mesh-compat egress policy verdict addon
+// (same COPY). Loaded whenever mesh compat is enabled: the mesh's outbound
+// REDIRECT rewrites mitmproxy's upstream dials to 127.0.0.1:<mesh outbound
+// port> before the egress nft filter chain runs, and the filter's
+// unconditional mesh accept passes that rewritten tuple ahead of the policy
+// deny/default-deny rules — so a workload dial to a policy-denied destination
+// on an intercepted port would otherwise complete through the MITM leg. The
+// mitm upstream dial still knows the original destination, so the addon
+// enforces the sandbox egress policy there by asking the Go policy engine for
+// a per-dial verdict (GET /policy/verdict, fail closed when unavailable).
+const policyVerdictScriptPath = "/var/egress/mitmscripts/policy_verdict.py"
+
 // Config carries only per-launch dynamic values, applied via `--set`. Static
 // options (mode, listen_host, connection_strategy, stream_large_bodies,
 // ignore_hosts, ssl_verify_upstream_trusted_confdir) are auto-loaded by
@@ -387,6 +407,12 @@ func buildMitmdumpArgs(cfg Config) []string {
 	}
 
 	args = append(args, "-s", systemScriptPath)
+	if constants.IsTruthy(os.Getenv(constants.EnvEgressMeshCompat)) {
+		args = append(args, "-s", policyVerdictScriptPath)
+		if constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
+			args = append(args, "-s", dohBlockScriptPath)
+		}
+	}
 	if strings.TrimSpace(os.Getenv(constants.EnvUpstreamProxy)) != "" {
 		args = append(args, "-s", upstreamProxyScriptPath)
 	}
@@ -487,6 +513,14 @@ func forwardMitmdumpOutput(r io.ReadCloser) {
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), " \t\r")
+		if msg, ok := addonLogMessage(line); ok {
+			// Recognized mesh-compat addon lines (policy verdict denials and
+			// refresh failures, DoH-443 refused dials, fail-closed states) are
+			// operator-relevant: forward at warn so they reach the egress sink
+			// instead of being discarded.
+			log.Warnf("[mitmproxy] %s", msg)
+			continue
+		}
 		msg, ok := credentialProxyMessage(line)
 		if !ok {
 			continue
@@ -557,16 +591,52 @@ func tlsAdmissionEvent(msg string) (decision, reason string, ok bool) {
 	return values[0], values[1], true
 }
 
-// credentialProxyMessage returns the message of a credential proxy log line,
-// stripping the leading [HH:MM:SS.mmm] timestamp that mitmproxy 11.x terminal
-// logger prepends to ctx.log.* records. It reports false for any other line,
-// so mitmproxy's own high-volume flow logs stay filtered out.
-func credentialProxyMessage(line string) (string, bool) {
+// policyVerdictLogPrefix marks every log line the mesh-compat policy verdict
+// addon (mitmscripts/policy_verdict.py) emits, so the output relay can tell
+// them apart from mitmproxy's high-volume flow logs.
+const policyVerdictLogPrefix = "mesh-compat policy verdict:"
+
+// dohBlockLogPrefix marks the refused-dial lines the mesh-compat DoH-443
+// blocking addon (mitmscripts/doh_block.py) emits.
+const dohBlockLogPrefix = "mesh-compat DoH-443 block:"
+
+// addonLogPrefixes lists the recognized egress addon log prefixes the output
+// relay forwards at warn. Every entry is operator-relevant enforcement output
+// (denied dials, fail-closed states); anything unlisted stays filtered with
+// mitmproxy's own flow logs.
+var addonLogPrefixes = []string{
+	policyVerdictLogPrefix,
+	dohBlockLogPrefix,
+}
+
+// stripMitmLogTimestamp removes the leading [HH:MM:SS.mmm] timestamp that
+// mitmproxy 11.x terminal logger prepends to ctx.log.* records.
+func stripMitmLogTimestamp(line string) string {
 	if strings.HasPrefix(line, "[") {
 		if end := strings.Index(line, "] "); end != -1 {
 			line = line[end+2:]
 		}
 	}
+	return line
+}
+
+// addonLogMessage returns the message of a recognized egress addon log line
+// (addonLogPrefixes); it reports false for any other line.
+func addonLogMessage(line string) (string, bool) {
+	line = stripMitmLogTimestamp(line)
+	for _, prefix := range addonLogPrefixes {
+		if strings.HasPrefix(line, prefix) {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+// credentialProxyMessage returns the message of a credential proxy log line,
+// stripping the leading mitmproxy timestamp. It reports false for any other
+// line, so mitmproxy's own high-volume flow logs stay filtered out.
+func credentialProxyMessage(line string) (string, bool) {
+	line = stripMitmLogTimestamp(line)
 	if executable, message, found := strings.Cut(line, ": "); found &&
 		filepath.Base(executable) == "mitmdump" && message == revisionRuntimeErrorMessage {
 		return message, true

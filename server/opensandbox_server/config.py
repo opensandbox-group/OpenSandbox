@@ -88,6 +88,14 @@ EGRESS_MODE_DNS = "dns"
 EGRESS_MODE_DNS_NFT = "dns+nft"
 EGRESS_MODE_FORWARD = "forward"
 
+# UID mitmdump runs as inside the egress image (components/egress/Dockerfile:
+# useradd -r -u 10042 mitmproxy). Under mesh_compat the 80/443 redirect exempts
+# both this UID and mesh_proxy_uid, so the two must never collide: a
+# mesh_proxy_uid of 10042 would make "mitm socket" and "mesh proxy socket"
+# indistinguishable to every interception exemption. Re-exported by
+# services/constants.py for the workload runAsUser validation.
+EGRESS_MITMPROXY_UID = 10042
+
 # ASCII characters Go's net/url leaves unescaped in the host slot
 # (shouldEscape(c, encodeHost)); the egress component parses
 # OPENSANDBOX_EGRESS_UPSTREAM_PROXY with url.Parse, so the server validator
@@ -1212,6 +1220,20 @@ class EgressConfig(BaseModel):
     def validate_scan_mode(self) -> EgressConfig:
         if self.scan_detection.mode != "off" and self.mode not in (EGRESS_MODE_DNS_NFT, EGRESS_MODE_FORWARD):
             raise ValueError("scan detection requires egress.mode dns+nft or forward")
+        if self.scan_detection.mode != "off" and self.mesh_compat:
+            # Under mesh_compat, TCP the egress sidecar does not itself
+            # intercept is accepted toward the mesh outbound port instead of
+            # traversing the nft drop rules whose NFLOG sampling feeds scan
+            # detection, so the detector would be blind to mesh-delegated
+            # flows. Envoy-side telemetry integration is future work; fail
+            # config load instead of shipping a detector that cannot fire.
+            raise ValueError(
+                'egress.scan_detection mode = "detect"/"quarantine" is not '
+                "supported with egress.mesh_compat: mesh-delegated flows "
+                "bypass the nft drop sampling the detector consumes, so scans "
+                "would go undetected (Envoy-side telemetry integration is "
+                "future work); disable one of the two"
+            )
         return self
 
     image: Optional[str] = Field(
@@ -1276,6 +1298,44 @@ class EgressConfig(BaseModel):
             "If both are unset, the resources block is omitted (namespace LimitRange defaults may apply)."
         ),
     )
+    mesh_compat: bool = Field(
+        default=False,
+        description=(
+            "Let the egress sidecar coexist with a service-mesh sidecar (Istio/Envoy) "
+            "in the same pod (issue #3348). Injected as OPENSANDBOX_EGRESS_MESH_COMPAT: "
+            "the sidecar installs its traffic redirects in an early-priority nft chain "
+            "that evaluates before istio-init's iptables-legacy nat rules and exempts "
+            "the mesh proxy UID from interception. Server-side only. Rejected "
+            'together with mode = "forward", with egress.upstream_proxy, or '
+            "with egress.scan_detection enabled."
+        ),
+    )
+    mesh_proxy_uid: int = Field(
+        default=1337,
+        ge=0,
+        le=2**32 - 1,
+        description=(
+            "UID the mesh proxy (Envoy) runs as, exempted from egress interception "
+            "when mesh_compat is enabled. Injected as OPENSANDBOX_EGRESS_MESH_PROXY_UID. "
+            "Default 1337 (Istio's conventional sidecar proxy UID)."
+        ),
+    )
+    mesh_outbound_port: int = Field(
+        default=15001,
+        ge=1,
+        le=65535,
+        description=(
+            "Mesh sidecar outbound capture port (the target of Istio's outbound "
+            "REDIRECT) that the mesh rewrites all captured outbound TCP to when "
+            "mesh_compat is enabled; the egress nft filter accepts the rewritten "
+            "tuple for every UID — destination authority for TCP the egress "
+            "sidecar does not itself intercept deliberately rests with the mesh "
+            "(REGISTRY_ONLY/ServiceEntries), while the egress DNS layer still "
+            "gates name resolution. Injected as "
+            "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT when mesh_compat is enabled. "
+            "Default 15001 (Istio's conventional outbound port)."
+        ),
+    )
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = Field(
         default=None,
         description=(
@@ -1288,6 +1348,25 @@ class EgressConfig(BaseModel):
             "gateway every sandbox TCP connection is tunneled to (authorization required)."
         ),
     )
+
+    @field_validator("mesh_proxy_uid")
+    @classmethod
+    def validate_mesh_proxy_uid_not_mitmproxy(cls, uid: int) -> int:
+        # The mesh-compat interception exemptions (the -101 redirect's skuid
+        # conditions, the nft mesh-proxy accept, and the server-side runAsUser
+        # rejection) all rely on the mesh proxy UID and the egress image's
+        # fixed mitmproxy UID being distinct identities; a collision would make
+        # "mitm socket" and "mesh proxy socket" ambiguous everywhere they are
+        # told apart.
+        if uid == EGRESS_MITMPROXY_UID:
+            raise ValueError(
+                f"egress.mesh_proxy_uid must not be {EGRESS_MITMPROXY_UID}: that UID "
+                "is reserved for the egress image's mitmproxy user, and the "
+                "mesh-compat interception exemptions cannot tell the mesh proxy's "
+                "sockets apart from mitmproxy's own; use the mesh sidecar's real "
+                "proxy UID (Istio's convention is 1337)"
+            )
+        return uid
 
     @field_validator("otlp_endpoint")
     @classmethod
@@ -1361,6 +1440,15 @@ class EgressConfig(BaseModel):
         if self.mode == EGRESS_MODE_FORWARD:
             # Forward mode tunnels everything to the gateway and every tunnel
             # must be authenticated (OSEP-0030 R11).
+            if self.mesh_compat:
+                # The forward sidecar dispatches before the mesh-compat env is
+                # read, so the flag would be silently ignored; fail config load
+                # instead of injecting a no-op env.
+                raise ValueError(
+                    'egress.mesh_compat is not supported with egress.mode = "forward": '
+                    "forward mode installs no redirect layer to relocate, so the flag "
+                    'would be silently ignored; use mode = "dns" or "dns+nft"'
+                )
             if not self.image:
                 raise ValueError('egress.mode = "forward" requires egress.image')
             if self.upstream_proxy is None or self.upstream_proxy.authorization is None:
@@ -1376,6 +1464,18 @@ class EgressConfig(BaseModel):
         # crash-looping every sidecar.
         if self.upstream_proxy is not None and self.mode != EGRESS_MODE_DNS_NFT:
             raise ValueError('egress.upstream_proxy requires egress.mode = "dns+nft"')
+        if self.upstream_proxy is not None and self.mesh_compat:
+            # Under mesh_compat the mesh captures mitmproxy's CONNECT dial to
+            # the chained proxy and Envoy re-originates it from mesh_proxy_uid
+            # — a socket the mitm-scoped nft proxy endpoint accepts do not
+            # cover, so every chained flow would be dropped. Fail config load,
+            # like the forward-mode rejection above.
+            raise ValueError(
+                "egress.mesh_compat is not supported with egress.upstream_proxy: "
+                "the mesh proxy re-originates the chained CONNECT dial from "
+                "mesh_proxy_uid, which the mitmproxy-scoped nft proxy accepts "
+                "do not cover; disable one of the two"
+            )
         return self
 
 
@@ -1861,6 +1961,44 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     "egress.upstream_proxy.ca_cert_path requires runtime.type = 'docker'"
                 )
+        if (
+            self.egress is not None
+            and self.egress.mesh_compat
+            and self.runtime.type != "kubernetes"
+        ):
+            # Only the Kubernetes providers (apply_egress_to_spec) inject the
+            # mesh-compat redirect envs into the egress sidecar; under any
+            # other runtime the flag would be a silent no-op. Fail config
+            # load, like the forward-mode and upstream_proxy rejections in
+            # EgressConfig.
+            raise ValueError(
+                "egress.mesh_compat requires runtime.type = 'kubernetes': the "
+                f"{self.runtime.type!r} runtime never injects the mesh-compat "
+                "redirect environment, so the flag would be silently ignored"
+            )
+        if (
+            self.egress is not None
+            and self.egress.mesh_compat
+            and not self.runtime.execd_isolation_config
+        ):
+            # The mesh-compat UID exemptions (mesh_proxy_uid and the egress
+            # mitmproxy UID skip the 80/443 redirect) assume user code cannot
+            # call setuid(2) into an exempt UID. Workloads retain SETUID by
+            # default, so the server-side runAsUser validation alone does not
+            # close that path — the OSEP-0018 hardening floor does ([hardening]
+            # in the operator isolation TOML: no_new_privs + cap drop removes
+            # setuid for user code). The server only carries the TOML's path,
+            # so it cannot verify [hardening] is enabled inside it; warn — not
+            # reject — when no operator isolation config is pinned at all.
+            # Same inherited caveat class as stock Istio's uid-1337 convention.
+            logger.warning(
+                "egress.mesh_compat is enabled but runtime.execd_isolation_config "
+                "is not set: the mesh-compat UID exemptions assume user code "
+                "cannot setuid(2) to egress.mesh_proxy_uid or the egress "
+                "mitmproxy UID. Pin an operator isolation TOML with [hardening] "
+                "enabled (OSEP-0018 privilege floor: no_new_privs + capability "
+                "drop) so workload code cannot assume an interception-exempt UID."
+            )
         if self.egress is not None and self.egress.mode == EGRESS_MODE_FORWARD:
             self._validate_egress_forward_runtime()
         if (

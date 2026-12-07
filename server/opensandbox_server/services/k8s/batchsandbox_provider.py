@@ -68,6 +68,8 @@ from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
+    validate_mesh_compat_pod_spec,
+    validate_mesh_compat_shard_patches,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
 )
@@ -631,6 +633,13 @@ class BatchSandboxProvider(WorkloadProvider):
             validate_forward_mode_pod_spec(merged_pod_spec)
         if egress_settings is not None:
             validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
+            validate_mesh_compat_pod_spec(merged_pod_spec, egress_settings)
+            # The UID validation above sees the unpatched base template; the
+            # controller applies spec.shardPatches per pod index afterwards, so
+            # patches touching runAsUser must be rejected here.
+            validate_mesh_compat_shard_patches(
+                merged_spec.get("shardPatches"), egress_settings
+            )
             if egress_settings.scan_env and (merged_spec.get("poolRef") or merged_spec.get("shardPatches")):
                 raise ValueError("scan detection cannot use poolRef or shardPatches")
         if egress_settings is not None and egress_settings.scan_quarantine:

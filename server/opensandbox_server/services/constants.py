@@ -14,6 +14,7 @@
 
 """Shared constants for sandbox services."""
 
+from opensandbox_server.config import EGRESS_MITMPROXY_UID as _EGRESS_MITMPROXY_UID
 from opensandbox_server.constants import OPENSANDBOX_LIFECYCLE
 
 RESERVED_LABEL_PREFIX = "opensandbox.io/"
@@ -108,6 +109,20 @@ OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA = (
 # admin-only, not in ALLOWED_EGRESS_ENV_VARS. Must match
 # components/egress/pkg/constants/configuration.go EnvDNSUpstream.
 OPENSANDBOX_EGRESS_DNS_UPSTREAM = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
+# Server-injected from [egress] mesh_compat / mesh_proxy_uid /
+# mesh_outbound_port (issue #3348); admin-only, deliberately not in
+# ALLOWED_EGRESS_ENV_VARS so request env cannot set them. Must match
+# components/egress/pkg/constants/configuration.go EnvEgressMeshCompat,
+# EnvEgressMeshProxyUID and EnvEgressMeshOutboundPort.
+OPENSANDBOX_EGRESS_MESH_COMPAT = "OPENSANDBOX_EGRESS_MESH_COMPAT"
+OPENSANDBOX_EGRESS_MESH_PROXY_UID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
+OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT = "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT"
+# UID mitmdump runs as inside the egress image (components/egress/Dockerfile:
+# useradd -r -u 10042 mitmproxy). Under mesh_compat the 80/443 redirect
+# exempts this UID, so workloads must not run as it (see egress_helper).
+# Defined in config.py (the EgressConfig mesh_proxy_uid validator rejects a
+# collision with it) and re-exported here for the workload validations.
+EGRESS_MITMPROXY_UID = _EGRESS_MITMPROXY_UID
 # Fixed in-sidecar mount point shared by the Docker bind and the Kubernetes
 # Secret projection.
 EGRESS_UPSTREAM_EXTRA_CA_PATH = (
@@ -273,6 +288,9 @@ __all__ = [
     "OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH",
     "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA",
     "OPENSANDBOX_EGRESS_DNS_UPSTREAM",
+    "OPENSANDBOX_EGRESS_MESH_COMPAT",
+    "OPENSANDBOX_EGRESS_MESH_PROXY_UID",
+    "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT",
     "EGRESS_UPSTREAM_EXTRA_CA_PATH",
     "EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME",
     "EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY",

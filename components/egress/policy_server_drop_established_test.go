@@ -168,6 +168,38 @@ func TestCommitPolicy_DropEstablishedUnsupportedWithRevisionRuntime(t *testing.T
 	require.Equal(t, 0, nft.calls)
 }
 
+func TestCommitPolicy_DropEstablishedUnsupportedWithMeshCompat(t *testing.T) {
+	// Under mesh compat the unconditional mesh accepts sit ahead of the
+	// established-drop rules, so a teardown keyed on the original destination
+	// never matches a mesh-rewritten leg; the request must be refused instead
+	// of answering 200 with a teardown count that cannot be real.
+	t.Setenv("OPENSANDBOX_EGRESS_MESH_COMPAT", "true")
+	initial, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"deb.debian.org"}]}`)
+	require.NoError(t, err)
+	nft := &stubNft{}
+	proxy := &stubProxy{updated: initial}
+	srv := &policyServer{
+		proxy:           proxy,
+		nft:             nft,
+		enforcementMode: "dns+nft",
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/policy?dropEstablished=true", strings.NewReader(`["deb.debian.org"]`))
+	w := httptest.NewRecorder()
+	srv.handlePolicy(w, req)
+	require.Equal(t, http.StatusNotImplemented, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "MESH_COMPAT")
+	require.Equal(t, 0, nft.calls)
+	require.Same(t, initial, proxy.updated, "policy must not change on 501")
+
+	// Without dropEstablished the same DELETE still applies under mesh compat.
+	req = httptest.NewRequest(http.MethodDelete, "/policy", strings.NewReader(`["deb.debian.org"]`))
+	w = httptest.NewRecorder()
+	srv.handlePolicy(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, 1, nft.calls)
+}
+
 func TestCommitPolicy_DropEstablishedUnsupportedWithoutNft(t *testing.T) {
 	initial, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"deb.debian.org"}]}`)
 	require.NoError(t, err)

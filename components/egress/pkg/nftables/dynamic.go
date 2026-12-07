@@ -179,6 +179,27 @@ func (m *Manager) holdsDomainCapacity(addr netip.Addr, lease domainLease, now ti
 	return lease.deadline().After(now) || m.tracker.previouslyCredited(addr, lease.tcpUntil)
 }
 
+// DomainLeaseActive reports whether addr currently holds a DNS-learned lease
+// for domain — the same bookkeeping that feeds the dynamic nft allow sets,
+// including the TCP-activity grace the connection refresher credits. The
+// mesh-compat policy verdict endpoint uses it to bind a domain-rule allow at
+// the mitm upstream dial to the DNS proxy's actual answers (the addresses it
+// really handed out, not a fresh — spoofable or round-robin-skewed — lookup).
+func (m *Manager) DomainLeaseActive(domain string, addr netip.Addr) bool {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	if domain == "" || !addr.IsValid() {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := m.domains[domain]
+	if entry == nil {
+		return false
+	}
+	lease, tracked := entry.addresses[addr.Unmap()]
+	return tracked && m.holdsDomainCapacity(addr.Unmap(), lease, m.tracker.now())
+}
+
 func (m *Manager) StartDomainRefresh(ctx context.Context, lookup func(context.Context, string) ([]ResolvedIP, error)) {
 	if m.isQuiesced() {
 		return
