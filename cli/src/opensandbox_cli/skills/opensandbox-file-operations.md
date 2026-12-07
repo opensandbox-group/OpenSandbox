@@ -10,7 +10,7 @@ Manipulate sandbox files with `osb file` commands. Choose the operation mode fir
 ## When To Use
 
 - the user wants to read or write a file inside a sandbox
-- the user needs to upload a local file into a sandbox or download a sandbox file back to the host
+- the user needs to upload a local file or directory (`-r`) into a sandbox or download a sandbox file or directory (`-r`) back to the host
 - the user wants to search, replace, move, chmod, or inspect paths
 - the user needs directory creation or cleanup
 
@@ -41,8 +41,8 @@ osb config show -o json
 Treat these as distinct categories:
 
 - sandbox-only content operations `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
-- host-to-sandbox transfer `upload`
-- sandbox-to-host transfer `download`
+- host-to-sandbox transfer `upload` (single file, or `-r/--recursive` for directories)
+- sandbox-to-host transfer `download` (single file, or `-r/--recursive` for directories)
 - discovery before modification `search`, then `info`
 
 If the path is uncertain, search first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
@@ -103,21 +103,23 @@ Host to sandbox:
 
 ```bash
 osb file upload <sandbox-id> ./local.txt /remote/path/local.txt -o json
+osb file upload -r <sandbox-id> ./local-dir /remote/path/local-dir -o json
 ```
 
 Sandbox to host:
 
 ```bash
 osb file download <sandbox-id> /remote/path/result.json ./result.json -o json
+osb file download -r <sandbox-id> /remote/path/output-dir ./output-dir -o json
 ```
 
 Rules:
 
-- use `upload` when the source file is on the host
-- use `download` when the destination should be written to the host filesystem
+- use `upload` when the source file or directory is on the host (add `-r` for directories)
+- use `download` when the destination should be written to the host filesystem (add `-r` for directories)
 - downloads replace regular files only on success; failures and interruptions preserve the existing regular file
-- existing devices and named pipes receive data directly; failures can leave partial output
-- stdout aliases such as `/dev/stdout` stream file bytes without a success message in any output format; errors go to stderr, and failures can leave partial output
+- existing devices and named pipes receive data directly on single-file downloads; failures can leave partial output
+- stdout aliases such as `/dev/stdout` stream single-file bytes without a success message in any output format; errors go to stderr, and failures can leave partial output
 - use `write` and `cat` only when the operation stays entirely inside the sandbox
 
 ## Metadata and Permissions

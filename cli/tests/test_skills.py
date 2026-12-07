@@ -444,6 +444,12 @@ def _option_names(command: Command) -> set[str]:
 
 
 class TestSkillContentQuality:
+    def test_file_operations_skill_documents_recursive_transfers(self) -> None:
+        content = _read_builtin_skill("opensandbox-file-operations.md")
+
+        assert "osb file upload -r <sandbox-id> ./local-dir /remote/path/local-dir -o json" in content
+        assert "osb file download -r <sandbox-id> /remote/path/output-dir ./output-dir -o json" in content
+
     def test_sandbox_troubleshooting_keeps_triage_and_diagnostics_contract(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-troubleshooting.md")
 
@@ -542,6 +548,9 @@ class TestSkillCliAlignment:
         file_group = _command(["file"])
         assert isinstance(file_group, Group)
         assert expected_subcommands <= set(file_group.commands)
+
+        assert {"-r", "--recursive", "-o", "--output"} <= _option_names(_command(["file", "upload"]))
+        assert {"-r", "--recursive", "-o", "--output"} <= _option_names(_command(["file", "download"]))
 
         assert {"-c", "--content", "--encoding", "--mode", "--owner", "--group", "-o", "--output"} <= _option_names(
             _command(["file", "write"])

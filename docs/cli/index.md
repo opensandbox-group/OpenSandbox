@@ -305,12 +305,16 @@ Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the 
 
 ```bash
 osb file upload <sandbox-id> ./local.txt /workspace/local.txt -o json
+osb file upload -r <sandbox-id> ./local-dir /workspace/local-dir -o json
 osb file download <sandbox-id> /workspace/result.json ./result.json -o json
+osb file download -r <sandbox-id> /workspace/output-dir ./output-dir -o json
 osb file search <sandbox-id> /workspace --pattern "*.py" -o json
 osb file info <sandbox-id> /workspace/main.py -o json
 osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
+
+Use `-r` / `--recursive` on `file upload` and `file download` to transfer directory trees (including empty subdirectories). Without `-r`, passing a directory fails with a clear hint to add `-r`. On POSIX hosts that support `dir_fd` and `O_NOFOLLOW`, recursive transfers enforce OS-level (kernel-atomic) root confinement on the **host** filesystem (local source traversal on `upload -r` and local destination directory/file staging on `download -r`). On hosts without them, such as Windows, the CLI falls back to best-effort path, symlink, and junction checks (with identity re-verification after open and before replace) that cannot prevent a concurrent local process from swapping paths during the transfer. Both modes refuse path traversal entries, Win32 device/trailing-dot-or-space aliases, and symlinks that escape the local root or exist inside the local destination tree. On the remote sandbox side, `upload -r` performs best-effort preflight checks over the Python SDK `files` facade against pre-existing remote symlinks and file/directory conflicts, and—matching single-file `file upload`—does not atomically guard against concurrent in-sandbox symlink swaps during upload.
 
 For regular files, `file download` replaces the local destination only after the entire download succeeds. If the download fails or you interrupt it, an existing file stays unchanged and temporary download files are removed. The destination directory must be writable so the CLI can stage the download before replacing the file.
 

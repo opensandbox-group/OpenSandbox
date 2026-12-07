@@ -83,8 +83,8 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         package_file="opensandbox-file-operations.md",
         title="OpenSandbox File Operations",
         summary=(
-            "Read, write, upload, download, search, replace, and manage files "
-            "inside a sandbox without hand-wavy shell advice."
+            "Read, write, upload/download files or directory trees, search, "
+            "replace, and manage files inside a sandbox."
         ),
         trigger_hint=(
             "Use when the user needs file or directory manipulation inside an "

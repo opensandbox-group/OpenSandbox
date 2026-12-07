@@ -319,14 +319,16 @@ Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the 
 
 ```bash
 osb file upload <sandbox-id> ./local.txt /workspace/local.txt -o json
+osb file upload -r <sandbox-id> ./local-dir /workspace/local-dir -o json
 osb file download <sandbox-id> /workspace/result.json ./result.json -o json
+osb file download -r <sandbox-id> /workspace/output-dir ./output-dir -o json
 osb file search <sandbox-id> /workspace --pattern "*.py" -o json
 osb file info <sandbox-id> /workspace/main.py -o json
 osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
 
-Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#work-with-files).
+Pass `-r` / `--recursive` to `file upload` or `file download` when transferring directories. On POSIX hosts with `dir_fd`/`O_NOFOLLOW`, host-side traversal and writes enforce kernel-atomic local root confinement (source root on `upload -r`, destination root on `download -r`); on hosts without them (such as Windows) only best-effort path/symlink/junction checks apply and concurrent local filesystem swaps are not prevented. Remote destination checks on `upload -r` are preflight checks via the Python SDK `files` API that reject pre-existing remote symlinks and type conflicts without guarding against concurrent in-sandbox symlink swaps during upload (matching single-file `file upload`). Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive single-file downloads directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#work-with-files).
 
 ### Manage runtime egress policy
 
