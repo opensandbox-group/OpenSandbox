@@ -19,7 +19,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNewUpperManager(t *testing.T) {
@@ -317,6 +320,11 @@ func TestUpperManager_AllocateRejectsInvalidUsageWithLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Refresh usage so the cache observes the missing in-use upper.
+	if _, err := mgr.Usage(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Usage() error = %v, want missing upper directory error", err)
+	}
+
 	// Unknown usage must not let new allocations bypass an exhausted quota.
 	if _, _, err := mgr.AllocateN(1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("AllocateN() error = %v, want missing upper directory error", err)
@@ -324,6 +332,9 @@ func TestUpperManager_AllocateRejectsInvalidUsageWithLimit(t *testing.T) {
 	// Once measurement recovers, the intact upper still consumes the budget.
 	if err := os.MkdirAll(missingUpper, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatalf("Usage() after recovery error = %v", err)
 	}
 	if _, _, err := mgr.AllocateN(1); !errors.Is(err, ErrUpperLimitExceeded) {
 		t.Fatalf("AllocateN() error = %v, want ErrUpperLimitExceeded", err)
@@ -457,6 +468,9 @@ func TestUpperManager_AllocateN_UsageSumsAllPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(lp[0].UpperDir, "big.bin"), make([]byte, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := limited.Usage(); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := limited.AllocateN(1); !errors.Is(err, ErrUpperLimitExceeded) {
@@ -688,6 +702,9 @@ func TestUpperManager_AllocateLimitExceeded(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(upper, "big.bin"), make([]byte, 200), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
 
 	_, _, _, err = mgr.Allocate()
 	if err == nil {
@@ -849,5 +866,348 @@ func TestUsageCountsTmpDir(t *testing.T) {
 	}
 	if after-before < 1024 {
 		t.Fatalf("usage grew by %d bytes, want >= 1024 (tmp dir must count)", after-before)
+	}
+}
+
+func TestUpperManager_AllocateDoesNotBlockOnUsageWalk(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nowMu sync.Mutex
+	curTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+
+	if _, _, _, err := mgr.Allocate(); err != nil {
+		t.Fatal(err)
+	}
+
+	scanStarted := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var scanCalls atomic.Int32
+	var startOnce sync.Once
+	mgr.dirSizeFn = func(path string) (int64, error) {
+		scanCalls.Add(1)
+		startOnce.Do(func() { close(scanStarted) })
+		<-releaseScan
+		return 150, nil
+	}
+
+	// Expire the usage cache so the next Allocate triggers a background refresh.
+	nowMu.Lock()
+	curTime = curTime.Add(defaultUsageCacheTTL + time.Second)
+	nowMu.Unlock()
+
+	// Concurrent allocations must not wait for the blocked scan and must share
+	// a single in-flight refresh (singleflight).
+	const workers = 5
+	errCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			_, _, _, allocErr := mgr.Allocate()
+			errCh <- allocErr
+		}()
+	}
+	for range workers {
+		select {
+		case allocErr := <-errCh:
+			if allocErr != nil {
+				t.Fatalf("concurrent Allocate() failed while scan blocked: %v", allocErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Allocate() blocked on in-flight usage scan")
+		}
+	}
+
+	select {
+	case <-scanStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background usage refresh to start")
+	}
+
+	// Before the scan finishes, only the single in-flight scan should have
+	// entered dirSizeFn (blocked on its first directory).
+	if got := scanCalls.Load(); got != 1 {
+		t.Fatalf("in-flight dirSizeFn calls = %d, want 1 (singleflight)", got)
+	}
+
+	close(releaseScan)
+	mgr.waitUsageRefresh()
+
+	// After the background refresh commits >= maxBytes, the next allocation is rejected.
+	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("Allocate() after refresh = %v, want ErrUpperLimitExceeded", err)
+	}
+}
+
+func TestUpperManager_RemoveDoesNotBlockAllocate(t *testing.T) {
+	mgr := newTestUpperManager(t)
+	id1, _, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	var removeCalls atomic.Int32
+	mgr.removeAll = func(path string) error {
+		removeCalls.Add(1)
+		close(removeEntered)
+		<-releaseRemove
+		return os.RemoveAll(path)
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- mgr.Remove(id1)
+	}()
+
+	select {
+	case <-removeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Remove() did not enter removeAll")
+	}
+
+	// Allocate, AllocateSessionDir, and CollectWithErrors must not block while
+	// Remove() is executing os.RemoveAll outside m.mu.
+	allocDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := mgr.Allocate()
+		if err != nil {
+			allocDone <- err
+			return
+		}
+		_, err = mgr.AllocateSessionDir()
+		allocDone <- err
+	}()
+	select {
+	case err := <-allocDone:
+		if err != nil {
+			t.Fatalf("allocation during Remove() failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Allocate() blocked while Remove() ran os.RemoveAll")
+	}
+
+	// Concurrent CollectWithErrors must skip the in-flight cleaning entry.
+	freed, err := mgr.CollectWithErrors()
+	if err != nil {
+		t.Fatalf("CollectWithErrors() during Remove(): %v", err)
+	}
+	if len(freed) != 0 {
+		t.Fatalf("CollectWithErrors() freed %v while Remove() in flight, want empty", freed)
+	}
+
+	close(releaseRemove)
+	if err := <-removeDone; err != nil {
+		t.Fatalf("Remove() failed: %v", err)
+	}
+	if got := removeCalls.Load(); got != 1 {
+		t.Fatalf("removeAll calls = %d, want 1", got)
+	}
+}
+
+func TestUpperManager_RemoveWaitsForConcurrentCollect(t *testing.T) {
+	mgr := newTestUpperManager(t)
+	id, _, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.Release(id)
+
+	collectEntered := make(chan struct{})
+	releaseCollect := make(chan struct{})
+	var removeCalls atomic.Int32
+	mgr.removeAll = func(path string) error {
+		removeCalls.Add(1)
+		close(collectEntered)
+		<-releaseCollect
+		return os.RemoveAll(path)
+	}
+
+	collectDone := make(chan []string, 1)
+	go func() {
+		collectDone <- mgr.Collect()
+	}()
+
+	select {
+	case <-collectEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Collect() did not enter removeAll")
+	}
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- mgr.Remove(id)
+	}()
+
+	close(releaseCollect)
+	freed := <-collectDone
+	if len(freed) != 1 || freed[0] != id {
+		t.Fatalf("Collect() freed %v, want [%s]", freed, id)
+	}
+	if err := <-removeDone; err != nil {
+		t.Fatalf("Remove() waiting on concurrent Collect() returned %v, want nil", err)
+	}
+	if got := removeCalls.Load(); got != 1 {
+		t.Fatalf("removeAll calls = %d, want 1", got)
+	}
+}
+
+func TestUpperManager_RemoveSubtractsCachedUsageImmediately(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id1, upper1, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper2, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper1, "big.bin"), make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper2, "small.bin"), make([]byte, 20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Usage(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := mgr.Allocate(); !errors.Is(err, ErrUpperLimitExceeded) {
+		t.Fatalf("Allocate() before Remove = %v, want ErrUpperLimitExceeded", err)
+	}
+
+	// Removing the heavy session immediately subtracts its cached usage so the
+	// next allocation succeeds without waiting for a rescan.
+	if err := mgr.Remove(id1); err != nil {
+		t.Fatal(err)
+	}
+	id3, _, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatalf("Allocate() immediately after Remove = %v, want nil", err)
+	}
+	if id3 == "" {
+		t.Fatal("expected non-empty session ID")
+	}
+	mgr.waitUsageRefresh()
+}
+
+func TestUpperManager_InFlightUsageIgnoresRemovedEntry(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "isolation")
+	mgr, err := NewUpperManager(root, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id1, upper1, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upper2, _, err := mgr.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper1, "big.bin"), make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper2, "small.bin"), make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scanEntered := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var enteredOnce sync.Once
+	mgr.dirSizeFn = func(path string) (int64, error) {
+		enteredOnce.Do(func() {
+			close(scanEntered)
+			<-releaseScan
+		})
+		return dirSize(path)
+	}
+
+	mgr.RefreshUsageAsync()
+	<-scanEntered
+
+	// Remove id1 while the background scan has already snapshotted it.
+	if err := mgr.Remove(id1); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseScan)
+	mgr.waitUsageRefresh()
+
+	// The committed cache must neither report ENOENT for the removed session
+	// nor re-add its deleted bytes.
+	if _, _, _, err := mgr.Allocate(); err != nil {
+		t.Fatalf("Allocate() after concurrent Remove during scan = %v, want nil", err)
+	}
+	mgr.waitUsageRefresh()
+}
+
+func TestDirSize_SymlinksDeepNestingAndFileRoot(t *testing.T) {
+	root := t.TempDir()
+
+	// Regular file + nested file.
+	if err := os.WriteFile(filepath.Join(root, "top.bin"), make([]byte, 12), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "nested.bin"), make([]byte, 30), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink to a directory (including a cycle back to root) must NOT be followed.
+	linkPath := filepath.Join(sub, "loop")
+	if err := os.Symlink(root, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	linkInfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := dirSize(root)
+	if err != nil {
+		t.Fatalf("dirSize(root) = %v", err)
+	}
+	want := int64(12 + 30 + linkInfo.Size())
+	if got != want {
+		t.Fatalf("dirSize(root) = %d, want %d", got, want)
+	}
+
+	// Single regular file as root.
+	fileSize, err := dirSize(filepath.Join(root, "top.bin"))
+	if err != nil || fileSize != 12 {
+		t.Fatalf("dirSize(file) = (%d, %v), want (12, nil)", fileSize, err)
+	}
+
+	// Deep nesting exceeding dirSizeMaxOpenDepth.
+	deepRoot := t.TempDir()
+	cur := deepRoot
+	for range 140 {
+		cur = filepath.Join(cur, "d")
+		if err := os.Mkdir(cur, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cur, "leaf.bin"), make([]byte, 77), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deepGot, err := dirSize(deepRoot)
+	if err != nil || deepGot != 77 {
+		t.Fatalf("dirSize(deepRoot) = (%d, %v), want (77, nil)", deepGot, err)
 	}
 }

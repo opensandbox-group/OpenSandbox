@@ -420,7 +420,7 @@ allowed_writable = ["/workspace", "/mnt", "/media", "/data"]
 
 Example: `components/execd/configs/isolation.example.toml`.
 
-`upper_max_bytes` is checked when creating an `overlay` workspace (the default mode). If a successful usage scan reports a total at or above the configured positive limit, the new session is rejected. This setting does not cap writes by existing sessions and does not apply to `rw` or `ro` workspaces.
+`upper_max_bytes` is checked when creating an `overlay` workspace (the default mode). Usage is sampled asynchronously and cached so session creation does not block on full-tree directory walks; once a usage scan reports a total at or above the configured positive limit, subsequent session creations are rejected until usage drops below the threshold. This setting does not cap writes by existing sessions (recent writes may briefly overshoot the threshold until the next scan completes) and does not apply to `rw` or `ro` workspaces.
 
 Deleting an overlay session can restore admission once its cleanup succeeds and total usage falls below the threshold. Deletion discards that session's private upper data, so preserve any data you need before deleting it.
 
