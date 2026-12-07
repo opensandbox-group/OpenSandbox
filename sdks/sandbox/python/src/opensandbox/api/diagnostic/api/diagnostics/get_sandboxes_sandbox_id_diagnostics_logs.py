@@ -32,6 +32,7 @@ def _get_kwargs(
     *,
     scope: str,
 ) -> dict[str, Any]:
+
     params: dict[str, Any] = {}
 
     params["scope"] = scope
@@ -132,7 +133,7 @@ def sync_detailed(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -178,7 +179,7 @@ def sync(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -219,7 +220,7 @@ async def asyncio_detailed(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -263,7 +264,7 @@ async def asyncio(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
