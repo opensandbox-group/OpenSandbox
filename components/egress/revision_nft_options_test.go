@@ -73,3 +73,31 @@ func TestNftOptionsMitmRedirectPortFollowsTransparentMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 18443, opts.MitmRedirectPort)
 }
+
+// The mesh rewrites ALL captured outbound TCP to the mesh outbound port —
+// workload dials included, not just mitmproxy's upstream legs — so the accept
+// must be emitted whether or not transparent MITM is enabled.
+func TestNftOptionsMeshOutboundIndependentOfTransparentMitm(t *testing.T) {
+	t.Setenv(constants.EnvEgressMeshCompat, "true")
+	opts, err := parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Zero(t, opts.MitmRedirectPort)
+	require.Equal(t, constants.DefaultMeshOutboundPort, opts.MeshOutboundPort)
+}
+
+func TestNftOptionsMeshOutboundFollowsMeshCompat(t *testing.T) {
+	opts, err := parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Zero(t, opts.MeshOutboundPort, "no mesh outbound accept without mesh compat")
+
+	t.Setenv(constants.EnvMitmproxyTransparent, "true")
+	t.Setenv(constants.EnvEgressMeshCompat, "true")
+	opts, err = parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Equal(t, constants.DefaultMeshOutboundPort, opts.MeshOutboundPort)
+
+	t.Setenv(constants.EnvEgressMeshOutboundPort, "15002")
+	opts, err = parseNftOptions(nil)
+	require.NoError(t, err)
+	require.Equal(t, 15002, opts.MeshOutboundPort)
+}

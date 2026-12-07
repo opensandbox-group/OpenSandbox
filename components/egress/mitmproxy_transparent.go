@@ -378,9 +378,14 @@ func (m *mitmTransparent) startInitial(ctx context.Context, deps mitmLaunchDepen
 }
 
 // startMitmproxyTransparentIfEnabled starts mitmdump in transparent mode, waits for the listener, and installs OUTPUT REDIRECT, then syncs the CA.
+// With a non-nil meshCfg the stock-position OUTPUT REDIRECT install is
+// replaced: the transparent redirect is relocated into the early -101 mesh
+// chain (iptables.SetupMeshCompat), installed in the same prepare step so a
+// failure is fatal before readiness can ever publish.
 func startMitmproxyTransparentIfEnabled(
 	ctx context.Context,
 	policyServer *policyServer,
+	meshCfg *iptables.MeshCompatConfig,
 ) (*mitmTransparent, error) {
 	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return nil, nil
@@ -412,11 +417,25 @@ func startMitmproxyTransparentIfEnabled(
 	}
 	var redirects *mitmTransparent
 	err = m.startInitial(ctx, defaultMitmLaunchDependencies(), func() error {
-		if err := iptables.SetupTransparentHTTP(mpPort, mpUID, dports); err != nil {
-			return fmt.Errorf("iptables transparent: %w", err)
+		if meshCfg != nil {
+			// Mesh compat (#3348): installing the stock rules here as well
+			// would REDIRECT the mesh proxy's re-originated 80/443 dials
+			// (exempted only in the -101 mesh chain) back into mitmproxy. The
+			// mesh chain is installed HERE — inside the readiness-gated prepare
+			// step — so the health gate can never report 200 without it.
+			cfg := *meshCfg
+			cfg.MitmPort, cfg.MitmUID, cfg.MitmDports = mpPort, mpUID, dports
+			if err := iptables.SetupMeshCompat(cfg); err != nil {
+				return fmt.Errorf("mesh compat redirect: %w", err)
+			}
+			log.Infof("mitmproxy: transparent intercept relocated to the -101 mesh chain (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
+		} else {
+			if err := iptables.SetupTransparentHTTP(mpPort, mpUID, dports); err != nil {
+				return fmt.Errorf("iptables transparent: %w", err)
+			}
+			log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
 		}
 		redirects = m
-		log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
 		if err := mitmproxy.SyncRootCAContext(ctx, "", mpHome); err != nil {
 			return fmt.Errorf("mitm CA export: %w", err)
 		}

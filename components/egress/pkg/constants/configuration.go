@@ -202,6 +202,31 @@ const (
 	EnvDNSUpstreamProbeIntervalSec = "OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE_INTERVAL_SEC"
 )
 
+// Mesh-compat mode (upstream issue #3348, change 1): lets the egress sidecar
+// coexist with an Istio/Envoy sidecar in the same Pod. The egress redirects
+// are additionally installed in an early-priority nft chain that evaluates
+// before istio-init's iptables-legacy nat rules (legacy nat is pinned at
+// priority -100), and the mesh proxy UID is exempted from interception so
+// Envoy's re-originated upstream dials are not re-captured.
+const (
+	EnvEgressMeshCompat   = "OPENSANDBOX_EGRESS_MESH_COMPAT"
+	EnvEgressMeshProxyUID = "OPENSANDBOX_EGRESS_MESH_PROXY_UID"
+	// EnvEgressMeshOutboundPort: the mesh sidecar's outbound capture port (the
+	// target of Istio's iptables-legacy OUTPUT REDIRECT). Under mesh compat
+	// the mesh rewrites all captured outbound TCP — workload dials and
+	// mitmproxy's re-originated upstream legs alike — to 127.0.0.1:<port>; the
+	// dns+nft filter ruleset accepts that rewritten tuple for every UID
+	// (destination authority for non-intercepted TCP rests with the mesh; see
+	// nftables.Options.MeshOutboundPort).
+	EnvEgressMeshOutboundPort = "OPENSANDBOX_EGRESS_MESH_OUTBOUND_PORT"
+)
+
+// DefaultMeshProxyUID is Istio's conventional sidecar proxy UID.
+const DefaultMeshProxyUID = 1337
+
+// DefaultMeshOutboundPort is Istio's conventional outbound capture port.
+const DefaultMeshOutboundPort = 15001
+
 const (
 	PolicyDnsOnly = "dns"
 	PolicyDnsNft  = "dns+nft"

@@ -988,6 +988,95 @@ func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
 	}
 }
 
+// Mesh compat: the mesh's outbound REDIRECT rewrites ALL captured outbound
+// TCP — workload dials included, not just mitmproxy's upstream legs — to
+// 127.0.0.1:15001 before this filter chain runs, so under dns+nft default-deny
+// the accept must cover every UID and must be present whether or not
+// transparent MITM is enabled. Deliberate semantic: destination authority for
+// TCP the sidecar does not itself intercept rests with the mesh
+// (REGISTRY_ONLY/ServiceEntries); see the Options field comment.
+func TestApplyStatic_MeshOutboundAcceptAllUIDs(t *testing.T) {
+	for name, opts := range map[string]Options{
+		"with transparent MITM":    {MitmRedirectPort: 18081, MeshOutboundPort: 15001},
+		"without transparent MITM": {MeshOutboundPort: 15001},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rendered string
+			m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+				rendered = script
+				return nil, nil
+			}, opts)
+			require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+			accept := "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15001 accept"
+			expectContains(t, rendered, accept)
+			for _, line := range strings.Split(rendered, "\n") {
+				if strings.Contains(line, "dport 15001") {
+					require.NotContains(t, line, "skuid",
+						"the mesh outbound accept must cover all UIDs — the mesh, not a UID scope, is the destination authority")
+				}
+			}
+			finalDrop := "add rule inet opensandbox egress drop"
+			require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
+				"the mesh outbound accept must precede the default-deny drop")
+		})
+	}
+}
+
+// Mesh compat: Istio excludes the mesh proxy's own UID from its outbound
+// capture, so the proxy's sockets — pilot-agent/Envoy xDS and CA dials and
+// Envoy's re-originated upstream legs — keep their real destinations and never
+// match the 127.0.0.1:15001 accept; under default-deny they would be dropped.
+// The chain must accept all sockets owned by that UID (delegation semantic:
+// the mesh is the destination authority, and the UID is protected by the
+// server-side runAsUser rejection).
+func TestApplyStatic_MeshProxyUIDAcceptedUnderMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshOutboundPort: 15001, MeshProxyUID: 1337})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+	accept := "add rule inet opensandbox egress meta skuid 1337 accept"
+	expectContains(t, rendered, accept)
+	finalDrop := "add rule inet opensandbox egress drop"
+	require.Less(t, strings.Index(rendered, accept), strings.Index(rendered, finalDrop),
+		"the mesh proxy UID accept must precede the default-deny drop")
+}
+
+func TestApplyStatic_MeshProxyUIDZeroStillAccepted(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshOutboundPort: 15001, MeshProxyUID: 0})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+
+	expectContains(t, rendered, "add rule inet opensandbox egress meta skuid 0 accept")
+}
+
+func TestApplyStatic_NoMeshProxyUIDAcceptWithoutMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MeshProxyUID: 1337}) // no MeshOutboundPort: mesh compat off
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.NotContains(t, rendered, "meta skuid",
+		"no mesh proxy UID accept without mesh compat")
+}
+
+func TestApplyStatic_NoMeshOutboundAcceptWithoutMeshCompat(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	}, Options{MitmRedirectPort: 18081})
+	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
+	require.NotContains(t, rendered, "dport 15001", "no mesh outbound accept without mesh compat")
+}
+
 func TestApplyStatic_NoMitmRedirectExemptionWhenDisabled(t *testing.T) {
 	var rendered string
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
@@ -1015,4 +1104,29 @@ func TestRemoveDeleteTableLineDropsOnlyThatTablesDelete(t *testing.T) {
 	script := "delete table inet other\ndelete table inet other-longer\ndelete table inet keep\n\nadd table inet other\n"
 
 	require.Equal(t, "delete table inet other-longer\ndelete table inet keep\nadd table inet other", RemoveDeleteTableLine(script, "other"))
+}
+
+func TestDomainLeaseActive_BindsToGrantedLeasesOnly(t *testing.T) {
+	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, m.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	m.tracker.now = func() time.Time { return now }
+
+	granted := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}
+	require.NoError(t, m.AddResolvedDomain(ctx, "API.example.com.", []ResolvedIP{granted}))
+
+	require.True(t, m.DomainLeaseActive("api.example.com", granted.Addr))
+	require.True(t, m.DomainLeaseActive("API.example.com.", granted.Addr), "domain lookup is case/root-dot insensitive")
+	require.True(t, m.DomainLeaseActive("api.example.com", netip.MustParseAddr("::ffff:192.0.2.1")), "mapped addresses are unmapped")
+	require.False(t, m.DomainLeaseActive("api.example.com", netip.MustParseAddr("192.0.2.9")), "an address the DNS proxy never answered holds no lease")
+	require.False(t, m.DomainLeaseActive("other.example.com", granted.Addr), "the lease belongs to the resolved name")
+	require.False(t, m.DomainLeaseActive("", granted.Addr))
+	require.False(t, m.DomainLeaseActive("api.example.com", netip.Addr{}))
+
+	// An expired lease (no TCP-activity grace) no longer binds.
+	now = now.Add(ClampTTL(granted.TTL) + time.Second)
+	require.False(t, m.DomainLeaseActive("api.example.com", granted.Addr))
 }

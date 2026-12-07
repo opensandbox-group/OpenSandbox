@@ -72,7 +72,10 @@ func TestRuntimeQuarantineShutdownNeverDeletesEnforcement(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			done := make(chan struct{})
-			go func() { defer close(done); waitForShutdown(ctx, &dnsproxy.Proxy{}, nil, nil, n, m, broadcaster, s) }()
+			go func() {
+				defer close(done)
+				waitForShutdown(ctx, &dnsproxy.Proxy{}, nil, nil, n, m, broadcaster, false, s)
+			}()
 			if blocked != nil {
 				select {
 				case <-done:

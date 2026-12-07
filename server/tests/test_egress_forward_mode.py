@@ -36,6 +36,7 @@ from opensandbox_server.config import (
     AppConfig,
     DockerConfig,
     EgressConfig,
+    EgressScanConfig,
     EgressUpstreamProxyConfig,
     IngressConfig,
     KubernetesRuntimeConfig,
@@ -99,6 +100,62 @@ def test_forward_mode_requires_authenticated_upstream_proxy():
         _forward_egress(upstream_proxy=EgressUpstreamProxyConfig(url="http://gw.example.com:3128"))
     with pytest.raises(ValidationError, match="egress.image"):
         _forward_egress(image=None)
+
+
+def test_forward_mode_rejects_mesh_compat():
+    # Forward mode installs no redirect layer to relocate; silently injecting
+    # the env would make mesh_compat a no-op, so config load must fail.
+    with pytest.raises(ValidationError, match="mesh_compat"):
+        _forward_egress(mesh_compat=True)
+    assert _forward_egress(mesh_compat=False).mesh_compat is False
+    assert EgressConfig(
+        image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True
+    ).mesh_compat is True
+
+
+def test_scan_detection_rejects_mesh_compat():
+    # Under mesh_compat, mesh-delegated flows are accepted toward the mesh
+    # outbound port and never traverse the nft drop sampling scan detection
+    # consumes, so the detector would be blind; config load must fail
+    # (Envoy-side telemetry integration is future work).
+    for scan_mode in ("detect", "quarantine"):
+        with pytest.raises(ValidationError, match="mesh_compat"):
+            EgressConfig(
+                image="egress:latest",
+                mode=EGRESS_MODE_DNS_NFT,
+                mesh_compat=True,
+                scan_detection=EgressScanConfig(mode=scan_mode),
+            )
+    assert EgressConfig(
+        image="egress:latest",
+        mode=EGRESS_MODE_DNS_NFT,
+        mesh_compat=True,
+        scan_detection=EgressScanConfig(mode="off"),
+    ).mesh_compat is True
+    assert EgressConfig(
+        image="egress:latest",
+        mode=EGRESS_MODE_DNS_NFT,
+        scan_detection=EgressScanConfig(mode="detect"),
+    ).scan_detection.mode == "detect"
+
+
+def test_dns_nft_upstream_proxy_rejects_mesh_compat():
+    # Under mesh_compat, Envoy re-originates the chained CONNECT dial from
+    # mesh_proxy_uid, which the mitmproxy-scoped nft proxy accepts do not
+    # cover; config load must fail rather than drop every chained flow.
+    with pytest.raises(ValidationError, match="mesh_compat"):
+        EgressConfig(
+            image="egress:latest",
+            mode=EGRESS_MODE_DNS_NFT,
+            mesh_compat=True,
+            upstream_proxy=GATEWAY,
+        )
+    assert (
+        EgressConfig(
+            image="egress:latest", mode=EGRESS_MODE_DNS_NFT, upstream_proxy=GATEWAY
+        ).upstream_proxy
+        is not None
+    )
 
 
 @pytest.mark.parametrize("entry", ["dns.example.com", "10.0.0.1:0", "10.0.0.1:abc", "[fd00::1", ""])

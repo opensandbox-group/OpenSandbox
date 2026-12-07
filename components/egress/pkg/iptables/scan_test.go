@@ -26,7 +26,7 @@ func TestScanControlBypassIsOptIn(t *testing.T) {
 		t.Setenv(constants.EnvEgressMode, policyMode)
 		for _, mode := range []string{"off", "detect", "quarantine"} {
 			t.Setenv(constants.EnvScanDetection, mode)
-			scripts := []string{dnsRedirectNftScript(15353, nil), transparentNftScript(8080, 10042, "80,443"), forwardRedirectNftScript(15001)}
+			scripts := []string{dnsRedirectNftScript(15353, nil), transparentNftScript(8080, 10042, "80,443"), forwardRedirectNftScript(15001), meshCompatNftScript(MeshCompatConfig{DNSPort: 15353, MeshProxyUID: 1337, MitmPort: 8080, MitmUID: 10042, MitmDports: "80,443"})}
 			for _, script := range scripts {
 				require.Equal(t, (mode == "quarantine" || mode == "detect" && policyMode == "forward"), strings.Contains(script, "mark 0x10 return"))
 			}

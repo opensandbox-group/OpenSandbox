@@ -30,6 +30,15 @@
 #     here. Native nft DNS fallback uses those tables when iptables-nft
 #     cannot append OUTPUT rules; after a crash they would otherwise keep
 #     redirecting DNS to a dead proxy.
+#   * The `inet opensandbox_mesh` nft table (mesh-compat relocated redirects)
+#     is deliberately NOT removed here. Deleting it would open a fail-OPEN
+#     window: the egress filter chain keeps accepting the mesh's rewritten
+#     127.0.0.1:<mesh_outbound_port> tuple, so with no redirect installed every
+#     Istio-captured dial would bypass egress interception entirely until the
+#     new worker is up. A stale table pointing at dead listeners merely yields
+#     connection-refused — fail-closed, which is preferable — and the worker's
+#     mesh install path (setupMeshCompatNft) already replaces the table
+#     atomically (delete+create, with a missing-table retry).
 #   * The `inet opensandbox` nft table is NOT touched here. The egress
 #     nftables manager already prepends `delete table inet opensandbox` to
 #     its ruleset script, so ApplyStatic is idempotent.
@@ -78,6 +87,13 @@ remove_stale_dns_redirect_nft() {
   for family in inet ip ip6; do
     printf 'delete table %s opensandbox_dns_redirect\n' "$family" | nft -f - 2>/dev/null || true
     printf 'delete table %s opensandbox_mitm_redirect\n' "$family" | nft -f - 2>/dev/null || true
+    # The mesh-compat `opensandbox_mesh` table is deliberately NOT swept here:
+    # the filter chain's 127.0.0.1:<mesh_outbound_port> accept persists across
+    # the restart, so removing the redirect would let Istio-rewritten dials
+    # bypass egress (fail OPEN) until the worker is back. Stale redirects at
+    # dead listeners are connection-refused (fail closed), and the worker's
+    # mesh install replaces the table itself (delete+create with a
+    # missing-table retry in setupMeshCompatNft).
   done
   log "stale native DNS redirect nft tables removed (best-effort)"
 }

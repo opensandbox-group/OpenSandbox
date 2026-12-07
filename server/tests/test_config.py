@@ -232,6 +232,41 @@ def test_docker_runtime_disallows_kubernetes_block():
         AppConfig(server=server_cfg, runtime=runtime_cfg, kubernetes=kubernetes_cfg)
 
 
+def test_docker_runtime_rejects_mesh_compat():
+    # Only the Kubernetes providers wire the mesh-compat redirect envs into
+    # the egress sidecar; under docker the flag would be a silent no-op.
+    runtime_cfg = RuntimeConfig(type="docker", execd_image="busybox:latest")
+    egress_cfg = EgressConfig(
+        image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True
+    )
+    with pytest.raises(ValidationError, match="mesh_compat requires runtime.type = 'kubernetes'"):
+        AppConfig(runtime=runtime_cfg, egress=egress_cfg)
+
+    kubernetes_runtime = RuntimeConfig(type="kubernetes", execd_image="busybox:latest")
+    assert AppConfig(runtime=kubernetes_runtime, egress=egress_cfg).egress.mesh_compat is True
+
+
+def test_mesh_proxy_uid_rejects_the_egress_mitmproxy_uid():
+    # 10042 is the egress image's fixed mitmproxy UID: a mesh_proxy_uid
+    # collision would make every mesh-compat interception exemption unable to
+    # tell the mesh proxy's sockets apart from mitmproxy's own.
+    with pytest.raises(ValidationError, match="reserved for the egress image's mitmproxy user"):
+        EgressConfig(
+            image="egress:latest",
+            mode=EGRESS_MODE_DNS_NFT,
+            mesh_compat=True,
+            mesh_proxy_uid=config_module.EGRESS_MITMPROXY_UID,
+        )
+    # Rejected even without mesh_compat: the field has no other purpose, and a
+    # latent collision must not survive until mesh_compat is switched on.
+    with pytest.raises(ValidationError, match="mesh_proxy_uid"):
+        EgressConfig(image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_proxy_uid=10042)
+    cfg = EgressConfig(
+        image="egress:latest", mode=EGRESS_MODE_DNS_NFT, mesh_compat=True, mesh_proxy_uid=1337
+    )
+    assert cfg.mesh_proxy_uid == 1337
+
+
 def test_server_config_defaults_include_max_sandbox_timeout():
     server_cfg = ServerConfig()
     assert server_cfg.max_sandbox_timeout_seconds is None
