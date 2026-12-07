@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const withdrawalEchoPeerV6 = "2001:db8:a::9"
+
 // Run only as the peer subprocess; the client and its egress filter live in a
 // different network namespace, so infrastructure and loopback accepts do not match.
 func TestWithdrawalEchoPeer(t *testing.T) {
@@ -26,44 +28,64 @@ func TestWithdrawalEchoPeer(t *testing.T) {
 	if ready == "" {
 		return
 	}
-	for _, port := range strings.Split(os.Getenv("OPENSANDBOX_WITHDRAWAL_PEER_PORTS"), ",") {
-		l, err := net.Listen("tcp4", net.JoinHostPort("", port))
-		require.NoError(t, err)
-		defer l.Close()
-		go func() {
-			for {
-				c, err := l.Accept()
-				if err != nil {
-					return
+	networks := []string{"tcp4"}
+	if os.Getenv("OPENSANDBOX_WITHDRAWAL_PEER_IPV6") == "true" {
+		networks = append(networks, "tcp6")
+	}
+	for _, network := range networks {
+		for _, port := range strings.Split(os.Getenv("OPENSANDBOX_WITHDRAWAL_PEER_PORTS"), ",") {
+			l, err := net.Listen(network, net.JoinHostPort("", port))
+			require.NoError(t, err)
+			defer l.Close()
+			go func() {
+				for {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
 				}
-				go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
-			}
-		}()
+			}()
+		}
 	}
 	require.NoError(t, os.WriteFile(ready, nil, 0o600))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	<-ctx.Done()
 }
 
 func startWithdrawalEchoPeer(t *testing.T, ctx context.Context, ports ...string) {
 	t.Helper()
+	startWithdrawalEchoPeerWithFamily(t, ctx, false, ports...)
+}
+
+func startWithdrawalEchoPeerWithFamily(t *testing.T, ctx context.Context, ipv6 bool, ports ...string) {
+	t.Helper()
 	ready := filepath.Join(t.TempDir(), "ready")
 	peer := exec.CommandContext(ctx, "unshare", "--net", os.Args[0], "-test.run=^TestWithdrawalEchoPeer$")
-	peer.Env = append(os.Environ(), "OPENSANDBOX_WITHDRAWAL_PEER_READY="+ready, "OPENSANDBOX_WITHDRAWAL_PEER_PORTS="+strings.Join(ports, ","))
+	peer.Env = append(os.Environ(), "OPENSANDBOX_WITHDRAWAL_PEER_READY="+ready,
+		"OPENSANDBOX_WITHDRAWAL_PEER_PORTS="+strings.Join(ports, ","),
+		"OPENSANDBOX_WITHDRAWAL_PEER_IPV6="+strconv.FormatBool(ipv6))
 	peer.Stdout, peer.Stderr = os.Stdout, os.Stderr
 	require.NoError(t, peer.Start())
 	t.Cleanup(func() { _ = peer.Process.Kill(); _ = peer.Wait() })
 	require.Eventually(t, func() bool { _, err := os.Stat(ready); return err == nil }, 4*time.Second, 10*time.Millisecond)
 	pid := strconv.Itoa(peer.Process.Pid)
-	for _, cmd := range [][]string{
+	commands := [][]string{
 		{"ip", "link", "add", "client0", "type", "veth", "peer", "name", "origin0", "netns", pid},
 		{"ip", "addr", "add", "198.18.0.1/29", "dev", "client0"},
 		{"ip", "link", "set", "client0", "up"},
 		{"nsenter", "-t", pid, "-n", "ip", "addr", "add", "198.18.0.2/29", "dev", "origin0"},
 		{"nsenter", "-t", pid, "-n", "ip", "addr", "add", "198.18.0.3/29", "dev", "origin0"},
 		{"nsenter", "-t", pid, "-n", "ip", "link", "set", "origin0", "up"},
-	} {
+	}
+	if ipv6 {
+		commands = append(commands,
+			[]string{"ip", "-6", "addr", "add", "2001:db8:a::1/64", "dev", "client0", "nodad"},
+			[]string{"nsenter", "-t", pid, "-n", "ip", "-6", "addr", "add", withdrawalEchoPeerV6 + "/64", "dev", "origin0", "nodad"},
+		)
+	}
+	for _, cmd := range commands {
 		out, err := exec.CommandContext(ctx, cmd[0], cmd[1:]...).CombinedOutput()
 		require.NoError(t, err, "%s: %s", cmd, out)
 	}
@@ -71,7 +93,7 @@ func startWithdrawalEchoPeer(t *testing.T, ctx context.Context, ports ...string)
 
 func openWithdrawalStream(t *testing.T, host, port string) net.Conn {
 	t.Helper()
-	c, err := net.DialTimeout("tcp4", net.JoinHostPort(host, port), time.Second)
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), time.Second)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 	require.NoError(t, withdrawalEcho(c, 1))
@@ -100,7 +122,11 @@ func withdrawalEcho(c net.Conn, mark byte) error {
 func requireWithdrawalDrop(t *testing.T, ctx context.Context, c net.Conn, mark byte) {
 	t.Helper()
 	dst := c.RemoteAddr().(*net.TCPAddr)
-	match := fmt.Sprintf("ip daddr %s tcp sport %d tcp dport %d tcp flags & psh == psh", dst.IP, c.LocalAddr().(*net.TCPAddr).Port, dst.Port)
+	family := "ip"
+	if dst.IP.To4() == nil {
+		family = "ip6"
+	}
+	match := fmt.Sprintf("%s daddr %s tcp sport %d tcp dport %d tcp flags & psh == psh", family, dst.IP, c.LocalAddr().(*net.TCPAddr).Port, dst.Port)
 	script := fmt.Sprintf(`table inet withdrawal_probe {
 		chain before { type filter hook output priority -1; policy accept; %s counter; }
 		chain after  { type filter hook output priority 1; policy accept; %s counter; }
@@ -120,4 +146,24 @@ func requireWithdrawalDrop(t *testing.T, ctx context.Context, c net.Conn, mark b
 		require.Contains(t, string(out), "counter packets ")
 		require.Equal(t, hook == "after", strings.Contains(string(out), "counter packets 0 bytes"), "%s: %s", dst, out)
 	}
+}
+
+func requireWithdrawalSYNDrop(t *testing.T, host, port string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 300*time.Millisecond)
+	if conn != nil {
+		require.NoError(t, conn.Close())
+	}
+	var timeout net.Error
+	require.ErrorAs(t, err, &timeout, "%s:%s: a new SYN must be filtered", host, port)
+	require.True(t, timeout.Timeout(), "%s:%s: a new SYN must be filtered", host, port)
+}
+
+func kernelHasSetElement(t *testing.T, ctx context.Context, set, key string) bool {
+	t.Helper()
+	out, err := exec.CommandContext(ctx, "nft", "get", "element", "inet", tableName, set, "{", key, "}").CombinedOutput()
+	if err != nil {
+		require.Contains(t, string(out), "No such file or directory", "%s %s", set, key)
+	}
+	return err == nil
 }

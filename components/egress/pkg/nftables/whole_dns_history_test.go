@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,11 @@ func staticHistory(hosts int, keep wholeDNSEstablishedKeep) EstablishedDrops {
 		keeps[staticHistoryAddress(i)] = keep
 	}
 	return EstablishedDrops{CatchAll: true, guardWholeDNS: true, wholeDNSKeeps: keeps}
+}
+
+func confirmedHistoryRefs(keeps map[netip.Addr]wholeDNSEstablishedKeep) wholeDNSGroupRefs {
+	var b strings.Builder
+	return writeWholeDNSEstablishedKeeps(&b, keeps, false)
 }
 
 type staticHistoryWriter struct {
@@ -77,7 +83,7 @@ func TestWholeDNSHistoryRebuildCountsFinalCoalescedProjection(t *testing.T) {
 			splitting[0].Lo = 1
 			d := staticHistory(entryQuotaHosts, wholeDNSEstablishedKeep{ports: prior})
 			d.wholeDNSKeeps[split] = wholeDNSEstablishedKeep{ports: splitting}
-			m.setLastDropsLocked(d, m.now())
+			m.setLastDropsLocked(d, m.now(), wholeDNSGroupRefs{})
 			next := mustPolicy(t, fmt.Sprintf(`{"egress":[{"action":"allow","target":"a.example"},{"action":"allow","target":%q,"ports":[2]}]}`, split.String()))
 			before := w.writes
 			err := m.ApplyStatic(ctx, next)
@@ -90,8 +96,9 @@ func TestWholeDNSHistoryRebuildCountsFinalCoalescedProjection(t *testing.T) {
 
 			// Projection splits 1–3 at one host, but the live grant at the
 			// other coalesces 256 intervals. Only the final result fits.
+			m.setLastDropsLocked(EstablishedDrops{}, time.Time{}, wholeDNSGroupRefs{})
 			require.NoError(t, m.AddResolvedDomain(ctx, "a.example", []ResolvedIP{{Addr: merge}}))
-			m.setLastDropsLocked(d, m.now())
+			m.setLastDropsLocked(d, m.now(), wholeDNSGroupRefs{})
 			before = w.writes
 			require.NoError(t, m.ApplyStatic(ctx, next))
 			require.Equal(t, before+1, w.writes)
@@ -130,7 +137,7 @@ func TestWholeDNSHistoryRebuildReleasesOnlyRetiredHosts(t *testing.T) {
 				now = now.Add(ClampTTL(0) + time.Second)
 			}
 			require.NoError(t, m.AddResolvedDomain(ctx, "fresh.example", []ResolvedIP{{Addr: fresh}}))
-			m.setLastDropsLocked(ack, now)
+			m.setLastDropsLocked(ack, now, confirmedHistoryRefs(ack.wholeDNSKeeps))
 			failure := errors.New("replacement not acknowledged")
 			w.err = &ApplyError{Effect: tc.effect, Err: failure}
 			before := w.writes
@@ -138,9 +145,12 @@ func TestWholeDNSHistoryRebuildReleasesOnlyRetiredHosts(t *testing.T) {
 			require.Equal(t, before+1, w.writes)
 			require.Same(t, old, m.domainPolicy)
 			require.Len(t, m.lastDrops.wholeDNSKeeps, staticHistoryHosts)
+			historyGroup(t, m.wholeDNSReadmission.groups, allTCP, staticHistoryHosts)
 			require.True(t, m.lastDrops.MatchesFlow(fresh, 443))
 			if tc.effect == ApplyUnknown {
 				require.ErrorIs(t, m.AddResolvedDomain(ctx, "fresh.example", []ResolvedIP{{Addr: fresh}}), errStaticStateUncertain)
+			} else {
+				require.ErrorIs(t, m.AddResolvedDomain(ctx, "fresh.example", []ResolvedIP{{Addr: fresh}}), errWholeDNSHistoryHosts)
 			}
 			w.err = nil
 			before = w.writes
@@ -162,6 +172,13 @@ func TestWholeDNSHistoryRebuildReleasesOnlyRetiredHosts(t *testing.T) {
 				require.Len(t, m.lastDrops.wholeDNSKeeps, 1)
 				require.NotContains(t, m.tracker.dynamicIPs, kept)
 			}
+			count := len(m.lastDrops.wholeDNSKeeps)
+			group := historyGroup(t, m.wholeDNSReadmission.groups, allTCP, count)
+			late := netip.MustParseAddr("198.19.0.3")
+			require.NoError(t, m.AddResolvedDomain(ctx, "fresh.example", []ResolvedIP{{Addr: late}}))
+			require.Contains(t, w.last, "198.19.0.3 : jump "+group+" }")
+			require.NotContains(t, w.last, "add chain", "late observation uses the installed static target")
+			require.Equal(t, group, historyGroup(t, m.wholeDNSReadmission.groups, allTCP, count+1))
 			keeps := m.lastDrops.wholeDNSKeeps
 			require.NoError(t, m.ApplyStatic(ctx, next))
 			require.Equal(t, keeps, m.lastDrops.wholeDNSKeeps)
@@ -194,7 +211,7 @@ func TestStaticHistoryQuotaReplansWhenLiveAdmissionExpires(t *testing.T) {
 				// This still-live address is already charged to history.
 				require.NoError(t, m.AddResolvedDomain(ctx, "b.example", []ResolvedIP{{Addr: staticHistoryAddress(0)}}))
 			}
-			m.setLastDropsLocked(history, now)
+			m.setLastDropsLocked(history, now, wholeDNSGroupRefs{})
 			before := w.writes
 			require.ErrorIs(t, m.ApplyStatic(ctx, next), errWholeDNSHistoryHosts)
 			require.Equal(t, before, w.writes, "a real overflow must not write")
@@ -234,7 +251,7 @@ func TestStaticHistoryQuotaRetryAfterCarryExpiry(t *testing.T) {
 			require.NoError(t, m.AddResolvedDomain(ctx, "a.example", []ResolvedIP{{Addr: live}}))
 			timedUpstream := netip.MustParseAddr("203.0.113.10")
 			require.NoError(t, m.AddUpstreamProxyIPs(ctx, []ResolvedIP{{Addr: timedUpstream}}))
-			m.setLastDropsLocked(staticHistory(staticHistoryHosts, wholeDNSEstablishedKeep{ports: allTCP, other: true}), committed)
+			m.setLastDropsLocked(staticHistory(staticHistoryHosts, wholeDNSEstablishedKeep{ports: allTCP, other: true}), committed, wholeDNSGroupRefs{})
 			deadline := m.tracker.dynamicIPs[live]
 			before := w.writes
 			require.ErrorIs(t, m.ApplyStatic(ctx, p), errWholeDNSHistoryHosts)
@@ -281,7 +298,7 @@ func TestWholeDNSHistoryProjectsRemainingPortsAndFamilies(t *testing.T) {
 		wholeDNSKeeps: history,
 		Prefixes:      []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
 		PortDrops:     []EstablishedPortDrop{{Prefix: netip.MustParsePrefix("::/0"), Ranges: tcpSpans{{Lo: 10, Hi: 60}}}},
-	}, m.now())
+	}, m.now(), wholeDNSGroupRefs{})
 	p := mustPolicy(t, `{"egress":[{"action":"allow","ports":[30]},{"action":"allow","target":"0.0.0.0/0","ports":[40]},{"action":"deny","target":"2001:db8::2","ports":[55]}]}`)
 	require.NoError(t, m.ApplyStatic(ctx, p))
 	require.Equal(t, map[netip.Addr]wholeDNSEstablishedKeep{
@@ -369,15 +386,22 @@ func TestWholeDNSHistoryAdmissionAcrossDisjointLateWindows(t *testing.T) {
 	old := mustPolicy(t, `{"egress":[{"action":"allow","target":"a.example"},{"action":"deny","ports":[102,105,126,129]}]}`)
 	next := mustPolicy(t, `{"egress":[{"action":"allow","target":"a.example"},{"action":"deny","ports":[103,105,126,128]}]}`)
 	require.NoError(t, m.ApplyStatic(ctx, old))
-	m.setLastDropsLocked(EstablishedDrops{
+	drops := EstablishedDrops{
 		guardWholeDNS: true,
 		PortDrops:     []EstablishedPortDrop{{Addr: addr, Ranges: tcpSpans{{Lo: 100, Hi: 110}, {Lo: 120, Hi: 130}}}},
 		KeepPorts:     []EstablishedPortDrop{{Addr: addr, Ranges: tcpSpans{{Lo: 109, Hi: 123}}}},
-	}, m.now())
+	}
+	_, refs, err := buildRuleset(old, m.opts, drops)
+	require.NoError(t, err)
+	m.setLastDropsLocked(drops, m.now(), refs)
 	require.NoError(t, m.AddResolvedDomain(ctx, "a.example", []ResolvedIP{{Addr: addr}}))
+	want := tcpSpans{{Lo: 100, Hi: 101}, {Lo: 103, Hi: 104}, {Lo: 106, Hi: 108}, {Lo: 124, Hi: 125}, {Lo: 127, Hi: 128}, {Lo: 130, Hi: 130}}
+	require.Equal(t, wholeDNSEstablishedKeep{ports: want}, m.lastDrops.wholeDNSKeeps[addr], "the observation captures only uncovered admitted ports in both windows")
+	require.True(t, m.lastDrops.MatchesFlow(addr, 105), "a denied port acquires no history")
+	require.False(t, m.lastDrops.MatchesFlow(addr, 121), "the durable keep still straddles both windows")
 	require.NoError(t, m.ApplyStatic(ctx, old))
 	prior := m.lastDrops.wholeDNSKeeps[addr]
-	require.Equal(t, tcpSpans{{Lo: 100, Hi: 101}, {Lo: 103, Hi: 104}, {Lo: 106, Hi: 108}, {Lo: 124, Hi: 125}, {Lo: 127, Hi: 128}, {Lo: 130, Hi: 130}}, prior.ports)
+	require.Equal(t, want, prior.ports)
 	require.NoError(t, m.ApplyStatic(ctx, next))
 	require.Equal(t, tcpSpans{{Lo: 100, Hi: 104}, {Lo: 106, Hi: 108}, {Lo: 124, Hi: 125}, {Lo: 127, Hi: 130}}, m.lastDrops.wholeDNSKeeps[addr].ports)
 	require.True(t, m.lastDrops.MatchesFlow(addr, 105), "denied in both views")
@@ -420,7 +444,7 @@ func TestWholeDNSHistoryReloadPreservesAdmissionWitnessDeadline(t *testing.T) {
 					installed.DenyAddrs = []netip.Addr{addr}
 					want = later
 				}
-				m.setLastDropsLocked(installed, m.now())
+				m.setLastDropsLocked(installed, m.now(), wholeDNSGroupRefs{})
 				plan := staticApplyPlan{
 					drops: drops,
 					domains: map[string]*resolvedDomain{
@@ -464,7 +488,6 @@ func TestWholeDNSHistoryDenseOppositeDeniesAllocateForTheFinalMask(t *testing.T)
 		start := time.Unix(1000, 0)
 		now := start
 		m, w := staticHistoryManager(&now, Options{})
-		seedWithdrawnPolicy(t, m, `{"defaultAction":"allow"}`)
 		require.NoError(t, m.ApplyStatic(ctx, old))
 		for first := 0; first < hosts; first += maxDomainAddresses {
 			i := first / maxDomainAddresses
@@ -474,6 +497,11 @@ func TestWholeDNSHistoryDenseOppositeDeniesAllocateForTheFinalMask(t *testing.T)
 			}
 			require.NoError(t, m.AddResolvedDomain(ctx, owners[i], answer))
 		}
+		// Isolate ordinary capture: the answers have not yet contributed
+		// half-masks through B's immediate capture path.
+		wide := mustPolicy(t, `{"defaultAction":"allow"}`)
+		drops := ComputeEstablishedDrops(wide, policy.DefaultDenyPolicy(), nil).stillRelevant(old)
+		m.setLastDropsLocked(drops, now, wholeDNSGroupRefs{})
 		now = now.Add(3 * time.Second)
 		writes := w.writes
 		var before, after runtime.MemStats
@@ -543,7 +571,7 @@ func TestWholeDNSHistoryUsesOnlyConfirmedLiveGrants(t *testing.T) {
 	w.err = &ApplyError{Effect: ApplyUnknown, Err: fail}
 	require.ErrorIs(t, grant("pending", pending), fail)
 	w.err = nil
-	m.setLastDropsLocked(EstablishedDrops{CatchAll: true, guardWholeDNS: true}, now)
+	m.setLastDropsLocked(EstablishedDrops{CatchAll: true, guardWholeDNS: true}, now, wholeDNSGroupRefs{})
 	require.NoError(t, m.ApplyStatic(ctx, closed))
 	for _, addr := range []netip.Addr{v4, v6} {
 		require.False(t, m.lastDrops.MatchesFlow(addr, 8443), "mapped or zoned literal must not deny a different packet identity: %s", addr)
@@ -568,7 +596,7 @@ func TestWholeDNSHistoryCompactsCoalescedManagerWrites(t *testing.T) {
 		answer[i].Addr = staticHistoryAddress(i)
 	}
 	require.NoError(t, m.AddResolvedDomain(ctx, "a.example", answer))
-	m.setLastDropsLocked(staticHistory(len(answer), wholeDNSEstablishedKeep{ports: ports, other: true}), m.now())
+	m.setLastDropsLocked(staticHistory(len(answer), wholeDNSEstablishedKeep{ports: ports, other: true}), m.now(), wholeDNSGroupRefs{})
 	failure := errors.New("write did not reach nft")
 	w.err = &ApplyError{Effect: ApplyUnchanged, Err: failure}
 	require.ErrorIs(t, m.ApplyStatic(ctx, p), failure)
@@ -605,7 +633,7 @@ func TestWholeDNSHistoryNoOpCompactsBorrowedStorageAfterAcknowledgment(t *testin
 		empty: {ports: oversized[:0:0], other: true},
 		small: {ports: modest, other: true},
 	}
-	m.setLastDropsLocked(EstablishedDrops{CatchAll: true, guardWholeDNS: true, wholeDNSKeeps: history}, m.now())
+	m.setLastDropsLocked(EstablishedDrops{CatchAll: true, guardWholeDNS: true, wholeDNSKeeps: history}, m.now(), wholeDNSGroupRefs{})
 	unknown := errors.New("acknowledgment lost")
 	w.err = &ApplyError{Effect: ApplyUnknown, Err: unknown}
 	require.ErrorIs(t, m.ApplyStatic(ctx, p), unknown)

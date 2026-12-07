@@ -234,6 +234,35 @@ func (t *connectionTracker) clearPreviousActiveIPsLocked() {
 	t.previousActiveGrace = time.Time{}
 }
 
+// Clear stale credit per owner. A live owner can still be owed its closing
+// poll even when the shared timestamp has elapsed.
+func (m *Manager) pruneExpiredReclaimCreditLocked(now time.Time) {
+	t := m.tracker
+	if len(t.previousActiveIPs) != 0 && !t.previousActiveGrace.After(now) {
+		for _, domain := range m.domains {
+			for addr, lease := range domain.addresses {
+				if !lease.deadline().After(now) && t.previouslyCredited(addr, lease.tcpUntil) {
+					lease.tcpUntil = time.Time{}
+					domain.addresses[addr] = lease
+				}
+			}
+		}
+	}
+	for addr, expiry := range t.dynamicIPs {
+		if !expiry.After(now) {
+			// Leave direct permits and closing credit to the normal poll.
+			if _, direct := t.directIPs[addr]; direct {
+				continue
+			}
+			delete(t.dynamicIPs, addr)
+			delete(t.previousActiveIPs, addr)
+		}
+	}
+	if len(t.previousActiveIPs) == 0 {
+		t.previousActiveGrace = time.Time{}
+	}
+}
+
 func (t *connectionTracker) clear() {
 	t.dynamicIPs = make(map[netip.Addr]time.Time)
 	t.directIPs = nil

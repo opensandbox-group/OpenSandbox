@@ -104,11 +104,11 @@ func TestDropTelemetryEveryDrop(t *testing.T) {
 
 func TestDropTelemetryAlternateDropForms(t *testing.T) {
 	cases := map[string]droptelemetry.Reason{
-		"add rule inet opensandbox egress tcp dport 443 drop":                                          "doh",
-		"add rule inet opensandbox egress tcp dport { 1-21, 444-65535 } drop":                          "port_deny",
-		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 tcp dport { 22 } drop":                 "port_deny",
-		"add rule inet opensandbox egress ip6 daddr 2001:db8::/64 ct state established,related drop":   "established_revoke",
-		"add rule inet opensandbox egress tcp dport { 22, 100-200 } ct state established,related drop": "established_revoke",
+		"add rule inet opensandbox egress tcp dport 443 drop":                                                          "doh",
+		"add rule inet opensandbox egress tcp dport { 1-21, 444-65535 } drop":                                          "port_deny",
+		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 tcp dport { 22 } drop":                                 "port_deny",
+		"add rule inet opensandbox established_withdrawal ip6 daddr 2001:db8::/64 ct state established,related drop":   "established_revoke",
+		"add rule inet opensandbox established_withdrawal tcp dport { 22, 100-200 } ct state established,related drop": "established_revoke",
 	}
 	for line, reason := range cases {
 		require.Equal(t, reason, dropReason(line))
@@ -181,9 +181,10 @@ func TestDropTelemetryReplansExpiredHistoryBeforeSubmission(t *testing.T) {
 			p := mustPolicy(t, `{"egress":[{"action":"allow","target":"leases.example"}]}`)
 			require.NoError(t, m.ApplyStatic(ctx, p))
 			history := staticHistory(1, wholeDNSEstablishedKeep{ports: allTCP, other: true})
-			m.setLastDropsLocked(history, now)
 			short, long := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")
 			require.NoError(t, m.AddResolvedDomain(ctx, "leases.example", []ResolvedIP{{Addr: short, TTL: time.Minute}, {Addr: long, TTL: 2 * time.Minute}}))
+			// Keep this about static capture, not the earlier dynamic acknowledgment.
+			m.setLastDropsLocked(history, now, wholeDNSGroupRefs{})
 			now = now.Add(119 * time.Second)
 			wantWrites := w.writes + 1
 			if missing {
