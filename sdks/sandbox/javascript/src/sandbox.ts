@@ -76,8 +76,6 @@ const unavailableIsolation: IsolationService = {
       available: false,
       setpriv_available: false,
       userns_available: false,
-      commit_supported: false,
-      diff_supported: false,
     });
   },
   list(): Promise<IsolatedSessionSummary[]> {

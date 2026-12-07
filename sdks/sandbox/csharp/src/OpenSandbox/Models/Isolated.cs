@@ -139,29 +139,10 @@ public record IsolatedCapabilities(
     [property: JsonPropertyName("isolator")] string? Isolator = null,
     [property: JsonPropertyName("version")] string? Version = null,
     [property: JsonPropertyName("message")] string? Message = null,
-    [property: JsonPropertyName("commit_supported")] bool CommitSupported = false,
-    [property: JsonPropertyName("diff_supported")] bool DiffSupported = false,
     [property: JsonPropertyName("setpriv_available")] bool SetprivAvailable = false,
     [property: JsonPropertyName("userns_available")] bool UsernsAvailable = false,
     [property: JsonPropertyName("hardening")] HardeningStatus? Hardening = null
-)
-{
-    public void Deconstruct(
-        out bool available,
-        out string? isolator,
-        out string? version,
-        out string? message,
-        out bool commitSupported,
-        out bool diffSupported)
-    {
-        available = Available;
-        isolator = Isolator;
-        version = Version;
-        message = Message;
-        commitSupported = CommitSupported;
-        diffSupported = DiffSupported;
-    }
-}
+);
 
 /// <summary>execd init-mode and workload-hardening state (OSEP-0018).</summary>
 public record HardeningStatus(

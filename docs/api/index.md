@@ -198,7 +198,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `POST /session/{sessionId}/directories` - Create directories
 - `DELETE /session/{sessionId}/directories` - Delete directories
 
-`GET /session/{sessionId}/diff` and `POST /session/{sessionId}/commit` appear in the contract but are not implemented in the current execd: both return `503` with a not-supported error, and capabilities report `diff_supported: false` and `commit_supported: false`. Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
+Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
 
 ### 4. egress-api.yaml
 

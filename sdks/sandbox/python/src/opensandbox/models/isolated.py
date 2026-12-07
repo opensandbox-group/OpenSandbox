@@ -436,12 +436,6 @@ class IsolatedCapabilities(BaseModel):
     userns_available: bool = Field(
         default=False, description="Whether userns uid mode is available"
     )
-    commit_supported: bool = Field(
-        default=False, description="Whether commit is supported"
-    )
-    diff_supported: bool = Field(
-        default=False, description="Whether diff is supported"
-    )
     hardening: HardeningStatus | None = Field(
         default=None,
         description="execd init-mode and workload-hardening state (OSEP-0018)",
