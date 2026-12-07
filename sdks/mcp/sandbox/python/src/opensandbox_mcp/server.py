@@ -470,6 +470,10 @@ def register_tools(
         # runs outside the lock so a slow connect can't stall unrelated
         # tool calls. Same-id connects still coalesce onto one task.
         async with state.lock:
+            if sandbox_id in pause_resume_controller.pausing_ids:
+                raise ToolError(
+                    f"Sandbox {sandbox_id} is currently pausing; wait for pause to finish and call sandbox_resume."
+                )
             sandbox = state.sandboxes.get(sandbox_id)
             if sandbox is not None:
                 return sandbox
@@ -490,6 +494,12 @@ def register_tools(
         result = await asyncio.shield(task)
         if isinstance(result, Exception):
             raise result
+        if sandbox_id in pause_resume_controller.pausing_ids:
+            if task not in pause_resume_controller.cleanup_scheduled_tasks:
+                await asyncio.shield(result.close())
+            raise ToolError(
+                f"Sandbox {sandbox_id} is currently pausing; wait for pause to finish and call sandbox_resume."
+            )
         return result
 
     @tool()
@@ -844,13 +854,43 @@ def register_tools(
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + timeout_delta.total_seconds()
                 poll_seconds = poll_delta.total_seconds()
-                manager = await SandboxManager.create(
-                    connection_config=_borrowed_config(state)
-                )
                 last_state = "unknown"
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise ToolError(
+                        f"Timed out after {timeout_seconds}s waiting for sandbox "
+                        f"{sandbox_id} to reach Paused (last state={last_state})."
+                    )
+                try:
+                    manager = await asyncio.wait_for(
+                        SandboxManager.create(
+                            connection_config=_borrowed_config(state)
+                        ),
+                        timeout=remaining,
+                    )
+                except (asyncio.TimeoutError, TimeoutError) as exc:
+                    raise ToolError(
+                        f"Timed out after {timeout_seconds}s waiting for sandbox "
+                        f"{sandbox_id} to reach Paused (last state={last_state})."
+                    ) from exc
                 saw_non_running = False
                 while True:
-                    info = await manager.get_sandbox_info(sandbox_id)
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise ToolError(
+                            f"Timed out after {timeout_seconds}s waiting for sandbox "
+                            f"{sandbox_id} to reach Paused (last state={last_state})."
+                        )
+                    try:
+                        info = await asyncio.wait_for(
+                            manager.get_sandbox_info(sandbox_id),
+                            timeout=remaining,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError) as exc:
+                        raise ToolError(
+                            f"Timed out after {timeout_seconds}s waiting for sandbox "
+                            f"{sandbox_id} to reach Paused (last state={last_state})."
+                        ) from exc
                     state_str = (info.status.state or "").strip()
                     state_upper = state_str.upper()
                     reason_str = (info.status.reason or "").strip()

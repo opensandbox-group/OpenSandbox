@@ -1109,14 +1109,15 @@ async def test_sandbox_pause_wait_true_polls_until_paused_and_handles_failures(
 async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
     server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression (PR #3409): connects started during the wait=True polling window
-    must be fenced from populating state.sandboxes and retired cleanly even if
-    they finish after pause+resume."""
+    """Regression (PR #3409): while wait=True polling is active, both explicit
+    sandbox_connect and auto-connect data tools (connect_if_missing=True) must be
+    rejected before executing against a snapshotting sandbox, and pre-pause
+    in-flight auto-connects resolving during polling must also be rejected."""
     fake, state = server
     poll_entered = asyncio.Event()
     allow_paused = asyncio.Event()
-    slow_connect_entered = asyncio.Event()
-    slow_connect_release = asyncio.Event()
+    pre_pause_connect_entered = asyncio.Event()
+    pre_pause_connect_release = asyncio.Event()
 
     class _PollingManager(_FakeManager):
         polls = 0
@@ -1131,27 +1132,36 @@ async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
 
     monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _PollingManager)
 
-    fast_mid_pause = _FakeSandbox("sbx-poll-race")
-    slow_mid_pause = _FakeSandbox("sbx-poll-race")
+    pre_pause_late = _FakeSandbox("sbx-poll-race")
     resumed_after = _FakeSandbox("sbx-poll-race")
-    connect_count = 0
+    connect_calls = 0
 
     class _FakeSandboxModule:
         @staticmethod
         async def connect(sandbox_id: str, connection_config=None, **kwargs):
-            nonlocal connect_count
-            connect_count += 1
-            if connect_count == 1:
-                return fast_mid_pause
-            slow_connect_entered.set()
-            await slow_connect_release.wait()
-            return slow_mid_pause
+            nonlocal connect_calls
+            connect_calls += 1
+            if connect_calls == 1:
+                pre_pause_connect_entered.set()
+                await pre_pause_connect_release.wait()
+                return pre_pause_late
+            raise AssertionError(
+                "Sandbox.connect must not be called while pausing_ids fence is active"
+            )
 
         @staticmethod
         async def resume(sandbox_id: str, connection_config=None, **kwargs):
             return resumed_after
 
     monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    # Start an auto-connect before pause begins, then hold it until mid-polling.
+    pre_pause_ls_task = asyncio.create_task(
+        fake.tools["file_list_directory"](
+            "sbx-poll-race", "/", connect_if_missing=True
+        )
+    )
+    await asyncio.wait_for(pre_pause_connect_entered.wait(), timeout=1)
 
     pause_task = asyncio.create_task(
         fake.tools["sandbox_pause"](
@@ -1164,23 +1174,33 @@ async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
     with pytest.raises(ToolError, match="currently pausing"):
         await fake.tools["sandbox_connect"]("sbx-poll-race")
 
-    # 2. Fast auto-connect completing during wait=True polling must not stay in state.sandboxes.
-    await fake.tools["file_list_directory"](
-        "sbx-poll-race", "/", connect_if_missing=True
-    )
-    for _ in range(3):
-        await asyncio.sleep(0)
-    assert "sbx-poll-race" not in state.sandboxes
-    assert fast_mid_pause.closed is True
-
-    # 3. Slow auto-connect starting during wait=True polling and finishing AFTER pause+resume
-    #    must be retired on pause exit so it never overwrites resumed_after.
-    slow_ls_task = asyncio.create_task(
-        fake.tools["file_list_directory"](
+    # 2. Data tools with connect_if_missing=True (and False) during wait=True polling
+    #    must be rejected immediately without calling Sandbox.connect or mutating files.
+    with pytest.raises(ToolError, match="currently pausing"):
+        await fake.tools["file_list_directory"](
             "sbx-poll-race", "/", connect_if_missing=True
         )
-    )
-    await asyncio.wait_for(slow_connect_entered.wait(), timeout=1)
+    with pytest.raises(ToolError, match="currently pausing"):
+        await fake.tools["file_write"](
+            "sbx-poll-race", "/race.txt", "stale", connect_if_missing=True
+        )
+    with pytest.raises(ToolError, match="currently pausing"):
+        await fake.tools["file_list_directory"](
+            "sbx-poll-race", "/", connect_if_missing=False
+        )
+    assert connect_calls == 1
+    assert "sbx-poll-race" not in state.sandboxes
+
+    # 3. Pre-pause auto-connect finishing while wait=True polling is still active
+    #    must be rejected before running list_directory and closed cleanly.
+    pre_pause_connect_release.set()
+    with pytest.raises(ToolError, match="currently pausing"):
+        await asyncio.wait_for(pre_pause_ls_task, timeout=1)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert pre_pause_late.files.list_calls == []
+    assert pre_pause_late.closed is True
+    assert "sbx-poll-race" not in state.sandboxes
 
     allow_paused.set()
     pause_res = await asyncio.wait_for(pause_task, timeout=1)
@@ -1189,15 +1209,7 @@ async def test_sandbox_pause_wait_true_fences_connects_during_polling_window(
 
     await fake.tools["sandbox_resume"]("sbx-poll-race")
     assert state.sandboxes.get("sbx-poll-race") is resumed_after
-
-    slow_connect_release.set()
-    await asyncio.wait_for(slow_ls_task, timeout=1)
-    for _ in range(5):
-        await asyncio.sleep(0)
-
-    assert state.sandboxes.get("sbx-poll-race") is resumed_after
     assert resumed_after.closed is False
-    assert slow_mid_pause.closed is True
 
 
 async def test_sandbox_pause_wait_true_detects_k8s_batchsandbox_pause_failure(
@@ -1354,3 +1366,61 @@ async def test_sandbox_pause_wait_true_releases_fence_when_pre_poll_close_cancel
             poll_interval_ms=5,
         )
     assert "sbx-fence-err" not in state.sandboxes.controller.pausing_ids
+
+
+async def test_sandbox_pause_wait_true_enforces_deadline_around_slow_status_requests(
+    server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (PR #3409): slow or hung get_sandbox_info calls (including SDK
+    retries with 30s default request timeouts) must be bounded by the remaining
+    timeout_seconds deadline rather than stalling past it."""
+    fake, state = server
+
+    class _SlowInfoManager(_FakeManager):
+        calls = 0
+
+        async def get_sandbox_info(self, sandbox_id: str) -> SandboxInfo:
+            _SlowInfoManager.calls += 1
+            if sandbox_id == "sbx-hang-after-pausing" and _SlowInfoManager.calls == 1:
+                return _make_sandbox_info(sandbox_id, state="Pausing")
+            await asyncio.sleep(30)
+            return _make_sandbox_info(sandbox_id, state="Paused")
+
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _SlowInfoManager)
+
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with pytest.raises(
+        ToolError,
+        match=r"Timed out after 0\.05s waiting for sandbox sbx-hang-first to reach Paused \(last state=unknown\)",
+    ):
+        await asyncio.wait_for(
+            fake.tools["sandbox_pause"](
+                "sbx-hang-first",
+                wait=True,
+                timeout_seconds=0.05,
+                poll_interval_ms=10,
+            ),
+            timeout=1,
+        )
+    assert (loop.time() - t0) < 0.5
+    assert "sbx-hang-first" not in state.sandboxes.controller.pausing_ids
+
+    _SlowInfoManager.calls = 0
+    t1 = loop.time()
+    with pytest.raises(
+        ToolError,
+        match=r"Timed out after 0\.06s waiting for sandbox sbx-hang-after-pausing to reach Paused \(last state=Pausing\)",
+    ):
+        await asyncio.wait_for(
+            fake.tools["sandbox_pause"](
+                "sbx-hang-after-pausing",
+                wait=True,
+                timeout_seconds=0.06,
+                poll_interval_ms=5,
+            ),
+            timeout=1,
+        )
+    assert (loop.time() - t1) < 0.5
+    assert "sbx-hang-after-pausing" not in state.sandboxes.controller.pausing_ids
+    assert all(m.closed for m in _SlowInfoManager.instances)
