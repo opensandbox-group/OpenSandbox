@@ -3,7 +3,7 @@ title: Per-Claim Egress for BatchSandbox Pools
 authors:
   - "@yangjj-iso"
 creation-date: 2026-12-01
-last-updated: 2026-12-01
+last-updated: 2026-12-07
 status: draft
 ---
 
@@ -26,6 +26,8 @@ The server refuses a create request that combines `extensions.poolRef` and `netw
 - Existing Pool behavior remains available. The first release is opt-in, supports single-Pod claims in enforced sidecar mode and requires the Delete recycle strategy.
 
 ## Claim identity and authority
+
+An opted-in Pool requires a valid operator-defined default claim policy. A create request supplies its initial policy through `networkPolicy` or receives an independent copy of that default. Both paths mint a fresh credential and use the same staged activation. If the selected policy is unavailable or invalid, admission stays closed.
 
 Bind every operation to the namespace, Pool UID, BatchSandbox UID, Pod UID and a monotonically increasing allocation epoch. Use UID and resource version preconditions when publishing claim state and deleting a Pod. Pod names and addresses are routing hints. The controller must verify the current reservation before using either.
 
@@ -52,7 +54,7 @@ Sidecar restarts must replay the latest acknowledged claim policy, including cha
 
 A versioned Pool capability and operator-configured server allowlist permit the combined create request only when the CRDs, controller, Lifecycle Server and egress image implement the same contract. Use a separate opted-in Pool and pin components before migrating workload creation. Existing and opted-in Pools can coexist. An old controller or a mismatched egress image must fail provisioning safely. Roll back by draining opted-in claims and switching new requests to a legacy Pool or non-pooled template mode as appropriate.
 
-- Server and admission tests cover explicit policy validation, version skew, incompatible recycle modes, credentials absent from guest-visible metadata and wrong claim or namespace rejection.
+- Server and admission tests cover explicit and omitted policies, an unavailable default, independent credentials, version skew, incompatible recycle modes, credentials absent from guest-visible metadata and wrong claim or namespace rejection.
 - Controller tests cover concurrent claims, failed acknowledgement, duplicate reconcile, stale epochs, policy and Pod identity mismatch, Pod deletion and recreation with the same name, and loss of the claim during stage or activation.
 - Egress tests cover management credential rotation and revocation, failed policy installation before activation, failure after policy update, crash and replay, and quarantine persistence across restart.
 - A real Kubernetes test uses independent claims with different allow rules, exercises both data and policy paths, then rotates and releases a claim. Verify no upstream traffic before activation or after revocation, no authorization via the prior credential, and no reuse of a partially initialized Pod.

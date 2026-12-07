@@ -318,6 +318,11 @@ class PrivilegedGoTestRunnerTests(unittest.TestCase):
 
 
 class NftGoTestRunnerTests(PrivilegedGoTestRunnerTests):
+    def test_scan_workflow_runs_kernel_and_runtime_gates(self):
+        workflow = WORKFLOW.read_text()
+        self.assertEqual(nft_package_tests_in_workflow(workflow, "./pkg/containment", "      - name: Run privileged scan containment regressions"), ["TestContainmentKernelPrivateNS", "TestContainmentIPv6KernelPrivateNS"])
+        self.assertEqual(nft_package_tests_in_workflow(workflow, ".", DROP_HEADING), ["TestScanDetectionKernelPrivateNS", "TestScanDetectPolicyKernelPrivateNS", "TestScanForwardMainKernelPrivateNS"])
+
     script = SCRIPT.with_name("ci-nft-go-test.sh")
     kind = "nft"
 

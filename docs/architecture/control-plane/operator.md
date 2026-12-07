@@ -32,6 +32,7 @@ Two contracts connect the reconcilers without coupling them:
 |---|---|
 | `replicas` | Number of sandboxes (default 1) |
 | `template` | The pod template every replica starts from |
+| `podNamePrefix` | Optional prefix applied when creating a dedicated Pod. The controller appends a suffix derived from the BatchSandbox UID and the replica index. Existing Pods retain their names when the prefix changes. |
 | `poolRef` | Allocate from a named `Pool` instead of scheduling fresh pods; mutually exclusive with `template` |
 | `shardPatches` | Per-replica patches applied on top of `template` — one replica can differ in image, env, or resources |
 | `taskTemplate` | Optional process each replica runs after allocation, executed by an in-pod task executor |
@@ -43,6 +44,8 @@ Two contracts connect the reconcilers without coupling them:
 If `poolRef` is empty, the controller can still auto-select a pool using configurable profiles: predicate plugins (capacity, image, resource, node selector) filter candidates, then a scoring plugin (least-allocated by default) picks one (`internal/controller/poolassign/`).
 
 Status separates sandbox health from task progress: `replicas` / `allocated` / `ready` and `phase` / `conditions` describe the runtime; `taskRunning` / `taskSucceed` / `taskFailed` / `taskPending` / `taskUnknown` counters plus `taskLastErrorMessage` describe tasks.
+
+When a `BatchSandbox` fails, the lifecycle API reports the active `PodFailed` condition's reason, such as `ContainerFailed`, `InitContainerFailed`, `PodFailed`, or `PodDisrupted`. `PodDisrupted` means Kubernetes reported `DisruptionTarget=True` on the failed Pod. `Evicted` alone does not imply disruption: a Pod that exceeds its own storage limit can also report `Evicted`. The message includes available container exit details, the sample Pod's reason, and the active disruption condition's reason. Clients should use `status.state == "Failed"` to detect failures in general; `FAILED` remains the fallback when there is no active `PodFailed` reason.
 
 ## Pool
 

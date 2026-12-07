@@ -73,6 +73,34 @@ func TestRunInIsolatedSession_InterruptKeepsSessionAlive(t *testing.T) {
 	}
 }
 
+// TestRunInIsolatedSession_InterruptedRunEndsIdlePeriod verifies that a run
+// counts as activity however it ends: a run cut short after the idle timeout
+// must not leave the session to the next idle collection.
+func TestRunInIsolatedSession_InterruptedRunEndsIdlePeriod(t *testing.T) {
+	runner := newTestRunner(t)
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		WorkspacePath:      t.TempDir(),
+		WorkspaceMode:      "rw",
+		IdleTimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err = runner.RunInIsolatedSession(ctx, id, "sleep 30", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("interrupted run error = %v, want context.DeadlineExceeded", err)
+	}
+
+	runner.CollectIdle()
+	if runner.lookup(id) == nil {
+		t.Fatal("idle GC removed the session right after an interrupted run")
+	}
+}
+
 // TestRunInIsolatedSession_InterruptedRunDoesNotLeakIntoNext verifies that an
 // interrupt aborts a subshell-wrapped (envs) script before its later lines
 // run, without polluting the next run's output.

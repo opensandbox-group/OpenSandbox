@@ -14,6 +14,7 @@
 
 """Renew-intent JSON parsing tests."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -33,6 +34,23 @@ def test_parse_matches_ingress_intent_shape():
     assert intent.port == 8080
     assert intent.request_uri == "/x"
     assert intent.observed_at.tzinfo is not None
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "microsecond"),
+    [
+        # Go's RFC3339Nano drops trailing zeros, so any fraction length can arrive.
+        ("2026-03-22T12:00:00.5Z", 500000),
+        ("2026-03-22T12:00:00.12Z", 120000),
+        ("2026-03-22T12:00:00.1234Z", 123400),
+        ("2026-03-22T12:00:00.12345Z", 123450),
+        ("2026-03-22T12:00:00.12345+08:00", 123450),
+    ],
+)
+def test_parse_accepts_short_fractional_seconds(observed_at, microsecond):
+    intent = parse_renew_intent_json(json.dumps({"sandbox_id": "abc", "observed_at": observed_at}))
+    assert intent is not None
+    assert intent.observed_at.microsecond == microsecond
 
 
 def test_parse_rejects_bad_json():

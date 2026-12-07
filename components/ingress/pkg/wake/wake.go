@@ -25,6 +25,7 @@ import (
 	"time"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
@@ -286,9 +287,11 @@ func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget
 			w.flights.flights[key] = f
 			w.flights.mu.Unlock()
 			telemetry.RecordRestoreDelta(1)
-			// Background context: budget exhaustion or client disconnect must
-			// not cancel the resume.
-			go f.run(checkpointID)
+			// Detach cancellation from the caller while inheriting its trace
+			// context so budget exhaustion or disconnect never cancels the
+			// resume, and FastPath ResumeSandbox/GetSandbox stay on one trace.
+			traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
+			go f.run(traceCtx, checkpointID)
 			return f, false, nil
 		case <-ctx.Done():
 			return nil, false, ctx.Err()

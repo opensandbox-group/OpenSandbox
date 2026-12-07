@@ -17,12 +17,12 @@
 package resources
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/cgroupfs"
@@ -104,10 +104,6 @@ type cgroupBackend struct {
 	memLimitPath string  // empty when no limit file is available
 	memV1        bool    // memLimitPath uses the v1 huge-value encoding
 
-	lastMu   sync.Mutex
-	lastUSec uint64
-	lastWall time.Time
-	haveLast bool
 }
 
 func newCgroupV2Backend(relPath string) (backend, error) {
@@ -147,7 +143,6 @@ func newCgroupV2BackendAtDir(dir string) (backend, error) {
 	if err := b.validate(); err != nil {
 		return nil, err
 	}
-	b.seedCPU()
 	return b, nil
 }
 
@@ -191,7 +186,6 @@ func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) (backend, error) {
 	if err := b.validate(); err != nil {
 		return nil, err
 	}
-	b.seedCPU()
 	return b, nil
 }
 
@@ -230,65 +224,32 @@ func (b *cgroupBackend) hasAnyLimit() bool {
 	return limited
 }
 
-// seedCPU primes the since-last-call baseline so the first non-blocking
-// sample reports the interval since construction instead of 0.
-func (b *cgroupBackend) seedCPU() {
-	if b.usagePath == "" {
-		return
+func (b *cgroupBackend) cpuPercent(ctx context.Context, interval time.Duration) (float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	uSec, err := b.cpuUSec()
+	if b.usagePath == "" {
+		return hostBackend{}.cpuPercent(ctx, interval)
+	}
+	start := time.Now()
+	prev, err := b.cpuUSec()
 	if err != nil {
-		return
+		return hostBackend{}.cpuPercent(ctx, interval)
 	}
-	b.lastMu.Lock()
-	defer b.lastMu.Unlock()
-	b.lastUSec, b.lastWall, b.haveLast = uSec, time.Now(), true
-}
-
-func (b *cgroupBackend) cpuPercent(interval time.Duration) (float64, error) {
-	if b.usagePath == "" {
-		// Per-resource degradation: this backend is memory-only (e.g. a v1
-		// host with a memory limit but no visible cpu/cpuacct hierarchy).
-		return hostBackend{}.cpuPercent(interval)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-timer.C:
 	}
-	capacity := b.cpuCount()
-	if interval > 0 {
-		// Measure the real window: time.Sleep only guarantees a lower
-		// bound, and a saturated machine (exactly what these metrics
-		// observe) can delay the wake-up. A nominal denominator would
-		// inflate percentages past 100%.
-		start := time.Now()
-		prev, err := b.cpuUSec()
-		if err != nil {
-			return hostBackend{}.cpuPercent(interval)
-		}
-		time.Sleep(interval)
-		cur, err := b.cpuUSec()
-		if err != nil {
-			// The window is already spent; take a cheap degraded sample
-			// instead of sleeping again.
-			return hostBackend{}.cpuPercent(0)
-		}
-		return cpuDeltaPercent(prev, cur, time.Since(start), capacity), nil
-	}
-	b.lastMu.Lock()
-	defer b.lastMu.Unlock()
 	cur, err := b.cpuUSec()
 	if err != nil {
-		// Degrade to the host view (e.g. cgroup files gone during sandbox
-		// teardown) and drop the stale baseline so a recovered cgroup view
-		// starts a fresh interval.
-		b.haveLast = false
-		return hostBackend{}.cpuPercent(0)
+		// The cgroup and host counters have different baselines. Measure a
+		// fresh host window if the cgroup disappears during this one.
+		return hostBackend{}.cpuPercent(ctx, interval)
 	}
-	now := time.Now()
-	if !b.haveLast {
-		b.lastUSec, b.lastWall, b.haveLast = cur, now, true
-		return 0, nil
-	}
-	percent := cpuDeltaPercent(b.lastUSec, cur, now.Sub(b.lastWall), capacity)
-	b.lastUSec, b.lastWall = cur, now
-	return percent, nil
+	return cpuDeltaPercent(prev, cur, time.Since(start), b.cpuCount()), nil
 }
 
 func (b *cgroupBackend) cpuCount() float64 {

@@ -364,7 +364,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["chmodFiles"];
         delete?: never;
@@ -623,7 +623,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["identityChmodFiles"];
         delete?: never;
@@ -855,9 +855,9 @@ export interface paths {
         };
         /**
          * Get system metrics
-         * @description Retrieves current system resource metrics including CPU usage percentage,
-         *     CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-         *     of system resource utilization at the time of request.
+         * @description Returns the latest collected snapshot of system resource metrics, including
+         *     CPU usage percentage, CPU core count, total memory, and used memory. The
+         *     timestamp records when the snapshot was collected.
          */
         get: operations["getMetrics"];
         put?: never;
@@ -1032,40 +1032,6 @@ export interface paths {
         get: operations["getIsolatedRunLogs"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download upper directory diff (stub) */
-        get: operations["isolatedSessionDiff"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/commit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Commit upper changes to workspace (stub) */
-        post: operations["isolatedSessionCommit"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1515,12 +1481,12 @@ export interface components {
              */
             created_at: string;
             /**
-             * @description File owner username
+             * @description File owner name, or a decimal UID string if unmapped on Unix
              * @example admin
              */
             owner: string;
             /**
-             * @description File group name
+             * @description File group name, or a decimal GID string if unmapped on Unix
              * @example admin
              */
             group: string;
@@ -1533,12 +1499,12 @@ export interface components {
         /** @description File ownership and mode settings */
         Permission: {
             /**
-             * @description Owner username
+             * @description Owner name or decimal UID string on ordinary Unix filesystem routes
              * @example root
              */
             owner?: string;
             /**
-             * @description Group name
+             * @description Group name or decimal GID string on ordinary Unix filesystem routes
              * @example root
              */
             group?: string;
@@ -1557,12 +1523,12 @@ export interface components {
              */
             path?: string;
             /**
-             * @description File owner
+             * @description File owner name or decimal UID string on ordinary Unix filesystem routes
              * @example admin
              */
             owner?: string;
             /**
-             * @description File group
+             * @description File group name or decimal GID string on ordinary Unix filesystem routes
              * @example admin
              */
             group?: string;
@@ -1683,7 +1649,7 @@ export interface components {
             /** @enum {string} */
             mode?: "rw" | "overlay" | "ro";
         };
-        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (the substrate for the diff/commit endpoints); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
+        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (observable through the session files API and able to host background-run logs); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
         IsolatedOverlaySpec: {
             /**
              * @description Mount destination inside the namespace (absolute).
@@ -1869,8 +1835,6 @@ export interface components {
             setpriv_net_available?: boolean;
             /** @description Whether sessions using uid_mode userns can also create the private network namespace required by share_net=false. */
             userns_net_available?: boolean;
-            commit_supported?: boolean;
-            diff_supported?: boolean;
             /** @description execd init-mode and workload-hardening state (OSEP-0018): whether execd is the sandbox init and which of its controls are in effect. Not an isolation capability; reported here so operators see enforcement state in one place. */
             hardening?: {
                 /**
@@ -3766,34 +3730,6 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionDiff: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionCommit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
