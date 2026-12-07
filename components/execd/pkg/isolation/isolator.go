@@ -140,8 +140,6 @@ type Capabilities struct {
 	AllowedWorkspaces      []string
 	AllowedExtraWritable   []string
 	ShareNetOverridable    bool
-	CommitSupported        bool
-	DiffSupported          bool
 	SeccompProfileSHA256   string
 	PersistAvailable       bool
 	PersistMaxBytesDefault int64

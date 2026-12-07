@@ -70,6 +70,24 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             $"Isolation capabilities: available={caps.Available} isolator={caps.Isolator} " +
             $"version={caps.Version} message={caps.Message}");
         Assert.True(caps.Available, $"Isolation NOT available: {caps.Message ?? "unknown reason"}");
+
+        try
+        {
+            var probe = await _sandbox.Isolation.CreateAsync(
+                new CreateIsolatedSessionRequest(new IsolatedWorkspaceSpec("/tmp", "overlay")));
+            try
+            {
+                _overlaySupported = true;
+            }
+            finally
+            {
+                await probe.DeleteAsync();
+            }
+        }
+        catch
+        {
+            _overlaySupported = false;
+        }
     }
 
     public async Task DisposeAsync()
@@ -633,10 +651,11 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         }
     }
 
-    private async Task<bool> OverlaySupported()
+    private bool _overlaySupported;
+
+    private Task<bool> OverlaySupported()
     {
-        var caps = await _sandbox!.Isolation.CapabilitiesAsync();
-        return caps.CommitSupported || caps.DiffSupported;
+        return Task.FromResult(_overlaySupported);
     }
 
     [Fact]

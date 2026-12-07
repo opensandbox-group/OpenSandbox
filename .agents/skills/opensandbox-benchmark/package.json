@@ -1,0 +1,5 @@
+{
+  "name": "opensandbox-benchmark",
+  "version": "1.0.0",
+  "description": "Operational playbook for running OpenSandbox performance benchmarks with opensandbox-bench, analyzing traces/regressions offline, and archiving release baseline reports."
+}

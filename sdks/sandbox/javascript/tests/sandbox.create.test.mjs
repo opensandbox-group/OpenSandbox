@@ -221,6 +221,7 @@ test("Sandbox.create uses the default timeout when timeoutSeconds is undefined",
 
   assert.equal(recordedRequests.length, 1);
   assert.equal(recordedRequests[0].timeout, DEFAULT_TIMEOUT_SECONDS);
+  assert.deepEqual(recordedRequests[0].entrypoint, ["tail", "-f", "/dev/null"]);
 });
 
 test("Sandbox.create rejects non-finite timeoutSeconds", async () => {
@@ -239,37 +240,46 @@ test("Sandbox.create rejects non-finite timeoutSeconds", async () => {
   }
 });
 
-test("Sandbox.create restores from snapshot without entrypoint", async () => {
-  const { adapterFactory, recordedRequests } = createAdapterFactory();
-
-  await Sandbox.create({
-    adapterFactory,
-    connectionConfig: { domain: "http://127.0.0.1:8080" },
-    snapshotId: "snap-123",
-    skipHealthCheck: true,
+for (const [name, options] of [
+  ["omitted", {}],
+  ["empty", { entrypoint: [] }],
+  ["custom", { entrypoint: ["python", "app.py"] }],
+]) {
+  test(`Sandbox.create sends snapshot restore with ${name} entrypoint`, async (t) => {
+    const config = new ConnectionConfig({
+      domain: "http://127.0.0.1:8080",
+      disableMetrics: true,
+    }).withTransportIfMissing();
+    t.after(() => config.closeTransport());
+    let body;
+    Object.defineProperty(config, "fetch", {
+      value: async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (request.method === "POST" && path === "/v1/sandboxes") {
+          body = await request.json();
+          return Response.json({ id: "sbx", status: { state: "Running" },
+            createdAt: "2026-01-01T00:00:00Z", entrypoint: [] }, { status: 201 });
+        }
+        assert.match(path, /^\/v1\/sandboxes\/sbx\/endpoints\/\d+$/);
+        return Response.json({ endpoint: "127.0.0.1:44772" }, {
+          headers: { "OPEN-SANDBOX-ORIGIN": "template" },
+        });
+      },
+    });
+    const sandbox = await Sandbox.create({
+      ...options,
+      snapshotId: "snap-123",
+      connectionConfig: config,
+      skipHealthCheck: true,
+    });
+    t.after(() => sandbox.close());
+    assert.equal(body.snapshotId, "snap-123");
+    assert.equal(Object.hasOwn(body, "image"), false);
+    assert.equal(Object.hasOwn(body, "entrypoint"), Object.hasOwn(options, "entrypoint"));
+    assert.deepEqual(body.entrypoint, options.entrypoint);
   });
-
-  assert.equal(recordedRequests.length, 1);
-  assert.equal(recordedRequests[0].snapshotId, "snap-123");
-  assert.equal(recordedRequests[0].image, undefined);
-  assert.deepEqual(recordedRequests[0].entrypoint, ["tail", "-f", "/dev/null"]);
-});
-
-test("Sandbox.create restores from snapshot with explicit entrypoint", async () => {
-  const { adapterFactory, recordedRequests } = createAdapterFactory();
-
-  await Sandbox.create({
-    adapterFactory,
-    connectionConfig: { domain: "http://127.0.0.1:8080" },
-    snapshotId: "snap-123",
-    entrypoint: ["python", "app.py"],
-    skipHealthCheck: true,
-  });
-
-  assert.equal(recordedRequests.length, 1);
-  assert.equal(recordedRequests[0].snapshotId, "snap-123");
-  assert.deepEqual(recordedRequests[0].entrypoint, ["python", "app.py"]);
-});
+}
 
 test("Sandbox.create requires exactly one startup source", async () => {
   const { adapterFactory } = createAdapterFactory();

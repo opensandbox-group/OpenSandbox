@@ -178,6 +178,14 @@ Create from a snapshot:
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
 
+For backends that support restoring the recorded CPU and memory, add `--inherit-snapshot-resources` to omit `resourceLimits` from the request. For example:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
+```
+
+Without this flag or an explicit `--resource`, the SDK sends its usual defaults (1 CPU and 2 GiB). Use explicit limits for backends that require them, including FastSandbox full snapshots.
+
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
 
 ### Manage templates

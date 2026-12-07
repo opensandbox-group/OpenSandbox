@@ -50,8 +50,6 @@ class CapabilitiesResponse:
             flag is false.
         userns_net_available (bool | Unset): Whether sessions using uid_mode userns can also create the private network
             namespace required by share_net=false.
-        commit_supported (bool | Unset):
-        diff_supported (bool | Unset):
         hardening (CapabilitiesResponseHardening | Unset): execd init-mode and workload-hardening state (OSEP-0018):
             whether execd is the sandbox init and which of its controls are in effect. Not an isolation capability; reported
             here so operators see enforcement state in one place.
@@ -65,8 +63,6 @@ class CapabilitiesResponse:
     userns_available: bool | Unset = UNSET
     setpriv_net_available: bool | Unset = UNSET
     userns_net_available: bool | Unset = UNSET
-    commit_supported: bool | Unset = UNSET
-    diff_supported: bool | Unset = UNSET
     hardening: CapabilitiesResponseHardening | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -86,10 +82,6 @@ class CapabilitiesResponse:
         setpriv_net_available = self.setpriv_net_available
 
         userns_net_available = self.userns_net_available
-
-        commit_supported = self.commit_supported
-
-        diff_supported = self.diff_supported
 
         hardening: dict[str, Any] | Unset = UNSET
         if not isinstance(self.hardening, Unset):
@@ -114,10 +106,6 @@ class CapabilitiesResponse:
             field_dict["setpriv_net_available"] = setpriv_net_available
         if userns_net_available is not UNSET:
             field_dict["userns_net_available"] = userns_net_available
-        if commit_supported is not UNSET:
-            field_dict["commit_supported"] = commit_supported
-        if diff_supported is not UNSET:
-            field_dict["diff_supported"] = diff_supported
         if hardening is not UNSET:
             field_dict["hardening"] = hardening
 
@@ -144,10 +132,6 @@ class CapabilitiesResponse:
 
         userns_net_available = d.pop("userns_net_available", UNSET)
 
-        commit_supported = d.pop("commit_supported", UNSET)
-
-        diff_supported = d.pop("diff_supported", UNSET)
-
         _hardening = d.pop("hardening", UNSET)
         hardening: CapabilitiesResponseHardening | Unset
         if isinstance(_hardening, Unset):
@@ -164,8 +148,6 @@ class CapabilitiesResponse:
             userns_available=userns_available,
             setpriv_net_available=setpriv_net_available,
             userns_net_available=userns_net_available,
-            commit_supported=commit_supported,
-            diff_supported=diff_supported,
             hardening=hardening,
         )
 

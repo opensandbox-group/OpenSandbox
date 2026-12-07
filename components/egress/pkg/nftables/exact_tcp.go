@@ -55,10 +55,22 @@ func (a tcpSpans) union(b tcpSpans) tcpSpans {
 	case len(b) == 0 || a.coversBounds(b) || slices.Equal(a, b):
 		return a
 	}
-	out := make(tcpSpans, len(a)+len(b))
-	copy(out, a)
-	copy(out[len(a):], b)
-	return mergeTCP(out)
+	// A dense union may coalesce to just a few spans.
+	out := make(tcpSpans, 0, min(len(a)+len(b), 16))
+	for len(a)+len(b) != 0 {
+		var span policy.PortRange
+		if len(b) == 0 || len(a) != 0 && a[0].Lo <= b[0].Lo {
+			span, a = a[0], a[1:]
+		} else {
+			span, b = b[0], b[1:]
+		}
+		if n := len(out); n != 0 && span.Lo <= out[n-1].Hi+1 {
+			out[n-1].Hi = max(out[n-1].Hi, span.Hi)
+		} else {
+			out = append(out, span)
+		}
+	}
+	return out
 }
 
 func (a tcpSpans) coversBounds(b tcpSpans) bool {
@@ -145,6 +157,124 @@ func (a tcpSpans) subtract(b tcpSpans) tcpSpans {
 		return a
 	}
 	return out
+}
+
+// subtractCoverage removes three independent, sorted sets without merging
+// them or allocating intermediate gaps another set would cover.
+func (a tcpSpans) subtractCoverage(prior, kept, denied tcpSpans) tcpSpans {
+	if len(a) == 0 {
+		return a
+	}
+	limit := a[len(a)-1].Hi
+	active := make([]tcpSpans, 0, 3)
+	for _, covered := range [...]tcpSpans{prior, kept, denied} {
+		covered = covered.from(a[0].Lo)
+		if len(covered) == 0 || covered[0].Lo > limit {
+			continue
+		}
+		if covered.coversBounds(a) {
+			return nil
+		}
+		active = append(active, covered)
+	}
+	switch len(active) {
+	case 0:
+		return a
+	case 1:
+		return a.subtract(active[0])
+	}
+
+	var out tcpSpans
+	changed := false
+	for i, window := range a {
+		for window.Lo <= window.Hi {
+			// Find the first blocker that intersects the remaining window.
+			hit := policy.PortRange{Lo: window.Hi + 1}
+			for j, spans := range active {
+				for len(spans) != 0 && spans[0].Hi < window.Lo {
+					spans = spans[1:]
+				}
+				active[j] = spans
+				if len(spans) != 0 && spans[0].Lo < hit.Lo {
+					hit = spans[0]
+				}
+			}
+			if hit.Lo > window.Hi {
+				break
+			}
+			if !changed {
+				out, changed = append(out, a[:i]...), true
+			}
+			if window.Lo < hit.Lo {
+				out = append(out, policy.PortRange{Lo: window.Lo, Hi: hit.Lo - 1})
+			}
+			window.Lo = hit.Hi + 1
+		}
+		if changed && window.Lo <= window.Hi {
+			out = append(out, window)
+		}
+	}
+	if !changed {
+		return a
+	}
+	return out
+}
+
+type tcpOverlap [2]tcpSpans
+
+// Reuse one owned intersection per plan, keyed by both immutable deny
+// vectors and the requested windows. Subtraction never returns this buffer.
+type tcpDenyPair struct {
+	inputs         tcpOverlap
+	window, common tcpSpans
+}
+
+func (p *tcpDenyPair) subtract(a, prior, kept tcpSpans, denied tcpOverlap) tcpSpans {
+	first, second := denied[0], denied[1]
+	switch {
+	case len(a) == 0 || prior.coversAll(a) || kept.coversAll(a):
+		return nil
+	case len(first) == 0 || second.coversBounds(first) || first.sameStorage(second) || a.coversBounds(first) && slices.Equal(first, second):
+		return a.subtractCoverage(prior, kept, first)
+	case len(second) == 0 || first.coversBounds(second):
+		return a.subtractCoverage(prior, kept, second)
+	}
+	if !p.window.sameStorage(a) || !p.inputs[0].sameStorage(first) || !p.inputs[1].sameStorage(second) {
+		p.window, p.inputs, p.common = a, denied, p.common[:0]
+		for _, window := range a {
+			first, second = first.from(window.Lo), second.from(window.Lo)
+			for len(first) != 0 && len(second) != 0 {
+				x, y := first[0], second[0]
+				lo, hi := max(window.Lo, x.Lo, y.Lo), min(window.Hi, x.Hi, y.Hi)
+				if lo <= hi {
+					p.common = append(p.common, policy.PortRange{Lo: lo, Hi: hi})
+				}
+				if hi == window.Hi || lo > window.Hi {
+					break // A blocker may continue in the next window.
+				}
+				if x.Hi <= y.Hi {
+					first = first[1:]
+				} else {
+					second = second[1:]
+				}
+			}
+		}
+	}
+	return a.subtractCoverage(prior, kept, p.common)
+}
+
+func (a tcpSpans) sameStorage(b tcpSpans) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+func (a tcpSpans) coversAll(b tcpSpans) bool {
+	for _, span := range b {
+		a = a.from(span.Lo)
+		if len(a) == 0 || a[0].Lo > span.Lo || a[0].Hi < span.Hi {
+			return false
+		}
+	}
+	return true
 }
 
 func (a tcpSpans) contains(port int) bool {

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
@@ -35,6 +36,9 @@ func transparentHTTPRules(localPort int, mitmUID uint32, dports, op string) [][]
 	uid := strconv.FormatUint(uint64(mitmUID), 10)
 	loopRules := [][]string{
 		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"},
+	}
+	for _, mark := range scanRuleMarks(op) {
+		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", mark, "-j", "RETURN"})
 	}
 	redir := [][]string{
 		{
@@ -64,6 +68,9 @@ func transparentNftScript(localPort int, mitmUID uint32, dports string) string {
 			fmt.Fprintf(&b, "add rule ip %s output ip daddr 127.0.0.0/8 tcp dport { %s } return\n", mitmRedirectNftTable, ports)
 		} else {
 			fmt.Fprintf(&b, "add rule ip6 %s output ip6 daddr ::1 tcp dport { %s } return\n", mitmRedirectNftTable, ports)
+		}
+		for _, mark := range constants.ScanControlMarks() {
+			fmt.Fprintf(&b, "add rule %s %s output meta mark %s return\n", family, mitmRedirectNftTable, mark)
 		}
 		fmt.Fprintf(&b, "add rule %s %s output meta skuid %s tcp dport { %s } return\n", family, mitmRedirectNftTable, uid, ports)
 		fmt.Fprintf(&b, "add rule %s %s output tcp dport { %s } redirect to :%d\n", family, mitmRedirectNftTable, ports, localPort)

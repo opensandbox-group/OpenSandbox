@@ -76,8 +76,6 @@ const unavailableIsolation: IsolationService = {
       available: false,
       setpriv_available: false,
       userns_available: false,
-      commit_supported: false,
-      diff_supported: false,
     });
   },
   list(): Promise<IsolatedSessionSummary[]> {
@@ -152,7 +150,7 @@ export interface SandboxCreateOptions {
   snapshotId?: string;
 
   /**
-   * Entrypoint command for the sandbox (defaults to tail -f /dev/null).
+   * Entrypoint command. Image creation defaults to tail -f /dev/null.
    */
   entrypoint?: string[];
   /**
@@ -604,7 +602,7 @@ export class Sandbox {
     const req: CreateSandboxRequest = {
       image: opts.image == null ? undefined : toImageSpec(opts.image),
       snapshotId: opts.snapshotId,
-      entrypoint: opts.entrypoint ?? DEFAULT_ENTRYPOINT,
+      entrypoint: opts.entrypoint ?? (opts.image != null ? DEFAULT_ENTRYPOINT : undefined),
       resourceLimits: opts.resource ?? (opts.inheritSnapshotResources && opts.snapshotId ? undefined : DEFAULT_RESOURCE_LIMITS),
       resourceRequests: opts.resourceRequests,
       secureAccess: opts.secureAccess ?? false,

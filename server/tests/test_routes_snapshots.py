@@ -114,15 +114,10 @@ def test_create_snapshot_rejects_unknown_fields(
 
     response = client.post("/v1/sandboxes/sbx-001/snapshots", headers=auth_headers, json=body)
 
-    assert response.status_code == 422
+    assert response.status_code == 400
     assert response.json() == {
-        "detail": [
-            {
-                "type": "extra_forbidden",
-                "loc": ["body", unknown_field],
-                "msg": "Extra inputs are not permitted",
-            }
-        ]
+        "code": "SANDBOX::INVALID_PARAMETER",
+        "message": f"body.{unknown_field}: Extra inputs are not permitted",
     }
     create.assert_not_called()
 

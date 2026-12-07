@@ -662,7 +662,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: chmodFiles
       tags:
         - Filesystem
@@ -1212,7 +1212,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: identityChmodFiles
       tags:
         - FilesystemIdentity
@@ -1757,9 +1757,9 @@ paths:
     get:
       summary: Get system metrics
       description: |
-        Retrieves current system resource metrics including CPU usage percentage,
-        CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-        of system resource utilization at the time of request.
+        Returns the latest collected snapshot of system resource metrics, including
+        CPU usage percentage, CPU core count, total memory, and used memory. The
+        timestamp records when the snapshot was collected.
       operationId: getMetrics
       tags:
         - Metric
@@ -2082,40 +2082,6 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /v1/isolated/session/{sessionId}/diff:
-    get:
-      summary: Download upper directory diff (stub)
-      operationId: isolatedSessionDiff
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /v1/isolated/session/{sessionId}/commit:
-    post:
-      summary: Commit upper changes to workspace (stub)
-      operationId: isolatedSessionCommit
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2824,11 +2790,11 @@ components:
           example: 2025-11-16T14:30:45Z
         owner:
           type: string
-          description: File owner username
+          description: File owner name, or a decimal UID string if unmapped on Unix
           example: admin
         group:
           type: string
-          description: File group name
+          description: File group name, or a decimal GID string if unmapped on Unix
           example: admin
         mode:
           type: integer
@@ -2842,11 +2808,11 @@ components:
       properties:
         owner:
           type: string
-          description: Owner username
+          description: Owner name or decimal UID string on ordinary Unix filesystem routes
           example: root
         group:
           type: string
-          description: Group name
+          description: Group name or decimal GID string on ordinary Unix filesystem routes
           example: root
         mode:
           type: integer
@@ -2865,11 +2831,11 @@ components:
           example: /workspace/upload.txt
         owner:
           type: string
-          description: File owner
+          description: File owner name or decimal UID string on ordinary Unix filesystem routes
           example: admin
         group:
           type: string
-          description: File group
+          description: File group name or decimal GID string on ordinary Unix filesystem routes
           example: admin
         mode:
           type: integer
@@ -3067,9 +3033,9 @@ components:
         One overlay mount inside the isolated namespace. `mode=overlay`
         mounts a copy-on-write view: with `persist=true` (default) writes
         land in a host upper directory tracked and usage-accounted by execd
-        (the substrate for the diff/commit endpoints); with
-        `persist=false` the upper is an ephemeral tmpfs whose writes are
-        discarded when the session ends. `rw` and `ro` bind the host path
+        (observable through the session files API and able to host
+        background-run logs); with `persist=false` the upper is an ephemeral
+        tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path
         directly; `persist` applies to overlay mode only and must be
         omitted for them (execd rejects the request otherwise). Overlay
         mode is one-directional for the session files API: while the
@@ -3388,10 +3354,6 @@ components:
           description: >-
             Whether sessions using uid_mode userns can also create the private
             network namespace required by share_net=false.
-        commit_supported:
-          type: boolean
-        diff_supported:
-          type: boolean
         hardening:
           type: object
           description: >-

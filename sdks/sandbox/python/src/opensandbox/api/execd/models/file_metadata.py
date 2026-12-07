@@ -33,8 +33,8 @@ class FileMetadata:
 
     Attributes:
         path (str | Unset): Target file path Example: /workspace/upload.txt.
-        owner (str | Unset): File owner Example: admin.
-        group (str | Unset): File group Example: admin.
+        owner (str | Unset): File owner name or decimal UID string on ordinary Unix filesystem routes Example: admin.
+        group (str | Unset): File group name or decimal GID string on ordinary Unix filesystem routes Example: admin.
         mode (int | Unset): File permissions in octal Example: 755.
     """
 

@@ -222,7 +222,7 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	activeCtrls, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"})
+	activeCtrls, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"}, os.WriteFile)
 
 	if err := os.MkdirAll(workloadDir, 0o755); err != nil {
 		msg := fmt.Sprintf("cannot create %s: %v", workloadDir, err)
@@ -487,9 +487,6 @@ func resolveBaseCgroupV2Dir(mount string) (rel string, dir string, err error) {
 func moveExistingBaseProcs(baseDir, systemDir, externalDir string) error {
 	systemProcs := filepath.Join(systemDir, "cgroup.procs")
 	selfPID := strconv.Itoa(cgroupQoSSelfPID())
-	if err := os.WriteFile(systemProcs, []byte(selfPID), 0o600); err != nil {
-		return err
-	}
 	// In delegated non-root cgroups (e.g. Docker --cgroupns=private), cgroup v2's
 	// no-internal-process rule rejects subtree_control writes with EBUSY if any
 	// startup process remains in <base>. When EXECD_INIT is off, move other
@@ -500,9 +497,11 @@ func moveExistingBaseProcs(baseDir, systemDir, externalDir string) error {
 		otherTargetDir = externalDir
 	}
 	otherProcs := filepath.Join(otherTargetDir, "cgroup.procs")
-	if data, readErr := os.ReadFile(filepath.Join(baseDir, "cgroup.procs")); readErr == nil {
+	selfInBase := false
+	if data, err := os.ReadFile(filepath.Join(baseDir, "cgroup.procs")); err == nil {
 		for _, field := range strings.Fields(string(data)) {
 			if field == selfPID {
+				selfInBase = true
 				continue
 			}
 			if err := os.WriteFile(otherProcs, []byte(field), 0o600); err != nil {
@@ -510,28 +509,93 @@ func moveExistingBaseProcs(baseDir, systemDir, externalDir string) error {
 			}
 		}
 	}
-	return nil
+	// Absence from the base is not proof of system-group membership on
+	// restart. Skip the write only when execd is already in the system leaf.
+	if !selfInBase {
+		if data, err := os.ReadFile(systemProcs); err == nil && slices.Contains(strings.Fields(string(data)), selfPID) {
+			return nil
+		}
+	}
+	return os.WriteFile(systemProcs, []byte(selfPID), 0o600)
 }
 
-func enableSubtreeControllers(baseDir string, want []string) (active []string, warnings []string) {
+func enableSubtreeControllers(baseDir string, want []string, writeFile func(string, []byte, os.FileMode) error) (active []string, warnings []string) {
 	data, err := os.ReadFile(filepath.Join(baseDir, "cgroup.controllers"))
 	if err != nil {
 		return nil, []string{fmt.Sprintf("read cgroup.controllers: %v", err)}
 	}
 	avail := strings.Fields(string(data))
 	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	current := make(map[string]bool)
+	if enabled, readErr := os.ReadFile(subtreePath); readErr == nil {
+		for _, ctrl := range strings.Fields(string(enabled)) {
+			current[ctrl] = true
+		}
+	}
+
+	var available, missing []string
 	for _, ctrl := range want {
 		if !slices.Contains(avail, ctrl) {
 			warnings = append(warnings, fmt.Sprintf("controller %q unavailable", ctrl))
 			continue
 		}
-		if err := os.WriteFile(subtreePath, []byte("+"+ctrl), 0o600); err != nil {
-			warnings = append(warnings, fmt.Sprintf("enable +%s failed: %v", ctrl, err))
+		available = append(available, ctrl)
+		if !current[ctrl] {
+			missing = append(missing, ctrl)
+		}
+	}
+	if len(missing) == 0 {
+		return available, warnings
+	}
+
+	// A single write takes the global cgroup_mutex once instead of once per
+	// controller; controllers already enabled are omitted to keep that write a
+	// true no-op when the parent already delegated them.
+	ops := make([]string, 0, len(missing))
+	for _, ctrl := range missing {
+		ops = append(ops, "+"+ctrl)
+	}
+	batch := strings.Join(ops, " ")
+	writeErr := writeFile(subtreePath, []byte(batch), 0o600)
+	if writeErr == nil {
+		return available, warnings
+	}
+	// Permission/read-only/invalid-path failures cannot succeed per controller
+	// either, so report the batch once instead of repeating the same failed
+	// write for every controller.
+	if isTerminalSubtreeWriteError(writeErr) {
+		warnings = append(warnings, fmt.Sprintf("enable %s failed: %v", batch, writeErr))
+		return enabledSubtreeControllers(available, current), warnings
+	}
+
+	// The kernel rejects a batch atomically when any operation is invalid.
+	// Fall back to individual writes so one rejected controller does not
+	// prevent the others from being enabled.
+	for _, ctrl := range missing {
+		if writeErr := writeFile(subtreePath, []byte("+"+ctrl), 0o600); writeErr != nil {
+			warnings = append(warnings, fmt.Sprintf("enable +%s failed: %v", ctrl, writeErr))
 			continue
 		}
-		active = append(active, ctrl)
+		current[ctrl] = true
 	}
-	return active, warnings
+	return enabledSubtreeControllers(available, current), warnings
+}
+
+func enabledSubtreeControllers(available []string, enabled map[string]bool) []string {
+	var active []string
+	for _, ctrl := range available {
+		if enabled[ctrl] {
+			active = append(active, ctrl)
+		}
+	}
+	return active
+}
+
+func isTerminalSubtreeWriteError(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, unix.EROFS) ||
+		errors.Is(err, unix.EISDIR) ||
+		errors.Is(err, unix.ENOTDIR)
 }
 
 func applyCPULimits(baseDir, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {

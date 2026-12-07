@@ -243,6 +243,12 @@ public class EgressAdapterCredentialVaultTests
               "revision": 3,
               "match": { "hosts": ["*.internal.example.com"] },
               "auth": { "credential": "spi-signer" }
+            },
+            {
+              "name": "digest-api",
+              "revision": 3,
+              "match": { "hosts": ["digest.example.com"] },
+              "auth": { "credential": "spi-signer", "bodyDigest": "sha256" }
             }
           ]
         }
@@ -268,6 +274,12 @@ public class EgressAdapterCredentialVaultTests
                     Name = "internal-api",
                     Match = new CredentialMatch { Hosts = ["*.internal.example.com"] },
                     Auth = CredentialAuth.Exchange("spi-signer")
+                },
+                new CredentialBinding
+                {
+                    Name = "digest-api",
+                    Match = new CredentialMatch { Hosts = ["digest.example.com"] },
+                    Auth = new CredentialAuth { Credential = "spi-signer", BodyDigest = "sha256" }
                 }
             ]);
 
@@ -284,11 +296,23 @@ public class EgressAdapterCredentialVaultTests
         var auth = root.GetProperty("bindings")[0].GetProperty("auth");
         auth.EnumerateObject().Select(p => p.Name).Should().Equal("credential");
         auth.GetProperty("credential").GetString().Should().Be("spi-signer");
+        var digestAuth = root.GetProperty("bindings")[1].GetProperty("auth");
+        digestAuth.GetProperty("bodyDigest").GetString().Should().Be("sha256");
+        digestAuth.GetProperty("credential").GetString().Should().Be("spi-signer");
+        digestAuth.TryGetProperty("type", out _).Should().BeFalse();
 
         state.Revision.Should().Be(3);
         state.Credentials.Should().HaveCount(2).And.OnlyContain(c => c.SourceType == "exchange");
-        state.Bindings.Should().ContainSingle().Which.Auth!.Type.Should().BeNull();
-        state.Bindings[0].Auth!.Credential.Should().Be("spi-signer");
+        var readState = await adapter.GetAsync();
+        foreach (var result in new[] { state, readState })
+        {
+            result.Bindings.Should().HaveCount(2);
+            result.Bindings[0].Auth!.Type.Should().BeNull();
+            result.Bindings[0].Auth!.Credential.Should().Be("spi-signer");
+            result.Bindings[0].Auth!.BodyDigest.Should().BeNull();
+            result.Bindings[1].Auth!.Type.Should().BeNull();
+            result.Bindings[1].Auth!.BodyDigest.Should().Be("sha256");
+        }
         JsonSerializer.Serialize(state).Should().NotContain("spi.sock");
     }
 

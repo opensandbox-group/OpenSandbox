@@ -89,8 +89,8 @@ class StatusResponse(BaseModel):
 class DirectoryEntryInput(BaseModel):
     path: str = Field(description="Directory path.")
     mode: int = Field(default=755, description="Unix permissions for the directory.")
-    owner: str | None = Field(default=None, description="Owner username.")
-    group: str | None = Field(default=None, description="Group name.")
+    owner: str | None = Field(default=None, description="Owner name or decimal UID string on Unix.")
+    group: str | None = Field(default=None, description="Group name or decimal GID string on Unix.")
 
 class SandboxInfoResponse(BaseModel):
     sandbox_id: str = Field(description="Sandbox identifier.")
@@ -676,8 +676,8 @@ def register_tools(
             content: File content.
             encoding: Text encoding.
             mode: Unix file permissions.
-            owner: Owner username.
-            group: Group name.
+            owner: Owner name or decimal UID string on Unix.
+            group: Group name or decimal GID string on Unix.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:

@@ -54,10 +54,11 @@ const (
 // BuildHelmValues constructs the profile-pinned Helm values map matching the
 // exact value keys of manifests/charts/opensandbox and its subcharts
 // (base, fast-sandbox, opensandbox-server, ingress-gateway).
-// Tracing is explicitly kept disabled in Phase 1 unless overridden via prof.Stack.HelmValues.
+// When environment.tracing.inCluster (or endpoint) is configured, OTel tracing
+// and cumulative OTLP metrics are wired automatically across components.
 func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
-	oci := prof.Stack.FastSandbox.Runtime.OCI
+	obd := prof.Stack.FastSandbox.Runtime.OverlayBD
 	fastpathEndpoint := fmt.Sprintf("fast-sandbox-fastpath.%s.svc.cluster.local:9090", systemNS)
 	gatewayHost := fmt.Sprintf("opensandbox-ingress-gateway.%s.svc.cluster.local", systemNS)
 	redisDSN := fmt.Sprintf("redis://%s.%s.svc.cluster.local:%d/0", ephemeralRedisName, benchNS, ephemeralRedisPort)
@@ -79,7 +80,14 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		publishSecret = ociPublishSecretName
 	}
 
-	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, prof.Environment.Redis.Enabled, redisDSN)
+	otelEnabled := tracingEnabled(prof)
+	otelHTTPEndpoint := otelEffectiveHTTPEndpoint(prof)
+	serverOTelEnabled := otelEnabled && otelHTTPEndpoint != ""
+	mitmCASecret := ""
+	if prof.Stack.FastSandbox.Pool.EgressEnabled {
+		mitmCASecret = egressMitmCASeedSecretName
+	}
+	configToml := buildServerConfigToml(resourceNS, fastpathEndpoint, defaultPoolName, execdImage, egressImage, publishSecret, mitmCASecret, prof.Environment.Redis.Enabled, redisDSN, serverOTelEnabled, otelHTTPEndpoint)
 
 	gatewayValues := map[string]any{
 		"image": map[string]any{
@@ -116,16 +124,18 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			"maxIdleConnsPerHost": 512,
 		},
 	}
-	if prof.Environment.Tracing.InCluster {
-		gatewayValues["env"] = otelMetricsEnvMaps()
+	if otelEnabled {
+		if env := otelGoComponentEnvMaps(prof); len(env) > 0 {
+			gatewayValues["env"] = env
+		}
 	}
 
-	ociValues := map[string]any{
-		"enabled":     oci.Enabled,
-		"cacheSizeGB": oci.CacheSizeGB,
-		"poolLow":     oci.PoolLow,
-		"poolHigh":    oci.PoolHigh,
-		"poolSizeGB":  oci.PoolSizeGB,
+	overlaybdValues := map[string]any{
+		"enabled":     obd.Enabled,
+		"cacheSizeGB": obd.CacheSizeGB,
+		"poolLow":     obd.PoolLow,
+		"poolHigh":    obd.PoolHigh,
+		"poolSizeGB":  obd.PoolSizeGB,
 	}
 
 	runtimeValues := map[string]any{
@@ -139,7 +149,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		},
 		"registrySecret": agentRegistrySecretName,
 		"stateRoot":      defaultStateRoot,
-		"oci":            ociValues,
+		"overlaybd":      overlaybdValues,
 		"resources": map[string]any{
 			"agent": map[string]any{
 				"requests": map[string]any{
@@ -209,8 +219,8 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			"value": "YES",
 		},
 	}
-	if prof.Environment.Tracing.InCluster {
-		serverEnv = append(serverEnv, otelMetricsEnvMaps()...)
+	if serverOTelEnabled {
+		serverEnv = append(serverEnv, otelServerEnvMaps(prof)...)
 	}
 
 	values := map[string]any{
@@ -226,7 +236,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 			},
 		},
 		"tracing": map[string]any{
-			"enabled": false,
+			"enabled": otelEnabled,
 		},
 		"fast-sandbox": fastSandboxValues,
 		"ingress-gateway": map[string]any{
@@ -307,7 +317,7 @@ environments:
 `
 }
 
-func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret string, redisEnabled bool, redisDSN string) string {
+func buildServerConfigToml(resourceNS, fastpathEndpoint, poolName, execdImage, egressImage, publishSecret, mitmCASecret string, redisEnabled bool, redisDSN string, otelEnabled bool, otelHTTPEndpoint string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `[server]
 host = "0.0.0.0"
@@ -328,11 +338,17 @@ workload_provider = "batchsandbox"
 fastpath_endpoint = %q
 fastpath_resource_pool = %q
 template_oci_publish_secret = %q
-
+`, execdImage, resourceNS, fastpathEndpoint, poolName, publishSecret)
+	if strings.TrimSpace(mitmCASecret) != "" {
+		fmt.Fprintf(&b, `template_mitm_ca_secret = %q
+template_mitm_ca_secret_key = %q
+`, mitmCASecret, egressMitmCASeedCertKey)
+	}
+	fmt.Fprintf(&b, `
 [egress]
 image = %q
 mode = "dns+nft"
-`, execdImage, resourceNS, fastpathEndpoint, poolName, publishSecret, egressImage)
+`, egressImage)
 
 	if redisEnabled {
 		fmt.Fprintf(&b, `
@@ -341,6 +357,15 @@ enabled = true
 [automation.idle_pause.redis]
 dsn = %q
 `, redisDSN)
+	}
+	if otelEnabled {
+		fmt.Fprintf(&b, `
+[otel]
+enabled = true
+endpoint = %q
+service_name = "opensandbox-server"
+export_interval_millis = 5000
+`, otelHTTPEndpoint)
 	}
 	return b.String()
 }
@@ -580,7 +605,7 @@ func (p *OverlayBDProvisioner) waitForStackReady(ctx context.Context, rc *resolv
 	if err := p.waitForFirecrackerNodesReady(ctx, rc); err != nil {
 		return err
 	}
-	if poolLow := prof.Stack.FastSandbox.Runtime.OCI.PoolLow; poolLow > 0 {
+	if poolLow := prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow; poolLow > 0 {
 		if err := p.waitForUblkdPoolWarm(ctx, rc, systemNS, poolLow); err != nil {
 			return err
 		}

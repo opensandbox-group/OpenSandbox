@@ -361,25 +361,23 @@ class EgressAdapterTest {
 
     @Test
     fun `create sends exchange credential vault payload and parses sanitized typeless state`() {
-        mockWebServer.enqueue(
-            MockResponse()
-                .setResponseCode(201)
-                .setBody(
-                    """
-                    {
-                      "revision": 3,
-                      "credentials": [
-                        {"name": "spi-signer", "sourceType": "exchange", "revision": 3,
-                         "source": {"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"}},
-                        {"name": "corp-resolver", "sourceType": "exchange", "revision": 3}
-                      ],
-                      "bindings": [
-                        {"name": "internal-api", "revision": 3, "auth": {"credential": "spi-signer"}}
-                      ]
-                    }
-                    """.trimIndent(),
-                ),
-        )
+        val response =
+            """
+            {
+              "revision": 3,
+              "credentials": [
+                {"name": "spi-signer", "sourceType": "exchange", "revision": 3,
+                 "source": {"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"}},
+                {"name": "corp-resolver", "sourceType": "exchange", "revision": 3}
+              ],
+              "bindings": [
+                {"name": "internal-api", "revision": 3, "auth": {"credential": "spi-signer"}},
+                {"name": "digest-api", "revision": 3, "auth": {"credential": "spi-signer", "bodyDigest": "sha256"}}
+              ]
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setResponseCode(201).setBody(response))
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(response))
 
         val result =
             egressAdapter.create(
@@ -401,6 +399,11 @@ class EgressAdapterTest {
                             .match(CredentialMatch.builder().hosts("*.internal.example.com").build())
                             .auth(CredentialAuth.exchange("spi-signer"))
                             .build(),
+                        CredentialBinding.builder()
+                            .name("digest-api")
+                            .match(CredentialMatch.builder().hosts("digest.example.com").build())
+                            .auth(CredentialAuth.builder().credential("spi-signer").bodyDigest("sha256").build())
+                            .build(),
                     ),
             )
 
@@ -412,16 +415,27 @@ class EgressAdapterTest {
         val sources = payload["credentials"]!!.jsonArray.map { it.jsonObject["source"]!!.jsonObject }
         assertEquals("{\"type\":\"exchange\",\"endpoint\":\"unix:///run/spi/spi.sock\"}", sources[0].toString())
         assertEquals("{\"type\":\"exchange\",\"endpoint\":\"https://resolver.internal:8443/prefix\"}", sources[1].toString())
-        val auth = payload["bindings"]!!.jsonArray[0].jsonObject["auth"]!!.jsonObject
+        val bindings = payload["bindings"]!!.jsonArray
+        val auth = bindings[0].jsonObject["auth"]!!.jsonObject
         assertEquals(setOf("credential"), auth.keys)
         assertEquals("spi-signer", auth["credential"]!!.jsonPrimitive.content)
+        val digestAuth = bindings[1].jsonObject["auth"]!!.jsonObject
+        assertEquals(setOf("credential", "bodyDigest"), digestAuth.keys)
+        assertEquals("spi-signer", digestAuth["credential"]!!.jsonPrimitive.content)
+        assertEquals("sha256", digestAuth["bodyDigest"]!!.jsonPrimitive.content)
 
         assertEquals(3, result.revision)
         assertEquals("exchange", result.credentials[0].sourceType)
         assertEquals("exchange", result.credentials[1].sourceType)
-        val authMetadata = result.bindings.single().auth
-        assertEquals(null, authMetadata?.type)
-        assertEquals("spi-signer", authMetadata?.credential)
+        val readState = egressAdapter.get()
+        for (state in listOf(result, readState)) {
+            assertEquals(2, state.bindings.size)
+            assertEquals(null, state.bindings[0].auth?.type)
+            assertEquals("spi-signer", state.bindings[0].auth?.credential)
+            assertEquals(null, state.bindings[0].auth?.bodyDigest)
+            assertEquals(null, state.bindings[1].auth?.type)
+            assertEquals("sha256", state.bindings[1].auth?.bodyDigest)
+        }
     }
 
     @Test
