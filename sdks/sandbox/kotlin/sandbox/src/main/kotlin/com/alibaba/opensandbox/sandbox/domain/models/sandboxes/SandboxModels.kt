@@ -1088,14 +1088,16 @@ class PaginationInfo(
  * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
  * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
  */
-class SandboxMetrics @JvmOverloads constructor(
-    val cpuCount: Float,
-    val cpuUsedPercentage: Float,
-    val memoryTotalInMiB: Float,
-    val memoryUsedInMiB: Float,
-    val timestamp: Long,
-    val cpuNrThrottled: Long? = null,
-    val cpuThrottledUsec: Long? = null,
-    val workloadCpuNrThrottled: Long? = null,
-    val workloadCpuThrottledUsec: Long? = null,
-)
+class SandboxMetrics
+    @JvmOverloads
+    constructor(
+        val cpuCount: Float,
+        val cpuUsedPercentage: Float,
+        val memoryTotalInMiB: Float,
+        val memoryUsedInMiB: Float,
+        val timestamp: Long,
+        val cpuNrThrottled: Long? = null,
+        val cpuThrottledUsec: Long? = null,
+        val workloadCpuNrThrottled: Long? = null,
+        val workloadCpuThrottledUsec: Long? = null,
+    )
