@@ -737,8 +737,8 @@ sandbox.credentialVault().create(
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.credentialVault()` throws for them.
+::: tip
+For template-backed sandboxes, `sandbox.credentialVault()` routes operations through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`) automatically instead of a sandbox-side egress sidecar.
 :::
 
 ## Fsb Template Management

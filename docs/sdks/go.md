@@ -436,8 +436,8 @@ _, err = sandbox.CreateCredentialVault(ctx, opensandbox.CredentialVaultCreateReq
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.CredentialVault(ctx)` returns an error for them.
+::: tip
+For template-backed sandboxes, use the sandbox-level Credential Vault methods (`CreateCredentialVault`, `GetCredentialVault`, `PatchCredentialVault`, etc.), which route through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`). `sandbox.CredentialVault(ctx)` returns the direct sidecar `*EgressClient` and returns an error for template-backed sandboxes.
 :::
 
 ### Client Pool
