@@ -35,7 +35,7 @@ func TestContainmentControlRepliesBeforeTeardown(t *testing.T) {
 	for _, port := range []string{"18080", "19090"} {
 		rule := "meta l4proto tcp ct direction reply ct original proto-dst " + port + " accept"
 		require.Equal(t, 1, strings.Count(rendered, rule))
-		require.Less(t, ruleIndex(t, rendered, chainName, rule), ruleIndex(t, rendered, chainName, "ct state established,related jump "+withdrawalChain))
+		require.Less(t, strings.Index(rendered, rule), strings.Index(rendered, "ct state established,related drop"))
 	}
 	require.NotContains(t, rendered, "proto-dst 12345")
 	require.NotContains(t, rendered, "tcp sport")

@@ -19,6 +19,10 @@ add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-
 add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept
 add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept
 add rule inet opensandbox egress ip6 daddr ::1 accept
+add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related accept
+add rule inet opensandbox egress ip6 daddr @dyn_allow_v6 ct state established,related accept
+add rule inet opensandbox egress ip daddr @allow_v4 ct state established,related accept
+add rule inet opensandbox egress ip6 daddr @allow_v6 ct state established,related accept
 add rule inet opensandbox egress ct state established,related accept
 add rule inet opensandbox egress tcp dport 853 drop
 add rule inet opensandbox egress udp dport 853 drop
@@ -54,15 +58,12 @@ add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-
 add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept
 add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept
 add rule inet opensandbox egress ip6 daddr ::1 accept
-add chain inet opensandbox established_withdrawal
-add rule inet opensandbox established_withdrawal ip daddr @dyn_allow_v4 ct state established,related accept
-add rule inet opensandbox established_withdrawal ip6 daddr @dyn_allow_v6 ct state established,related accept
-add rule inet opensandbox established_withdrawal ip daddr @allow_v4 ct state established,related accept
-add rule inet opensandbox established_withdrawal ip6 daddr @allow_v6 ct state established,related accept
-add rule inet opensandbox established_withdrawal ip daddr 203.0.113.1 ct state established,related drop
-add rule inet opensandbox established_withdrawal ct state established,related drop
-add rule inet opensandbox egress ct state established,related jump established_withdrawal
-add rule inet opensandbox egress ct state established,related accept
+add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related accept
+add rule inet opensandbox egress ip6 daddr @dyn_allow_v6 ct state established,related accept
+add rule inet opensandbox egress ip daddr @allow_v4 ct state established,related accept
+add rule inet opensandbox egress ip6 daddr @allow_v6 ct state established,related accept
+add rule inet opensandbox egress ip daddr 203.0.113.1 ct state established,related drop
+add rule inet opensandbox egress ct state established,related drop
 add rule inet opensandbox egress tcp dport 853 drop
 add rule inet opensandbox egress udp dport 853 drop
 add rule inet opensandbox egress ip daddr @doh_block_v4 tcp dport 443 drop

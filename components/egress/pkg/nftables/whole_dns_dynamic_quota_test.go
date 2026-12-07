@@ -68,7 +68,8 @@ func TestDNSHistoryQuotaReclaimsOnlyAfterAcknowledgement(t *testing.T) {
 	r.beforeReclaim = func() error {
 		require.Len(t, m.lastDrops.wholeDNSKeeps, staticHistoryHosts, "no history is freed before ACK")
 		require.NotContains(t, m.domains, "new.example")
-		*now = now.Add(10 * time.Second)
+		*now = now.Add(5 * time.Second)
+		delayQuotaRetryFormatting(m, now, 5*time.Second)
 		return nil
 	}
 	before := len(r.scripts)
@@ -97,6 +98,18 @@ func TestDNSHistoryQuotaReclaimsOnlyAfterAcknowledgement(t *testing.T) {
 	before = len(r.scripts)
 	require.NoError(t, m.tracker.refreshActiveConnections(ctx, nil, m))
 	require.Len(t, r.scripts, before, "expired activity cannot mint a close grace after reclamation")
+}
+
+// Advance once cleanup has sampled twice and the retry has sampled before rendering.
+func delayQuotaRetryFormatting(m *Manager, now *time.Time, delay time.Duration) {
+	reads := 0
+	m.tracker.now = func() time.Time {
+		reads++
+		if reads == 4 {
+			*now = now.Add(delay)
+		}
+		return *now
+	}
 }
 
 func TestDNSHistoryEntryQuotaReclaimsBeforeGrant(t *testing.T) {
@@ -150,7 +163,7 @@ func TestDNSHistoryQuotaReclaimPreservesLiveClosingPollCredit(t *testing.T) {
 }
 
 func TestDNSHistoryQuotaReclaimRejectsElapsedAnswerAtomically(t *testing.T) {
-	for _, outcome := range []string{"entire answer", "part of answer", "during cleanup"} {
+	for _, outcome := range []string{"entire answer", "part of answer", "during cleanup", "during retry formatting"} {
 		t.Run(outcome, func(t *testing.T) {
 			m, r, now := newQuotaManager(t)
 			short, long := historyIP("198.18.0.2"), historyIP("192.0.2.50")
@@ -164,6 +177,10 @@ func TestDNSHistoryQuotaReclaimRejectsElapsedAnswerAtomically(t *testing.T) {
 				ips = []ResolvedIP{historyIP("192.0.2.50")}
 			}
 			r.beforeReclaim = func() error {
+				if outcome == "during retry formatting" {
+					delayQuotaRetryFormatting(m, now, 61*time.Second)
+					return nil
+				}
 				if outcome != "during cleanup" {
 					*now = now.Add(61 * time.Second)
 					return nil
@@ -179,8 +196,13 @@ func TestDNSHistoryQuotaReclaimRejectsElapsedAnswerAtomically(t *testing.T) {
 				return nil
 			}
 			before := len(r.scripts)
-			require.ErrorContains(t, m.AddResolvedDomain(t.Context(), "new.example", ips), "expired during history reclamation")
-			require.Len(t, r.scripts, before+1, "only the retirement may commit")
+			want := "expired during history reclamation"
+			if outcome == "during retry formatting" {
+				want = "expired before installation"
+			}
+			err := m.AddResolvedDomain(t.Context(), "new.example", ips)
+			require.Equal(t, before+1, len(r.scripts), "only the retirement may commit")
+			require.ErrorContains(t, err, want)
 			require.NotContains(t, m.domains, "new.example")
 			require.NotContains(t, m.tracker.dynamicIPs, long.Addr)
 			require.Empty(t, m.lastDrops.wholeDNSKeeps)

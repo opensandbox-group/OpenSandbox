@@ -54,17 +54,21 @@ func TestNftEstablishedDropKernelRuleOrder(t *testing.T) {
 	// The shared-CDN case: an allowed domain re-resolves to the denied IP.
 	require.NoError(t, m.AddResolvedDomain(ctx, "cdn.example.com", []ResolvedIP{{Addr: netip.MustParseAddr("198.51.100.7"), TTL: time.Minute}}))
 
-	readChain := func(chain string) []byte {
-		t.Helper()
-		out, err := exec.CommandContext(ctx, "nft", "list", "chain", "inet", tableName, chain).CombinedOutput()
-		require.NoError(t, err, "%s", out)
-		return out
+	out, err := exec.CommandContext(ctx, "nft", "list", "chain", "inet", tableName, chainName).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	var rules []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "table ") || strings.HasPrefix(line, "chain ") ||
+			strings.HasPrefix(line, "type ") || line == "}" {
+			continue
+		}
+		rules = append(rules, line)
 	}
-	hook, withdrawal := readChain(chainName), readChain(withdrawalChain)
-	index := func(out []byte, rule string) int {
+	index := func(rule string) int {
 		t.Helper()
-		for i, r := range strings.Split(string(out), "\n") {
-			if strings.TrimSpace(r) == rule {
+		for i, r := range rules {
+			if r == rule {
 				return i
 			}
 		}
@@ -72,17 +76,18 @@ func TestNftEstablishedDropKernelRuleOrder(t *testing.T) {
 		return -1
 	}
 
-	denyDrop := index(withdrawal, "ip daddr 198.51.100.7 ct state established,related drop")
-	removedDrop := index(withdrawal, "ip daddr 203.0.113.10 ct state established,related drop")
-	dynAccept := index(withdrawal, "ip daddr @dyn_allow_v4 ct state established,related accept")
-	staticAccept := index(withdrawal, "ip daddr @allow_v4 ct state established,related accept")
-	jump := index(hook, "ct state established,related jump "+withdrawalChain)
-	require.Less(t, index(hook, "meta mark 0x00000001 accept"), jump, "infra accepts stay ahead of teardown")
-	require.Less(t, jump, index(hook, "ct state established,related accept"), "teardown must precede the blanket established accept")
+	denyDrop := index("ip daddr 198.51.100.7 ct state established,related drop")
+	removedDrop := index("ip daddr 203.0.113.10 ct state established,related drop")
+	dynAccept := index("ip daddr @dyn_allow_v4 ct state established,related accept")
+	staticAccept := index("ip daddr @allow_v4 ct state established,related accept")
+	blanket := index("ct state established,related accept")
+
+	require.Less(t, index("meta mark 0x00000001 accept"), denyDrop, "infra accepts stay ahead of teardown")
 	require.Less(t, denyDrop, dynAccept, "explicit deny must precede DNS-learned established accept")
 	require.Less(t, denyDrop, staticAccept)
 	require.Less(t, dynAccept, removedDrop, "DNS-learned accept must be able to unpin a removed-allow drop")
 	require.Less(t, staticAccept, removedDrop)
+	require.Less(t, removedDrop, blanket, "teardown must precede the blanket established accept")
 }
 
 func TestNftOrdinaryPortDenyPreservesLiveDNSStream(t *testing.T) {

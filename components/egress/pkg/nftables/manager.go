@@ -463,7 +463,7 @@ func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) er
 	}
 	now := m.tracker.now()
 	deadlines := answerDeadlines(ips, now, len(ips))
-	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now, directDNSGrant); err != nil {
+	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now, directDNSGrant, false); err != nil {
 		return err
 	}
 	if len(deadlines) != 0 && m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny {
@@ -479,7 +479,7 @@ func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) er
 
 // Install an observed grant and its exact established history in one batch.
 // The original DNS deadlines stay independent of the shared kernel leases.
-func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[netip.Addr]time.Time, now time.Time, kind dnsGrantKind) error {
+func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[netip.Addr]time.Time, now time.Time, kind dnsGrantKind, afterRetirement bool) error {
 	if len(deadlines) == 0 {
 		return nil
 	}
@@ -506,13 +506,18 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 		}
 	}
 	persistent := len(staged.keeps) != 0
+	type retryTimeout struct {
+		offset int
+		expiry time.Time
+	}
+	var retryTimeouts []retryTimeout
 	var firstExpiry time.Time
 	var firstAddr netip.Addr
 	for addr, expiry := range deadlines {
 		if kind != directDNSGrant && !expiry.After(now) {
 			return fmt.Errorf("nftables: DNS lease for %s expired before installation", addr)
 		}
-		if persistent && (firstExpiry.IsZero() || expiry.Before(firstExpiry)) {
+		if (persistent || afterRetirement) && (firstExpiry.IsZero() || expiry.Before(firstExpiry)) {
 			firstExpiry, firstAddr = expiry, addr
 		}
 		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
@@ -521,18 +526,43 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 			}
 			expiry = previous
 		}
+		if afterRetirement {
+			writeTimedElementPrefix(&b, tableName, resolvedIPSet(addr), addr)
+			retryTimeouts = append(retryTimeouts, retryTimeout{b.Len(), expiry})
+			b.WriteString("s }\n")
+			continue
+		}
 		// nft uses whole seconds; round up rather than shorten the deadline.
 		WriteTimedElement(&b, tableName, resolvedIPSet(addr), addr, expiry.Sub(now)+time.Second-time.Nanosecond)
 	}
-	if b.Len() == 0 {
-		return nil
+	script := b.String()
+	if len(retryTimeouts) != 0 {
+		// Fill only the timeout digits after formatting the retry commands.
+		now = m.tracker.now()
+		if !firstExpiry.After(now) {
+			return fmt.Errorf("nftables: DNS lease for %s expired before installation", firstAddr)
+		}
+		var timed strings.Builder
+		var digits [10]byte
+		timed.Grow(len(script) + len(digits)*len(retryTimeouts))
+		start := 0
+		for _, elem := range retryTimeouts {
+			timed.WriteString(script[start:elem.offset])
+			seconds := (elem.expiry.Sub(now) + time.Second - time.Nanosecond) / time.Second
+			timed.Write(strconv.AppendInt(digits[:0], int64(seconds), 10))
+			start = elem.offset
+		}
+		timed.WriteString(script[start:])
+		script = timed.String()
 	}
-	// Timed element formatting must not let an elapsed observation install
-	// persistent history, even if a longer shared lease is still live.
-	if persistent && !firstExpiry.After(m.tracker.now()) {
+	// Check original observations even if a longer shared lease is still live.
+	if (persistent || afterRetirement) && !firstExpiry.After(m.tracker.now()) {
 		return fmt.Errorf("nftables: DNS lease for %s expired before installation", firstAddr)
 	}
-	if _, err := m.run(ctx, b.String()); err != nil {
+	if script == "" {
+		return nil
+	}
+	if _, err := m.run(ctx, script); err != nil {
 		if persistent && ApplyEffectOf(err) != ApplyUnchanged {
 			// The kernel may have committed persistent history. No further
 			// writes may use this generation until a static apply repairs it.
@@ -556,7 +586,7 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 		groups.publish(&m.wholeDNSReadmission.groups)
 	}
 	telemetry.RecordNftablesUpdate()
-	log.Debugf("nftables: added resolved IPs (addresses=%d, history_delta_hosts=%d, script_bytes=%d)", len(deadlines), len(staged.keeps), b.Len())
+	log.Debugf("nftables: added resolved IPs (addresses=%d, history_delta_hosts=%d, script_bytes=%d)", len(deadlines), len(staged.keeps), len(script))
 	return nil
 }
 
@@ -713,37 +743,44 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 	portDeny, portAllow := p.PortScopedRules()
 	var groups wholeDNSGroupRefs
-	if !drops.Empty() {
-		fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, withdrawalChain)
-		// Explicit withdrawals precede DNS accepts so a shared address
-		// cannot resurrect a flow the caller asked to kill.
-		writeEstablishedTargets(&b, drops.DenyAddrs, drops.DenyPrefixes, drops.DenyPortDrops, "drop")
-		wholeVerdict := "accept"
-		guard := drops.guardWholeDNS && needsWholeDNSGuard(opts, len(portDeny)+len(denyV4)+len(denyV6))
-		if guard {
-			// The timed bypass honors fresh denies independently of whether
-			// established history exists. Inherited keeps still apply.
-			fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, wholeDNSGuardChain)
-			writeFreshDenies(&b, wholeDNSGuardChain, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "return")
-			fmt.Fprintf(&b, "add rule inet %s %s accept\n", tableName, wholeDNSGuardChain)
-			wholeVerdict = "jump " + wholeDNSGuardChain
-		}
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related %s\n", tableName, withdrawalChain, dynAllowV4Set, wholeVerdict)
-		fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related %s\n", tableName, withdrawalChain, dynAllowV6Set, wholeVerdict)
-		writeEstablishedTargets(&b, drops.KeepAddrs, drops.KeepPrefixes, drops.KeepPorts, "accept")
-		if wholeDNSHistoryEnabled(p, drops) {
-			groups = writeWholeDNSEstablishedKeeps(&b, drops.wholeDNSKeeps, opts.BlockDoT)
-			groups.guard = guard
-		}
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, withdrawalChain, allowV4Set)
-		fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, withdrawalChain, allowV6Set)
-		writeEstablishedTargets(&b, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
-		if drops.CatchAll {
-			fmt.Fprintf(&b, "add rule inet %s %s ct state established,related drop\n", tableName, withdrawalChain)
-		}
-		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related jump %s\n", tableName, chainName, withdrawalChain)
+	establishedChain := chainName
+	retirable := !drops.Empty() && wholeDNSHistoryEnabled(p, drops)
+	if retirable {
+		establishedChain = withdrawalChain
+		fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, establishedChain)
 	}
-	fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
+	// Explicit withdrawals precede DNS accepts so a shared address
+	// cannot resurrect a flow the caller asked to kill.
+	writeEstablishedTargets(&b, establishedChain, drops.DenyAddrs, drops.DenyPrefixes, drops.DenyPortDrops, "drop")
+	wholeVerdict := "accept"
+	guard := drops.guardWholeDNS && (opts.BlockDoT || opts.BlockDoH443 || len(portDeny)+len(denyV4)+len(denyV6) != 0)
+	if guard {
+		// A timed grant can bypass late drops only for traffic it could admit.
+		// The inherited keeps still protect legitimate old flows.
+		fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, wholeDNSGuardChain)
+		writeFreshDenies(&b, wholeDNSGuardChain, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "return")
+		fmt.Fprintf(&b, "add rule inet %s %s accept\n", tableName, wholeDNSGuardChain)
+		wholeVerdict = "jump " + wholeDNSGuardChain
+	}
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related %s\n", tableName, establishedChain, dynAllowV4Set, wholeVerdict)
+	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related %s\n", tableName, establishedChain, dynAllowV6Set, wholeVerdict)
+	writeEstablishedTargets(&b, establishedChain, drops.KeepAddrs, drops.KeepPrefixes, drops.KeepPorts, "accept")
+	if retirable {
+		groups = writeWholeDNSEstablishedKeeps(&b, drops.wholeDNSKeeps, opts.BlockDoT)
+		groups.guard = guard
+	}
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, establishedChain, allowV4Set)
+	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, establishedChain, allowV6Set)
+	writeEstablishedTargets(&b, establishedChain, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
+	if drops.CatchAll {
+		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related drop\n", tableName, establishedChain)
+	}
+	if retirable {
+		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related jump %s\n", tableName, chainName, establishedChain)
+	}
+	if retirable || !drops.CatchAll {
+		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
+	}
 	writeFreshDenies(&b, chainName, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "drop")
 	writePortScopedRules(&b, chainName, portAllow, "accept")
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s accept\n", tableName, chainName, dynAllowV4Set)
@@ -755,10 +792,6 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 
 	return b.String(), groups, nil
-}
-
-func needsWholeDNSGuard(opts Options, nftDenies int) bool {
-	return opts.BlockDoT || opts.BlockDoH443 || nftDenies != 0
 }
 
 // Use the same admission denies for fresh traffic and the ordinary DNS bypass.
@@ -784,43 +817,43 @@ func writeFreshDenies(b *strings.Builder, chain string, opts Options, dohV4, doh
 	fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s %s\n", tableName, chain, denyV6Set, verb)
 }
 
-func writeEstablishedTargets(b *strings.Builder, addrs []netip.Addr, prefixes []netip.Prefix, ports []EstablishedPortDrop, verb string) {
+func writeEstablishedTargets(b *strings.Builder, chain string, addrs []netip.Addr, prefixes []netip.Prefix, ports []EstablishedPortDrop, verb string) {
 	for _, addr := range addrs {
-		writeEstablishedAddrRule(b, addr, verb)
+		writeEstablishedAddrRule(b, chain, addr, verb)
 	}
 	for _, pfx := range prefixes {
-		writeEstablishedPrefixRule(b, pfx, verb)
+		writeEstablishedPrefixRule(b, chain, pfx, verb)
 	}
 	for _, pd := range ports {
-		writeEstablishedPortRule(b, pd, verb)
+		writeEstablishedPortRule(b, chain, pd, verb)
 	}
 }
 
-func writeEstablishedAddrRule(b *strings.Builder, addr netip.Addr, verb string) {
+func writeEstablishedAddrRule(b *strings.Builder, chain string, addr netip.Addr, verb string) {
 	if !addr.IsValid() {
 		return
 	}
 	addr = addr.Unmap()
 	if addr.Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, withdrawalChain, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chain, addr, verb)
 	} else if addr.Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, withdrawalChain, addr, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chain, addr, verb)
 	}
 }
 
-func writeEstablishedPrefixRule(b *strings.Builder, pfx netip.Prefix, verb string) {
+func writeEstablishedPrefixRule(b *strings.Builder, chain string, pfx netip.Prefix, verb string) {
 	if !pfx.IsValid() {
 		return
 	}
 	pfx = pfx.Masked()
 	if pfx.Addr().Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, withdrawalChain, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip daddr %s ct state established,related %s\n", tableName, chain, pfx, verb)
 	} else if pfx.Addr().Is6() {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, withdrawalChain, pfx, verb)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr %s ct state established,related %s\n", tableName, chain, pfx, verb)
 	}
 }
 
-func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb string) {
+func writeEstablishedPortRule(b *strings.Builder, chain string, pd EstablishedPortDrop, verb string) {
 	members := make([]string, 0, len(pd.Ports)+len(pd.Ranges))
 	for _, port := range pd.Ports {
 		members = append(members, fmt.Sprintf("%d", port))
@@ -840,7 +873,7 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 			daddr = "ip6 daddr"
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, withdrawalChain, daddr, addr, portsClause, verb)
+			tableName, chain, daddr, addr, portsClause, verb)
 	case pd.Prefix.IsValid():
 		pfx := pd.Prefix.Masked()
 		daddr := "ip daddr"
@@ -848,10 +881,10 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 			daddr = "ip6 daddr"
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, withdrawalChain, daddr, pfx, portsClause, verb)
+			tableName, chain, daddr, pfx, portsClause, verb)
 	default:
 		fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } ct state established,related %s\n",
-			tableName, withdrawalChain, portsClause, verb)
+			tableName, chain, portsClause, verb)
 	}
 }
 

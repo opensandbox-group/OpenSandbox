@@ -118,6 +118,7 @@ jobs:
             TestNftFirstPortlessDNSAfterWidening \
             TestNftWholeDNSVerdictGroupsMoveAndRetire \
             TestNftExpiredDNSHistoryQuotaReclaimsBeforeGrant \
+            TestNftPartialWithdrawalRetiresOnlyCoveredDNSHistory \
             TestNftPartialWithdrawalRetiresOnlyCoveredDNSHistoryDynamic \
             TestNftUnacknowledgedFirstDNSHistoryDoesNotSurviveRepair
           bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \

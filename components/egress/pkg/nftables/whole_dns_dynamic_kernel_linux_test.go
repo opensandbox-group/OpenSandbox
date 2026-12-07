@@ -190,7 +190,7 @@ func TestNftExpiredDNSHistoryQuotaReclaimsBeforeGrant(t *testing.T) {
 	require.NoError(t, m.AddUpstreamProxyIPs(ctx, []ResolvedIP{upstream}))
 	openWithdrawalStream(t, upstream.Addr.String(), "28444")
 	nearExpiry := netip.MustParseAddr("192.0.2.10")
-	require.NoError(t, m.addResolvedDeadlinesLocked(ctx, map[netip.Addr]time.Time{nearExpiry: now.Add(3 * time.Second)}, now, directDNSGrant))
+	require.NoError(t, m.addResolvedDeadlinesLocked(ctx, map[netip.Addr]time.Time{nearExpiry: now.Add(3 * time.Second)}, now, directDNSGrant, false))
 	m.lastDropsAt = m.now().Add(-establishedCarryTTL())
 	m.run = func(ctx context.Context, script string) ([]byte, error) {
 		if strings.HasPrefix(script, flushWithdrawal) || strings.HasPrefix(script, "delete table ") {
