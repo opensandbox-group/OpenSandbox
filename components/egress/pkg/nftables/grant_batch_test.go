@@ -462,6 +462,19 @@ func TestGrantBatch_StaleAdmittedRequestFailsInsteadOfSilentNil(t *testing.T) {
 	require.Contains(t, confirmed, live)
 	require.NotContains(t, confirmed, stale)
 
+	// A shares X with B (live X, stale Y): A must not silently succeed.
+	x := netip.MustParseAddr("192.0.2.12")
+	reqA := mk(x, now.Add(-time.Second))
+	reqB := &grantReq{ctx: context.Background(), done: make(chan struct{}), deadlines: map[netip.Addr]time.Time{x: now.Add(time.Minute), stale: now.Add(-time.Second)}}
+	m.mu.Lock()
+	m.pendingGrants = []*grantReq{reqA, reqB}
+	m.grantRunning = true
+	m.grantDone = make(chan struct{})
+	m.mu.Unlock()
+	m.runGrantWorker(m.grantDone)
+	require.ErrorIs(t, reqA.err, errStaleGrant)
+	require.ErrorIs(t, reqB.err, errStaleGrant)
+
 	// End-to-end: a queued grant whose deadline already passed must error.
 	m.mu.Lock()
 	m.pendingGrants = []*grantReq{staleReq}

@@ -698,56 +698,43 @@ func (m *Manager) runGrantWorker(done chan struct{}) {
 		}
 
 		buildAt := m.tracker.now()
-		var script string
-		var confirmed map[netip.Addr]time.Time
-		for pass := 0; pass < 2; pass++ {
-			var batchUpdates map[netip.Addr]time.Time
-			for _, req := range admitted {
-				for addr, expiry := range req.deadlines {
-					if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
-						expiry = previous
-					}
-					if committed, ok := m.committedExpiry[addr]; ok && !expiry.After(committed) {
-						continue
-					}
-					if batchUpdates == nil {
-						batchUpdates = make(map[netip.Addr]time.Time, len(req.deadlines))
-					}
-					if expiry.After(batchUpdates[addr]) {
-						batchUpdates[addr] = expiry
-					}
+		// Judge staleness per request from its own deadlines: an uncovered address
+		// that is already expired at buildAt can never be installed, so fail the
+		// request instead of completing it with nil.
+		kept := admitted[:0:0]
+		var batchUpdates map[netip.Addr]time.Time
+		for _, req := range admitted {
+			stale := false
+			updates := make(map[netip.Addr]time.Time, len(req.deadlines))
+			for addr, expiry := range req.deadlines {
+				if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+					expiry = previous
+				}
+				if committed, ok := m.committedExpiry[addr]; ok && !expiry.After(committed) {
+					continue
+				}
+				if !req.canceled && !expiry.After(buildAt) {
+					stale = true
+					break
+				}
+				updates[addr] = expiry
+			}
+			if stale {
+				m.completeGrantReqLocked(req, errStaleGrant)
+				continue
+			}
+			kept = append(kept, req)
+			if batchUpdates == nil {
+				batchUpdates = make(map[netip.Addr]time.Time, len(updates))
+			}
+			for addr, expiry := range updates {
+				if expiry.After(batchUpdates[addr]) {
+					batchUpdates[addr] = expiry
 				}
 			}
-			script, confirmed = buildGrantBatchScript(batchUpdates, buildAt)
-			if pass == 1 {
-				break
-			}
-			// Fail requests whose uncovered address could not be installed (already
-			// expired at buildAt) instead of completing them with nil.
-			kept := admitted[:0:0]
-			for _, req := range admitted {
-				stale := false
-				if !req.canceled {
-					for addr := range req.deadlines {
-						if _, need := batchUpdates[addr]; need {
-							if _, ok := confirmed[addr]; !ok {
-								stale = true
-								break
-							}
-						}
-					}
-				}
-				if stale {
-					m.completeGrantReqLocked(req, errStaleGrant)
-				} else {
-					kept = append(kept, req)
-				}
-			}
-			if len(kept) == len(admitted) {
-				break
-			}
-			admitted = kept
 		}
+		admitted = kept
+		script, confirmed := buildGrantBatchScript(batchUpdates, buildAt)
 		if len(admitted) == 0 {
 			m.mu.Unlock()
 			continue
@@ -807,7 +794,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 	}
 	for _, req := range admitted {
 		if req.canceled {
-			m.recordCanceledPermitsLocked(req, confirmed, commitNow)
+			m.recordCanceledPermitsLocked(req, confirmed)
 			continue
 		}
 		if req.trackDomain {
@@ -839,7 +826,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 // recordCanceledPermitsLocked tracks addresses a canceled co-waiter's batch
 // installed in the kernel as non-renewable leases, so revocation teardown sees
 // them without feeding unacknowledged entries to background renewal.
-func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time, now time.Time) {
+func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time) {
 	if !req.trackDomain {
 		return
 	}
