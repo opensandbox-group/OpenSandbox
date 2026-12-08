@@ -115,7 +115,6 @@ class SnapshotService(ABC):
         """
 
     def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
-        """Revalidate an unfinished persisted snapshot record against the runtime."""
         return record
 
     def close(self) -> None:
@@ -424,7 +423,6 @@ class PersistedSnapshotService(SnapshotService):
         self._snapshot_repository.delete(snapshot_id)
 
     def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
-        """Revalidate an unfinished persisted snapshot record against the runtime."""
         return self._sync_creating_record(record)
 
     def close(self) -> None:
@@ -460,14 +458,12 @@ class PersistedSnapshotService(SnapshotService):
 
     @staticmethod
     def _unfinished_query_filters() -> tuple[tuple[list[str], str | None], ...]:
-        """Filters matching every row still needing runtime convergence or cleanup."""
         return (
             ([SnapshotState.CREATING.value, SnapshotState.DELETING.value], None),
             ([SnapshotState.READY.value], SNAPSHOT_PUBLISHING_REASON),
         )
 
     def _active_snapshot_namespaces(self) -> set[str | None]:
-        """Distinct namespaces that own non-terminal or locally-publishing rows."""
         namespaces: set[str | None] = set()
         for states, reason in self._unfinished_query_filters():
             page = 1

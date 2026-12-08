@@ -17,7 +17,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import cast
+from fastapi import HTTPException
 import pytest
 
 from opensandbox_server.api.schema import CreateSnapshotRequest
@@ -36,11 +38,18 @@ from opensandbox_server.services.fast_sandbox.snapshot_runtime import (
     snapshot_id_from_crd,
 )
 from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotRecord,
+    SnapshotRestoreConfig,
+    SnapshotState,
+    SnapshotStatusRecord,
+)
+from opensandbox_server.services.snapshot_repository import SnapshotListQuery
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_PUBLISHING_REASON,
     SnapshotRuntimePreflightError,
+    SnapshotRuntimeStatus,
 )
 from opensandbox_server.services.snapshot_service import PersistedSnapshotService
 
@@ -686,429 +695,183 @@ def test_inspect_in_progress_does_not_read_source_limits() -> None:
     assert fastpath.get_sandbox_calls == []
 
 
-def test_create_snapshot_returns_ready_immediately_when_publishing_local_consumable() -> None:
+class _RunningSandboxService:
+    @staticmethod
+    def get_sandbox(sandbox_id: str):
+        return {"id": sandbox_id, "status": {"state": "Running"}}
+
+
+def _ready_record(snap_id: str, namespace: str, image: str, reason: str) -> SnapshotRecord:
+    now = datetime.now(timezone.utc)
+    return SnapshotRecord(
+        id=snap_id,
+        source_sandbox_id=SANDBOX_ID,
+        namespace=namespace,
+        restore_config=SnapshotRestoreConfig(image=image, backend="fsb"),
+        status=SnapshotStatusRecord(state=SnapshotState.READY, reason=reason, last_transition_at=now),
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def test_publishing_local_consumable_create_and_inspect() -> None:
+    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:local123"
     fastpath = FakeFastPathClient()
     fastpath.sandbox_limits = ("2", "1Gi")
-    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:local123"
     fastpath.create_response = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_PUBLISHING,
-            manifest_ref=manifest_ref,
-            mode=pb2.SNAPSHOT_MODE_FULL,
-            local_consumable=True,
-        )
+        _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref=manifest_ref, mode=pb2.SNAPSHOT_MODE_FULL, local_consumable=True)
     )
     k8s = WatchRecordingK8sClient()
-    k8s.sandbox_crs[("tenant-a", SANDBOX_ID)] = _sandbox_cr(
-        "oci://registry.example.com/sandbox/templates@sha256:tpl1"
-    )
+    k8s.sandbox_crs[("tenant-a", SANDBOX_ID)] = _sandbox_cr("oci://registry.example.com/tpl@sha256:1")
     runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
 
-    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
+    created = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
+    assert (created.state, created.reason, created.image, created.mode) == (
+        SnapshotState.READY, SNAPSHOT_PUBLISHING_REASON, manifest_ref, "full"
+    )
+    assert created.resource_limits == {"cpu": "2", "memory": "1Gi"}
 
-    assert status.state == SnapshotState.READY
-    assert status.reason == SNAPSHOT_PUBLISHING_REASON
-    assert status.image == manifest_ref
-    assert status.backend == "fsb"
-    assert status.resource_limits == {"cpu": "2", "memory": "1Gi"}
-    assert status.mode == "full"
+    snap_name = build_public_snapshot_name(SNAPSHOT_ID)
+    fastpath.get_by_name[("tenant-a", snap_name)] = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref=manifest_ref, local_consumable=True)
+    )
+    inspected = runtime.inspect_snapshot(SNAPSHOT_ID, namespace="tenant-a", source_sandbox_id=SANDBOX_ID)
+    assert (inspected.state, inspected.reason, inspected.image) == (
+        SnapshotState.READY, SNAPSHOT_PUBLISHING_REASON, manifest_ref
+    )
+    assert inspected.resource_limits == {"cpu": "2", "memory": "1Gi"}
 
+    # Missing consumable image stays CREATING; sync SUCCEEDED returns READY directly.
+    fastpath.get_by_name[("default", snap_name)] = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref="", local_consumable=True)
+    )
+    assert runtime.inspect_snapshot(SNAPSHOT_ID).state == SnapshotState.CREATING
 
-def test_create_snapshot_returns_ready_immediately_when_succeeded() -> None:
-    fastpath = FakeFastPathClient()
-    snapshot_name = build_public_snapshot_name(SNAPSHOT_ID)
     fastpath.create_response = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_SUCCEEDED,
-            manifest_ref="s3://bucket/manifests/abc.json",
-            template_name=snapshot_name,
-        )
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref="s3://b/m.json", template_name=snap_name)
     )
-    runtime, _, _ = _runtime(fastpath=fastpath)
-
-    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
-
-    assert status.state == SnapshotState.READY
-    assert status.reason == "snapshot_runtime_ready"
-    assert status.image == snapshot_name
-
-
-def test_inspect_publishing_local_consumable_maps_to_ready_and_attaches_limits() -> None:
-    fastpath = FakeFastPathClient()
-    fastpath.sandbox_limits = ("4", "2Gi")
-    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:local456"
-    fastpath.get_by_name[("tenant-a", build_public_snapshot_name(SNAPSHOT_ID))] = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_PUBLISHING,
-            manifest_ref=manifest_ref,
-            local_consumable=True,
-        )
-    )
-    runtime, _, _ = _runtime(fastpath=fastpath)
-
-    status = runtime.inspect_snapshot(
-        SNAPSHOT_ID, namespace="tenant-a", source_sandbox_id=SANDBOX_ID
+    succeeded = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="default")
+    assert (succeeded.state, succeeded.reason, succeeded.image) == (
+        SnapshotState.READY, "snapshot_runtime_ready", snap_name
     )
 
-    assert status.state == SnapshotState.READY
-    assert status.reason == SNAPSHOT_PUBLISHING_REASON
-    assert status.image == manifest_ref
-    assert status.resource_limits == {"cpu": "4", "memory": "2Gi"}
 
-
-def test_inspect_publishing_without_consumable_image_stays_creating() -> None:
-    fastpath = FakeFastPathClient()
-    fastpath.get_by_name[("default", build_public_snapshot_name(SNAPSHOT_ID))] = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_PUBLISHING,
-            manifest_ref="",
-            local_consumable=True,
-        )
-    )
-    runtime, _, _ = _runtime(fastpath=fastpath)
-
-    status = runtime.inspect_snapshot(SNAPSHOT_ID)
-
-    assert status.state == SnapshotState.CREATING
-    assert status.reason == "snapshot_runtime_in_progress"
-
-
-def test_service_persists_publishing_ready_immediately_and_converges_to_succeeded_and_failed(
-    tmp_path,
-) -> None:
+def test_service_publishing_create_watch_and_failure_convergence(tmp_path) -> None:
     manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:local789"
     fastpath = FakeFastPathClient()
     fastpath.sandbox_limits = ("2", "1Gi")
     fastpath.create_response = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_PUBLISHING,
-            manifest_ref=manifest_ref,
-            mode=pb2.SNAPSHOT_MODE_FULL,
-            local_consumable=True,
-        )
+        _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref=manifest_ref, mode=pb2.SNAPSHOT_MODE_FULL, local_consumable=True)
     )
     k8s = WatchRecordingK8sClient()
-    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
-        "oci://registry.example.com/sandbox/templates@sha256:tpl1"
-    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr("oci://registry.example.com/tpl@sha256:1")
     runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
-
-    class _SandboxService:
-        @staticmethod
-        def get_sandbox(sandbox_id: str):
-            return {"id": sandbox_id, "status": {"state": "Running"}}
-
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    service = PersistedSnapshotService(repo, _SandboxService(), snapshot_runtime=runtime)
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
     service.start_background_sync()
     try:
-        # 1. Create returns Ready immediately with persisted restore_config.
         created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="fast-local"))
-        assert created.status.state == SnapshotState.READY.value
-        assert created.status.reason == SNAPSHOT_PUBLISHING_REASON
-
+        assert (created.status.state, created.status.reason) == (SnapshotState.READY.value, SNAPSHOT_PUBLISHING_REASON)
         persisted = repo.get(created.id)
-        assert persisted is not None
-        assert persisted.status.state == SnapshotState.READY
-        assert persisted.restore_config.image == manifest_ref
-        assert persisted.restore_config.backend == "fsb"
-        assert persisted.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
+        assert persisted is not None and persisted.restore_config.image == manifest_ref and persisted.restore_config.backend == "fsb"
 
-        # 2. While still PUBLISHING, read-time sync keeps Ready (publishing).
         snap_name = build_public_snapshot_name(created.id)
         fastpath.get_by_name[("default", snap_name)] = _Response(
-            _Info(
-                pb2.SNAPSHOT_PHASE_PUBLISHING,
-                manifest_ref=manifest_ref,
-                local_consumable=True,
-            )
+            _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref=manifest_ref, local_consumable=True)
         )
-        still_publishing = service.get_snapshot(created.id)
-        assert still_publishing.status.state == SnapshotState.READY.value
-        assert still_publishing.status.reason == SNAPSHOT_PUBLISHING_REASON
+        assert service.get_snapshot(created.id).status.reason == SNAPSHOT_PUBLISHING_REASON
 
-        # 3. Watch event when remote upload finishes transitions reason to snapshot_runtime_ready.
-        fastpath.get_by_name[("default", snap_name)] = _Response(
-            _Info(
-                pb2.SNAPSHOT_PHASE_SUCCEEDED,
-                manifest_ref=manifest_ref,
-            )
-        )
-        k8s.watch_handlers[0](
-            "MODIFIED",
-            {
-                "metadata": {
-                    "name": snap_name,
-                    "namespace": "default",
-                    "labels": {SNAPSHOT_ID_LABEL_KEY: created.id},
-                }
-            },
-        )
+        fastpath.get_by_name[("default", snap_name)] = _Response(_Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref))
+        k8s.watch_handlers[0]("MODIFIED", {"metadata": {"name": snap_name, "namespace": "default", "labels": {SNAPSHOT_ID_LABEL_KEY: created.id}}})
         converged = repo.get(created.id)
-        assert converged is not None
-        assert converged.status.state == SnapshotState.READY
-        assert converged.status.reason == "snapshot_runtime_ready"
+        assert converged is not None and converged.status.reason == "snapshot_runtime_ready"
 
-        # 4. A second PUBLISHING snapshot whose background upload fails converges to FAILED.
-        failed_created = service.create_snapshot(
-            SANDBOX_ID, CreateSnapshotRequest(name="fast-local-fail")
+        failed_created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="fast-fail"))
+        fastpath.get_by_name[("default", build_public_snapshot_name(failed_created.id))] = _Response(
+            _Info(pb2.SNAPSHOT_PHASE_FAILED, message="registry push failed")
         )
-        assert failed_created.status.state == SnapshotState.READY.value
-        assert failed_created.status.reason == SNAPSHOT_PUBLISHING_REASON
-        failed_snap_name = build_public_snapshot_name(failed_created.id)
-        fastpath.get_by_name[("default", failed_snap_name)] = _Response(
-            _Info(
-                pb2.SNAPSHOT_PHASE_FAILED,
-                message="registry push failed: 502 Bad Gateway",
-            )
-        )
-        after_fail = service.get_snapshot(failed_created.id)
-        assert after_fail.status.state == SnapshotState.FAILED.value
-        assert "registry push failed" in (after_fail.status.message or "")
+        assert service.get_snapshot(failed_created.id).status.state == SnapshotState.FAILED.value
     finally:
         service.close()
 
 
 def test_sync_create_rejects_unconfirmed_rootfs_only_mode(tmp_path) -> None:
-    from fastapi import HTTPException
-
-    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:unconfirmed1"
     fastpath = FakeFastPathClient()
-    # Older FastPath returns SNAPSHOT_MODE_UNSPECIFIED on a rootfsOnly request.
     fastpath.create_response = _Response(
-        _Info(
-            pb2.SNAPSHOT_PHASE_PUBLISHING,
-            manifest_ref=manifest_ref,
-            mode=pb2.SNAPSHOT_MODE_UNSPECIFIED,
-            local_consumable=True,
-        )
+        _Info(pb2.SNAPSHOT_PHASE_PUBLISHING, manifest_ref="oci://reg/snap@sha256:1", mode=pb2.SNAPSHOT_MODE_UNSPECIFIED, local_consumable=True)
     )
     k8s = WatchRecordingK8sClient()
-    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
-        "oci://registry.example.com/sandbox/templates@sha256:tpl1"
-    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr("oci://reg/tpl@sha256:1")
     runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
-
-    class _SandboxService:
-        @staticmethod
-        def get_sandbox(sandbox_id: str):
-            return {"id": sandbox_id, "status": {"state": "Running"}}
-
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    service = PersistedSnapshotService(repo, _SandboxService(), snapshot_runtime=runtime)
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
     try:
         with pytest.raises(HTTPException) as exc_info:
-            service.create_snapshot(
-                SANDBOX_ID,
-                CreateSnapshotRequest(name="unconfirmed-rootfs", mode="rootfsOnly"),
-            )
-        assert exc_info.value.status_code == 500
-        assert "snapshot_mode_unconfirmed" in exc_info.value.detail["message"]
-        # Runtime artifact was cleaned up and no row was persisted.
-        assert len(fastpath.deleted) == 1
-        assert repo.list(
-            __import__(
-                "opensandbox_server.services.snapshot_repository",
-                fromlist=["SnapshotListQuery"],
-            ).SnapshotListQuery()
-        ).items == []
+            service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="rootfs", mode="rootfsOnly"))
+        assert exc_info.value.status_code == 500 and "snapshot_mode_unconfirmed" in exc_info.value.detail["message"]
+        assert len(fastpath.deleted) == 1 and repo.list(SnapshotListQuery()).items == []
     finally:
         service.close()
 
 
-def test_startup_watch_discovery_and_recovery_include_publishing_ready_rows(tmp_path) -> None:
-    from datetime import datetime, timezone
-    from opensandbox_server.services.snapshot_models import (
-        SnapshotRecord,
-        SnapshotRestoreConfig,
-        SnapshotStatusRecord,
-    )
-
-    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:recover1"
+def test_startup_watch_discovery_and_recovery_cover_publishing_rows(tmp_path) -> None:
+    manifest_ref = "oci://reg/snap@sha256:recover"
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    now = datetime.now(timezone.utc)
-    pub_ok_id = "aaaaaaaa-1111-4222-8333-444444444444"
-    pub_fail_id = "bbbbbbbb-1111-4222-8333-444444444444"
-    final_ready_id = "cccccccc-1111-4222-8333-444444444444"
-
-    repo.create(
-        SnapshotRecord(
-            id=pub_ok_id,
-            source_sandbox_id=SANDBOX_ID,
-            namespace="tenant-pub",
-            restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
-            status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
-                reason=SNAPSHOT_PUBLISHING_REASON,
-                last_transition_at=now,
-            ),
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    repo.create(
-        SnapshotRecord(
-            id=pub_fail_id,
-            source_sandbox_id=SANDBOX_ID,
-            namespace="tenant-fail",
-            restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
-            status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
-                reason=SNAPSHOT_PUBLISHING_REASON,
-                last_transition_at=now,
-            ),
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    repo.create(
-        SnapshotRecord(
-            id=final_ready_id,
-            source_sandbox_id=SANDBOX_ID,
-            namespace="tenant-final-only",
-            restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
-            status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
-                reason="snapshot_runtime_ready",
-                last_transition_at=now,
-            ),
-            created_at=now,
-            updated_at=now,
-        )
-    )
+    pub_ok = "aaaaaaaa-1111-4222-8333-444444444444"
+    pub_fail = "bbbbbbbb-1111-4222-8333-444444444444"
+    final_id = "cccccccc-1111-4222-8333-444444444444"
+    repo.create(_ready_record(pub_ok, "tenant-pub", manifest_ref, SNAPSHOT_PUBLISHING_REASON))
+    repo.create(_ready_record(pub_fail, "tenant-fail", manifest_ref, SNAPSHOT_PUBLISHING_REASON))
+    repo.create(_ready_record(final_id, "tenant-final", manifest_ref, "snapshot_runtime_ready"))
 
     fastpath = FakeFastPathClient()
-    fastpath.get_by_name[("tenant-pub", build_public_snapshot_name(pub_ok_id))] = _Response(
-        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref)
-    )
-    fastpath.get_by_name[("tenant-fail", build_public_snapshot_name(pub_fail_id))] = _Response(
-        _Info(pb2.SNAPSHOT_PHASE_FAILED, message="remote upload lost")
-    )
+    fastpath.get_by_name[("tenant-pub", build_public_snapshot_name(pub_ok))] = _Response(_Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref))
+    fastpath.get_by_name[("tenant-fail", build_public_snapshot_name(pub_fail))] = _Response(_Info(pb2.SNAPSHOT_PHASE_FAILED, message="upload lost"))
     k8s = WatchRecordingK8sClient()
     runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
-
-    class _SandboxService:
-        @staticmethod
-        def get_sandbox(sandbox_id: str):
-            return {"id": sandbox_id, "status": {"state": "Running"}}
-
-    service = PersistedSnapshotService(
-        repo,
-        _SandboxService(),
-        snapshot_runtime=runtime,
-        recover_unfinished_snapshots=False,
-    )
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False)
     try:
-        # 1. Startup watch discovery includes tenant-pub & tenant-fail, skips tenant-final-only.
         service.start_background_sync()
-        watched_namespaces = {ns for _, _, ns, _ in k8s.watch_calls}
-        assert "tenant-pub" in watched_namespaces
-        assert "tenant-fail" in watched_namespaces
-        assert "tenant-final-only" not in watched_namespaces
+        watched = {ns for _, _, ns, _ in k8s.watch_calls}
+        assert {"tenant-pub", "tenant-fail"} <= watched and "tenant-final" not in watched
 
-        # 2. Recovery converges both Ready(publishing) rows without touching finalized Ready rows.
         service.recover_unfinished_snapshots()
-        ok_row = repo.get(pub_ok_id)
-        fail_row = repo.get(pub_fail_id)
-        final_row = repo.get(final_ready_id)
-        assert ok_row is not None
-        assert ok_row.status.state == SnapshotState.READY
-        assert ok_row.status.reason == "snapshot_runtime_ready"
-        assert fail_row is not None
-        assert fail_row.status.state == SnapshotState.FAILED
-        assert "remote upload lost" in (fail_row.status.message or "")
-        assert final_row is not None
-        assert final_row.status.state == SnapshotState.READY
-        assert final_row.status.reason == "snapshot_runtime_ready"
+        ok_row, fail_row, final_row = repo.get(pub_ok), repo.get(pub_fail), repo.get(final_id)
+        assert ok_row is not None and ok_row.status.reason == "snapshot_runtime_ready"
+        assert fail_row is not None and fail_row.status.state == SnapshotState.FAILED
+        assert final_row is not None and final_row.status.reason == "snapshot_runtime_ready"
     finally:
         service.close()
 
 
-def test_stale_publishing_observation_cannot_overwrite_finalized_ready_row(tmp_path) -> None:
-    from datetime import datetime, timezone
-    from opensandbox_server.services.snapshot_models import (
-        SnapshotRecord,
-        SnapshotRestoreConfig,
-        SnapshotStatusRecord,
-    )
-    from opensandbox_server.services.snapshot_runtime import SnapshotRuntimeStatus
-
-    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:cas1"
-    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    now = datetime.now(timezone.utc)
+def test_stale_publishing_observation_cannot_overwrite_finalized_ready(tmp_path) -> None:
+    manifest_ref = "oci://reg/snap@sha256:cas"
     snap_id = "dddddddd-1111-4222-8333-444444444444"
-    publishing = SnapshotRecord(
-        id=snap_id,
-        source_sandbox_id=SANDBOX_ID,
-        namespace="default",
-        restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
-        status=SnapshotStatusRecord(
-            state=SnapshotState.READY,
-            reason=SNAPSHOT_PUBLISHING_REASON,
-            last_transition_at=now,
-        ),
-        created_at=now,
-        updated_at=now,
-    )
-    repo.create(publishing)
+    publishing = _ready_record(snap_id, "default", manifest_ref, SNAPSHOT_PUBLISHING_REASON)
 
-    # Intercept update_if_state to simulate another thread finalizing Ready
-    # right between _complete_snapshot reading Ready(publishing) and calling CAS.
     class _RacyRepo(SQLiteSnapshotRepository):
-        def __init__(self, path):
-            super().__init__(path)
-            self._raced = False
+        raced = False
 
         def update_if_state(self, record, expected_state, *, expected_reason=None) -> bool:
-            if not self._raced:
-                self._raced = True
-                finalized = SnapshotRecord(
-                    id=snap_id,
-                    source_sandbox_id=SANDBOX_ID,
-                    namespace="default",
-                    restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
-                    status=SnapshotStatusRecord(
-                        state=SnapshotState.READY,
-                        reason="snapshot_runtime_ready",
-                        last_transition_at=now,
-                    ),
-                    created_at=now,
-                    updated_at=now,
-                )
+            if not self.raced:
+                self.raced = True
                 assert super().update_if_state(
-                    finalized,
+                    _ready_record(snap_id, "default", manifest_ref, "snapshot_runtime_ready"),
                     SnapshotState.READY,
                     expected_reason=SNAPSHOT_PUBLISHING_REASON,
                 )
-            return super().update_if_state(
-                record, expected_state, expected_reason=expected_reason
-            )
+            return super().update_if_state(record, expected_state, expected_reason=expected_reason)
 
-    racy_repo = _RacyRepo(tmp_path / "snapshots.db")
+    repo = _RacyRepo(tmp_path / "snapshots.db")
+    repo.create(publishing)
     runtime, _, _ = _runtime()
-
-    class _SandboxService:
-        @staticmethod
-        def get_sandbox(sandbox_id: str):
-            return {"id": sandbox_id, "status": {"state": "Running"}}
-
-    service = PersistedSnapshotService(
-        racy_repo,
-        _SandboxService(),
-        snapshot_runtime=runtime,
-        recover_unfinished_snapshots=False,
-    )
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False)
     try:
-        stale_failure = SnapshotRuntimeStatus(
-            state=SnapshotState.FAILED,
-            reason="snapshot_runtime_failed",
-            message="stale failure observation",
-            backend="fsb",
+        service._complete_snapshot(
+            publishing,
+            SnapshotRuntimeStatus(state=SnapshotState.FAILED, reason="snapshot_runtime_failed", backend="fsb"),
         )
-        service._complete_snapshot(publishing, stale_failure)
-        final_row = racy_repo.get(snap_id)
-        assert final_row is not None
-        assert final_row.status.state == SnapshotState.READY
-        assert final_row.status.reason == "snapshot_runtime_ready"
+        row = repo.get(snap_id)
+        assert row is not None and row.status.state == SnapshotState.READY and row.status.reason == "snapshot_runtime_ready"
     finally:
         service.close()

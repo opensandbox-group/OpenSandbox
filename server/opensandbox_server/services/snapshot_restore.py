@@ -35,9 +35,7 @@ from opensandbox_server.tenants.context import get_current_tenant
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 
 SnapshotRevalidator = Callable[[SnapshotRecord], SnapshotRecord]
-# Map each SnapshotRepository instance to the PersistedSnapshotService
-# convergence callback owning its runtime, so isolated test repositories never
-# cross-talk with the process-wide lifecycle service.
+# Scoped per repository instance to prevent cross-talk in isolated tests.
 _SNAPSHOT_REVALIDATORS: WeakKeyDictionary[SnapshotRepository, SnapshotRevalidator] = (
     WeakKeyDictionary()
 )
@@ -47,7 +45,6 @@ def register_snapshot_revalidator(
     repository: SnapshotRepository,
     revalidator: SnapshotRevalidator,
 ) -> None:
-    """Bind a runtime revalidation hook to ``repository`` for restore-time sync."""
     try:
         _SNAPSHOT_REVALIDATORS[repository] = revalidator
     except TypeError:
@@ -58,7 +55,6 @@ def unregister_snapshot_revalidator(
     repository: SnapshotRepository,
     revalidator: SnapshotRevalidator,
 ) -> None:
-    """Remove ``revalidator`` if it is still the active hook for ``repository``."""
     try:
         if _SNAPSHOT_REVALIDATORS.get(repository) == revalidator:
             _SNAPSHOT_REVALIDATORS.pop(repository, None)

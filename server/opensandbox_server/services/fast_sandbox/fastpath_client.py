@@ -68,13 +68,7 @@ class FastPathNotFound(FastPathError):
 
 
 class FastPathUnavailable(FastPathError):
-    """The FastPath server is unreachable or the request timed out.
-
-    ``expose_message`` defaults to False (fail-closed) so grpcio transport,
-    DNS, TLS/X.509, deadline, and internal auth diagnostics stay redacted on
-    HTTP 503. Only allowlisted server-originated application messages set it
-    to True.
-    """
+    """FastPath unreachable or timed out; ``expose_message`` is fail-closed."""
 
     def __init__(self, code: str, message: str, *, expose_message: bool = False):
         super().__init__(code, message)
@@ -508,12 +502,7 @@ class FastPathClient:
         request_id: str = "",
         timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.PauseSandboxResponse:
-        """Pause a sandbox until its checkpoint reaches a resumable point
-        (PUBLISHING with local pinning or PAUSED).
-
-        ``expected_generation`` fences against concurrent state changes
-        (0 = no fence); rejection surfaces as FailedPrecondition.
-        """
+        """Pause until checkpoint is locally pinned (PUBLISHING) or PAUSED."""
         request = fastpath_pb2.PauseSandboxRequest(
             sandbox=namespaced_reference(namespace, sandbox_name, expected_uid=expected_uid),
             expected_generation=expected_generation,
@@ -648,9 +637,7 @@ class FastPathClient:
         *,
         timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.CreateSandboxSnapshotResponse:
-        """Create a snapshot of a running sandbox, waiting for the consumable
-        point (PUBLISHING with local_consumable=true or SUCCEEDED) when
-        supported; idempotent by request_id."""
+        """Create a sandbox snapshot; idempotent by request_id."""
         deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(
             lambda: self._require_stub().CreateSandboxSnapshot(
@@ -776,7 +763,6 @@ class FastPathClient:
         return max(self._timeout_seconds, server_wait_millis / 1000 + 5.0)
 
     def _checkpoint_rpc_timeout(self, timeout_seconds: Optional[float] = None) -> float:
-        """Return the gRPC deadline for synchronous snapshot/pause RPCs."""
         if timeout_seconds is not None:
             return timeout_seconds
         return max(self._timeout_seconds, self._checkpoint_timeout_seconds)
@@ -840,9 +826,7 @@ class FastPathClient:
                     await channel.close()
 
 
-# Server-originated FastPath UNAVAILABLE messages safe to surface on HTTP 503
-# (hard-affinity / assignment rejections during PUBLISHING consumption). Client
-# transport, DNS, TLS/X.509, deadline, and auth errors stay redacted by default.
+# Allowlisted server UNAVAILABLE prefixes safe to expose on HTTP 503.
 _SAFE_UNAVAILABLE_MESSAGE_PREFIXES = (
     "required Fastlet ",
     "required affinity Fastlet ",

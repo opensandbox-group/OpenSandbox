@@ -283,8 +283,9 @@ async def test_snapshot_restore_without_recorded_limits_keeps_none(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_snapshot_restore_revalidates_publishing_snapshot_and_rejects_if_failed(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("runtime_failed", [True, False])
+async def test_snapshot_restore_revalidates_publishing_snapshot(
+    monkeypatch, tmp_path, runtime_failed: bool
 ) -> None:
     from opensandbox_server.services.snapshot_runtime import (
         SNAPSHOT_PUBLISHING_REASON,
@@ -292,124 +293,44 @@ async def test_snapshot_restore_revalidates_publishing_snapshot_and_rejects_if_f
     )
     from opensandbox_server.services.snapshot_service import PersistedSnapshotService
 
+    manifest_ref = "oci://registry.example.com/snapshots@sha256:pub"
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     now = datetime.now(timezone.utc)
     repo.create(
         SnapshotRecord(
-            id="snap-pub-fail",
+            id="snap-pub",
             source_sandbox_id="fsb-001",
-            restore_config=SnapshotRestoreConfig(
-                image="oci://registry.example.com/snapshots@sha256:stale",
-                backend="fsb",
-            ),
+            restore_config=SnapshotRestoreConfig(image=manifest_ref, backend="fsb"),
             status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
-                reason=SNAPSHOT_PUBLISHING_REASON,
-                last_transition_at=now,
+                state=SnapshotState.READY, reason=SNAPSHOT_PUBLISHING_REASON, last_transition_at=now
             ),
             created_at=now,
             updated_at=now,
         )
     )
-    monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
-        lambda: repo,
+    monkeypatch.setattr("opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo)
+
+    observed = (
+        SnapshotRuntimeStatus(state=SnapshotState.FAILED, reason="snapshot_runtime_failed", backend="fsb")
+        if runtime_failed
+        else SnapshotRuntimeStatus(state=SnapshotState.READY, image=manifest_ref, reason=SNAPSHOT_PUBLISHING_REASON, backend="fsb")
     )
 
     class _WatchRuntime:
-        def start_status_watch(self, on_change, namespaces=()):
-            pass
+        start_status_watch = lambda self, on_change, namespaces=(): None  # noqa: E731
+        inspect_snapshot = lambda self, snapshot_id, **kwargs: observed  # noqa: E731
 
-        def inspect_snapshot(self, snapshot_id, **kwargs):
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_runtime_failed",
-                message="background OCI upload failed",
-                backend="fsb",
-            )
-
-    service = PersistedSnapshotService(
-        repo,
-        object(),
-        snapshot_runtime=_WatchRuntime(),  # type: ignore[arg-type]
-        recover_unfinished_snapshots=False,
-    )
+    service = PersistedSnapshotService(repo, object(), snapshot_runtime=_WatchRuntime(), recover_unfinished_snapshots=False)  # type: ignore[arg-type]
     try:
-        request = CreateSandboxRequest(
-            snapshotId="snap-pub-fail",
-            resourceLimits=ResourceLimits(root={"cpu": "500m"}),
-        )
-        with pytest.raises(HTTPException) as exc_info:
-            await resolve_sandbox_image_from_request(request)
-        assert exc_info.value.status_code == 409
-        assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
-        persisted = repo.get("snap-pub-fail")
-        assert persisted is not None
-        assert persisted.status.state == SnapshotState.FAILED
-    finally:
-        service.close()
-
-
-@pytest.mark.asyncio
-async def test_snapshot_restore_allows_publishing_snapshot_while_still_local_consumable(
-    monkeypatch, tmp_path
-) -> None:
-    from opensandbox_server.services.snapshot_runtime import (
-        SNAPSHOT_PUBLISHING_REASON,
-        SnapshotRuntimeStatus,
-    )
-    from opensandbox_server.services.snapshot_service import PersistedSnapshotService
-
-    manifest_ref = "oci://registry.example.com/snapshots@sha256:live"
-    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
-    now = datetime.now(timezone.utc)
-    repo.create(
-        SnapshotRecord(
-            id="snap-pub-live",
-            source_sandbox_id="fsb-001",
-            restore_config=SnapshotRestoreConfig(
-                image=manifest_ref,
-                backend="fsb",
-            ),
-            status=SnapshotStatusRecord(
-                state=SnapshotState.READY,
-                reason=SNAPSHOT_PUBLISHING_REASON,
-                last_transition_at=now,
-            ),
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    monkeypatch.setattr(
-        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
-        lambda: repo,
-    )
-
-    class _WatchRuntime:
-        def start_status_watch(self, on_change, namespaces=()):
-            pass
-
-        def inspect_snapshot(self, snapshot_id, **kwargs):
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.READY,
-                image=manifest_ref,
-                reason=SNAPSHOT_PUBLISHING_REASON,
-                backend="fsb",
-            )
-
-    service = PersistedSnapshotService(
-        repo,
-        object(),
-        snapshot_runtime=_WatchRuntime(),  # type: ignore[arg-type]
-        recover_unfinished_snapshots=False,
-    )
-    try:
-        request = CreateSandboxRequest(
-            snapshotId="snap-pub-live",
-            resourceLimits=ResourceLimits(root={"cpu": "500m"}),
-        )
-        resolved = await resolve_sandbox_image_from_request(request)
-        assert resolved.image is not None
-        assert resolved.image.uri == manifest_ref
+        request = CreateSandboxRequest(snapshotId="snap-pub", resourceLimits=ResourceLimits(root={"cpu": "500m"}))
+        if runtime_failed:
+            with pytest.raises(HTTPException) as exc_info:
+                await resolve_sandbox_image_from_request(request)
+            assert exc_info.value.status_code == 409 and exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+            persisted = repo.get("snap-pub")
+            assert persisted is not None and persisted.status.state == SnapshotState.FAILED
+        else:
+            resolved = await resolve_sandbox_image_from_request(request)
+            assert resolved.image is not None and resolved.image.uri == manifest_ref
     finally:
         service.close()

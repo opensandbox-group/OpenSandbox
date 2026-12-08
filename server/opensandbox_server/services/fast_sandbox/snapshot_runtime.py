@@ -72,9 +72,6 @@ _SNAPSHOT_ID_LABEL = SNAPSHOT_ID_LABEL_KEY
 
 logger = logging.getLogger(__name__)
 
-# FastPath phase values (SnapshotPhase): PENDING, CREATING, PUBLISHING,
-# SUCCEEDED, FAILED. PUBLISHING with local_consumable=true is immediately
-# consumable while remote publication converges asynchronously.
 _PUBLISHING_PHASES = frozenset({"SNAPSHOT_PHASE_PUBLISHING", "PUBLISHING"})
 _TERMINAL_READY_PHASES = frozenset({"SNAPSHOT_PHASE_SUCCEEDED", "SUCCEEDED"})
 _TERMINAL_FAILED_PHASES = frozenset({"SNAPSHOT_PHASE_FAILED", "FAILED"})
@@ -232,9 +229,7 @@ class FastSandboxSnapshotRuntime:
         if response is not None and getattr(response, "snapshot", None) is not None:
             observed = self._status_from_info(response.snapshot)
             if observed.state == SnapshotState.READY:
-                # Preserve observed.mode without falling back to the request
-                # mode so PersistedSnapshotService still enforces
-                # snapshot_mode_unconfirmed on older FastPath deployments.
+                # Keep observed.mode un-defaulted so snapshot_mode_unconfirmed still triggers.
                 return replace(
                     observed,
                     resource_limits=self._source_sandbox_limits(ns, sandbox_id),
@@ -417,8 +412,6 @@ class FastSandboxSnapshotRuntime:
 
     @staticmethod
     def _extract_restore_image(info) -> Optional[tuple[str, bool]]:
-        # Native restores via the template-name index key; OCI restores via the
-        # immutable manifest_ref.
         template_name = (getattr(info, "template_name", "") or "").strip()
         if template_name:
             return template_name, False

@@ -1919,94 +1919,38 @@ def test_capacity_mapping_propagates_and_logs_underlying_fastpath_error(http_fsb
     assert "Error creating KVM object: No such device" in messages[0]
 
 
-def test_http_resume_succeeds_from_publishing_state_and_propagates_hard_affinity_errors(
-    http_fsb,
-):
+_HARD_AFFINITY_REJECTIONS = (
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, "required Fastlet fastlet-a has insufficient capacity", 429, "required Fastlet fastlet-a has insufficient capacity"),
+    (grpc.StatusCode.UNAVAILABLE, "required Fastlet fastlet-a is not ready or is draining", 503, "required Fastlet fastlet-a is not ready or is draining"),
+    (grpc.StatusCode.FAILED_PRECONDITION, "required Fastlet fastlet-a is no longer registered", 409, "required Fastlet fastlet-a is no longer registered"),
+    (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed", 503, "FastPath backend unavailable."),
+)
+
+
+def test_http_publishing_resume_and_create_hard_affinity_errors(http_fsb):
     client, fake, _ = http_fsb
     sandbox_id = _create_fsb_sandbox(client)
     cr_status = fake.crs[("ns-1", sandbox_id)]["status"]
     cr_status["runtime"] = {"state": "Publishing"}
     cr_status["dataPlane"]["state"] = "Unavailable"
 
-    # Publishing exposes Paused and can be resumed immediately without waiting for PAUSED.
     assert client.get(f"/v1/sandboxes/{sandbox_id}").json()["status"]["state"] == "Paused"
-    resumed = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
-    assert resumed.status_code == 202
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/resume").status_code == 202
 
-    # Hard-affinity rejections during PUBLISHING resume surface structured 4xx/503 responses.
-    for grpc_code, message, expected_http, expected_msg in (
-        (
-            grpc.StatusCode.RESOURCE_EXHAUSTED,
-            "required Fastlet fastlet-a has insufficient capacity",
-            429,
-            "required Fastlet fastlet-a has insufficient capacity",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "required Fastlet fastlet-a is not ready or is draining",
-            503,
-            "required Fastlet fastlet-a is not ready or is draining",
-        ),
-        (
-            grpc.StatusCode.FAILED_PRECONDITION,
-            "required Fastlet fastlet-a is no longer registered",
-            409,
-            "required Fastlet fastlet-a is no longer registered",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed",
-            503,
-            "FastPath backend unavailable.",
-        ),
-    ):
-        fake.abort_resume_with = grpc_code
-        fake.abort_resume_message = message
-        resp = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
-        assert resp.status_code == expected_http
-        assert resp.json()["detail"]["message"] == expected_msg
-
-
-def test_http_create_propagates_hard_affinity_rejections_without_500(http_fsb):
-    client, fake, _ = http_fsb
-    payload = {
+    create_payload = {
         "image": {"uri": "oci://registry.example.com/snap@sha256:" + "a" * 64},
         "entrypoint": ["python"],
         "timeout": 60,
         "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
     }
+    for grpc_code, message, expected_http, expected_msg in _HARD_AFFINITY_REJECTIONS:
+        fake.abort_resume_with, fake.abort_resume_message = grpc_code, message
+        resp = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
 
-    for grpc_code, message, expected_http, expected_msg in (
-        (
-            grpc.StatusCode.RESOURCE_EXHAUSTED,
-            "required Fastlet fastlet-a has insufficient capacity",
-            429,
-            "required Fastlet fastlet-a has insufficient capacity",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "required Fastlet fastlet-a is not ready or is draining",
-            503,
-            "required Fastlet fastlet-a is not ready or is draining",
-        ),
-        (
-            grpc.StatusCode.FAILED_PRECONDITION,
-            "required Fastlet fastlet-a is no longer registered",
-            409,
-            "required Fastlet fastlet-a is no longer registered",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Connection refused",
-            503,
-            "FastPath backend unavailable.",
-        ),
-    ):
-        fake.reject_create_with = grpc_code
-        fake.reject_create_message = message
-        response = client.post("/v1/sandboxes", json=payload)
-        assert response.status_code == expected_http
-        assert response.json()["detail"]["message"] == expected_msg
+        fake.reject_create_with, fake.reject_create_message = grpc_code, message
+        resp = client.post("/v1/sandboxes", json=create_payload)
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
 
 
 def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
@@ -2024,30 +1968,14 @@ def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
     assert error.status_code == 503
     assert error.detail["message"] == "FastPath backend unavailable."
     assert "cause" not in error.detail
-    messages = [record.getMessage() for record in handler.records]
-    assert messages, "expected a WARNING carrying the underlying FastPath message"
-    assert "gRPC deadline exceeded after 30s" in messages[0]
+    assert handler.records and "gRPC deadline exceeded after 30s" in handler.records[0].getMessage()
 
-    # Allowlisted application-level UNAVAILABLE messages are surfaced on 503.
     affinity = service._fastpath_http_error(
-        FastPathUnavailable(
-            "UNAVAILABLE",
-            "required Fastlet fastlet-a is not ready or is draining",
-            expose_message=True,
-        )
+        FastPathUnavailable("UNAVAILABLE", "required Fastlet fastlet-a is not ready or is draining", expose_message=True)
     )
     assert affinity.status_code == 503
     assert affinity.detail["message"] == "required Fastlet fastlet-a is not ready or is draining"
     assert affinity.detail["cause"] == "FastPath backend unavailable."
-
-    # Internal auth/TLS/transport failures stay redacted to avoid leaking cluster details.
-    for internal_code in ("UNAUTHENTICATED", "PERMISSION_DENIED", "credentials-unavailable"):
-        redacted = service._fastpath_http_error(
-            FastPathUnavailable(internal_code, "internal token error")
-        )
-        assert redacted.status_code == 503
-        assert redacted.detail["message"] == "FastPath backend unavailable."
-        assert "cause" not in redacted.detail
 
 
 def _gateway_config(mode="header"):

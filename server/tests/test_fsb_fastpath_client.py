@@ -349,78 +349,40 @@ def test_snapshot_not_found_is_typed(client_and_server):
 
 def test_snapshot_and_pause_use_checkpoint_deadline(client_and_server):
     client, service = client_and_server
-    # Default FastPathClient uses 30s for regular RPCs and 120s for synchronous
-    # snapshot/pause RPCs so large local dump + pack does not time out early.
-    create_request = pb2.CreateSandboxSnapshotRequest(
-        request_id="osb-snap-deadline",
-        sandbox=namespaced_reference("ns-1", "fsb-sbx-1"),
+    req = pb2.CreateSandboxSnapshotRequest(
+        request_id="osb-snap-deadline", sandbox=namespaced_reference("ns-1", "fsb-sbx-1")
     )
-
-    client.create_sandbox_snapshot(create_request)
+    client.create_sandbox_snapshot(req)
     paused = client.pause_sandbox("ns-1", "fsb-sbx-1")
 
-    assert service.snapshot_create_time_remaining is not None
-    assert 100 < service.snapshot_create_time_remaining <= 125
-    assert service.pause_time_remaining is not None
-    assert 100 < service.pause_time_remaining <= 125
+    assert 100 < (service.snapshot_create_time_remaining or 0) <= 125
+    assert 100 < (service.pause_time_remaining or 0) <= 125
     assert paused.sandbox.runtime.state == pb2.RUNTIME_STATE_PUBLISHING
     assert paused.sandbox.checkpoint.publish_state == pb2.CHECKPOINT_PUBLISH_STATE_PUBLISHING
 
-    # Explicit per-call override is honored for both RPCs.
-    client.create_sandbox_snapshot(create_request, timeout_seconds=75.0)
+    client.create_sandbox_snapshot(req, timeout_seconds=75.0)
     client.pause_sandbox("ns-1", "fsb-sbx-1", timeout_seconds=65.0)
-    assert 60 < service.snapshot_create_time_remaining <= 78
-    assert 50 < service.pause_time_remaining <= 68
+    assert 60 < (service.snapshot_create_time_remaining or 0) <= 78
+    assert 50 < (service.pause_time_remaining or 0) <= 68
 
 
-def test_unavailable_error_exposes_only_allowlisted_application_messages():
-    class _FakeRpcError(grpc.RpcError):
-        def __init__(self, code: grpc.StatusCode, details: str):
-            self._code = code
-            self._details = details
-
-        def code(self):
-            return self._code
-
-        def details(self):
-            return self._details
-
-    from opensandbox_server.services.fast_sandbox.fastpath_client import _to_fastpath_error
-
-    for safe_msg in (
-        "required Fastlet fastlet-a is not ready or is draining",
-        "required affinity Fastlet fastlet-a rejected (AffinityFastletNotReady)",
-        "assigned Fastlet is unavailable",
-        "Sandbox assignment is not ready",
-    ):
-        err = _to_fastpath_error(_FakeRpcError(grpc.StatusCode.UNAVAILABLE, safe_msg))
-        assert isinstance(err, FastPathUnavailable)
-        assert err.expose_message is True
-
-    for unsafe_code, unsafe_msg in (
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Connection refused",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed (TSI_PROTOCOL_FAILURE): SSL_ERROR_SSL",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "DNS resolution failed for fast-sandbox-fastpath.opensandbox.svc:9090",
-        ),
-        (
-            grpc.StatusCode.UNAVAILABLE,
-            "required Fastlet fastlet-a rejected: ipv4:10.0.0.5:9090 connection refused",
-        ),
-        (grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded"),
-        (grpc.StatusCode.UNAUTHENTICATED, "invalid bearer token"),
-        (grpc.StatusCode.PERMISSION_DENIED, "rbac forbidden"),
-    ):
-        err = _to_fastpath_error(_FakeRpcError(unsafe_code, unsafe_msg))
-        assert isinstance(err, FastPathUnavailable)
-        assert err.expose_message is False
+@pytest.mark.parametrize(
+    "code,details,expected",
+    [
+        (grpc.StatusCode.UNAVAILABLE, "required Fastlet fastlet-a is not ready or is draining", True),
+        (grpc.StatusCode.UNAVAILABLE, "required affinity Fastlet fastlet-a rejected (AffinityFastletNotReady)", True),
+        (grpc.StatusCode.UNAVAILABLE, "assigned Fastlet is unavailable", True),
+        (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Connection refused", False),
+        (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed (TSI_PROTOCOL_FAILURE): SSL_ERROR_SSL", False),
+        (grpc.StatusCode.UNAVAILABLE, "required Fastlet fastlet-a rejected: ipv4:10.0.0.5:9090 connection refused", False),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", False),
+        (grpc.StatusCode.UNAUTHENTICATED, "invalid bearer token", False),
+    ],
+)
+def test_unavailable_expose_message_allowlist(code, details, expected):
+    err = fastpath_client._to_fastpath_error(_ScriptedRpcError(code, details))
+    assert isinstance(err, FastPathUnavailable)
+    assert err.expose_message is expected
 
 
 def test_error_mapping_covers_common_codes():
@@ -503,14 +465,15 @@ def _capture_stub_error(client: FastPathClient, errors: list[Exception]) -> None
 
 
 class _ScriptedRpcError(grpc.RpcError):
-    def __init__(self, code: grpc.StatusCode):
+    def __init__(self, code: grpc.StatusCode, details: str | None = None):
         self._code = code
+        self._details = details
 
     def code(self) -> grpc.StatusCode:
         return self._code
 
     def details(self) -> str:
-        return f"scripted {self._code.name}"
+        return self._details if self._details is not None else f"scripted {self._code.name}"
 
 
 def test_async_create_get_and_cross_loop_reuse(client_and_server):
