@@ -36,11 +36,9 @@ func TestAddResolvedDomain_Coalesces100ConcurrentCallsAndWaitsForCommit(t *testi
 	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 	require.NoError(t, err)
 
-	var dynamicRuns atomic.Int32
-	var committedBatches atomic.Int32
+	var dynamicRuns, committedBatches atomic.Int32
 	firstEntered := make(chan struct{})
 	markFirst := sync.OnceFunc(func() { close(firstEntered) })
-
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
 		if strings.HasPrefix(script, "add element") {
 			dynamicRuns.Add(1)
@@ -52,31 +50,19 @@ func TestAddResolvedDomain_Coalesces100ConcurrentCallsAndWaitsForCommit(t *testi
 	})
 	ctx := context.Background()
 	require.NoError(t, m.ApplyStatic(ctx, pol))
-
 	// Launch Caller 0 first so Batch 1 enters the 5ms simulated nft runner, then
 	// release Callers 1..99 concurrently while Batch 1 is in flight.
 	var wg sync.WaitGroup
-	wg.Add(totalCallers)
-	errs := make([]error, totalCallers)
-	batchesAtReturn := make([]int32, totalCallers)
-
-	go func() {
-		defer wg.Done()
-		ip := netip.AddrFrom4([4]byte{10, 40, 0, 1})
-		errs[0] = m.AddResolvedDomain(ctx, "d-0.example.com", []ResolvedIP{{Addr: ip, TTL: time.Minute}})
-		batchesAtReturn[0] = committedBatches.Load()
-	}()
+	errs, batchesAtReturn, startRest := make([]error, totalCallers), make([]int32, totalCallers), make(chan struct{})
+	call := func(idx int) {
+		ip := netip.AddrFrom4([4]byte{10, 40, 0, byte(idx + 1)})
+		errs[idx] = m.AddResolvedDomain(ctx, fmt.Sprintf("d-%d.example.com", idx), []ResolvedIP{{Addr: ip, TTL: time.Minute}})
+		batchesAtReturn[idx] = committedBatches.Load()
+	}
+	wg.Go(func() { call(0) })
 	<-firstEntered
-
-	startRest := make(chan struct{})
 	for i := 1; i < totalCallers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			<-startRest
-			ip := netip.AddrFrom4([4]byte{10, 40, 0, byte(idx + 1)})
-			errs[idx] = m.AddResolvedDomain(ctx, fmt.Sprintf("d-%d.example.com", idx), []ResolvedIP{{Addr: ip, TTL: time.Minute}})
-			batchesAtReturn[idx] = committedBatches.Load()
-		}(i)
+		wg.Go(func() { <-startRest; call(i) })
 	}
 	close(startRest)
 	wg.Wait()
@@ -117,10 +103,7 @@ func TestAddResolvedDomain_HappyEyeballsSameDomainPreservesBothFamilies(t *testi
 	ctx := context.Background()
 	require.NoError(t, m.ApplyStatic(ctx, pol))
 
-	v4 := netip.MustParseAddr("192.0.2.10")
-	v6 := netip.MustParseAddr("2001:db8::10")
-	v6b := netip.MustParseAddr("2001:db8::11")
-
+	v4, v6, v6b := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("2001:db8::10"), netip.MustParseAddr("2001:db8::11")
 	doneBlocker := make(chan error, 1)
 	go func() {
 		doneBlocker <- m.AddResolvedIPs(ctx, []ResolvedIP{{Addr: netip.MustParseAddr("198.51.100.1"), TTL: time.Minute}})
@@ -128,8 +111,7 @@ func TestAddResolvedDomain_HappyEyeballsSameDomainPreservesBothFamilies(t *testi
 	<-batch1Entered
 
 	// Enqueue concurrent A and AAAA answers for the same domain into Batch 2.
-	doneA := make(chan error, 1)
-	doneAAAA := make(chan error, 1)
+	doneA, doneAAAA := make(chan error, 1), make(chan error, 1)
 	go func() {
 		doneA <- m.AddResolvedDomain(ctx, "dual.example.com", []ResolvedIP{{Addr: v4, TTL: time.Minute}})
 	}()
@@ -143,9 +125,9 @@ func TestAddResolvedDomain_HappyEyeballsSameDomainPreservesBothFamilies(t *testi
 	}, time.Second, time.Millisecond)
 
 	close(releaseBatch1)
-	require.NoError(t, <-doneBlocker)
-	require.NoError(t, <-doneA)
-	require.NoError(t, <-doneAAAA)
+	for _, ch := range []chan error{doneBlocker, doneA, doneAAAA} {
+		require.NoError(t, <-ch)
+	}
 
 	snap := m.SnapshotResolvedDomains()
 	require.ElementsMatch(t, []netip.Addr{v4, v6, v6b}, snap["dual.example.com"])
@@ -878,8 +860,7 @@ func TestAddResolvedDomain_SameBatchVictimRefreshRejectsOverCapacityNewDomain(t 
 		}
 		t.Run(name, func(t *testing.T) {
 			var blockNextDynamic atomic.Bool
-			batch1Entered := make(chan struct{})
-			releaseBatch1 := make(chan struct{})
+			batch1Entered, releaseBatch1 := make(chan struct{}), make(chan struct{})
 			var dynamicScriptsMu sync.Mutex
 			var dynamicScripts []string
 
@@ -897,8 +878,7 @@ func TestAddResolvedDomain_SameBatchVictimRefreshRejectsOverCapacityNewDomain(t 
 				return nil, nil
 			})
 			ctx := context.Background()
-			now := time.Unix(50_000, 0)
-			var nowMu sync.Mutex
+			now, nowMu := time.Unix(50_000, 0), sync.Mutex{}
 			m.tracker.now = func() time.Time {
 				nowMu.Lock()
 				defer nowMu.Unlock()
@@ -988,11 +968,7 @@ func TestAddResolvedDomain_SameBatchVictimRefreshRejectsOverCapacityNewDomain(t 
 }
 
 func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
-	const (
-		nftExecLatency = 3 * time.Millisecond
-		domainPool     = 64
-	)
-
+	const nftExecLatency, domainPool = 3 * time.Millisecond, 64
 	domains := make([]string, domainPool)
 	distinctIPs := make([][]ResolvedIP, domainPool)
 	for i := range domainPool {
@@ -1003,17 +979,14 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 		}}
 	}
 	sharedCDNAddr := netip.MustParseAddr("198.51.100.1")
-	sharedShortIP := []ResolvedIP{{Addr: sharedCDNAddr, TTL: time.Minute}}
-	sharedLongIP := []ResolvedIP{{Addr: sharedCDNAddr, TTL: 5 * time.Minute}}
-
+	sharedShortIP, sharedLongIP := []ResolvedIP{{Addr: sharedCDNAddr, TTL: time.Minute}}, []ResolvedIP{{Addr: sharedCDNAddr, TTL: 5 * time.Minute}}
 	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 	require.NoError(b, err)
 
 	for _, mode := range []string{"distinct_ips", "shared_cdn_ip"} {
 		for _, concurrency := range []int{10, 50, 200} {
 			b.Run(fmt.Sprintf("%s/c=%d", mode, concurrency), func(b *testing.B) {
-				var nftCalls atomic.Int64
-				var clockOffsetNs atomic.Int64
+				var nftCalls, clockOffsetNs atomic.Int64
 				base := time.Unix(1_700_000_000, 0)
 
 				m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
@@ -1028,21 +1001,16 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 				}
 				ctx := context.Background()
 				require.NoError(b, m.ApplyStatic(ctx, pol))
-
 				if mode == "shared_cdn_ip" {
 					require.NoError(b, m.AddResolvedDomain(ctx, "cdn-origin.example.com", sharedLongIP))
 				}
 				nftCalls.Store(0)
-
 				latencies := make([]time.Duration, b.N)
 				var nextIdx atomic.Int64
 				start := make(chan struct{})
 				var wg sync.WaitGroup
-				workers := min(concurrency, max(b.N, 1))
-				wg.Add(workers)
-				for range workers {
-					go func() {
-						defer wg.Done()
+				for range min(concurrency, max(b.N, 1)) {
+					wg.Go(func() {
 						<-start
 						for {
 							idx := int(nextIdx.Add(1) - 1)
@@ -1068,20 +1036,17 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 							}
 							latencies[idx] = time.Since(t0)
 						}
-					}()
+					})
 				}
-
 				b.ResetTimer()
 				wallStart := time.Now()
 				close(start)
 				wg.Wait()
 				wallElapsed := time.Since(wallStart)
 				b.StopTimer()
-
 				if b.N > 0 {
 					slices.Sort(latencies)
-					p50 := latencies[(len(latencies)-1)*50/100]
-					p99 := latencies[(len(latencies)-1)*99/100]
+					p50, p99 := latencies[(len(latencies)-1)*50/100], latencies[(len(latencies)-1)*99/100]
 					calls := nftCalls.Load()
 					b.ReportMetric(float64(b.N)/wallElapsed.Seconds(), "ops/s")
 					b.ReportMetric(float64(calls), "nft_calls")
@@ -1108,9 +1073,7 @@ func TestRecordCanceledPermits_ReclaimsExpiredSlotsAndDomains(t *testing.T) {
 	}
 	m.domains["full.example.com"] = full
 	for i := range maxResolvedDomains - 1 {
-		m.domains[fmt.Sprintf("d%d.example.com", i)] = &resolvedDomain{addresses: map[netip.Addr]domainLease{
-			netip.AddrFrom4([4]byte{10, 2, 0, byte(i + 1)}): {dnsUntil: fresh},
-		}}
+		m.domains[fmt.Sprintf("d%d", i)] = &resolvedDomain{addresses: map[netip.Addr]domainLease{netip.AddrFrom4([4]byte{10, 2, 0, byte(i + 1)}): {dnsUntil: fresh}}}
 	}
 	slotAddr, newAddr := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
 	cancel("full.example.com", slotAddr)
