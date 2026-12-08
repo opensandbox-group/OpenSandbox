@@ -230,7 +230,7 @@ Egress sidecar image and enforcement mode. The sidecar is only attached to sandb
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 mode = "dns+nft"
 
 [egress.upstream_proxy]
