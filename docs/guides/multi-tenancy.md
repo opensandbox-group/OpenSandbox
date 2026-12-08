@@ -193,7 +193,7 @@ Sandboxes are created in the namespace that holds the ConfigMap. If that namespa
 :::
 
 ::: warning Trust model
-A tenant key authenticates more than the tenant's own namespace: some routes, such as `/pools`, act on shared resources. Only a principal that can label Namespaces (a cluster-scoped permission) can make a namespace a tenant, so write access inside a namespace is not enough to obtain a key. Once namespace X is labeled, anyone who can create a labeled ConfigMap in X can register keys for tenant X; restrict that with an admission policy if only your provisioning pipeline should register keys. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace.
+Only a principal that can label Namespaces (a cluster-scoped permission) can make a namespace a tenant, so write access inside a namespace is not enough to obtain a key. Once namespace X is labeled, anyone who can create a labeled ConfigMap in X can register keys for tenant X; restrict that with an admission policy if only your provisioning pipeline should register keys. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace.
 :::
 
 ## Namespace Setup
@@ -337,8 +337,10 @@ The server itself does not enforce resource quotas or network policies. Isolatio
 | Sandbox count | `ResourceQuota` (pod count) | Per-namespace pod limit |
 | RBAC | `RoleBinding` | Per-namespace API access |
 
-::: info Pool APIs are not tenant-scoped
-Pool management routes (`/pools`) currently operate in the server's configured default namespace, not the authenticated tenant's namespace. Pools are shared resources. If you need per-tenant pool isolation, create separate server deployments or wait for future per-tenant pool support.
+::: info Pool namespaces
+Pool management routes (`/v1/pools`) use the authenticated tenant's namespace for all operations, including listing pools. A sandbox resolves `extensions.poolRef` in that same namespace. Tenants mapped to the same namespace share its pools.
+
+When upgrading from a version that created pools in `[kubernetes].namespace`, recreate any pool a tenant needs in a different namespace using that tenant's API key. Existing pools stay in their original namespace.
 :::
 
 ## Troubleshooting

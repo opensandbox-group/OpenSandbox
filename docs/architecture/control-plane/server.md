@@ -53,7 +53,7 @@ The server refuses to start in an unsafe configuration rather than degrading: no
 
 ### Multi-tenancy as namespace isolation
 
-Multi-tenancy is opt-in and Kubernetes-only. API keys come from a tenant provider (a local file or a remote HTTP lookup) instead of a single server key, and each authenticated request is scoped to the tenant's namespace: creates land in it, and reads and mutations only resolve that tenant's sandboxes. Identity lives in a provider — not in server config — so tenant management stays with the platform that owns identities. Pool routes remain a shared resource today. Setup: [Multi-Tenancy](/guides/multi-tenancy).
+Multi-tenancy is opt-in and Kubernetes-only. API keys come from a tenant provider (a local file or a remote HTTP lookup) instead of a single server key, and each authenticated request is scoped to the tenant's namespace: creates land in it, and reads and mutations only resolve that tenant's sandboxes. Identity lives in a provider — not in server config — so tenant management stays with the platform that owns identities. Pool management and sandbox pool references use the same tenant namespace. Setup: [Multi-Tenancy](/guides/multi-tenancy).
 
 ### Scoped persistence, scoped HA
 

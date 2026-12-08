@@ -37,6 +37,7 @@ from opensandbox_server.services.k8s.client import (
     POOL_KIND,
     POOL_PLURAL,
 )
+from opensandbox_server.tenants.context import get_current_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,12 @@ class PoolService:
 
     def __init__(self, k8s_client: K8sClient, namespace: str) -> None:
         self._custom_api = k8s_client.get_custom_objects_api()
-        self._namespace = namespace
+        self._default_namespace = namespace
+
+    @property
+    def _namespace(self) -> str:
+        tenant = get_current_tenant()
+        return tenant.namespace if tenant else self._default_namespace
 
     def _build_pool_manifest(
         self,
@@ -209,7 +215,7 @@ class PoolService:
             ) from e
 
     def list_pools(self) -> ListPoolsResponse:
-        """List all Pools in the configured namespace."""
+        """List pools in the current request's namespace."""
         try:
             result = self._custom_api.list_namespaced_custom_object(
                 group=OPENSANDBOX_API_GROUP,
