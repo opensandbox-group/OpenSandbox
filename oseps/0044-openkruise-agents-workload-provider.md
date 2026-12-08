@@ -3,7 +3,7 @@ title: OpenKruise Agents Workload Provider
 authors:
   - "@Kuromesi"
 creation-date: 2026-12-02
-last-updated: 2026-12-03
+last-updated: 2026-12-08
 status: draft
 ---
 
@@ -82,7 +82,7 @@ The initial provider targets Linux sandboxes. Direct creation prepares execd at 
 
 ### Risks and Mitigations
 
-Kruise may replace a Pod on resume, and a warm Pod may already be running when a Claim is submitted. Resolve the endpoint from the Pod currently owned by the sandbox and publish a claimed member only after its allocation completes.
+Kruise may replace a Pod on resume, so resolve the endpoint from the Pod currently owned by the sandbox. A warm Pod can already be ready while Kruise is mounting volumes. Wait for the Claim to complete successfully and for the member owned by that Claim to have a ready Pod. During rollback, cancel the Claim before deleting its reserved member.
 
 ## Design Details
 
@@ -106,7 +106,7 @@ mode = "direct"
 | OpenSandbox operation | Kruise behavior |
 | --- | --- |
 | Create from an image with `Sandbox.create(image=...)` | Create a `Sandbox` with the requested command, resources, and volumes in its Pod template. |
-| Claim from a named pool with `Sandbox.create(extensions={"poolRef": name})` | Create a one-replica `SandboxClaim` for an operator-managed or API-managed `SandboxSet`. The allocated member receives the public sandbox ID. |
+| Claim from a named pool with `Sandbox.create(extensions={"poolRef": name})` | Create a one-replica `SandboxClaim` for an operator-managed or API-managed `SandboxSet`. Kruise applies the public sandbox ID as a label on the allocated member. |
 | Inspect, list, or connect | Read the native `Sandbox` status. `Sandbox.connect(id)` resolves the ready Pod for that ID. |
 | Pause and resume with `sandbox.pause()` and `Sandbox.resume(id)` | Set `Sandbox.spec.paused`. With the default `Stop` strategy, resume starts a new Pod with a fresh writable layer and retains PVC-backed data. With `Hibernate`, the driver and `persistentContents` determine which filesystem or memory state returns. |
 | Renew or terminate with `sandbox.renew(duration)` or `sandbox.kill()` | Update the absolute expiry in `spec.shutdownTime`, or delete the sandbox and its associated Claim, if any. |
@@ -117,7 +117,7 @@ mode = "direct"
 
 When a checkpoint includes the container's writable layer, each fork can modify its restored copy independently. An existing PersistentVolumeClaim (PVC) named in the saved Pod template still refers to the same external volume in every fork, including a volume backed by Alibaba Cloud Object Storage Service (OSS).
 
-For named pools, we propose handing over the member's running process and using the existing `volumes` field for additional mounts on that allocation only. Kruise would accept existing bound PVCs and complete the mounts before delivery. If the pool template already mounts a requested path, the provider should reject the request. The current OpenSandbox pool contract specifies a new task per allocation and excludes `volumes` on pool requests. [OpenSandbox volume model](0003-volume-and-volumebinding-support.md), [OpenSandbox pool-mode specification](https://github.com/opensandbox-group/OpenSandbox/blob/6d492ae324b7cd24700273c54b71cf7a182eacf5/specs/sandbox-lifecycle.yml#L2307)
+For named pools, we propose handing over the member's running process and using `volumes` for additional mounts on that allocation. Before it creates a Claim, the provider checks that each PVC already exists and is bound in the sandbox namespace and that the pool template leaves each requested mount path available. The current OpenSandbox pool contract specifies a new task per allocation and excludes `volumes` on pool requests. [OpenSandbox volume model](0003-volume-and-volumebinding-support.md), [OpenSandbox pool-mode specification](https://github.com/opensandbox-group/OpenSandbox/blob/6d492ae324b7cd24700273c54b71cf7a182eacf5/specs/sandbox-lifecycle.yml#L2307)
 
 <details>
 <summary>Example of claiming a sandbox with an OSS-backed workspace</summary>
@@ -159,14 +159,14 @@ Map Kruise phases and readiness conditions to the OpenSandbox state, reason, and
 ### Implementation Plan
 
 1. Register the Kubernetes `WorkloadProvider` and implement sandbox creation, lookup, state transitions, endpoint resolution, and cleanup.
-2. Implement named allocation with `SandboxClaim` and back `create_pool_service(namespace)` with `SandboxSet`. When a Python caller supplies only `extensions.poolRef`, omit image, entrypoint, and resource limits from the request so the pool supplies the workload settings. [OpenSandbox pool provider hooks](https://github.com/opensandbox-group/OpenSandbox/pull/2884)
+2. Implement named allocation with `SandboxClaim` and back `create_pool_service(namespace)` with `SandboxSet`. Reuse the upstream Python SDK's pool-only create behavior so callers can select a pool with `extensions.poolRef` alone. The create response uses an empty `entrypoint` array when the request leaves the command to the pool. [OpenSandbox pool provider hooks](https://github.com/opensandbox-group/OpenSandbox/pull/2884), [Python pool-only creation](https://github.com/opensandbox-group/OpenSandbox/pull/3276)
 3. Connect Kruise checkpoints to the snapshot catalog through `SnapshotRuntime` and route network policy operations to the allocated sandbox.
 
 ## Test Plan
 
 - Test resource construction and lifecycle state mapping against representative Kruise resources.
 - On a cluster with Kruise installed, create from an image and a named pool. Run a command, read a file, renew, pause, resume, and delete. Check direct access and the Server Proxy.
-- Create and resize a warm pool. Verify that a requested workspace is mounted only on its allocation and that a conflict with a template mount path fails the request. Exercise an outbound allow/deny policy.
+- Create and resize a warm pool. Verify that a requested workspace is mounted on its allocation before the SDK returns. Check that a missing or unbound PVC or an occupied mount path fails before resource creation. Exercise an outbound allow/deny policy.
 - With filesystem capture enabled, write a file to the container's writable layer and take a snapshot. Wait for `Ready`, delete the source sandbox, and create two forks. Edit the file in one fork and verify that the other still reads the captured contents.
 
 ## Drawbacks
