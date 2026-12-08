@@ -65,6 +65,7 @@ class FakeFastPathClient:
         self.get_snapshot_error: Exception | None = None
         self.create_error: Exception | None = None
         self.create_response: object | None = None
+        self.delete_error: Exception | None = None
         self.get_sandbox_error: Exception | None = None
         self.get_sandbox_calls: list[tuple[str, str]] = []
         # Per-sandbox limits reported by SandboxInfo.resources.
@@ -116,6 +117,8 @@ class FakeFastPathClient:
         return info
 
     def delete_sandbox_snapshot(self, namespace: str, snapshot_name: str, *, expected_uid: str = ""):
+        if self.delete_error is not None:
+            raise self.delete_error
         self.deleted.append((namespace, snapshot_name))
 
 
@@ -875,3 +878,41 @@ def test_stale_publishing_observation_cannot_overwrite_finalized_ready(tmp_path)
         assert row is not None and row.status.state == SnapshotState.READY and row.status.reason == "snapshot_runtime_ready"
     finally:
         service.close()
+
+
+def test_sync_ready_handles_transient_limit_read_failure() -> None:
+    snap_name = build_public_snapshot_name(SNAPSHOT_ID)
+    fastpath = FakeFastPathClient()
+    fastpath.create_response = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref="s3://b/m.json", template_name=snap_name)
+    )
+    fastpath.get_sandbox_error = FastPathError("UNAVAILABLE", "transient")
+    k8s = WatchRecordingK8sClient()
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+
+    # Without CR limits, transient GetSandbox failure falls back to CREATING for inspect retry.
+    deferred = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="default")
+    assert deferred.state == SnapshotState.CREATING
+
+    # When CR carries spec.resources.limits, immediate READY backfills from the CR.
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = {
+        "spec": {"image": "alpine:3.19", "resources": {"limits": {"cpu": "2", "memory": "1Gi"}}}
+    }
+    immediate = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="default")
+    assert immediate.state == SnapshotState.READY
+    assert immediate.resource_limits == {"cpu": "2", "memory": "1Gi"}
+
+
+def test_sync_failed_response_cleans_up_or_falls_back_to_persisted_row() -> None:
+    fastpath = FakeFastPathClient()
+    fastpath.create_response = _Response(_Info(pb2.SNAPSHOT_PHASE_FAILED, message="pack failed"))
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    failed = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
+    assert failed.state == SnapshotState.FAILED and "pack failed" in (failed.message or "")
+    assert fastpath.deleted == [("tenant-a", build_public_snapshot_name(SNAPSHOT_ID))]
+
+    # If cleanup fails, fall back to CREATING so the service persists a deletable row.
+    fastpath.delete_error = FastPathError("UNAVAILABLE", "delete failed")
+    fallback = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, namespace="tenant-a")
+    assert fallback.state == SnapshotState.CREATING and fallback.reason == "snapshot_runtime_submitted"

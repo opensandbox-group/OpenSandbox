@@ -163,7 +163,7 @@ class FastSandboxSnapshotRuntime:
         ns = namespace if namespace is not None else self._namespace
         self._ensure_namespace_watch(ns)
 
-        source_image = self._source_sandbox_image(ns, sandbox_id)
+        source_image, cr_limits = self._read_source_sandbox_spec(ns, sandbox_id)
         if source_image is None:
             # The encoding decides template_name semantics; guessing wrong is
             # a guaranteed upstream rejection.
@@ -229,13 +229,21 @@ class FastSandboxSnapshotRuntime:
         if response is not None and getattr(response, "snapshot", None) is not None:
             observed = self._status_from_info(response.snapshot)
             if observed.state == SnapshotState.READY:
-                # Keep observed.mode un-defaulted so snapshot_mode_unconfirmed still triggers.
-                return replace(
-                    observed,
-                    resource_limits=self._source_sandbox_limits(ns, sandbox_id),
-                )
+                limits, limits_ok = self._try_source_sandbox_limits(ns, sandbox_id)
+                if not limits_ok and cr_limits is not None:
+                    limits, limits_ok = cr_limits, True
+                if limits_ok:
+                    # Keep observed.mode un-defaulted so snapshot_mode_unconfirmed still triggers.
+                    return replace(observed, resource_limits=limits)
             if observed.state == SnapshotState.FAILED:
-                return observed
+                try:
+                    self.delete_snapshot(snapshot_id, namespace=ns)
+                    return observed
+                except Exception as cleanup_exc:  # noqa: BLE001 - persist row if cleanup fails
+                    logger.warning(
+                        f"Could not clean up failed fsb snapshot {snapshot_name}; "
+                        f"persisting row for recovery: {cleanup_exc}"
+                    )
 
         return SnapshotRuntimeStatus(
             state=SnapshotState.CREATING,
@@ -245,29 +253,33 @@ class FastSandboxSnapshotRuntime:
                 "completion is observed via watch."
             ),
             backend=_BACKEND_FSB,
-            resource_limits=self._source_sandbox_limits(ns, sandbox_id),
+            resource_limits=self._source_sandbox_limits(ns, sandbox_id) or cr_limits,
             mode=normalize_snapshot_mode(mode),
         )
 
-    def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
-        """The source's per-sandbox limits (SandboxInfo field 10), or None
-        when unset (pool-default shaped) or the read fails."""
+    def _try_source_sandbox_limits(
+        self, namespace: str, sandbox_id: str
+    ) -> tuple[Optional[dict], bool]:
         try:
             info = self._fastpath.get_sandbox(namespace, sandbox_id).sandbox
             requirements = getattr(info, "resources", None)
             limits = getattr(requirements, "limits", None) if requirements is not None else None
             if limits is None or not (limits.cpu and limits.memory):
-                return None
-            return {"cpu": limits.cpu, "memory": limits.memory}
+                return None, True
+            return {"cpu": limits.cpu, "memory": limits.memory}, True
         except FastPathError as exc:
             logger.warning(
                 f"Could not read resource limits of sandbox {namespace}/{sandbox_id} "
                 f"for snapshot replay: {exc}"
             )
-            return None
+            return None, False
 
-    def _source_sandbox_image(self, namespace: str, sandbox_id: str) -> Optional[str]:
-        """The source Sandbox CR's image, or None when unreadable."""
+    def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
+        return self._try_source_sandbox_limits(namespace, sandbox_id)[0]
+
+    def _read_source_sandbox_spec(
+        self, namespace: str, sandbox_id: str
+    ) -> tuple[Optional[str], Optional[dict]]:
         try:
             cr = self._k8s_client.get_custom_object(
                 group=GROUP,
@@ -281,10 +293,17 @@ class FastSandboxSnapshotRuntime:
                 f"Failed to read Sandbox CR {namespace}/{sandbox_id} before "
                 f"snapshot: {exc}"
             )
-            return None
+            return None, None
         spec = cr.get("spec") if isinstance(cr, dict) else None
-        image = spec.get("image") if isinstance(spec, dict) else None
-        return str(image) if image else None
+        if not isinstance(spec, dict):
+            return None, None
+        image = spec.get("image")
+        resources = spec.get("resources") if isinstance(spec.get("resources"), dict) else None
+        limits = resources.get("limits") if isinstance(resources, dict) else None
+        cr_limits: Optional[dict] = None
+        if isinstance(limits, dict) and limits.get("cpu") and limits.get("memory"):
+            cr_limits = {"cpu": str(limits["cpu"]), "memory": str(limits["memory"])}
+        return (str(image) if image else None), cr_limits
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)
