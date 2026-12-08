@@ -280,7 +280,7 @@ func (c *FilesystemController) ListDirectory() {
 		return
 	}
 
-	entries, err := listDirectoryEntries(path, depth)
+	entries, err := listDirectoryEntries(path, depth, os.ReadDir)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -293,7 +293,11 @@ func (c *FilesystemController) ListDirectory() {
 	c.RespondSuccess(entries)
 }
 
-func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
+// listDirectoryEntries lists root and, to maxDepth levels, its subdirectories,
+// reading each directory with readDir. The listing is not a snapshot: an entry
+// removed while it is listed, a subdirectory included, is left out, as search
+// leaves out a matched entry that disappeared. Any other error fails it.
+func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.DirEntry, error)) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
 		return entries, nil
@@ -301,7 +305,10 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
-		dirEntries, err := os.ReadDir(dir)
+		dirEntries, err := readDir(dir)
+		if currentDepth > 0 && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -312,6 +319,9 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 			}
 			entryPath := filepath.Join(dir, entry.Name())
 			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
