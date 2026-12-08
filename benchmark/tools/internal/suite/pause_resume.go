@@ -355,7 +355,7 @@ func (s *pauseResumeSuite) runMatrixCase(
 			}
 			if restore != nil {
 				defer func() {
-					rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 					defer cancel()
 					_ = restore(rCtx)
 				}()

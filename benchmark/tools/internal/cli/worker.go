@@ -209,11 +209,11 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		PoolMode:        prof.Stack.FastSandbox.Pool.Mode,
 		ReadinessPollMs: 10,
 		OverlayBD: map[string]any{
-			"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
-			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
-			"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
-			"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
-			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+			"enabled":              prof.Stack.FastSandbox.Runtime.OverlayBD.Enabled,
+			"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OverlayBD.CacheSizeGB,
+			"pool_low":             prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow,
+			"pool_high":            prof.Stack.FastSandbox.Runtime.OverlayBD.PoolHigh,
+			"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB,
 			"template_disk_gib":    prof.Stack.Template.DiskGiB,
 			"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
 			"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
@@ -787,11 +787,18 @@ type collectorNodeIsolator struct {
 }
 
 func (i *collectorNodeIsolator) IsolateNodeFastlets(ctx context.Context, nodeName string) (func(context.Context) error, error) {
-	if _, err := i.ops.IsolateFastletNode(ctx, nodeName); err != nil {
+	state, err := i.ops.IsolateFastletNode(ctx, nodeName)
+	if err != nil {
 		return nil, err
 	}
 	return func(restoreCtx context.Context) error {
-		return i.ops.RestoreFastletNode(restoreCtx, nodeName)
+		if err := i.ops.RestoreFastletNode(restoreCtx, nodeName); err != nil {
+			return err
+		}
+		if state != nil && len(state.DeletedPods) > 0 {
+			return i.ops.WaitForFastletOnNodeReady(restoreCtx, nodeName)
+		}
+		return nil
 	}, nil
 }
 
@@ -1193,7 +1200,7 @@ func ensureWorkerTemplate(
 
 	wantDiskGiB := prof.Stack.Template.DiskGiB
 	if wantDiskGiB <= 0 {
-		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		wantDiskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if id := pickSucceededTemplate(allTemplates, prof.Stack.Template.BaseImage, wantDiskGiB); id != "" {
 		log.Info("reusing existing Succeeded template from server catalog",
@@ -1232,7 +1239,7 @@ func ensureWorkerTemplate(
 	}
 	diskGiB := prof.Stack.Template.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if diskGiB <= 0 {
 		diskGiB = 2

@@ -48,6 +48,7 @@ from opensandbox_server.services.fast_sandbox.generated import (
 )
 
 DEFAULT_FASTPATH_ENDPOINT = "fast-sandbox-fastpath.opensandbox.svc:9090"
+DEFAULT_CHECKPOINT_TIMEOUT_SECONDS = 120.0
 
 
 class FastPathError(Exception):
@@ -67,7 +68,11 @@ class FastPathNotFound(FastPathError):
 
 
 class FastPathUnavailable(FastPathError):
-    """The FastPath server is unreachable or the request timed out."""
+    """FastPath unreachable or timed out; ``expose_message`` is fail-closed."""
+
+    def __init__(self, code: str, message: str, *, expose_message: bool = False):
+        super().__init__(code, message)
+        self.expose_message = expose_message
 
 
 class FastPathInvalidArgument(FastPathError):
@@ -124,6 +129,7 @@ class FastPathClient:
         endpoint: str = DEFAULT_FASTPATH_ENDPOINT,
         timeout_seconds: float = 30.0,
         *,
+        checkpoint_timeout_seconds: float = DEFAULT_CHECKPOINT_TIMEOUT_SECONDS,
         auth_enabled: Optional[bool] = None,
         token_source: Optional[TokenSource] = None,
         tls_ca_file: Optional[str] = None,
@@ -139,6 +145,7 @@ class FastPathClient:
         self._ca_stat: Optional[tuple[Optional[str], int, int, int]] = None
         self._endpoint = endpoint
         self._timeout_seconds = timeout_seconds
+        self._checkpoint_timeout_seconds = checkpoint_timeout_seconds
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[fastpath_pb2_grpc.FastPathServiceStub] = None
         self._active_calls: dict[grpc.Channel, int] = {}
@@ -493,19 +500,17 @@ class FastPathClient:
         expected_uid: str = "",
         expected_generation: int = 0,
         request_id: str = "",
+        timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.PauseSandboxResponse:
-        """Persist the pause intent; completion (PAUSED) is observed via get_sandbox.
-
-        ``expected_generation`` fences against concurrent state changes
-        (0 = no fence); rejection surfaces as FailedPrecondition.
-        """
+        """Pause until checkpoint is locally pinned (PUBLISHING) or PAUSED."""
         request = fastpath_pb2.PauseSandboxRequest(
             sandbox=namespaced_reference(namespace, sandbox_name, expected_uid=expected_uid),
             expected_generation=expected_generation,
             request_id=request_id,
         )
+        deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(
-            lambda: self._require_stub().PauseSandbox(request, timeout=self._timeout_seconds)
+            lambda: self._require_stub().PauseSandbox(request, timeout=deadline)
         )
 
     def resume_sandbox(
@@ -629,12 +634,14 @@ class FastPathClient:
     def create_sandbox_snapshot(
         self,
         request: fastpath_pb2.CreateSandboxSnapshotRequest,
+        *,
+        timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.CreateSandboxSnapshotResponse:
-        """Submit a snapshot of a running sandbox; completion is observed via
-        get_sandbox_snapshot (the intent is durable and idempotent by request_id)."""
+        """Create a sandbox snapshot; idempotent by request_id."""
+        deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(
             lambda: self._require_stub().CreateSandboxSnapshot(
-                request, timeout=self._timeout_seconds
+                request, timeout=deadline
             )
         )
 
@@ -755,6 +762,11 @@ class FastPathClient:
         """Keep the client deadline beyond FastPath's server-side readiness wait."""
         return max(self._timeout_seconds, server_wait_millis / 1000 + 5.0)
 
+    def _checkpoint_rpc_timeout(self, timeout_seconds: Optional[float] = None) -> float:
+        if timeout_seconds is not None:
+            return timeout_seconds
+        return max(self._timeout_seconds, self._checkpoint_timeout_seconds)
+
     def _require_stub(self) -> fastpath_pb2_grpc.FastPathServiceStub:
         self.connect()
         if self._stub is None:  # pragma: no cover - connect() always sets it
@@ -814,6 +826,35 @@ class FastPathClient:
                     await channel.close()
 
 
+# Allowlisted server UNAVAILABLE prefixes safe to expose on HTTP 503.
+_SAFE_UNAVAILABLE_MESSAGE_PREFIXES = (
+    "required Fastlet ",
+    "required affinity Fastlet ",
+    "assigned Fastlet is unavailable",
+    "Sandbox assignment is not ready",
+)
+_TRANSPORT_DIAGNOSTIC_TOKENS = (
+    "ipv4:",
+    "ipv6:",
+    "ssl_error",
+    "tsi_",
+    "x509:",
+    "tls handshake",
+    "failed to connect to all addresses",
+    "dns resolution",
+)
+
+
+def _is_safe_unavailable_message(details: str) -> bool:
+    message = details.strip()
+    if not message or "\n" in message or "\r" in message:
+        return False
+    if not any(message.startswith(prefix) for prefix in _SAFE_UNAVAILABLE_MESSAGE_PREFIXES):
+        return False
+    lowered = message.lower()
+    return not any(token in lowered for token in _TRANSPORT_DIAGNOSTIC_TOKENS)
+
+
 def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
     """Normalize a gRPC status to a typed FastPathError, without string matching."""
     code = exc.code()
@@ -828,11 +869,16 @@ def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
         return FastPathFailedPrecondition(code.name, details)
     if code in (grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.ABORTED):
         return FastPathConflict(code.name, details)
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return FastPathUnavailable(
+            code.name,
+            details,
+            expose_message=_is_safe_unavailable_message(details),
+        )
     # Authentication/authorization rejections belong to the platform deployment
     # identity (not the end-user API caller) and are surfaced as backend dependency
     # unavailability until token refresh or policy rollout converges.
     if code in (
-        grpc.StatusCode.UNAVAILABLE,
         grpc.StatusCode.DEADLINE_EXCEEDED,
         grpc.StatusCode.CANCELLED,
         grpc.StatusCode.UNAUTHENTICATED,

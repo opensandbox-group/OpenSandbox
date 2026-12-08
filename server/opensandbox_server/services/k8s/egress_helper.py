@@ -161,7 +161,7 @@ def _normalize_cap(cap: str) -> str:
     return cap.strip().upper().removeprefix("CAP_")
 
 
-def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any]) -> None:
+def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any], *, allow_egress_sidecar: bool = True) -> None:
     """Enforce OSEP-0030 R8 invariants on the final merged Pod spec.
 
     Rejects pod templates that enable ``shareProcessNamespace``, ``hostPID``,
@@ -183,7 +183,7 @@ def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any]) -> None:
         )
 
     for container in pod_spec.get("containers") or []:
-        if not isinstance(container, dict) or container.get("name") == "egress":
+        if not isinstance(container, dict) or (allow_egress_sidecar and container.get("name") == "egress"):
             continue
         name = container.get("name") or "sandbox"
         sc = container.get("securityContext") or {}
@@ -240,7 +240,8 @@ def apply_egress_to_spec(
         return
 
     is_forward = egress_settings.mode == EGRESS_MODE_FORWARD
-    if is_forward:
+    control_snapshot = is_forward or bool(egress_settings.scan_env)
+    if control_snapshot:
         if init_containers is None:
             raise ValueError(
                 "init_containers is required for egress forward mode bootstrap fence"
@@ -327,6 +328,11 @@ def apply_egress_to_spec(
                 continue
             env.append({"name": name, "value": value or ""})
 
+    if egress_settings.scan_env:
+        # Remove duplicate request keys instead of relying on Kubernetes env ordering.
+        env = [item for item in env if item["name"] not in egress_settings.scan_env]
+        env.extend({"name": name, "value": value} for name, value in egress_settings.scan_env.items())
+
     sidecar: Dict[str, Any] = {
         "name": "egress",
         "image": egress_settings.image,
@@ -344,14 +350,17 @@ def apply_egress_to_spec(
             "failureThreshold": 30,
         },
     }
-    sidecar["volumeMounts"] = [
+    if egress_settings.scan_env:
+        sidecar["readinessProbe"]["httpGet"]["path"] = "/scan/ready/" + egress_settings.scan_env["OPENSANDBOX_EGRESS_SCAN_DETECTION"]
+    volume_mounts: List[Dict[str, Any]] = [
         {
             "name": OPENSANDBOX_RUNTIME_VOLUME_NAME,
             "mountPath": OPENSANDBOX_RUNTIME_MOUNT_PATH,
         }
     ]
-    if is_forward:
-        sidecar["volumeMounts"].append(
+    sidecar["volumeMounts"] = volume_mounts
+    if control_snapshot:
+        volume_mounts.append(
             {
                 "name": EGRESS_RESOLVER_VOLUME_NAME,
                 "mountPath": EGRESS_RESOLVER_MOUNT_PATH,
@@ -359,7 +368,7 @@ def apply_egress_to_spec(
             }
         )
     if ca_secret_name is not None:
-        sidecar["volumeMounts"].append(
+        volume_mounts.append(
             {
                 "name": EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
                 "mountPath": EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -382,3 +391,70 @@ def apply_egress_to_spec(
             }
         ]
     containers.append(sidecar)
+
+
+def reject_quarantine_pause_resume(workload: Dict[str, Any], template_key: str) -> None:
+    # The saved egress mode belongs to this sandbox even after a server config change.
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") != "egress":
+            continue
+        if any(
+            entry.get("name") == "OPENSANDBOX_EGRESS_SCAN_DETECTION" and entry.get("value") == "quarantine"
+            for entry in container.get("env") or []
+        ):
+            raise ValueError(
+                "Cannot pause or resume a sandbox configured for scan quarantine: "
+                "Pod replacement would discard its network containment rules."
+            )
+
+
+def validate_scan_quarantine_pod_spec(
+    pod_spec: Dict[str, Any],
+    trusted_init_containers: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Check final workloads and preserve generated infrastructure init identities."""
+    try:
+        if pod_spec.get("ephemeralContainers"):
+            raise ValueError("quarantine does not allow ephemeral containers")
+        validate_forward_mode_pod_spec(pod_spec)
+        trusted = {c["name"]: c for c in trusted_init_containers or [] if c.get("name") in ("execd-installer", "egress-init")}
+        final_init = pod_spec.get("initContainers") or []
+        for name, expected in trusted.items():
+            matches = [c for c in final_init if c.get("name") == name]
+            if matches != [expected]:
+                raise ValueError(f"Pod template cannot override trusted init container {name}")
+        extra_init = [c for c in final_init if c.get("name") not in trusted]
+        validate_forward_mode_pod_spec(dict(pod_spec, containers=extra_init), allow_egress_sidecar=False)
+        workloads = [c for c in pod_spec.get("containers") or [] if c.get("name") != "egress"] + extra_init
+        for container in workloads:
+            caps = (container.get("securityContext") or {}).get("capabilities") or {}
+            if "SYS_ADMIN" in {_normalize_cap(c) for c in caps.get("add") or []}:
+                raise ValueError("scan quarantine forbids workload SYS_ADMIN")
+    except ValueError as exc:
+        raise ValueError(f"scan quarantine workload boundary: {exc}") from exc
+
+
+def validate_scan_sidecar_spec(pod_spec: Dict[str, Any], settings: EgressWorkloadSettings) -> None:
+    if not settings.scan_env:
+        return
+    if pod_spec.get("hostNetwork"):
+        raise ValueError("scan detection requires a sandbox-local network namespace; hostNetwork is forbidden")
+    sidecars = [c for c in pod_spec.get("containers") or [] if c.get("name") == "egress"]
+    if len(sidecars) != 1:
+        raise ValueError("scan detection requires exactly one egress sidecar")
+    for container in pod_spec.get("containers") or []:
+        if container.get("name") != "egress" and any(m.get("name") == EGRESS_RESOLVER_VOLUME_NAME for m in container.get("volumeMounts") or []):
+            raise ValueError("workloads cannot mount the scan resolver snapshot")
+    mounts = sidecars[0].get("volumeMounts") or []
+    if not any(m.get("name") == EGRESS_RESOLVER_VOLUME_NAME and m.get("mountPath") == EGRESS_RESOLVER_MOUNT_PATH and m.get("readOnly") is True for m in mounts):
+        raise ValueError("scan detection requires its read-only resolver snapshot")
+    expected_path = "/scan/ready/" + settings.scan_env["OPENSANDBOX_EGRESS_SCAN_DETECTION"]
+    if (sidecars[0].get("readinessProbe") or {}).get("httpGet", {}).get("path") != expected_path:
+        raise ValueError("Pod template cannot override scan readiness")
+    entries = sidecars[0].get("env") or []
+    for name, value in settings.scan_env.items():
+        matches = [e for e in entries if e.get("name") == name]
+        if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("valueFrom"):
+            raise ValueError(f"Pod template cannot override administrator scan setting {name}")

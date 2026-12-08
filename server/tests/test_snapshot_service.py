@@ -1299,11 +1299,19 @@ class _InterleavedDeleteRepository(SQLiteSnapshotRepository):
             self.both_read.wait()
         return record
 
-    def update_if_state(self, record, expected_state) -> bool:
+    def update_if_state(
+        self,
+        record,
+        expected_state,
+        *,
+        expected_reason: str | None = None,
+    ) -> bool:
         name = threading.current_thread().name
         if name == "loser":
             assert self.winner_marked.wait(timeout=10)
-        updated = super().update_if_state(record, expected_state)
+        updated = super().update_if_state(
+            record, expected_state, expected_reason=expected_reason
+        )
         if name in ("winner", "loser") and record.status.state == SnapshotState.DELETING:
             self.cas_results.append((name, updated))
         if name == "winner":

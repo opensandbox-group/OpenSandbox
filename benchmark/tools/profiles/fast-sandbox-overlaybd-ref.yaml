@@ -29,7 +29,7 @@ stack:
   chartPath: manifests/charts/opensandbox
   fastSandbox:
     runtime:
-      oci:
+      overlaybd:
         enabled: true
         cacheSizeGB: 64
         poolLow: 64
@@ -41,8 +41,8 @@ stack:
       maxFastlets: 2
       maxSandboxesPerPod: 1000
       overcommitRatio:
-        cpu: 8
-        memory: 4
+        cpu: 12
+        memory: 6
       egressEnabled: true
       egressResources:
         requests:

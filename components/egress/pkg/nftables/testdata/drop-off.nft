@@ -16,8 +16,7 @@ add chain inet opensandbox egress { type filter hook output priority 0; policy d
 add rule inet opensandbox egress meta mark 0x1 accept
 add rule inet opensandbox egress oifname "lo" accept
 add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
-add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept
-add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept
+add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept
 add rule inet opensandbox egress ip6 daddr ::1 accept
 add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related accept
 add rule inet opensandbox egress ip6 daddr @dyn_allow_v6 ct state established,related accept
@@ -55,8 +54,7 @@ add chain inet opensandbox egress { type filter hook output priority 0; policy d
 add rule inet opensandbox egress meta mark 0x1 accept
 add rule inet opensandbox egress oifname "lo" accept
 add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
-add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept
-add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept
+add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept
 add rule inet opensandbox egress ip6 daddr ::1 accept
 add rule inet opensandbox egress ip daddr @dyn_allow_v4 ct state established,related accept
 add rule inet opensandbox egress ip6 daddr @dyn_allow_v6 ct state established,related accept

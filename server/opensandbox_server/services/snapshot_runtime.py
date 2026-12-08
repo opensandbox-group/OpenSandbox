@@ -80,6 +80,9 @@ SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
 # FastPath rejected the source reference before writing a snapshot intent.
 SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON = "snapshot_runtime_create_source_uid_mismatch"
 
+# Marks READY rows still publishing remotely so sync/recovery keeps converging them.
+SNAPSHOT_PUBLISHING_REASON = "snapshot_runtime_publishing"
+
 
 class SnapshotRuntimePreflightError(RuntimeError):
     """Snapshot creation cannot safely start for the current source runtime."""
@@ -244,6 +247,7 @@ class NoopSnapshotRuntime:
 
 __all__ = [
     "SNAPSHOT_CREATE_CONFLICT_REASON",
+    "SNAPSHOT_PUBLISHING_REASON",
     "SnapshotRuntime",
     "SnapshotRuntimePreflightError",
     "SnapshotRuntimeStatus",

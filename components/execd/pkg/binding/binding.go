@@ -56,12 +56,16 @@ type RuntimeBinding struct {
 // rollback that restores a previously used binding.
 type Snapshot struct {
 	binding           *RuntimeBinding
+	allocation        *allocation
 	telemetryRevision uint64
 }
 
+// Distinct allocations need distinct addresses, including when their bindings match.
+type allocation struct{ _ byte }
+
 var current atomic.Pointer[Snapshot]
 
-// CurrentSnapshot returns the binding and its telemetry revision from one load.
+// CurrentSnapshot returns the binding and both identities from one load.
 func CurrentSnapshot() *Snapshot {
 	return current.Load()
 }
@@ -72,6 +76,14 @@ func (s *Snapshot) Binding() *RuntimeBinding {
 		return nil
 	}
 	return s.binding
+}
+
+// SameAllocation reports whether both snapshots describe the same allocation.
+func (s *Snapshot) SameAllocation(other *Snapshot) bool {
+	if s == nil || other == nil {
+		return s == other
+	}
+	return s.allocation == other.allocation
 }
 
 // TelemetryRevision identifies an uninterrupted period of telemetry attribution.
@@ -93,22 +105,25 @@ func Apply(b *RuntimeBinding) *RuntimeBinding {
 	return apply(b, false)
 }
 
-// ApplyPreservingTelemetry replaces the binding for a runtime-state-preserving
-// init, keeping the revision when the telemetry identity is unchanged.
-func ApplyPreservingTelemetry(b *RuntimeBinding) *RuntimeBinding {
-	return apply(b, true)
+// ApplyPreservingRuntime replaces the binding, keeping the allocation for the
+// same sandbox and the telemetry revision if its attribution also stays the same.
+func ApplyPreservingRuntime(b *RuntimeBinding) {
+	apply(b, true)
 }
 
-func apply(b *RuntimeBinding, preserveTelemetry bool) *RuntimeBinding {
+func apply(b *RuntimeBinding, preserveRuntime bool) *RuntimeBinding {
+	newAllocation := new(allocation)
 	next := &Snapshot{binding: b}
 	for {
 		previous := current.Load()
 		old := previous.Binding()
+		next.allocation = newAllocation
 		next.telemetryRevision = previous.TelemetryRevision() + 1
-		if preserveTelemetry && old != nil && b != nil &&
-			old.SandboxID == b.SandboxID && old.Generation == b.Generation &&
-			maps.Equal(old.TelemetryAttrs, b.TelemetryAttrs) {
-			next.telemetryRevision = previous.TelemetryRevision()
+		if preserveRuntime && old != nil && b != nil && old.SandboxID == b.SandboxID {
+			next.allocation = previous.allocation
+			if old.Generation == b.Generation && maps.Equal(old.TelemetryAttrs, b.TelemetryAttrs) {
+				next.telemetryRevision = previous.TelemetryRevision()
+			}
 		}
 		if current.CompareAndSwap(previous, next) {
 			return old

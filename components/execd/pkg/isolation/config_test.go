@@ -27,7 +27,6 @@ func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 	assert.Equal(t, "/var/lib/execd/isolation", cfg.UpperRoot)
 	assert.Equal(t, int64(8*1024*1024*1024), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(4*1024*1024*1024), cfg.DiffMaxBytes)
 	assert.Equal(t, []string{"/workspace", "/mnt", "/media", "/data"}, cfg.AllowedWritable)
 	assert.Nil(t, cfg.Seccomp)
 }
@@ -48,7 +47,6 @@ func TestLoadConfig_Valid(t *testing.T) {
 	content := `
 upper_root = "/data/isolation"
 upper_max_bytes = 1073741824
-diff_max_bytes = 536870912
 allowed_writable = ["/tmp", "/var/run"]
 
 [seccomp]
@@ -61,7 +59,6 @@ deny = ["mount", "ptrace"]
 
 	assert.Equal(t, "/data/isolation", cfg.UpperRoot)
 	assert.Equal(t, int64(1073741824), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(536870912), cfg.DiffMaxBytes)
 	assert.Equal(t, []string{"/tmp", "/var/run"}, cfg.AllowedWritable)
 	require.NotNil(t, cfg.Seccomp)
 	assert.Equal(t, []string{"mount", "ptrace"}, cfg.Seccomp.Deny)
@@ -85,10 +82,17 @@ func TestLoadConfig_PartialFields(t *testing.T) {
 	assert.Equal(t, "/custom/path", cfg.UpperRoot)
 	// Missing fields keep defaults.
 	assert.Equal(t, int64(8*1024*1024*1024), cfg.UpperMaxBytes)
-	assert.Equal(t, int64(4*1024*1024*1024), cfg.DiffMaxBytes)
 	// Missing allowed_writable keeps the built-in default allowlist.
 	assert.Equal(t, []string{"/workspace", "/mnt", "/media", "/data"}, cfg.AllowedWritable)
 	assert.Nil(t, cfg.Seccomp)
+}
+
+func TestLoadConfig_IgnoresRemovedDiffMaxBytes(t *testing.T) {
+	path := writeTempTOML(t, "upper_root = \"/custom/path\"\ndiff_max_bytes = 536870912\n")
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, "/custom/path", cfg.UpperRoot)
 }
 
 func TestLoadConfig_SeccompReplace(t *testing.T) {

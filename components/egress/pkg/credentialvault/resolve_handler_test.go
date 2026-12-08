@@ -1188,6 +1188,110 @@ func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
 	}
 }
 
+func TestResolveHandlerGroupFailureCause(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bindings    []string
+		failureKind ResolverErrorKind
+		siblingKind ResolverErrorKind
+		status      int
+		reason      string
+	}{
+		{"denied first", []string{"internal-api", "extra-api"}, ResolverDenied, "", http.StatusForbidden, "forbidden"},
+		{"denied last", []string{"extra-api", "internal-api"}, ResolverDenied, "", http.StatusForbidden, "forbidden"},
+		{"unavailable first", []string{"internal-api", "extra-api"}, ResolverUnavailable, "", http.StatusServiceUnavailable, "resolver unavailable"},
+		{"unavailable last", []string{"extra-api", "internal-api"}, ResolverUnavailable, "", http.StatusServiceUnavailable, "resolver unavailable"},
+		{"independent failures in binding order", []string{"extra-api", "internal-api"}, ResolverDenied, ResolverUnavailable, http.StatusServiceUnavailable, "resolver unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				siblingEntered := make(chan struct{})
+				h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+					if input.Binding == "internal-api" {
+						<-siblingEntered
+						return nil, &ResolverError{Kind: tc.failureKind}
+					}
+					close(siblingEntered)
+					<-ctx.Done()
+					if tc.siblingKind != "" {
+						return nil, &ResolverError{Kind: tc.siblingKind}
+					}
+					return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
+				})
+				var outcomes []string
+				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
+
+				rec := postLimitedResolve(context.Background(), h, "a", limitedResolveGroupBody(tc.bindings...))
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
+				require.Equal(t, []string{"denied", "denied"}, outcomes)
+			})
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		status  int
+		reason  string
+		outcome string
+	}{
+		{"failure with queued binding", http.StatusForbidden, "forbidden", "denied"},
+		{"deadline with queued binding", http.StatusGatewayTimeout, "resolver timeout", "timeout"},
+		{"parent cancellation with queued binding", http.StatusGatewayTimeout, "resolver timeout", "timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fail := make(chan struct{}, 1)
+				entered := make(chan struct{}, 3)
+				h := newLimitedResolveHandler(t, func(ctx context.Context, input ResolveInput) (*ResolverDecision, error) {
+					entered <- struct{}{}
+					if input.Request.Path == "/v1/retry" {
+						return &ResolverDecision{}, nil
+					}
+					select {
+					case <-fail:
+						return nil, &ResolverError{Kind: ResolverDenied}
+					case <-ctx.Done():
+						return nil, &ResolverError{Kind: ResolverTimeout, err: ctx.Err()}
+					}
+				})
+				var outcomes []string
+				h.audit = func(event ResolveAuditEvent) { outcomes = append(outcomes, event.Resolution) }
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				body := limitedResolveGroupBody("internal-api", "extra-api", "third-api")
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- postLimitedResolve(ctx, h, "a", body) }()
+				synctest.Wait()
+				require.Len(t, entered, 2)
+				require.Empty(t, done)
+
+				switch tc.name {
+				case "failure with queued binding":
+					fail <- struct{}{}
+				case "deadline with queued binding":
+					time.Sleep(h.timeout)
+				case "parent cancellation with queued binding":
+					cancel()
+				}
+				synctest.Wait()
+				require.Len(t, done, 1, "the group finished at the current virtual time")
+				rec := <-done
+				require.Len(t, entered, 2, "the queued binding never reached the resolver")
+				require.Empty(t, h.sandboxSlots)
+				require.Empty(t, h.semaphore)
+				retry := strings.Replace(validResolveBody(), "/v1/foo", "/v1/retry", 1)
+				require.Equal(t, tc.status, rec.Code, rec.Body.String())
+				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))
+				require.Equal(t, []string{tc.outcome, tc.outcome, tc.outcome}, outcomes)
+				require.Equal(t, http.StatusOK, postLimitedResolve(context.Background(), h, "a", retry).Code)
+				require.Len(t, entered, 3, "the retry reached the resolver")
+			})
+		})
+	}
+}
+
 func TestResolveHandlerClearsSandboxSlotsAfterResolverFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		siblingEntered := make(chan struct{})
