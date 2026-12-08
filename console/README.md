@@ -43,4 +43,4 @@ Open the Vite URL (default `http://localhost:5173`) and sign in at `/login` (ten
 
 - Multi-tenant: ConfigMap **`opensandbox-tenants`** (same `tenants.toml` as the server). Example shape: [k8s/tenants-configmap.example.yaml](./k8s/tenants-configmap.example.yaml).
 - Lifecycle: in-cluster `http://opensandbox-server.<namespace>.svc:8090/v1`, or HTTPS via ingress.
-- **Pool API** is platform-scoped, not tenant-isolated (documented in UI and tenant config comments).
+- **Pools:** Select a tenant in the Console to manage pools in its namespace. Key rotation retries only that tenant's configured keys.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import type {
+  ConsoleTenant,
   DiagnosticContentResponse,
   K8sEventRow,
   K8sListResponse,
@@ -286,18 +287,21 @@ export const snapshotApi = {
     apiRequest<void>(`/api/snapshots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
+function poolPath(tenant: ConsoleTenant, name?: string) {
+  const path = name === undefined ? '/api/pools' : `/api/pools/${encodeURIComponent(name)}`;
+  const query = new URLSearchParams({ tenant: tenant.name, namespace: tenant.namespace });
+  return `${path}?${query}`;
+}
+
 export const poolApi = {
-  list: () => apiRequest<PoolListResponse>('/api/pools'),
-  get: (name: string) => apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`),
-  create: (body: PoolUpsertRequest) =>
-    apiRequest<PoolItem>('/api/pools', { method: 'POST', body: JSON.stringify(body) }),
-  update: (name: string, body: PoolUpsertRequest) =>
-    apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`, {
-      method: 'PUT',
-      body: JSON.stringify(body),
-    }),
-  remove: (name: string) =>
-    apiRequest<void>(`/api/pools/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  list: (tenant: ConsoleTenant) => apiRequest<PoolListResponse>(poolPath(tenant)),
+  get: (tenant: ConsoleTenant, name: string) => apiRequest<PoolItem>(poolPath(tenant, name)),
+  create: (tenant: ConsoleTenant, body: PoolUpsertRequest) =>
+    apiRequest<PoolItem>(poolPath(tenant), { method: 'POST', body: JSON.stringify(body) }),
+  update: (tenant: ConsoleTenant, name: string, body: PoolUpsertRequest) =>
+    apiRequest<PoolItem>(poolPath(tenant, name), { method: 'PUT', body: JSON.stringify(body) }),
+  remove: (tenant: ConsoleTenant, name: string) =>
+    apiRequest<void>(poolPath(tenant, name), { method: 'DELETE' }),
 };
 
 export const platformApi = {
