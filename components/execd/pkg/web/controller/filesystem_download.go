@@ -17,6 +17,7 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -203,7 +204,7 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 func skipDownloadLines(reader *bufio.Reader, count int64) bool {
 	for count > 0 {
 		_, err := reader.ReadSlice('\n')
-		if err == bufio.ErrBufferFull {
+		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if err != nil {
