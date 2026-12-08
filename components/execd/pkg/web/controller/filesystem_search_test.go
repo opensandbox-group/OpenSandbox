@@ -225,7 +225,7 @@ func TestFilesystemControllerSearchFilesReadOnlyDirectory(t *testing.T) {
 		status  int
 	}{
 		{name: "unmatched_entries_do_not_require_metadata", pattern: "*.txt", status: http.StatusOK},
-		{name: "matched_entries_still_require_metadata", pattern: "*.bin", status: http.StatusInternalServerError},
+		{name: "matched_entries_still_require_metadata", pattern: "*.bin", status: http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(root), url.QueryEscape(test.pattern))
@@ -239,7 +239,7 @@ func TestFilesystemControllerSearchFilesReadOnlyDirectory(t *testing.T) {
 			}
 			var response model.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
-			require.Equal(t, model.ErrorCodeRuntimeError, response.Code)
+			require.Equal(t, model.ErrorCodePermissionDenied, response.Code)
 		})
 	}
 }
@@ -265,10 +265,10 @@ func TestFilesystemControllerSearchFilesReportsUnreadableDirectory(t *testing.T)
 			ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
 			ctrl.SearchFiles()
 
-			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 			var response model.ErrorResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
-			require.Equal(t, model.ErrorCodeRuntimeError, response.Code)
+			require.Equal(t, model.ErrorCodePermissionDenied, response.Code)
 		})
 	}
 }
