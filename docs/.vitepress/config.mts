@@ -315,6 +315,7 @@ export default withMermaid(defineConfig({
             { text: "OpenCode", link: "/examples/opencode" },
             { text: "Qwen Code", link: "/examples/qwen-code" },
             { text: "Kimi CLI", link: "/examples/kimi-cli" },
+            { text: "Goose CLI", link: "/examples/goose-cli" },
             { text: "LangGraph", link: "/examples/langgraph" },
             { text: "Google ADK", link: "/examples/google-adk" },
             { text: "OpenClaw", link: "/examples/openclaw" },
