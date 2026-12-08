@@ -472,10 +472,11 @@ class FastSandboxService(SandboxService, ExtensionService):
         )
 
         if template_id:
-            template_svc = self.resolve_template_service()
             if lifecycle_history_enabled():
                 resolved = await asyncio.to_thread(
-                    template_svc.resolve_template_for_create, template_id
+                    lambda: self.resolve_template_service().resolve_template_for_create(
+                        template_id
+                    )
                 )
                 image_ref = resolved.image_ref
                 template_entrypoint = resolved.entrypoint
@@ -490,7 +491,9 @@ class FastSandboxService(SandboxService, ExtensionService):
                 )
             else:
                 image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
-                    template_svc.resolve_template_artifact, template_id
+                    lambda: self.resolve_template_service().resolve_template_artifact(
+                        template_id
+                    )
                 )
             # OSEP-0026: pool mode is the forwarding gate for the template's
             # recorded machine shape.
