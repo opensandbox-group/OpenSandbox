@@ -259,7 +259,11 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
             CpuUsedPercentage = payload.CpuUsedPct.Value,
             MemoryTotalMiB = payload.MemTotalMib.Value,
             MemoryUsedMiB = payload.MemUsedMib.Value,
-            Timestamp = payload.Timestamp.Value
+            Timestamp = payload.Timestamp.Value,
+            CpuNrThrottled = payload.CpuNrThrottled,
+            CpuThrottledUsec = payload.CpuThrottledUsec,
+            WorkloadCpuNrThrottled = payload.WorkloadCpuNrThrottled,
+            WorkloadCpuThrottledUsec = payload.WorkloadCpuThrottledUsec,
         };
     }
 
@@ -348,5 +352,17 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
 
         [JsonPropertyName("error")]
         public string? Error { get; set; }
+
+        [JsonPropertyName("cpu_nr_throttled")]
+        public long? CpuNrThrottled { get; set; }
+
+        [JsonPropertyName("cpu_throttled_usec")]
+        public long? CpuThrottledUsec { get; set; }
+
+        [JsonPropertyName("workload_cpu_nr_throttled")]
+        public long? WorkloadCpuNrThrottled { get; set; }
+
+        [JsonPropertyName("workload_cpu_throttled_usec")]
+        public long? WorkloadCpuThrottledUsec { get; set; }
     }
 }

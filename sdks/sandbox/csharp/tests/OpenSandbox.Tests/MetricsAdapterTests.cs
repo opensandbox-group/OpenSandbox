@@ -74,7 +74,7 @@ public class MetricsAdapterTests
         var tail = Encoding.UTF8.GetBytes(
             "\",\"future_field\":{\"nested\":true}}\n\n" +
             "{\"error\":\"transient sampler failure\"}\n" +
-            "{\"cpu_count\":4,\"cpu_used_pct\":50.0,\"mem_total_mib\":2048.0,\"mem_used_mib\":512.0,\"timestamp\":2000,\"extra\":42}\n" +
+            "{\"cpu_count\":4,\"cpu_used_pct\":50.0,\"mem_total_mib\":2048.0,\"mem_used_mib\":512.0,\"timestamp\":2000,\"extra\":42,\"cpu_nr_throttled\":4,\"cpu_throttled_usec\":2096,\"workload_cpu_nr_throttled\":8,\"workload_cpu_throttled_usec\":16000}\n" +
             "data: {\n" +
             "data: \"cpu_count\": 8.0, \"cpu_used_pct\": 75.0,\n" +
             "data: \"mem_total_mib\": 4096.0, \"mem_used_mib\": 1024.0, \"timestamp\": 3000\n" +
@@ -118,6 +118,11 @@ public class MetricsAdapterTests
 
         got[1].CpuCount.Should().Be(4);
         got[1].Timestamp.Should().Be(2000L);
+        got[1].CpuNrThrottled.Should().Be(4L);
+        got[1].CpuThrottledUsec.Should().Be(2096L);
+        got[1].WorkloadCpuNrThrottled.Should().Be(8L);
+        got[1].WorkloadCpuThrottledUsec.Should().Be(16000L);
+        got[0].CpuNrThrottled.Should().BeNull();
 
         got[2].CpuCount.Should().Be(8);
         got[2].Timestamp.Should().Be(3000L);
