@@ -18,7 +18,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.models.containers import ContainerCollection
@@ -61,7 +61,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
 )
-from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker import DockerSandboxService, docker_service
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
 from opensandbox_server.services.helpers import (
@@ -6801,6 +6801,189 @@ async def test_create_sandbox_does_not_retry_on_non_port_error(mock_docker):
     assert attempt_count == 1
     mock_release.assert_called_once_with(bindings)
 
+
+@pytest.fixture
+def egress_port_retry_sandbox():
+    client = MagicMock()
+    client.containers.list.return_value = []
+    client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+    }
+    client.api.create_host_config.side_effect = lambda **kwargs: kwargs
+
+    config = _app_config()
+    config.docker.network_mode = "bridge"
+    config.egress = EgressConfig(image="egress:latest", readiness_timeout_seconds=75.5)
+    request = CreateSandboxRequest.model_validate(
+        {
+            "image": {"uri": "python:3.11"},
+            "resourceLimits": {},
+            "entrypoint": ["python"],
+            "networkPolicy": {"defaultAction": "deny", "egress": []},
+        }
+    )
+
+    with (
+        patch.object(docker_service.docker, "from_env", return_value=client),
+        patch.object(docker_service, "generate_egress_token", return_value="egress-token"),
+        patch.object(DockerSandboxService, "_ensure_image_available"),
+        patch.object(DockerSandboxService, "_prepare_sandbox_runtime"),
+    ):
+        yield DockerSandboxService(config=config), request, client
+
+
+@pytest.fixture
+def egress_port_binding_sets():
+    return [
+        {
+            "44772": ("0.0.0.0", first_port),
+            "8080": ("0.0.0.0", first_port + 1),
+            "18080": ("0.0.0.0", first_port + 2),
+        }
+        for first_port in (41001, 42001, 43001)
+    ]
+
+
+def _egress_sidecar_start_error(cause: APIError) -> HTTPException:
+    error = HTTPException(
+        status_code=500,
+        detail={
+            "code": SandboxErrorCodes.CONTAINER_START_FAILED,
+            "message": "Egress sidecar container failed to start.",
+        },
+    )
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_retries_egress_sidecar_with_fresh_ports(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    first_bindings, second_bindings, _ = egress_port_binding_sets
+    sidecar = MagicMock(id="retry-sidecar-id")
+    error = _egress_sidecar_start_error(APIError("port is already allocated"))
+
+    attempts = MagicMock()
+    with (
+        patch.object(
+            docker_service, "allocate_port_bindings", side_effect=[first_bindings, second_bindings]
+        ) as allocate,
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", side_effect=[error, sidecar]) as start,
+        patch.object(service, "_create_and_start_container") as create_main,
+    ):
+        attempts.attach_mock(allocate, "allocate")
+        attempts.attach_mock(release, "release")
+        attempts.attach_mock(start, "start")
+        response = await service.create_sandbox(request)
+
+    assert response.status.state == "Running"
+    assert [event[0] for event in attempts.mock_calls] == [
+        "allocate", "start", "release", "allocate", "start", "release",
+    ]
+    allocation = call(
+        ["44772", "8080", "18080"],
+        min_port=service.app_config.docker.port_range_min,
+        max_port=service.app_config.docker.port_range_max,
+        publish_host=service.app_config.docker.publish_host,
+    )
+    assert allocate.call_args_list == [allocation, allocation]
+    assert release.call_args_list == [call(first_bindings), call(second_bindings)]
+
+    for start_call, bindings in zip(start.call_args_list, (first_bindings, second_bindings)):
+        assert start_call.kwargs["host_execd_port"] == bindings["44772"][1]
+        assert start_call.kwargs["host_http_port"] == bindings["8080"][1]
+        assert start_call.kwargs["egress_api_host_port"] == bindings["18080"][1]
+        assert start_call.kwargs["extra_port_bindings"] == {"18080": bindings["18080"]}
+
+    create_main.assert_called_once()
+    main_labels = create_main.call_args.args[3]
+    main_host_config = create_main.call_args.args[5]
+    assert main_labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] == str(second_bindings["44772"][1])
+    assert main_labels[SANDBOX_HTTP_PORT_LABEL] == str(second_bindings["8080"][1])
+    assert main_host_config["network_mode"] == f"container:{sidecar.id}"
+    client.volumes.create.assert_called_once()
+    client.api.remove_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_removes_failed_egress_sidecar_before_retry(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    first_bindings, second_bindings, _ = egress_port_binding_sets
+    failed_sidecar = MagicMock(id="failed-sidecar-id")
+    failed_sidecar.start.side_effect = APIError("bind: address already in use")
+    retry_sidecar = MagicMock(id="retry-sidecar-id")
+    main = MagicMock(id="main-id")
+    client.containers.get.side_effect = [failed_sidecar, retry_sidecar, main]
+    container_ids = iter([failed_sidecar.id, retry_sidecar.id, main.id])
+
+    def create_container(**kwargs):
+        container_id = next(container_ids)
+        if container_id == retry_sidecar.id:
+            failed_sidecar.remove.assert_called_once_with(force=True)
+        return {"Id": container_id}
+
+    client.api.create_container.side_effect = create_container
+    with (
+        patch.object(
+            docker_service, "allocate_port_bindings", side_effect=[first_bindings, second_bindings]
+        ),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_wait_for_egress_sidecar_ready") as wait_ready,
+    ):
+        response = await service.create_sandbox(request)
+
+    assert response.status.state == "Running"
+    failed_sidecar.start.assert_called_once_with()
+    failed_sidecar.remove.assert_called_once_with(force=True)
+    retry_sidecar.start.assert_called_once_with()
+    retry_sidecar.remove.assert_not_called()
+    main.start.assert_called_once_with()
+    wait_ready.assert_called_once_with(
+        response.id, second_bindings["18080"][1], "egress-token", timeout_seconds=75.5,
+    )
+    first_call, retry_call, main_call = client.api.create_container.call_args_list
+    assert first_call.kwargs["host_config"]["port_bindings"] == first_bindings
+    assert retry_call.kwargs["host_config"]["port_bindings"] == second_bindings
+    assert main_call.kwargs["host_config"]["network_mode"] == f"container:{retry_sidecar.id}"
+
+
+@pytest.mark.parametrize(
+    ("docker_message", "attempts"),
+    [("port is already allocated", 3), ("permission denied while starting container", 1)],
+    ids=["port-retries-exhausted", "non-port-error"],
+)
+@pytest.mark.asyncio
+async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
+    egress_port_retry_sandbox, egress_port_binding_sets, docker_message, attempts
+):
+    service, request, client = egress_port_retry_sandbox
+    bindings = egress_port_binding_sets[:attempts]
+    errors = [_egress_sidecar_start_error(APIError(docker_message)) for _ in bindings]
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", side_effect=bindings) as allocate,
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", side_effect=errors) as start,
+        patch.object(service, "_create_and_start_container") as create_main,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await service.create_sandbox(request)
+
+    assert exc.value.status_code == 500
+    assert exc.value is errors[-1]
+    assert allocate.call_count == start.call_count == attempts
+    assert release.call_args_list == [call(binding_set) for binding_set in bindings]
+    create_main.assert_not_called()
+    runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
+    client.volumes.create.assert_called_once_with(
+        name=runtime_volume, labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+    )
+    client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

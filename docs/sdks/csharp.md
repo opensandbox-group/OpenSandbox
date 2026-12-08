@@ -675,7 +675,7 @@ await sandbox.PatchEgressRulesAsync(new[]
 
 ### 5. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.CredentialVault` and the sandbox helper methods through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
 
 ```csharp
 var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions

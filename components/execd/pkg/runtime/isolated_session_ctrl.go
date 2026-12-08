@@ -187,6 +187,9 @@ func (r *IsolatedRunner) CollectIdle() {
 	if err := r.collectReleasedUppers(); err != nil {
 		log.Warn("idle GC: retry released upper directories: %v", err)
 	}
+	if r.upperMgr != nil {
+		r.upperMgr.RefreshUsageAsync()
+	}
 }
 
 // collectPendingStartupCleanup retries failed creates that could not be reaped

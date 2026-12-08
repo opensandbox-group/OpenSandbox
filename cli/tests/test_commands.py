@@ -384,6 +384,42 @@ class TestSandboxCreate:
         assert volumes[0].name == "workdir"
         assert volumes[0].mount_path == "/workspace"
 
+    @pytest.mark.parametrize(
+        ("flag", "content", "message"),
+        [
+            ("--network-policy-file", "{not json", "Invalid JSON in network policy file"),
+            ("--network-policy-file", "[]", "Network policy file"),
+            (
+                "--network-policy-file",
+                json.dumps({"defaultAction": "deny", "egress": [{"action": "maybe", "target": "x"}]}),
+                "Invalid network policy file",
+            ),
+            ("--volumes-file", "[oops", "Invalid JSON in volumes file"),
+            ("--volumes-file", json.dumps(["workdir"]), "Invalid volume at index 0 in volumes file"),
+            ("--volumes-file", json.dumps([{"name": "workdir"}]), "mountPath: Field required"),
+        ],
+    )
+    def test_create_reports_invalid_policy_and_volume_files(
+        self, runner: CliRunner, tmp_path: Path, flag: str, content: str, message: str
+    ) -> None:
+        path = tmp_path / "input.json"
+        path.write_text(content)
+
+        mock_ctx = _build_mock_client_context(sandbox=MagicMock())
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create") as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--image", "python:3.12", flag, str(path)],
+            )
+
+        assert result.exit_code == 1
+        assert message in result.output
+        assert str(path) in result.output
+        mock_create.assert_not_called()
+
     def test_create_builds_entrypoint_argv_from_repeated_flags(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
