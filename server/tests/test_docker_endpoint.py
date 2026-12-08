@@ -528,10 +528,10 @@ _PROXY_LOOKUPS = [
 ]
 
 
-def _container(*, paused, labels=None):
+def _container(*, paused, labels=None, running=True):
     container = MagicMock()
     container.attrs = {
-        "State": {"Running": True, "Paused": paused},
+        "State": {"Running": running, "Paused": paused},
         "Config": {"Labels": labels or {}},
         "NetworkSettings": {"IPAddress": "172.17.0.5"},
     }
@@ -577,6 +577,25 @@ def test_get_endpoint_for_the_proxy_rejects_a_paused_sandbox(mock_docker_service
 
         assert exc_info.value.status_code == 409
         assert exc_info.value.detail["code"] == "DOCKER::SANDBOX_NOT_RUNNING"
+
+
+@pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)
+def test_get_endpoint_for_the_proxy_rejects_an_exited_sandbox(mock_docker_service, network_mode, kwargs):
+    # An exited container has no IP and refuses connections: answer the
+    # state conflict instead of a 500 that calls the container running.
+    from fastapi import HTTPException
+
+    service, mock_client = mock_docker_service
+    _use_network_mode(service, network_mode)
+    exited = _container(paused=False, running=False, labels={SANDBOX_HTTP_PORT_LABEL: "50001"})
+    exited.attrs["NetworkSettings"] = {"IPAddress": "", "Networks": {}}
+    _serve_containers(mock_client, exited)
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("sbx-123", 44772, **kwargs)
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "DOCKER::SANDBOX_NOT_RUNNING"
 
 
 @pytest.mark.parametrize(("network_mode", "kwargs"), _PROXY_LOOKUPS)

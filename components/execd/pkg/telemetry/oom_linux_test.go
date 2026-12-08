@@ -207,10 +207,10 @@ func TestCgroupV2OOMWatchReportsKillAcrossBindingRetry(t *testing.T) {
 	state.tick(t.Context())
 	require.Empty(t, oomDetections(t, logFile))
 
-	binding.ApplyPreservingTelemetry(newBinding())
+	binding.ApplyPreservingRuntime(newBinding())
 	state.readCounters = func(path string) (map[string]int64, error) {
 		if path == localEvents {
-			binding.ApplyPreservingTelemetry(newBinding())
+			binding.ApplyPreservingRuntime(newBinding())
 		}
 		return readOOMCounters(path)
 	}

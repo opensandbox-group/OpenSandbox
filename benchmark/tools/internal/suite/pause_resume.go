@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
@@ -29,10 +30,14 @@ import (
 
 const defaultMaxRootfsLayers = 24
 
-// PauseResumeCaseResult records the outcome of one (mode, dirtyUpperMiB) matrix cell.
+// PauseResumeCaseResult records the outcome of one (mode, dirtyUpperMiB) matrix cell or heavy case.
 type PauseResumeCaseResult struct {
+	Name               string  `json:"name,omitempty"`
 	Mode               string  `json:"mode"`
 	DirtyUpperMiB      int     `json:"dirty_upper_mib"`
+	DirtyMemoryMiB     int     `json:"dirty_memory_mib,omitempty"`
+	Incompressible     bool    `json:"incompressible,omitempty"`
+	ImmediateResume    bool    `json:"immediate_resume,omitempty"`
 	SandboxID          string  `json:"sandbox_id,omitempty"`
 	BeforeNode         string  `json:"before_node,omitempty"`
 	AfterNode          string  `json:"after_node,omitempty"`
@@ -47,6 +52,34 @@ type PauseResumeCaseResult struct {
 	MemProcessVerified bool    `json:"mem_process_verified"`
 	Status             string  `json:"status"` // ok | error
 	Error              string  `json:"error,omitempty"`
+}
+
+// ConcurrentPauseSandboxResult records one sandbox inside a concurrent same-node pause burst.
+type ConcurrentPauseSandboxResult struct {
+	SandboxID     string  `json:"sandbox_id"`
+	Node          string  `json:"node,omitempty"`
+	PauseAPIAckMs float64 `json:"pause_api_ack_ms"`
+	PauseTotalMs  float64 `json:"pause_total_ms"`
+	Status        string  `json:"status"` // ok | error
+	Error         string  `json:"error,omitempty"`
+}
+
+// ConcurrentPauseSummary summarizes concurrent same-node pause contention.
+type ConcurrentPauseSummary struct {
+	Concurrency      int                            `json:"concurrency"`
+	TargetNode       string                         `json:"target_node,omitempty"`
+	SameNodeFallback bool                           `json:"same_node_fallback,omitempty"`
+	DirtyUpperMiB    int                            `json:"dirty_upper_mib"`
+	DirtyMemoryMiB  int                            `json:"dirty_memory_mib"`
+	Incompressible  bool                           `json:"incompressible"`
+	WallMs          float64                        `json:"wall_ms"`
+	PauseAckP50Ms   float64                        `json:"pause_ack_p50_ms"`
+	PauseAckP99Ms   float64                        `json:"pause_ack_p99_ms"`
+	PauseTotalP50Ms float64                        `json:"pause_total_p50_ms"`
+	PauseTotalP99Ms float64                        `json:"pause_total_p99_ms"`
+	Succeeded       int                            `json:"succeeded"`
+	Failed          int                            `json:"failed"`
+	Sandboxes       []ConcurrentPauseSandboxResult `json:"sandboxes"`
 }
 
 // ChainSquashRoundResult captures per-round latencies across multi-round pause/resume chains
@@ -91,7 +124,7 @@ func NewPauseResumeSuite(opts ...SuiteOption) Suite {
 func (s *pauseResumeSuite) Name() string { return "pause-resume" }
 
 func (s *pauseResumeSuite) Description() string {
-	return "Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash)"
+	return "Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, incompressible heavy/immediate-resume, concurrent pause, 24-layer squash)"
 }
 
 func (s *pauseResumeSuite) SupportedRuntimes() []string {
@@ -123,6 +156,12 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		if p.ChainSquashTemplateMemoryMiB > 0 {
 			spec.ChainSquashTemplateMemoryMiB = p.ChainSquashTemplateMemoryMiB
 		}
+		if len(p.HeavyCases) > 0 {
+			spec.HeavyCases = p.HeavyCases
+		}
+		if p.ConcurrentPause != nil && p.ConcurrentPause.Concurrency > 0 {
+			spec.ConcurrentPause = p.ConcurrentPause
+		}
 	}
 
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
@@ -145,17 +184,22 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	suiteStart := time.Now().UTC()
 
 	var (
-		samples           []OperationSample
-		pauseAPIAckMs     []float64
-		pauseTotalMs      []float64
-		resumeAPIAckMs    []float64
-		resumeFirstPingMs []float64
-		resumeFirstExecMs []float64
-		errCounts         = make(map[string]int)
-		totalOps          int
-		succeededOps      int
-		failedOps         int
-		matrixResults     = make([]PauseResumeCaseResult, 0, len(spec.Modes)*len(spec.DirtyUpperMiB))
+		samples                []OperationSample
+		pauseAPIAckMs          []float64
+		pauseTotalMs           []float64
+		resumeAPIAckMs         []float64
+		resumeFirstPingMs      []float64
+		resumeFirstExecMs      []float64
+		heavyPauseAPIAckMs     []float64
+		heavyPauseTotalMs      []float64
+		heavyResumeFirstPingMs []float64
+		concurrentPauseAckMs   []float64
+		errCounts              = make(map[string]int)
+		totalOps               int
+		succeededOps           int
+		failedOps              int
+		matrixResults          = make([]PauseResumeCaseResult, 0, len(spec.Modes)*len(spec.DirtyUpperMiB))
+		heavyResults           = make([]PauseResumeCaseResult, 0, len(spec.HeavyCases))
 	)
 
 	// Part 1: (mode x dirtyUpperMiB) matrix.
@@ -165,7 +209,7 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 				return nil, samples, ctx.Err()
 			}
 			caseRes, caseSamples, caseErr := s.runMatrixCase(
-				ctx, client, hooks, rc, templateID, baseImage, limits, pollInterval, mode, dirtyMiB,
+				ctx, client, hooks, rc, templateID, baseImage, limits, pollInterval, "", mode, dirtyMiB, 0, false,
 			)
 			matrixResults = append(matrixResults, caseRes)
 			samples = append(samples, caseSamples...)
@@ -185,7 +229,60 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 	}
 
-	// Part 2: Multi-round long-chain pause/resume to expose defaultMaxRootfsLayers=24 squash cliff.
+	// Part 2: Heavy (incompressible dirty upper + non-zero guest RAM + immediate-resume) cases.
+	for i, hc := range spec.HeavyCases {
+		if ctx.Err() != nil {
+			return nil, samples, ctx.Err()
+		}
+		mode := hc.Mode
+		if mode == "" {
+			mode = "warm"
+		}
+		name := hc.Name
+		if name == "" {
+			name = fmt.Sprintf("heavy-%d-%s-%dm-%dm", i+1, mode, hc.DirtyUpperMiB, hc.DirtyMemoryMiB)
+		}
+		caseRes, caseSamples, caseErr := s.runMatrixCase(
+			ctx, client, hooks, rc, templateID, baseImage, limits, pollInterval, name, mode, hc.DirtyUpperMiB, hc.DirtyMemoryMiB, hc.Incompressible,
+		)
+		heavyResults = append(heavyResults, caseRes)
+		samples = append(samples, caseSamples...)
+		totalOps++
+		if caseErr != nil {
+			failedOps++
+			errCode, _, _, _ := ClassifyError(caseErr)
+			errCounts[errCode]++
+		} else {
+			succeededOps++
+			heavyPauseAPIAckMs = append(heavyPauseAPIAckMs, caseRes.PauseAPIAckMs)
+			heavyPauseTotalMs = append(heavyPauseTotalMs, caseRes.PauseTotalMs)
+			heavyResumeFirstPingMs = append(heavyResumeFirstPingMs, caseRes.ResumeFirstPingMs)
+		}
+	}
+
+	// Part 3: Concurrent same-node pause burst to expose ublkd/disk/CPU pack contention.
+	var concurrentSummary *ConcurrentPauseSummary
+	if spec.ConcurrentPause != nil && spec.ConcurrentPause.Concurrency > 0 {
+		summary, concSamples, concErrs := s.runConcurrentPause(
+			ctx, client, rc, templateID, baseImage, limits, pollInterval, *spec.ConcurrentPause,
+		)
+		concurrentSummary = summary
+		samples = append(samples, concSamples...)
+		for _, r := range summary.Sandboxes {
+			totalOps++
+			if r.Status == "ok" {
+				succeededOps++
+				concurrentPauseAckMs = append(concurrentPauseAckMs, r.PauseAPIAckMs)
+			} else {
+				failedOps++
+			}
+		}
+		for k, v := range concErrs {
+			errCounts[k] += v
+		}
+	}
+
+	// Part 4: Multi-round long-chain pause/resume to expose defaultMaxRootfsLayers=24 squash cliff.
 	var chainSummary *ChainSquashSummary
 	if spec.ChainSquashRounds > 0 {
 		summary, chainSamples, chainErrs := s.runChainSquash(
@@ -228,8 +325,30 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		"dirty_upper_mib": spec.DirtyUpperMiB,
 		"matrix":          matrixResults,
 	}
+	if len(heavyResults) > 0 {
+		extra["heavy_cases"] = heavyResults
+	}
+	if concurrentSummary != nil {
+		extra["concurrent_pause"] = concurrentSummary
+	}
 	if chainSummary != nil {
 		extra["chain_squash"] = chainSummary
+	}
+
+	latencies := map[string]report.LatencyDist{
+		"t_api_ack":       report.ComputeLatencyDist(resumeAPIAckMs),
+		"t_first_ping":    report.ComputeLatencyDist(resumeFirstPingMs),
+		"t_first_exec":    report.ComputeLatencyDist(resumeFirstExecMs),
+		"t_pause_api_ack": report.ComputeLatencyDist(pauseAPIAckMs),
+		"t_pause_total":   report.ComputeLatencyDist(pauseTotalMs),
+	}
+	if len(heavyPauseAPIAckMs) > 0 {
+		latencies["t_heavy_pause_api_ack"] = report.ComputeLatencyDist(heavyPauseAPIAckMs)
+		latencies["t_heavy_pause_total"] = report.ComputeLatencyDist(heavyPauseTotalMs)
+		latencies["t_heavy_resume_first_ping"] = report.ComputeLatencyDist(heavyResumeFirstPingMs)
+	}
+	if len(concurrentPauseAckMs) > 0 {
+		latencies["t_concurrent_pause_api_ack"] = report.ComputeLatencyDist(concurrentPauseAckMs)
 	}
 
 	res := &report.SuiteResult{
@@ -241,14 +360,8 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		TotalOps:        totalOps,
 		SucceededOps:    succeededOps,
 		FailedOps:       failedOps,
-		Latencies: map[string]report.LatencyDist{
-			"t_api_ack":       report.ComputeLatencyDist(resumeAPIAckMs),
-			"t_first_ping":    report.ComputeLatencyDist(resumeFirstPingMs),
-			"t_first_exec":    report.ComputeLatencyDist(resumeFirstExecMs),
-			"t_pause_api_ack": report.ComputeLatencyDist(pauseAPIAckMs),
-			"t_pause_total":   report.ComputeLatencyDist(pauseTotalMs),
-		},
-		Extra: extra,
+		Latencies:       latencies,
+		Extra:           extra,
 	}
 	if len(errCounts) > 0 {
 		res.Errors = errCounts
@@ -275,13 +388,20 @@ func (s *pauseResumeSuite) runMatrixCase(
 	templateID, baseImage string,
 	limits opensandbox.ResourceLimits,
 	pollInterval time.Duration,
+	caseName string,
 	mode string,
 	dirtyMiB int,
+	dirtyMemMiB int,
+	incompressible bool,
 ) (PauseResumeCaseResult, []OperationSample, error) {
 	caseRes := PauseResumeCaseResult{
-		Mode:          mode,
-		DirtyUpperMiB: dirtyMiB,
-		Status:        "error",
+		Name:            caseName,
+		Mode:            mode,
+		DirtyUpperMiB:   dirtyMiB,
+		DirtyMemoryMiB:  dirtyMemMiB,
+		Incompressible:  incompressible,
+		ImmediateResume: mode == "immediate-resume",
+		Status:          "error",
 	}
 	var samples []OperationSample
 
@@ -311,16 +431,21 @@ func (s *pauseResumeSuite) runMatrixCase(
 	beforeNode, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
 	caseRes.BeforeNode = beforeNode
 
-	// Write disk marker, dirty upper payload, and start a live in-memory marker process.
-	marker := fmt.Sprintf("osb-pr-%s-%d-%d", mode, dirtyMiB, time.Now().UnixNano())
-	if err := preparePauseState(ctx, client, cRes.Execd, marker, dirtyMiB); err != nil {
+	// Write disk marker, dirty upper payload, and start a live in-memory marker process (optionally allocating dirtyMemMiB).
+	marker := fmt.Sprintf("osb-pr-%s-%d-%d-%d", mode, dirtyMiB, dirtyMemMiB, time.Now().UnixNano())
+	if err := preparePauseState(ctx, client, cRes.Execd, marker, dirtyMiB, dirtyMemMiB, incompressible); err != nil {
 		caseRes.Error = fmt.Sprintf("prepare state: %v", err)
 		samples = append(samples, newOperationSample("pause_resume_prepare_"+mode, cRes.SandboxID, 0, "", err))
 		return caseRes, samples, err
 	}
 
-	// Pause sandbox (Full checkpoint).
-	pRes, err := client.Pause(ctx, cRes.SandboxID, pollInterval, defaultPauseTimeout)
+	// Pause sandbox (Full checkpoint). In immediate-resume mode, do not wait for background OCI upload (Published).
+	var pRes *PauseResult
+	if mode == "immediate-resume" {
+		pRes, err = client.PauseImmediate(ctx, cRes.SandboxID)
+	} else {
+		pRes, err = client.Pause(ctx, cRes.SandboxID, pollInterval, defaultPauseTimeout)
+	}
 	if pRes != nil {
 		caseRes.PauseAPIAckMs = pRes.APIAckMs
 		caseRes.PauseTotalMs = pRes.TotalMs
@@ -355,7 +480,7 @@ func (s *pauseResumeSuite) runMatrixCase(
 			}
 			if restore != nil {
 				defer func() {
-					rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 					defer cancel()
 					_ = restore(rCtx)
 				}()
@@ -459,7 +584,7 @@ func (s *pauseResumeSuite) runChainSquash(
 	}
 
 	baseMarker := fmt.Sprintf("osb-chain-%d", time.Now().UnixNano())
-	if err := preparePauseState(ctx, client, cRes.Execd, baseMarker, 0); err != nil {
+	if err := preparePauseState(ctx, client, cRes.Execd, baseMarker, 0, 0, false); err != nil {
 		errCode, _, _, _ := ClassifyError(err)
 		errCounts[errCode]++
 		summary.Rounds = append(summary.Rounds, ChainSquashRoundResult{
@@ -571,14 +696,186 @@ func (s *pauseResumeSuite) runChainSquash(
 	return summary, samples, errCounts
 }
 
-func preparePauseState(ctx context.Context, client *BenchClient, execd *opensandbox.ExecdClient, marker string, dirtyMiB int) error {
+func (s *pauseResumeSuite) runConcurrentPause(
+	ctx context.Context,
+	client *BenchClient,
+	rc RunContext,
+	templateID, baseImage string,
+	limits opensandbox.ResourceLimits,
+	pollInterval time.Duration,
+	cfg profile.PauseResumeConcurrentSpec,
+) (*ConcurrentPauseSummary, []OperationSample, map[string]int) {
+	summary := &ConcurrentPauseSummary{
+		Concurrency:    cfg.Concurrency,
+		DirtyUpperMiB:  cfg.DirtyUpperMiB,
+		DirtyMemoryMiB: cfg.DirtyMemoryMiB,
+		Incompressible: cfg.Incompressible,
+		Sandboxes:      make([]ConcurrentPauseSandboxResult, 0, cfg.Concurrency),
+	}
+	var samples []OperationSample
+	errCounts := make(map[string]int)
+
+	type preparedSbx struct {
+		id   string
+		node string
+	}
+	byNode := make(map[string][]preparedSbx)
+	var allCreated []string
+	defer func() {
+		for _, id := range allCreated {
+			client.BestEffortDelete(id)
+		}
+	}()
+
+	var victims []preparedSbx
+	maxAttempts := cfg.Concurrency * 3
+	if maxAttempts < 4 {
+		maxAttempts = 4
+	}
+	for i := 0; i < maxAttempts; i++ {
+		cRes, err := client.CreateSandbox(ctx, CreateOptions{
+			TemplateID:            templateID,
+			Image:                 baseImage,
+			ResourceLimits:        limits,
+			ReadinessPollInterval: pollInterval,
+			SkipFirstExec:         true,
+			Metadata: map[string]string{
+				"bench-suite":  s.Name(),
+				"bench-run-id": rc.RunID,
+				"bench-phase":  "concurrent-pause",
+			},
+		})
+		if cRes != nil && cRes.SandboxID != "" {
+			allCreated = append(allCreated, cRes.SandboxID)
+		}
+		if err != nil {
+			errCode, _, _, _ := ClassifyError(err)
+			errCounts[errCode]++
+			samples = append(samples, newOperationSample("concurrent_pause_create", "", 0, "", err))
+			continue
+		}
+		var node string
+		var nodeErr error
+		for r := 0; r < 10; r++ {
+			node, nodeErr = client.GetSandboxNode(ctx, cRes.SandboxID)
+			if nodeErr == nil && node != "" {
+				break
+			}
+			if err := sleepWithContext(ctx, 100*time.Millisecond); err != nil {
+				nodeErr = err
+				break
+			}
+		}
+		if node == "" {
+			if nodeErr == nil {
+				nodeErr = fmt.Errorf("sandbox %s node placement unresolved", cRes.SandboxID)
+			}
+			errCode, _, _, _ := ClassifyError(nodeErr)
+			errCounts[errCode]++
+			samples = append(samples, newOperationSample("concurrent_pause_node_resolve", cRes.SandboxID, 0, "", nodeErr))
+			continue
+		}
+		marker := fmt.Sprintf("osb-conc-%d-%d", i, time.Now().UnixNano())
+		if err := preparePauseState(ctx, client, cRes.Execd, marker, cfg.DirtyUpperMiB, cfg.DirtyMemoryMiB, cfg.Incompressible); err != nil {
+			errCode, _, _, _ := ClassifyError(err)
+			errCounts[errCode]++
+			samples = append(samples, newOperationSample("concurrent_pause_prepare", cRes.SandboxID, 0, "", err))
+			continue
+		}
+		byNode[node] = append(byNode[node], preparedSbx{id: cRes.SandboxID, node: node})
+		if len(byNode[node]) >= cfg.Concurrency {
+			summary.TargetNode = node
+			victims = byNode[node][:cfg.Concurrency]
+			break
+		}
+	}
+
+	if len(victims) < cfg.Concurrency {
+		// Fall back to the fullest resolved node bucket if cluster topology or transient errors prevented exact same-node placement.
+		for node, list := range byNode {
+			if len(list) > len(victims) {
+				summary.TargetNode = node
+				victims = list
+			}
+		}
+		if len(victims) == 0 {
+			summary.Failed = cfg.Concurrency
+			summary.Sandboxes = append(summary.Sandboxes, ConcurrentPauseSandboxResult{
+				Status: "error",
+				Error:  fmt.Sprintf("failed to prepare any concurrent pause victims across %d attempts", maxAttempts),
+			})
+			return summary, samples, errCounts
+		}
+		summary.SameNodeFallback = true
+	}
+
+	results := make([]ConcurrentPauseSandboxResult, len(victims))
+	concSamples := make([]OperationSample, len(victims))
+	var wg sync.WaitGroup
+	tWall := time.Now()
+	for i, v := range victims {
+		wg.Add(1)
+		go func(idx int, target preparedSbx) {
+			defer wg.Done()
+			pRes, err := client.Pause(ctx, target.id, pollInterval, defaultPauseTimeout)
+			res := ConcurrentPauseSandboxResult{
+				SandboxID: target.id,
+				Node:      target.node,
+				Status:    "ok",
+			}
+			if pRes != nil {
+				res.PauseAPIAckMs = pRes.APIAckMs
+				res.PauseTotalMs = pRes.TotalMs
+			}
+			if err != nil {
+				res.Status = "error"
+				res.Error = err.Error()
+			}
+			results[idx] = res
+			concSamples[idx] = newOperationSample("concurrent_pause", target.id, res.PauseAPIAckMs, "", err)
+		}(i, v)
+	}
+	wg.Wait()
+	summary.WallMs = msSince(tWall)
+
+	var ackMs, totalMs []float64
+	for i, r := range results {
+		summary.Sandboxes = append(summary.Sandboxes, r)
+		samples = append(samples, concSamples[i])
+		if r.Status == "ok" {
+			summary.Succeeded++
+			ackMs = append(ackMs, r.PauseAPIAckMs)
+			totalMs = append(totalMs, r.PauseTotalMs)
+		} else {
+			summary.Failed++
+			errCounts["concurrent_pause_error"]++
+		}
+	}
+	if len(ackMs) > 0 {
+		dAck := report.ComputeLatencyDist(ackMs)
+		dTot := report.ComputeLatencyDist(totalMs)
+		summary.PauseAckP50Ms = dAck.P50Ms
+		summary.PauseAckP99Ms = dAck.P99Ms
+		summary.PauseTotalP50Ms = dTot.P50Ms
+		summary.PauseTotalP99Ms = dTot.P99Ms
+	}
+	return summary, samples, errCounts
+}
+
+func preparePauseState(ctx context.Context, client *BenchClient, execd *opensandbox.ExecdClient, marker string, dirtyMiB, dirtyMemMiB int, incompressible bool) error {
 	var cmd string
-	if dirtyMiB > 0 {
+	switch {
+	case dirtyMiB > 0 && incompressible:
+		cmd = fmt.Sprintf(
+			"printf '%%s' '%s' > /tmp/bench-disk-marker && dd if=/dev/urandom of=/tmp/bench-dirty.bin bs=1M count=%d status=none && sync",
+			marker, dirtyMiB,
+		)
+	case dirtyMiB > 0:
 		cmd = fmt.Sprintf(
 			"printf '%%s' '%s' > /tmp/bench-disk-marker && dd if=/dev/zero bs=1M count=%d 2>/dev/null | tr '\\0' 'X' > /tmp/bench-dirty.bin && sync",
 			marker, dirtyMiB,
 		)
-	} else {
+	default:
 		cmd = fmt.Sprintf("printf '%%s' '%s' > /tmp/bench-disk-marker && sync", marker)
 	}
 	if _, err := client.ExecCommand(ctx, execd, cmd); err != nil {
@@ -586,12 +883,23 @@ func preparePauseState(ctx context.Context, client *BenchClient, execd *opensand
 	}
 
 	// Start a live in-memory marker process whose PID and environment survive Full pause/resume.
-	bgCmd := fmt.Sprintf("sh -c 'echo $$ > /tmp/bench-mem.pid; export BENCH_MEM_MARKER=%s; exec sleep 3600'", marker)
+	// When dirtyMemMiB > 0, allocate fresh per-MiB random guest RAM before writing /tmp/bench-mem.pid so
+	// Firecracker's memory snapshot captures full-entropy dirty pages instead of sparse zero holes or
+	// periodic copies.
+	var bgCmd string
+	if dirtyMemMiB > 0 {
+		bgCmd = fmt.Sprintf(
+			"BENCH_MEM_MARKER=%s python3 -c 'import os, time; bufs = [os.urandom(1024*1024) for _ in range(%d)]; open(\"/tmp/bench-mem.pid\", \"w\").write(str(os.getpid())); time.sleep(3600)'",
+			marker, dirtyMemMiB,
+		)
+	} else {
+		bgCmd = fmt.Sprintf("sh -c 'echo $$ > /tmp/bench-mem.pid; export BENCH_MEM_MARKER=%s; exec sleep 3600'", marker)
+	}
 	if _, err := client.ExecBackground(ctx, execd, bgCmd); err != nil {
 		return fmt.Errorf("start memory marker process: %w", err)
 	}
-	// Wait briefly for the background shell to write /tmp/bench-mem.pid before Pause() snapshots the VM.
-	waitPidCmd := "i=0; while [ ! -s /tmp/bench-mem.pid ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; test -s /tmp/bench-mem.pid"
+	// Wait for the background process to finish allocating and write /tmp/bench-mem.pid before Pause() snapshots the VM.
+	waitPidCmd := "i=0; while [ ! -s /tmp/bench-mem.pid ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; test -s /tmp/bench-mem.pid"
 	if _, err := client.ExecCommand(ctx, execd, waitPidCmd); err != nil {
 		return fmt.Errorf("wait for memory marker pid file: %w", err)
 	}

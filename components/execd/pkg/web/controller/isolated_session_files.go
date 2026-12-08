@@ -242,22 +242,21 @@ func (c *IsolatedSessionController) serveIsolatedLineRange(file *os.File, rawOff
 	c.ctx.Status(http.StatusOK)
 
 	reader := bufio.NewReader(file)
-	var lineNum int64
+	if !skipDownloadLines(reader, offset-1) {
+		return
+	}
 	var written int64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			lineNum++
-			if lineNum >= offset {
-				if written > 0 {
-					_, _ = c.ctx.Writer.Write([]byte("\n"))
-				}
-				_, _ = c.ctx.Writer.Write(line)
-				written++
-				if limit >= 0 && written >= limit {
-					break
-				}
+			if written > 0 {
+				_, _ = c.ctx.Writer.Write([]byte("\n"))
+			}
+			_, _ = c.ctx.Writer.Write(line)
+			written++
+			if limit >= 0 && written >= limit {
+				break
 			}
 		}
 		if err != nil {
@@ -415,17 +414,17 @@ func (c *IsolatedSessionController) ReplaceContent() {
 		return
 	}
 
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	var results map[string]model.ReplaceFileContentResult
 	if verbose {
 		results = make(map[string]model.ReplaceFileContentResult)
 	}
 
 	for file, item := range request {
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
-			return
-		}
-
 		data, err := mv.ReadFile(file)
 		if err != nil {
 			if os.IsNotExist(err) {

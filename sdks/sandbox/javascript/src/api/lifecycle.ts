@@ -285,8 +285,8 @@ export interface paths {
                      */
                     state?: string[];
                     /**
-                     * @description Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-                     *     Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+                     * @description Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+                     *     Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
                      */
                     metadata?: string;
                     /** @description Page number for pagination */
@@ -1013,7 +1013,7 @@ export interface paths {
                 200: {
                     headers: {
                         "X-Request-ID": components["headers"]["XRequestId"];
-                        OpenSandboxOrigin: components["headers"]["SandboxOrigin"];
+                        "OPEN-SANDBOX-ORIGIN": components["headers"]["SandboxOrigin"];
                         [name: string]: unknown;
                     };
                     content: {
@@ -1797,10 +1797,10 @@ export interface components {
              * @description Opts the sandbox into secured access for endpoint access.
              *     This is currently supported only for Kubernetes sandboxes exposed
              *     through ingress gateway mode. When enabled, the server provisions
-             *     access credentials and returns the required request headers with
+             *     the required request headers and returns them with
              *     endpoint responses. Clients must include those endpoint headers when
              *     calling the sandbox. When omitted or false, endpoints remain
-             *     accessible without the additional access token for backward
+             *     accessible without the additional header for backward
              *     compatibility.
              * @default false
              */
@@ -2312,8 +2312,8 @@ export interface components {
              */
             createIfNotExists: boolean;
             /**
-             * @description When true, the volume is automatically removed when the sandbox
-             *     is deleted. Only applies to volumes that were auto-created by the
+             * @description When true, the volume is removed when the sandbox
+             *     is deleted. Only applies to volumes that were created by the
              *     server on this request; pre-existing volumes are never removed.
              *     For Kubernetes, the resulting PVC delete triggers the bound PV's
              *     StorageClass reclaim policy (`Retain`/`Delete`).

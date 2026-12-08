@@ -7,6 +7,10 @@ description: Pause sandbox state to an OCI image and resume from snapshot on Kub
 
 This guide explains how to use the pause and resume features for Kubernetes-backed sandboxes in OpenSandbox. Pause commits the sandbox's root filesystem as an OCI image and releases cluster resources. Resume restores the sandbox from that image.
 
+::: tip Fast Sandbox Snapshots
+If you are running on the Fast Sandbox backend and want near-zero-downtime, CPU-portable disk snapshots (with an explicit filesystem-only consistency SLA), see the [Rootfs-Only Snapshots guide](/guides/rootfs-only-snapshots) and [Fast Sandbox Pause, Resume, and Snapshots architecture](/architecture/fast-sandbox/checkpoints).
+:::
+
 ## Table of Contents
 
 - [Overview](#overview)
@@ -82,6 +86,8 @@ For `rootfs-v1` snapshots, `Succeed` is published only after the commit Job repo
 | Credential Vault entries | No - stored only in egress sidecar memory; re-inject from a trusted control plane after resume |
 
 Pause/resume is currently single-replica only. The internal pause snapshot records one source Pod's container images and does not store per-replica state, so the Kubernetes controller rejects pause requests unless `BatchSandbox.spec.replicas=1`.
+
+The lifecycle API returns HTTP 409 for pause and resume of BatchSandbox and agent-sandbox instances created in [scan quarantine mode](/guides/scan-detection#quarantine-behavior-and-prerequisites). This applies even before a scan triggers isolation.
 
 See [Credential Vault](/guides/credential-vault#persistence-across-pause-and-resume) for the required post-resume credential re-injection procedure.
 
@@ -516,7 +522,7 @@ The controller validates secret existence **before** creating the commit Job (fa
 **Check the commit Job and its Pod:**
 
 ```bash
-kubectl get job -n <namespace> -l sandbox.opensandbox.io/snapshot=<snapshotName>
+kubectl get job -n <namespace> -l sandbox.opensandbox.io/sandbox-snapshot-name=<snapshotName>
 kubectl describe pod <commit-pod-name> -n <namespace>
 ```
 

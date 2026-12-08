@@ -550,6 +550,44 @@ func TestFilesystemControllerReplaceContentSupportsHomePath(t *testing.T) {
 	require.Equal(t, "hello home", string(data))
 }
 
+func TestFilesystemControllerReplaceContentRejectsEmptyOldBeforeWriting(t *testing.T) {
+	tmpDir := t.TempDir()
+	request := make(map[string]model.ReplaceFileContentItem)
+	// Map order is random, so give the invalid entry plenty of valid siblings
+	// that would be rewritten if validation ran per entry.
+	for i := range 10 {
+		target := filepath.Join(tmpDir, fmt.Sprintf("valid-%d.txt", i))
+		require.NoError(t, os.WriteFile(target, []byte("foo"), 0o644))
+		request[target] = model.ReplaceFileContentItem{Old: "foo", New: "bar"}
+	}
+	emptyOld := filepath.Join(tmpDir, "empty-old.txt")
+	require.NoError(t, os.WriteFile(emptyOld, []byte("foo"), 0o644))
+	request[emptyOld] = model.ReplaceFileContentItem{Old: "", New: "x"}
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/replace", body)
+	ctrl.ReplaceContent()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	for path := range request {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "foo", string(data), "%s was rewritten by a rejected request", path)
+	}
+}
+
+func TestValidateReplaceItems(t *testing.T) {
+	require.NoError(t, validateReplaceItems(map[string]model.ReplaceFileContentItem{
+		"/a": {Old: "x"},
+		"/b": {Old: "y", New: "z"},
+	}))
+	require.EqualError(t, validateReplaceItems(map[string]model.ReplaceFileContentItem{
+		"/a": {Old: "x"},
+		"/b": {New: "z"},
+	}), "old content must not be empty")
+}
+
 func TestFilesystemControllerSearchFilesHandlesAbsentDir(t *testing.T) {
 	rawURL := "/files/search?path=/not/exists"
 	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)

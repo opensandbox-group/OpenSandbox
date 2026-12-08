@@ -288,7 +288,7 @@ rootfs-only-restore suites do this themselves for their cache-evicted modes.`,
 	var rewarmTimeout, pollInterval time.Duration
 	evictCmd.Flags().StringVar(&profilePath, "profile", "", defaultProfileUsage)
 	evictCmd.Flags().StringVar(&node, "node", "", "Restrict eviction to this Kubernetes node (defaults to every runtime node)")
-	evictCmd.Flags().IntVar(&poolLow, "pool-low", 0, "Minimum idle /v1/pool devices to wait for per node (defaults to stack.fastSandbox.runtime.oci.poolLow)")
+	evictCmd.Flags().IntVar(&poolLow, "pool-low", 0, "Minimum idle /v1/pool devices to wait for per node (defaults to stack.fastSandbox.runtime.overlaybd.poolLow)")
 	evictCmd.Flags().BoolVar(&noRewarm, "no-rewarm", false, "Return right after eviction instead of waiting for the ublk pool to re-warm")
 	evictCmd.Flags().DurationVar(&rewarmTimeout, "rewarm-timeout", 2*time.Minute, "How long to wait for restarted runtime pods and the ublk pool to re-warm")
 	evictCmd.Flags().DurationVar(&pollInterval, "poll-interval", time.Second, "Poll cadence while waiting for restarted runtime pods and the ublk pool")

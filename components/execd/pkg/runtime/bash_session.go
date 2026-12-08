@@ -273,6 +273,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	shell, args := shellCommand(scriptPath)
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// killProcessGroupOnDone owns cancellation. Disable the competing exec.Cmd
+	// watcher, which kills only the leader and, in init mode where Cmd.Wait is
+	// never called, never exits.
+	cmd.Cancel = nil
 	// Do not pass envSnapshot via cmd.Env to avoid "argument list too long" when session env is large.
 	// Child inherits parent env (nil => default in Go). The script file already has "export K=V" for
 	// all session vars at the top, so the session environment is applied when the script runs.

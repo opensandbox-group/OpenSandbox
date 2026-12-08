@@ -57,6 +57,11 @@ class EgressWorkloadSettings:
     dns_upstreams: Optional[List[str]] = None
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
+    scan_env: Optional[Dict[str, str]] = None
+
+    @property
+    def scan_quarantine(self) -> bool:
+        return bool(self.scan_env and self.scan_env.get("OPENSANDBOX_EGRESS_SCAN_DETECTION") == "quarantine")
 
 
 class WorkloadProvider(ABC):

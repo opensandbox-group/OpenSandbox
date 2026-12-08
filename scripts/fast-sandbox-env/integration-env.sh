@@ -52,8 +52,8 @@
 # All Kubernetes resources come from the charts via `helm template` + plain
 # `kubectl apply` (no helm release state); the only env-owned manifests are
 # the kind cluster config and the SandboxPool. The verify stages drive the
-# server through the published opensandbox CLI ("osb", installed fresh from
-# PyPI; OSB_BIN overrides); raw curl remains only for the calls the CLI
+# server through the published opensandbox CLI ("osb", built from the
+# checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
 # cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
@@ -98,7 +98,7 @@
 #                    registers the credential-bound verify stage on both
 #                    lanes; overlaybd runs the real exchange verification
 #   XFS_STATEROOT / XFS_SIZE  reflink StateRoot on/off and virtual size
-#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (latest from PyPI / preinstalled binary)
+#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (current checkout / preinstalled binary)
 #   SKIP_TOOL_INSTALL / SKIP_LEFTOVER_CLEAN / INOTIFY_VALUE
 #   IDLE_PAUSE=1     OSEP-0024 idle-pause/wake profile: Redis, server
 #                    [automation.idle_pause], gateway activity+wake flags,
@@ -107,9 +107,9 @@
 #   IDLE_PAUSE_PARK_BUDGET  gateway wake park budget (default 5s; set e.g. 100ms to
 #                    force every wake through the marked-503 + client-retry path)
 #   REDIS_IMAGE      Redis image for the idle-pause profile (default redis:7-alpine)
-#   OCI_STACK        OverlayBD OCI profile, default 1: in-cluster TLS
+#   OCI_STACK        OverlayBD profile, default 1: in-cluster TLS
 #                    registry (CA baked into the fsb images), the chart's
-#                    runtime.oci node stack, and a full overlaybd verify
+#                    runtime.overlaybd node stack, and a full overlaybd verify
 #                    pass beside native. Nodes need ublk support. 0 = native-only.
 #   ROOTFS_ONLY      0 = skip the FSEP-0001 rootfs-only snapshot verify on
 #                    both template lanes (native and overlaybd). On by
@@ -237,9 +237,9 @@ IMG_OCI_TOOLS="${IMAGE_OCI_TOOLS:-opensandbox/oci-tools:dev}"
 IMG_RUNTIME="${IMAGE_RUNTIME:-opensandbox/fsb-firecracker-runtime:dev}"
 IMG_EGRESS="${EGRESS_IMAGE:-docker.io/opensandbox/egress:latest}"
 
-# OverlayBD OCI stack, default on: one cluster serves both template paths.
+# OverlayBD stack, default on: one cluster serves both template paths.
 # Requires node ublk support (CONFIG_BLK_DEV_UBLK). Enables the in-cluster
-# TLS registry (CA baked into the fsb images), the chart's runtime.oci node
+# TLS registry (CA baked into the fsb images), the chart's runtime.overlaybd node
 # stack, the registry credentials/server setting, and the overlaybd verify
 # pass. OCI_STACK=0 is the native-only escape hatch.
 OCI_STACK="${OCI_STACK:-1}"
@@ -323,7 +323,7 @@ KUBECTL_VERSION="${KUBECTL_VERSION:-v1.31.0}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 
 # opensandbox CLI for the verify stages; installed by ensure_osb.
-OSB_PACKAGE="${OSB_PACKAGE:-opensandbox-cli}"
+OSB_PACKAGE="${OSB_PACKAGE:-$OSB_ROOT/cli}"
 OSB_BIN="${OSB_BIN:-}"
 OSB_VENV="$WORK/tools/osb-venv"
 
@@ -901,7 +901,7 @@ ensure_osb() {
 		fi
 		command -v uv >/dev/null 2>&1 \
 			|| die "uv is required to install the opensandbox CLI (or set OSB_BIN)"
-		log "installing the latest $OSB_PACKAGE into $OSB_VENV (uv)"
+		log "installing $OSB_PACKAGE into $OSB_VENV (uv)"
 		: > "$LOGS_DIR/osb-install.log"
 		rm -rf "$OSB_VENV"
 		# Fresh venv at its final path: venv console-script shebangs embed the
@@ -1765,10 +1765,16 @@ control_plane_up() {
 		--set runtime.image.tag="$(image_tag "$IMG_RUNTIME")" \
 		--set artifactStore.store="s3://$RUSTFS_BUCKET/publish" \
 		--set artifactStore.endpoint="$RUSTFS_ENDPOINT" \
-		--set runtime.oci.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
-		--set runtime.oci.poolLow=4 \
-		--set runtime.oci.poolHigh=8 \
-		--set runtime.oci.poolSizeGB=2
+		--set runtime.overlaybd.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
+		--set runtime.overlaybd.poolLow=4 \
+		--set runtime.overlaybd.poolHigh=8 \
+		--set runtime.overlaybd.poolSizeGB=2 \
+		--set runtime.resources.agent.requests.cpu=250m \
+		--set runtime.resources.agent.requests.memory=256Mi \
+		--set runtime.resources.janitor.requests.cpu=50m \
+		--set runtime.resources.janitor.requests.memory=64Mi \
+		--set runtime.resources.ublkd.requests.cpu=100m \
+		--set runtime.resources.ublkd.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
@@ -3120,10 +3126,10 @@ node_agent_up() {
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 			-H "Content-Type: application/json" -d "$body" "$SERVER_URL$path"
 	else
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
 	fi
 }
 
@@ -3131,7 +3137,7 @@ server_api() { # method path [json-body]
 # -o json parseable.
 osb_api() {
 	"$OSB_BIN" --no-color --domain "127.0.0.1:$SERVER_HOST_PORT" --protocol http \
-		--api-key "$SERVER_API_KEY" --request-timeout 60 "$@"
+		--api-key "$SERVER_API_KEY" --request-timeout 120 "$@"
 }
 
 # The server assigns the sandbox id (CreateSandboxRequest carries none);
@@ -4382,13 +4388,22 @@ snapshot_terminal() { # <snapshot-id>
 	[[ "$state" == "Ready" || "$state" == "Failed" ]]
 }
 
+# Converged past background remote publication (FastPath re-entry fence clears).
+snapshot_published() { # <snapshot-id>
+	local out state reason
+	out="$(server_api GET "/snapshots/$1" 2>/dev/null)" || return 1
+	state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	reason="$(printf '%s' "$out" | jq -r '.status.reason // empty')"
+	[[ "$state" == "Failed" || ( "$state" == "Ready" && "$reason" != "snapshot_runtime_publishing" ) ]]
+}
+
 snapshot_verify() {
 	# Full round trip on the live stack: snapshot a Running sandbox, watch it
 	# to Ready, restore a NEW sandbox from the snapshotId and boot it. Also
 	# covers re-entry fencing, source-sandbox survival, and a repeat snapshot.
 	# Optional template override (the overlaybd second pass); default native.
 	local template_id="${1:-$TEMPLATE_ID}"
-	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code
+	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	local t0 t1 t2 t3 t4
 	t0="$(now_ms)"
 	log "verify (snapshot): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
@@ -4411,13 +4426,14 @@ snapshot_verify() {
 		|| fail "snapshot create failed for $source_id"
 	SNAPSHOT_ID="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$SNAPSHOT_ID" && "$SNAPSHOT_ID" != "null" ]] || fail "snapshot create carried no id"
-	[[ "$(printf '%s' "$out" | jq -r '.status')" == "Creating" ]] \
-		|| fail "snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	create_state="$(printf '%s' "$out" | jq -r '.status')"
+	[[ "$create_state" == "Creating" || "$create_state" == "Ready" ]] \
+		|| fail "snapshot create returned unexpected state '$create_state': $(printf '%s' "$out" | head -c 300)"
 
-	# 2. Re-entry during the dump window: FastPath fences with 409 once the
-	# CR is cache-visible; with cache lag it is accepted (202) and the
-	# pause window resolves it to a terminal phase later.
-	reentry_out="$(curl -sS -m 60 -w '\n%{http_code}' -X POST \
+	# 2. Re-entry during capture/publishing: FastPath fences with 409 while the
+	# first snapshot is non-terminal; if already Succeeded (or cache lag), 202
+	# is accepted and tracked to completion below.
+	reentry_out="$(curl -sS -m 120 -w '\n%{http_code}' -X POST \
 		-H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" -H "Content-Type: application/json" \
 		-d '{"name":"env-verify-reentry"}' "$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null || true)"
 	reentry_code="$(printf '%s' "$reentry_out" | tail -n1)"
@@ -4430,17 +4446,19 @@ snapshot_verify() {
 			SNAPSHOT_EXTRA="$(printf '%s' "$reentry_out" | jq -r '.id' 2>/dev/null || true)"
 			[[ -n "$SNAPSHOT_EXTRA" && "$SNAPSHOT_EXTRA" != "null" ]] \
 				|| fail "re-entry snapshot POST returned 202 without an id: $(printf '%s' "$reentry_out" | head -c 300)"
-			log "verify (snapshot): re-entry accepted during fence cache lag ($SNAPSHOT_EXTRA); terminal outcome asserted below"
+			log "verify (snapshot): re-entry accepted ($SNAPSHOT_EXTRA); terminal outcome asserted below"
 			;;
 		*)
 			fail "re-entry snapshot POST returned unexpected HTTP ${reentry_code:-none}: $(printf '%s' "$reentry_out" | head -c 300)"
 			;;
 	esac
 
-	wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	if [[ "$create_state" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	fi
 	t2="$(now_ms)"
-	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms"
-	pass "snapshot: create -> Creating -> watcher -> Ready"
+	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms (initial=$create_state)"
+	pass "snapshot: create ($create_state) -> Ready"
 
 	# The artifact class rides the response (raw curl: the released osb CLI
 	# re-serializes through its own models and would drop the field). Full
@@ -4455,10 +4473,10 @@ snapshot_verify() {
 	wait_for "source sandbox execd /ping 200 after the snapshot" 100 execd_ping_ok
 	pass "snapshot: source sandbox survived (Running + /ping 200)"
 
-	# 3b. An accepted re-entry snapshot must reach a terminal phase; a stuck
-	# one would block all future snapshots via the re-entry fence.
+	# Wait for remote publication to clear the re-entry fence before the second snapshot.
+	wait_for "snapshot $SNAPSHOT_ID remote publication terminal" 300 snapshot_published "$SNAPSHOT_ID"
 	if [[ -n "$SNAPSHOT_EXTRA" ]]; then
-		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 150 snapshot_terminal "$SNAPSHOT_EXTRA"
+		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 300 snapshot_published "$SNAPSHOT_EXTRA"
 		log "verify (snapshot): re-entry snapshot $SNAPSHOT_EXTRA terminal: $(osb_api snapshot get "$SNAPSHOT_EXTRA" -o json 2>/dev/null | jq -r '.status.state')"
 		pass "snapshot: accepted re-entry snapshot resolved to a terminal phase"
 	fi
@@ -4471,7 +4489,9 @@ snapshot_verify() {
 	[[ -n "$snapshot_id2" && "$snapshot_id2" != "null" && "$snapshot_id2" != "$SNAPSHOT_ID" ]] \
 		|| fail "second snapshot did not produce a distinct id: $snapshot_id2"
 	SNAPSHOT_ID2="$snapshot_id2"
-	wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	if [[ "$(printf '%s' "$out" | jq -r '.status')" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	fi
 	t4="$(now_ms)"
 	log "verify (snapshot): $snapshot_id2 second snapshot create->Ready $(( (t4 - t3) / 1000000 ))ms"
 	pass "snapshot: repeated snapshot of the same sandbox -> Ready (distinct id)"
@@ -4630,7 +4650,7 @@ rootfs_only_verify() {
 	log "verify (rootfs-only): source $source_id create->Running $(( (t1 - t0) / 1000000 ))ms"
 
 	log "verify (rootfs-only): POST /sandboxes/$source_id/snapshots {mode: rootfsOnly}"
-	out="$(curl -sS -m 60 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+	out="$(curl -sS -m 120 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 		-H "Content-Type: application/json" \
 		-d '{"name":"env-verify-rootfs-only","mode":"rootfsOnly"}' \
 		"$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null)" \
@@ -4638,15 +4658,17 @@ rootfs_only_verify() {
 	snapshot_id="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$snapshot_id" && "$snapshot_id" != "null" ]] \
 		|| fail "rootfs-only snapshot create carried no id: $(printf '%s' "$out" | head -c 300)"
-	[[ "$(printf '%s' "$out" | jq -r '.status.state // empty')" == "Creating" ]] \
-		|| fail "rootfs-only snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	local rootfs_state
+	rootfs_state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	[[ "$rootfs_state" == "Creating" || "$rootfs_state" == "Ready" ]] \
+		|| fail "rootfs-only snapshot create returned unexpected state '$rootfs_state': $(printf '%s' "$out" | head -c 300)"
 	[[ "$(printf '%s' "$out" | jq -r '.mode // empty')" == "rootfsOnly" ]] \
 		|| fail "rootfs-only snapshot create did not echo mode=rootfsOnly: $(printf '%s' "$out" | head -c 300)"
-	pass "rootfs-only snapshot: accepted (Creating + mode=rootfsOnly echo)"
+	pass "rootfs-only snapshot: accepted ($rootfs_state + mode=rootfsOnly echo)"
 
-	# Rootfs-only capture has no memory dump: Ready should be quick. The
-	# poll fails fast on Failed and prints every state change.
-	rootfs_only_wait_ready "$snapshot_id" 180
+	if [[ "$rootfs_state" != "Ready" ]]; then
+		rootfs_only_wait_ready "$snapshot_id" 180
+	fi
 	t2="$(now_ms)"
 	log "verify (rootfs-only): $snapshot_id create->Ready $(( (t2 - t1) / 1000000 ))ms"
 
@@ -4681,7 +4703,7 @@ rootfs_only_verify() {
 		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
 	else
 		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
-			--resource cpu=1 --resource memory=512Mi --resource pids=128 \
+			--inherit-snapshot-resources \
 			--skip-health-check -o json 2>/dev/null)" \
 			|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
 	fi
@@ -4712,6 +4734,14 @@ rootfs_only_verify() {
 		[[ "$guest_kib" =~ ^[0-9]+$ ]] && (( guest_kib > 640 * 1024 && guest_kib <= 768 * 1024 )) \
 			|| fail "unexpected guest MemTotal: '$guest_kib' KiB for a 768Mi restore"
 		pass "memory-only restore retained source marker and 2 CPU quota; guest MemTotal=${guest_kib} KiB"
+	elif [[ "$POOL_MODE" == resource-aware ]]; then
+		local dimension source_limit restored_limit
+		for dimension in cpu memory; do
+			source_limit="$(kubectl_get "sandbox/$source_id" "{.spec.resources.limits.$dimension}")"
+			restored_limit="$(kubectl_get "sandbox/$restore_id" "{.spec.resources.limits.$dimension}")"
+			[[ -n "$source_limit" && "$restored_limit" == "$source_limit" ]] \
+				|| fail "restored $dimension limit '$restored_limit' differs from source '$source_limit'"
+		done
 	fi
 	pass "rootfs-only restore: sandbox cold-booted from the artifact (Running + /ping)"
 	dump_latency_evidence "$restore_id" "$rootfs_log_label cold boot" || true
@@ -5714,7 +5744,7 @@ case "$ACTION" in
 		fi
 		trap 'on_error up' ERR
 		run_stage "preflight + tooling" preflight
-		run_stage "opensandbox CLI (osb, latest from PyPI)" ensure_osb
+		run_stage "opensandbox CLI (osb, ${OSB_BIN:-$OSB_PACKAGE})" ensure_osb
 		run_stage "sysctl (fs.inotify)" sysctl_set
 		run_stage "fast-sandbox checkout @ pinned commit" ensure_fsb
 		run_stage "OCI registry CA + serving certificate" registry_ca_up

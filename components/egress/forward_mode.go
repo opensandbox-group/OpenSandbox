@@ -304,7 +304,6 @@ func runForwardSidecar(ctx context.Context, fm *forwardMode, scan *scanRuntime) 
 		ContainmentIngressPorts: scan.controlReplyPorts(),
 		UpstreamProxy:           ep,
 		Telemetry:               telemetryEP,
-		ForwardRedirectPort:     constants.DefaultForwarderPort,
 	})
 	if err := nftMgr.ApplyStatic(ctx, policy.DefaultDenyPolicy()); err != nil {
 		log.Fatalf("forward mode: nftables apply failed: %v", err)

@@ -103,6 +103,9 @@ spec:
             - "--provider-type={{ .Values.gateway.providerType }}"
             - "--mode={{ .Values.gateway.gatewayRouteMode }}"
             - "--log-level={{ .Values.gateway.logLevel }}"
+            {{- if .Values.gateway.h2cEnabled }}
+            - "--h2c-enabled=true"
+            {{- end }}
             {{/* 默认发布镜像尚不支持新参数；仅传入偏离默认值的配置，显式 0 仍保留。 */}}
             {{- if ne (toString $maxIdleConns) "100" }}
             - "--http-max-idle-conns={{ $maxIdleConns }}"
@@ -131,6 +134,31 @@ spec:
             - "--fastpath-tls-ca-file=/etc/opensandbox/fastpath-ca/ca.crt"
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- /* `helm upgrade --reuse-values` can omit this subtree; fall back per key so explicit 0 is kept. */}}
+            {{- $renewIntent := .Values.gateway.renewIntent | default dict }}
+            {{- if $renewIntent.enabled }}
+            {{- $queueMaxLen := dig "queueMaxLen" 0 $renewIntent }}
+            {{- $minInterval := dig "minIntervalSeconds" 60 $renewIntent }}
+            {{- if kindIs "invalid" $queueMaxLen }}
+            {{- $queueMaxLen = 0 }}
+            {{- end }}
+            {{- if kindIs "invalid" $minInterval }}
+            {{- $minInterval = 60 }}
+            {{- end }}
+            {{- /* Only normalize integral floats; leave invalid input for the flag parser to reject. */}}
+            {{- if and (kindIs "float64" $queueMaxLen) (eq $queueMaxLen (floor $queueMaxLen)) }}
+            {{- $queueMaxLen = int $queueMaxLen }}
+            {{- end }}
+            {{- if and (kindIs "float64" $minInterval) (eq $minInterval (floor $minInterval)) }}
+            {{- $minInterval = int $minInterval }}
+            {{- end }}
+            # OSEP-0009 renew-on-access (same Redis list as the server's [renew_intent.redis]).
+            - "--renew-intent-enabled=true"
+            - "--renew-intent-redis-dsn={{ dig "redisDsn" "redis://127.0.0.1:6379/0" $renewIntent }}"
+            - "--renew-intent-queue-key={{ dig "queueKey" "opensandbox:renew:intent" $renewIntent }}"
+            - "--renew-intent-queue-max-len={{ $queueMaxLen }}"
+            - "--renew-intent-min-interval={{ $minInterval }}"
             {{- end }}
             {{- if .Values.gateway.activity.enabled }}
             # OSEP-0024 activity tracking (same Redis as the server's [automation.idle_pause]).
