@@ -36,12 +36,19 @@ class FileMetadata:
         owner (str | Unset): File owner name or decimal UID string on ordinary Unix filesystem routes Example: admin.
         group (str | Unset): File group name or decimal GID string on ordinary Unix filesystem routes Example: admin.
         mode (int | Unset): File permissions in octal Example: 755.
+        replace_symlink (bool | Unset): When the last component of `path` is a symbolic link, replace the link itself
+            with the uploaded file instead of writing to where it leads (a dangling link too). The file is staged and
+            renamed over `path` with `owner`, `group` and `mode` already applied, and is never written in place, so a link
+            put at `path` meanwhile is replaced, not followed; the directory must be writable. Nothing is taken from the
+            link's target: without `mode` the file gets the mode of a new file. Links in parent directories are followed as
+            before. Ordinary upload routes only; isolated-session uploads ignore it. Default: False. Example: True.
     """
 
     path: str | Unset = UNSET
     owner: str | Unset = UNSET
     group: str | Unset = UNSET
     mode: int | Unset = UNSET
+    replace_symlink: bool | Unset = False
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -52,6 +59,8 @@ class FileMetadata:
         group = self.group
 
         mode = self.mode
+
+        replace_symlink = self.replace_symlink
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -64,6 +73,8 @@ class FileMetadata:
             field_dict["group"] = group
         if mode is not UNSET:
             field_dict["mode"] = mode
+        if replace_symlink is not UNSET:
+            field_dict["replace_symlink"] = replace_symlink
 
         return field_dict
 
@@ -78,11 +89,14 @@ class FileMetadata:
 
         mode = d.pop("mode", UNSET)
 
+        replace_symlink = d.pop("replace_symlink", UNSET)
+
         file_metadata = cls(
             path=path,
             owner=owner,
             group=group,
             mode=mode,
+            replace_symlink=replace_symlink,
         )
 
         file_metadata.additional_properties = d
