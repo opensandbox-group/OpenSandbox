@@ -48,23 +48,26 @@ def command_group(ctx: click.Context) -> None:
 def _stream_handlers() -> tuple[ExecutionHandlersSync, Callable[[], None]]:
     """Create stdout/stderr streaming handlers and a trailing-newline flusher."""
     last_text = ""
+    last_stream = sys.stdout
 
     def on_stdout(msg: OutputMessage) -> None:
-        nonlocal last_text
+        nonlocal last_text, last_stream
         last_text = msg.text
+        last_stream = sys.stdout
         sys.stdout.write(msg.text)
         sys.stdout.flush()
 
     def on_stderr(msg: OutputMessage) -> None:
-        nonlocal last_text
+        nonlocal last_text, last_stream
         last_text = msg.text
+        last_stream = sys.stderr
         sys.stderr.write(msg.text)
         sys.stderr.flush()
 
     def flush_newline() -> None:
         if last_text and not last_text.endswith("\n"):
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            last_stream.write("\n")
+            last_stream.flush()
 
     return (
         ExecutionHandlersSync(
