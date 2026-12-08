@@ -237,7 +237,7 @@ The OpenSandbox MCP server exposes sandbox creation, command execution, and text
 Install and run:
 
 ```bash
-pip install opensandbox-mcp==1.2.1
+pip install opensandbox-mcp==1.3.0
 opensandbox-mcp --domain localhost:8080 --protocol http
 ```
 
