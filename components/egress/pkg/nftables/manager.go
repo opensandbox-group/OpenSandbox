@@ -110,6 +110,7 @@ type Manager struct {
 	// committedExpiry tracks the confirmed kernel expiry per IP in the current
 	// policyEpoch, allowing covered DNS answers to skip redundant nft invocations.
 	committedExpiry  map[netip.Addr]time.Time
+	committedPruneAt int
 	grantRunning     bool
 	grantDone        chan struct{}
 	exclusiveWaiters int
@@ -389,6 +390,7 @@ func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPol
 			}
 			m.policyEpoch++
 			m.committedExpiry = nil
+			m.committedPruneAt = 0
 			return m.run(ctx, rendered)
 		}, classify)
 		if _, err := submit(ctx, script); err != errStaticPlanExpired {
@@ -543,6 +545,7 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	defer finish()
 	m.policyEpoch++
 	m.committedExpiry = nil
+	m.committedPruneAt = 0
 	script := fmt.Sprintf("delete table inet %s\n", tableName)
 	_, err := m.opts.DropTelemetry.Wrap(droptelemetry.Runner(m.run), dropReason)(ctx, script)
 	if err != nil {

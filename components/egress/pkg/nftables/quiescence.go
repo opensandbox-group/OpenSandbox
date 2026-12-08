@@ -28,6 +28,7 @@ func (m *Manager) Quiesce() {
 	m.failPendingGrantsLocked(ErrQuiesced)
 	m.waitGrantDrainLocked()
 	m.committedExpiry = nil
+	m.committedPruneAt = 0
 	m.mu.Unlock()
 }
 

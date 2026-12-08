@@ -440,6 +440,49 @@ func TestAddResolvedDomain_CallerContextTimeoutDoesNotCorruptCoWaiters(t *testin
 	require.Contains(t, snap, "healthy.example.com")
 	require.NotContains(t, snap, "queued-timeout.example.com")
 	require.NotContains(t, snap, "active-timeout.example.com")
+
+	// The canceled co-waiter's permit was installed: teardown must still see it.
+	m.mu.Lock()
+	history, _ := m.snapshotResolvedDomainsLocked(time.Now())
+	m.mu.Unlock()
+	require.Contains(t, history, "active-timeout.example.com")
+}
+
+func TestGrantBatch_StaleAdmittedRequestFailsInsteadOfSilentNil(t *testing.T) {
+	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	now := m.tracker.now()
+	live := netip.MustParseAddr("192.0.2.10")
+	stale := netip.MustParseAddr("192.0.2.11")
+	mk := func(addr netip.Addr, exp time.Time) *grantReq {
+		return &grantReq{ctx: context.Background(), done: make(chan struct{}), deadlines: map[netip.Addr]time.Time{addr: exp}}
+	}
+	liveReq, staleReq := mk(live, now.Add(time.Minute)), mk(stale, now.Add(-time.Second))
+	script, confirmed := buildGrantBatchScript(map[netip.Addr]time.Time{live: liveReq.deadlines[live], stale: staleReq.deadlines[stale]}, now)
+	require.NotEmpty(t, script)
+	require.Contains(t, confirmed, live)
+	require.NotContains(t, confirmed, stale)
+
+	// End-to-end: a queued grant whose deadline already passed must error.
+	m.mu.Lock()
+	m.pendingGrants = []*grantReq{staleReq}
+	m.grantRunning = true
+	m.grantDone = make(chan struct{})
+	done := m.grantDone
+	m.mu.Unlock()
+	m.runGrantWorker(done)
+	require.ErrorIs(t, staleReq.err, errStaleGrant)
+}
+
+func TestSetCommittedExpiryLocked_PruneWatermarkAmortizes(t *testing.T) {
+	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	exp := m.tracker.now().Add(time.Hour)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := 0; i < 300; i++ {
+		m.setCommittedExpiryLocked(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), exp)
+	}
+	require.Len(t, m.committedExpiry, 300)
+	require.GreaterOrEqual(t, m.committedPruneAt, 512)
 }
 
 func TestAddResolvedDomain_ConcurrentCapacityReservationNeverExceedsMaxDomains(t *testing.T) {

@@ -210,9 +210,10 @@ func (m *Manager) checkDomainCapacityLocked(domain string, deadlines map[netip.A
 		}
 	}
 	var inflightSeen map[netip.Addr]struct{}
-	checkInflightAddrs := func(reqs []*grantReq) error {
+	// Canceled active grants may still commit kernel permits; keep their slots.
+	checkInflightAddrs := func(reqs []*grantReq, active bool) error {
 		for _, r := range reqs {
-			if r.canceled || !r.trackDomain || r.domain != domain {
+			if (r.canceled && !active) || !r.trackDomain || r.domain != domain {
 				continue
 			}
 			for addr := range r.deadlines {
@@ -239,10 +240,10 @@ func (m *Manager) checkDomainCapacityLocked(domain string, deadlines map[netip.A
 		}
 		return nil
 	}
-	if err := checkInflightAddrs(m.activeGrants); err != nil {
+	if err := checkInflightAddrs(m.activeGrants, true); err != nil {
 		return err
 	}
-	if err := checkInflightAddrs(m.pendingGrants); err != nil {
+	if err := checkInflightAddrs(m.pendingGrants, false); err != nil {
 		return err
 	}
 
@@ -250,9 +251,9 @@ func (m *Manager) checkDomainCapacityLocked(domain string, deadlines map[netip.A
 		return nil
 	}
 	var inflightDomains map[string]struct{}
-	collectDomains := func(reqs []*grantReq) {
+	collectDomains := func(reqs []*grantReq, active bool) {
 		for _, r := range reqs {
-			if r.canceled || !r.trackDomain {
+			if (r.canceled && !active) || !r.trackDomain {
 				continue
 			}
 			if inflightDomains == nil {
@@ -261,8 +262,8 @@ func (m *Manager) checkDomainCapacityLocked(domain string, deadlines map[netip.A
 			inflightDomains[r.domain] = struct{}{}
 		}
 	}
-	collectDomains(m.activeGrants)
-	collectDomains(m.pendingGrants)
+	collectDomains(m.activeGrants, true)
+	collectDomains(m.pendingGrants, false)
 	if _, alreadyReserved := inflightDomains[domain]; alreadyReserved {
 		return nil
 	}
@@ -370,13 +371,15 @@ func (m *Manager) deadlinesCoveredLocked(deadlines map[netip.Addr]time.Time) boo
 func (m *Manager) setCommittedExpiryLocked(addr netip.Addr, expiry time.Time) {
 	if m.committedExpiry == nil {
 		m.committedExpiry = make(map[netip.Addr]time.Time)
-	} else if _, exists := m.committedExpiry[addr]; !exists && len(m.committedExpiry) >= 256 {
+	} else if _, exists := m.committedExpiry[addr]; !exists && len(m.committedExpiry) >= max(256, m.committedPruneAt) {
 		now := m.tracker.now()
 		for k, exp := range m.committedExpiry {
 			if !exp.After(now) {
 				delete(m.committedExpiry, k)
 			}
 		}
+		// Next sweep only after the map doubles, keeping inserts amortized O(1).
+		m.committedPruneAt = max(256, len(m.committedExpiry)*2)
 	}
 	if expiry.After(m.committedExpiry[addr]) {
 		m.committedExpiry[addr] = expiry
@@ -694,32 +697,61 @@ func (m *Manager) runGrantWorker(done chan struct{}) {
 			continue
 		}
 
-		var batchUpdates map[netip.Addr]time.Time
-		for _, req := range admitted {
-			for addr, expiry := range req.deadlines {
-				if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
-					expiry = previous
-				}
-				if committed, ok := m.committedExpiry[addr]; ok && !expiry.After(committed) {
-					continue
-				}
-				if batchUpdates == nil {
-					batchUpdates = make(map[netip.Addr]time.Time, len(req.deadlines))
-				}
-				if expiry.After(batchUpdates[addr]) {
-					batchUpdates[addr] = expiry
+		buildAt := m.tracker.now()
+		var script string
+		var confirmed map[netip.Addr]time.Time
+		for pass := 0; pass < 2; pass++ {
+			var batchUpdates map[netip.Addr]time.Time
+			for _, req := range admitted {
+				for addr, expiry := range req.deadlines {
+					if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+						expiry = previous
+					}
+					if committed, ok := m.committedExpiry[addr]; ok && !expiry.After(committed) {
+						continue
+					}
+					if batchUpdates == nil {
+						batchUpdates = make(map[netip.Addr]time.Time, len(req.deadlines))
+					}
+					if expiry.After(batchUpdates[addr]) {
+						batchUpdates[addr] = expiry
+					}
 				}
 			}
+			script, confirmed = buildGrantBatchScript(batchUpdates, buildAt)
+			if pass == 1 {
+				break
+			}
+			// Fail requests whose uncovered address could not be installed (already
+			// expired at buildAt) instead of completing them with nil.
+			kept := admitted[:0:0]
+			for _, req := range admitted {
+				stale := false
+				if !req.canceled {
+					for addr := range req.deadlines {
+						if _, need := batchUpdates[addr]; need {
+							if _, ok := confirmed[addr]; !ok {
+								stale = true
+								break
+							}
+						}
+					}
+				}
+				if stale {
+					m.completeGrantReqLocked(req, errStaleGrant)
+				} else {
+					kept = append(kept, req)
+				}
+			}
+			if len(kept) == len(admitted) {
+				break
+			}
+			admitted = kept
 		}
-
-		if len(batchUpdates) == 0 {
-			m.commitGrantBatchLocked(admitted, nil, time.Time{})
+		if len(admitted) == 0 {
 			m.mu.Unlock()
 			continue
 		}
-
-		buildAt := m.tracker.now()
-		script, confirmed := buildGrantBatchScript(batchUpdates, buildAt)
 		if script == "" {
 			m.commitGrantBatchLocked(admitted, nil, time.Time{})
 			m.mu.Unlock()
@@ -759,6 +791,8 @@ func (m *Manager) runGrantWorker(done chan struct{}) {
 	}
 }
 
+var errStaleGrant = errors.New("nftables dynamic grant expired before it could be installed")
+
 func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[netip.Addr]time.Time, buildAt time.Time) {
 	commitNow := m.tracker.now()
 	directForPlain := m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny
@@ -773,6 +807,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 	}
 	for _, req := range admitted {
 		if req.canceled {
+			m.recordCanceledPermitsLocked(req, confirmed, commitNow)
 			continue
 		}
 		if req.trackDomain {
@@ -798,6 +833,35 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 			}
 		}
 		m.completeGrantReqLocked(req, nil)
+	}
+}
+
+// recordCanceledPermitsLocked tracks addresses a canceled co-waiter's batch
+// installed in the kernel as non-renewable leases, so revocation teardown sees
+// them without feeding unacknowledged entries to background renewal.
+func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time, now time.Time) {
+	if !req.trackDomain {
+		return
+	}
+	var entry *resolvedDomain
+	for addr, expiry := range req.deadlines {
+		if _, ok := confirmed[addr]; !ok {
+			continue
+		}
+		if entry == nil {
+			if entry = m.domains[req.domain]; entry == nil {
+				entry = &resolvedDomain{addresses: make(map[netip.Addr]domainLease)}
+				m.domains[req.domain] = entry
+			}
+		}
+		if lease, exists := entry.addresses[addr]; exists {
+			if expiry.After(lease.dnsUntil) {
+				lease.dnsUntil = expiry
+				entry.addresses[addr] = lease
+			}
+		} else if len(entry.addresses) < maxDomainAddresses {
+			entry.addresses[addr] = domainLease{dnsUntil: expiry}
+		}
 	}
 }
 
