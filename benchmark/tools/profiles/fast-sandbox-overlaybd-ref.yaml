@@ -29,7 +29,7 @@ stack:
   chartPath: manifests/charts/opensandbox
   fastSandbox:
     runtime:
-      oci:
+      overlaybd:
         enabled: true
         cacheSizeGB: 64
         poolLow: 64
@@ -41,8 +41,8 @@ stack:
       maxFastlets: 2
       maxSandboxesPerPod: 1000
       overcommitRatio:
-        cpu: 8
-        memory: 4
+        cpu: 12
+        memory: 6
       egressEnabled: true
       egressResources:
         requests:
@@ -84,6 +84,34 @@ suites:
     dirtyUpperMiB: [0, 16, 256]
     chainSquashRounds: 26
     chainSquashTemplateMemoryMiB: 512
+    heavyCases:
+      - name: incompressible-512m-1g-warm
+        mode: warm
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+      - name: incompressible-512m-1g-immediate-resume
+        mode: immediate-resume
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+    concurrentPause:
+      concurrency: 3
+      dirtyUpperMiB: 256
+      dirtyMemoryMiB: 512
+      incompressible: true
+  fullSnapshot:
+    cases:
+      - name: baseline-0m-0m
+        dirtyUpperMiB: 0
+        dirtyMemoryMiB: 0
+        incompressible: false
+        crossNode: false
+      - name: incompressible-512m-1g
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+        crossNode: true
   rootfsOnlyRestore:
     dirtyUpperMiB: [16, 256, 1024, 4096]
     fanoutConcurrencies: [1, 8, 16]

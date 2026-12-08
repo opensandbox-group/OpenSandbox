@@ -118,8 +118,8 @@ func ConfigFromProfile(prof *profile.BenchmarkProfile) Config {
 	if prof.Environment.BenchNamespace != "" {
 		cfg.BenchNamespace = prof.Environment.BenchNamespace
 	}
-	if prof.Stack.FastSandbox.Runtime.OCI.PoolLow > 0 {
-		cfg.PoolLow = prof.Stack.FastSandbox.Runtime.OCI.PoolLow
+	if prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow > 0 {
+		cfg.PoolLow = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow
 	}
 	return cfg
 }

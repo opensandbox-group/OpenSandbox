@@ -109,6 +109,7 @@ from opensandbox_server.services.helpers import (
     matches_filter,
     parse_timestamp,
     split_egress_env,
+    validate_scan_docker_host_config,
     validate_upstream_proxy_request,
 )
 from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
@@ -772,12 +773,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         # Forward mode (OSEP-0030) attaches egress to every sandbox, with or
         # without networkPolicy; the request cannot opt out.
         forward_mode = is_egress_forward_mode(self.app_config.egress)
-        if forward_mode and requested_windows_profile:
+        scan_quarantine = self.app_config.egress is not None and self.app_config.egress.scan_detection.mode == "quarantine"
+        if (forward_mode or scan_quarantine) and requested_windows_profile:
+            reason = 'egress.mode = "forward"' if forward_mode else "scan quarantine is enabled"
             raise ValueError(
-                'Windows sandbox profile is not supported when egress.mode = "forward": '
+                f"Windows sandbox profile is not supported when {reason}: "
                 "it requires NET_ADMIN and NET_RAW"
             )
         attach_egress = bool(request.network_policy) or forward_mode
+        if self.app_config.egress is not None and self.app_config.egress.scan_detection.mode != "off" and not attach_egress:
+            raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
 
         if egress_env and not attach_egress:
             dropped_keys = sorted(egress_env.keys())
@@ -851,35 +856,50 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
                 egress_token = generate_egress_token()
                 labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_token
-                sidecar_port_bindings = allocate_port_bindings(
-                    [*exposed_ports, "18080"],
-                    min_port=self.app_config.docker.port_range_min,
-                    max_port=self.app_config.docker.port_range_max,
-                    publish_host=self.app_config.docker.publish_host,
-                )
-                reserved_port_bindings = sidecar_port_bindings
-                host_execd_port = sidecar_port_bindings["44772"][1]
-                host_http_port = sidecar_port_bindings["8080"][1]
-                egress_api_binding = sidecar_port_bindings.get("18080")
-                extra_sidecar_port_bindings = {
-                    port: binding
-                    for port, binding in sidecar_port_bindings.items()
-                    if port not in {"44772", "8080"}
-                }
-                sidecar_container = self._start_egress_sidecar(
-                    sandbox_id=sandbox_id,
-                    network_policy=request.network_policy,
-                    egress_token=egress_token,
-                    host_execd_port=host_execd_port,
-                    host_http_port=host_http_port,
-                    extra_port_bindings=extra_sidecar_port_bindings,
-                    egress_api_host_port=(
-                        egress_api_binding[1] if egress_api_binding is not None else None
-                    ),
-                    runtime_volume_name=runtime_volume_name,
-                    credential_proxy_enabled=credential_proxy_enabled,
-                    extra_env=egress_env or None,
-                )
+                attempt = 1
+                while True:
+                    sidecar_port_bindings = allocate_port_bindings(
+                        [*exposed_ports, "18080"],
+                        min_port=self.app_config.docker.port_range_min,
+                        max_port=self.app_config.docker.port_range_max,
+                        publish_host=self.app_config.docker.publish_host,
+                    )
+                    reserved_port_bindings = sidecar_port_bindings
+                    host_execd_port = sidecar_port_bindings["44772"][1]
+                    host_http_port = sidecar_port_bindings["8080"][1]
+                    egress_api_binding = sidecar_port_bindings.get("18080")
+                    extra_sidecar_port_bindings = {
+                        port: binding
+                        for port, binding in sidecar_port_bindings.items()
+                        if port not in {"44772", "8080"}
+                    }
+                    try:
+                        sidecar_container = self._start_egress_sidecar(
+                            sandbox_id=sandbox_id,
+                            network_policy=request.network_policy,
+                            egress_token=egress_token,
+                            host_execd_port=host_execd_port,
+                            host_http_port=host_http_port,
+                            extra_port_bindings=extra_sidecar_port_bindings,
+                            egress_api_host_port=(
+                                egress_api_binding[1] if egress_api_binding is not None else None
+                            ),
+                            runtime_volume_name=runtime_volume_name,
+                            credential_proxy_enabled=credential_proxy_enabled,
+                            extra_env=egress_env or None,
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt >= MAX_PORT_PUBLISH_ATTEMPTS or not is_port_publish_error(exc):
+                            raise
+                        logger.warning(
+                            f"sandbox {sandbox_id}: egress sidecar start failed on attempt "
+                            f"{attempt}/{MAX_PORT_PUBLISH_ATTEMPTS} due to host port conflict: "
+                            f"{exc.__cause__ or exc}. Retrying with fresh ports."
+                        )
+                        release_port_bindings(reserved_port_bindings)
+                        reserved_port_bindings = {}
+                        attempt += 1
                 labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] = str(host_execd_port)
                 labels[SANDBOX_HTTP_PORT_LABEL] = str(host_http_port)
                 host_config_kwargs = self._base_host_config_kwargs(
@@ -893,7 +913,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Drop NET_ADMIN for the main container; only the sidecar should keep it
                 cap_drop = set(host_config_kwargs.get("cap_drop") or [])
                 cap_drop.add("NET_ADMIN")
-                if forward_mode:
+                if forward_mode or scan_quarantine:
                     # Without NET_RAW too, the workload cannot set the
                     # forwarder's SO_MARK and bypass capture (OSEP-0030 R8).
                     cap_drop.add("NET_RAW")
@@ -968,6 +988,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "apparmor/seccomp/system paths unconfined + tmpfs for bwrap isolation "
                     "(bootstrap.execd.isolation=enable)"
                 )
+
+            if scan_quarantine and attach_egress:
+                validate_scan_docker_host_config(host_config_kwargs)
 
             if self.network_mode != HOST_NETWORK_MODE and not attach_egress:
                 for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS):

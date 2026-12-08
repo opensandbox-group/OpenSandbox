@@ -51,6 +51,8 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 - `GET /templates/{templateId}` - Get template status and artifact references
 - `DELETE /templates/{templateId}` - Delete a template
 
+On server startup, the Docker runtime checks the image for each snapshot still in `Creating`. If Docker confirms the image exists, the snapshot becomes `Ready`. If Docker confirms the image is missing, it becomes `Failed`. If the image lookup is unavailable, the snapshot stays in `Creating` and the server checks it again on the next startup.
+
 **Expiration updates:** `renew-expiration` sets `expiresAt` to the supplied future timestamp, which may be earlier than, equal to, or later than the current expiration. The configured `server.max_sandbox_timeout_seconds` applies only to `timeout` on creation; it does not cap expiration updates. See [Sandbox expiration](/getting-started/configuration#sandbox-expiration).
 
 **Validation errors:** A request that fails schema validation (a missing or out-of-range field, a malformed query or path parameter, or a body that is not valid JSON) returns `400` with the standard error body. `code` is `SANDBOX::INVALID_PARAMETER`, and `message` lists each failure as `<location>: <reason>`, joined by `; ` (for example `body.timeout: Input should be greater than or equal to 60`). Only the location and message of each failure are returned, not the submitted body. Earlier server releases returned `422` with a FastAPI `{"detail": [...]}` body instead.
@@ -198,7 +200,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `POST /session/{sessionId}/directories` - Create directories
 - `DELETE /session/{sessionId}/directories` - Delete directories
 
-`GET /session/{sessionId}/diff` and `POST /session/{sessionId}/commit` appear in the contract but are not implemented in the current execd: both return `503` with a not-supported error, and capabilities report `diff_supported: false` and `commit_supported: false`. Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
+Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
 
 ### 4. egress-api.yaml
 

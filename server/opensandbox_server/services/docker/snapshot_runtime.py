@@ -223,22 +223,6 @@ class DockerSnapshotRuntime:
                 reason="snapshot_recovery_missing_image",
                 message="Snapshot creation was interrupted and no snapshot image was found.",
             )
-        except DockerException as exc:
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                f"Unexpected error inspecting Docker snapshot image "
-                f"{image_ref} for snapshot {snapshot_id}: {exc}"
-            )
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
-            )
 
         return SnapshotRuntimeStatus(
             state=SnapshotState.READY,

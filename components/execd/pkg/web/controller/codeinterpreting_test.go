@@ -585,6 +585,32 @@ func TestRunErrorAfterReportedErrorIsNotRepeated(t *testing.T) {
 	require.Equal(t, "DBInitError", errorEvents[0].Error.EName)
 }
 
+func TestRunInSession_UnknownSessionReturns404(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = &fakeCodeRunner{
+		validateBashSessionCwd: func(_, _ string) error {
+			return runtime.ErrContextNotFound
+		},
+		runInBashSession: func(_ context.Context, _ *runtime.ExecuteCodeRequest) error {
+			return runtime.ErrContextNotFound
+		},
+	}
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	body := []byte(`{"command":"echo hi","timeout":0}`)
+	ctx, w := newTestContext(http.MethodPost, "/session/missing/run", body)
+	ctx.Params = append(ctx.Params, gin.Param{Key: "sessionId", Value: "missing"})
+	ctrl := NewCodeInterpretingController(ctx)
+
+	ctrl.RunInSession()
+
+	require.Equal(t, http.StatusNotFound, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeContextNotFound, resp.Code)
+	require.Contains(t, resp.Message, "missing")
+}
+
 func TestRunInSession_InvalidCwdReturns400(t *testing.T) {
 	previousRunner := codeRunner
 	codeRunner = &fakeCodeRunner{

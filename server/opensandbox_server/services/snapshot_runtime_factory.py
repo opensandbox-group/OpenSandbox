@@ -209,6 +209,7 @@ def create_snapshot_runtime(
         fastpath_client = FastPathClient(
             endpoint=kubernetes_config.fastpath_endpoint,
             timeout_seconds=kubernetes_config.fastpath_timeout_seconds,
+            checkpoint_timeout_seconds=kubernetes_config.fastpath_checkpoint_timeout_seconds,
             auth_enabled=kubernetes_config.fastpath_auth_enabled,
             token_source=(
                 TokenSource(

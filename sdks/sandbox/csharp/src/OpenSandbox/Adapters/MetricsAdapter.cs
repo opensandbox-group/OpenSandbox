@@ -321,7 +321,11 @@ internal sealed class MetricsAdapter : IExecdStreamingMetrics
             CpuUsedPercentage = m.CpuUsedPct ?? 0,
             MemoryTotalMiB = m.MemTotalMib ?? 0,
             MemoryUsedMiB = m.MemUsedMib ?? 0,
-            Timestamp = m.Timestamp ?? 0
+            Timestamp = m.Timestamp ?? 0,
+            CpuNrThrottled = m.CpuNrThrottled,
+            CpuThrottledUsec = m.CpuThrottledUsec,
+            WorkloadCpuNrThrottled = m.WorkloadCpuNrThrottled,
+            WorkloadCpuThrottledUsec = m.WorkloadCpuThrottledUsec,
         };
     }
 

@@ -1,36 +1,67 @@
 ---
-title: Sidecar Scan Detection Primitives
-description: Operator prerequisites and direct sidecar configuration for scan detection and containment.
+title: Scan Detection and Sidecar Quarantine
+description: Enable administrator-controlled detection of blocked network scans and persistent sidecar containment.
 ---
 
-# Sidecar scan detection
+# Scan detection and sidecar quarantine
 
-The component accepts administrator-owned scan settings for ordinary `dns+nft` and `forward` sidecars. This layer wires the component only; lifecycle-server configuration is introduced by the dependent server layer. Do not forward these settings from sandbox request environment variables.
+Scan detection is disabled by default. It consumes sampled **blocked TCP/UDP packets**, not all sandbox traffic. It supports ordinary `dns+nft` and `forward` sidecars; Fast Sandbox Subject containment is not supported. An enabled server rejects Fast Sandbox creates and ordinary creates without a network policy instead of silently skipping detection. BatchSandbox pools and shard patches are unsupported. Every scan-enabled Kubernetes Pod must have its own network namespace; both providers reject `hostNetwork` after template merging.
 
-## Direct operator configuration
+## Configure the lifecycle server
 
-Before enabling quarantine, independently enforce the workload boundary: no privileged workload, NET_ADMIN, NET_RAW, SYS_ADMIN, or shared PID namespace. Egress itself retains the network administration privileges it needs. Keep the settings, resolver snapshots, and webhook destination inaccessible to workloads. A custom deployment must provide egress-only, read-only `/run/opensandbox-egress/hosts` and `/run/opensandbox-egress/resolv.conf` snapshots on Kubernetes; Docker's separate sidecar files are the fallback.
+Use an egress image that includes this feature before enabling it. Enabled sidecars expose `/scan/ready/detect` or `/scan/ready/quarantine`; Docker creation and Kubernetes readiness use that path so an older image cannot silently ignore the setting. Default-off deployments keep `/healthz`.
 
-```text
-OPENSANDBOX_EGRESS_SCAN_DETECTION=detect
-OPENSANDBOX_EGRESS_DROP_TELEMETRY=sample
-OPENSANDBOX_EGRESS_DROP_LOG_RATE=20/second
+```toml
+[egress]
+image = "your-registry/egress:scan-enabled"
+mode = "dns+nft" # or forward with its required authenticated gateway configuration
+
+[egress.scan_detection]
+mode = "detect" # off (default), detect, quarantine
+sample_rate = 20
+canary_cidrs = ["169.254.169.254/32", "fd00:ec2::254/128"]
+canary_ports = [22, 2375, 2376, 2379, 6443, 10250]
+canary_cidr_hits = 5
+canary_port_hosts = 3
+port_fanout = 16
+ip_fanout = 32
+allow_ingress_ports = []
+# webhook = "https://incident-handler.example/egress"
 ```
 
-Modes are `off` (default), `detect`, and `quarantine`. Detection requires sample telemetry and an nft-enabled ordinary sidecar; unsupported combinations fail startup. The detector uses ten one-second buckets, the current second and previous nine, retaining individual samples for 9–10 seconds. Default thresholds are five metadata-canary hits, three distinct hosts on canary ports, sixteen destination ports, or thirty-two destination IPs. It consumes only blocked TCP/UDP samples, not allowed traffic or gateway CONNECT denials.
+The server fixes sampling to `sample`, `sample_rate/second`, and a 15-second counter poll. These values override request `DROP_*` settings. Scan thresholds, webhook destinations, and ingress exceptions are administrator settings and are never added to the request environment allowlist. Kubernetes validates these values after template merging. Start with `detect` to assess noise before enabling `quarantine`.
 
-Trusted tuning variables use the `OPENSANDBOX_EGRESS_SCAN_` prefix: `CANARY_CIDRS`, `CANARY_PORTS`, `CANARY_CIDR_HITS`, `CANARY_PORT_HOSTS`, `PORT_FANOUT`, and `IP_FANOUT`. Thresholds are 1–4096, CIDRs are capped at 64, ports at 256. Empty explicitly configured canary lists disable their respective checks. The default CIDRs are metadata endpoints; administrative ports can also produce legitimate blocked discovery noise. Assess this in detect mode before quarantine.
+| Setting | Bounds and meaning |
+| --- | --- |
+| `sample_rate` | 1–1000 samples per second per sampling rule, burst twice the configured rate capped at 1000 |
+| `canary_cidrs` | At most 64 prefixes; an empty list disables CIDR canaries |
+| `canary_ports` | At most 256 ports in 1–65535; an empty list disables port canaries |
+| Four thresholds | Each 1–4096; reaching any threshold emits the instance's first detection |
+| `allow_ingress_ports` | At most 63 extra TCP destination ports, in addition to the egress API port |
+| `webhook` | Optional independent HTTP(S) JSON destination; no URL credentials, redirects, or environment proxy |
 
-`OPENSANDBOX_EGRESS_QUARANTINE_WEBHOOK` sets an independent HTTP(S) destination. Destination and DNS connections use trusted sockets; redirects and environment proxies are disabled. Payload fields are `{event, source, sandboxId, profile, trigger, evidence, timestamp}`. Events are `egress.scan_detected` or `egress.quarantined`, with at most sixteen unique endpoint evidence entries. Delivery is best effort, with the existing timeout/retry policy; shutdown cancels outstanding delivery.
+The default canaries target metadata endpoints and common administrative ports. Legitimate blocked attempts at metadata services, multi-host SSH/API discovery, or reconnecting applications with broad destination sets can trigger detection. Only blocked samples count; allowed traffic and ICMP do not. In forward mode, CONNECT denials enforced by the gateway are not local NFLOG samples; scans visible only through those denials are outside this detector's coverage. Runtime NFLOG failure leaves counter telemetry active, sets `egress.drop_telemetry.sampler_up=0`, and stops detection. It does not switch to counter-based detection. Alert on sampling unavailability.
 
-Quarantine retains loopback, IPv6 neighbor discovery with hop limit 255, the egress API port, and optional TCP ingress ports from `OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS`. It cuts other established and new workload sessions. DNS queries to the local proxy return REFUSED. Sidecar telemetry and notifications remain reachable through marked exceptions; these rely on workload capability restrictions.
+## Quarantine behavior and prerequisites
 
-The independent containment table survives egress restarts and normal policy replacements. Restart verifies it, restores DNS refusal and the active gauge, and does not replay the quarantine event. Installation is retried if readback cannot confirm it; the event is emitted only after confirmation. There is no release API: delete the sandbox namespace. Do not disable the switch in place to release a quarantined sandbox.
+Quarantine cuts new and established workload sessions in IPv4 and IPv6. It retains IPv6 neighbor discovery with hop limit 255, loopback, the egress API and configured ingress ports, plus marked sidecar telemetry and notification traffic. API/forensic replies are matched by conntrack direction and original destination port, not a forgeable TCP source port. The forwarder and MITM upstream connections are not exemptions.
 
-Feature-specific readiness paths are `/scan/ready/detect` and `/scan/ready/quarantine`; unsupported or older components return 404. Use the path matching the requested mode, preserving the health endpoint's ordinary checks.
+::: warning Workload compatibility
+Quarantine requires the final workload configuration to exclude privileged mode, `NET_ADMIN`, `NET_RAW`, and `SYS_ADMIN`, and to keep PID/network namespace boundaries intact. Docker and Kubernetes drop both network capabilities and reject configurations that restore them. Workloads requiring raw sockets, packet capture, or execd isolation using `SYS_ADMIN` are incompatible. Detection mode preserves existing workload permissions, including the existing NET_RAW and PID namespace settings; the network namespace restriction applies to both scan modes. In quarantine, extra init containers and business containers must satisfy the same workload constraints. The generated `execd-installer` and `egress-init` definitions are verified after template merging, including image, command, mounts and security context; their names alone do not grant an exemption. The unchanged generated system init remains permitted, including its configured IPv6 bootstrap privileges.
+:::
 
-Metrics are `egress.quarantine.total{profile,trigger}`, `egress.quarantine.active`, and the existing sampler health metric. If NFLOG is unavailable, counters continue but detection stops; monitor `egress.drop_telemetry.sampler_up`. Fast Sandbox Subject isolation is outside this layer. Real false-positive rates, production kernel matrices, and high-rate sample loss remain deployment validation work.
+The Kubernetes lifecycle API returns HTTP 409 for pause and resume on BatchSandbox and agent-sandbox instances created in `quarantine` mode, even before detection triggers. Both providers replace the Pod during a pause/resume cycle, which discards the network namespace holding the containment rules. The server checks the mode saved with each sandbox at creation. Use `detect` if your Kubernetes workloads require pause and resume. Docker pauses and resumes the existing containers in the same network namespace.
 
-OTLP and notification clients own endpoint-scoped DNS/data dialers using the egress-only resolver/hosts snapshot. Other clients retain ordinary DNS resolution. Quarantine and forward detection use trusted marks; their workload must lack NET_ADMIN and NET_RAW. Ordinary `dns+nft` detection preserves its existing capabilities, installs no new mark exemptions, and follows the normal network policy for both DNS and data connections. Permit the control hostname through the local DNS policy resolver, or allow the configured resolver IP for direct UDP DNS (port-scoped rules cover TCP only), and allow the notification/OTLP destination. Local detection audit events are retained even when notification delivery fails. HTTP redirects and proxies are disabled; TLS and export deadlines are preserved.
+Local proxy DNS returns REFUSED while quarantined, including infrastructure names. DNS to external resolver IPs is dropped by the containment table. OTLP and notification clients resolve their configured hostname through the egress-only resolver/hosts snapshot and mark only their own DNS/data sockets in quarantine or forward mode. These clients bypass workload redirects only where the workload cannot forge marks; unrelated clients retain ordinary DNS resolution. In ordinary `dns+nft` detect mode, no new mark exemptions are installed, and the normal network policy must permit OTLP and webhook destinations and their DNS resolution for delivery. For direct UDP DNS, permit the configured resolver IP; port-scoped network policy rules cover TCP only. When DNS is redirected to the local policy resolver, permit the control hostname there. A notification failure does not suppress the local `egress.scan_detected` audit event; delivery retains the existing bounded retry, timeout, and shutdown cancellation semantics. Endpoint host and port remain fixed, HTTP redirects and environment proxies are disabled, and TLS verification remains enabled. Keep the workload unable to set marks; a privileged host or container can defeat this boundary.
 
-See [the egress architecture](/architecture/network/egress) for table and mark boundaries.
+`inet opensandbox_containment` survives egress process restarts and normal policy-table replacements. On restart, egress verifies the table, restores DNS refusal and `egress.quarantine.active`, and suppresses a duplicate quarantine event. A mismatching or unreadable table fails startup. If installation is unconfirmed, DNS is refused and egress retries the transaction; it records a quarantine event only after positive rule readback. There is no release API: delete the sandbox to remove its network namespace. Do not disable this feature in place as a release mechanism.
+
+## Events and observability
+
+Audit events are `egress.scan_detected` in detect mode and `egress.quarantined` after confirmed isolation. They contain `sandbox_id`, `profile=sidecar`, `trigger`, and at most 16 unique destination `IP:port` evidence entries. IPv6 entries use brackets. A restored table produces a restoration log, not a second quarantine counter increment or webhook.
+
+The independent webhook payload is `{event, source, sandboxId, profile, trigger, evidence, timestamp}`, with source `opensandbox-egress`. Delivery uses the existing bounded retry policy: a five-second timeout per attempt, up to three retries, exponential backoff, and no retry for client errors or redirects. One bounded worker handles the lifecycle's event; shutdown cancels outstanding delivery. Notifications are best effort, not a durable incident queue. The DNS denied-hostname webhook contract is unchanged.
+
+Metrics are `egress.quarantine.total{profile,trigger}` and `egress.quarantine.active`, alongside the existing drop sampler metrics. The ten one-second buckets retain samples for 9–10 seconds depending on their position in a bucket. Repeated canary-CIDR samples count as hits; other criteria count distinct targets. A detector emits once per process instance and retains at most 16 evidence endpoints. See [the architecture](/architecture/network/egress) for isolation boundaries.
+
+Real false-positive rates, production kernel compatibility, and high-rate NFLOG sample loss require deployment-specific validation.

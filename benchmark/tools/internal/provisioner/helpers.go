@@ -90,6 +90,9 @@ const (
 	fastSandboxLoggingConfigMapName  = "fast-sandbox-logging"
 	fastSandboxRegistryConfigMapName = "fast-sandbox-registry"
 	secureAccessSecretName           = "opensandbox-bench-secure-access"
+	egressMitmCASeedSecretName       = "opensandbox-bench-egress-mitm-ca"
+	egressMitmCASeedCertKey          = "ca.crt"
+	egressMitmCASeedMountPath        = "/var/egress/mitm-ca-seed"
 )
 
 var (

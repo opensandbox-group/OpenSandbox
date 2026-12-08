@@ -27,6 +27,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from opensandbox.api.execd.models import Metrics
+from opensandbox.api.execd.types import Unset
 from opensandbox.models.sandboxes import SandboxMetrics
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,18 @@ class MetricsModelConverter:
             memory_total_in_mib=api_metrics.mem_total_mib,
             memory_used_in_mib=api_metrics.mem_used_mib,
             timestamp=api_metrics.timestamp,
+            cpu_nr_throttled=(
+                None if isinstance(api_metrics.cpu_nr_throttled, Unset) else api_metrics.cpu_nr_throttled
+            ),
+            cpu_throttled_usec=(
+                None if isinstance(api_metrics.cpu_throttled_usec, Unset) else api_metrics.cpu_throttled_usec
+            ),
+            workload_cpu_nr_throttled=(
+                None if isinstance(api_metrics.workload_cpu_nr_throttled, Unset) else api_metrics.workload_cpu_nr_throttled
+            ),
+            workload_cpu_throttled_usec=(
+                None if isinstance(api_metrics.workload_cpu_throttled_usec, Unset) else api_metrics.workload_cpu_throttled_usec
+            ),
         )
 
     @classmethod

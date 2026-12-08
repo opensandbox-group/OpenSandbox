@@ -263,8 +263,16 @@ class _CountingRepository:
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
         return self._repository.update(record)
 
-    def update_if_state(self, record: SnapshotRecord, expected_state: SnapshotState) -> bool:
-        updated = self._repository.update_if_state(record, expected_state)
+    def update_if_state(
+        self,
+        record: SnapshotRecord,
+        expected_state: SnapshotState,
+        *,
+        expected_reason: str | None = None,
+    ) -> bool:
+        updated = self._repository.update_if_state(
+            record, expected_state, expected_reason=expected_reason
+        )
         if updated:
             self._winners.append(record.status.state.value)
         return updated

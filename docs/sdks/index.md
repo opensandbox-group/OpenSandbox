@@ -42,7 +42,7 @@ OpenSandbox provides five sandbox SDKs for lifecycle management, command executi
 - **Metrics streaming:** All five SDKs support real-time metrics streaming alongside point-in-time reads: Python (`watch_metrics`), JavaScript/TypeScript (`watchMetrics`), Kotlin/Java (`watchMetrics`), and C# (`WatchMetricsAsync`) expose it on both `Sandbox` and the metrics service, while Go exposes `ExecdClient.WatchMetrics`. The [CLI](/cli/) also streams metrics via `osb sandbox metrics --watch`.
 - **Timeout units:** use Python `timedelta` and JVM `Duration`; JavaScript and C# command timeouts use seconds. Go `RunCommandRequest.Timeout` uses **milliseconds**.
 
-Template-backed sandboxes require an explicit TTL and inherit their workload configuration from the published template. Their egress policy is managed through the lifecycle API; they do not have a sandbox-side Credential Vault.
+Template-backed sandboxes require an explicit TTL and inherit their workload configuration from the published template. Their egress policy and Credential Vault are managed through the lifecycle API instead of a sandbox-side egress sidecar.
 
 ## Feature guides
 

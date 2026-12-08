@@ -126,7 +126,7 @@ controller:
   # fastlet Pods. Defaults to the released companion image published by the
   # umbrella release (build-fast-sandbox.sh); override for clusters that
   # cannot pull from docker.io.
-  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1-rc.1
+  fastletProxyImage: opensandbox/fsb-fastlet-proxy:release-1.3.1-rc.3
   fastletProxy:
     # -- Resource requests and limits for the platform-owned Fastlet Proxy
     # sidecar injected into every fastlet Pod.
@@ -282,19 +282,37 @@ runtime:
   # whole agent.yaml.
   p2p:
     enabled: true
-  # -- Container resources for the DaemonSet. Setting requests matters more
-  # than limits here: without them the pod is BestEffort and is evicted
-  # first under node pressure, taking down the management API for every
-  # fastlet on the node. Limits stay off by default so artifact pulls and
-  # the readiness loop are not throttled or OOM-killed at their spikes.
+  # -- PriorityClassName for the firecracker-runtime DaemonSet pod. Defaults to
+  # the built-in system-node-critical class so node runtime and block-storage
+  # daemons are not evicted ahead of tenant workloads under node pressure. Set
+  # to "" to omit priorityClassName (for example on clusters whose ResourceQuota
+  # restricts system-node-critical outside kube-system).
+  priorityClassName: system-node-critical
+  # -- Container resources for the DaemonSet. Defaults are sized for
+  # high-density production nodes (200-1,000 sandboxes/node, ublk warm pool
+  # 64-80); lower them for small dev/Kind clusters. Setting requests matters
+  # more than limits here: without them the pod is BestEffort and is evicted
+  # first under node pressure, taking down the management API and block data
+  # path for every fastlet on the node. Limits stay off by default so artifact
+  # pulls, ublk block IO, and the readiness loop are not throttled or
+  # OOM-killed at their spikes.
   resources:
     # -- Resources for the firecracker-runtime agent container.
-    agent: {}
+    agent:
+      requests:
+        cpu: "1"
+        memory: 1Gi
     # -- Resources for the janitor sidecar container.
-    janitor: {}
+    janitor:
+      requests:
+        cpu: 200m
+        memory: 256Mi
     # -- Resources for the overlaybd-ublkd sidecar container
-    # (runtime.oci.enabled only).
-    ublkd: {}
+    # (runtime.overlaybd.enabled only).
+    ublkd:
+      requests:
+        cpu: "2"
+        memory: 2Gi
   # -- Secret carrying the compiled agent registry configuration
   # (registry.json key with artifact-store pull credentials); must be
   # provisioned by the operator.
@@ -318,18 +336,18 @@ runtime:
   # startup-only; the nodeReadiness section (fcVersion, interval,
   # minFree, minMemory) hot-reloads on every readiness pass.
   config: ""
-  # -- OverlayBD OCI on-demand loading: installs the fsb-vm + OverlayBD
-  # tools bundle (init container), sets FAST_SANDBOX_OCI_ENABLED on the
-  # agent, and runs one overlaybd-ublkd sidecar per node. Nodes need KVM
-  # plus kernel ublk support. Pool fastlets set the flag separately
-  # (pools are not managed by this chart).
-  oci:
-    # -- Whether the node OCI stack (tools init + overlaybd-ublkd sidecar
-    # + agent flag + janitor oci-state-root) is installed
+  # -- OverlayBD on-demand block loading: installs the fsb-vm + OverlayBD
+  # tools bundle (init container), enables OverlayBD mode on the agent, and
+  # runs one overlaybd-ublkd sidecar per node. Nodes need KVM plus kernel ublk
+  # support. Pool fastlets enable OverlayBD separately (pools are not managed
+  # by this chart).
+  overlaybd:
+    # -- Whether the node OverlayBD stack (tools init + overlaybd-ublkd sidecar
+    # + agent flag + janitor state-root cleanup) is installed
     enabled: false
     # -- Shared overlaybd block cache capacity (OVERLAYBD_CACHE_SIZE_GB).
     cacheSizeGB: 16
-    # -- Target idle ublk device count when OCI is enabled. Set to 0 to disable pooling.
+    # -- Target idle ublk device count when OverlayBD is enabled. Set to 0 to disable pooling.
     poolLow: 4
     # -- Maximum idle ublk devices retained on release; not a Sandbox count limit. Must be >= poolLow.
     poolHigh: 8
@@ -340,5 +358,16 @@ runtime:
     # Check machine.rootfsSizeMiB in the snapfiles artifact's manifest.json:
     # for whole-GiB templates,
     # poolSizeGB = rootfsSizeMiB / 1024. This is unrelated to image layer size,
-    # disk usage or runtime.oci.cacheSizeGB, and is not inferred by Helm.
+    # disk usage or runtime.overlaybd.cacheSizeGB, and is not inferred by Helm.
     poolSizeGB: 2
+    # -- OverlayBD ublk user-recovery mode (OVERLAYBD_RECOVERY_MODE). "auto"
+    # preserves live /dev/ublkbN devices across overlaybd-ublkd restarts/crashes
+    # and requires Linux >= 6.6 with UBLK_F_USER_RECOVERY and
+    # UBLK_F_USER_RECOVERY_REISSUE (fails fast on unsupported kernels; set "off"
+    # on pre-6.6 nodes). Allowed values: "off", "auto", "manual".
+    recoveryMode: "auto"
+    # -- Seconds to wait for ublk user-recovery at overlaybd-ublkd startup
+    # (OVERLAYBD_RECOVERY_TIMEOUT). Integer between 1 and 600. Also scales the
+    # firecracker-agent readiness timeout and overlaybd-ublkd startupProbe
+    # window when recoveryMode is not "off".
+    recoveryTimeout: 60

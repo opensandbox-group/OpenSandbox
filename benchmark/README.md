@@ -26,7 +26,8 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 |-------|------------------|
 | `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
 | `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
-| `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, 24-layer squash) |
+| `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper), incompressible heavy dirty-upper + dirty-memory cases (`heavyCases`, including FSEP-0007 `immediate-resume` during `Publishing`), same-node concurrent pause contention (`concurrentPause`), and 24-layer squash chain |
+| `full-snapshot` | Full snapshot create (`mode=full`) and clone from `snapshotId` across baseline and incompressible heavy dirty-upper + dirty-memory workloads (`512 MiB` + `1024 MiB`), covering immediate clone during `Publishing` (FSEP-0007), clone after `Published`, cross-node clone, and disk + live memory continuity verification |
 | `rootfs-only-restore` | RootfsOnly snapshot create/fork across multi-GiB dirty uppers (`16 / 256 / 1024 / 4096 MiB` on a `20 GiB` sparse rootfs template), continuous external `execd` `/ping` + `/command` health/downtime probing (`source_health`), warm/cold cache, fan-out, cross-node, and resource overrides |
 | `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
 | `high-density-soak` | Multi-node active sandbox capacity, memory oversubscription ratios, Firecracker PSS/RSS, and OOM behavior |
@@ -34,6 +35,10 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 | `dataplane-microbench` | Guest CPU scaling, OverlayBD `ublk` 4K/1M I/O (`O_DIRECT`), and egress/proxy network throughput & RTT |
 | `noisy-neighbor` | Co-located victim exec latency degradation and failure delta under background CPU/disk/network aggressor load |
 | `rollout-disruption` | **Opt-in** (excluded from `--suite all`; run via `--suite rollout-disruption`): upgrade-time create outage windows (`max_outage_window_ms`), create success rate, and survivor continuity across `SandboxPool` rollouts, multi-Fastlet co-location, and `firecracker-runtime` DaemonSet upgrades |
+
+Each `density-ramp` stage reports `memory_delta_covered_sandboxes` alongside `live_sandboxes`. A sandbox is covered when its node is known and that node has valid `MemAvailable`, `Slab`, and `SUnreclaim` readings at both baseline and the stage. Coverage uses placements from the batch lookup and successful GET requests for unresolved sandboxes in the stage's telemetry sample of up to 32 sandboxes. The three per-sandbox delta fields (`delta_mem_available_mib_per_sbx`, `delta_slab_mib_per_sbx`, and `delta_sunreclaim_mib_per_sbx`) are present only when every live sandbox is covered and at least one is live. A reported `0` is a valid delta. When a delta is missing, Markdown and HTML reports show `N/A (covered/total)` where coverage is available.
+
+If any final sandbox placements are unknown, the placement summary merges the known nodes with GET results for unresolved sandboxes in a sample of up to 64 live sandboxes.
 
 ## Quick Start (`opensandbox-bench`)
 

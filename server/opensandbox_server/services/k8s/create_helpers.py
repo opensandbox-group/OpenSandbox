@@ -37,6 +37,7 @@ from opensandbox_server.services.helpers import (
     apply_execd_isolation_config,
     is_egress_forward_mode,
     split_egress_env,
+    scan_detection_egress_env,
     validate_forward_identity_value,
     validate_upstream_proxy_request,
 )
@@ -94,6 +95,8 @@ def _build_create_workload_context(
     )
     forward_mode = is_egress_forward_mode(app_config.egress)
     attach_egress = bool(request.network_policy) or forward_mode
+    if app_config.egress is not None and app_config.egress.scan_detection.mode != "off" and not attach_egress:
+        raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
     if attach_egress:
         egress_auth_token = egress_token_factory()
         annotations[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_auth_token
@@ -176,6 +179,7 @@ def _build_create_workload_context(
             auth_token=egress_auth_token,
             credential_proxy_enabled=credential_proxy_enabled,
             env=egress_env,
+            scan_env=scan_detection_egress_env(egress_config),
             disable_ipv6=egress_config.disable_ipv6,
             resource_requests=egress_config.requests,
             resource_limits=egress_config.limits,

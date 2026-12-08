@@ -17,10 +17,21 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.api.models.execd.Metrics
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxMetrics
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
@@ -32,15 +43,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.nio.charset.StandardCharsets
-import java.time.Duration
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 class MetricsAdapterTest {
     private lateinit var mockWebServer: MockWebServer
@@ -372,5 +374,114 @@ class MetricsAdapterTest {
                 assertNull(redirectedReq.getHeader("X-EXECD-ACCESS-TOKEN"))
             }
         }
+    }
+
+    @Test
+    fun `getMetrics preserves absent and measured throttling counters`() {
+        MockWebServer().use { server ->
+            server.start()
+            val address = "${server.hostName}:${server.port}"
+            val config = ConnectionConfig.builder().domain(address).protocol("http").build()
+            val provider = HttpClientProvider(config)
+            try {
+                val adapter = MetricsAdapter(provider, SandboxEndpoint(address))
+                val payload = """{"cpu_count":2,"cpu_used_pct":12.5,"mem_total_mib":1024,"mem_used_mib":300,"timestamp":100"""
+                for (expected in listOf(listOf(null, null, null, null), listOf(0L, 0L, 0L, 0L), listOf(4L, 2096L, 8L, 16000L))) {
+                    val suffix =
+                        if (expected[0] == null) {
+                            ""
+                        } else {
+                            """
+                            ,
+                            "cpu_nr_throttled":${expected[0]},
+                            "cpu_throttled_usec":${expected[1]},
+                            "workload_cpu_nr_throttled":${expected[2]},
+                            "workload_cpu_throttled_usec":${expected[3]}
+                            """.trimIndent()
+                        }
+                    server.enqueue(
+                        MockResponse().setHeader("Content-Type", "application/json").setBody("$payload$suffix}"),
+                    )
+
+                    val metrics = adapter.getMetrics("sb-1")
+
+                    assertEquals("/metrics", server.takeRequest().path)
+                    assertEquals(12.5f, metrics.cpuUsedPercentage)
+                    assertEquals(
+                        expected,
+                        listOf(
+                            metrics.cpuNrThrottled,
+                            metrics.cpuThrottledUsec,
+                            metrics.workloadCpuNrThrottled,
+                            metrics.workloadCpuThrottledUsec,
+                        ),
+                    )
+                }
+            } finally {
+                provider.close()
+            }
+        }
+    }
+
+    @Test
+    fun `legacy JVM constructor defaults throttling counters to absent`() {
+        val constructor =
+            SandboxMetrics::class.java.getConstructor(
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+            )
+        val metrics = constructor.newInstance(2f, 12.5f, 1024f, 300f, 100L)
+        assertNull(metrics.cpuNrThrottled)
+        assertNull(metrics.cpuThrottledUsec)
+        assertNull(metrics.workloadCpuNrThrottled)
+        assertNull(metrics.workloadCpuThrottledUsec)
+    }
+
+    @Test
+    fun `generated Metrics preserves legacy JVM constructor and copy signatures`() {
+        val type = Metrics::class.java
+        val parameters =
+            arrayOf(
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Float.TYPE,
+                java.lang.Long.TYPE,
+            )
+        val args = arrayOf(2f, 12.5f, 1024f, 300f, 100L)
+        val legacy = type.getConstructor(*parameters).newInstance(*args)
+        assertNull(legacy.cpuNrThrottled)
+
+        val payload =
+            """
+            {
+                "cpu_count": 2.0,
+                "cpu_used_pct": 12.5,
+                "mem_total_mib": 1024.0,
+                "mem_used_mib": 300.0,
+                "timestamp": 100,
+                "cpu_nr_throttled": 0,
+                "workload_cpu_throttled_usec": 80
+            }
+            """.trimIndent()
+        val measured = Json.decodeFromString(Metrics.serializer(), payload)
+        assertEquals(Json.parseToJsonElement(payload), Json.encodeToJsonElement(Metrics.serializer(), measured))
+        val copied = type.getMethod("copy", *parameters).invoke(measured, *args)
+        assertEquals(measured, copied)
+
+        val copyDefault =
+            type.getMethod("copy\$default", type, *parameters, java.lang.Integer.TYPE, Any::class.java)
+        assertEquals(measured.copy(timestamp = 200L), copyDefault.invoke(null, measured, 0f, 0f, 0f, 0f, 200L, 15, null))
+    }
+
+    @Test
+    fun `generated Metrics callable references keep their original arity`() {
+        val factory = ::Metrics
+        val duplicate = Metrics::copy
+        val metrics = factory(2f, 12.5f, 1024f, 300f, 100L)
+        assertEquals(200L, duplicate(metrics, 2f, 12.5f, 1024f, 300f, 200L).timestamp)
     }
 }

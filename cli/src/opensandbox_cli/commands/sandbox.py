@@ -42,6 +42,7 @@ from opensandbox_cli.utils import (
     DURATION,
     KEY_VALUE,
     handle_errors,
+    load_json_file,
     load_json_object,
     output_option,
     parse_nullable_duration,
@@ -329,15 +330,7 @@ def sandbox_create(
         credential_proxy_config = (
             CredentialProxyConfig(enabled=True) if credential_proxy else None
         )
-        volumes = None
-        if volumes_file:
-            with open(volumes_file) as f:
-                raw_volumes = json.load(f)
-            if not isinstance(raw_volumes, list):
-                raise click.ClickException(
-                    f"Volumes file must contain a JSON array, got {type(raw_volumes).__name__}."
-                )
-            volumes = [Volume(**item) for item in raw_volumes]
+        volumes = _load_volumes(volumes_file) if volumes_file else None
         secure_access = False
         lifecycle = None
 
@@ -439,8 +432,31 @@ def sandbox_create(
 
 
 def _load_network_policy(path: str) -> NetworkPolicy:
-    with open(path) as f:
-        return NetworkPolicy(**json.load(f))
+    data = load_json_object(path, "network policy file")
+    try:
+        return NetworkPolicy.model_validate(data)
+    except ValidationError as exc:
+        raise click.ClickException(
+            f"Invalid network policy file '{path}': {validation_message(exc)}"
+        ) from exc
+
+
+def _load_volumes(path: str) -> list[Volume]:
+    raw_volumes = load_json_file(path, "volumes file")
+    if not isinstance(raw_volumes, list):
+        raise click.ClickException(
+            f"Volumes file must contain a JSON array, got {type(raw_volumes).__name__}."
+        )
+    volumes = []
+    for index, item in enumerate(raw_volumes):
+        try:
+            volumes.append(Volume.model_validate(item))
+        except ValidationError as exc:
+            raise click.ClickException(
+                f"Invalid volume at index {index} in volumes file '{path}': "
+                f"{validation_message(exc)}"
+            ) from exc
+    return volumes
 
 
 _SANDBOX_REQUEST_FILE_FIELDS = (
@@ -991,7 +1007,7 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
-        obj.output.print_model(m, title="Sandbox Metrics")
+        obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()
 
@@ -1073,7 +1089,7 @@ def _render_stream_metric(obj: ClientContext, metric: SandboxMetrics) -> None:
         return
 
     if obj.output.fmt == "json":
-        click.echo(json.dumps(metric.model_dump(mode="json"), default=str))
+        click.echo(json.dumps(metric.model_dump(mode="json", exclude_none=True), default=str))
         return
 
-    obj.output.print_model(metric)
+    obj.output.print_dict(metric.model_dump(mode="json", exclude_none=True))

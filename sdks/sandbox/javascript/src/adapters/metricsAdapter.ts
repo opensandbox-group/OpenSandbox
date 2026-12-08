@@ -49,13 +49,26 @@ function normalizeMetrics(m: ApiMetricsOk): SandboxMetrics {
   const memoryTotalMiB = m.mem_total_mib ?? 0;
   const memoryUsedMiB = m.mem_used_mib ?? 0;
   const timestamp = m.timestamp ?? 0;
-  return {
+  const metrics: SandboxMetrics = {
     cpuCount: Number(cpuCount),
     cpuUsedPercentage: Number(cpuUsedPercentage),
     memoryTotalMiB: Number(memoryTotalMiB),
     memoryUsedMiB: Number(memoryUsedMiB),
     timestamp: Number(timestamp),
   };
+  if (m.cpu_nr_throttled != null) {
+    metrics.cpuNrThrottled = Number(m.cpu_nr_throttled);
+  }
+  if (m.cpu_throttled_usec != null) {
+    metrics.cpuThrottledUsec = Number(m.cpu_throttled_usec);
+  }
+  if (m.workload_cpu_nr_throttled != null) {
+    metrics.workloadCpuNrThrottled = Number(m.workload_cpu_nr_throttled);
+  }
+  if (m.workload_cpu_throttled_usec != null) {
+    metrics.workloadCpuThrottledUsec = Number(m.workload_cpu_throttled_usec);
+  }
+  return metrics;
 }
 
 function tryNormalizeStreamMetrics(raw: unknown): SandboxMetrics | undefined {

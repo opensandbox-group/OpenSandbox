@@ -203,8 +203,7 @@ All keys are optional. A missing file or a missing key falls back to the default
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `upper_root` | string | `"/var/lib/execd/isolation"` | Parent directory for per-isolated-session overlay upper directories. |
-| `upper_max_bytes` | int | `8589934592` (8 GiB) | Allocation-time threshold for total overlay upper size. Existing sessions may exceed it; `0` disables the check. |
-| `diff_max_bytes` | int | `4294967296` (4 GiB) | Maximum size of a tar.gz session diff. |
+| `upper_max_bytes` | int | `8589934592` (8 GiB) | Soft allocation-time threshold for total overlay upper size, sampled asynchronously on a 5 s cache TTL. Admissions within a sampling window are not blocked and existing sessions may exceed it; once a scan commits usage at or above the limit (or fails), new sessions are rejected until usage recovers. `0` disables the check. |
 | `allowed_writable` | []string | `["/workspace", "/mnt", "/media", "/data"]` | Paths callers may bind writable, and the writable base for Landlock. **Setting it replaces the default — no merging.** `[]` rejects all writable binds. |
 
 ### `[seccomp]`

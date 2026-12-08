@@ -29,9 +29,11 @@ import (
 )
 
 func TestRestartRecycler(t *testing.T) {
+	now := metav1.Now()
 	tests := []struct {
 		name           string
 		pod            *corev1.Pod
+		expectRestart  bool
 		handlerStatus  *restart.Status
 		handlerErr     error
 		wantState      string
@@ -46,14 +48,43 @@ func TestRestartRecycler(t *testing.T) {
 			wantNeedDelete: false,
 		},
 		{
+			name: "PodWithDeletionTimestamp_RecyclingWithoutRestart",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1", DeletionTimestamp: &now},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+			wantState:      StateRecycling,
+			wantNeedDelete: false,
+		},
+		{
+			name: "PodTerminalPhaseFailed_NeedDelete",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1"},
+				Status:     corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+			wantState:      stateFailed,
+			wantNeedDelete: true,
+		},
+		{
+			name: "PodTerminalPhaseSucceeded_NeedDelete",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1"},
+				Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+			},
+			wantState:      stateFailed,
+			wantNeedDelete: true,
+		},
+		{
 			name:          "HandlerSucceeded",
 			pod:           &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}},
+			expectRestart: true,
 			handlerStatus: &restart.Status{State: restart.StateSucceeded},
 			wantState:     StateSucceeded,
 		},
 		{
 			name:           "HandlerFailed_NeedDelete",
 			pod:            &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}},
+			expectRestart:  true,
 			handlerStatus:  &restart.Status{State: restart.StateFailed},
 			wantState:      stateFailed,
 			wantNeedDelete: true,
@@ -61,12 +92,14 @@ func TestRestartRecycler(t *testing.T) {
 		{
 			name:          "HandlerRecycling",
 			pod:           &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}},
+			expectRestart: true,
 			handlerStatus: &restart.Status{State: restart.StateRestarting},
 			wantState:     StateRecycling,
 		},
 		{
 			name:          "HandlerError",
 			pod:           &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}},
+			expectRestart: true,
 			handlerErr:    assert.AnError,
 			wantErr:       true,
 			wantNilStatus: true,
@@ -77,7 +110,7 @@ func TestRestartRecycler(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockHandler := restart.NewMockHandler(ctrl)
-			if tt.pod != nil {
+			if tt.expectRestart {
 				mockHandler.EXPECT().
 					TryRestart(gomock.Any(), pool, tt.pod, gomock.Any()).
 					Return(tt.handlerStatus, tt.handlerErr)

@@ -176,7 +176,7 @@ snapshot_verify() {
 	# bootstrap; the snapshot must carry the recorded policy at dump time;
 	# the restored sandbox must run EXACTLY that policy (post-dump rules out);
 	# rule updates on a deleted sandbox must be rejected with 404.
-	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code
+	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	# Snapshot sets are multi-GiB: drop stale ones from earlier runs before
 	# this verify adds its own (baseline template kept).
 	prune_artifact_store
@@ -220,13 +220,14 @@ snapshot_verify() {
 		|| fail "snapshot create failed for $source_id"
 	SNAPSHOT_ID="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$SNAPSHOT_ID" && "$SNAPSHOT_ID" != "null" ]] || fail "snapshot create carried no id"
-	[[ "$(printf '%s' "$out" | jq -r '.status')" == "Creating" ]] \
-		|| fail "snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	create_state="$(printf '%s' "$out" | jq -r '.status')"
+	[[ "$create_state" == "Creating" || "$create_state" == "Ready" ]] \
+		|| fail "snapshot create returned unexpected state '$create_state': $(printf '%s' "$out" | head -c 300)"
 
-	# 2. Re-entry during the dump window: FastPath fences with 409 once the
-	# CR is cache-visible; with cache lag it is accepted (202) and the
-	# pause window resolves it to a terminal phase later.
-	reentry_out="$(curl -sS -m 60 -w '\n%{http_code}' -X POST \
+	# 2. Re-entry during capture/publishing: FastPath fences with 409 while the
+	# first snapshot is non-terminal; if already Succeeded (or cache lag), 202
+	# is accepted and tracked to completion below.
+	reentry_out="$(curl -sS -m 120 -w '\n%{http_code}' -X POST \
 		-H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" -H "Content-Type: application/json" \
 		-d '{"name":"env-verify-reentry"}' "$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null || true)"
 	reentry_code="$(printf '%s' "$reentry_out" | tail -n1)"
@@ -239,17 +240,19 @@ snapshot_verify() {
 			SNAPSHOT_EXTRA="$(printf '%s' "$reentry_out" | jq -r '.id' 2>/dev/null || true)"
 			[[ -n "$SNAPSHOT_EXTRA" && "$SNAPSHOT_EXTRA" != "null" ]] \
 				|| fail "re-entry snapshot POST returned 202 without an id: $(printf '%s' "$reentry_out" | head -c 300)"
-			log "verify (snapshot): re-entry accepted during fence cache lag ($SNAPSHOT_EXTRA); terminal outcome asserted below"
+			log "verify (snapshot): re-entry accepted ($SNAPSHOT_EXTRA); terminal outcome asserted below"
 			;;
 		*)
 			fail "re-entry snapshot POST returned unexpected HTTP ${reentry_code:-none}: $(printf '%s' "$reentry_out" | head -c 300)"
 			;;
 	esac
 
-	wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	if [[ "$create_state" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	fi
 	t2="$(now_ms)"
-	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms"
-	pass "snapshot: create -> Creating -> watcher -> Ready"
+	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms (initial=$create_state)"
+	pass "snapshot: create ($create_state) -> Ready"
 
 	wait_for "source sandbox Running again after the snapshot" 120 sandbox_running
 	wait_for "source sandbox execd /ping 200 after the snapshot" 100 execd_ping_ok

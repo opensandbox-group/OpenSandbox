@@ -19,6 +19,7 @@ BatchSandbox-based workload provider implementation.
 import logging
 import json
 import shlex
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Dict, List, Any, Optional
 
@@ -65,7 +66,10 @@ from opensandbox_server.services.k8s.client import (
 )
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
+    validate_scan_quarantine_pod_spec,
+    validate_scan_sidecar_spec,
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     allocated_pod_names,
@@ -73,7 +77,6 @@ from opensandbox_server.services.k8s.workload_mapper import (
 )
 from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.runtime_class import (
-    BATCHSANDBOX_NAME_LABEL,
     RuntimeClassLookupError,
     is_gvisor_handler,
     source_pod_runtime,
@@ -131,6 +134,17 @@ _PUBLIC_STATE_BY_PHASE = {
     # A workload whose main container exited 0 is terminal; report it with the
     # existing terminal vocabulary instead of a running state.
     "Completed": "Terminated",
+}
+
+# The condition the controller turns on when a sandbox enters each phase. False
+# conditions are dropped, so its lastTransitionTime marks the phase change.
+_TRANSITION_CONDITIONS_BY_PHASE = {
+    "Succeed": ["Ready"],
+    "Running": ["Ready"],
+    "Pausing": ["Progressing"],
+    "Paused": ["Paused"],
+    "Resuming": ["Progressing"],
+    "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
 }
 
 
@@ -292,7 +306,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 _, _, security_context = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
             return
-        if is_egress_forward_mode(self.egress_config):
+        if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -460,9 +474,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
         has_egress = egress_settings is not None
         is_forward = egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD
-        if is_forward and windows_profile:
+        if (is_forward or (egress_settings is not None and egress_settings.scan_quarantine)) and windows_profile:
+            reason = 'egress.mode = "forward"' if is_forward else "scan quarantine is enabled"
             raise ValueError(
-                'Windows sandbox profile is not supported when egress.mode = "forward": '
+                f"Windows sandbox profile is not supported when {reason}: "
                 "it requires privileged mode, NET_ADMIN, and NET_RAW"
             )
         disable_ipv6_for_egress = (
@@ -489,7 +504,7 @@ class BatchSandboxProvider(WorkloadProvider):
             env=main_env,
             resource_limits=resource_limits,
             has_network_policy=has_egress,
-            drop_net_raw=is_forward,
+            drop_net_raw=is_forward or (egress_settings is not None and egress_settings.scan_quarantine),
             isolation_enabled=isolation_enabled,
             image_pull_policy=self.image_pull_policy,
             resource_requests=resource_requests or None,
@@ -588,6 +603,7 @@ class BatchSandboxProvider(WorkloadProvider):
         if annotations:
             runtime_manifest["metadata"]["annotations"] = annotations
 
+        trusted_scan_init = deepcopy(pod_spec.get("initContainers") or [])
         batchsandbox = self.template_manager.merge_with_runtime_values(runtime_manifest)
         if expires_at is None:
             batchsandbox["spec"].pop("expireTime", None)
@@ -613,6 +629,14 @@ class BatchSandboxProvider(WorkloadProvider):
                     'BatchSandbox template cannot set spec.shardPatches when egress.mode = "forward"'
                 )
             validate_forward_mode_pod_spec(merged_pod_spec)
+        if egress_settings is not None:
+            validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
+            if egress_settings.scan_env and (merged_spec.get("poolRef") or merged_spec.get("shardPatches")):
+                raise ValueError("scan detection cannot use poolRef or shardPatches")
+        if egress_settings is not None and egress_settings.scan_quarantine:
+            if merged_spec.get("poolRef") or merged_spec.get("shardPatches"):
+                raise ValueError("scan quarantine cannot use poolRef or shardPatches")
+            validate_scan_quarantine_pod_spec(merged_pod_spec, trusted_scan_init)
         if platform is not None and not windows_profile:
             WorkloadProvider.ensure_platform_compatible_with_affinity(merged_pod_spec, platform)
 
@@ -1035,6 +1059,15 @@ class BatchSandboxProvider(WorkloadProvider):
                     return message
         return None
 
+    @classmethod
+    def _phase_transition_time(
+        cls, phase: str, conditions: List[Dict[str, Any]]
+    ) -> Optional[str]:
+        condition_types = _TRANSITION_CONDITIONS_BY_PHASE.get(phase)
+        if not condition_types:
+            return None
+        return cls._first_true_condition_text(conditions, condition_types, "lastTransitionTime")
+
     @staticmethod
     def _completed_condition(conditions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """The Ready condition (reason=Completed) that the controller records when
@@ -1136,6 +1169,7 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot pause sandbox in phase {phase}")
 
+        reject_quarantine_pause_resume(batchsandbox, "template")
         self._reject_unsupported_pause_runtime(batchsandbox, sandbox_id, namespace)
 
         if pause_failed:
@@ -1217,6 +1251,7 @@ class BatchSandboxProvider(WorkloadProvider):
         else:
             raise ValueError(f"Cannot resume sandbox in phase {phase}, expected Paused")
 
+        reject_quarantine_pause_resume(batchsandbox, "template")
         if resume_failed:
             self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
             logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
@@ -1344,7 +1379,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 "message": self._first_true_condition_text(
                     conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
                 ) or "Operation failed",
-                "last_transition_at": creation_timestamp,
+                "last_transition_at": (
+                    self._phase_transition_time(phase, conditions) or creation_timestamp
+                ),
             }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
@@ -1379,7 +1416,9 @@ class BatchSandboxProvider(WorkloadProvider):
 
         if phase in phase_map and phase != "Pending":
             reason, message = phase_map[phase]
-            last_transition_at = creation_timestamp
+            last_transition_at = (
+                self._phase_transition_time(phase, conditions) or creation_timestamp
+            )
             if phase == "Completed":
                 # Prefer the controller's completion detail (pod, container, exit
                 # code, finishedAt) recorded on the Ready condition, and report the
