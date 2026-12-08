@@ -317,18 +317,7 @@ func (m *Manager) commitDomainObservationLocked(domain string, deadlines map[net
 			}
 		}
 	} else if len(m.domains) >= maxResolvedDomains {
-		evicted := false
-		for candidate, tracked := range m.domains {
-			if _, keep := protected[candidate]; keep {
-				continue
-			}
-			if !m.entryHoldsDomainCapacityLocked(tracked, now) {
-				delete(m.domains, candidate)
-				evicted = true
-				break
-			}
-		}
-		if !evicted {
+		if !m.evictExpiredDomainLocked(now, protected) {
 			return
 		}
 	}
@@ -794,7 +783,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 	}
 	for _, req := range admitted {
 		if req.canceled {
-			m.recordCanceledPermitsLocked(req, confirmed, commitNow)
+			m.recordCanceledPermitsLocked(req, confirmed, commitNow, batchDomains)
 			continue
 		}
 		if req.trackDomain {
@@ -826,7 +815,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 // recordCanceledPermitsLocked tracks addresses a canceled co-waiter's batch
 // installed in the kernel as non-renewable leases, so revocation teardown sees
 // them without feeding unacknowledged entries to background renewal.
-func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time, now time.Time) {
+func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time, now time.Time, protected map[string]struct{}) {
 	if !req.trackDomain {
 		return
 	}
@@ -837,7 +826,7 @@ func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip
 		}
 		if entry == nil {
 			if entry = m.domains[req.domain]; entry == nil {
-				if len(m.domains) >= maxResolvedDomains && !m.evictExpiredDomainLocked(now) {
+				if len(m.domains) >= maxResolvedDomains && !m.evictExpiredDomainLocked(now, protected) {
 					return
 				}
 				entry = &resolvedDomain{addresses: make(map[netip.Addr]domainLease)}
@@ -865,9 +854,9 @@ func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip
 	}
 }
 
-func (m *Manager) evictExpiredDomainLocked(now time.Time) bool {
+func (m *Manager) evictExpiredDomainLocked(now time.Time, protected map[string]struct{}) bool {
 	for name, tracked := range m.domains {
-		if !m.entryHoldsDomainCapacityLocked(tracked, now) {
+		if _, keep := protected[name]; !keep && !m.entryHoldsDomainCapacityLocked(tracked, now) {
 			delete(m.domains, name)
 			return true
 		}

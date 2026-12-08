@@ -1063,9 +1063,13 @@ func TestRecordCanceledPermits_ReclaimsExpiredSlotsAndDomains(t *testing.T) {
 	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
 	now := m.tracker.now()
 	old, fresh := now.Add(-time.Hour), now.Add(time.Minute)
-	cancel := func(domain string, addr netip.Addr) {
+	cancel := func(domain string, addr netip.Addr, protected ...string) {
 		req := &grantReq{trackDomain: true, domain: domain, deadlines: map[netip.Addr]time.Time{addr: fresh}}
-		m.recordCanceledPermitsLocked(req, map[netip.Addr]time.Time{addr: fresh}, now)
+		keep := map[string]struct{}{}
+		for _, p := range protected {
+			keep[p] = struct{}{}
+		}
+		m.recordCanceledPermitsLocked(req, map[netip.Addr]time.Time{addr: fresh}, now, keep)
 	}
 	full := &resolvedDomain{addresses: map[netip.Addr]domainLease{}}
 	for i := range maxDomainAddresses {
@@ -1080,6 +1084,9 @@ func TestRecordCanceledPermits_ReclaimsExpiredSlotsAndDomains(t *testing.T) {
 	require.Contains(t, full.addresses, slotAddr, "expired slot must be reclaimed at 64 addresses")
 	require.Len(t, full.addresses, maxDomainAddresses)
 	full.addresses = map[netip.Addr]domainLease{slotAddr: {dnsUntil: old}}
+	cancel("skipped.example.com", newAddr, "full.example.com") // the only expired victim is protected by the batch
+	require.Contains(t, m.domains, "full.example.com")
+	require.NotContains(t, m.domains, "skipped.example.com")
 	cancel("new.example.com", newAddr)
 	require.Len(t, m.domains, maxResolvedDomains, "canceled grants must not grow m.domains")
 	history, _ := m.snapshotResolvedDomainsLocked(now)
