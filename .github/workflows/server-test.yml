@@ -158,6 +158,70 @@ jobs:
         run: |
           cat server/app.log
 
+  image-random-uid:
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Build server image
+        run: docker build -t opensandbox/server:uid-test server
+
+      - name: Run the server as an arbitrary UID in group 0
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/uid-test.toml <<'EOF'
+          [server]
+          host = "0.0.0.0"
+          port = 8080
+          api_key = ""
+
+          [log]
+          level = "INFO"
+
+          [runtime]
+          type = "docker"
+          execd_image = "opensandbox/execd:latest"
+
+          [store]
+          type = "sqlite"
+          path = "~/.opensandbox/opensandbox.db"
+          EOF
+
+          # The server runs as a random UID in group 0; add the socket's group
+          # so it can create its Docker client.
+          SOCK_GID=$(stat -c '%g' /var/run/docker.sock)
+          docker run -d --name osb-uid-test \
+            --user 1000660000:0 \
+            --group-add "$SOCK_GID" \
+            -e OPENSANDBOX_INSECURE_SERVER=YES \
+            -p 8080:8080 \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp/uid-test.toml:/etc/opensandbox/config.toml:ro \
+            opensandbox/server:uid-test
+
+          trap 'docker logs osb-uid-test || true; docker rm -f osb-uid-test || true' EXIT
+
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8080/health > /dev/null 2>&1; then
+              echo "server ready after ${i}s"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "server did not become ready in 60s"
+              exit 1
+            fi
+            sleep 1
+          done
+
+          docker exec osb-uid-test test -f /root/.opensandbox/opensandbox.db
+          docker exec osb-uid-test stat -c '%a %u %g %n' \
+            /root /root/.opensandbox /root/.opensandbox/opensandbox.db
+
   postgresql-integration:
     needs: changes
     if: needs.changes.outputs.relevant == 'true'
