@@ -21,6 +21,9 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
+// errDestinationExists marks a move refused because its destination is taken.
+var errDestinationExists = errors.New("destination path already exists")
+
 func validateRenameFiles(request []model.RenameFileItem) error {
 	for _, item := range request {
 		if item.Src == "" || item.Dest == "" {

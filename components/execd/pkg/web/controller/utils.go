@@ -152,7 +152,7 @@ func RenameFile(item model.RenameFileItem) error {
 	}
 
 	if _, err := os.Stat(dstPath); err == nil {
-		return fmt.Errorf("destination path already exists: %s", item.Dest)
+		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
 	if err := os.Rename(srcPath, dstPath); err != nil {
