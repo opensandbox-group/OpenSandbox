@@ -66,9 +66,10 @@ type ConcurrentPauseSandboxResult struct {
 
 // ConcurrentPauseSummary summarizes concurrent same-node pause contention.
 type ConcurrentPauseSummary struct {
-	Concurrency     int                            `json:"concurrency"`
-	TargetNode      string                         `json:"target_node,omitempty"`
-	DirtyUpperMiB   int                            `json:"dirty_upper_mib"`
+	Concurrency      int                            `json:"concurrency"`
+	TargetNode       string                         `json:"target_node,omitempty"`
+	SameNodeFallback bool                           `json:"same_node_fallback,omitempty"`
+	DirtyUpperMiB    int                            `json:"dirty_upper_mib"`
 	DirtyMemoryMiB  int                            `json:"dirty_memory_mib"`
 	Incompressible  bool                           `json:"incompressible"`
 	WallMs          float64                        `json:"wall_ms"`
@@ -750,28 +751,16 @@ func (s *pauseResumeSuite) runConcurrentPause(
 		if err != nil {
 			errCode, _, _, _ := ClassifyError(err)
 			errCounts[errCode]++
-			summary.Failed++
-			summary.Sandboxes = append(summary.Sandboxes, ConcurrentPauseSandboxResult{
-				Status: "error",
-				Error:  fmt.Sprintf("create concurrent sandbox: %v", err),
-			})
 			samples = append(samples, newOperationSample("concurrent_pause_create", "", 0, "", err))
-			return summary, samples, errCounts
+			continue
 		}
 		node, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
 		marker := fmt.Sprintf("osb-conc-%d-%d", i, time.Now().UnixNano())
 		if err := preparePauseState(ctx, client, cRes.Execd, marker, cfg.DirtyUpperMiB, cfg.DirtyMemoryMiB, cfg.Incompressible); err != nil {
 			errCode, _, _, _ := ClassifyError(err)
 			errCounts[errCode]++
-			summary.Failed++
-			summary.Sandboxes = append(summary.Sandboxes, ConcurrentPauseSandboxResult{
-				SandboxID: cRes.SandboxID,
-				Node:      node,
-				Status:    "error",
-				Error:     fmt.Sprintf("prepare concurrent state: %v", err),
-			})
 			samples = append(samples, newOperationSample("concurrent_pause_prepare", cRes.SandboxID, 0, "", err))
-			return summary, samples, errCounts
+			continue
 		}
 		byNode[node] = append(byNode[node], preparedSbx{id: cRes.SandboxID, node: node})
 		if len(byNode[node]) >= cfg.Concurrency {
@@ -782,13 +771,18 @@ func (s *pauseResumeSuite) runConcurrentPause(
 	}
 
 	if len(victims) < cfg.Concurrency {
-		// Fall back to the fullest node bucket if cluster topology prevented exact same-node placement.
+		// Fall back to the fullest node bucket if cluster topology or transient errors prevented exact same-node placement.
 		for node, list := range byNode {
 			if len(list) > len(victims) {
 				summary.TargetNode = node
 				victims = list
 			}
 		}
+		if len(victims) == 0 {
+			summary.Failed = cfg.Concurrency
+			return summary, samples, errCounts
+		}
+		summary.SameNodeFallback = true
 	}
 
 	results := make([]ConcurrentPauseSandboxResult, len(victims))
@@ -865,12 +859,13 @@ func preparePauseState(ctx context.Context, client *BenchClient, execd *opensand
 	}
 
 	// Start a live in-memory marker process whose PID and environment survive Full pause/resume.
-	// When dirtyMemMiB > 0, allocate non-zero random guest RAM before writing /tmp/bench-mem.pid so
-	// Firecracker's memory snapshot captures real dirty pages instead of sparse zero holes.
+	// When dirtyMemMiB > 0, allocate fresh per-MiB random guest RAM before writing /tmp/bench-mem.pid so
+	// Firecracker's memory snapshot captures full-entropy dirty pages instead of sparse zero holes or
+	// periodic copies.
 	var bgCmd string
 	if dirtyMemMiB > 0 {
 		bgCmd = fmt.Sprintf(
-			"BENCH_MEM_MARKER=%s python3 -c 'import os, time; buf = bytearray(os.urandom(1024*1024)) * %d; open(\"/tmp/bench-mem.pid\", \"w\").write(str(os.getpid())); time.sleep(3600)'",
+			"BENCH_MEM_MARKER=%s python3 -c 'import os, time; bufs = [os.urandom(1024*1024) for _ in range(%d)]; open(\"/tmp/bench-mem.pid\", \"w\").write(str(os.getpid())); time.sleep(3600)'",
 			marker, dirtyMemMiB,
 		)
 	} else {
