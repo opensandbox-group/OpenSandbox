@@ -292,6 +292,7 @@ func (c *BenchClient) Hooks() BenchHooks {
 // CreateOptions configures a single benchmark sandbox creation + readiness probe.
 type CreateOptions struct {
 	TemplateID            string
+	SnapshotID            string
 	Image                 string
 	TimeoutSeconds        int
 	ResourceLimits        opensandbox.ResourceLimits
@@ -503,7 +504,12 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		Metadata:   opts.Metadata,
 		Extensions: opts.Extensions,
 	}
-	if opts.TemplateID != "" {
+	if opts.SnapshotID != "" {
+		req.SnapshotID = opts.SnapshotID
+		if len(opts.ResourceLimits) > 0 {
+			req.ResourceLimits = opts.ResourceLimits
+		}
+	} else if opts.TemplateID != "" {
 		req.TemplateID = opts.TemplateID
 	} else {
 		image := opts.Image
@@ -790,6 +796,18 @@ func (c *BenchClient) runCommand(ctx context.Context, execd *opensandbox.ExecdCl
 	return res, nil
 }
 
+// PauseImmediate issues POST /v1/sandboxes/{id}/pause and returns as soon as the API acknowledges
+// (entering RuntimePublishing on FSEP-0007 or Paused on synchronous backends) without waiting for
+// background OCI upload completion.
+func (c *BenchClient) PauseImmediate(ctx context.Context, sandboxID string) (*PauseResult, error) {
+	tStart := time.Now()
+	if err := c.lifecycle.PauseSandbox(ctx, sandboxID); err != nil {
+		return &PauseResult{APIAckMs: msSince(tStart)}, err
+	}
+	ackMs := msSince(tStart)
+	return &PauseResult{APIAckMs: ackMs, TotalMs: ackMs}, nil
+}
+
 // Pause issues POST /v1/sandboxes/{id}/pause and polls GET /v1/sandboxes/{id} until state == Paused.
 func (c *BenchClient) Pause(ctx context.Context, sandboxID string, pollInterval, timeout time.Duration) (*PauseResult, error) {
 	if pollInterval <= 0 {
@@ -851,6 +869,63 @@ func (c *BenchClient) Resume(ctx context.Context, sandboxID string, pollInterval
 		FirstPingMs: msSince(tStart),
 		Execd:       execd,
 	}, nil
+}
+
+// WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
+// to remote storage (State == Ready and Reason != "snapshot_runtime_publishing"), or enters a terminal error.
+func (c *BenchClient) WaitSnapshotPublished(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultReadinessPollInterval
+	}
+	for {
+		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		switch info.Status.State {
+		case opensandbox.SnapshotStateReady:
+			if info.Status.Reason != "snapshot_runtime_publishing" {
+				return info, nil
+			}
+		case opensandbox.SnapshotStateFailed:
+			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
+		}
+		if err := sleepWithContext(ctx, pollInterval); err != nil {
+			return nil, fmt.Errorf("wait snapshot %s published: %w", snapshotID, err)
+		}
+	}
+}
+
+// WaitSnapshotReady polls GET /v1/snapshots/{id} until state == Ready or terminal error.
+func (c *BenchClient) WaitSnapshotReady(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultReadinessPollInterval
+	}
+	for {
+		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		switch info.Status.State {
+		case opensandbox.SnapshotStateReady:
+			return info, nil
+		case opensandbox.SnapshotStateFailed:
+			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
+		}
+		if err := sleepWithContext(ctx, pollInterval); err != nil {
+			return nil, fmt.Errorf("wait snapshot %s ready: %w", snapshotID, err)
+		}
+	}
+}
+
+// BestEffortDeleteSnapshot deletes a snapshot without failing the caller on error.
+func (c *BenchClient) BestEffortDeleteSnapshot(snapshotID string) {
+	if snapshotID == "" {
+		return
+	}
+	dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = c.lifecycle.DeleteSnapshot(dCtx, snapshotID)
 }
 
 // Delete terminates a sandbox.
