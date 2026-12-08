@@ -92,6 +92,13 @@ type SandboxSnapshotReconciler struct {
 
 	// SnapshotRegistryInsecure controls whether image-committer uses insecure registry mode.
 	SnapshotRegistryInsecure bool
+
+	// SnapshotExcludeContainers lists container names (for example platform sidecars
+	// such as "egress") excluded from SandboxSnapshot commits. Skipping ephemeral
+	// proxy sidecars prevents committing runtime secrets (such as per-sandbox MITM CA
+	// private keys), avoids freezing proxy traffic during commit, and avoids pushing
+	// unused sidecar snapshot images.
+	SnapshotExcludeContainers []string
 }
 
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots,verbs=get;list;watch;create;update;patch;delete

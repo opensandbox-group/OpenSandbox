@@ -31,6 +31,8 @@ opensandbox-controller:
       registry: ""
       # -- Go named-field template for snapshot image URIs. Empty preserves default naming.
       imageURITemplate: ""
+      # -- Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). Empty snapshots all containers.
+      excludeContainers: []
       # -- Use insecure registry mode when pushing snapshot images.
       registryInsecure: false
       # -- Secret name used by commit Jobs to push snapshot images.

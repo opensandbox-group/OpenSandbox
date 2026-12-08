@@ -165,3 +165,51 @@ func TestControllerRejectsInvalidInformerSelectors(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSnapshotExcludeContainers(t *testing.T) {
+	got, err := parseSnapshotExcludeContainers("")
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	got, err = parseSnapshotExcludeContainers("   ")
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	got, err = parseSnapshotExcludeContainers("egress")
+	require.NoError(t, err)
+	require.Equal(t, []string{"egress"}, got)
+
+	got, err = parseSnapshotExcludeContainers(" egress , task-executor , egress ")
+	require.NoError(t, err)
+	require.Equal(t, []string{"egress", "task-executor"}, got)
+
+	for _, invalid := range []string{
+		",",
+		"  ,  , ",
+		"egress,",
+		"egress,,metrics",
+		"egress;metrics",
+		"Egress",
+		"*",
+		"egress/sidecar",
+		"-egress",
+		"egress metrics",
+	} {
+		t.Run("invalid_"+invalid, func(t *testing.T) {
+			got, err := parseSnapshotExcludeContainers(invalid)
+			require.Error(t, err)
+			require.Nil(t, got)
+		})
+	}
+}
+
+func TestControllerRejectsInvalidSnapshotExcludeContainers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "run-controller", "--snapshot-exclude-containers=egress;metrics")
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, 1, exitErr.ExitCode(), "%s", output)
+	require.Contains(t, string(output), "invalid --snapshot-exclude-containers")
+}

@@ -41,6 +41,8 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
 
+const primarySandboxContainerName = "sandbox"
+
 // handlePending resolves the source Pod and creates the commit Job.
 func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -105,7 +107,28 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
 		return ctrl.Result{}, nil
 	}
-	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
+	excluded := r.excludedSnapshotContainerSet()
+	if protected := protectedSnapshotContainerName(snapshotFormat, workloadContract, sourceContainers, pod.Spec.Containers); protected != "" {
+		if _, ok := excluded[protected]; ok {
+			msg := fmt.Sprintf("primary workload container %q cannot be excluded by snapshot-exclude-containers", protected)
+			if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", msg); statusErr != nil {
+				return ctrl.Result{}, fmt.Errorf("persist snapshot container filter failure: %w", statusErr)
+			}
+			return ctrl.Result{}, nil
+		}
+	}
+	targetContainers, excludedContainers := filterSnapshotContainers(sourceContainers, excluded)
+	if len(excludedContainers) > 0 {
+		log.Info("Excluding containers from snapshot", "sandbox", bs.Name, "excludedContainers", excludedContainers)
+	}
+	if len(targetContainers) == 0 {
+		msg := fmt.Sprintf("all containers in BatchSandbox %s (%s) were excluded by snapshot-exclude-containers", bs.Name, strings.Join(excludedContainers, ", "))
+		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotContainerFilter", msg); statusErr != nil {
+			return ctrl.Result{}, fmt.Errorf("persist excluded container failure: %w", statusErr)
+		}
+		return ctrl.Result{}, nil
+	}
+	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, targetContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
 	if err != nil {
 		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
 			return ctrl.Result{}, fmt.Errorf("persist snapshot image validation failure: %w", statusErr)
@@ -954,6 +977,76 @@ func imageCommitterEnvValue(job *batchv1.Job, name string) string {
 		}
 	}
 	return ""
+}
+
+func (r *SandboxSnapshotReconciler) excludedSnapshotContainerSet() map[string]struct{} {
+	if len(r.SnapshotExcludeContainers) == 0 {
+		return nil
+	}
+	excluded := make(map[string]struct{}, len(r.SnapshotExcludeContainers))
+	for _, name := range r.SnapshotExcludeContainers {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			excluded[trimmed] = struct{}{}
+		}
+	}
+	if len(excluded) == 0 {
+		return nil
+	}
+	return excluded
+}
+
+// protectedSnapshotContainerName returns the primary container that must never
+// be excluded from a snapshot: the QEMU VM container for qemu-v1 snapshots,
+// OpenSandbox's "sandbox" container when present, or the first container in
+// podContainers that is also present in sourceContainers (honoring shardPatches
+// container ordering while ignoring webhook-injected sidecars absent from the
+// template), falling back to sourceContainers[0].
+func protectedSnapshotContainerName(
+	snapshotFormat sandboxv1alpha1.SandboxSnapshotFormat,
+	workloadContract snapshotcontract.WorkloadContract,
+	sourceContainers []corev1.Container,
+	podContainers []corev1.Container,
+) string {
+	if snapshotFormat == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 && workloadContract.QEMU != nil {
+		return strings.TrimSpace(workloadContract.QEMU.ContainerName)
+	}
+	if hasContainerNamed(sourceContainers, primarySandboxContainerName) {
+		return primarySandboxContainerName
+	}
+	for _, c := range podContainers {
+		if name := strings.TrimSpace(c.Name); name != "" && hasContainerNamed(sourceContainers, name) {
+			return name
+		}
+	}
+	if len(sourceContainers) > 0 {
+		return strings.TrimSpace(sourceContainers[0].Name)
+	}
+	return ""
+}
+
+func hasContainerNamed(containers []corev1.Container, name string) bool {
+	for _, c := range containers {
+		if strings.TrimSpace(c.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func filterSnapshotContainers(sourceContainers []corev1.Container, excluded map[string]struct{}) ([]corev1.Container, []string) {
+	if len(excluded) == 0 {
+		return sourceContainers, nil
+	}
+	included := make([]corev1.Container, 0, len(sourceContainers))
+	var skipped []string
+	for _, c := range sourceContainers {
+		if _, ok := excluded[strings.TrimSpace(c.Name)]; ok {
+			skipped = append(skipped, c.Name)
+			continue
+		}
+		included = append(included, c)
+	}
+	return included, skipped
 }
 
 func (r *SandboxSnapshotReconciler) getJobName(snapshot *sandboxv1alpha1.SandboxSnapshot) string {

@@ -3904,3 +3904,139 @@ func TestBuildRuntimeView_ImagePullProgressOnlyMovesUp(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchSandboxResume_PreservesExcludedEgressSidecarImage(t *testing.T) {
+	egressImage := "registry.internal/opensandbox-egress@sha256:" + strings.Repeat("b", 64)
+	snapshotDigest := "sha256:" + strings.Repeat("a", 64)
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vault-bs-pause",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "vault-bs"},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:  sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+			Format: sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "sandbox", ImageURI: "registry.internal/snapshots/vault-bs-sandbox:snap-gen1", ImageDigest: snapshotDigest},
+			},
+		},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "vault-bs",
+			Namespace:  "default",
+			Generation: 2,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(false),
+			Replicas: ptr.To(int32(1)),
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "sandbox", Image: "registry.internal/agent:v1"},
+						{
+							Name:  "egress",
+							Image: egressImage,
+							Env:   []corev1.EnvVar{{Name: "OPENSANDBOX_EGRESS_MODE", Value: "dns+nft"}},
+						},
+					},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseResuming,
+		},
+	}
+	r := newTestReconciler(bs, snapshot)
+	result, err := r.continueResume(context.Background(), bs)
+	require.NoError(t, err)
+	assert.True(t, result.RequeueAfter > 0)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "vault-bs"}, updated))
+	require.NotNil(t, updated.Spec.Template)
+	require.Len(t, updated.Spec.Template.Spec.Containers, 2)
+	assert.Equal(t, "registry.internal/snapshots/vault-bs-sandbox@"+snapshotDigest, updated.Spec.Template.Spec.Containers[0].Image)
+	assert.Equal(t, egressImage, updated.Spec.Template.Spec.Containers[1].Image)
+	assert.Equal(t, []corev1.EnvVar{{Name: "OPENSANDBOX_EGRESS_MODE", Value: "dns+nft"}}, updated.Spec.Template.Spec.Containers[1].Env)
+}
+
+func TestBatchSandboxResume_PooledSandboxPreservesExcludedEgressSidecarImage(t *testing.T) {
+	egressImage := "registry.internal/opensandbox-egress@sha256:" + strings.Repeat("d", 64)
+	snapshotDigest := "sha256:" + strings.Repeat("c", 64)
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "pooled-vault-bs",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "pooled-vault-uid",
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			PoolRef:  "vault-pool",
+			Replicas: ptr.To(int32(1)),
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+		},
+	}
+	setSandboxAllocation(bs, sandboxAllocation{Pods: []string{"vault-pool-pod-0"}})
+
+	poolPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vault-pool-pod-0",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "Pool",
+				Name:       "vault-pool",
+				UID:        "vault-pool-uid",
+			}},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "sandbox", Image: "registry.internal/agent:v1"},
+				{Name: "egress", Image: egressImage},
+			},
+		},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pooled-vault-bs-pause",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "pooled-vault-bs"},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:  sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+			Format: sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "sandbox", ImageURI: "registry.internal/snapshots/pooled-vault-bs-sandbox:snap-gen2", ImageDigest: snapshotDigest},
+			},
+		},
+	}
+
+	r := newTestReconciler(bs, poolPod, snapshot)
+	require.NoError(t, r.completePause(context.Background(), bs))
+
+	resuming := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pooled-vault-bs"}, resuming))
+	resuming.Spec.Pause = ptr.To(false)
+	require.NoError(t, r.Update(context.Background(), resuming))
+	_, err := r.handleResume(context.Background(), resuming)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pooled-vault-bs"}, resuming))
+
+	_, err = r.continueResume(context.Background(), resuming)
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pooled-vault-bs"}, updated))
+	assert.Empty(t, updated.Spec.PoolRef)
+	require.NotNil(t, updated.Spec.Template)
+	require.Len(t, updated.Spec.Template.Spec.Containers, 2)
+	assert.Equal(t, "registry.internal/snapshots/pooled-vault-bs-sandbox@"+snapshotDigest, updated.Spec.Template.Spec.Containers[0].Image)
+	assert.Equal(t, egressImage, updated.Spec.Template.Spec.Containers[1].Image)
+}

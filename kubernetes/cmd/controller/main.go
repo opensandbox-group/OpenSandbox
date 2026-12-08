@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -251,6 +252,9 @@ func main() {
 	var snapshotRegistryInsecure bool
 	flag.BoolVar(&snapshotRegistryInsecure, "snapshot-registry-insecure", false, "Use insecure registry mode when pushing snapshot images.")
 
+	var snapshotExcludeContainersValue string
+	flag.StringVar(&snapshotExcludeContainersValue, "snapshot-exclude-containers", "", "Comma-separated container names to exclude from SandboxSnapshot commits (e.g., egress).")
+
 	var snapshotPushSecret string
 	flag.StringVar(&snapshotPushSecret, "snapshot-push-secret", "", "K8s Secret name for pushing snapshots to registry.")
 
@@ -311,6 +315,15 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "invalid snapshot image URI template")
 		os.Exit(1)
+	}
+
+	snapshotExcludeContainers, err := parseSnapshotExcludeContainers(snapshotExcludeContainersValue)
+	if err != nil {
+		setupLog.Error(err, "invalid --snapshot-exclude-containers")
+		os.Exit(1)
+	}
+	if len(snapshotExcludeContainers) > 0 {
+		setupLog.Info("excluding containers from SandboxSnapshot commits", "containers", snapshotExcludeContainers)
 	}
 
 	otelShutdown := setupTelemetry()
@@ -556,6 +569,7 @@ func main() {
 		SnapshotRegistry:          snapshotRegistry,
 		SnapshotImageURITemplate:  snapshotImageURITemplate,
 		SnapshotRegistryInsecure:  snapshotRegistryInsecure,
+		SnapshotExcludeContainers: snapshotExcludeContainers,
 		SnapshotPushSecret:        snapshotPushSecret,
 		ImageCommitterPullSecret:  imageCommitterPullSecret,
 		ImageCommitterPodTemplate: imageCommitterPodTemplate,
@@ -639,6 +653,36 @@ func parseCacheNamespaces(value string) map[string]cache.Config {
 		return nil
 	}
 	return namespaces
+}
+
+// parseSnapshotExcludeContainers converts a comma-separated list of Kubernetes
+// container names into a deduplicated slice preserving input order. An empty or
+// whitespace-only input returns nil. Non-empty input rejects empty entries (such
+// as "," or "egress,,metrics") and requires every entry to be a valid RFC 1123
+// DNS label so delimiter or case typos fail fast at startup instead of silently
+// leaving sidecars snapshotted.
+func parseSnapshotExcludeContainers(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("empty container name in %q", value)
+		}
+		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid container name %q: %s", name, strings.Join(errs, "; "))
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out, nil
 }
 
 func loadImageCommitterPodTemplate(path string) (*corev1.PodTemplateSpec, error) {

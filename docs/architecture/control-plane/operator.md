@@ -112,6 +112,8 @@ Pausing persists the rootfs, pushes it to the configured registry, and releases 
 
 Set `--snapshot-image-uri-template` (Helm: `controller.snapshot.imageURITemplate`) to customize snapshot image names before the initial push. An empty template preserves the default naming rule; see [custom image names](/guides/pause-resume#custom-image-names) for the named fields and date/timezone formatting helpers.
 
+Set `--snapshot-exclude-containers` (Helm: `controller.snapshot.excludeContainers`) to skip ephemeral platform sidecars during snapshot commits so they remain running during commit and retain their template images on resume; primary workload containers cannot be excluded. See [Controller Configuration](/guides/pause-resume#controller-configuration) for primary-container selection rules and `egress` policy prerequisites.
+
 ## Reading status
 
 The phase reports sandbox runtime health; the conditions explain it. Both are Kubernetes-native and inspectable with plain `kubectl`.
