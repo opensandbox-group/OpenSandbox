@@ -621,8 +621,8 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 		}
 		if cp := p.Suites.PauseResume.ConcurrentPause; cp != nil {
-			if cp.Concurrency < 0 {
-				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.concurrency must be >= 0, got %d", cp.Concurrency))
+			if cp.Concurrency < 1 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.concurrency must be >= 1, got %d", cp.Concurrency))
 			}
 			if cp.DirtyUpperMiB < 0 {
 				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.dirtyUpperMiB must be >= 0, got %d", cp.DirtyUpperMiB))

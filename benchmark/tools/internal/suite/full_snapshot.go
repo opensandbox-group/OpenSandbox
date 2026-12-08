@@ -293,13 +293,21 @@ func (s *fullSnapshotSuite) runCase(
 	// Wait until the control plane reports StateRunning before calling CreateSnapshot
 	// (guest /ping can succeed slightly before the Sandbox CR status reaches Running).
 	runCtx, runCancel := context.WithTimeout(ctx, 15*time.Second)
+	running := false
 	for runCtx.Err() == nil {
 		if info, gErr := client.lifecycle.GetSandbox(runCtx, src.SandboxID); gErr == nil && info.Status.State == opensandbox.StateRunning {
+			running = true
 			break
 		}
 		_ = sleepWithContext(runCtx, 100*time.Millisecond)
 	}
 	runCancel()
+	if !running {
+		err := fmt.Errorf("source sandbox %s did not reach Running within 15s before snapshot", src.SandboxID)
+		res.Error = err.Error()
+		samples = append(samples, newOperationSample("full_snapshot_wait_running_"+cfg.Name, src.SandboxID, 0, "", err))
+		return res, samples, err
+	}
 
 	// 1) Create Full snapshot.
 	snapStart := time.Now()
@@ -401,7 +409,13 @@ func (s *fullSnapshotSuite) runCase(
 	}
 
 	// 4) Optional cross-node clone after Published (isolates sourceNode so clone must pull remotely on another Fastlet).
-	if cfg.CrossNode && hooks.NodeIsolator != nil && res.SourceNode != "" {
+	if cfg.CrossNode {
+		if hooks.NodeIsolator == nil || res.SourceNode == "" {
+			err := fmt.Errorf("cross-node full-snapshot clone requires NodeIsolator hook and resolved source node (isolator=%v, source_node=%q)", hooks.NodeIsolator != nil, res.SourceNode)
+			res.Error = err.Error()
+			samples = append(samples, newOperationSample("full_snapshot_cross_node_clone_"+cfg.Name, "", 0, "", err))
+			return res, samples, err
+		}
 		restore, isoErr := hooks.NodeIsolator.IsolateNodeFastlets(ctx, res.SourceNode)
 		if isoErr != nil {
 			res.Error = fmt.Sprintf("isolate source node %s for cross-node clone: %v", res.SourceNode, isoErr)

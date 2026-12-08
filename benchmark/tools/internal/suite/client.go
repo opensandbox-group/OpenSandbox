@@ -872,7 +872,11 @@ func (c *BenchClient) Resume(ctx context.Context, sandboxID string, pollInterval
 }
 
 // WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
-// to remote storage (State == Ready and Reason != "snapshot_runtime_publishing"), or enters a terminal error.
+// to remote storage, or enters a terminal error.
+// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439 / Aone control plane) expose locally
+// consumable snapshots as State == Ready with Reason == "snapshot_runtime_publishing" while
+// background OCI upload is still running; pre-FSEP-0007 servers only report State == Ready once
+// upload finishes, so the reason check is a safe no-op there.
 func (c *BenchClient) WaitSnapshotPublished(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
 	if pollInterval <= 0 {
 		pollInterval = defaultReadinessPollInterval
@@ -896,36 +900,30 @@ func (c *BenchClient) WaitSnapshotPublished(ctx context.Context, snapshotID stri
 	}
 }
 
-// WaitSnapshotReady polls GET /v1/snapshots/{id} until state == Ready or terminal error.
-func (c *BenchClient) WaitSnapshotReady(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
-	if pollInterval <= 0 {
-		pollInterval = defaultReadinessPollInterval
-	}
-	for {
-		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
-		if err != nil {
-			return nil, err
-		}
-		switch info.Status.State {
-		case opensandbox.SnapshotStateReady:
-			return info, nil
-		case opensandbox.SnapshotStateFailed:
-			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
-		}
-		if err := sleepWithContext(ctx, pollInterval); err != nil {
-			return nil, fmt.Errorf("wait snapshot %s ready: %w", snapshotID, err)
-		}
-	}
-}
-
-// BestEffortDeleteSnapshot deletes a snapshot without failing the caller on error.
+// BestEffortDeleteSnapshot deletes a snapshot with an independent bounded timeout,
+// retrying briefly on 409 (e.g. still Creating on early-exit paths) and logging failures.
 func (c *BenchClient) BestEffortDeleteSnapshot(snapshotID string) {
 	if snapshotID == "" {
 		return
 	}
-	dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	dCtx, cancel := context.WithTimeout(context.Background(), defaultCleanupTimeout)
 	defer cancel()
-	_ = c.lifecycle.DeleteSnapshot(dCtx, snapshotID)
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		lastErr = c.lifecycle.DeleteSnapshot(dCtx, snapshotID)
+		if lastErr == nil {
+			return
+		}
+		if !strings.Contains(lastErr.Error(), "409") && !strings.Contains(lastErr.Error(), "INVALID_STATE") {
+			break
+		}
+		if err := sleepWithContext(dCtx, 500*time.Millisecond); err != nil {
+			break
+		}
+	}
+	if lastErr != nil && c.logger != nil {
+		c.logger.Warn("best-effort snapshot delete failed", "snapshot_id", snapshotID, "error", lastErr)
+	}
 }
 
 // Delete terminates a sandbox.
