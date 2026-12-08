@@ -307,7 +307,7 @@ export class FilesystemAdapter implements SandboxFiles {
     null as unknown as (typeof FilesystemAdapter.Api.SearchFilesOk)[number];
 
   private mapApiFileInfo(raw: typeof FilesystemAdapter._ApiFileInfo): FileInfo {
-    const { path, type, size, created_at, modified_at, mode, owner, group, ...rest } =
+    const { path, type, size, created_at, modified_at, changed_at, mode, owner, group, ...rest } =
       raw;
 
     return {
@@ -323,6 +323,9 @@ export class FilesystemAdapter implements SandboxFiles {
         : undefined,
       modifiedAt: modified_at
         ? this.parseIsoDate("modifiedAt", modified_at)
+        : undefined,
+      changedAt: changed_at
+        ? this.parseIsoDate("changedAt", changed_at)
         : undefined,
     };
   }
