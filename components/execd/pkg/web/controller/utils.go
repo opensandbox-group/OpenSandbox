@@ -264,6 +264,7 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 	}
 
 	mode := strconv.FormatInt(int64(fileInfo.Mode().Perm()), 8)
+	inode, device, changedAt := stat.Ino, statDevice(stat), statChangeTime(stat)
 
 	return model.FileInfo{
 		Path:       absPath,
@@ -271,6 +272,9 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 		Size:       fileInfo.Size(),
 		ModifiedAt: fileInfo.ModTime(),
 		CreatedAt:  getFileCreateTime(absPath, fileInfo),
+		ChangedAt:  &changedAt,
+		Inode:      &inode,
+		Device:     &device,
 		Permission: model.Permission{
 			Owner: owner,
 			Group: group,

@@ -22,6 +22,12 @@ type FileInfo struct {
 	Size       int64     `json:"size"`
 	ModifiedAt time.Time `json:"modified_at,omitempty"`
 	CreatedAt  time.Time `json:"created_at,omitempty"`
+	// ChangedAt, Inode and Device identify the entry as lstat does, so a client
+	// can tell a file rewritten or replaced under the same path from an
+	// unchanged one. They are nil where they are not reported.
+	ChangedAt  *time.Time `json:"changed_at,omitempty"`
+	Inode      *uint64    `json:"inode,omitempty"`
+	Device     *uint64    `json:"device,omitempty"`
 	Permission `json:",inline"`
 }
 

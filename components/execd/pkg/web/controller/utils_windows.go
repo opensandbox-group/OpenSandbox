@@ -208,7 +208,7 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 
 	mode := strconv.FormatInt(int64(fileInfo.Mode().Perm()), 8)
 
-	return model.FileInfo{
+	info := model.FileInfo{
 		Path:       absPath,
 		Type:       fileType(fileInfo),
 		Size:       fileInfo.Size(),
@@ -222,7 +222,16 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 				return i
 			}(),
 		},
-	}, nil
+	}
+	// os.Lstat does not report the identity, so it is read from the entry
+	// itself; an entry that cannot be opened for it is listed without it.
+	if inode, device, changedAt, err := fileIdentity(absPath); err == nil {
+		info.Inode, info.Device = &inode, &device
+		if !changedAt.IsZero() {
+			info.ChangedAt = &changedAt
+		}
+	}
+	return info, nil
 }
 
 func GetFileInfo(filePath string) (model.FileInfo, error) {

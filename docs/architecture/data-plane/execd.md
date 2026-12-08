@@ -114,6 +114,8 @@ Uploads through the filesystem route are staged next to their destination and re
 
 On Unix, ordinary file uploads, permission updates, and directory creation accept account names or decimal UID/GID strings in the `owner` and `group` fields. Execd tries the name first. File info returns numeric strings for unmapped IDs, which can be reused as metadata. The operating system checks whether the handling process may apply the requested ownership.
 
+File info, directory listings and search results on the ordinary routes also report each entry's identity, as `lstat` gives it: `inode`, `device` and `changed_at` (the status change time). A client can compare them to tell a file that was rewritten or replaced under the same path from an unchanged one, even when the size and modification time match. On Windows they are the file index, the volume serial number and the file system's change time, read by opening the entry. The isolated-session routes do not report them.
+
 ### Filesystem execution identity
 
 On Linux, a trusted backend can select the identity performing ordinary file operations by prefixing the file API path with `/v1/filesystem/{uid}/{gid}`. Both IDs are required decimal integers between 0 and 4294967294. For example, `GET /v1/filesystem/1001/1001/files/download?path=/workspace/session-b/result.txt` reads the file as UID 1001 with primary GID 1001. The same prefix supports all ordinary file and directory operations, including uploads, metadata, search, replacement, rename, deletion, and permission changes.
