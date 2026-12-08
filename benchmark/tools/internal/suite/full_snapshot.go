@@ -326,6 +326,35 @@ func (s *fullSnapshotSuite) runCase(
 	res.SnapshotInitialReason = snapInfo.Status.Reason
 	defer client.BestEffortDeleteSnapshot(snapInfo.ID)
 
+	// Observe remote publication independently so immediate-clone creation/verification latency
+	// never inflates t_snapshot_published.
+	type pubOutcome struct {
+		ms  float64
+		err error
+	}
+	pubCh := make(chan pubOutcome, 1)
+	pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+	defer pubCancel()
+	go func() {
+		_, pErr := client.WaitSnapshotPublished(pubCtx, snapInfo.ID, pollInterval)
+		pubCh <- pubOutcome{ms: msSince(snapStart), err: pErr}
+	}()
+
+	// Ensure snapshot is consumable (State == Ready, allowing FSEP-0007's local Publishing state)
+	// before issuing the immediate clone so non-FSEP-0007 servers returning Creating don't 409.
+	if snapInfo.Status.State != opensandbox.SnapshotStateReady {
+		consCtx, consCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+		consInfo, cErr := client.WaitSnapshotConsumable(consCtx, snapInfo.ID, pollInterval)
+		consCancel()
+		if cErr != nil {
+			res.Error = fmt.Sprintf("wait full snapshot consumable: %v", cErr)
+			samples = append(samples, newOperationSample("full_snapshot_wait_consumable_"+cfg.Name, src.SandboxID, msSince(snapStart), "", cErr))
+			return res, samples, cErr
+		}
+		res.SnapshotAPIAckMs = msSince(snapStart)
+		res.SnapshotInitialReason = consInfo.Status.Reason
+	}
+
 	// 2) Immediate clone from snapshotId (consumes locally during Publishing on FSEP-0007).
 	immStart := time.Now()
 	immClone, err := client.CreateSandbox(ctx, CreateOptions{
@@ -362,15 +391,13 @@ func (s *fullSnapshotSuite) runCase(
 		return res, samples, vErr
 	}
 
-	// 3) Wait until background OCI upload completes (Published, not merely local Publishing), then clone again.
-	snapCtx, snapCancel := context.WithTimeout(ctx, defaultPauseTimeout)
-	_, err = client.WaitSnapshotPublished(snapCtx, snapInfo.ID, pollInterval)
-	snapCancel()
-	res.SnapshotPublishedMs = msSince(snapStart)
-	if err != nil {
-		res.Error = fmt.Sprintf("wait full snapshot published: %v", err)
-		samples = append(samples, newOperationSample("full_snapshot_wait_published_"+cfg.Name, src.SandboxID, res.SnapshotPublishedMs, "", err))
-		return res, samples, err
+	// 3) Await independent remote publication completion, then clone again.
+	pubRes := <-pubCh
+	res.SnapshotPublishedMs = pubRes.ms
+	if pubRes.err != nil {
+		res.Error = fmt.Sprintf("wait full snapshot published: %v", pubRes.err)
+		samples = append(samples, newOperationSample("full_snapshot_wait_published_"+cfg.Name, src.SandboxID, res.SnapshotPublishedMs, "", pubRes.err))
+		return res, samples, pubRes.err
 	}
 
 	pubStart := time.Now()
