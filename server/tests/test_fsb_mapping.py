@@ -378,6 +378,9 @@ def _info(
         (pb2.RUNTIME_STATE_UNAVAILABLE, pb2.DATA_PLANE_STATE_UNSPECIFIED, False, "Failed"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_FAILED, False, "Failed"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "Failed"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "Paused"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_FAILED, False, "Paused"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNSPECIFIED, False, "Paused"),
         (
             pb2.RUNTIME_STATE_UNSPECIFIED,
             pb2.DATA_PLANE_STATE_UNSPECIFIED,
@@ -441,6 +444,7 @@ def test_map_state_transient_binding_failure_with_live_runtime():
     "runtime,data_plane,ready,expected",
     [
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_READY, True, None),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, None),
         (pb2.RUNTIME_STATE_UNAVAILABLE, pb2.DATA_PLANE_STATE_READY, False, "RuntimeUnavailable"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "DataPlaneUnavailable"),
         (pb2.RUNTIME_STATE_FAILED, pb2.DATA_PLANE_STATE_READY, False, "Failed"),

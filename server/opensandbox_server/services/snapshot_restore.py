@@ -18,20 +18,63 @@ Helpers for resolving sandbox create requests from snapshots.
 
 from __future__ import annotations
 
+from typing import Callable
+from weakref import WeakKeyDictionary
+
 from fastapi import HTTPException, status
 from starlette.concurrency import run_in_threadpool
 
 from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec
 from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
 from opensandbox_server.services.constants import SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotRecord, SnapshotState
+from opensandbox_server.services.snapshot_repository import SnapshotRepository
+from opensandbox_server.services.snapshot_runtime import SNAPSHOT_PUBLISHING_REASON
 from opensandbox_server.tenants.context import get_current_tenant
 
 DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 
+SnapshotRevalidator = Callable[[SnapshotRecord], SnapshotRecord]
+# Scoped per repository instance to prevent cross-talk in isolated tests.
+_SNAPSHOT_REVALIDATORS: WeakKeyDictionary[SnapshotRepository, SnapshotRevalidator] = (
+    WeakKeyDictionary()
+)
+
+
+def register_snapshot_revalidator(
+    repository: SnapshotRepository,
+    revalidator: SnapshotRevalidator,
+) -> None:
+    try:
+        _SNAPSHOT_REVALIDATORS[repository] = revalidator
+    except TypeError:
+        return
+
+
+def unregister_snapshot_revalidator(
+    repository: SnapshotRepository,
+    revalidator: SnapshotRevalidator,
+) -> None:
+    try:
+        if _SNAPSHOT_REVALIDATORS.get(repository) == revalidator:
+            _SNAPSHOT_REVALIDATORS.pop(repository, None)
+    except TypeError:
+        return
+
+
+def get_snapshot_revalidator(
+    repository: SnapshotRepository,
+) -> SnapshotRevalidator | None:
+    try:
+        return _SNAPSHOT_REVALIDATORS.get(repository)
+    except TypeError:
+        return None
+
 
 async def resolve_sandbox_image_from_request(
     request: CreateSandboxRequest,
+    *,
+    revalidate_snapshot: SnapshotRevalidator | None = None,
 ) -> CreateSandboxRequest:
     """
     Normalize a sandbox create request to an effective image-backed request.
@@ -80,6 +123,14 @@ async def resolve_sandbox_image_from_request(
             },
         )
 
+    if (
+        snapshot.status.state == SnapshotState.READY
+        and snapshot.status.reason == SNAPSHOT_PUBLISHING_REASON
+    ):
+        revalidator = revalidate_snapshot or get_snapshot_revalidator(snapshot_repository)
+        if revalidator is not None:
+            snapshot = await run_in_threadpool(revalidator, snapshot)
+
     if snapshot.status.state != SnapshotState.READY:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -122,5 +173,8 @@ async def resolve_sandbox_image_from_request(
 
 __all__ = [
     "DEFAULT_SNAPSHOT_RESTORE_ENTRYPOINT",
+    "get_snapshot_revalidator",
+    "register_snapshot_revalidator",
     "resolve_sandbox_image_from_request",
+    "unregister_snapshot_revalidator",
 ]

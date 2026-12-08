@@ -81,6 +81,7 @@ snapshot_service.start_background_sync()
             },
         },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 async def create_sandbox(
@@ -248,6 +249,7 @@ def delete_sandbox(
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
 def pause_sandbox(
@@ -273,7 +275,18 @@ def pause_sandbox(
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
         409: {"model": ErrorResponse, "description": "The operation conflicts with the current state"},
+        429: {
+            "model": ErrorResponse,
+            "description": "Required resume capacity is temporarily exhausted",
+            "headers": {
+                "Retry-After": {
+                    "description": "Suggested delay in seconds before retrying",
+                    "schema": {"type": "integer", "minimum": 1},
+                }
+            },
+        },
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
 def resume_sandbox(

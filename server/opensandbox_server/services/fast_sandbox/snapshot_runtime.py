@@ -47,6 +47,7 @@ from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_MODE_FULL,
     SNAPSHOT_MODE_ROOTFS_ONLY,
+    SNAPSHOT_PUBLISHING_REASON,
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
     normalize_snapshot_mode,
@@ -71,8 +72,7 @@ _SNAPSHOT_ID_LABEL = SNAPSHOT_ID_LABEL_KEY
 
 logger = logging.getLogger(__name__)
 
-# FastPath phase values (SnapshotPhase): PENDING, CREATING, PUBLISHING,
-# SUCCEEDED, FAILED. Only the terminal ones carry completion semantics.
+_PUBLISHING_PHASES = frozenset({"SNAPSHOT_PHASE_PUBLISHING", "PUBLISHING"})
 _TERMINAL_READY_PHASES = frozenset({"SNAPSHOT_PHASE_SUCCEEDED", "SUCCEEDED"})
 _TERMINAL_FAILED_PHASES = frozenset({"SNAPSHOT_PHASE_FAILED", "FAILED"})
 _BACKEND_FSB = "fsb"
@@ -163,7 +163,7 @@ class FastSandboxSnapshotRuntime:
         ns = namespace if namespace is not None else self._namespace
         self._ensure_namespace_watch(ns)
 
-        source_image = self._source_sandbox_image(ns, sandbox_id)
+        source_image, cr_limits = self._read_source_sandbox_spec(ns, sandbox_id)
         if source_image is None:
             # The encoding decides template_name semantics; guessing wrong is
             # a guaranteed upstream rejection.
@@ -188,8 +188,9 @@ class FastSandboxSnapshotRuntime:
             # omit it and restore from the returned manifest_ref.
             request.template_name = snapshot_name
         request.metadata[SNAPSHOT_ID_METADATA_KEY] = snapshot_id
+        response = None
         try:
-            self._fastpath.create_sandbox_snapshot(request)
+            response = self._fastpath.create_sandbox_snapshot(request)
         except FastPathNotFound as exc:
             return SnapshotRuntimeStatus(
                 state=SnapshotState.FAILED,
@@ -224,6 +225,26 @@ class FastSandboxSnapshotRuntime:
                     f"Could not check fsb snapshot {snapshot_name} after a failed create "
                     f"({exc}): {probe_exc}"
                 )
+
+        if response is not None and getattr(response, "snapshot", None) is not None:
+            observed = self._status_from_info(response.snapshot)
+            if observed.state == SnapshotState.READY:
+                limits, limits_ok = self._try_source_sandbox_limits(ns, sandbox_id)
+                if not limits_ok and cr_limits is not None:
+                    limits, limits_ok = cr_limits, True
+                if limits_ok:
+                    # Keep observed.mode un-defaulted so snapshot_mode_unconfirmed still triggers.
+                    return replace(observed, resource_limits=limits)
+            if observed.state == SnapshotState.FAILED:
+                try:
+                    self.delete_snapshot(snapshot_id, namespace=ns)
+                    return observed
+                except Exception as cleanup_exc:  # noqa: BLE001 - persist row if cleanup fails
+                    logger.warning(
+                        f"Could not clean up failed fsb snapshot {snapshot_name}; "
+                        f"persisting row for recovery: {cleanup_exc}"
+                    )
+
         return SnapshotRuntimeStatus(
             state=SnapshotState.CREATING,
             reason="snapshot_runtime_submitted",
@@ -232,29 +253,33 @@ class FastSandboxSnapshotRuntime:
                 "completion is observed via watch."
             ),
             backend=_BACKEND_FSB,
-            resource_limits=self._source_sandbox_limits(ns, sandbox_id),
+            resource_limits=self._source_sandbox_limits(ns, sandbox_id) or cr_limits,
             mode=normalize_snapshot_mode(mode),
         )
 
-    def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
-        """The source's per-sandbox limits (SandboxInfo field 10), or None
-        when unset (pool-default shaped) or the read fails."""
+    def _try_source_sandbox_limits(
+        self, namespace: str, sandbox_id: str
+    ) -> tuple[Optional[dict], bool]:
         try:
             info = self._fastpath.get_sandbox(namespace, sandbox_id).sandbox
             requirements = getattr(info, "resources", None)
             limits = getattr(requirements, "limits", None) if requirements is not None else None
             if limits is None or not (limits.cpu and limits.memory):
-                return None
-            return {"cpu": limits.cpu, "memory": limits.memory}
+                return None, True
+            return {"cpu": limits.cpu, "memory": limits.memory}, True
         except FastPathError as exc:
             logger.warning(
                 f"Could not read resource limits of sandbox {namespace}/{sandbox_id} "
                 f"for snapshot replay: {exc}"
             )
-            return None
+            return None, False
 
-    def _source_sandbox_image(self, namespace: str, sandbox_id: str) -> Optional[str]:
-        """The source Sandbox CR's image, or None when unreadable."""
+    def _source_sandbox_limits(self, namespace: str, sandbox_id: str) -> Optional[dict]:
+        return self._try_source_sandbox_limits(namespace, sandbox_id)[0]
+
+    def _read_source_sandbox_spec(
+        self, namespace: str, sandbox_id: str
+    ) -> tuple[Optional[str], Optional[dict]]:
         try:
             cr = self._k8s_client.get_custom_object(
                 group=GROUP,
@@ -268,10 +293,17 @@ class FastSandboxSnapshotRuntime:
                 f"Failed to read Sandbox CR {namespace}/{sandbox_id} before "
                 f"snapshot: {exc}"
             )
-            return None
+            return None, None
         spec = cr.get("spec") if isinstance(cr, dict) else None
-        image = spec.get("image") if isinstance(spec, dict) else None
-        return str(image) if image else None
+        if not isinstance(spec, dict):
+            return None, None
+        image = spec.get("image")
+        resources = spec.get("resources") if isinstance(spec.get("resources"), dict) else None
+        limits = resources.get("limits") if isinstance(resources, dict) else None
+        cr_limits: Optional[dict] = None
+        if isinstance(limits, dict) and limits.get("cpu") and limits.get("memory"):
+            cr_limits = {"cpu": str(limits["cpu"]), "memory": str(limits["memory"])}
+        return (str(image) if image else None), cr_limits
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)
@@ -398,33 +430,35 @@ class FastSandboxSnapshotRuntime:
     # -- status mapping ------------------------------------------------------
 
     @staticmethod
+    def _extract_restore_image(info) -> Optional[tuple[str, bool]]:
+        template_name = (getattr(info, "template_name", "") or "").strip()
+        if template_name:
+            return template_name, False
+        manifest_ref = (getattr(info, "manifest_ref", "") or "").strip()
+        if manifest_ref.startswith(OCI_IMAGE_PREFIX):
+            return manifest_ref, True
+        return None
+
+    @staticmethod
     def _status_from_info(info) -> SnapshotRuntimeStatus:
         phase = getattr(info, "phase", None)
         phase_name = pb2_phase_name(phase)
         message = (getattr(info, "message", "") or "").strip() or None
-        template_name = (getattr(info, "template_name", "") or "").strip() or None
         mode = fsb_snapshot_mode(info)
+        restore_image = FastSandboxSnapshotRuntime._extract_restore_image(info)
 
         if phase_name in _TERMINAL_READY_PHASES:
-            # native restores via the template-name index key, OCI via the
-            # returned immutable manifest_ref; a success with neither is
-            # unpublishable.
-            if template_name:
+            if restore_image is not None:
+                image, is_oci = restore_image
                 return SnapshotRuntimeStatus(
                     state=SnapshotState.READY,
-                    image=template_name,
+                    image=image,
                     reason="snapshot_runtime_ready",
-                    message="fsb snapshot artifacts published successfully.",
-                    backend=_BACKEND_FSB,
-                    mode=mode,
-                )
-            manifest_ref = (getattr(info, "manifest_ref", "") or "").strip()
-            if manifest_ref.startswith(OCI_IMAGE_PREFIX):
-                return SnapshotRuntimeStatus(
-                    state=SnapshotState.READY,
-                    image=manifest_ref,
-                    reason="snapshot_runtime_ready",
-                    message="fsb snapshot OCI artifacts published successfully.",
+                    message=(
+                        "fsb snapshot OCI artifacts published successfully."
+                        if is_oci
+                        else "fsb snapshot artifacts published successfully."
+                    ),
                     backend=_BACKEND_FSB,
                     mode=mode,
                 )
@@ -438,6 +472,21 @@ class FastSandboxSnapshotRuntime:
                 backend=_BACKEND_FSB,
                 mode=mode,
             )
+
+        if phase_name in _PUBLISHING_PHASES and bool(getattr(info, "local_consumable", False)):
+            if restore_image is not None:
+                image, _ = restore_image
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.READY,
+                    image=image,
+                    reason=SNAPSHOT_PUBLISHING_REASON,
+                    message=(
+                        message
+                        or "fsb snapshot is locally consumable while remote publication continues."
+                    ),
+                    backend=_BACKEND_FSB,
+                    mode=mode,
+                )
 
         if phase_name in _TERMINAL_FAILED_PHASES:
             return SnapshotRuntimeStatus(
