@@ -5,13 +5,13 @@ description: High-level design of the OpenSandbox Kubernetes operator — BatchS
 
 # Kubernetes Controller
 
-The Kubernetes controller is the operator behind container-backed sandboxes on Kubernetes. It reconciles three custom resources (`BatchSandbox`, `Pool`, and `SandboxSnapshot`) to deliver pod-level sandbox scheduling, constant-time allocation from pre-warmed pools, optional batch task orchestration, and OCI-backed pause/resume and snapshots.
+The Kubernetes controller is the operator behind container-backed sandboxes on Kubernetes. It reconciles three custom resources (`BatchSandbox`, `Pool`, and `SandboxSnapshot`) to deliver pod-level sandbox scheduling, constant-time allocation from pre-warmed pools, optional batch task orchestration, and pause/resume with OCI snapshots or workspace checkpoints on a PVC.
 
 ![Controller resource model](../../public/images/operator-model.svg)
 
 ## Reconciler Architecture
 
-The controller manager runs three independent, level-triggered reconcilers that coordinate purely through Kubernetes labels and annotations:
+The controller manager runs three main level-triggered reconcilers that coordinate purely through Kubernetes labels and annotations:
 
 ![Controller reconcilers](../../public/images/operator-reconcilers.svg)
 
@@ -46,11 +46,13 @@ Because pooled Pods start before a create request arrives, per-request `entrypoi
 
 ### `SandboxSnapshot`
 
-`SandboxSnapshot` powers both [Pause & Resume](/guides/pause-resume) and public container snapshots on Kubernetes. Targeting a running `BatchSandbox`, the controller schedules a commit `Job` on the source node to persist the writable container rootfs (`rootfs-v1`) — or guest memory and device state under the [QEMU VMState contract](/guides/qemu-vmstate-snapshots) (`qemu-v1`) — to an OCI registry.
+`SandboxSnapshot` powers both [Pause & Resume](/guides/pause-resume) and public container snapshots on Kubernetes. For image-based snapshots of a running `BatchSandbox`, the controller schedules a commit `Job` on the source node to persist the writable container rootfs (`rootfs-v1`, the default) — or guest memory and device state under the [QEMU VMState contract](/guides/qemu-vmstate-snapshots) (`qemu-v1`) — to an OCI registry.
 
 ![Pause/resume phases](../../public/images/operator-pause-phases.svg)
 
-During a pause, once the snapshot reaches `Succeed`, the controller releases the sandbox's Pod (freeing compute and pool slots); on resume, it recreates the Pod from the committed snapshot image while preserving the original sandbox ID.
+For an image-based pause, the controller releases the sandbox's Pod and any pool slot once the snapshot reaches `Succeed`. On resume, it recreates the Pod from the committed image with the same sandbox ID.
+
+For `workspace-v1`, a dedicated export controller saves the workspace to a PVC. Snapshot status records the archive key, size, SHA-256 and source Pod UID. A verified export lets the controller release the source Pod. On resume, an init container restores the archive before starting the original application image. See [Workspace-only pause on Kubernetes](/guides/pause-resume#workspace-only-pause-on-kubernetes).
 
 ## Related
 
