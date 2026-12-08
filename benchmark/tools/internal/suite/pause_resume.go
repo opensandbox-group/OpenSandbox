@@ -754,7 +754,27 @@ func (s *pauseResumeSuite) runConcurrentPause(
 			samples = append(samples, newOperationSample("concurrent_pause_create", "", 0, "", err))
 			continue
 		}
-		node, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
+		var node string
+		var nodeErr error
+		for r := 0; r < 10; r++ {
+			node, nodeErr = client.GetSandboxNode(ctx, cRes.SandboxID)
+			if nodeErr == nil && node != "" {
+				break
+			}
+			if err := sleepWithContext(ctx, 100*time.Millisecond); err != nil {
+				nodeErr = err
+				break
+			}
+		}
+		if node == "" {
+			if nodeErr == nil {
+				nodeErr = fmt.Errorf("sandbox %s node placement unresolved", cRes.SandboxID)
+			}
+			errCode, _, _, _ := ClassifyError(nodeErr)
+			errCounts[errCode]++
+			samples = append(samples, newOperationSample("concurrent_pause_node_resolve", cRes.SandboxID, 0, "", nodeErr))
+			continue
+		}
 		marker := fmt.Sprintf("osb-conc-%d-%d", i, time.Now().UnixNano())
 		if err := preparePauseState(ctx, client, cRes.Execd, marker, cfg.DirtyUpperMiB, cfg.DirtyMemoryMiB, cfg.Incompressible); err != nil {
 			errCode, _, _, _ := ClassifyError(err)
@@ -771,7 +791,7 @@ func (s *pauseResumeSuite) runConcurrentPause(
 	}
 
 	if len(victims) < cfg.Concurrency {
-		// Fall back to the fullest node bucket if cluster topology or transient errors prevented exact same-node placement.
+		// Fall back to the fullest resolved node bucket if cluster topology or transient errors prevented exact same-node placement.
 		for node, list := range byNode {
 			if len(list) > len(victims) {
 				summary.TargetNode = node
@@ -780,6 +800,10 @@ func (s *pauseResumeSuite) runConcurrentPause(
 		}
 		if len(victims) == 0 {
 			summary.Failed = cfg.Concurrency
+			summary.Sandboxes = append(summary.Sandboxes, ConcurrentPauseSandboxResult{
+				Status: "error",
+				Error:  fmt.Sprintf("failed to prepare any concurrent pause victims across %d attempts", maxAttempts),
+			})
 			return summary, samples, errCounts
 		}
 		summary.SameNodeFallback = true

@@ -871,6 +871,30 @@ func (c *BenchClient) Resume(ctx context.Context, sandboxID string, pollInterval
 	}, nil
 }
 
+// WaitSnapshotConsumable polls GET /v1/snapshots/{id} until the snapshot is consumable for
+// cloning (State == Ready, including FSEP-0007's locally consumable snapshot_runtime_publishing),
+// or enters a terminal error.
+func (c *BenchClient) WaitSnapshotConsumable(ctx context.Context, snapshotID string, pollInterval time.Duration) (*opensandbox.SnapshotInfo, error) {
+	if pollInterval <= 0 {
+		pollInterval = defaultReadinessPollInterval
+	}
+	for {
+		info, err := c.lifecycle.GetSnapshot(ctx, snapshotID)
+		if err != nil {
+			return nil, err
+		}
+		switch info.Status.State {
+		case opensandbox.SnapshotStateReady:
+			return info, nil
+		case opensandbox.SnapshotStateFailed:
+			return info, fmt.Errorf("snapshot %s entered terminal state %s (%s)", snapshotID, info.Status.State, info.Status.Reason)
+		}
+		if err := sleepWithContext(ctx, pollInterval); err != nil {
+			return nil, fmt.Errorf("wait snapshot %s consumable: %w", snapshotID, err)
+		}
+	}
+}
+
 // WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
 // to remote storage, or enters a terminal error.
 // Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439 / Aone control plane) expose locally
