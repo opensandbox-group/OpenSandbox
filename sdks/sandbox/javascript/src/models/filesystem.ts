@@ -50,6 +50,7 @@ export interface FileMetadata extends Record<string, unknown> {
   mode?: number;
   owner?: string;
   group?: string;
+  replace_symlink?: boolean;
 }
 
 export interface RenameFileItem extends Record<string, unknown> {
@@ -110,6 +111,14 @@ export interface WriteEntry {
   mode?: number;
   owner?: string;
   group?: string;
+  /**
+   * When `path` ends in a symbolic link, replace the link itself with the file
+   * instead of writing to where it leads. The file is staged and renamed over
+   * `path`, so a link put there after a caller checked the path is replaced,
+   * not followed; the directory must be writable. Ordinary file routes only:
+   * isolated-session uploads ignore it.
+   */
+  replaceSymlink?: boolean;
 }
 
 export interface SearchEntry {

@@ -662,6 +662,7 @@ export class FilesystemAdapter implements SandboxFiles {
         owner: e.owner,
         group: e.group,
         mode: e.mode,
+        replace_symlink: e.replaceSymlink,
       };
       await this.uploadFile(meta, e.data ?? "");
     }

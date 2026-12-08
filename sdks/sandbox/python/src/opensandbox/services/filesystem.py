@@ -138,6 +138,7 @@ class Filesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        replace_symlink: bool = False,
     ) -> None:
         """
         Write content to a single file (convenience method).
@@ -151,6 +152,9 @@ class Filesystem(Protocol):
             mode: Unix file permissions
             owner: Owner name or decimal UID string on ordinary Unix routes
             group: Group name or decimal GID string on ordinary Unix routes
+            replace_symlink: When path ends in a symbolic link, replace the link
+                itself instead of writing to where it leads (ordinary routes;
+                isolated sessions ignore it)
 
         Raises:
             SandboxException: if the operation fails
