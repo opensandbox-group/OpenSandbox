@@ -794,7 +794,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 	}
 	for _, req := range admitted {
 		if req.canceled {
-			m.recordCanceledPermitsLocked(req, confirmed)
+			m.recordCanceledPermitsLocked(req, confirmed, commitNow)
 			continue
 		}
 		if req.trackDomain {
@@ -826,7 +826,7 @@ func (m *Manager) commitGrantBatchLocked(admitted []*grantReq, confirmed map[net
 // recordCanceledPermitsLocked tracks addresses a canceled co-waiter's batch
 // installed in the kernel as non-renewable leases, so revocation teardown sees
 // them without feeding unacknowledged entries to background renewal.
-func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time) {
+func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip.Addr]time.Time, now time.Time) {
 	if !req.trackDomain {
 		return
 	}
@@ -837,6 +837,9 @@ func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip
 		}
 		if entry == nil {
 			if entry = m.domains[req.domain]; entry == nil {
+				if len(m.domains) >= maxResolvedDomains && !m.evictExpiredDomainLocked(now) {
+					return
+				}
 				entry = &resolvedDomain{addresses: make(map[netip.Addr]domainLease)}
 				m.domains[req.domain] = entry
 			}
@@ -846,10 +849,30 @@ func (m *Manager) recordCanceledPermitsLocked(req *grantReq, confirmed map[netip
 				lease.dnsUntil = expiry
 				entry.addresses[addr] = lease
 			}
-		} else if len(entry.addresses) < maxDomainAddresses {
-			entry.addresses[addr] = domainLease{dnsUntil: expiry}
+		} else {
+			if len(entry.addresses) >= maxDomainAddresses {
+				for a, l := range entry.addresses {
+					if !m.holdsDomainCapacity(a, l, now) {
+						delete(entry.addresses, a)
+						break
+					}
+				}
+			}
+			if len(entry.addresses) < maxDomainAddresses {
+				entry.addresses[addr] = domainLease{dnsUntil: expiry}
+			}
 		}
 	}
+}
+
+func (m *Manager) evictExpiredDomainLocked(now time.Time) bool {
+	for name, tracked := range m.domains {
+		if !m.entryHoldsDomainCapacityLocked(tracked, now) {
+			delete(m.domains, name)
+			return true
+		}
+	}
+	return false
 }
 
 func buildGrantBatchScript(deadlines map[netip.Addr]time.Time, buildAt time.Time) (string, map[netip.Addr]time.Time) {

@@ -1093,3 +1093,33 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 		}
 	}
 }
+
+func TestRecordCanceledPermits_ReclaimsExpiredSlotsAndDomains(t *testing.T) {
+	m := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	now := m.tracker.now()
+	old, fresh := now.Add(-time.Hour), now.Add(time.Minute)
+	cancel := func(domain string, addr netip.Addr) {
+		req := &grantReq{trackDomain: true, domain: domain, deadlines: map[netip.Addr]time.Time{addr: fresh}}
+		m.recordCanceledPermitsLocked(req, map[netip.Addr]time.Time{addr: fresh}, now)
+	}
+	full := &resolvedDomain{addresses: map[netip.Addr]domainLease{}}
+	for i := range maxDomainAddresses {
+		full.addresses[netip.AddrFrom4([4]byte{10, 1, 0, byte(i + 1)})] = domainLease{dnsUntil: old}
+	}
+	m.domains["full.example.com"] = full
+	for i := range maxResolvedDomains - 1 {
+		m.domains[fmt.Sprintf("d%d.example.com", i)] = &resolvedDomain{addresses: map[netip.Addr]domainLease{
+			netip.AddrFrom4([4]byte{10, 2, 0, byte(i + 1)}): {dnsUntil: fresh},
+		}}
+	}
+	slotAddr, newAddr := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
+	cancel("full.example.com", slotAddr)
+	require.Contains(t, full.addresses, slotAddr, "expired slot must be reclaimed at 64 addresses")
+	require.Len(t, full.addresses, maxDomainAddresses)
+	full.addresses = map[netip.Addr]domainLease{slotAddr: {dnsUntil: old}}
+	cancel("new.example.com", newAddr)
+	require.Len(t, m.domains, maxResolvedDomains, "canceled grants must not grow m.domains")
+	history, _ := m.snapshotResolvedDomainsLocked(now)
+	require.Contains(t, history["new.example.com"], newAddr)
+	require.NotContains(t, m.domains, "full.example.com")
+}
