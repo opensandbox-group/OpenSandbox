@@ -68,7 +68,17 @@ class FastPathNotFound(FastPathError):
 
 
 class FastPathUnavailable(FastPathError):
-    """The FastPath server is unreachable or the request timed out."""
+    """The FastPath server is unreachable or the request timed out.
+
+    ``expose_message`` defaults to False (fail-closed) so grpcio transport,
+    DNS, TLS/X.509, deadline, and internal auth diagnostics stay redacted on
+    HTTP 503. Only allowlisted server-originated application messages set it
+    to True.
+    """
+
+    def __init__(self, code: str, message: str, *, expose_message: bool = False):
+        super().__init__(code, message)
+        self.expose_message = expose_message
 
 
 class FastPathInvalidArgument(FastPathError):
@@ -830,6 +840,37 @@ class FastPathClient:
                     await channel.close()
 
 
+# Server-originated FastPath UNAVAILABLE messages safe to surface on HTTP 503
+# (hard-affinity / assignment rejections during PUBLISHING consumption). Client
+# transport, DNS, TLS/X.509, deadline, and auth errors stay redacted by default.
+_SAFE_UNAVAILABLE_MESSAGE_PREFIXES = (
+    "required Fastlet ",
+    "required affinity Fastlet ",
+    "assigned Fastlet is unavailable",
+    "Sandbox assignment is not ready",
+)
+_TRANSPORT_DIAGNOSTIC_TOKENS = (
+    "ipv4:",
+    "ipv6:",
+    "ssl_error",
+    "tsi_",
+    "x509:",
+    "tls handshake",
+    "failed to connect to all addresses",
+    "dns resolution",
+)
+
+
+def _is_safe_unavailable_message(details: str) -> bool:
+    message = details.strip()
+    if not message or "\n" in message or "\r" in message:
+        return False
+    if not any(message.startswith(prefix) for prefix in _SAFE_UNAVAILABLE_MESSAGE_PREFIXES):
+        return False
+    lowered = message.lower()
+    return not any(token in lowered for token in _TRANSPORT_DIAGNOSTIC_TOKENS)
+
+
 def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
     """Normalize a gRPC status to a typed FastPathError, without string matching."""
     code = exc.code()
@@ -844,11 +885,16 @@ def _to_fastpath_error(exc: grpc.RpcError) -> FastPathError:
         return FastPathFailedPrecondition(code.name, details)
     if code in (grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.ABORTED):
         return FastPathConflict(code.name, details)
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return FastPathUnavailable(
+            code.name,
+            details,
+            expose_message=_is_safe_unavailable_message(details),
+        )
     # Authentication/authorization rejections belong to the platform deployment
     # identity (not the end-user API caller) and are surfaced as backend dependency
     # unavailability until token refresh or policy rollout converges.
     if code in (
-        grpc.StatusCode.UNAVAILABLE,
         grpc.StatusCode.DEADLINE_EXCEEDED,
         grpc.StatusCode.CANCELLED,
         grpc.StatusCode.UNAUTHENTICATED,

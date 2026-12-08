@@ -280,3 +280,136 @@ async def test_snapshot_restore_without_recorded_limits_keeps_none(monkeypatch, 
     resolved = await resolve_sandbox_image_from_request(request)
     assert resolved.resolved_snapshot_backend == "fsb"
     assert resolved.resolved_snapshot_limits is None
+
+
+@pytest.mark.asyncio
+async def test_snapshot_restore_revalidates_publishing_snapshot_and_rejects_if_failed(
+    monkeypatch, tmp_path
+) -> None:
+    from opensandbox_server.services.snapshot_runtime import (
+        SNAPSHOT_PUBLISHING_REASON,
+        SnapshotRuntimeStatus,
+    )
+    from opensandbox_server.services.snapshot_service import PersistedSnapshotService
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    now = datetime.now(timezone.utc)
+    repo.create(
+        SnapshotRecord(
+            id="snap-pub-fail",
+            source_sandbox_id="fsb-001",
+            restore_config=SnapshotRestoreConfig(
+                image="oci://registry.example.com/snapshots@sha256:stale",
+                backend="fsb",
+            ),
+            status=SnapshotStatusRecord(
+                state=SnapshotState.READY,
+                reason=SNAPSHOT_PUBLISHING_REASON,
+                last_transition_at=now,
+            ),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
+        lambda: repo,
+    )
+
+    class _WatchRuntime:
+        def start_status_watch(self, on_change, namespaces=()):
+            pass
+
+        def inspect_snapshot(self, snapshot_id, **kwargs):
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.FAILED,
+                reason="snapshot_runtime_failed",
+                message="background OCI upload failed",
+                backend="fsb",
+            )
+
+    service = PersistedSnapshotService(
+        repo,
+        object(),
+        snapshot_runtime=_WatchRuntime(),  # type: ignore[arg-type]
+        recover_unfinished_snapshots=False,
+    )
+    try:
+        request = CreateSandboxRequest(
+            snapshotId="snap-pub-fail",
+            resourceLimits=ResourceLimits(root={"cpu": "500m"}),
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await resolve_sandbox_image_from_request(request)
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == "SNAPSHOT::NOT_READY"
+        persisted = repo.get("snap-pub-fail")
+        assert persisted is not None
+        assert persisted.status.state == SnapshotState.FAILED
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_restore_allows_publishing_snapshot_while_still_local_consumable(
+    monkeypatch, tmp_path
+) -> None:
+    from opensandbox_server.services.snapshot_runtime import (
+        SNAPSHOT_PUBLISHING_REASON,
+        SnapshotRuntimeStatus,
+    )
+    from opensandbox_server.services.snapshot_service import PersistedSnapshotService
+
+    manifest_ref = "oci://registry.example.com/snapshots@sha256:live"
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    now = datetime.now(timezone.utc)
+    repo.create(
+        SnapshotRecord(
+            id="snap-pub-live",
+            source_sandbox_id="fsb-001",
+            restore_config=SnapshotRestoreConfig(
+                image=manifest_ref,
+                backend="fsb",
+            ),
+            status=SnapshotStatusRecord(
+                state=SnapshotState.READY,
+                reason=SNAPSHOT_PUBLISHING_REASON,
+                last_transition_at=now,
+            ),
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository",
+        lambda: repo,
+    )
+
+    class _WatchRuntime:
+        def start_status_watch(self, on_change, namespaces=()):
+            pass
+
+        def inspect_snapshot(self, snapshot_id, **kwargs):
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.READY,
+                image=manifest_ref,
+                reason=SNAPSHOT_PUBLISHING_REASON,
+                backend="fsb",
+            )
+
+    service = PersistedSnapshotService(
+        repo,
+        object(),
+        snapshot_runtime=_WatchRuntime(),  # type: ignore[arg-type]
+        recover_unfinished_snapshots=False,
+    )
+    try:
+        request = CreateSandboxRequest(
+            snapshotId="snap-pub-live",
+            resourceLimits=ResourceLimits(root={"cpu": "500m"}),
+        )
+        resolved = await resolve_sandbox_image_from_request(request)
+        assert resolved.image is not None
+        assert resolved.image.uri == manifest_ref
+    finally:
+        service.close()

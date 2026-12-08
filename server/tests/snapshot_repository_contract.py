@@ -205,6 +205,65 @@ class SnapshotRepositoryContract:
         )
         assert [item.id for item in third_page.items] == ["snap-001"]
 
+    def test_reason_filter_and_expected_reason_cas(
+        self, repository: SnapshotRepository
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        publishing = snapshot_record("snap-pub", "sbx-001", now, SnapshotState.READY)
+        publishing.status.reason = "snapshot_runtime_publishing"
+        finalized = snapshot_record(
+            "snap-final", "sbx-001", now + timedelta(seconds=1), SnapshotState.READY
+        )
+        finalized.status.reason = "snapshot_runtime_ready"
+        repository.create(publishing)
+        repository.create(finalized)
+
+        matched = repository.list(
+            SnapshotListQuery(
+                page=1,
+                page_size=10,
+                states=[SnapshotState.READY.value],
+                reason="snapshot_runtime_publishing",
+            )
+        )
+        assert matched.total_items == 1
+        assert [item.id for item in matched.items] == ["snap-pub"]
+
+        # Transition out of Ready(publishing) succeeds only while reason matches.
+        promoted = snapshot_record(
+            publishing.id,
+            publishing.source_sandbox_id,
+            publishing.created_at,
+            SnapshotState.READY,
+        )
+        promoted.status.reason = "snapshot_runtime_ready"
+        stale_failed = snapshot_record(
+            publishing.id,
+            publishing.source_sandbox_id,
+            publishing.created_at,
+            SnapshotState.FAILED,
+        )
+        assert (
+            repository.update_if_state(
+                promoted,
+                SnapshotState.READY,
+                expected_reason="snapshot_runtime_publishing",
+            )
+            is True
+        )
+        assert (
+            repository.update_if_state(
+                stale_failed,
+                SnapshotState.READY,
+                expected_reason="snapshot_runtime_publishing",
+            )
+            is False
+        )
+        loaded = repository.get(publishing.id)
+        assert loaded is not None
+        assert loaded.status.state == SnapshotState.READY
+        assert loaded.status.reason == "snapshot_runtime_ready"
+
     def test_compare_and_swap_and_delete(self, repository: SnapshotRepository) -> None:
         now = datetime.now(timezone.utc)
         original = snapshot_record("snap-001", "sbx-001", now)

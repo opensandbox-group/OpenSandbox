@@ -373,6 +373,56 @@ def test_snapshot_and_pause_use_checkpoint_deadline(client_and_server):
     assert 50 < service.pause_time_remaining <= 68
 
 
+def test_unavailable_error_exposes_only_allowlisted_application_messages():
+    class _FakeRpcError(grpc.RpcError):
+        def __init__(self, code: grpc.StatusCode, details: str):
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+    from opensandbox_server.services.fast_sandbox.fastpath_client import _to_fastpath_error
+
+    for safe_msg in (
+        "required Fastlet fastlet-a is not ready or is draining",
+        "required affinity Fastlet fastlet-a rejected (AffinityFastletNotReady)",
+        "assigned Fastlet is unavailable",
+        "Sandbox assignment is not ready",
+    ):
+        err = _to_fastpath_error(_FakeRpcError(grpc.StatusCode.UNAVAILABLE, safe_msg))
+        assert isinstance(err, FastPathUnavailable)
+        assert err.expose_message is True
+
+    for unsafe_code, unsafe_msg in (
+        (
+            grpc.StatusCode.UNAVAILABLE,
+            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Connection refused",
+        ),
+        (
+            grpc.StatusCode.UNAVAILABLE,
+            "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed (TSI_PROTOCOL_FAILURE): SSL_ERROR_SSL",
+        ),
+        (
+            grpc.StatusCode.UNAVAILABLE,
+            "DNS resolution failed for fast-sandbox-fastpath.opensandbox.svc:9090",
+        ),
+        (
+            grpc.StatusCode.UNAVAILABLE,
+            "required Fastlet fastlet-a rejected: ipv4:10.0.0.5:9090 connection refused",
+        ),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded"),
+        (grpc.StatusCode.UNAUTHENTICATED, "invalid bearer token"),
+        (grpc.StatusCode.PERMISSION_DENIED, "rbac forbidden"),
+    ):
+        err = _to_fastpath_error(_FakeRpcError(unsafe_code, unsafe_msg))
+        assert isinstance(err, FastPathUnavailable)
+        assert err.expose_message is False
+
+
 def test_error_mapping_covers_common_codes():
     cases = [
         (grpc.StatusCode.NOT_FOUND, FastPathNotFound),

@@ -74,6 +74,10 @@ from opensandbox_server.services.snapshot_repository import (
     SnapshotListQuery,
     SnapshotRepository,
 )
+from opensandbox_server.services.snapshot_restore import (
+    register_snapshot_revalidator,
+    unregister_snapshot_revalidator,
+)
 from opensandbox_server.tenants.context import get_current_tenant
 
 logger = logging.getLogger(__name__)
@@ -110,6 +114,10 @@ class SnapshotService(ABC):
         Start reacting to runtime status changes; default is read-time sync only.
         """
 
+    def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
+        """Revalidate an unfinished persisted snapshot record against the runtime."""
+        return record
+
     def close(self) -> None:
         """
         Release resources owned by the snapshot service.
@@ -141,6 +149,7 @@ class PersistedSnapshotService(SnapshotService):
         )
         self._inflight_snapshot_ids: set[str] = set()
         self._inflight_lock = Lock()
+        register_snapshot_revalidator(self._snapshot_repository, self.sync_snapshot_record)
         if recover_unfinished_snapshots:
             self.recover_unfinished_snapshots()
 
@@ -414,10 +423,15 @@ class PersistedSnapshotService(SnapshotService):
             raise
         self._snapshot_repository.delete(snapshot_id)
 
+    def sync_snapshot_record(self, record: SnapshotRecord) -> SnapshotRecord:
+        """Revalidate an unfinished persisted snapshot record against the runtime."""
+        return self._sync_creating_record(record)
+
     def close(self) -> None:
         """
         Stop accepting new snapshot work and wait for in-flight workers.
         """
+        unregister_snapshot_revalidator(self._snapshot_repository, self.sync_snapshot_record)
         close_runtime = getattr(self._snapshot_runtime, "close", None)
         if close_runtime is not None:
             close_runtime()
@@ -444,22 +458,33 @@ class PersistedSnapshotService(SnapshotService):
             namespaces = set()
         start_status_watch(self._on_runtime_change, namespaces)
 
+    @staticmethod
+    def _unfinished_query_filters() -> tuple[tuple[list[str], str | None], ...]:
+        """Filters matching every row still needing runtime convergence or cleanup."""
+        return (
+            ([SnapshotState.CREATING.value, SnapshotState.DELETING.value], None),
+            ([SnapshotState.READY.value], SNAPSHOT_PUBLISHING_REASON),
+        )
+
     def _active_snapshot_namespaces(self) -> set[str | None]:
-        """Distinct namespaces that own non-terminal rows."""
+        """Distinct namespaces that own non-terminal or locally-publishing rows."""
         namespaces: set[str | None] = set()
-        page = 1
-        while True:
-            result = self._snapshot_repository.list(
-                SnapshotListQuery(
-                    page=page,
-                    page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
-                    states=[SnapshotState.CREATING.value, SnapshotState.DELETING.value],
+        for states, reason in self._unfinished_query_filters():
+            page = 1
+            while True:
+                result = self._snapshot_repository.list(
+                    SnapshotListQuery(
+                        page=page,
+                        page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
+                        states=states,
+                        reason=reason,
+                    )
                 )
-            )
-            namespaces.update(record.namespace for record in result.items)
-            if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
-                return namespaces
-            page += 1
+                namespaces.update(record.namespace for record in result.items)
+                if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
+                    break
+                page += 1
+        return namespaces
 
     @staticmethod
     def _is_publishing_ready(record: SnapshotRecord) -> bool:
@@ -721,9 +746,15 @@ class PersistedSnapshotService(SnapshotService):
         if updated is None:
             return
 
+        expected_reason = (
+            SNAPSHOT_PUBLISHING_REASON
+            if self._is_publishing_ready(current_record)
+            else None
+        )
         updated_applied = self._snapshot_repository.update_if_state(
             updated,
             current_record.status.state,
+            expected_reason=expected_reason,
         )
         if not updated_applied:
             logger.info(
@@ -734,39 +765,44 @@ class PersistedSnapshotService(SnapshotService):
     def recover_unfinished_snapshots(self) -> None:
         # Walk every unfinished row once with a (created_at, id) keyset cursor.
         # Offset pages are not stable here: recovery itself (inline retries,
-        # completed deletes) and concurrent workers move rows out of the
-        # Creating/Deleting filter mid-scan, which shifts later rows onto
-        # pages that were already read.
-        after: SnapshotRecord | None = None
-        while True:
-            result = self._snapshot_repository.list(
-                SnapshotListQuery(
-                    page=1,
-                    page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
-                    states=[SnapshotState.CREATING.value, SnapshotState.DELETING.value],
-                    after_created_at=after.created_at if after is not None else None,
-                    after_id=after.id if after is not None else None,
+        # completed deletes, publishing convergence) and concurrent workers move
+        # rows out of the filter mid-scan, which shifts later rows onto pages
+        # that were already read.
+        for states, reason in self._unfinished_query_filters():
+            after: SnapshotRecord | None = None
+            while True:
+                result = self._snapshot_repository.list(
+                    SnapshotListQuery(
+                        page=1,
+                        page_size=SNAPSHOT_RECOVERY_PAGE_SIZE,
+                        states=states,
+                        reason=reason,
+                        after_created_at=after.created_at if after is not None else None,
+                        after_id=after.id if after is not None else None,
+                    )
                 )
-            )
-            for record in result.items:
-                try:
-                    self._recover_unfinished_snapshot(record)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        f"Failed to recover unfinished snapshot {record.id}: {exc}",
-                        exc_info=True,
-                    )
-                    failed_status = SnapshotRuntimeStatus(
-                        state=SnapshotState.FAILED,
-                        reason="snapshot_recovery_failed",
-                        message=f"Failed to recover unfinished snapshot: {exc}",
-                    )
-                    self._complete_snapshot(record, failed_status)
-            if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
-                return
-            after = result.items[-1]
+                for record in result.items:
+                    try:
+                        self._recover_unfinished_snapshot(record)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            f"Failed to recover unfinished snapshot {record.id}: {exc}",
+                            exc_info=True,
+                        )
+                        failed_status = SnapshotRuntimeStatus(
+                            state=SnapshotState.FAILED,
+                            reason="snapshot_recovery_failed",
+                            message=f"Failed to recover unfinished snapshot: {exc}",
+                        )
+                        self._complete_snapshot(record, failed_status)
+                if len(result.items) < SNAPSHOT_RECOVERY_PAGE_SIZE:
+                    break
+                after = result.items[-1]
 
     def _recover_unfinished_snapshot(self, record: SnapshotRecord) -> bool:
+        if self._is_publishing_ready(record):
+            return self._converge_from_runtime(record)
+
         if record.status.state == SnapshotState.CREATING:
             if self._worker_in_flight(record.id):
                 return False

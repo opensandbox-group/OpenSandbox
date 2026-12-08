@@ -232,10 +232,12 @@ class FastSandboxSnapshotRuntime:
         if response is not None and getattr(response, "snapshot", None) is not None:
             observed = self._status_from_info(response.snapshot)
             if observed.state == SnapshotState.READY:
+                # Preserve observed.mode without falling back to the request
+                # mode so PersistedSnapshotService still enforces
+                # snapshot_mode_unconfirmed on older FastPath deployments.
                 return replace(
                     observed,
                     resource_limits=self._source_sandbox_limits(ns, sandbox_id),
-                    mode=observed.mode or normalize_snapshot_mode(mode),
                 )
             if observed.state == SnapshotState.FAILED:
                 return observed

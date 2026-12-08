@@ -123,18 +123,6 @@ _VAULT_LOCK_SHARDS = 64
 # (relay GET -> merge -> relay PUT); the revision precondition inside the
 # merged PUT is the cross-replica backstop.
 _POLICY_LOCK_SHARDS = 64
-# Platform-internal auth/TLS/channel failure codes must stay redacted on HTTP 503
-# so caller responses never leak cluster identity or credential setup details.
-_REDACTED_UNAVAILABLE_CODES = frozenset(
-    {
-        "credentials-missing",
-        "tls-trust-unavailable",
-        "credentials-unavailable",
-        "channel-not-open",
-        "UNAUTHENTICATED",
-        "PERMISSION_DENIED",
-    }
-)
 
 logger = logging.getLogger(__name__)
 
@@ -1042,7 +1030,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 "code": SandboxErrorCodes.FSB_API_ERROR,
                 "message": "FastPath backend unavailable.",
             }
-            if exc.message and exc.code not in _REDACTED_UNAVAILABLE_CODES:
+            if exc.expose_message and exc.message:
                 detail["message"] = exc.message
                 detail["cause"] = "FastPath backend unavailable."
             return HTTPException(
