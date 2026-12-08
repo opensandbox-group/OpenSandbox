@@ -1781,14 +1781,44 @@ class TestCommandRun:
         )
 
         assert result.exit_code == 0
-        assert "chunk-0000\n" in result.stdout
-        assert "chunk-2499\n" in result.stdout
-        # Trailing newline is appended when the final streamed chunk lacks '\n'.
-        assert result.stdout.endswith("\n")
-        assert result.stderr == "warn-tail"
+        assert result.stdout == "".join(f"chunk-{idx:04d}\n" for idx in range(2500))
+        assert result.stderr == "warn-tail\n"
         assert len(captured_execution) == 1
         assert captured_execution[0].logs.stdout == []
         assert captured_execution[0].logs.stderr == []
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("session", [False, True])
+    @pytest.mark.parametrize("text", ["warning", "warning\n"])
+    def test_stderr_only_run_keeps_stdout_empty(
+        self, runner: CliRunner, session: bool, text: str
+    ) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run(*args, handlers, **kwargs):
+            execution = Execution(id="exec-stderr", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="stderr", text=text, timestamp=1))
+            dispatcher.dispatch(
+                EventNode(type="execution_complete", timestamp=2, execution_time=1)
+            )
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+        mock_sb.commands.run_in_session.side_effect = fake_run
+        args = (
+            ["command", "session", "run", "sb-1", "sess-1"]
+            if session else ["command", "run", "sb-1"]
+        )
+        result = _invoke(
+            runner,
+            [*args, "-o", "raw", "--", "sh", "-c", "printf warning >&2"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+        assert result.stderr == "warning\n"
         mock_sb.close.assert_called_once()
 
     @pytest.mark.parametrize(
