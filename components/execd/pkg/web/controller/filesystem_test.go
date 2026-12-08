@@ -109,6 +109,30 @@ func TestFilesystemControllerRenameFilesReturnsNotFoundForMissingSource(t *testi
 	require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
 }
 
+func TestFilesystemControllerRenameFilesReturnsBadRequestForExistingDest(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "src.txt")
+	dst := filepath.Join(tmpDir, "dest.txt")
+	require.NoError(t, os.WriteFile(src, []byte("src"), 0o644))
+	require.NoError(t, os.WriteFile(dst, []byte("dst"), 0o644))
+	payload, err := json.Marshal([]model.RenameFileItem{{Src: src, Dest: dst}})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/mv", payload)
+
+	ctrl.RenameFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "destination path already exists")
+	// Both files stay as they were.
+	content, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "dst", string(content))
+	require.FileExists(t, src)
+}
+
 func TestFilesystemControllerRenameFilesRejectsEmptyPaths(t *testing.T) {
 	t.Setenv("EXECD_RENAME_EMPTY_PATH", "")
 	tests := []struct {
