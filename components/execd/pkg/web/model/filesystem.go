@@ -26,8 +26,11 @@ type FileInfo struct {
 }
 
 type FileMetadata struct {
-	Path       string `json:"path,omitempty"`
-	Permission `json:",inline"`
+	Path string `json:"path,omitempty"`
+	// ReplaceSymlink makes an upload whose path ends in a symbolic link
+	// replace the link itself instead of writing to where it leads.
+	ReplaceSymlink bool `json:"replace_symlink,omitempty"`
+	Permission     `json:",inline"`
 }
 
 type Permission struct {

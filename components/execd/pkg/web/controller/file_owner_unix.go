@@ -37,3 +37,19 @@ func copyFileOwnership(file *os.File, info os.FileInfo) error {
 	}
 	return nil
 }
+
+// setFileOwnership gives file the owner and group named, as SetFileOwnership
+// does for a path, through the open descriptor.
+func setFileOwnership(file *os.File, owner string, group string) error {
+	if owner == "" && group == "" {
+		return nil
+	}
+	uid, gid, err := lookupFileOwnership(owner, group)
+	if err != nil {
+		return err
+	}
+	if err := file.Chown(uid, gid); err != nil {
+		return fmt.Errorf("failed to set owner/group for %s: %w", file.Name(), err)
+	}
+	return nil
+}

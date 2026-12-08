@@ -23,3 +23,8 @@ import "os"
 func copyFileOwnership(*os.File, os.FileInfo) error {
 	return nil
 }
+
+// setFileOwnership is a no-op where SetFileOwnership is one.
+func setFileOwnership(*os.File, string, string) error {
+	return nil
+}

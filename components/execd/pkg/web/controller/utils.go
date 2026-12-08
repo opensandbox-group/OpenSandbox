@@ -81,6 +81,20 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 		return nil
 	}
 
+	uid, gid, err := lookupFileOwnership(owner, group)
+	if err != nil {
+		return err
+	}
+	if err := os.Chown(absPath, uid, gid); err != nil {
+		return fmt.Errorf("failed to set owner/group for %s: %w", absPath, err)
+	}
+
+	return nil
+}
+
+// lookupFileOwnership resolves owner and group, account names or decimal IDs,
+// to the IDs chown takes; an empty one is -1, which leaves it unchanged.
+func lookupFileOwnership(owner string, group string) (int, int, error) {
 	uid := -1
 	if owner != "" {
 		userInfo, lookupErr := user.Lookup(owner)
@@ -88,13 +102,13 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 			var err error
 			uid, err = strconv.Atoi(userInfo.Uid)
 			if err != nil {
-				return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+				return 0, 0, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
 			}
 		} else {
 			var ok bool
 			uid, ok = parseOwnershipID(owner)
 			if !ok {
-				return fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+				return 0, 0, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
 			}
 		}
 	}
@@ -106,22 +120,17 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 			var err error
 			gid, err = strconv.Atoi(groupInfo.Gid)
 			if err != nil {
-				return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+				return 0, 0, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
 			}
 		} else {
 			var ok bool
 			gid, ok = parseOwnershipID(group)
 			if !ok {
-				return fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+				return 0, 0, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
 			}
 		}
 	}
-
-	if err := os.Chown(absPath, uid, gid); err != nil {
-		return fmt.Errorf("failed to set owner/group for %s: %w", absPath, err)
-	}
-
-	return nil
+	return uid, gid, nil
 }
 
 func parseOwnershipID(value string) (int, bool) {
