@@ -72,9 +72,16 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1 \
     UV_PROJECT_ENV=/app/.venv \
     PATH="/app/.venv/bin:${PATH}" \
-    SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml
+    SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml \
+    HOME=/root
 
 WORKDIR /app
+
+# OpenShift's restricted SCC runs the process in group 0. Make the default
+# home group-writable so the server can create $HOME/.opensandbox there.
+RUN mkdir -p /root && \
+    chgrp -R 0 /root && \
+    chmod -R g=u /root
 
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/opensandbox_server /app/opensandbox_server
