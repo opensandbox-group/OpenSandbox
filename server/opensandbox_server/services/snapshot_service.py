@@ -522,7 +522,7 @@ class PersistedSnapshotService(SnapshotService):
         self._complete_snapshot(record, runtime_status)
         return True
 
-    def _observe_runtime(self, record: SnapshotRecord):
+    def _observe_runtime(self, record: SnapshotRecord) -> SnapshotRuntimeStatus | None:
         try:
             return self._snapshot_runtime.inspect_snapshot(
                 record.id,
@@ -530,7 +530,7 @@ class PersistedSnapshotService(SnapshotService):
                 namespace=record.namespace,
                 source_sandbox_id=record.source_sandbox_id,
             )
-        except Exception as exc:  # noqa: BLE001 - convergence retries on the next read
+        except Exception as exc:  # noqa: BLE001 - retry on the next observation
             logger.warning(
                 f"Snapshot status read failed for {record.id}: {exc}"
             )
@@ -802,12 +802,10 @@ class PersistedSnapshotService(SnapshotService):
         if record.status.state == SnapshotState.CREATING:
             if self._worker_in_flight(record.id):
                 return False
-            runtime_status = self._snapshot_runtime.inspect_snapshot(
-                record.id,
-                image=record.restore_config.image,
-                namespace=record.namespace,
-                source_sandbox_id=record.source_sandbox_id,
-            )
+            runtime_status = self._observe_runtime(record)
+            if runtime_status is None:
+                # A failed lookup cannot tell us whether Docker already committed the image.
+                return False
             if runtime_status.state == SnapshotState.CREATING:
                 self._resubmit_snapshot_creation(record)
                 return False
