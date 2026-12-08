@@ -102,10 +102,20 @@ func (c *FilesystemController) DownloadFile() {
 		return
 	}
 
+	stream, size, prefix, err := probeStreamDownload(file, fileInfo)
+	if err != nil {
+		c.handleFileError(err)
+		return
+	}
+	if stream {
+		c.serveStreamDownload(file, resolvedFilePath, rangeHeader, prefix)
+		return
+	}
+
 	// Parse Range first: the 416 error body must not carry the file's headers.
 	var ranges []httpRange
 	if rangeHeader != "" {
-		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
+		ranges, err = ParseRange(rangeHeader, size)
 		if err != nil {
 			c.RespondError(
 				http.StatusRequestedRangeNotSatisfiable,
@@ -118,12 +128,12 @@ func (c *FilesystemController) DownloadFile() {
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
+	c.ctx.Header("Content-Length", strconv.FormatInt(size, 10))
 
 	if len(ranges) == 1 {
 		r := ranges[0]
 		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
+		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, size))
 		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
 
 		_, _ = file.Seek(r.start, io.SeekStart)
@@ -139,6 +149,83 @@ func (c *FilesystemController) DownloadFile() {
 	}
 
 	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+}
+
+// probeStreamDownload reports whether file must be streamed directly with io.Copy
+// rather than served via http.ServeContent with a stat-derived Content-Length.
+// Non-regular files (such as FIFOs), Linux pseudo-filesystems (procfs/sysfs),
+// unseekable descriptors, and 0-size files that yield bytes on read all require
+// streaming so clients neither receive empty 200 responses nor 500 "seeker can't seek".
+// For seekable regular files it returns the seeked end offset as the authoritative size.
+func probeStreamDownload(file *os.File, fileInfo os.FileInfo) (bool, int64, []byte, error) {
+	if !fileInfo.Mode().IsRegular() || isVirtualFS(file) {
+		return true, 0, nil, nil
+	}
+	end, seekErr := file.Seek(0, io.SeekEnd)
+	if seekErr != nil {
+		return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
+	}
+	if end == 0 {
+		var buf [1]byte
+		n, readErr := file.Read(buf[:])
+		if n > 0 {
+			return true, 0, buf[:n], nil
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return false, 0, nil, readErr
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return true, 0, nil, nil //nolint:nilerr // unseekable file falls back to streaming
+		}
+	}
+	return false, end, nil, nil
+}
+
+func (c *basicController) serveStreamDownload(reader io.Reader, filePath, rangeHeader string, prefix []byte) {
+	if rangeHeader != "" {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("byte range requests are not supported for non-seekable file: %s", filePath),
+		)
+		return
+	}
+
+	// Read the first chunk before committing HTTP 200 so files that open
+	// cleanly but fail on the first read (e.g. /proc/self/mem returning EIO)
+	// still answer with a JSON error instead of an empty 200 OK.
+	firstChunk := prefix
+	var firstErr error
+	if len(firstChunk) == 0 {
+		buf := make([]byte, 32*1024)
+		var n int
+		n, firstErr = reader.Read(buf)
+		if firstErr != nil && !errors.Is(firstErr, io.EOF) {
+			c.RespondError(
+				http.StatusInternalServerError,
+				model.ErrorCodeRuntimeError,
+				fmt.Sprintf("error reading file: %v", firstErr),
+			)
+			return
+		}
+		firstChunk = buf[:n]
+	}
+
+	c.ctx.Header("Content-Type", "application/octet-stream")
+	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(filePath)))
+	c.ctx.Status(http.StatusOK)
+
+	if len(firstChunk) > 0 {
+		if _, err := c.ctx.Writer.Write(firstChunk); err != nil {
+			return
+		}
+	}
+	if !errors.Is(firstErr, io.EOF) {
+		_, _ = io.Copy(c.ctx.Writer, reader)
+	}
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and

@@ -25,3 +25,7 @@ import (
 func getFileCreateTime(_ string, _ os.FileInfo) time.Time {
 	return time.Now()
 }
+
+func isVirtualFS(_ *os.File) bool {
+	return false
+}
