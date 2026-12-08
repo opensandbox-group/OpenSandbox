@@ -155,11 +155,7 @@ func resolveUploadTarget(targetPath string, perm model.Permission) (string, *upl
 	}
 	targetDir := filepath.Dir(resolvedPath)
 	if err := MkdirAllWithOwnership(targetDir, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return "", newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error creating target directory %s. %v", targetDir, err),
-		)
+		return "", uploadFileError(err, fmt.Sprintf("error creating target directory %s. %v", targetDir, err))
 	}
 	return resolvedPath, nil
 }
@@ -215,19 +211,11 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		// keep rejecting a read-only destination the way an in-place write did.
 		probe, err := os.OpenFile(resolvedTarget, os.O_WRONLY, 0)
 		if err != nil {
-			return newUploadError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error opening destination file %s. %v", resolvedTarget, err),
-			)
+			return uploadFileError(err, fmt.Sprintf("error opening destination file %s. %v", resolvedTarget, err))
 		}
 		_ = probe.Close()
 	case !errors.Is(statErr, fs.ErrNotExist):
-		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error opening destination file %s. %v", resolvedTarget, statErr),
-		)
+		return uploadFileError(statErr, fmt.Sprintf("error opening destination file %s. %v", resolvedTarget, statErr))
 	}
 
 	stagingPerm := os.FileMode(os.ModePerm)
@@ -245,11 +233,7 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		if statErr == nil && errors.Is(err, fs.ErrPermission) {
 			return writeUploadInPlace(resolvedTarget, r)
 		}
-		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error creating the upload staging file for %s. %v", resolvedTarget, err),
-		)
+		return uploadFileError(err, fmt.Sprintf("error creating the upload staging file for %s. %v", resolvedTarget, err))
 	}
 	tmpName := tmp.Name()
 	committed := false
@@ -313,11 +297,7 @@ func uploadDestinationMode(mode os.FileMode) os.FileMode {
 func writeUploadInPlace(target string, r io.Reader) *uploadError {
 	file, err := os.OpenFile(target, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
-		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error opening destination file %s. %v", target, err),
-		)
+		return uploadFileError(err, fmt.Sprintf("error opening destination file %s. %v", target, err))
 	}
 	defer file.Close()
 	if _, err := io.Copy(file, r); err != nil {
@@ -330,11 +310,14 @@ func writeUploadInPlace(target string, r io.Reader) *uploadError {
 }
 
 func uploadWriteError(path string, err error) *uploadError {
-	return newUploadError(
-		http.StatusInternalServerError,
-		model.ErrorCodeRuntimeError,
-		fmt.Sprintf("error writing file %s. %v", path, err),
-	)
+	return uploadFileError(err, fmt.Sprintf("error writing file %s. %v", path, err))
+}
+
+// uploadFileError reports a failed file system operation of an upload: 403 when
+// access to the path was denied, otherwise 500.
+func uploadFileError(err error, message string) *uploadError {
+	status, code := fileErrorStatus(err)
+	return newUploadError(status, code, message)
 }
 
 // isUploadStagingName reports whether name is one of execd's upload staging
@@ -401,22 +384,14 @@ func resolveUploadTargetPath(path string) (string, *uploadError) {
 				// A new file, or the target of a dangling link.
 				return resolved, nil
 			}
-			return "", newUploadError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error resolving destination file %s. %v", path, err),
-			)
+			return "", uploadFileError(err, fmt.Sprintf("error resolving destination file %s. %v", path, err))
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			return resolved, nil
 		}
 		link, err := os.Readlink(resolved)
 		if err != nil {
-			return "", newUploadError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error resolving destination symlink %s. %v", resolved, err),
-			)
+			return "", uploadFileError(err, fmt.Sprintf("error resolving destination symlink %s. %v", resolved, err))
 		}
 		if !filepath.IsAbs(link) {
 			link = filepath.Join(filepath.Dir(resolved), link)
@@ -442,11 +417,7 @@ func applyUploadPermission(resolvedPath string, permission model.Permission) *up
 		chmodErr = ChmodFile(resolvedPath, permission)
 	}
 	if chmodErr != nil {
-		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error chmoding file %s. %v", resolvedPath, chmodErr),
-		)
+		return uploadFileError(chmodErr, fmt.Sprintf("error chmoding file %s. %v", resolvedPath, chmodErr))
 	}
 	return nil
 }

@@ -50,11 +50,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			fmt.Sprintf("file not found. %v", err),
 		)
 	} else {
-		c.RespondError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error accessing file: %v", err),
-		)
+		status, code := fileErrorStatus(err)
+		c.RespondError(status, code, fmt.Sprintf("error accessing file: %v", err))
 	}
 }
 
@@ -82,11 +79,8 @@ func (c *FilesystemController) RemoveFiles() {
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
 		if err := DeleteFile(filePath); err != nil {
-			c.RespondError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error removing file %s. %v", filePath, err),
-			)
+			status, code := fileErrorStatus(err)
+			c.RespondError(status, code, fmt.Sprintf("error removing file %s. %v", filePath, err))
 			return
 		}
 	}
