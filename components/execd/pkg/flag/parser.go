@@ -38,6 +38,7 @@ const (
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
+	literalFilePathsEnv        = "EXECD_LITERAL_FILE_PATHS"
 )
 
 // InitFlags registers CLI flags and env overrides.
@@ -141,6 +142,9 @@ func InitFlags() {
 		SseLegacyCompat = enabled
 	}
 
+	loadFilesystemEnv()
+	flag.BoolVar(&LiteralFilePaths, "literal-file-paths", LiteralFilePaths, "Take file API paths as written, without expanding $NAME, ${NAME} or a leading ~")
+
 	flag.Parse()
 	if JupyterIdlePollInterval <= 0 {
 		stdlog.Printf("Invalid --jupyter-idle-poll-interval=%s; fallback to default %s", JupyterIdlePollInterval, 100*time.Millisecond)
@@ -172,6 +176,27 @@ func loadJupyterConnectionEnv() {
 	if jupyterTokenFromEnv := os.Getenv(jupyterTokenEnv); jupyterTokenFromEnv != "" {
 		JupyterServerToken = jupyterTokenFromEnv
 	}
+}
+
+// loadFilesystemEnv reads the file routes' settings from the environment.
+func loadFilesystemEnv() {
+	LiteralFilePaths = false
+	if enabled, ok := boolFromEnv(literalFilePathsEnv); ok {
+		LiteralFilePaths = enabled
+	}
+}
+
+// FilesystemWorkerEnv is the environment that carries the file routes'
+// settings to a filesystem worker, which inherits no other of execd's
+// environment and parses no flags.
+func FilesystemWorkerEnv() []string {
+	return []string{literalFilePathsEnv + "=" + strconv.FormatBool(LiteralFilePaths)}
+}
+
+// InitFilesystemWorkerFlags loads, in a filesystem worker, the settings
+// FilesystemWorkerEnv carried.
+func InitFilesystemWorkerFlags() {
+	loadFilesystemEnv()
 }
 
 func boolFromEnv(name string) (bool, bool) {

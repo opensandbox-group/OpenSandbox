@@ -96,9 +96,11 @@ func StartFilesystemWorker(cmd *exec.Cmd, uid, gid uint32) (func(), error) {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 	// Do not expose allocation credentials or the daemon's environment to the
-	// reduced-identity process. Relative paths are rooted at /; ~ uses its home.
+	// reduced-identity process: besides these it gets only the file handlers'
+	// settings the caller put in cmd.Env. Relative paths are rooted at /; ~ uses
+	// its home.
 	cmd.Dir = "/"
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "TMPDIR=/tmp"}
+	cmd.Env = append([]string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "TMPDIR=/tmp"}, cmd.Env...)
 	// These are trusted file handlers, not a user command. Their boundary is
 	// Linux DAC, just as for the ordinary file API; no shell is executed.
 	process, err := launchManaged(cmd, withoutHardening(), withoutQoS())

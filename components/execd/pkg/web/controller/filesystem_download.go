@@ -26,7 +26,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -42,7 +41,7 @@ func (c *FilesystemController) DownloadFile() {
 		)
 		return
 	}
-	resolvedFilePath, err := pathutil.ExpandPath(filePath)
+	resolvedFilePath, err := requestPath(filePath)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,

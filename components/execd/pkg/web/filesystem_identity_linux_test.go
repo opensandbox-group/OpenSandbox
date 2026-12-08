@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -236,6 +237,30 @@ func TestFilesystemIdentityPermissions(t *testing.T) {
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/files/download?path="+url.QueryEscape(secret), nil))
 	require.Equal(t, http.StatusOK, response.Code)
 	require.Equal(t, "secret", response.Body.String())
+}
+
+func TestFilesystemIdentityLiteralFilePaths(t *testing.T) {
+	_, a, _ := identityFixture(t)
+	dir := filepath.Join(a, "$HOME")
+	require.NoError(t, os.Mkdir(dir, 0750))
+	require.NoError(t, os.Chown(dir, 41001, 41000))
+	file := filepath.Join(dir, "literal.txt")
+	require.NoError(t, os.WriteFile(file, []byte("content"), 0640))
+	require.NoError(t, os.Chown(file, 41001, 41000))
+	router := identityTestRouter()
+	route := "/files/info?path=" + url.QueryEscape(file)
+	previous := flag.LiteralFilePaths
+	t.Cleanup(func() { flag.LiteralFilePaths = previous })
+
+	// The worker expands $HOME to its own home, / for this unknown user.
+	flag.LiteralFilePaths = false
+	response := identityRequest(router, 41001, http.MethodGet, route, nil, "")
+	require.Equal(t, http.StatusNotFound, response.Code, response.Body.String())
+
+	// The setting reaches the worker, which inherits no other environment.
+	flag.LiteralFilePaths = true
+	response = identityRequest(router, 41001, http.MethodGet, route, nil, "")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 }
 
 func TestFilesystemIdentityConcurrentRequests(t *testing.T) {

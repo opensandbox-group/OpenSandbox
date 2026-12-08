@@ -28,12 +28,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
 func DeleteFile(filePath string) error {
-	absPath, err := pathutil.ExpandAbsPath(filePath)
+	absPath, err := absRequestPath(filePath)
 	if err != nil {
 		return fmt.Errorf("invalid path: %w", err)
 	}
@@ -58,7 +57,7 @@ func DeleteFile(filePath string) error {
 }
 
 func ChmodFile(file string, perms model.Permission) error {
-	abs, err := pathutil.ExpandAbsPath(file)
+	abs, err := absRequestPath(file)
 	if err != nil {
 		return err
 	}
@@ -131,12 +130,12 @@ func parseOwnershipID(value string) (int, bool) {
 }
 
 func RenameFile(item model.RenameFileItem) error {
-	srcPath, err := pathutil.ExpandAbsPath(item.Src)
+	srcPath, err := absRequestPath(item.Src)
 	if err != nil {
 		return fmt.Errorf("invalid source path: %w", err)
 	}
 
-	dstPath, err := pathutil.ExpandAbsPath(item.Dest)
+	dstPath, err := absRequestPath(item.Dest)
 	if err != nil {
 		return fmt.Errorf("invalid destination path: %w", err)
 	}
@@ -211,7 +210,7 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 }
 
 func MakeDir(dir string, perm model.Permission) error {
-	abs, err := pathutil.ExpandAbsPath(dir)
+	abs, err := absRequestPath(dir)
 	if err != nil {
 		return err
 	}
@@ -280,7 +279,7 @@ func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error)
 }
 
 func GetFileInfo(filePath string) (model.FileInfo, error) {
-	absPath, err := pathutil.ExpandAbsPath(filePath)
+	absPath, err := absRequestPath(filePath)
 	if err != nil {
 		return model.FileInfo{}, fmt.Errorf("invalid path %s: %w", filePath, err)
 	}

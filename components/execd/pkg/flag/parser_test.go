@@ -203,3 +203,58 @@ func TestInitFlagsInitAuthFromEnvAndCLI(t *testing.T) {
 		require.Panics(t, InitFlags)
 	})
 }
+
+func TestInitFlagsLiteralFilePathsFromEnvAndCLI(t *testing.T) {
+	reset := func(t *testing.T, args ...string) {
+		t.Helper()
+		previousArgs := os.Args
+		previousCommandLine := flag.CommandLine
+		flag.CommandLine = flag.NewFlagSet(previousArgs[0], flag.ContinueOnError)
+		os.Args = append([]string{previousArgs[0]}, args...)
+		t.Cleanup(func() {
+			os.Args = previousArgs
+			flag.CommandLine = previousCommandLine
+			LiteralFilePaths = false
+		})
+	}
+
+	t.Run("defaults false when unset", func(t *testing.T) {
+		reset(t)
+		t.Setenv(literalFilePathsEnv, "")
+		InitFlags()
+		require.False(t, LiteralFilePaths)
+	})
+
+	t.Run("parses true from env", func(t *testing.T) {
+		reset(t)
+		t.Setenv(literalFilePathsEnv, "true")
+		InitFlags()
+		require.True(t, LiteralFilePaths)
+	})
+
+	t.Run("cli flag overrides env", func(t *testing.T) {
+		reset(t, "--literal-file-paths=false")
+		t.Setenv(literalFilePathsEnv, "true")
+		InitFlags()
+		require.False(t, LiteralFilePaths)
+	})
+
+	t.Run("invalid env panics", func(t *testing.T) {
+		reset(t)
+		t.Setenv(literalFilePathsEnv, "notabool")
+		require.Panics(t, InitFlags)
+	})
+
+	t.Run("a filesystem worker takes the setting from the environment it is given", func(t *testing.T) {
+		reset(t, "--literal-file-paths")
+		t.Setenv(literalFilePathsEnv, "")
+		InitFlags()
+		env := FilesystemWorkerEnv()
+		require.Equal(t, []string{literalFilePathsEnv + "=true"}, env)
+
+		LiteralFilePaths = false
+		t.Setenv(literalFilePathsEnv, "true")
+		InitFilesystemWorkerFlags()
+		require.True(t, LiteralFilePaths)
+	})
+}

@@ -31,6 +31,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sys/unix"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
@@ -60,6 +61,7 @@ func serveFilesystemIdentity(c *gin.Context, uid, gid uint32) {
 	// through a workload-controlled PATH or a replaceable filesystem path.
 	cmd := exec.Command("/proc/self/exe", FilesystemWorkerArg, c.Param("uid"), c.Param("gid"))
 	cmd.ExtraFiles = []*os.File{child}
+	cmd.Env = flag.FilesystemWorkerEnv()
 	cmd.Stderr = os.Stderr
 	stop, err := runtime.StartFilesystemWorker(cmd, uid, gid)
 	if err != nil {
@@ -130,6 +132,7 @@ func RunFilesystemWorker() error {
 			}
 		}
 	}
+	flag.InitFilesystemWorkerFlags()
 	file := os.NewFile(3, "filesystem-worker")
 	conn, err := net.FileConn(file)
 	_ = file.Close()
