@@ -261,7 +261,7 @@ Add Kubernetes resource settings to the server's `[egress]` configuration:
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 requests = { cpu = "25m", memory = "64Mi" }
 limits = { cpu = "250m", memory = "256Mi" }
 ```

@@ -89,7 +89,7 @@ class LifecycleClient:
         method: str,
         path: str,
         *,
-        params: dict[str, Any] | None = None,
+        params: dict[str, Any] | list[tuple[str, str]] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> httpx.Response:
         url = f"{self._base}{normalize_upstream_path(path)}"

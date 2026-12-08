@@ -146,6 +146,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         self._fastpath = fastpath_client or FastPathClient(
             endpoint=self._k8s.fastpath_endpoint,
             timeout_seconds=self._k8s.fastpath_timeout_seconds,
+            checkpoint_timeout_seconds=self._k8s.fastpath_checkpoint_timeout_seconds,
             auth_enabled=self._k8s.fastpath_auth_enabled,
             token_source=(
                 TokenSource(
@@ -580,7 +581,12 @@ class FastSandboxService(SandboxService, ExtensionService):
                         wait_timeout_millis=timeout_ms,
                     )
             rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
-        except (FastPathInvalidArgument, FastPathConflict, FastPathNotFound) as exc:
+        except (
+            FastPathInvalidArgument,
+            FastPathConflict,
+            FastPathNotFound,
+            FastPathFailedPrecondition,
+        ) as exc:
             raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
             # An unknown RPC cannot have persisted an intent.
@@ -1020,12 +1026,16 @@ class FastSandboxService(SandboxService, ExtensionService):
             logger.warning(
                 "FastPath backend unavailable: code=%s message=%s", exc.code, exc.message
             )
+            detail: dict[str, str] = {
+                "code": SandboxErrorCodes.FSB_API_ERROR,
+                "message": "FastPath backend unavailable.",
+            }
+            if exc.expose_message and exc.message:
+                detail["message"] = exc.message
+                detail["cause"] = "FastPath backend unavailable."
             return HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={
-                    "code": SandboxErrorCodes.FSB_API_ERROR,
-                    "message": "FastPath backend unavailable.",
-                },
+                detail=detail,
             )
         return HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

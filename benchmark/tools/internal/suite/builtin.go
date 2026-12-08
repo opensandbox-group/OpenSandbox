@@ -33,6 +33,7 @@ func NewDefaultRegistryWithHooks(hooks BenchHooks) *Registry {
 	reg.MustRegister(NewScheduleBurstSuite(lifecycleOpts...))
 	reg.MustRegister(NewSteadyChurnSuite(lifecycleOpts...))
 	reg.MustRegister(NewPauseResumeSuite(lifecycleOpts...))
+	reg.MustRegister(NewFullSnapshotSuite(lifecycleOpts...))
 	reg.MustRegister(NewRolloutDisruptionSuite(lifecycleOpts...))
 
 	var rootfsOpts []RootfsOnlyRestoreOption

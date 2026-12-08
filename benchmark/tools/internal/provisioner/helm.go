@@ -58,7 +58,7 @@ const (
 // and cumulative OTLP metrics are wired automatically across components.
 func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 	systemNS, resourceNS, benchNS := resolveNamespaces(prof)
-	oci := prof.Stack.FastSandbox.Runtime.OCI
+	obd := prof.Stack.FastSandbox.Runtime.OverlayBD
 	fastpathEndpoint := fmt.Sprintf("fast-sandbox-fastpath.%s.svc.cluster.local:9090", systemNS)
 	gatewayHost := fmt.Sprintf("opensandbox-ingress-gateway.%s.svc.cluster.local", systemNS)
 	redisDSN := fmt.Sprintf("redis://%s.%s.svc.cluster.local:%d/0", ephemeralRedisName, benchNS, ephemeralRedisPort)
@@ -130,12 +130,12 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		}
 	}
 
-	ociValues := map[string]any{
-		"enabled":     oci.Enabled,
-		"cacheSizeGB": oci.CacheSizeGB,
-		"poolLow":     oci.PoolLow,
-		"poolHigh":    oci.PoolHigh,
-		"poolSizeGB":  oci.PoolSizeGB,
+	overlaybdValues := map[string]any{
+		"enabled":     obd.Enabled,
+		"cacheSizeGB": obd.CacheSizeGB,
+		"poolLow":     obd.PoolLow,
+		"poolHigh":    obd.PoolHigh,
+		"poolSizeGB":  obd.PoolSizeGB,
 	}
 
 	runtimeValues := map[string]any{
@@ -149,7 +149,7 @@ func BuildHelmValues(prof *profile.BenchmarkProfile) map[string]any {
 		},
 		"registrySecret": agentRegistrySecretName,
 		"stateRoot":      defaultStateRoot,
-		"oci":            ociValues,
+		"overlaybd":      overlaybdValues,
 		"resources": map[string]any{
 			"agent": map[string]any{
 				"requests": map[string]any{
@@ -605,7 +605,7 @@ func (p *OverlayBDProvisioner) waitForStackReady(ctx context.Context, rc *resolv
 	if err := p.waitForFirecrackerNodesReady(ctx, rc); err != nil {
 		return err
 	}
-	if poolLow := prof.Stack.FastSandbox.Runtime.OCI.PoolLow; poolLow > 0 {
+	if poolLow := prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow; poolLow > 0 {
 		if err := p.waitForUblkdPoolWarm(ctx, rc, systemNS, poolLow); err != nil {
 			return err
 		}

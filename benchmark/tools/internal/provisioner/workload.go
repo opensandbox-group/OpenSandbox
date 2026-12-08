@@ -279,7 +279,7 @@ func (p *OverlayBDProvisioner) ensureGoldenTemplateViaServer(
 	}
 	diskGiB := tpl.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if diskGiB <= 0 {
 		diskGiB = 2
@@ -374,7 +374,7 @@ func desiredTemplateDiskGiB(prof *profile.BenchmarkProfile) int {
 	if prof.Stack.Template.DiskGiB > 0 {
 		return prof.Stack.Template.DiskGiB
 	}
-	return prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+	return prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 }
 
 // pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage
@@ -467,7 +467,7 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 	}
 	diskGiB := tpl.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 
 	publishTarget := strings.TrimSpace(tpl.Publish)

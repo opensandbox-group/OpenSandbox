@@ -17,6 +17,7 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -175,28 +176,43 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 	c.ctx.Status(http.StatusOK)
 
 	reader := bufio.NewReader(file)
-	var lineNum int64
+	if !skipDownloadLines(reader, offset-1) {
+		return
+	}
 	var written int64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			lineNum++
-			if lineNum >= offset {
-				if written > 0 {
-					_, _ = c.ctx.Writer.Write([]byte("\n"))
-				}
-				_, _ = c.ctx.Writer.Write(line)
-				written++
-				if limit >= 0 && written >= limit {
-					break
-				}
+			if written > 0 {
+				_, _ = c.ctx.Writer.Write([]byte("\n"))
+			}
+			_, _ = c.ctx.Writer.Write(line)
+			written++
+			if limit >= 0 && written >= limit {
+				break
 			}
 		}
 		if err != nil {
 			break
 		}
 	}
+}
+
+// skipDownloadLines discards complete lines without allocating in proportion to
+// their length. An unterminated last line has no following line to return.
+func skipDownloadLines(reader *bufio.Reader, count int64) bool {
+	for count > 0 {
+		_, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		count--
+	}
+	return true
 }
 
 // formatContentDisposition formats the Content-Disposition header value with proper

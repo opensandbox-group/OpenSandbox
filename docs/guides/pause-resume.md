@@ -522,7 +522,7 @@ The controller validates secret existence **before** creating the commit Job (fa
 **Check the commit Job and its Pod:**
 
 ```bash
-kubectl get job -n <namespace> -l sandbox.opensandbox.io/snapshot=<snapshotName>
+kubectl get job -n <namespace> -l sandbox.opensandbox.io/sandbox-snapshot-name=<snapshotName>
 kubectl describe pod <commit-pod-name> -n <namespace>
 ```
 

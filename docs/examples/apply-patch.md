@@ -25,7 +25,7 @@ RUN git clone --depth 1 https://github.com/openai/codex.git . \
 WORKDIR /src/codex-rs
 RUN cargo build --release --locked -p codex-apply-patch
 
-FROM opensandbox/execd:v1.1.0
+FROM opensandbox/execd:release-1.3.0
 COPY --from=apply-patch-builder /src/codex-rs/target/release/apply_patch /usr/local/bin/apply_patch
 RUN chmod 0755 /usr/local/bin/apply_patch
 ```

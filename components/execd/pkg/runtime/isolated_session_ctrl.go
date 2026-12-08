@@ -187,6 +187,9 @@ func (r *IsolatedRunner) CollectIdle() {
 	if err := r.collectReleasedUppers(); err != nil {
 		log.Warn("idle GC: retry released upper directories: %v", err)
 	}
+	if r.upperMgr != nil {
+		r.upperMgr.RefreshUsageAsync()
+	}
 }
 
 // collectPendingStartupCleanup retries failed creates that could not be reaped
@@ -950,16 +953,6 @@ func (r *IsolatedRunner) DeleteIsolatedSession(id string) error {
 	}
 	log.Info("isolated session: deleted %s", id)
 	return nil
-}
-
-// DiffUpper returns an error (Phase 2).
-func (r *IsolatedRunner) DiffUpper(id string, w io.Writer) error {
-	return fmt.Errorf("diff not implemented yet")
-}
-
-// CommitUpper returns an error (Phase 2).
-func (r *IsolatedRunner) CommitUpper(id string) error {
-	return fmt.Errorf("commit not implemented yet")
 }
 
 // GetMergedView returns a VFS whose individual calls acquire session operation

@@ -317,7 +317,7 @@ api_keys = ["key-beta"]
         from app import lifecycle
 
         async def request(method, url, **kwargs):  # type: ignore[no-untyped-def]
-            page = int((kwargs.get("params") or {}).get("page") or 1)
+            page = int(dict(kwargs.get("params") or ()).get("page") or 1)
             if page == 1:
                 items = [{"id": f"s{i}", "status": {"state": "Running"}} for i in range(200)]
                 return httpx.Response(200, json={"items": items, "pagination": {"hasNextPage": True}})

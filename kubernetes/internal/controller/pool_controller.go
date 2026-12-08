@@ -380,8 +380,9 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 		if err != nil {
 			return err
 		}
-		// Recheck deferred recycling even if a finalizer or release update was missed by the cache.
-		if (schedResult.SupplyCnt > 0 || schedResult.RecycleDeferred) &&
+		// Recheck deferred or in-progress recycling even if a finalizer,
+		// container restart, retryInterval transition, or pod deletion emits no watch event.
+		if (schedResult.SupplyCnt > 0 || schedResult.RecyclePending) &&
 			(result.RequeueAfter == 0 || result.RequeueAfter > defaultRetryTime) {
 			result.RequeueAfter = defaultRetryTime
 		}
@@ -854,11 +855,12 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 }
 
 type recycleOutcome struct {
-	succeeded map[string][]string
-	toDelete  []string
-	sandboxes []*sandboxv1alpha1.BatchSandbox
-	orphans   map[string]sets.Set[string]
-	deferred  bool
+	succeeded  map[string][]string
+	toDelete   []string
+	sandboxes  []*sandboxv1alpha1.BatchSandbox
+	orphans    map[string]sets.Set[string]
+	deferred   bool
+	inProgress bool
 }
 
 func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string) (recycleOutcome, error) {
@@ -929,6 +931,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 
 	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler)
 	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
+	outcome.inProgress = hasInProgressRecycle(results)
 	return outcome, gerrors.Join(append(errs, err)...)
 }
 
@@ -1055,6 +1058,9 @@ func collectRecycleResults(ctx context.Context, results []recycleResult) (map[st
 			errs = append(errs, res.err)
 			continue
 		}
+		if res.status == nil {
+			continue
+		}
 		if res.status.State == recycle.StateSucceeded {
 			succeedMap[res.sandboxName] = append(succeedMap[res.sandboxName], res.podName)
 		}
@@ -1063,6 +1069,15 @@ func collectRecycleResults(ctx context.Context, results []recycleResult) (map[st
 		}
 	}
 	return succeedMap, toDeletePods, gerrors.Join(errs...)
+}
+
+func hasInProgressRecycle(results []recycleResult) bool {
+	for _, res := range results {
+		if res.err == nil && res.status != nil && res.status.State != recycle.StateSucceeded {
+			return true
+		}
+	}
+	return false
 }
 
 // doRelease runs the recycle operation for pods to be returned to the pool,
@@ -1111,7 +1126,7 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, orphanPods)
 	}
 
-	return outcome.toDelete, outcome.deferred, gerrors.Join(err, syncErr, finalizeErr)
+	return outcome.toDelete, outcome.deferred || outcome.inProgress, gerrors.Join(err, syncErr, finalizeErr)
 }
 
 // finalizeTerminatingSandboxes removes the Pool finalizer once every allocated
@@ -1250,7 +1265,7 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	}
 
 	// 2.2 Execute ToRelease / release in-memory store.
-	toDeletePods, recycleDeferred, err := r.doRelease(ctx, pool, batchSandboxes, pods, allocAction.ToRelease)
+	toDeletePods, recyclePending, err := r.doRelease(ctx, pool, batchSandboxes, pods, allocAction.ToRelease)
 	if err != nil {
 		return nil, err
 	}
@@ -1294,7 +1309,7 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 		IdlePods:         idlePods,
 		ToDelete:         toDeletePods,
 		SupplyCnt:        allocAction.PodSupplement,
-		RecycleDeferred:  recycleDeferred,
+		RecyclePending:   recyclePending,
 	}
 
 	log.Info("Schedule result", "pool", pool.Name, "toDeletePods", toDeletePods, "supplyCnt", allocAction.PodSupplement)
@@ -1338,8 +1353,10 @@ type scheduleResult struct {
 	ToDelete []string
 	// SupplyCnt is the number of additional pods the allocator needs but are not yet available.
 	SupplyCnt int32
-	// RecycleDeferred indicates that a live sandbox still needs a pod queued for recycling.
-	RecycleDeferred bool
+	// RecyclePending indicates that recycling is still deferred (e.g. awaiting
+	// task-cleanup) or in progress (e.g. awaiting container restart, retryInterval,
+	// or pod deletion) and the Pool must be requeued.
+	RecyclePending bool
 }
 
 type updateResult struct {

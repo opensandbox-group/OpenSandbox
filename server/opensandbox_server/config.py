@@ -829,6 +829,14 @@ class KubernetesRuntimeConfig(BaseModel):
         ge=1.0,
         description="Bounded readiness wait for DataPlaneReady after Create.",
     )
+    fastpath_checkpoint_timeout_seconds: float = Field(
+        default=120.0,
+        ge=1.0,
+        description=(
+            "Per-RPC gRPC deadline for synchronous snapshot and pause operations "
+            "(local capture/pack, VM release, and remote upload fallback)."
+        ),
+    )
     fastpath_resource_pool: str = Field(
         default="default-pool",
         description="Default fast-sandbox SandboxPool when extensions.poolRef is unset.",

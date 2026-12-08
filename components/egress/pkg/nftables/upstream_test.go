@@ -56,7 +56,6 @@ func TestBuildRulesetForwardModeScopesGatewayByMark(t *testing.T) {
 			Mark: 0x4,
 			IPs:  []netip.Addr{netip.MustParseAddr("10.20.30.40")},
 		},
-		ForwardRedirectPort: 18082,
 	}, EstablishedDrops{})
 	require.NoError(t, err)
 
@@ -64,7 +63,7 @@ func TestBuildRulesetForwardModeScopesGatewayByMark(t *testing.T) {
 		"add rule inet opensandbox egress ip daddr @upstream_proxy_v4 tcp dport 3000 meta mark 0x4 accept")
 	expectContains(t, rendered,
 		"add rule inet opensandbox egress ip6 daddr @upstream_proxy_v6 tcp dport 3000 meta mark 0x4 accept")
-	expectContains(t, rendered, "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 18082 accept")
+	expectContains(t, rendered, "add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept")
 	require.NotContains(t, rendered, "meta skuid")
 	require.NotContains(t, rendered, "telemetry_v4")
 	require.Contains(t, rendered, "add chain inet opensandbox egress { type filter hook output priority 0; policy drop; }")
@@ -82,7 +81,6 @@ func TestBuildRulesetForwardModeScopesTelemetryByMark(t *testing.T) {
 			Mark: 0x8,
 			IPs:  []netip.Addr{netip.MustParseAddr("172.17.0.1")},
 		},
-		ForwardRedirectPort: 18082,
 	}, EstablishedDrops{})
 	require.NoError(t, err)
 

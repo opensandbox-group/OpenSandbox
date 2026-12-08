@@ -174,6 +174,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `fastpath_tls_server_name` | string \| omitted | `null` | Explicit expected TLS DNS identity when different from the connection address. Certificate verification remains mandatory. |
 | `fastpath_timeout_seconds` | number | `30.0` | Per-RPC gRPC deadline. |
 | `fastpath_wait_ready_seconds` | number | `30.0` | Bounded readiness wait for DataPlaneReady after Create. |
+| `fastpath_checkpoint_timeout_seconds` | number | `120.0` | Per-RPC gRPC deadline for synchronous snapshot and pause operations. |
 | `fastpath_resource_pool` | string | `"default-pool"` | SandboxPool when `extensions.poolRef` is unset. |
 | `template_s3_publish_secret` | string | `"sandbox-oss-credentials"` | Object-store credentials secret for server-created SandboxTemplates (`format: native`). |
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
@@ -230,7 +231,7 @@ Egress sidecar image and enforcement mode. The sidecar is only attached to sandb
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 mode = "dns+nft"
 
 [egress.upstream_proxy]

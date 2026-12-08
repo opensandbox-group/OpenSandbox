@@ -417,8 +417,7 @@ func TestBuildRuleset_InfraAcceptsPrecedeEstablishedTeardown(t *testing.T) {
 	for _, infra := range []string{
 		"meta mark 0x1 accept",
 		`oifname "lo" accept`,
-		"ip daddr 127.0.0.1 udp dport 15353 accept",
-		"ip daddr 127.0.0.1 tcp dport 15353 accept",
+		"ip daddr 127.0.0.0/8 accept",
 		"ip6 daddr ::1 accept",
 	} {
 		i := ruleIndex(t, script, infra)
@@ -702,7 +701,7 @@ func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
 	require.False(t, drops.Matches(netip.MustParseAddr("203.0.113.200")))
 
 	// Carried drops stay relevant when re-applied under the same split policy.
-	kept := drops.stillRelevant(newPol, nil)
+	kept := drops.stillRelevant(newPol)
 	require.True(t, kept.Matches(netip.MustParseAddr("203.0.113.100")))
 	require.False(t, kept.Matches(netip.MustParseAddr("203.0.113.10")))
 
@@ -735,7 +734,107 @@ func TestComputeEstablishedDrops_CIDRSplitInteriorDropped(t *testing.T) {
 	require.True(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
 	require.False(t, portDrops.MatchesFlow(netip.MustParseAddr("203.0.113.200"), 443))
 
-	keptPort := portDrops.stillRelevant(newPort, nil)
+	keptPort := portDrops.stillRelevant(newPort)
 	require.True(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.100"), 443))
 	require.False(t, keptPort.MatchesFlow(netip.MustParseAddr("203.0.113.10"), 443))
+}
+
+func TestPrefixDiff_BoundariesAndOrdering(t *testing.T) {
+	t.Run("invalid and empty", func(t *testing.T) {
+		require.Nil(t, prefixDiff(netip.Prefix{}, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}))
+		require.Equal(t,
+			[]netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")},
+			prefixDiff(netip.MustParsePrefix("10.0.0.1/24"), nil),
+		)
+	})
+
+	t.Run("ipv4 full range boundaries and cross-family isolation", func(t *testing.T) {
+		require.Nil(t, prefixDiff(netip.MustParsePrefix("0.0.0.0/0"), []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/1"),
+			netip.MustParsePrefix("128.0.0.0/1"),
+		}))
+		got := prefixDiff(netip.MustParsePrefix("0.0.0.0/30"), []netip.Prefix{
+			{},
+			netip.MustParsePrefix("::ffff:0.0.0.1/128"),
+			netip.MustParsePrefix("0.0.0.2/32"),
+			netip.MustParsePrefix("0.0.0.1/32"),
+			netip.MustParsePrefix("0.0.0.1/32"),
+		})
+		require.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/32"),
+			netip.MustParsePrefix("0.0.0.3/32"),
+		}, got)
+		require.Nil(t, prefixDiff(
+			netip.MustParsePrefix("255.255.255.255/32"),
+			[]netip.Prefix{netip.MustParsePrefix("255.255.255.255/32")},
+		))
+	})
+
+	t.Run("ipv6 full range boundaries and 4-in-6 isolation", func(t *testing.T) {
+		require.Nil(t, prefixDiff(netip.MustParsePrefix("::/0"), []netip.Prefix{
+			netip.MustParsePrefix("::/1"),
+			netip.MustParsePrefix("8000::/1"),
+		}))
+		got := prefixDiff(netip.MustParsePrefix("2001:db8::/126"), []netip.Prefix{
+			netip.MustParsePrefix("2001:db8::1/128"),
+			netip.MustParsePrefix("2001:db8::2/128"),
+		})
+		require.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("2001:db8::/128"),
+			netip.MustParsePrefix("2001:db8::3/128"),
+		}, got)
+		mapped := netip.MustParsePrefix("::ffff:192.0.2.0/120")
+		require.Equal(t, []netip.Prefix{mapped}, prefixDiff(mapped, []netip.Prefix{
+			netip.MustParsePrefix("192.0.2.0/24"),
+		}))
+		maxHost := netip.MustParsePrefix("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
+		require.Nil(t, prefixDiff(maxHost, []netip.Prefix{maxHost}))
+		// Gap wider than 2^64 exercises u128.bitLen() when hi != 0.
+		require.Equal(t,
+			[]netip.Prefix{netip.MustParsePrefix("2001:db8:8000::/33")},
+			prefixDiff(netip.MustParsePrefix("2001:db8::/32"), []netip.Prefix{netip.MustParsePrefix("2001:db8::/33")}),
+		)
+	})
+}
+
+func TestPortlessIPPolicy_CachedAllowsAndZonedLiteral(t *testing.T) {
+	pol := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "10.0.0.0/25"},
+			{Action: policy.ActionAllow, Target: "10.0.0.128/25"},
+			{Action: policy.ActionDeny, Target: "10.0.0.10/32"},
+			{Action: policy.ActionAllow, Target: "2001:db8::/127"},
+			{Action: policy.ActionAllow, Target: "2001:db8::2/127"},
+			{Action: policy.ActionAllow, Target: "2001:db8::8/127"},
+			{Action: policy.ActionDeny, Target: "2001:db8::1/128"},
+			{Action: policy.ActionDeny, Target: "2001:db8::8/127"},
+			{Action: policy.ActionAllow, Target: "fe80::1%eth0"},
+		},
+	}
+	ipPol := compilePortlessIPPolicy(pol)
+	require.True(t, ipPol.denies(netip.MustParseAddr("10.0.0.10")))
+	require.True(t, ipPol.denies(netip.MustParseAddr("::ffff:10.0.0.10")))
+	require.False(t, ipPol.denies(netip.MustParseAddr("10.0.0.11")))
+	require.True(t, ipPol.denies(netip.MustParseAddr("2001:db8::1")))
+	require.False(t, ipPol.denies(netip.MustParseAddr("2001:db8::2")))
+	require.False(t, ipPol.denies(netip.MustParseAddr("fe80::1%eth0")))
+
+	// Adjacent allows minus single deny leave only the denied host removed.
+	require.Equal(t,
+		[]netip.Prefix{netip.MustParsePrefix("10.0.0.10/32")},
+		removedPrefixParts(&ipPol, netip.MustParsePrefix("10.0.0.0/24")),
+	)
+	// Same for adjacent IPv6 allows minus partial/full denies (merged + subtracted v6 spans).
+	require.Equal(t,
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::1/128")},
+		removedPrefixParts(&ipPol, netip.MustParsePrefix("2001:db8::/126")),
+	)
+	require.Equal(t,
+		[]netip.Prefix{netip.MustParsePrefix("2001:db8::8/127")},
+		removedPrefixParts(&ipPol, netip.MustParsePrefix("2001:db8::8/127")),
+	)
+	// Zoned IPv6 literal must not carve an exception out of an unzoned CIDR.
+	fe80 := netip.MustParsePrefix("fe80::/126")
+	require.Equal(t, []netip.Prefix{fe80}, removedPrefixParts(&ipPol, fe80))
 }

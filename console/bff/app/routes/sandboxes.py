@@ -23,7 +23,7 @@ from app.deps import get_session_payload, require_tenant_session
 from app.lifecycle import LifecycleClient
 from app.runtime import attach_runtime_summary
 from app.nodeagent_archive import fetch_archive_logs
-from app.query_params import parse_archive_max_bytes
+from app.query_params import forwarded_query_params, parse_archive_max_bytes
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
 
@@ -41,7 +41,7 @@ async def list_sandboxes(
         tenant_api_key(payload),
         "GET",
         "/sandboxes",
-        params=dict(request.query_params),
+        params=forwarded_query_params(request),
     )
     data = await passthrough_json(resp)
     if isinstance(data, dict) and "items" in data:
@@ -188,7 +188,7 @@ async def get_sandbox_diagnostic_logs(
         tenant_api_key(payload),
         "GET",
         f"/sandboxes/{sandbox_id}/diagnostics/logs",
-        params=dict(request.query_params),
+        params=forwarded_query_params(request),
     )
     return await passthrough_json(resp)
 
@@ -205,7 +205,7 @@ async def get_sandbox_diagnostic_events(
         tenant_api_key(payload),
         "GET",
         f"/sandboxes/{sandbox_id}/diagnostics/events",
-        params=dict(request.query_params),
+        params=forwarded_query_params(request),
     )
     return await passthrough_json(resp)
 
@@ -223,6 +223,6 @@ async def get_endpoint(
         tenant_api_key(payload),
         "GET",
         f"/sandboxes/{sandbox_id}/endpoints/{port}",
-        params=dict(request.query_params),
+        params=forwarded_query_params(request),
     )
     return await passthrough_json(resp)
