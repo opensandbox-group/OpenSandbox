@@ -641,6 +641,8 @@ config = ConnectionConfig(
 
 The SDK retries transient failures automatically. `ConnectionConfig` / `ConnectionConfigSync` install a retry wrapper around the default shared transport, controlled by `retry_policy` (`opensandbox.transport.RetryPolicy`).
 
+`RetryPolicy.backoff_multiplier` must be finite and at least `1.0` (default: `2.0`). Policy construction rejects `NaN` and positive or negative infinity with `ValueError`; replace these values with a finite multiplier before upgrading.
+
 Default behavior:
 
 - **Enabled by default.** Idempotent methods (`GET/HEAD/PUT/DELETE/OPTIONS`) are retried on `429`, `502`, `503`, and on pre-send transport failures (DNS, TCP connect, TLS handshake, fresh-connection reset).
