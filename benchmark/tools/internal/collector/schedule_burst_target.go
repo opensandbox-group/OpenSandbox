@@ -44,12 +44,11 @@ type scheduleBurstTarget struct {
 }
 
 type scheduleBurstRoute struct {
-	target           scheduleBurstTarget
-	controller       *corev1.Pod
-	revisions        []string
-	connections      map[serverFastPathConnection]struct{}
-	serverHTTPPeers  map[netip.AddrPort]struct{}
-	serverServiceIPs []netip.AddrPort
+	target      scheduleBurstTarget
+	controller  *corev1.Pod
+	revisions   []string
+	connections map[serverFastPathConnection]struct{}
+	servers     map[types.UID]*corev1.Pod
 }
 
 type fastPathConnection struct {
@@ -67,7 +66,6 @@ type serverTargetProbe struct {
 	scheduleBurstTarget
 	Addresses   []netip.Addr         `json:"addresses"`
 	Connections []fastPathConnection `json:"connections"`
-	HTTPPeers   []netip.AddrPort     `json:"http_peers"`
 	Error       string               `json:"error"`
 }
 
@@ -147,7 +145,6 @@ for fd in os.scandir("/proc/1/fd"):
 pod_ip = ipaddress.ip_address(address)
 listening = False
 connections = []
-http_peers = []
 tables = [("/proc/1/net/tcp", 4)]
 if os.path.exists("/proc/1/net/tcp6"):
     tables.append(("/proc/1/net/tcp6", 6))
@@ -164,14 +161,10 @@ for table_path, family in tables:
                     if not owner_matches:
                         unavailable("EndpointSlice address and port do not lead to a confirmed OpenSandbox listener")
                     listening = True
-            if owner_matches and state in ("01", "02", "08"):
+            if owner_matches and state in ("01", "02"):
                 local_ip, local_port = parse_endpoint(fields[1])
                 remote_ip, remote_port = parse_endpoint(fields[2])
-                if local_port == port:
-                    if local_ip == pod_ip and state in ("01", "08"):
-                        http_peers.append(socket_address(remote_ip, remote_port))
-                    continue
-                if remote_port != fastpath_port or state == "08":
+                if local_port == port or remote_port != fastpath_port:
                     continue
                 if state != "01":
                     unavailable("server has a FastPath connection still being established")
@@ -192,7 +185,6 @@ print(json.dumps({
     "pool": k8s.fastpath_resource_pool,
     "addresses": sorted({str(canonical(ipaddress.ip_address(answer[4][0]))) for answer in answers}),
     "connections": connections,
-    "http_peers": http_peers,
 }))
 `
 
@@ -218,14 +210,6 @@ func (s *PrometheusScraper) resolveScheduleBurstTarget(ctx context.Context, serv
 	if err != nil {
 		return scheduleBurstRoute{}, fmt.Errorf("resolve server Service: %w", err)
 	}
-	var serverIPs []netip.AddrPort
-	for _, ip := range service.clusterIPs {
-		address, err := netip.ParseAddrPort(net.JoinHostPort(ip, port))
-		if err != nil {
-			return scheduleBurstRoute{}, fmt.Errorf("invalid server Service address: %w", err)
-		}
-		serverIPs = append(serverIPs, address)
-	}
 	backends, serverRevisions, err := s.serviceBackends(discoveryCtx, service)
 	if err != nil {
 		return scheduleBurstRoute{}, fmt.Errorf("resolve server backends: %w", err)
@@ -233,7 +217,7 @@ func (s *PrometheusScraper) resolveScheduleBurstTarget(ctx context.Context, serv
 	var target scheduleBurstTarget
 	var fastPathService servicePortRef
 	connections := make(map[serverFastPathConnection]struct{})
-	serverHTTPPeers := make(map[netip.AddrPort]struct{})
+	servers := make(map[types.UID]*corev1.Pod)
 	for _, backend := range backends {
 		current, err := s.readServerTarget(discoveryCtx, backend)
 		if err != nil {
@@ -264,9 +248,7 @@ func (s *PrometheusScraper) resolveScheduleBurstTarget(ctx context.Context, serv
 			}
 			connections[serverFastPathConnection{podUID: backend.pod.UID, fastPathConnection: conn}] = struct{}{}
 		}
-		for _, peer := range current.HTTPPeers {
-			serverHTTPPeers[peer] = struct{}{}
-		}
+		servers[backend.pod.UID] = backend.pod
 	}
 	controller, revisions, err := s.verifyFastPathController(discoveryCtx, fastPathService, connections)
 	if err != nil {
@@ -274,7 +256,7 @@ func (s *PrometheusScraper) resolveScheduleBurstTarget(ctx context.Context, serv
 	}
 	return scheduleBurstRoute{
 		target: target, controller: controller, revisions: append(serverRevisions, revisions...),
-		connections: connections, serverHTTPPeers: serverHTTPPeers, serverServiceIPs: serverIPs,
+		connections: connections, servers: servers,
 	}, nil
 }
 

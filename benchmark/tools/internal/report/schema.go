@@ -17,7 +17,6 @@ package report
 import (
 	"encoding/json"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -122,11 +121,8 @@ type ScheduleBurstPlacement struct {
 	TelemetryMissing          map[string]string `json:"telemetry_missing,omitempty"`
 }
 
-// ScheduleBurstHTTPConnection identifies a Create POST transport connection for placement verification.
-type ScheduleBurstHTTPConnection struct {
-	Local  netip.AddrPort
-	Remote netip.AddrPort
-}
+// ScheduleBurstReceiptParam is the query key shared by the Create POST client and the access log reader.
+const ScheduleBurstReceiptParam = "_opensandbox_bench_create"
 
 // DensityRampMemoryDeltas is embedded in each density-ramp step. Nil coverage
 // denotes a legacy report, and nil deltas distinguish missing data from zero.

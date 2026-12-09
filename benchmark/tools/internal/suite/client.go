@@ -17,18 +17,14 @@ package suite
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/netip"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -163,8 +159,8 @@ type BenchHooks struct {
 	RequireNodeMemory      bool
 	WakeResumeCounter      func(ctx context.Context) (int64, error)
 	WaitForPoolReplenished func(ctx context.Context) error
-	// ObserveScheduleBurst brackets each wave. A true connection value means it was idle before the initial snapshot.
-	ObserveScheduleBurst func(ctx context.Context) func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement
+	// ObserveScheduleBurst indicates whether to mark Create POSTs for access log verification.
+	ObserveScheduleBurst func(ctx context.Context) (bool, func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement)
 	TemplateID           string
 }
 
@@ -318,18 +314,17 @@ func newBenchClient(cfg opensandbox.ConnectionConfig, observeCreatePOST bool, op
 type createPOSTObservationKey struct{}
 
 type createPOSTObservation struct {
-	firstURL         *url.URL
-	sent             int
-	rejected         int
-	redirected       bool
-	observationStart time.Time
-	connections      []createPOSTConnection
+	firstURL    *url.URL
+	sent        int
+	rejected    int
+	redirected  bool
+	nextReceipt func() string
+	receipts    []createPOSTReceipt
 }
 
-type createPOSTConnection struct {
-	endpoints        report.ScheduleBurstHTTPConnection
-	conn             net.Conn
-	idleBeforeSample bool
+type createPOSTReceipt struct {
+	id    string
+	count int
 }
 
 type createPOSTTransport struct{ http.RoundTripper }
@@ -354,34 +349,11 @@ func (t createPOSTTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return t.RoundTripper.RoundTrip(req)
 	}
 
+	var headers atomic.Int32
 	var writes atomic.Int32
 	var received atomic.Bool
-	var wroteHeaders atomic.Bool
-	var mu sync.Mutex
-	var connections []createPOSTConnection
 	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			var connection createPOSTConnection
-			switch info.Conn.(type) {
-			case *net.TCPConn, *tls.Conn:
-				local, localOK := info.Conn.LocalAddr().(*net.TCPAddr)
-				remote, remoteOK := info.Conn.RemoteAddr().(*net.TCPAddr)
-				if localOK && remoteOK {
-					connection = createPOSTConnection{
-						endpoints: report.ScheduleBurstHTTPConnection{
-							Local:  netip.AddrPortFrom(local.AddrPort().Addr().Unmap(), uint16(local.Port)),
-							Remote: netip.AddrPortFrom(remote.AddrPort().Addr().Unmap(), uint16(remote.Port)),
-						},
-						conn:             info.Conn,
-						idleBeforeSample: info.WasIdle && !time.Now().Add(-info.IdleTime).After(observation.observationStart),
-					}
-				}
-			}
-			mu.Lock()
-			connections = append(connections, connection)
-			mu.Unlock()
-		},
-		WroteHeaders: func() { wroteHeaders.Store(true) },
+		WroteHeaders: func() { headers.Add(1) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				writes.Add(1)
@@ -389,20 +361,25 @@ func (t createPOSTTransport) RoundTrip(req *http.Request) (*http.Response, error
 		},
 		GotFirstResponseByte: func() { received.Store(true) },
 	})
-	resp, err := t.RoundTripper.RoundTrip(req.WithContext(ctx))
+	outgoing := req.WithContext(ctx)
+	var receipt string
+	if observation.nextReceipt != nil && !observation.redirected {
+		receipt = observation.nextReceipt()
+		markedURL := *req.URL
+		query := markedURL.Query()
+		query.Set(report.ScheduleBurstReceiptParam, receipt)
+		markedURL.RawQuery = query.Encode()
+		outgoing.URL = &markedURL
+	}
+	resp, err := t.RoundTripper.RoundTrip(outgoing)
 	sent := int(writes.Load())
 	if received.Load() || resp != nil {
 		// A response confirms the send even if it arrived before the body was written.
 		sent = max(sent, 1)
 	}
 	observation.sent += sent
-	if sent > 0 || wroteHeaders.Load() {
-		mu.Lock()
-		if len(connections) == 0 {
-			connections = append(connections, createPOSTConnection{})
-		}
-		observation.connections = append(observation.connections, connections...)
-		mu.Unlock()
+	if possibleSends := max(sent, int(headers.Load())); receipt != "" && possibleSends > 0 {
+		observation.receipts = append(observation.receipts, createPOSTReceipt{id: receipt, count: possibleSends})
 	}
 	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
 		observation.rejected++
@@ -433,18 +410,19 @@ func (c *BenchClient) Hooks() BenchHooks {
 
 // CreateOptions configures a single benchmark sandbox creation + readiness probe.
 type CreateOptions struct {
-	TemplateID             string
-	SnapshotID             string
-	Image                  string
-	TimeoutSeconds         int
-	ResourceLimits         opensandbox.ResourceLimits
-	Metadata               map[string]string
-	Extensions             map[string]string
-	ReadinessPollInterval  time.Duration
-	ReadyTimeout           time.Duration
-	FirstExecCommand       string
-	SkipFirstExec          bool
-	createObservationStart time.Time
+	TemplateID            string
+	SnapshotID            string
+	Image                 string
+	TimeoutSeconds        int
+	ResourceLimits        opensandbox.ResourceLimits
+	Metadata              map[string]string
+	Extensions            map[string]string
+	ReadinessPollInterval time.Duration
+	ReadyTimeout          time.Duration
+	FirstExecCommand      string
+	SkipFirstExec         bool
+	observeCreatePOST     bool
+	nextCreateReceipt     func() string
 }
 
 // CreateResult captures detailed black-box lifecycle timings for a sandbox create.
@@ -455,7 +433,7 @@ type CreateResult struct {
 	CreatePOSTCount    int
 	CreatePOST429Count int
 	createRedirected   bool
-	createConnections  []createPOSTConnection
+	createReceipts     []createPOSTReceipt
 	EndpointResolveMs  float64
 	FirstPingMs        float64
 	FirstExecMs        float64
@@ -673,8 +651,8 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	}
 
 	createCtx := ctx
-	observation := createPOSTObservation{observationStart: opts.createObservationStart}
-	if !opts.createObservationStart.IsZero() {
+	observation := createPOSTObservation{nextReceipt: opts.nextCreateReceipt}
+	if opts.observeCreatePOST {
 		createCtx = context.WithValue(ctx, createPOSTObservationKey{}, &observation)
 	}
 	tStart := time.Now()
@@ -683,7 +661,7 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	res.CreatePOSTCount = observation.sent
 	res.CreatePOST429Count = observation.rejected
 	res.createRedirected = observation.redirected
-	res.createConnections = observation.connections
+	res.createReceipts = observation.receipts
 	if err != nil {
 		res.ErrorCode, res.StatusCode, res.Is429, res.RetryAfter = ClassifyError(err)
 		return res, err

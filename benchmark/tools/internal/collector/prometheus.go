@@ -689,19 +689,20 @@ type fastPathSnapshot struct {
 
 // ObserveScheduleBurst takes the initial placement snapshot and returns the
 // function that closes the observation window once the wave timer has stopped.
-func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
+func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) (bool, func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement) {
 	missingPlacement := func(reason string) report.ScheduleBurstPlacement {
 		return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": reason}}
 	}
+	started := time.Now()
 	initialRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
 	if err != nil {
-		return func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
+		return false, func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement {
 			return missingPlacement(err.Error())
 		}
 	}
 	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
 	before, beforeErr := s.snapshotFastPath(ctx, initialRoute.controller)
-	return func(ctx context.Context, durationSeconds float64, createConnections map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
+	return true, func(ctx context.Context, durationSeconds float64, createReceipts map[string]int) report.ScheduleBurstPlacement {
 		after, afterErr := s.snapshotFastPath(ctx, initialRoute.controller)
 		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
 		finalRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
@@ -714,21 +715,8 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 		if !maps.Equal(initialRoute.connections, finalRoute.connections) {
 			return missingPlacement("server FastPath connections changed during wave")
 		}
-		if len(createConnections) == 0 {
-			return missingPlacement("no Create POST HTTP connections were observed")
-		}
-		for connection, idleBeforeSample := range createConnections {
-			if !connection.Local.IsValid() || !connection.Remote.IsValid() {
-				return missingPlacement("could not identify the TCP connection for a Create POST")
-			}
-			if !slices.Contains(initialRoute.serverServiceIPs, connection.Remote) || !slices.Contains(finalRoute.serverServiceIPs, connection.Remote) {
-				return missingPlacement("Create POST connection did not use a sampled OpenSandbox Service address")
-			}
-			_, observedBefore := initialRoute.serverHTTPPeers[connection.Local]
-			_, observedAfter := finalRoute.serverHTTPPeers[connection.Local]
-			if !observedAfter && !(idleBeforeSample && observedBefore) {
-				return missingPlacement("could not match a Create POST connection to a sampled OpenSandbox server pod")
-			}
+		if err := s.verifyCreateReceipts(ctx, finalRoute.servers, started, createReceipts); err != nil {
+			return missingPlacement(err.Error())
 		}
 		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
 		if poolBeforeErr == nil {
@@ -785,6 +773,63 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 			waveCandidateCounts(before.metrics, after.metrics, "eligible", result.TelemetryMissing)
 		return result
 	}
+}
+
+func (s *PrometheusScraper) verifyCreateReceipts(ctx context.Context, servers map[types.UID]*corev1.Pod, started time.Time, expected map[string]int) error {
+	if len(expected) == 0 {
+		return fmt.Errorf("no Create POST receipts were observed")
+	}
+	logCtx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
+	defer cancel()
+	remaining := maps.Clone(expected)
+	for _, pod := range servers {
+		// A relative window avoids depending on the runner and kubelet clocks agreeing.
+		sinceSeconds := int64(time.Since(started)/time.Second) + 2
+		opts := &corev1.PodLogOptions{Container: pod.Spec.Containers[0].Name, SinceSeconds: &sinceSeconds}
+		stream, err := s.clients.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).Stream(logCtx)
+		if err != nil {
+			return fmt.Errorf("open access logs for server pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		err = scanCreateReceipts(stream, remaining)
+		stream.Close()
+		if err != nil {
+			return fmt.Errorf("read access logs for server pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+	}
+	for _, count := range remaining {
+		if count != 0 {
+			return fmt.Errorf("could not verify all Create POST receipts in sampled OpenSandbox server access logs")
+		}
+	}
+	return nil
+}
+
+func scanCreateReceipts(logs io.Reader, remaining map[string]int) error {
+	scanner := bufio.NewScanner(logs)
+	scanner.Buffer(nil, 1<<20)
+	for scanner.Scan() {
+		_, access, ok := strings.Cut(scanner.Text(), " uvicorn.access: ")
+		if !ok {
+			continue
+		}
+		_, request, ok := strings.Cut(access, ` "POST `)
+		if !ok {
+			continue
+		}
+		target, _, ok := strings.Cut(request, " HTTP/")
+		if !ok {
+			continue
+		}
+		u, err := url.ParseRequestURI(target)
+		if err != nil {
+			continue
+		}
+		receipt := u.Query().Get(report.ScheduleBurstReceiptParam)
+		if count, ok := remaining[receipt]; ok {
+			remaining[receipt] = count - 1
+		}
+	}
+	return scanner.Err()
 }
 
 func (s *PrometheusScraper) snapshotFastPath(ctx context.Context, pod *corev1.Pod) (fastPathSnapshot, error) {
