@@ -168,7 +168,9 @@ On Linux, `GET /files/info`, `GET /files/search`, and `GET /directories/list` us
 
 The download routes serve a single satisfiable byte range as `206 Partial Content`. If a `Range` header contains multiple satisfiable byte ranges, the handler ignores the header and uses the whole-file response (`200 OK` for an unconditional request).
 
-A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range starting past the end of a file retains the existing plain-text `416` response.
+A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range selecting no bytes returns JSON `416` with code `UNKNOWN`, message `requested range not satisfiable: <header>`, and `Content-Range: bytes */<size>`.
+
+Conditional requests are honoured before the JSON `416`: a matching `If-Modified-Since` still returns `304 Not Modified`, while a stale or invalid `If-Range` makes the server ignore the `Range` header and return the full `200 OK` response. `If-None-Match: *` also returns `304 Not Modified`, and a failed `If-Unmodified-Since` or an unmatched `If-Match` returns `412 Precondition Failed`. A `Range` header with more than 200 specs is ignored and the server returns the full `200 OK` response. On an empty file, any otherwise valid `Range` header is ignored and the server returns `200 OK` with an empty body, except `bytes=-0`, which still returns `416`.
 
 **Directory Operations:**
 - `GET /directories/list` - List directory contents with optional depth control
@@ -186,7 +188,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `GET /session/{sessionId}` - Get isolated session state
 - `DELETE /session/{sessionId}` - Delete an isolated session
 - `POST /session/{sessionId}/run` - Run a command in an isolated session (foreground SSE or background execution)
-- `GET/DELETE /session/{sessionId}/runs/{runId}` - Get status or interrupt an isolated run
+- `GET /session/{sessionId}/runs/{runId}` - Get the status of a background isolated run
 - `GET /session/{sessionId}/runs/{runId}/logs` - Retrieve isolated run logs
 - `GET /session/{sessionId}/files/info` - Get file information
 - `GET /session/{sessionId}/files/download` - Download a file

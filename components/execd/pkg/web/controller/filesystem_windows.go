@@ -49,7 +49,7 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errNotDirectory) {
+	} else if errors.Is(err, errNotDirectory) || errors.Is(err, errDestinationExists) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(

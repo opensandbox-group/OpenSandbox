@@ -217,6 +217,15 @@ type PauseResumeConcurrentSpec struct {
 	Incompressible bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
 }
 
+type PauseResumeRapidLoopSpec struct {
+	Rounds                int  `yaml:"rounds" json:"rounds"`
+	InitialDirtyUpperMiB  int  `yaml:"initialDirtyUpperMiB,omitempty" json:"initialDirtyUpperMiB,omitempty"`
+	DeltaDirtyUpperMiB    int  `yaml:"deltaDirtyUpperMiB,omitempty" json:"deltaDirtyUpperMiB,omitempty"`
+	InitialDirtyMemoryMiB int  `yaml:"initialDirtyMemoryMiB,omitempty" json:"initialDirtyMemoryMiB,omitempty"`
+	DeltaDirtyMemoryMiB   int  `yaml:"deltaDirtyMemoryMiB,omitempty" json:"deltaDirtyMemoryMiB,omitempty"`
+	Incompressible        bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+}
+
 type PauseResumeSuiteSpec struct {
 	Modes                        []string                   `yaml:"modes" json:"modes"`
 	DirtyUpperMiB                []int                      `yaml:"dirtyUpperMiB" json:"dirtyUpperMiB"`
@@ -224,6 +233,7 @@ type PauseResumeSuiteSpec struct {
 	ChainSquashTemplateMemoryMiB int                        `yaml:"chainSquashTemplateMemoryMiB" json:"chainSquashTemplateMemoryMiB"`
 	HeavyCases                   []PauseResumeHeavyCaseSpec `yaml:"heavyCases,omitempty" json:"heavyCases,omitempty"`
 	ConcurrentPause              *PauseResumeConcurrentSpec `yaml:"concurrentPause,omitempty" json:"concurrentPause,omitempty"`
+	RapidImmediateLoop           *PauseResumeRapidLoopSpec  `yaml:"rapidImmediateLoop,omitempty" json:"rapidImmediateLoop,omitempty"`
 	TraceSamplerArg              *float64                   `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
@@ -235,9 +245,20 @@ type FullSnapshotCaseSpec struct {
 	CrossNode      bool   `yaml:"crossNode,omitempty" json:"crossNode,omitempty"`
 }
 
+type FullSnapshotRepeatedSpec struct {
+	Rounds                int  `yaml:"rounds" json:"rounds"`
+	InitialDirtyUpperMiB  int  `yaml:"initialDirtyUpperMiB,omitempty" json:"initialDirtyUpperMiB,omitempty"`
+	DeltaDirtyUpperMiB    int  `yaml:"deltaDirtyUpperMiB,omitempty" json:"deltaDirtyUpperMiB,omitempty"`
+	InitialDirtyMemoryMiB int  `yaml:"initialDirtyMemoryMiB,omitempty" json:"initialDirtyMemoryMiB,omitempty"`
+	DeltaDirtyMemoryMiB   int  `yaml:"deltaDirtyMemoryMiB,omitempty" json:"deltaDirtyMemoryMiB,omitempty"`
+	Incompressible        bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+	CloneLast             bool `yaml:"cloneLast,omitempty" json:"cloneLast,omitempty"`
+}
+
 type FullSnapshotSuiteSpec struct {
-	Cases           []FullSnapshotCaseSpec `yaml:"cases,omitempty" json:"cases,omitempty"`
-	TraceSamplerArg *float64               `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Cases             []FullSnapshotCaseSpec    `yaml:"cases,omitempty" json:"cases,omitempty"`
+	RepeatedSnapshots *FullSnapshotRepeatedSpec `yaml:"repeatedSnapshots,omitempty" json:"repeatedSnapshots,omitempty"`
+	TraceSamplerArg   *float64                  `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ResourceOverrideSpec struct {
@@ -631,6 +652,23 @@ func (p *BenchmarkProfile) Validate() error {
 				errs = append(errs, fmt.Errorf("suites.pauseResume.concurrentPause.dirtyMemoryMiB must be >= 0, got %d", cp.DirtyMemoryMiB))
 			}
 		}
+		if rl := p.Suites.PauseResume.RapidImmediateLoop; rl != nil {
+			if rl.Rounds < 1 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.rounds must be >= 1, got %d", rl.Rounds))
+			}
+			if rl.InitialDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.initialDirtyUpperMiB must be >= 0, got %d", rl.InitialDirtyUpperMiB))
+			}
+			if rl.DeltaDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.deltaDirtyUpperMiB must be >= 0, got %d", rl.DeltaDirtyUpperMiB))
+			}
+			if rl.InitialDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.initialDirtyMemoryMiB must be >= 0, got %d", rl.InitialDirtyMemoryMiB))
+			}
+			if rl.DeltaDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.pauseResume.rapidImmediateLoop.deltaDirtyMemoryMiB must be >= 0, got %d", rl.DeltaDirtyMemoryMiB))
+			}
+		}
 	}
 	if p.Suites.FullSnapshot != nil {
 		validateSampler("fullSnapshot", p.Suites.FullSnapshot.TraceSamplerArg)
@@ -640,6 +678,23 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 			if c.DirtyMemoryMiB < 0 {
 				errs = append(errs, fmt.Errorf("suites.fullSnapshot.cases[%d].dirtyMemoryMiB must be >= 0, got %d", i, c.DirtyMemoryMiB))
+			}
+		}
+		if rs := p.Suites.FullSnapshot.RepeatedSnapshots; rs != nil {
+			if rs.Rounds < 1 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.rounds must be >= 1, got %d", rs.Rounds))
+			}
+			if rs.InitialDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyUpperMiB must be >= 0, got %d", rs.InitialDirtyUpperMiB))
+			}
+			if rs.DeltaDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyUpperMiB must be >= 0, got %d", rs.DeltaDirtyUpperMiB))
+			}
+			if rs.InitialDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyMemoryMiB must be >= 0, got %d", rs.InitialDirtyMemoryMiB))
+			}
+			if rs.DeltaDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyMemoryMiB must be >= 0, got %d", rs.DeltaDirtyMemoryMiB))
 			}
 		}
 	}

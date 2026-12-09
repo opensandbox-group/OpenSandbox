@@ -802,3 +802,93 @@ func TestRetryDelay_CapsRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestBackoff_NonFiniteMultiplierFallsBackToConstant(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		multiplier float64
+	}{
+		{"NaN", math.NaN()},
+		{"PosInf", math.Inf(1)},
+		{"NegInf", math.Inf(-1)},
+		{"Negative", -2.0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := RetryConfig{
+				InitialBackoff: 200 * time.Millisecond,
+				Multiplier:     tc.multiplier,
+			}
+			for _, attempt := range []int{0, 1, 3} {
+				if got := cfg.backoff(attempt); got != 200*time.Millisecond {
+					t.Fatalf("backoff(%d) = %v, want 200ms", attempt, got)
+				}
+			}
+
+			capped := RetryConfig{
+				InitialBackoff: 5 * time.Second,
+				MaxBackoff:     1 * time.Second,
+				Multiplier:     tc.multiplier,
+			}
+			if got := capped.backoff(2); got != time.Second {
+				t.Fatalf("capped backoff(2) = %v, want 1s", got)
+			}
+		})
+	}
+}
+
+func TestBackoff_NonPositiveInitialBackoffReturnsZero(t *testing.T) {
+	for _, initial := range []time.Duration{0, -100 * time.Millisecond} {
+		for _, mult := range []float64{0, 2.0, math.NaN(), math.Inf(1)} {
+			cfg := RetryConfig{InitialBackoff: initial, Multiplier: mult, Jitter: 0.25}
+			if got := cfg.backoff(2); got != 0 {
+				t.Fatalf("initial=%v mult=%v: backoff(2) = %v, want 0", initial, mult, got)
+			}
+		}
+	}
+}
+
+func TestBackoff_NonFiniteAndLargeJitterNeverNegativeOrOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		jitter float64
+		exact  bool
+	}{
+		{"NaN", math.NaN(), true},
+		{"PosInf", math.Inf(1), true},
+		{"NegInf", math.Inf(-1), true},
+		{"Negative", -0.5, true},
+		{"AboveOne", 2.0, false},
+		{"HugeFinite", 1e300, false},
+		{"MaxFloat64", math.MaxFloat64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := RetryConfig{
+				InitialBackoff: 500 * time.Millisecond,
+				Multiplier:     2.0,
+				Jitter:         tc.jitter,
+			}
+			for i := 0; i < 64; i++ {
+				got := cfg.backoff(1)
+				if tc.exact {
+					if got != time.Second {
+						t.Fatalf("backoff(1) = %v, want 1s (jitter disabled)", got)
+					}
+				} else if got < 0 {
+					t.Fatalf("backoff(1) = %v, want non-negative duration", got)
+				}
+			}
+
+			// Saturated delay with extreme jitter must also stay non-negative (no Inf-Inf -> NaN).
+			sat := RetryConfig{
+				InitialBackoff: 500 * time.Millisecond,
+				Multiplier:     2.0,
+				Jitter:         tc.jitter,
+			}
+			for i := 0; i < 32; i++ {
+				if got := sat.backoff(2000); got < 0 {
+					t.Fatalf("saturated backoff(2000) = %v, want non-negative", got)
+				}
+			}
+		})
+	}
+}
