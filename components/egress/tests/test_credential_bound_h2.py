@@ -112,6 +112,7 @@ class Harness:
         max_streams=100,
         downstream_window=65535,
         local_response=None,
+        adapter_factory=None,
     ):
         self.client = connection.Client(
             peername=("127.0.0.1", 1),
@@ -146,8 +147,13 @@ class Harness:
         )
         self.root = layers.HttpLayer(self.context, layers.HTTPMode.transparent)
         self.runtime = Runtime(self.client, capacity)
-        self.adapter = BoundH2Server(
-            self.context.fork(), self.runtime, self.root, self.runtime.token
+        self.generic = adapter_factory is not None
+        self.adapter = (
+            adapter_factory(self.context.fork())
+            if adapter_factory is not None
+            else BoundH2Server(
+                self.context.fork(), self.runtime, self.root, self.runtime.token
+            )
         )
         self.root.connections[self.client] = self.adapter
         self.peer = h2.connection.H2Connection(
@@ -247,6 +253,8 @@ class Harness:
                     raise TypeError(f"Unexpected outer command {command!r}")
 
     def hook(self, command):
+        if self.generic:
+            return
         flow = command.args()[0]
         if isinstance(command, layers.HttpRequestHeadersHook):
             self.admission(flow)
@@ -863,6 +871,80 @@ class SocketFreeManualPeerStressTests(unittest.TestCase):
                 ]
                 self.assertIn(h.client, closes)
                 self.assertIn(h.upstream_conn, closes)
+
+    def test_upstream_failure_closes_client_tunnel_with_goaway(self):
+        for upstream in ("h1", "h2"):
+            with self.subTest(upstream=upstream):
+                h = Harness(upstream=upstream)
+                h.headers(1, end=True)
+                self.assertIsNotNone(h.upstream_conn)
+                h.close_event(h.upstream_conn)
+
+                responses = [
+                    event
+                    for event in h.peer_events
+                    if isinstance(event, h2.events.ResponseReceived)
+                    and event.stream_id == 1
+                ]
+                self.assertEqual(
+                    [dict(event.headers)[b":status"] for event in responses],
+                    [b"502"],
+                )
+                goaways = [
+                    frame
+                    for frame in h.client_frames()
+                    if isinstance(frame, GoAwayFrame)
+                ]
+                self.assertEqual(len(goaways), 1)
+                self.assertEqual(goaways[0].error_code, h2.errors.ErrorCodes.NO_ERROR)
+                self.assertTrue(h.adapter.goaway_sent)
+                self.assertIn(
+                    h.client,
+                    [
+                        command.connection
+                        for command in h.output
+                        if isinstance(command, commands.CloseConnection)
+                    ],
+                )
+
+    def test_stock_h2_upstream_failure_retires_client_tunnel(self):
+        from credential_bound_h2 import UpstreamFailureH2Server
+
+        for upstream in ("h1", "h2"):
+            with self.subTest(upstream=upstream):
+                h = Harness(
+                    upstream=upstream, adapter_factory=UpstreamFailureH2Server
+                )
+                h.headers(1, end=True)
+                self.assertIsNotNone(h.upstream_conn)
+                h.close_event(h.upstream_conn)
+
+                responses = [
+                    event
+                    for event in h.peer_events
+                    if isinstance(event, h2.events.ResponseReceived)
+                    and event.stream_id == 1
+                ]
+                self.assertEqual(
+                    [dict(event.headers)[b":status"] for event in responses],
+                    [b"502"],
+                )
+                goaways = [
+                    frame
+                    for frame in h.client_frames()
+                    if isinstance(frame, GoAwayFrame)
+                ]
+                self.assertEqual(len(goaways), 1)
+                self.assertEqual(goaways[0].error_code, h2.errors.ErrorCodes.NO_ERROR)
+                self.assertTrue(h.adapter.upstream_failure_retired)
+                self.assertIn(
+                    h.client,
+                    [
+                        command.connection
+                        for command in h.output
+                        if isinstance(command, commands.CloseConnection)
+                    ],
+                )
 
     def test_stranded_downstream_trailers_respect_existing_deadline_only(self):
         for deadline in (None, 101.0):

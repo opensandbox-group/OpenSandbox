@@ -385,6 +385,45 @@ class BoundH2Server(Http2Server):
             event.stream_id
         ):
             yield from self._drop_stream(event.stream_id)
+        if (
+            isinstance(event, layers.ResponseProtocolError)
+            and event.code == status_codes.BAD_GATEWAY
+            and self._upstream_connection_failed(event.stream_id)
+        ):
+            yield from self._retire_after_upstream_failure()
+
+    def _upstream_connection_failed(self, stream_id):
+        """Return True when an established upstream failed, not a pending dial.
+
+        A dial or TLS failure keeps its exact attempt for runtime teardown;
+        retiring there would discard the pending transport before it reaches
+        its terminal observation. An established connection that failed is
+        dead even if mitmproxy has not observed a transport reset yet.
+        """
+        record = self._active.get(stream_id)
+        if record is None:
+            return False
+        try:
+            association = self._association(record, remember=False)
+        except H2OwnershipError:
+            return False
+        return association is not None and association[3] != "connecting"
+
+    def _retire_after_upstream_failure(self):
+        """Retire the client tunnel after an upstream error response.
+
+        A local 502 means this stream's upstream is gone. Leaving the client
+        tunnel reusable makes keep-alive clients repeat the same 502 forever
+        without re-dialing, so send a graceful GOAWAY and close the transport.
+        """
+        if self.client_closed or self.close_started or self.goaway_sent:
+            return
+        self.failed = True
+        self.goaway_sent = True
+        self.h2_conn.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR)
+        data = self.h2_conn.data_to_send()
+        if data:
+            yield commands.SendData(self.conn, data)
 
     def handle_event(self, event):
         self._event_depth += 1
@@ -728,3 +767,32 @@ class BoundH2Server(Http2Server):
                 return
             self._wakeup = commands.RequestWakeup(_POLL_SECONDS)
             yield self._wakeup
+
+
+class UpstreamFailureH2Server(Http2Server):
+    """Stock H2 client layer plus upstream-failure transport retirement.
+
+    Without a live admission runtime this adapter keeps stock mitmproxy
+    behavior except that a locally generated upstream 502 advertises a
+    graceful GOAWAY and closes the client transport. Keep-alive clients then
+    re-dial instead of repeating the same local 502 forever.
+    """
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.upstream_failure_retired = False
+
+    def _handle_event(self, event):
+        yield from super()._handle_event(event)
+        if (
+            self.upstream_failure_retired
+            or not isinstance(event, layers.ResponseProtocolError)
+            or event.code != status_codes.BAD_GATEWAY
+        ):
+            return
+        self.upstream_failure_retired = True
+        self.h2_conn.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR)
+        data = self.h2_conn.data_to_send()
+        if data:
+            yield commands.SendData(self.conn, data)
+        yield from super().close_connection("upstream connection failed")

@@ -517,7 +517,10 @@ def next_layer(data: Any) -> None:
     """Install a fixed-version H2 instance before the selected HttpLayer starts."""
     live = _live_runtime
     client = data.context.client
-    if live is None or getattr(client, "alpn", None) != b"h2":
+    if getattr(client, "alpn", None) != b"h2":
+        return
+    if live is None:
+        _install_upstream_failure_h2(data, client)
         return
     token = live.token_for(client)
     if token is None:
@@ -557,6 +560,36 @@ def next_layer(data: Any) -> None:
     except Exception:  # noqa: BLE001 - only fixed diagnostics cross this boundary
         live._close_established(client)
         ctx.log.warn("credential proxy: H2 adapter unavailable; connection denied")
+
+
+def _install_upstream_failure_h2(data: Any, client: Any) -> None:
+    """Wrap the stock H2 client layer so an upstream 502 retires the tunnel."""
+    try:
+        from credential_bound_h2 import (
+            UpstreamFailureH2Server,
+            dependency_versions_supported,
+        )
+        from mitmproxy.proxy.layers.http import HttpLayer
+
+        if (
+            not dependency_versions_supported()
+            or getattr(data.context.options, "connection_strategy", None) != "lazy"
+            or getattr(data.context.server, "via", None) is not None
+        ):
+            return
+        if data.layer is None:
+            selector = ctx.master.addons.get("nextlayer")
+            if selector is None:
+                return
+            selector.next_layer(data)
+        selected = data.layer
+        if not isinstance(selected, HttpLayer) or client in selected.connections:
+            return
+        selected.connections[client] = UpstreamFailureH2Server(
+            selected.context.fork()
+        )
+    except Exception:  # noqa: BLE001 - fall back to the stock layer unchanged
+        ctx.log.warn("credential proxy: H2 upstream-failure adapter unavailable")
 
 
 def server_connect(data: Any) -> None:
