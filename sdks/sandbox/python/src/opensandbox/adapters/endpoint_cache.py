@@ -58,13 +58,14 @@ class EndpointCache:
                 del self._cache[key]
                 return None
             self._cache.move_to_end(key)
-            return endpoint
+            return endpoint.model_copy(deep=True)
 
     def put(self, key: tuple, endpoint: SandboxEndpoint) -> None:
         with self._lock:
             self._put_locked(key, endpoint)
 
     def _put_locked(self, key: tuple, endpoint: SandboxEndpoint) -> None:
+        endpoint = endpoint.model_copy(deep=True)
         if key in self._cache:
             self._cache.move_to_end(key)
             self._cache[key] = (endpoint, time.monotonic() + self._ttl)
@@ -93,7 +94,7 @@ class EndpointCache:
                 endpoint, expires_at = entry
                 if time.monotonic() < expires_at:
                     self._cache.move_to_end(key)
-                    return endpoint
+                    return endpoint.model_copy(deep=True)
                 del self._cache[key]
 
             if key in self._inflight:
@@ -108,7 +109,7 @@ class EndpointCache:
             inf.event.wait()
             if inf.error is not None:
                 raise inf.error
-            return inf.result  # type: ignore[return-value]
+            return inf.result.model_copy(deep=True)  # type: ignore[union-attr]
 
         try:
             endpoint = fetch()
@@ -116,7 +117,7 @@ class EndpointCache:
                 if self._inflight.get(key) is inf:
                     self._put_locked(key, endpoint)
             inf.result = endpoint
-            return endpoint
+            return endpoint.model_copy(deep=True)
         except Exception as e:
             inf.error = e
             raise
@@ -163,9 +164,10 @@ class AsyncEndpointCache:
             del self._cache[key]
             return None
         self._cache.move_to_end(key)
-        return endpoint
+        return endpoint.model_copy(deep=True)
 
     def put(self, key: tuple, endpoint: SandboxEndpoint) -> None:
+        endpoint = endpoint.model_copy(deep=True)
         if key in self._cache:
             self._cache.move_to_end(key)
             self._cache[key] = (endpoint, time.monotonic() + self._ttl)
@@ -196,7 +198,7 @@ class AsyncEndpointCache:
             if inflight is None:
                 break
             try:
-                return await asyncio.shield(inflight)
+                return (await asyncio.shield(inflight)).model_copy(deep=True)
             except _FetchCancelled:
                 # The caller that started the fetch was cancelled, not this one;
                 # fetch again instead of raising its cancellation here.
@@ -211,7 +213,7 @@ class AsyncEndpointCache:
             if self._inflight.get(key) is future:
                 self.put(key, endpoint)
             future.set_result(endpoint)
-            return endpoint
+            return endpoint.model_copy(deep=True)
         except BaseException as e:
             if not future.done():
                 # Waiters must not inherit this caller's cancellation.
