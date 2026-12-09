@@ -58,7 +58,7 @@ def managed_pvcs_from_workload(workload: Any) -> Optional[list[ManagedPvc]]:
         return None
     try:
         entries = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(entries, list):
         return None

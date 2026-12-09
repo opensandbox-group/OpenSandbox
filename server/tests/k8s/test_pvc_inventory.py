@@ -56,11 +56,12 @@ def test_claim_without_uid_is_not_recorded():
         _workload('[{"name": "a"}]'),
         _workload('[{"name": "", "uid": "u"}]'),
         _workload('[{"name": "a", "uid": 1}]'),
+        _workload("[" * 100000),
     ],
     ids=[
         "none", "non-dict", "no-metadata", "null-metadata", "null-annotations",
         "absent", "invalid-json", "not-list", "entry-not-object", "missing-uid",
-        "empty-name", "non-string-uid",
+        "empty-name", "non-string-uid", "deeply-nested",
     ],
 )
 def test_absent_or_malformed_inventory_is_unknown(workload):
