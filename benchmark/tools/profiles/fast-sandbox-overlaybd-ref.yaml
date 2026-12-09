@@ -100,6 +100,13 @@ suites:
       dirtyUpperMiB: 256
       dirtyMemoryMiB: 512
       incompressible: true
+    rapidImmediateLoop:
+      rounds: 5
+      initialDirtyUpperMiB: 128
+      deltaDirtyUpperMiB: 32
+      initialDirtyMemoryMiB: 512
+      deltaDirtyMemoryMiB: 64
+      incompressible: true
   fullSnapshot:
     cases:
       - name: baseline-0m-0m
