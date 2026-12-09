@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -692,31 +693,26 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 	missingPlacement := func(reason string) report.ScheduleBurstPlacement {
 		return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": reason}}
 	}
-	target, err := s.resolveScheduleBurstTarget(ctx, serverURL)
-	var controller *corev1.Pod
-	if err == nil {
-		controller, err = s.resolveFastPathController(ctx, target.fastPathService)
-	}
+	initialRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
 	if err != nil {
 		return func(context.Context, float64) report.ScheduleBurstPlacement {
 			return missingPlacement(err.Error())
 		}
 	}
-	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
-	before, beforeErr := s.snapshotFastPath(ctx, controller)
+	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
+	before, beforeErr := s.snapshotFastPath(ctx, initialRoute.controller)
 	return func(ctx context.Context, durationSeconds float64) report.ScheduleBurstPlacement {
-		controller, err := s.resolveFastPathController(ctx, target.fastPathService)
+		after, afterErr := s.snapshotFastPath(ctx, initialRoute.controller)
+		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
+		finalRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
 		if err != nil {
 			return missingPlacement(err.Error())
 		}
-		after, afterErr := s.snapshotFastPath(ctx, controller)
-		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
-		endTarget, err := s.resolveScheduleBurstTarget(ctx, serverURL)
-		if err != nil {
-			return missingPlacement(err.Error())
+		if initialRoute.target != finalRoute.target || !slices.Equal(initialRoute.revisions, finalRoute.revisions) || initialRoute.controller.UID != finalRoute.controller.UID {
+			return missingPlacement("server or FastPath routing changed during wave")
 		}
-		if endTarget != target {
-			return missingPlacement("server Service, FastPath Service, or pool configuration changed during wave")
+		if !maps.Equal(initialRoute.connections, finalRoute.connections) {
+			return missingPlacement("server FastPath connections changed during wave")
 		}
 		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
 		if poolBeforeErr == nil {
