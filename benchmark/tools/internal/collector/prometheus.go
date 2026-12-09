@@ -22,6 +22,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -688,27 +689,36 @@ type fastPathSnapshot struct {
 // ObserveScheduleBurst takes the initial placement snapshot and returns the
 // function that closes the observation window once the wave timer has stopped.
 func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) func(context.Context, float64) report.ScheduleBurstPlacement {
+	missingPlacement := func(reason string) report.ScheduleBurstPlacement {
+		return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": reason}}
+	}
 	target, err := s.resolveScheduleBurstTarget(ctx, serverURL)
+	var controller *corev1.Pod
+	if err == nil {
+		controller, err = s.resolveFastPathController(ctx, target.fastPathService)
+	}
 	if err != nil {
 		return func(context.Context, float64) report.ScheduleBurstPlacement {
-			return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": err.Error()}}
+			return missingPlacement(err.Error())
 		}
 	}
 	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
-	before, beforeErr := s.snapshotFastPath(ctx, target.fastPathService)
+	before, beforeErr := s.snapshotFastPath(ctx, controller)
 	return func(ctx context.Context, durationSeconds float64) report.ScheduleBurstPlacement {
-		after, afterErr := s.snapshotFastPath(ctx, target.fastPathService)
+		controller, err := s.resolveFastPathController(ctx, target.fastPathService)
+		if err != nil {
+			return missingPlacement(err.Error())
+		}
+		after, afterErr := s.snapshotFastPath(ctx, controller)
 		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
-		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
 		endTarget, err := s.resolveScheduleBurstTarget(ctx, serverURL)
 		if err != nil {
-			result.TelemetryMissing["placement"] = err.Error()
-			return result
+			return missingPlacement(err.Error())
 		}
 		if endTarget != target {
-			result.TelemetryMissing["placement"] = "server Service, FastPath Service, or pool configuration changed during wave"
-			return result
+			return missingPlacement("server Service, FastPath Service, or pool configuration changed during wave")
 		}
+		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
 		if poolBeforeErr == nil {
 			result.ReadyFastletNodesBefore = &nodesBefore
 		} else {
@@ -765,32 +775,30 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 	}
 }
 
-func (s *PrometheusScraper) snapshotFastPath(ctx context.Context, service servicePortRef) (fastPathSnapshot, error) {
-	discoveryCtx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
-	defer cancel()
-	pods, err := s.serviceBackendPods(discoveryCtx, service)
+func (s *PrometheusScraper) snapshotFastPath(ctx context.Context, pod *corev1.Pod) (fastPathSnapshot, error) {
+	_, port, err := net.SplitHostPort(controllerBindAddress(pod, "--metrics-bind-address="))
+	metricsPort := parsePortString(port)
+	if err != nil || metricsPort == 0 {
+		return fastPathSnapshot{}, fmt.Errorf("FastPath controller %s has no confirmed metrics listener", pod.Name)
+	}
+	target := ScrapeTarget{
+		Component: ComponentFSBController,
+		Namespace: pod.Namespace,
+		PodName:   pod.Name,
+		NodeName:  pod.Spec.NodeName,
+		Port:      metricsPort,
+		Path:      "/metrics",
+		URL:       "http://" + net.JoinHostPort(pod.Status.PodIP, port) + "/metrics",
+	}
+	metrics, err := s.ScrapeTarget(ctx, target)
 	if err != nil {
-		return fastPathSnapshot{}, fmt.Errorf("resolve FastPath controller: %w", err)
+		return fastPathSnapshot{}, fmt.Errorf("scrape FastPath controller %s: %w", pod.Name, err)
 	}
-	if len(pods) != 1 {
-		return fastPathSnapshot{}, fmt.Errorf("expected one Ready FastPath controller pod, found %d", len(pods))
+	start := metrics.Samples["process_start_time_seconds"]
+	if len(start) != 1 || start[0].Value <= 0 || math.IsNaN(start[0].Value) || math.IsInf(start[0].Value, 0) {
+		return fastPathSnapshot{}, fmt.Errorf("FastPath controller process_start_time_seconds unavailable")
 	}
-	pod := pods[0]
-	for _, target := range resolvePodScrapeTargets(pod) {
-		if target.Component != ComponentFSBController || target.Path != "/metrics" {
-			continue
-		}
-		metrics, err := s.ScrapeTarget(ctx, target)
-		if err != nil {
-			return fastPathSnapshot{}, fmt.Errorf("scrape FastPath controller %s: %w", pod.Name, err)
-		}
-		start := metrics.Samples["process_start_time_seconds"]
-		if len(start) != 1 || start[0].Value <= 0 || math.IsNaN(start[0].Value) || math.IsInf(start[0].Value, 0) {
-			return fastPathSnapshot{}, fmt.Errorf("FastPath controller process_start_time_seconds unavailable")
-		}
-		return fastPathSnapshot{target: target, podUID: pod.UID, processStart: start[0].Value, metrics: metrics}, nil
-	}
-	return fastPathSnapshot{}, fmt.Errorf("FastPath controller %s has no resolved /metrics target", pod.Name)
+	return fastPathSnapshot{target: target, podUID: pod.UID, processStart: start[0].Value, metrics: metrics}, nil
 }
 
 func waveCandidateSelection(before, after *MetricSet, missing map[string]string) (samples, p99Ms *float64) {
