@@ -22,6 +22,10 @@ The wire contract does not require an independent implementation to run the Go `
 
 The reference server's binary injection, container bootstrap, init/supervision, Jupyter integration, and proxy layout are implementation mechanisms. A backend can use different mechanisms, but must preserve the observable semantics of the operations it claims to support. OpenAPI coverage is not complete for every reference extension: for example, the current [execd router](https://github.com/opensandbox-group/OpenSandbox/blob/main/components/execd/pkg/web/router.go) exposes `/pty` HTTP/WebSocket routes which are not yet in `execd-api.yaml`. Do not infer support for such extensions from OpenAPI compatibility alone.
 
+## Resume timeout
+
+`POST /v1/sandboxes/{sandboxId}/resume` accepts an optional JSON body with a `timeout` in seconds on runtimes that support setting a new lifetime during resume. For example, `{"timeout": 3600}` requests a one-hour lifetime starting when the sandbox resumes. A request with no body keeps the implementation's default resume behavior. The reference server and high-level SDK helpers currently use the bodyless form.
+
 ## Workload APIs and endpoint resolution
 
 `GET /v1/sandboxes/{sandboxId}/endpoints/{port}` resolves access to a service on the requested sandbox port. It does not convert that service into an execd API or impose execd's command/file schemas on it. In the [AIO example](https://github.com/opensandbox-group/OpenSandbox/blob/main/examples/aio-sandbox/main.py), OpenSandbox manages the sandbox and resolves port `8080`, then `AioSandboxClient` speaks the image's own shell/file/browser API.
