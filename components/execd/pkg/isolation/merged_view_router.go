@@ -204,6 +204,14 @@ func (m *MultiMergedView) WriteFileReader(path string, r io.Reader, perm os.File
 	return rt.fs.WriteFileReader(p, r, perm)
 }
 
+func (m *MultiMergedView) WriteFileReaderNoFollow(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	rt, p, err := m.route(path)
+	if err != nil {
+		return 0, err
+	}
+	return rt.fs.WriteFileReaderNoFollow(p, r, perm)
+}
+
 func (m *MultiMergedView) Remove(path string) error {
 	rt, p, err := m.route(path)
 	if err != nil {

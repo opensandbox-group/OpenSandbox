@@ -28,7 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func uploadWithMetadata(t *testing.T, metadata map[string]any, content string) *httptest.ResponseRecorder {
+// uploadForm returns the multipart body of an upload of content with metadata,
+// and its content type.
+func uploadForm(t *testing.T, metadata map[string]any, content string) ([]byte, string) {
 	t.Helper()
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
@@ -40,9 +42,14 @@ func uploadWithMetadata(t *testing.T, metadata map[string]any, content string) *
 	_, err = filePart.Write([]byte(content))
 	require.NoError(t, err)
 	require.NoError(t, writer.Close())
+	return body.Bytes(), writer.FormDataContentType()
+}
 
-	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/upload", body.Bytes())
-	ctrl.ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+func uploadWithMetadata(t *testing.T, metadata map[string]any, content string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, contentType := uploadForm(t, metadata, content)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/upload", body)
+	ctrl.ctx.Request.Header.Set("Content-Type", contentType)
 	ctrl.UploadFile()
 	return rec
 }

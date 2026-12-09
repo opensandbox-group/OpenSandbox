@@ -385,6 +385,17 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 
 // WriteFileReader writes from a reader to upper directory.
 func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return m.writeReader(path, r, perm, false)
+}
+
+// WriteFileReaderNoFollow writes from a reader to upper directory, replacing a
+// symlink in the final component of path rather than refusing it. A symlink in
+// a parent directory is still refused.
+func (m *MergedView) WriteFileReaderNoFollow(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return m.writeReader(path, r, perm, true)
+}
+
+func (m *MergedView) writeReader(path string, r io.Reader, perm os.FileMode, noFollow bool) (int64, error) {
 	if m.Mode == WorkspaceRO {
 		return 0, fmt.Errorf("write denied: workspace is read-only")
 	}
@@ -398,14 +409,23 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	}
 
 	upperPath := m.resolveUpper(rel)
-	if err := m.rejectSymlink(upperPath); err != nil {
+	checked := upperPath
+	if noFollow {
+		// Renaming over a final symlink replaces the link and follows nothing.
+		checked = filepath.Dir(upperPath)
+	}
+	if err := m.rejectSymlink(checked); err != nil {
 		return 0, err
 	}
 	if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
 		return 0, err
 	}
 
-	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+	owner := newFileOwner(m.Uid, m.Gid)
+	if noFollow {
+		return replaceReaderStaged(osStagingFS{}, upperPath, r, perm, owner)
+	}
+	return writeReaderStaged(upperPath, r, perm, false, owner)
 }
 
 // Remove deletes a file. For overlay mode, creates a whiteout to hide
