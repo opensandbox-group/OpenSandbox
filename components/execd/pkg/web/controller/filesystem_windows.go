@@ -26,8 +26,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sys/windows"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
@@ -273,7 +275,8 @@ func (c *FilesystemController) ListDirectory() {
 // listDirectoryEntries lists root and, to maxDepth levels, its subdirectories,
 // reading each directory with readDir. The listing is not a snapshot: an entry
 // removed while it is listed, a subdirectory included, is left out, as search
-// leaves out a matched entry that disappeared. Any other error fails it.
+// leaves out a matched entry that disappeared, and so is a subdirectory
+// replaced by a file before it is read. Any other error fails it.
 func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.DirEntry, error)) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
@@ -283,7 +286,12 @@ func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
 		dirEntries, err := readDir(dir)
-		if currentDepth > 0 && errors.Is(err, fs.ErrNotExist) {
+		// A subdirectory removed, or replaced by a file, since its parent
+		// was read is left out. os.ReadDir reports a file as ENOTDIR;
+		// ERROR_DIRECTORY is Windows' own error for a directory name that
+		// does not name one.
+		if currentDepth > 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) ||
+			errors.Is(err, windows.ERROR_DIRECTORY)) {
 			return nil
 		}
 		if err != nil {

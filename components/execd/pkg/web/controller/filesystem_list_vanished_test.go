@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -82,6 +83,26 @@ func TestListDirectoryEntriesLeavesOutVanishedEntries(t *testing.T) {
 	})
 }
 
+// A subdirectory replaced by a file before it is read is left out too: the
+// read finds a file where its parent's read saw a directory.
+func TestListDirectoryEntriesLeavesOutSubdirectoryReplacedByFile(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("inner"), 0o644))
+
+	entries, err := listDirectoryEntries(root, 2, func(dir string) ([]os.DirEntry, error) {
+		if dir == sub {
+			require.NoError(t, os.RemoveAll(sub))
+			require.NoError(t, os.WriteFile(sub, []byte("now a file"), 0o644))
+		}
+		return os.ReadDir(dir)
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{sub}, listedPaths(entries), "the subdirectory as its parent's read saw it, nothing below it")
+}
+
 func TestListDirectoryEntriesFailsOnOtherErrors(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "subdir")
@@ -100,4 +121,10 @@ func TestListDirectoryEntriesFailsOnOtherErrors(t *testing.T) {
 		return nil, &fs.PathError{Op: "open", Path: dir, Err: fs.ErrNotExist}
 	})
 	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	// Nor is its replacement by a file left out.
+	file := filepath.Join(root, "file.txt")
+	require.NoError(t, os.WriteFile(file, []byte("file"), 0o644))
+	_, err = listDirectoryEntries(file, 1, os.ReadDir)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
