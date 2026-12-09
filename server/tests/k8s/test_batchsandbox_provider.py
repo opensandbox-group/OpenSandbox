@@ -38,6 +38,7 @@ from opensandbox_server.config import (
     RuntimeConfig,
 )
 from opensandbox_server.services.constants import (
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     EGRESS_UPSTREAM_EXTRA_CA_SECRET_KEY,
     EGRESS_UPSTREAM_EXTRA_CA_VOLUME_NAME,
@@ -307,6 +308,29 @@ class TestBatchSandboxProvider:
         mock_k8s_client.list_pods.return_value = [pod("worker-v2-123-0", "uid"), pod("other", "other-uid")]
         provider.sync_pod_metadata_labels(workload, "ns", {"stage": "ready"})
         mock_k8s_client.patch_pod_labels.assert_called_once_with("ns", "worker-v2-123-0", {"stage": "ready"})
+
+    def test_create_workload_keeps_pvc_inventory_off_pod_template(self, mock_k8s_client):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11"),
+            entrypoint=["/bin/bash"],
+            env={},
+            resource_limits={"cpu": "1", "memory": "1Gi"},
+            labels={"opensandbox.io/id": "test-id"},
+            annotations={SANDBOX_MANAGED_PVCS_ANNOTATION: "[]", "opensandbox.io/extensions.a": "b"},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        assert body["metadata"]["annotations"][SANDBOX_MANAGED_PVCS_ANNOTATION] == "[]"
+        assert body["spec"]["template"]["metadata"]["annotations"] == {"opensandbox.io/extensions.a": "b"}
 
     def test_create_workload_template_restart_policy_wins_over_never_default(
         self, mock_k8s_client, tmp_path
@@ -1486,6 +1510,15 @@ spec:
             grace_period_seconds=0,
             propagation_policy=propagation,
         )
+
+    def test_delete_workload_returns_deleted_object(
+        self, mock_k8s_client, mock_batchsandbox_list_response
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = mock_batchsandbox_list_response["items"][0]
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.delete_workload("test-id", "test-ns") is workload
 
     def test_delete_workload_raises_when_not_found(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)

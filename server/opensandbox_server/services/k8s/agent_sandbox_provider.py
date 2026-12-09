@@ -422,7 +422,7 @@ class AgentSandboxProvider(WorkloadProvider):
 
         return None
 
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         """Delete the Sandbox CRD for the given sandbox ID."""
         sandbox = self.get_workload(sandbox_id, namespace)
         if not sandbox:
@@ -436,6 +436,7 @@ class AgentSandboxProvider(WorkloadProvider):
             name=sandbox["metadata"]["name"],
             grace_period_seconds=0,
         )
+        return sandbox
 
     def list_workloads(self, namespace: str, label_selector: str) -> List[Dict[str, Any]]:
         """List Sandbox CRDs matching the given label selector."""

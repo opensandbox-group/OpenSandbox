@@ -38,6 +38,7 @@ from opensandbox_server.services.constants import (
     BATCHSANDBOX_NAME_LABEL,
     EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.helpers import (
@@ -594,7 +595,11 @@ class BatchSandboxProvider(WorkloadProvider):
             "template": {
                 "metadata": {
                     "labels": labels,
-                    "annotations": annotations or {},
+                    "annotations": {
+                        k: v
+                        for k, v in (annotations or {}).items()
+                        if k != SANDBOX_MANAGED_PVCS_ANNOTATION
+                    },
                 },
                 "spec": pod_spec,
             },
@@ -979,7 +984,7 @@ class BatchSandboxProvider(WorkloadProvider):
         # stops tasks and hooks, then deletes owned pods and waits for their removal.
         return "Background" if batchsandbox.get("spec", {}).get("taskTemplate") is not None else "Foreground"
 
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         """Submit deletion of the BatchSandbox custom object and return.
 
         The Kubernetes delete request is accepted asynchronously: the
@@ -1001,6 +1006,7 @@ class BatchSandboxProvider(WorkloadProvider):
             grace_period_seconds=0,
             propagation_policy=self._deletion_propagation_policy(batchsandbox),
         )
+        return batchsandbox
 
     def list_workloads(self, namespace: str, label_selector: str) -> List[Dict[str, Any]]:
         return self.k8s_client.list_custom_objects(

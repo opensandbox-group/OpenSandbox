@@ -466,6 +466,14 @@ spec:
 
         assert exc_info.value.status == 500
 
+    def test_delete_workload_returns_deleted_object(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        workload = {"metadata": {"name": "sandbox-test-id"}}
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.delete_workload("test-id", "test-ns") is workload
+        assert mock_k8s_client.delete_custom_object.call_args.kwargs["name"] == "sandbox-test-id"
+
     def test_update_expiration_patches_spec(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "sandbox-test-id"}}

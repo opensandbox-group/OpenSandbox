@@ -38,6 +38,9 @@ SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
 SANDBOX_HTTP_PORT_LABEL = "opensandbox.io/http-port"  # maps container 8080 -> host port
 SANDBOX_OSSFS_MOUNTS_LABEL = "opensandbox.io/ossfs-mounts"
 SANDBOX_MANAGED_VOLUMES_LABEL = "opensandbox.io/volume-managed-by"
+# Workload annotation: JSON list of server-managed PVC names and UIDs.
+# An absent annotation means the inventory is unknown, not empty.
+SANDBOX_MANAGED_PVCS_ANNOTATION = "opensandbox.io/managed-pvcs"
 OPEN_SANDBOX_INGRESS_HEADER = "OpenSandbox-Ingress-To"
 OPEN_SANDBOX_EGRESS_AUTH_HEADER = "OPENSANDBOX-EGRESS-AUTH"
 # Response header published by the lifecycle server on endpoint lookups:

@@ -40,10 +40,12 @@ from opensandbox_server.services.constants import (
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.k8s.pvc_inventory import ManagedPvc
 from opensandbox_server.api.schema import (
     CredentialProxyConfig,
     IdlePolicy,
@@ -2390,6 +2392,7 @@ class TestDeleteSandbox:
         k8s_service.k8s_client.delete_pvc.assert_called_once_with(
             k8s_service.namespace,
             "auto-data",
+            uid=None,
         )
 
     def test_delete_sandbox_skips_pvc_cleanup_on_transient_error(self, k8s_service):
@@ -2424,6 +2427,7 @@ class TestDeleteSandbox:
         k8s_service.k8s_client.delete_pvc.assert_called_once_with(
             k8s_service.namespace,
             "orphan-pvc",
+            uid=None,
         )
 
     def test_delete_sandbox_pvc_cleanup_is_best_effort(self, k8s_service, mock_workload):
@@ -2434,6 +2438,122 @@ class TestDeleteSandbox:
 
         k8s_service.delete_sandbox("test-sandbox-id")
         k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+
+def _workload_with_pvc_inventory(value):
+    return {"metadata": {"name": "sbx", "annotations": {SANDBOX_MANAGED_PVCS_ANNOTATION: value}}}
+
+
+def _managed_pvc(name, uid, sandbox_id="sbx", *, managed_by="server", deleting=False):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name,
+            uid=uid,
+            labels={SANDBOX_MANAGED_VOLUMES_LABEL: managed_by, SANDBOX_ID_LABEL: sandbox_id},
+            deletion_timestamp="2026-01-01T00:00:00Z" if deleting else None,
+        )
+    )
+
+
+class TestDeleteSandboxPvcInventory:
+    """delete_sandbox uses the inventory recorded on the workload instead of a PVC LIST."""
+
+    def _delete(self, k8s_service, inventory, sandbox_id="sbx"):
+        k8s_service.workload_provider.delete_workload.return_value = _workload_with_pvc_inventory(
+            inventory
+        )
+        k8s_service.delete_sandbox(sandbox_id)
+
+    def test_empty_inventory_sends_no_pvc_requests(self, k8s_service):
+        self._delete(k8s_service, "[]")
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.get_pvc.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_known_claims_are_read_by_name_and_deleted_with_uid(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = lambda ns, name: _managed_pvc(name, f"uid-{name}")
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        assert [c.args for c in k8s_service.k8s_client.get_pvc.call_args_list] == [
+            (k8s_service.namespace, "a"),
+            (k8s_service.namespace, "b"),
+        ]
+        assert [c for c in k8s_service.k8s_client.delete_pvc.call_args_list] == [
+            ((k8s_service.namespace, "a"), {"uid": "uid-a"}),
+            ((k8s_service.namespace, "b"), {"uid": "uid-b"}),
+        ]
+
+    @pytest.mark.parametrize(
+        "pvc",
+        [
+            None,
+            _managed_pvc("a", "uid-replaced"),
+            _managed_pvc("a", "uid-a", sandbox_id="other"),
+            _managed_pvc("a", "uid-a", managed_by="user"),
+            _managed_pvc("a", "uid-a", deleting=True),
+        ],
+        ids=["gone", "uid-mismatch", "other-sandbox", "unlabeled", "terminating"],
+    )
+    def test_claim_that_is_gone_or_not_ours_is_not_deleted(self, k8s_service, pvc):
+        k8s_service.k8s_client.get_pvc.return_value = pvc
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_precondition_conflict_continues_with_next_claim(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = lambda ns, name: _managed_pvc(name, f"uid-{name}")
+        k8s_service.k8s_client.delete_pvc.side_effect = [ApiException(status=409), None]
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        assert k8s_service.k8s_client.delete_pvc.call_count == 2
+
+    def test_read_forbidden_stops_cleanup_without_list(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=403)
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        assert k8s_service.k8s_client.get_pvc.call_count == 1
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "workload",
+        [
+            None,
+            {"metadata": {"name": "sbx"}},
+            {"metadata": {"name": "sbx", "annotations": {"opensandbox.io/extensions.foo": "bar"}}},
+            _workload_with_pvc_inventory("garbage"),
+        ],
+        ids=["provider-returned-nothing", "pre-upgrade-no-annotations", "pre-upgrade-other-annotations", "malformed"],
+    )
+    def test_unknown_inventory_falls_back_to_label_discovery(self, k8s_service, workload):
+        k8s_service.workload_provider.delete_workload.return_value = workload
+        k8s_service.k8s_client.list_pvcs.return_value = [_managed_pvc("orphan", "uid-o")]
+
+        k8s_service.delete_sandbox("sbx")
+
+        k8s_service.k8s_client.list_pvcs.assert_called_once()
+        k8s_service.k8s_client.delete_pvc.assert_called_once_with(
+            k8s_service.namespace, "orphan", uid="uid-o"
+        )
+
+    def test_retry_after_workload_gone_falls_back_to_label_discovery(self, k8s_service):
+        # The inventory left with the workload; an empty-inventory sandbox
+        # still needs discovery here because the record no longer exists.
+        k8s_service.workload_provider.delete_workload.side_effect = Exception("Sandbox not found")
+        k8s_service.k8s_client.list_pvcs.return_value = []
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.delete_sandbox("sbx")
+
+        assert exc_info.value.status_code == 404
+        k8s_service.k8s_client.list_pvcs.assert_called_once()
 
 
 class TestEnsurePvcVolumes:
@@ -3093,12 +3213,89 @@ class TestCreateSandboxPvcFailureCleanup:
         mock_cleanup.assert_not_called()
 
 
+class TestCreateSandboxPvcInventory:
+    """create_sandbox records the managed-PVC inventory on the workload."""
+
+    def _stub_success(self, k8s_service):
+        k8s_service.workload_provider.create_workload.return_value = {"name": "test-id", "uid": "abc"}
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "Running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+    def _recorded_annotations(self, k8s_service):
+        return k8s_service.workload_provider.create_workload.call_args.kwargs["annotations"] or {}
+
+    @pytest.mark.asyncio
+    async def test_sandbox_without_volumes_records_empty_inventory(
+        self, k8s_service, create_sandbox_request, mock_workload
+    ):
+        self._stub_success(k8s_service)
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert self._recorded_annotations(k8s_service)[SANDBOX_MANAGED_PVCS_ANNOTATION] == "[]"
+        k8s_service.k8s_client.get_pvc.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_created_managed_pvc_is_recorded_with_uid(self, k8s_service, mock_workload):
+        self._stub_success(k8s_service)
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid="uid-auto")
+        )
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert json.loads(self._recorded_annotations(k8s_service)[SANDBOX_MANAGED_PVCS_ANNOTATION]) == [
+            {"name": "auto-data", "uid": "uid-auto"}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_created_pvc_without_uid_leaves_inventory_unknown(self, k8s_service, mock_workload):
+        self._stub_success(k8s_service)
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = None
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert SANDBOX_MANAGED_PVCS_ANNOTATION not in self._recorded_annotations(k8s_service)
+
+    @pytest.mark.asyncio
+    async def test_rollback_after_provisioning_uses_known_inventory(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid="uid-auto")
+        )
+        k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+            with pytest.raises(HTTPException):
+                await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert mock_cleanup.call_args.args[1] == [ManagedPvc("auto-data", "uid-auto")]
+
+    @pytest.mark.asyncio
+    async def test_partial_provisioning_failure_uses_label_discovery(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.side_effect = ApiException(status=500, reason="boom")
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+            with pytest.raises(HTTPException):
+                await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert mock_cleanup.call_args.args[1] is None
+        k8s_service.workload_provider.create_workload.assert_not_called()
+
+
 class TestAttachPvcOwnerReferences:
     """OwnerReferences let K8s GC sweep PVCs on controller-driven CR deletion (TTL)."""
 
     def test_patches_each_managed_pvc_with_owner_ref(self, k8s_service):
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a", "pvc-b"],
+            [ManagedPvc("pvc-a", "uid-a"), ManagedPvc("pvc-b", "uid-b")],
             {
                 "name": "sandbox-1",
                 "uid": "owner-uid",
@@ -3118,6 +3315,17 @@ class TestAttachPvcOwnerReferences:
             assert owner_ref["apiVersion"] == "sandbox.opensandbox.io/v1alpha1"
             # blockOwnerDeletion=False so PVC delete failures don't stall CR delete.
             assert owner_ref["blockOwnerDeletion"] is False
+            # The immutable UID rejects the patch if the claim was replaced.
+            assert body["metadata"]["uid"] == f"uid-{name[-1]}"
+
+    def test_patch_without_known_uid_omits_uid_guard(self, k8s_service):
+        k8s_service._attach_pvc_owner_references(
+            [ManagedPvc("pvc-a", None)],
+            {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"},
+        )
+
+        _ns, _name, body = k8s_service.k8s_client.patch_pvc.call_args.args
+        assert "uid" not in body["metadata"]
 
     def test_no_patch_when_no_managed_pvcs(self, k8s_service):
         k8s_service._attach_pvc_owner_references([], {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"})
@@ -3128,7 +3336,7 @@ class TestAttachPvcOwnerReferences:
         k8s_service.k8s_client.patch_pvc.side_effect = Exception("forbidden")
 
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a"],
+            [ManagedPvc("pvc-a", "uid-a")],
             {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"},
         )
 
@@ -3136,7 +3344,7 @@ class TestAttachPvcOwnerReferences:
         # If the workload provider didn't return full owner info, we must not
         # produce a malformed ownerReference. Label-based cleanup remains.
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a"],
+            [ManagedPvc("pvc-a", "uid-a")],
             {"name": "s", "uid": "u"},  # missing apiVersion/kind
         )
         k8s_service.k8s_client.patch_pvc.assert_not_called()

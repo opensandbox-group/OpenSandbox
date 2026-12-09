@@ -216,7 +216,7 @@ The cleanup behavior follows the mode used at create time:
 For opted-in PVCs, the server labels them with `opensandbox.io/volume-managed-by=server` and `opensandbox.io/id=<sandbox-id>`, then runs cleanup through two layered paths:
 
 1. **`ownerReferences`** -- the PVC is patched to point at the sandbox's workload custom resource right after creation. Kubernetes garbage collection cascade-deletes the PVC whenever the CR is removed, including controller-driven TTL expiry that never reaches the `DELETE /sandboxes/{id}` API.
-2. **Label-selector sweep** -- on `DELETE /sandboxes/{id}`, the server lists PVCs by those labels and deletes them best-effort. This catches cases where the `ownerReferences` patch failed (e.g. RBAC) and ensures the PVC is gone as soon as the API returns.
+2. **Delete-time cleanup** -- on `DELETE /sandboxes/{id}`, the server deletes the sandbox's managed PVCs best-effort. This catches cases where the `ownerReferences` patch failed (e.g. RBAC) and ensures the PVC is gone as soon as the API returns. At creation, the server records the name and UID of each managed PVC in the `opensandbox.io/managed-pvcs` annotation on the workload CR. If the sandbox has no managed PVCs, delete sends no PVC requests. Otherwise the server reads each recorded PVC by name, checks its UID and labels, and deletes it with a UID precondition, so a replacement PVC with the same name is kept. If the annotation is absent (sandboxes created by an earlier server version) or the workload is already gone (for example, a retried `DELETE`), the server lists PVCs by those labels instead.
 
 Both paths only match server-labeled PVCs, so BYO and opted-out claims are never reclaimed. The underlying PV follows its `StorageClass.reclaimPolicy` once the PVC is deleted.
 
