@@ -15,6 +15,7 @@
 package suite
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -272,7 +274,27 @@ type BenchClient struct {
 
 // NewBenchClient constructs a BenchClient from an opensandbox.ConnectionConfig.
 func NewBenchClient(cfg opensandbox.ConnectionConfig, opts ...ClientOption) *BenchClient {
-	clientOpts := buildSDKClientOpts(cfg, true, cfg.Headers)
+	return newBenchClient(cfg, false, opts...)
+}
+
+func newBenchClient(cfg opensandbox.ConnectionConfig, observeCreatePOST bool, opts ...ClientOption) *BenchClient {
+	lifecycleCfg := cfg
+	if observeCreatePOST {
+		var client http.Client
+		if cfg.HTTPClient != nil {
+			client = *cfg.HTTPClient
+		}
+		if client.Transport == nil {
+			if cfg.HTTPClient == nil && cfg.Transport != nil {
+				client.Transport = cfg.Transport.NewTransport()
+			} else {
+				client.Transport = opensandbox.DefaultTransport()
+			}
+		}
+		client.Transport = createPOSTTransport{client.Transport}
+		lifecycleCfg.HTTPClient = &client
+	}
+	clientOpts := buildSDKClientOpts(lifecycleCfg, true, cfg.Headers)
 	baseURL := cfg.GetBaseURL() + "/" + opensandbox.APIVersion
 	// Disable SDK endpoint cache so post-resume endpoint lookups never observe stale routes.
 	lc := opensandbox.NewLifecycleClientWithCache(baseURL, cfg.GetAPIKey(), nil, clientOpts...)
@@ -286,6 +308,71 @@ func NewBenchClient(cfg opensandbox.ConnectionConfig, opts ...ClientOption) *Ben
 		opt(bc)
 	}
 	return bc
+}
+
+type createPOSTObservationKey struct{}
+
+type createPOSTObservation struct {
+	firstURL   *url.URL
+	sent       int
+	rejected   int
+	redirected bool
+}
+
+type createPOSTTransport struct{ http.RoundTripper }
+
+func (t createPOSTTransport) CloseIdleConnections() {
+	if transport, ok := t.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
+}
+
+func (t createPOSTTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	observation, _ := req.Context().Value(createPOSTObservationKey{}).(*createPOSTObservation)
+	if observation == nil {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	if observation.firstURL == nil {
+		observation.firstURL = req.URL
+	} else if !sameHTTPOrigin(req.URL, observation.firstURL) {
+		observation.redirected = true
+	}
+	if req.Method != http.MethodPost {
+		return t.RoundTripper.RoundTrip(req)
+	}
+
+	var writes atomic.Int32
+	var received atomic.Bool
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				writes.Add(1)
+			}
+		},
+		GotFirstResponseByte: func() { received.Store(true) },
+	})
+	resp, err := t.RoundTripper.RoundTrip(req.WithContext(ctx))
+	sent := int(writes.Load())
+	if received.Load() || resp != nil {
+		// A response confirms the send even if it arrived before the body was written.
+		sent = max(sent, 1)
+	}
+	observation.sent += sent
+	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		observation.rejected++
+	}
+	return resp, err
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme || !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	defaultPort := "80"
+	if a.Scheme == "https" {
+		defaultPort = "443"
+	}
+	return cmp.Or(a.Port(), defaultPort) == cmp.Or(b.Port(), defaultPort)
 }
 
 // Lifecycle returns the underlying SDK LifecycleClient.
@@ -316,21 +403,22 @@ type CreateOptions struct {
 
 // CreateResult captures detailed black-box lifecycle timings for a sandbox create.
 type CreateResult struct {
-	SandboxID         string
-	AckState          string // "Running" or "Pending"
-	APIAckMs          float64
-	CreatePOSTSent    bool
-	CreatePOST429     bool
-	EndpointResolveMs float64
-	FirstPingMs       float64
-	FirstExecMs       float64
-	ExecMs            float64
-	ExecOutput        string
-	Execd             *opensandbox.ExecdClient
-	StatusCode        int
-	Is429             bool
-	RetryAfter        time.Duration
-	ErrorCode         string
+	SandboxID          string
+	AckState           string // "Running" or "Pending"
+	APIAckMs           float64
+	CreatePOSTCount    int
+	CreatePOST429Count int
+	createRedirected   bool
+	EndpointResolveMs  float64
+	FirstPingMs        float64
+	FirstExecMs        float64
+	ExecMs             float64
+	ExecOutput         string
+	Execd              *opensandbox.ExecdClient
+	StatusCode         int
+	Is429              bool
+	RetryAfter         time.Duration
+	ErrorCode          string
 }
 
 // ExecResult captures command execution output and latency.
@@ -538,29 +626,20 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	}
 
 	createCtx := ctx
-	var postSent atomic.Bool
+	var observation createPOSTObservation
 	if opts.observeCreatePOST {
-		createCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			WroteRequest: func(info httptrace.WroteRequestInfo) {
-				if info.Err == nil {
-					postSent.Store(true)
-				}
-			},
-			GotFirstResponseByte: func() { postSent.Store(true) },
-		})
+		createCtx = context.WithValue(ctx, createPOSTObservationKey{}, &observation)
 	}
 	tStart := time.Now()
 	info, err := c.lifecycle.CreateSandbox(createCtx, req)
 	res.APIAckMs = msSince(tStart)
+	res.CreatePOSTCount = observation.sent
+	res.CreatePOST429Count = observation.rejected
+	res.createRedirected = observation.redirected
 	if err != nil {
 		res.ErrorCode, res.StatusCode, res.Is429, res.RetryAfter = ClassifyError(err)
-		if opts.observeCreatePOST {
-			res.CreatePOSTSent = postSent.Load() || res.StatusCode != 0
-			res.CreatePOST429 = res.Is429
-		}
 		return res, err
 	}
-	res.CreatePOSTSent = opts.observeCreatePOST
 
 	res.SandboxID = info.ID
 	if info.Status.State == opensandbox.StateRunning {

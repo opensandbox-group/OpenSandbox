@@ -32,7 +32,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
@@ -688,13 +687,28 @@ type fastPathSnapshot struct {
 
 // ObserveScheduleBurst takes the initial placement snapshot and returns the
 // function that closes the observation window once the wave timer has stopped.
-func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps) func(context.Context, float64) report.ScheduleBurstPlacement {
-	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx)
-	before, beforeErr := s.snapshotFastPath(ctx)
+func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) func(context.Context, float64) report.ScheduleBurstPlacement {
+	target, err := s.resolveScheduleBurstTarget(ctx, serverURL)
+	if err != nil {
+		return func(context.Context, float64) report.ScheduleBurstPlacement {
+			return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": err.Error()}}
+		}
+	}
+	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
+	before, beforeErr := s.snapshotFastPath(ctx, target.fastPathService)
 	return func(ctx context.Context, durationSeconds float64) report.ScheduleBurstPlacement {
-		after, afterErr := s.snapshotFastPath(ctx)
-		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx)
+		after, afterErr := s.snapshotFastPath(ctx, target.fastPathService)
+		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, target.Namespace, target.Pool)
 		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
+		endTarget, err := s.resolveScheduleBurstTarget(ctx, serverURL)
+		if err != nil {
+			result.TelemetryMissing["placement"] = err.Error()
+			return result
+		}
+		if endTarget != target {
+			result.TelemetryMissing["placement"] = "server Service, FastPath Service, or pool configuration changed during wave"
+			return result
+		}
 		if poolBeforeErr == nil {
 			result.ReadyFastletNodesBefore = &nodesBefore
 		} else {
@@ -751,35 +765,17 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 	}
 }
 
-func (s *PrometheusScraper) snapshotFastPath(ctx context.Context) (fastPathSnapshot, error) {
+func (s *PrometheusScraper) snapshotFastPath(ctx context.Context, service servicePortRef) (fastPathSnapshot, error) {
 	discoveryCtx, cancel := context.WithTimeout(ctx, s.cfg.ScrapeTimeout)
 	defer cancel()
-	core := s.clients.Clientset.CoreV1()
-	ns := s.cfg.SystemNamespace
-	service, err := core.Services(ns).Get(discoveryCtx, "fast-sandbox-fastpath", metav1.GetOptions{})
+	pods, err := s.serviceBackendPods(discoveryCtx, service)
 	if err != nil {
-		return fastPathSnapshot{}, fmt.Errorf("get FastPath service: %w", err)
+		return fastPathSnapshot{}, fmt.Errorf("resolve FastPath controller: %w", err)
 	}
-	if len(service.Spec.Selector) == 0 {
-		return fastPathSnapshot{}, fmt.Errorf("FastPath service has no pod selector")
+	if len(pods) != 1 {
+		return fastPathSnapshot{}, fmt.Errorf("expected one Ready FastPath controller pod, found %d", len(pods))
 	}
-	pods, err := core.Pods(ns).List(discoveryCtx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(service.Spec.Selector).String(),
-	})
-	if err != nil {
-		return fastPathSnapshot{}, fmt.Errorf("list FastPath controller pods: %w", err)
-	}
-	var ready []*corev1.Pod
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && pod.DeletionTimestamp == nil && isPodReady(pod) {
-			ready = append(ready, pod)
-		}
-	}
-	if len(ready) != 1 {
-		return fastPathSnapshot{}, fmt.Errorf("expected one Ready FastPath controller pod, found %d", len(ready))
-	}
-	pod := ready[0]
+	pod := pods[0]
 	for _, target := range resolvePodScrapeTargets(pod) {
 		if target.Component != ComponentFSBController || target.Path != "/metrics" {
 			continue

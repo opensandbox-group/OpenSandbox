@@ -181,6 +181,11 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 	if resolvedServer == "" {
 		resolvedServer = defaultServerDomain(prof)
 	}
+	sdkCfg := opensandbox.ConnectionConfig{
+		Domain:   resolvedServer,
+		Protocol: "http",
+		APIKey:   resolvedAPIKey,
+	}
 
 	runID := opts.RunID
 	if strings.TrimSpace(runID) == "" {
@@ -250,17 +255,11 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			leakAuditor = collector.NewLeakAuditor(collCfg, clients)
 
 			populateWorkerEnvironment(ctx, clients, &baseEnv)
-			hooks = buildClusterBenchHooks(ctx, collCfg, clients, clusterOps, promScraper)
+			hooks = buildClusterBenchHooks(ctx, collCfg, clients, clusterOps, promScraper, sdkCfg.GetBaseURL())
 		}
 	}
 	summary.TelemetryStatus = telemetryStatus
 	summary.LeakAudit = &leakAuditSummary{Skipped: opts.NoLeakAudit || clients == nil}
-
-	sdkCfg := opensandbox.ConnectionConfig{
-		Domain:   resolvedServer,
-		Protocol: "http",
-		APIKey:   resolvedAPIKey,
-	}
 
 	if prof.Runtime == profile.RuntimeFastSandboxOverlayBD {
 		resolution, tplErr := resolveWorkerTemplate(ctx, prof, sdkCfg, opts.TemplateID, a.Logger, 2*time.Second)
@@ -712,6 +711,7 @@ func buildClusterBenchHooks(
 	clients *collector.Clients,
 	ops *collector.ClusterOps,
 	scraper *collector.PrometheusScraper,
+	serverURL string,
 ) suite.BenchHooks {
 	hooks := suite.BenchHooks{
 		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
@@ -739,7 +739,7 @@ func buildClusterBenchHooks(
 			return ops.WaitForPoolReplenished(rCtx, 120*time.Second)
 		},
 		ObserveScheduleBurst: func(rCtx context.Context) func(context.Context, float64) report.ScheduleBurstPlacement {
-			return scraper.ObserveScheduleBurst(rCtx, ops)
+			return scraper.ObserveScheduleBurst(rCtx, ops, serverURL)
 		},
 	}
 	return hooks

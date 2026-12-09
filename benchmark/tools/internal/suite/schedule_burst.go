@@ -45,6 +45,7 @@ type ScheduleBurstLevelResult struct {
 	SchedulingThroughputRPS float64                       `json:"scheduling_throughput_rps"`
 	Latencies               map[string]report.LatencyDist `json:"latencies"`
 	Errors                  map[string]int                `json:"errors,omitempty"`
+	createRedirected        bool
 }
 
 type scheduleBurstSuite struct {
@@ -73,7 +74,7 @@ func (s *scheduleBurstSuite) SupportedRuntimes() []string {
 func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
 	log := loggerFromRunContext(rc)
 	hooks := resolveHooks(ctx, s.cfg)
-	client := NewBenchClient(rc.SDKConfig, WithClientHooks(hooks), WithClientLogger(log))
+	client := newBenchClient(rc.SDKConfig, true, WithClientHooks(hooks), WithClientLogger(log))
 
 	spec := &profile.ScheduleBurstSuiteSpec{
 		Concurrencies:    []int{4, 8, 16, 32, 64, 128, 256, 512},
@@ -211,7 +212,9 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 		levelRes, levelSamples, acks, resolves, resolveDeltas, pings, pingWaitDeltas, execs := s.runWave(
 			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts,
 		)
-		if finishObservation != nil {
+		if levelRes.createRedirected {
+			levelRes.TelemetryMissing = map[string]string{"placement": "Create request redirected to another origin"}
+		} else if finishObservation != nil {
 			levelRes.ScheduleBurstPlacement = finishObservation(ctx, levelRes.DurationSeconds)
 		} else {
 			levelRes.TelemetryMissing = map[string]string{"placement": "cluster collector unavailable"}
@@ -351,6 +354,7 @@ func (s *scheduleBurstSuite) runWave(
 		rate429Count           int
 		createPOSTCount        int
 		create429Count         int
+		createRedirected       bool
 	)
 
 	var wg sync.WaitGroup
@@ -381,12 +385,9 @@ func (s *scheduleBurstSuite) runWave(
 
 				mu.Lock()
 				if cRes != nil {
-					if cRes.CreatePOSTSent {
-						createPOSTCount++
-					}
-					if cRes.CreatePOST429 {
-						create429Count++
-					}
+					createPOSTCount += cRes.CreatePOSTCount
+					create429Count += cRes.CreatePOST429Count
+					createRedirected = createRedirected || cRes.createRedirected
 				}
 				if err != nil {
 					failed++
@@ -486,6 +487,7 @@ func (s *scheduleBurstSuite) runWave(
 		CreatePOSTCount:         createPOSTCount,
 		Create429Count:          create429Count,
 		Create429Ratio:          create429Ratio,
+		createRedirected:        createRedirected,
 		DurationSeconds:         durSec,
 		SchedulingThroughputRPS: rps,
 		Latencies: map[string]report.LatencyDist{
