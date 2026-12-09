@@ -24,14 +24,17 @@ from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
 from ...models.run_command_request import RunCommandRequest
 from ...models.server_stream_event import ServerStreamEvent
-from ...types import Response
+from ...types import UNSET, Response, Unset
 
 
 def _get_kwargs(
     *,
     body: RunCommandRequest,
+    idempotency_key: str | Unset = UNSET,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
+    if not isinstance(idempotency_key, Unset):
+        headers["Idempotency-Key"] = idempotency_key
 
     _kwargs: dict[str, Any] = {
         "method": "post",
@@ -62,6 +65,22 @@ def _parse_response(
 
         return response_400
 
+    if response.status_code == 409:
+        try:
+            response_409 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_409
+
+    if response.status_code == 422:
+        try:
+            response_422 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_422
+
     if response.status_code == 500:
         try:
             response_500 = ErrorResponse.from_dict(response.json())
@@ -91,6 +110,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    idempotency_key: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -106,8 +126,13 @@ def sync_detailed(
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
+    Background commands accept an optional `Idempotency-Key` header. A retry with the same key and
+    the same request body starts no second process: the response replays the `init` event with the
+    original command ID and an `execution_complete` event, and sets `Idempotency-Key-Replayed: true`.
+    A key expires together with the record of the command it started.
 
     Args:
+        idempotency_key (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -121,6 +146,7 @@ def sync_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        idempotency_key=idempotency_key,
     )
 
     response = client.get_httpx_client().request(
@@ -134,6 +160,7 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    idempotency_key: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -149,8 +176,13 @@ def sync(
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
+    Background commands accept an optional `Idempotency-Key` header. A retry with the same key and
+    the same request body starts no second process: the response replays the `init` event with the
+    original command ID and an `execution_complete` event, and sets `Idempotency-Key-Replayed: true`.
+    A key expires together with the record of the command it started.
 
     Args:
+        idempotency_key (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -165,6 +197,7 @@ def sync(
     return sync_detailed(
         client=client,
         body=body,
+        idempotency_key=idempotency_key,
     ).parsed
 
 
@@ -172,6 +205,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    idempotency_key: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -187,8 +221,13 @@ async def asyncio_detailed(
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
+    Background commands accept an optional `Idempotency-Key` header. A retry with the same key and
+    the same request body starts no second process: the response replays the `init` event with the
+    original command ID and an `execution_complete` event, and sets `Idempotency-Key-Replayed: true`.
+    A key expires together with the record of the command it started.
 
     Args:
+        idempotency_key (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -202,6 +241,7 @@ async def asyncio_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        idempotency_key=idempotency_key,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -213,6 +253,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    idempotency_key: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -228,8 +269,13 @@ async def asyncio(
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
+    Background commands accept an optional `Idempotency-Key` header. A retry with the same key and
+    the same request body starts no second process: the response replays the `init` event with the
+    original command ID and an `execution_complete` event, and sets `Idempotency-Key-Replayed: true`.
+    A key expires together with the record of the command it started.
 
     Args:
+        idempotency_key (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
 
@@ -245,5 +291,6 @@ async def asyncio(
         await asyncio_detailed(
             client=client,
             body=body,
+            idempotency_key=idempotency_key,
         )
     ).parsed

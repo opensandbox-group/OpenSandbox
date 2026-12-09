@@ -212,6 +212,7 @@ func (c *Controller) protectedCommandOutputPaths() map[string]struct{} {
 
 func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 	var outputs []struct{ commandID, path string }
+	removed := make(map[string]struct{})
 	c.mu.Lock()
 	c.commandClientMap.Range(func(key, value any) bool {
 		kernel, ok := value.(*commandKernel)
@@ -223,9 +224,12 @@ func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 		for _, path := range []string{kernel.stdoutPath, kernel.stderrPath} {
 			outputs = append(outputs, struct{ commandID, path string }{commandID, path})
 		}
+		removed[commandID] = struct{}{}
 		c.commandClientMap.Delete(key)
 		return true
 	})
+	// An idempotency key expires together with the command it started.
+	c.forgetIdempotencyKeysLocked(removed)
 	c.mu.Unlock()
 	seen := make(map[string]struct{}, len(outputs))
 	for _, output := range outputs {

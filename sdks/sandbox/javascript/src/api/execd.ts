@@ -243,6 +243,10 @@ export interface paths {
          *     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
          *     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
          *     with specific user/group IDs, and `envs` to inject environment variables.
+         *     Background commands accept an optional `Idempotency-Key` header. A retry with the same key and
+         *     the same request body starts no second process: the response replays the `init` event with the
+         *     original command ID and an `execution_complete` event, and sets `Idempotency-Key-Replayed: true`.
+         *     A key expires together with the record of the command it started.
          */
         post: operations["runCommand"];
         /**
@@ -2252,7 +2256,17 @@ export interface operations {
     runCommand: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description Caller-chosen key that makes background command creation at-most-once per key.
+                 *     Use 1 to 255 printable ASCII characters, and send the same key on every retry of one
+                 *     logical request. Supported only when `background` is true; a foreground request with
+                 *     this header returns 400. The key is released when no process starts, so a retry after
+                 *     a start failure runs again. Keys are kept in memory and do not survive an execd restart.
+                 * @example 5f0c2b8e-1d4a-4c2e-9b7a-3f6d8e2a1c90
+                 */
+                "Idempotency-Key"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2265,6 +2279,11 @@ export interface operations {
             /** @description Stream of command execution events */
             200: {
                 headers: {
+                    /**
+                     * @description `true` when the response replays the command that an earlier request with the
+                     *     same `Idempotency-Key` started. Absent otherwise.
+                     */
+                    "Idempotency-Key-Replayed"?: "true";
                     [name: string]: unknown;
                 };
                 content: {
@@ -2272,6 +2291,36 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description An earlier request with the same `Idempotency-Key` is still starting its command. Retry later. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "IDEMPOTENCY_KEY_IN_PROGRESS",
+                     *       "message": "a request with this idempotency key is still starting"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The `Idempotency-Key` was already used with a different request body. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "IDEMPOTENCY_KEY_MISMATCH",
+                     *       "message": "idempotency key was already used with a different request"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             500: components["responses"]["InternalServerError"];
         };
     };

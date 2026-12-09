@@ -51,6 +51,8 @@ type Controller struct {
 	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
 	db                      *sql.DB
 	dbMu                    sync.Mutex
+	// idempotencyKeys maps an Idempotency-Key to its command. Guarded by mu.
+	idempotencyKeys map[string]*idempotencyRecord
 }
 
 type jupyterKernelClient interface {
@@ -107,6 +109,30 @@ func NewController(baseURL, token string) *Controller {
 
 // Execute dispatches a request to the correct backend.
 func (c *Controller) Execute(request *ExecuteCodeRequest) error {
+	if request.IdempotencyKey != "" {
+		if request.Language != BackgroundCommand {
+			return ErrIdempotencyKeyUnsupported
+		}
+		// Claim the key before any side effect. This shared path covers the
+		// background command implementations of every platform.
+		finish, err := c.claimIdempotencyKey(request)
+		if err != nil {
+			return err
+		}
+		// A new command checks its working directory here, after the key
+		// lookup, so that a replay does not depend on the directory.
+		if err := ValidateCommandWorkingDir(request.Cwd, request.Envs); err != nil {
+			finish(err)
+			return &InvalidWorkingDirError{Err: err}
+		}
+		err = c.execute(request)
+		finish(err)
+		return err
+	}
+	return c.execute(request)
+}
+
+func (c *Controller) execute(request *ExecuteCodeRequest) error {
 	var cancel context.CancelFunc
 	var ctx context.Context
 	if request.Timeout > 0 {

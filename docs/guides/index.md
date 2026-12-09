@@ -13,6 +13,7 @@ Use these guides to add capabilities to a working [sandbox application](/getting
 - [Rootfs-only snapshots](/guides/rootfs-only-snapshots)
 - [Lifecycle hooks](/guides/lifecycle-hooks)
 - [Isolation sessions](/guides/isolation-sessions)
+- [Safe command retries](/guides/command-retries)
 - [In-sandbox privilege reduction](/guides/privilege-reduction)
 - [Credential Vault](/guides/credential-vault)
 - [Chained upstream proxy](/guides/egress-upstream-proxy)

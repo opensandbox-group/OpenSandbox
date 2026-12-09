@@ -30,6 +30,9 @@ const (
 	ErrorCodeServiceUnavailable  ErrorCode = "SERVICE_UNAVAILABLE"
 	ErrorCodeSessionNotFound     ErrorCode = "SESSION_NOT_FOUND"
 	ErrorCodeAlreadyInitialized  ErrorCode = "ALREADY_INITIALIZED"
+
+	ErrorCodeIdempotencyKeyMismatch   ErrorCode = "IDEMPOTENCY_KEY_MISMATCH"
+	ErrorCodeIdempotencyKeyInProgress ErrorCode = "IDEMPOTENCY_KEY_IN_PROGRESS"
 )
 
 type ErrorResponse struct {

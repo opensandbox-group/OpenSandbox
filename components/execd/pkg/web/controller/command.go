@@ -38,7 +38,19 @@ func (c *CodeInterpretingController) RunCommand() {
 		return
 	}
 
-	err := request.Validate()
+	idempotencyKey, err := model.IdempotencyKeyFromHeader(c.ctx.Request.Header)
+	if err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
+	// With an Idempotency-Key, the runtime checks the working directory after
+	// the key lookup, so that a retry can still replay its command.
+	if idempotencyKey != "" {
+		err = request.ValidateStructure()
+	} else {
+		err = request.Validate()
+	}
 	if err != nil {
 		c.RespondError(
 			http.StatusBadRequest,
@@ -47,11 +59,23 @@ func (c *CodeInterpretingController) RunCommand() {
 		)
 		return
 	}
+	if idempotencyKey != "" && !request.Background {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeNotSupported,
+			fmt.Sprintf("%s is supported only for background commands", model.IdempotencyKeyHeader),
+		)
+		return
+	}
 
 	ctx, cancel := context.WithCancel(c.ctx.Request.Context())
 	tracker := newExecutionTracker(ctx, "run_command")
 
 	runCodeRequest := c.buildExecuteCommandRequest(request)
+	if idempotencyKey != "" {
+		runCodeRequest.IdempotencyKey = idempotencyKey
+		runCodeRequest.IdempotencyFingerprint = request.IdempotencyFingerprint()
+	}
 	eventsHandler, stopSSE := c.setServerEventsHandler(ctx)
 
 	eventsHandler.OnExecuteComplete = func(executionTime time.Duration) {
@@ -76,6 +100,34 @@ func (c *CodeInterpretingController) RunCommand() {
 	// (see writeSingleEvent), so a synchronous error from Execute below can
 	// still be surfaced as a structured JSON error response.
 	err = codeRunner.Execute(runCodeRequest)
+	var replay *runtime.IdempotentReplayError
+	switch {
+	case errors.As(err, &replay):
+		// Replay the original response: the same init event and command ID,
+		// then execution_complete. Current SDKs read it like a first response.
+		tracker.record("replayed")
+		c.ctx.Header(model.IdempotencyKeyReplayedHeader, "true")
+		runCodeRequest.Hooks.OnCommandAllocated(replay.CommandID)
+		runCodeRequest.Hooks.OnExecuteInit(replay.CommandID)
+		runCodeRequest.Hooks.OnExecuteComplete(0)
+		err = nil
+	case errors.As(err, new(*runtime.InvalidWorkingDirError)):
+		tracker.record("failure")
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("invalid request, validation error %v", errors.Unwrap(err)),
+		)
+		return
+	case errors.Is(err, runtime.ErrIdempotencyKeyMismatch):
+		tracker.record("failure")
+		c.RespondError(http.StatusUnprocessableEntity, model.ErrorCodeIdempotencyKeyMismatch, err.Error())
+		return
+	case errors.Is(err, runtime.ErrIdempotencyKeyInProgress):
+		tracker.record("failure")
+		c.RespondError(http.StatusConflict, model.ErrorCodeIdempotencyKeyInProgress, err.Error())
+		return
+	}
 	if err != nil {
 		tracker.record("failure")
 		c.respondRunError(runCodeRequest.Hooks, tracker.done, fmt.Sprintf("error running commands %v", err))
