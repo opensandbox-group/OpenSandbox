@@ -3303,13 +3303,39 @@ func TestAppendedTailOnKnownRotatedFileUnlinkedBeforeScanMarksIncomplete(t *test
 				if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: first.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
 					t.Fatal(err)
 				}
-				// Drive two quiet scans to reach terminal StreamEnd for revision 1.
-				for range 2 {
-					if err := source.scanAll(context.Background(), watcher); err != nil {
-						t.Fatal(err)
+				drainWatcherEvents := func() {
+					for {
+						select {
+						case <-watcher.Events:
+						default:
+							return
+						}
 					}
 				}
-				end1 := waitEnd(t, events)
+				scanUntilEnd := func() *api.StreamEnd {
+					t.Helper()
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						if err := source.scanAll(context.Background(), watcher); err != nil {
+							t.Fatal(err)
+						}
+						select {
+						case event := <-events:
+							if event.End == nil {
+								t.Fatalf("expected stream end, got %+v", event)
+							}
+							return event.End
+						default:
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("stream end timed out")
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+
+				// Poll scans until terminal StreamEnd for revision 1 is emitted, tolerating delayed watcher events.
+				end1 := scanUntilEnd()
 				if end1.Revision != 1 || end1.Outcome.HadSourceGaps {
 					t.Fatalf("initial end=%+v, want rev=1 complete", end1)
 				}
@@ -3327,10 +3353,8 @@ func TestAppendedTailOnKnownRotatedFileUnlinkedBeforeScanMarksIncomplete(t *test
 					t.Fatal(err)
 				}
 				_ = f.Close()
-				// Drain any kernel fsnotify events before applying the deterministic schedule.
-				for len(watcher.Events) > 0 {
-					<-watcher.Events
-				}
+				// Best-effort drain of already-queued fsnotify events before applying the deterministic schedule.
+				drainWatcherEvents()
 				if schedule == "write-enoent-after-unlink" {
 					if err := os.Remove(rotated); err != nil {
 						t.Fatal(err)
@@ -3346,17 +3370,10 @@ func TestAppendedTailOnKnownRotatedFileUnlinkedBeforeScanMarksIncomplete(t *test
 						t.Fatal(err)
 					}
 				}
-				for len(watcher.Events) > 0 {
-					<-watcher.Events
-				}
+				drainWatcherEvents()
 
-				// Next scans must reopen revision 2 and emit a corrected incomplete StreamEnd.
-				for range 2 {
-					if err := source.scanAll(context.Background(), watcher); err != nil {
-						t.Fatal(err)
-					}
-				}
-				end2 := waitEnd(t, events)
+				// Continue scanning until revision 2 reopens and emits a corrected incomplete StreamEnd.
+				end2 := scanUntilEnd()
 				if end2.Revision != 2 || !end2.Outcome.HadSourceGaps {
 					t.Fatalf("schedule %s end2=%+v, want rev=2 HadSourceGaps=true", schedule, end2)
 				}
@@ -3480,6 +3497,180 @@ func TestUnfinishedPartialBoundsPendingSpansAndAckScaling(t *testing.T) {
 	runtime.mu.Unlock()
 	if remainingPending != 0 {
 		t.Fatalf("remaining pending=%d, want 0", remainingPending)
+	}
+}
+
+func TestFragmentedCRIRecordRetiresTokenInSinglePass(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	const partialFragments = 4095
+	var builder strings.Builder
+	for range partialFragments {
+		builder.WriteString("2026-07-23T10:00:00Z stdout P x\n")
+	}
+	builder.WriteString("2026-07-23T10:00:00Z stdout F y\n")
+	payload := builder.String()
+	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1 << 20, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 4)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	ev := <-events
+	if ev.Delivery == nil || len(ev.Delivery.Record.Body) != partialFragments+1 {
+		t.Fatalf("unexpected fragmented delivery: %+v", ev.Delivery)
+	}
+	runtime.mu.Lock()
+	beforePending := len(runtime.pending)
+	beforeTokenSpans := len(runtime.pendingByToken[ev.Delivery.AckToken.ID])
+	runtime.mu.Unlock()
+	if beforePending != partialFragments+1 || beforeTokenSpans != partialFragments+1 {
+		t.Fatalf("pending=%d tokenSpans=%d, want %d", beforePending, beforeTokenSpans, partialFragments+1)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	afterPending := len(runtime.pending)
+	afterTokens := len(runtime.pendingByToken)
+	runtime.mu.Unlock()
+	if afterPending != 0 || afterTokens != 0 {
+		t.Fatalf("after commit pending=%d pendingByToken=%d, want 0", afterPending, afterTokens)
+	}
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != int64(len(payload)) {
+		t.Fatalf("checkpoint=%+v found=%v err=%v, want offset=%d", checkpoint, found, err, len(payload))
+	}
+}
+
+func TestUnfinishedPartialCoalescesReasonBearingSpans(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	const perReasonCount = 1000
+	var builder strings.Builder
+	builder.WriteString("2026-07-23T10:00:00Z stdout P partial-head-\n")
+	oversized := strings.Repeat("x", 96)
+	for i := range perReasonCount {
+		if i%2 == 0 {
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr P %s\n", oversized)
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F end-%04d\n", i)
+		} else {
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F %s-%04d\n", oversized, i)
+		}
+	}
+	for i := range perReasonCount {
+		fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F drop-%04d\n", i)
+	}
+	initialPayload := builder.String()
+	if err := os.WriteFile(path, []byte(initialPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 64, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 2*perReasonCount+4)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	var firstTruncatedToken, firstDroppedToken api.AckToken
+	for i := range 2 * perReasonCount {
+		ev := <-events
+		if ev.Delivery == nil {
+			t.Fatalf("unexpected event %d: %+v", i, ev)
+		}
+		ack := api.AckResult{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}
+		if i == 0 {
+			firstTruncatedToken = ev.Delivery.AckToken
+		}
+		if i >= perReasonCount {
+			ack.Disposition = api.AckIntentionalDrop
+			ack.Reason = "rate-limit-drop"
+			if i == perReasonCount {
+				firstDroppedToken = ev.Delivery.AckToken
+			}
+		}
+		if err := source.Acknowledge(context.Background(), []api.AckResult{ack}); err != nil {
+			t.Fatalf("ack %d failed: %v", i, err)
+		}
+	}
+	runtime.mu.Lock()
+	pendingLen := len(runtime.pending)
+	tokenIndexLen := len(runtime.pendingByToken)
+	_, truncatedStillIndexed := runtime.pendingByToken[firstTruncatedToken.ID]
+	_, droppedStillIndexed := runtime.pendingByToken[firstDroppedToken.ID]
+	runtime.mu.Unlock()
+	if pendingLen > 130 || tokenIndexLen > 128 || truncatedStillIndexed || droppedStillIndexed {
+		t.Fatalf("reason-bearing pending spans not compacted: len(pending)=%d len(pendingByToken)=%d truncIndexed=%v dropIndexed=%v", pendingLen, tokenIndexLen, truncatedStillIndexed, droppedStillIndexed)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstTruncatedToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatalf("duplicate ACK of coalesced truncated token failed: %v", err)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstTruncatedToken, Disposition: api.AckIntentionalDrop, Reason: "conflict", Guarantee: api.GuaranteeDurable}}); err == nil {
+		t.Fatal("conflicting duplicate ACK of coalesced truncated token unexpectedly succeeded")
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstDroppedToken, Disposition: api.AckIntentionalDrop, Reason: "rate-limit-drop", Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatalf("duplicate ACK of coalesced dropped token failed: %v", err)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstDroppedToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err == nil {
+		t.Fatal("conflicting duplicate ACK of coalesced dropped token unexpectedly succeeded")
+	}
+
+	finalStdout := "2026-07-23T10:00:02Z stdout F tail\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(finalStdout); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	completed := <-events
+	if completed.Delivery == nil || string(completed.Delivery.Record.Body) != "partial-head-tail" {
+		t.Fatalf("completed partial=%+v", completed.Delivery)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: completed.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	wantEOF := int64(len(initialPayload) + len(finalStdout))
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != wantEOF {
+		t.Fatalf("checkpoint=%+v found=%v err=%v, want offset=%d", checkpoint, found, err, wantEOF)
+	}
+	stream, found, err := db.GetSourceStream(ref.ID)
+	if err != nil || !found || !stream.HadDrops || !slices.Equal(stream.LossReasons, []string{"line-truncated", "rate-limit-drop"}) || len(stream.Drops) == 0 || len(stream.Drops) > 130 || stream.Drops[0].Reason != "line-truncated" {
+		t.Fatalf("stream=%+v found=%v err=%v, want bounded coalesced drops and both loss reasons", stream, found, err)
 	}
 }
 

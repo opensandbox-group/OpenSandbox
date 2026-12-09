@@ -568,7 +568,7 @@ func sameReasonSet(left, right []string) bool {
 }
 
 func (r *streamRuntime) canCoalesceCompletedSpan(p *pendingSpan) bool {
-	return p != nil && p.complete && len(p.dropReasons) == 0 && p.tokenID == ""
+	return p != nil && p.complete && p.tokenID == ""
 }
 
 func (r *streamRuntime) retireCompletedTokensLocked() {
@@ -608,7 +608,8 @@ func (r *streamRuntime) compactPendingLocked() {
 				prev.span.Path == current.span.Path &&
 				prev.span.RepairGapID == current.span.RepairGapID &&
 				prev.span.EndOffset == current.span.StartOffset &&
-				sameFingerprint(prev.span.fingerprint, current.span) {
+				sameFingerprint(prev.span.fingerprint, current.span) &&
+				sameReasonSet(prev.dropReasons, current.dropReasons) {
 				prev.span.EndOffset = current.span.EndOffset
 				current.committed = true
 				continue
@@ -753,19 +754,37 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	var affectedTokens []string
+	var seenTokens map[string]struct{}
 	for _, pending := range runtime.pending[:count] {
 		pending.committed = true
-		if pending.tokenID != "" && runtime.pendingByToken != nil {
-			allDone := true
-			for _, candidate := range runtime.pendingByToken[pending.tokenID] {
-				if !candidate.committed {
-					allDone = false
-					break
+		if tokenID := pending.tokenID; tokenID != "" && len(runtime.pendingByToken) > 0 {
+			if len(affectedTokens) == 0 {
+				affectedTokens = append(affectedTokens, tokenID)
+			} else if len(affectedTokens) == 1 && affectedTokens[0] == tokenID {
+				continue
+			} else {
+				if seenTokens == nil {
+					seenTokens = make(map[string]struct{}, 4)
+					seenTokens[affectedTokens[0]] = struct{}{}
+				}
+				if _, exists := seenTokens[tokenID]; !exists {
+					seenTokens[tokenID] = struct{}{}
+					affectedTokens = append(affectedTokens, tokenID)
 				}
 			}
-			if allDone {
-				delete(runtime.pendingByToken, pending.tokenID)
+		}
+	}
+	for _, tokenID := range affectedTokens {
+		allDone := true
+		for _, candidate := range runtime.pendingByToken[tokenID] {
+			if candidate != nil && !candidate.committed {
+				allDone = false
+				break
 			}
+		}
+		if allDone {
+			delete(runtime.pendingByToken, tokenID)
 		}
 	}
 	clear(runtime.pending[:count])
@@ -1921,7 +1940,8 @@ func appendCompletedDrop(runtime *streamRuntime, file *fileRuntime, span sourceS
 	if len(runtime.pending) > 0 {
 		last := runtime.pending[len(runtime.pending)-1]
 		if last.file == file && last.tokenID == "" && last.complete && last.span.EndOffset == span.StartOffset &&
-			last.span.Path == span.Path && sameFingerprint(last.span.fingerprint, span) &&
+			last.span.FileID == span.FileID && last.span.Path == span.Path && last.span.RepairGapID == span.RepairGapID &&
+			sameFingerprint(last.span.fingerprint, span) &&
 			len(last.dropReasons) == 1 && last.dropReasons[0] == reason {
 			last.span.EndOffset = span.EndOffset
 			return
