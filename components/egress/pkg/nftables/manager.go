@@ -482,6 +482,11 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
 			deadlines[addr] = previous
 		}
+		// A rewrite re-arms the element with a whole-second timeout; never
+		// shorten a still-active confirmed (rounded-up) kernel expiry.
+		if committed := m.committedExpiry[addr]; committed.After(deadlines[addr]) && committed.After(now) {
+			deadlines[addr] = committed
+		}
 	}
 	script, confirmed := buildGrantBatchScript(deadlines, now)
 	if script == "" {
