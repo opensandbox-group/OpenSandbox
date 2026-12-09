@@ -243,10 +243,13 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		log.Info("Sandbox is waiting for Pool capacity", "pool", batchSbx.Spec.PoolRef)
 	}
 	// Ensure PauseObservedGeneration is up-to-date so the status patch ACKs the
-	// current generation without requiring a dedicated API call.
-	// Skip during Resuming: a newer generation may carry a queued pause request
-	// that must remain unacknowledged until resume completes and handlePause runs.
-	if batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
+	// current generation without requiring a dedicated API call. A pause request
+	// that arrived while resuming must remain unacknowledged until handlePause
+	// runs; any other generation bump, including the controller-owned template
+	// rewrite that completes a resume, is safe to ACK here.
+	pauseQueuedDuringResume := batchSbx.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseResuming &&
+		batchSbx.Spec.Pause != nil && *batchSbx.Spec.Pause
+	if !pauseQueuedDuringResume &&
 		runtimeView.status.PauseObservedGeneration < batchSbx.Generation {
 		runtimeView.status.PauseObservedGeneration = batchSbx.Generation
 	}
