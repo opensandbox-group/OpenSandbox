@@ -23,10 +23,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
-	"github.com/gin-gonic/gin"
 )
 
 // maxRequestIDLen caps the X-Request-Id value length. Oversized ids are
