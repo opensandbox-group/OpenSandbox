@@ -979,6 +979,8 @@ def sandbox_health(
                 {"sandbox_id": sandbox_id, "healthy": healthy},
                 title="Health Check",
             )
+        if not healthy:
+            raise click.exceptions.Exit(1)
     finally:
         sandbox.close()
 
