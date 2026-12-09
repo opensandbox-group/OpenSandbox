@@ -46,6 +46,7 @@ type ScheduleBurstLevelResult struct {
 	Latencies               map[string]report.LatencyDist `json:"latencies"`
 	Errors                  map[string]int                `json:"errors,omitempty"`
 	createRedirected        bool
+	createConnections       map[report.ScheduleBurstHTTPConnection]bool
 }
 
 type scheduleBurstSuite struct {
@@ -205,17 +206,18 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			attempts = conc
 		}
 
-		var finishObservation func(context.Context, float64) report.ScheduleBurstPlacement
+		observationStart := time.Now()
+		var finishObservation func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement
 		if hooks.ObserveScheduleBurst != nil {
 			finishObservation = hooks.ObserveScheduleBurst(ctx)
 		}
 		levelRes, levelSamples, acks, resolves, resolveDeltas, pings, pingWaitDeltas, execs := s.runWave(
-			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts,
+			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts, observationStart,
 		)
 		if levelRes.createRedirected {
 			levelRes.TelemetryMissing = map[string]string{"placement": "Create request redirected to another origin"}
 		} else if finishObservation != nil {
-			levelRes.ScheduleBurstPlacement = finishObservation(ctx, levelRes.DurationSeconds)
+			levelRes.ScheduleBurstPlacement = finishObservation(ctx, levelRes.DurationSeconds, levelRes.createConnections)
 		} else {
 			levelRes.TelemetryMissing = map[string]string{"placement": "cluster collector unavailable"}
 		}
@@ -324,6 +326,7 @@ func (s *scheduleBurstSuite) runWave(
 	limits opensandbox.ResourceLimits,
 	pollInterval time.Duration,
 	concurrency, attempts int,
+	observationStart time.Time,
 ) (ScheduleBurstLevelResult, []OperationSample, []float64, []float64, []float64, []float64, []float64, []float64) {
 	waveStart := time.Now()
 	jobs := make(chan int, attempts)
@@ -355,6 +358,7 @@ func (s *scheduleBurstSuite) runWave(
 		createPOSTCount        int
 		create429Count         int
 		createRedirected       bool
+		observedConnections    = make(map[report.ScheduleBurstHTTPConnection]createPOSTConnection)
 	)
 
 	var wg sync.WaitGroup
@@ -367,11 +371,11 @@ func (s *scheduleBurstSuite) runWave(
 					return
 				}
 				cRes, err := client.CreateSandbox(ctx, CreateOptions{
-					TemplateID:            templateID,
-					Image:                 baseImage,
-					ResourceLimits:        limits,
-					ReadinessPollInterval: pollInterval,
-					observeCreatePOST:     true,
+					TemplateID:             templateID,
+					Image:                  baseImage,
+					ResourceLimits:         limits,
+					ReadinessPollInterval:  pollInterval,
+					createObservationStart: observationStart,
 					Metadata: map[string]string{
 						"bench-suite":       s.Name(),
 						"bench-run-id":      rc.RunID,
@@ -388,6 +392,16 @@ func (s *scheduleBurstSuite) runWave(
 					createPOSTCount += cRes.CreatePOSTCount
 					create429Count += cRes.CreatePOST429Count
 					createRedirected = createRedirected || cRes.createRedirected
+					for _, connection := range cRes.createConnections {
+						if prior, ok := observedConnections[connection.endpoints]; ok {
+							if prior.conn != connection.conn {
+								// The same addresses cannot attest to two distinct sockets.
+								observedConnections[report.ScheduleBurstHTTPConnection{}] = createPOSTConnection{}
+							}
+							connection.idleBeforeSample = connection.idleBeforeSample || prior.idleBeforeSample
+						}
+						observedConnections[connection.endpoints] = connection
+					}
 				}
 				if err != nil {
 					failed++
@@ -455,6 +469,10 @@ func (s *scheduleBurstSuite) runWave(
 	wg.Wait()
 
 	durSec := time.Since(waveStart).Seconds()
+	connections := make(map[report.ScheduleBurstHTTPConnection]bool, len(observedConnections))
+	for endpoints, connection := range observedConnections {
+		connections[endpoints] = connection.idleBeforeSample
+	}
 	var rps float64
 	if durSec > 0 {
 		rps = float64(succeeded) / durSec
@@ -488,6 +506,7 @@ func (s *scheduleBurstSuite) runWave(
 		Create429Count:          create429Count,
 		Create429Ratio:          create429Ratio,
 		createRedirected:        createRedirected,
+		createConnections:       connections,
 		DurationSeconds:         durSec,
 		SchedulingThroughputRPS: rps,
 		Latencies: map[string]report.LatencyDist{

@@ -689,19 +689,19 @@ type fastPathSnapshot struct {
 
 // ObserveScheduleBurst takes the initial placement snapshot and returns the
 // function that closes the observation window once the wave timer has stopped.
-func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) func(context.Context, float64) report.ScheduleBurstPlacement {
+func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *ClusterOps, serverURL string) func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
 	missingPlacement := func(reason string) report.ScheduleBurstPlacement {
 		return report.ScheduleBurstPlacement{TelemetryMissing: map[string]string{"placement": reason}}
 	}
 	initialRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
 	if err != nil {
-		return func(context.Context, float64) report.ScheduleBurstPlacement {
+		return func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
 			return missingPlacement(err.Error())
 		}
 	}
 	poolBefore, nodesBefore, poolBeforeErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
 	before, beforeErr := s.snapshotFastPath(ctx, initialRoute.controller)
-	return func(ctx context.Context, durationSeconds float64) report.ScheduleBurstPlacement {
+	return func(ctx context.Context, durationSeconds float64, createConnections map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
 		after, afterErr := s.snapshotFastPath(ctx, initialRoute.controller)
 		poolAfter, nodesAfter, poolAfterErr := ops.benchmarkPoolPlacement(ctx, initialRoute.target.Namespace, initialRoute.target.Pool)
 		finalRoute, err := s.resolveScheduleBurstTarget(ctx, serverURL)
@@ -713,6 +713,22 @@ func (s *PrometheusScraper) ObserveScheduleBurst(ctx context.Context, ops *Clust
 		}
 		if !maps.Equal(initialRoute.connections, finalRoute.connections) {
 			return missingPlacement("server FastPath connections changed during wave")
+		}
+		if len(createConnections) == 0 {
+			return missingPlacement("no Create POST HTTP connections were observed")
+		}
+		for connection, idleBeforeSample := range createConnections {
+			if !connection.Local.IsValid() || !connection.Remote.IsValid() {
+				return missingPlacement("could not identify the TCP connection for a Create POST")
+			}
+			if !slices.Contains(initialRoute.serverServiceIPs, connection.Remote) || !slices.Contains(finalRoute.serverServiceIPs, connection.Remote) {
+				return missingPlacement("Create POST connection did not use a sampled OpenSandbox Service address")
+			}
+			_, observedBefore := initialRoute.serverHTTPPeers[connection.Local]
+			_, observedAfter := finalRoute.serverHTTPPeers[connection.Local]
+			if !observedAfter && !(idleBeforeSample && observedBefore) {
+				return missingPlacement("could not match a Create POST connection to a sampled OpenSandbox server pod")
+			}
 		}
 		result := report.ScheduleBurstPlacement{TelemetryMissing: make(map[string]string)}
 		if poolBeforeErr == nil {

@@ -17,14 +17,18 @@ package suite
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -159,8 +163,9 @@ type BenchHooks struct {
 	RequireNodeMemory      bool
 	WakeResumeCounter      func(ctx context.Context) (int64, error)
 	WaitForPoolReplenished func(ctx context.Context) error
-	ObserveScheduleBurst   func(ctx context.Context) func(context.Context, float64) report.ScheduleBurstPlacement
-	TemplateID             string
+	// ObserveScheduleBurst brackets each wave. A true connection value means it was idle before the initial snapshot.
+	ObserveScheduleBurst func(ctx context.Context) func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement
+	TemplateID           string
 }
 
 type benchHooksContextKey struct{}
@@ -313,10 +318,18 @@ func newBenchClient(cfg opensandbox.ConnectionConfig, observeCreatePOST bool, op
 type createPOSTObservationKey struct{}
 
 type createPOSTObservation struct {
-	firstURL   *url.URL
-	sent       int
-	rejected   int
-	redirected bool
+	firstURL         *url.URL
+	sent             int
+	rejected         int
+	redirected       bool
+	observationStart time.Time
+	connections      []createPOSTConnection
+}
+
+type createPOSTConnection struct {
+	endpoints        report.ScheduleBurstHTTPConnection
+	conn             net.Conn
+	idleBeforeSample bool
 }
 
 type createPOSTTransport struct{ http.RoundTripper }
@@ -343,7 +356,32 @@ func (t createPOSTTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 	var writes atomic.Int32
 	var received atomic.Bool
+	var wroteHeaders atomic.Bool
+	var mu sync.Mutex
+	var connections []createPOSTConnection
 	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			var connection createPOSTConnection
+			switch info.Conn.(type) {
+			case *net.TCPConn, *tls.Conn:
+				local, localOK := info.Conn.LocalAddr().(*net.TCPAddr)
+				remote, remoteOK := info.Conn.RemoteAddr().(*net.TCPAddr)
+				if localOK && remoteOK {
+					connection = createPOSTConnection{
+						endpoints: report.ScheduleBurstHTTPConnection{
+							Local:  netip.AddrPortFrom(local.AddrPort().Addr().Unmap(), uint16(local.Port)),
+							Remote: netip.AddrPortFrom(remote.AddrPort().Addr().Unmap(), uint16(remote.Port)),
+						},
+						conn:             info.Conn,
+						idleBeforeSample: info.WasIdle && !time.Now().Add(-info.IdleTime).After(observation.observationStart),
+					}
+				}
+			}
+			mu.Lock()
+			connections = append(connections, connection)
+			mu.Unlock()
+		},
+		WroteHeaders: func() { wroteHeaders.Store(true) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				writes.Add(1)
@@ -358,6 +396,14 @@ func (t createPOSTTransport) RoundTrip(req *http.Request) (*http.Response, error
 		sent = max(sent, 1)
 	}
 	observation.sent += sent
+	if sent > 0 || wroteHeaders.Load() {
+		mu.Lock()
+		if len(connections) == 0 {
+			connections = append(connections, createPOSTConnection{})
+		}
+		observation.connections = append(observation.connections, connections...)
+		mu.Unlock()
+	}
 	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
 		observation.rejected++
 	}
@@ -387,18 +433,18 @@ func (c *BenchClient) Hooks() BenchHooks {
 
 // CreateOptions configures a single benchmark sandbox creation + readiness probe.
 type CreateOptions struct {
-	TemplateID            string
-	SnapshotID            string
-	Image                 string
-	TimeoutSeconds        int
-	ResourceLimits        opensandbox.ResourceLimits
-	Metadata              map[string]string
-	Extensions            map[string]string
-	ReadinessPollInterval time.Duration
-	ReadyTimeout          time.Duration
-	FirstExecCommand      string
-	SkipFirstExec         bool
-	observeCreatePOST     bool
+	TemplateID             string
+	SnapshotID             string
+	Image                  string
+	TimeoutSeconds         int
+	ResourceLimits         opensandbox.ResourceLimits
+	Metadata               map[string]string
+	Extensions             map[string]string
+	ReadinessPollInterval  time.Duration
+	ReadyTimeout           time.Duration
+	FirstExecCommand       string
+	SkipFirstExec          bool
+	createObservationStart time.Time
 }
 
 // CreateResult captures detailed black-box lifecycle timings for a sandbox create.
@@ -409,6 +455,7 @@ type CreateResult struct {
 	CreatePOSTCount    int
 	CreatePOST429Count int
 	createRedirected   bool
+	createConnections  []createPOSTConnection
 	EndpointResolveMs  float64
 	FirstPingMs        float64
 	FirstExecMs        float64
@@ -626,8 +673,8 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	}
 
 	createCtx := ctx
-	var observation createPOSTObservation
-	if opts.observeCreatePOST {
+	observation := createPOSTObservation{observationStart: opts.createObservationStart}
+	if !opts.createObservationStart.IsZero() {
 		createCtx = context.WithValue(ctx, createPOSTObservationKey{}, &observation)
 	}
 	tStart := time.Now()
@@ -636,6 +683,7 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	res.CreatePOSTCount = observation.sent
 	res.CreatePOST429Count = observation.rejected
 	res.createRedirected = observation.redirected
+	res.createConnections = observation.connections
 	if err != nil {
 		res.ErrorCode, res.StatusCode, res.Is429, res.RetryAfter = ClassifyError(err)
 		return res, err

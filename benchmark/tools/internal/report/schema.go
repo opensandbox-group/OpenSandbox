@@ -17,6 +17,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
@@ -119,6 +120,12 @@ type ScheduleBurstPlacement struct {
 	ReadyFastletNodesAfter    *int              `json:"ready_fastlet_nodes_after"`
 	PoolTopologyChanged       *bool             `json:"pool_topology_changed"`
 	TelemetryMissing          map[string]string `json:"telemetry_missing,omitempty"`
+}
+
+// ScheduleBurstHTTPConnection identifies a Create POST transport connection for placement verification.
+type ScheduleBurstHTTPConnection struct {
+	Local  netip.AddrPort
+	Remote netip.AddrPort
 }
 
 // DensityRampMemoryDeltas is embedded in each density-ramp step. Nil coverage

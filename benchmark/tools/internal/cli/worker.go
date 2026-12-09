@@ -738,7 +738,7 @@ func buildClusterBenchHooks(
 		WaitForPoolReplenished: func(rCtx context.Context) error {
 			return ops.WaitForPoolReplenished(rCtx, 120*time.Second)
 		},
-		ObserveScheduleBurst: func(rCtx context.Context) func(context.Context, float64) report.ScheduleBurstPlacement {
+		ObserveScheduleBurst: func(rCtx context.Context) func(context.Context, float64, map[report.ScheduleBurstHTTPConnection]bool) report.ScheduleBurstPlacement {
 			return scraper.ObserveScheduleBurst(rCtx, ops, serverURL)
 		},
 	}
