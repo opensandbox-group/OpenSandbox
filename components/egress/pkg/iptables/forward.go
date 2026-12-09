@@ -46,6 +46,12 @@ func forwardRedirectNftScript(port int) string {
 	fmt.Fprintf(&b, "add rule ip %s output meta mark %s return\n", t, constants.MarkHex)
 	fmt.Fprintf(&b, "add rule ip %s output meta mark %s return\n", t, constants.ForwarderMarkHex)
 	fmt.Fprintf(&b, "add rule ip %s output meta mark %s return\n", t, constants.TelemetryMarkHex)
+	for _, mark := range constants.ScanControlMarks() {
+		if mark == constants.TelemetryMarkHex {
+			continue
+		}
+		fmt.Fprintf(&b, "add rule ip %s output meta mark %s return\n", t, mark)
+	}
 	fmt.Fprintf(&b, "add rule ip %s output ip daddr 169.254.0.0/16 return\n", t)
 	fmt.Fprintf(&b, "add rule ip %s output tcp dport 53 return\n", t)
 	fmt.Fprintf(&b, "add rule ip %s output meta l4proto tcp redirect to :%d\n", t, port)

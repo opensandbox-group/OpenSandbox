@@ -33,6 +33,7 @@ import time
 import uuid
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:44773").rstrip("/")
 MODE = os.environ.get("MODE", "gated")
@@ -52,6 +53,18 @@ def expect(cond: bool, msg: str):
 
 def auth(token: str) -> dict:
     return {INIT_HEADER: token} if token else {}
+
+
+def read_metrics(token: str) -> dict:
+    start = time.monotonic()
+    r = requests.get(f"{BASE_URL}/metrics", headers=auth(token), timeout=5)
+    elapsed = time.monotonic() - start
+    expect(r.status_code == 200, f"authorized /metrics expected 200, got {r.status_code}: {r.text}")
+    expect(elapsed < 0.8, f"GET /metrics took {elapsed:.3f}s")
+    sample = r.json()
+    expect(sample.get("cpu_count", 0) > 0, f"invalid CPU capacity: {sample}")
+    expect(sample.get("mem_total_mib", 0) > 0, f"invalid memory capacity: {sample}")
+    return sample
 
 
 def wait_ping(timeout: float = 30.0):
@@ -160,27 +173,64 @@ def smoke_gated():
     expect(r.status_code == 401, f"unauthenticated /metrics expected 401, got {r.status_code}")
     r = requests.get(f"{BASE_URL}/metrics", headers=auth(LEGACY_TOKEN), timeout=5)
     expect(r.status_code == 401, f"legacy-token /metrics expected 401, got {r.status_code}")
-    r = requests.get(f"{BASE_URL}/metrics", headers=auth(NEW_TOKEN), timeout=5)
-    expect(r.status_code == 200, f"new-token /metrics expected 200, got {r.status_code}")
+    read_metrics(NEW_TOKEN)
 
     # /internal/init envs must reach user processes.
     out = run_background_command(NEW_TOKEN, 'printf %s "$SMOKE_INIT_VAR"')
     expect("bound-by-init" in out, f"/internal/init envs did not reach the command: {out!r}")
 
-    # Explicit preserve replaces the binding without the default runtime reset.
-    r = requests.post(
-        f"{BASE_URL}/internal/init",
-        json=init_payload(sandboxId="sandbox-other", generation=9, preserveRuntimeState=True),
-        timeout=5,
-    )
-    expect(r.status_code == 200, f"preserving rebind expected 200, got {r.status_code}")
-    ready = requests.get(f"{BASE_URL}/ready", timeout=5).json()
-    expect(ready.get("sandboxId") == "sandbox-other", f"ready did not expose rebound identity: {ready}")
+    with requests.get(
+        f"{BASE_URL}/metrics/watch", headers=auth(NEW_TOKEN), stream=True, timeout=3
+    ) as watch:
+        expect(watch.status_code == 200, f"Watch expected 200, got {watch.status_code}")
+        frames = watch.iter_lines(chunk_size=1)
+        first = json.loads(next(frames))
+        received = time.monotonic()
+
+        r = requests.post(
+            f"{BASE_URL}/internal/init",
+            json=init_payload(generation=GENERATION + 1, preserveRuntimeState=True),
+            timeout=5,
+        )
+        expect(r.status_code == 200, f"same-sandbox update expected 200, got {r.status_code}")
+        r = requests.get(f"{BASE_URL}/ready", timeout=5)
+        expect(r.status_code == 200, f"/ready after update expected 200, got {r.status_code}")
+        expect(r.json().get("generation") == GENERATION + 1, f"ready generation after update: {r.text}")
+        read_metrics(NEW_TOKEN)
+        updated = json.loads(next(frames))
+        interval = time.monotonic() - received
+        expect(0.6 < interval < 1.4, f"Watch frame interval during update was {interval:.3f}s")
+        expect(updated["timestamp"] >= first["timestamp"], f"Watch timestamp regressed: {updated}")
+
+        # Reusing the token still must not let the old stream read the new allocation.
+        rebind_started = time.time_ns() // 1_000_000
+        r = requests.post(
+            f"{BASE_URL}/internal/init",
+            json=init_payload(sandboxId="sandbox-other", generation=9, preserveRuntimeState=True),
+            timeout=5,
+        )
+        expect(r.status_code == 200, f"preserving rebind expected 200, got {r.status_code}")
+        r = requests.get(f"{BASE_URL}/ready", timeout=5)
+        expect(r.status_code == 200, f"/ready after rebind expected 200, got {r.status_code}")
+        expect(r.json().get("sandboxId") == "sandbox-other", f"ready identity after rebind: {r.text}")
+        rebound = read_metrics(NEW_TOKEN)
+        expect(rebound["timestamp"] >= rebind_started, f"rebind returned a previous snapshot: {rebound}")
+        quiet_deadline = time.monotonic() + 3
+        try:
+            for frame in frames:
+                expect(json.loads(frame)["timestamp"] < rebound["timestamp"], f"old Watch received a new sample: {frame}")
+                expect(time.monotonic() < quiet_deadline, "old Watch still sends frames after rebind")
+        except requests.ConnectionError as exc:
+            if not isinstance(exc.args[0], ReadTimeoutError):
+                raise
 
 
 def smoke_legacy():
-    # Legacy fallback: ready once the template-driven startup completes.
+    # The default SDK checks /ping before its first metrics request.
     wait_ping()
+    read_metrics(LEGACY_TOKEN)
+
+    # Legacy fallback: ready once the template-driven startup completes.
     deadline = time.time() + 30
     while True:
         r = requests.get(f"{BASE_URL}/ready", timeout=5)

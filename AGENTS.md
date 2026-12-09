@@ -28,7 +28,7 @@ Use this file as the root router for the monorepo. Prefer the nearest `AGENTS.md
 - For cross-cutting changes spanning spec, server, and SDKs, start with `specs/AGENTS.md` and then read affected consumer guides.
 - For runtime component changes under `components/**`, read the nearest `README.md` or `DEVELOPMENT.md`; keep component APIs aligned with `specs/` and SDK consumers.
 - For CLI changes under `cli/**`, read `cli/README.md` and verify command help/output behavior alongside unit tests.
-- For console changes under `console/**`, read `console/README.md` and `console/docs/`; run `console/web` build and keep BFF env docs aligned with `console/k8s/*.example.yaml`.
+- For console changes under `console/**`, read `console/README.md` and `docs/guides/developer-console.md`; run `console/web` build and keep BFF env docs aligned with `console/k8s/*.example.yaml`.
 - For cross-language e2e tests under `tests/**`, read the language-local README and keep test assumptions aligned with current server and SDK behavior.
 - For `benchmark/**`, or the `opensandbox-bench` CLI, profiles, and archived reports, read `benchmark/AGENTS.md`; do not add unit tests or mocks there.
 - For areas without a local `AGENTS.md`, use the nearest `README.md`, `DEVELOPMENT.md`, and CI workflow as the next source of truth.

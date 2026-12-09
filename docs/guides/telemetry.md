@@ -211,18 +211,20 @@ Disk I/O is reported as cumulative counters and aggregated over the sandbox (no 
 
 ### OOM kill observation
 
-Execd polls its own cgroup every 5 seconds and diffs the kernel OOM kill counter: `memory.events` (`oom_kill`) on cgroup v2, `memory.oom_control` on cgroup v1. Coverage spans the whole sandbox cgroup subtree — user and business processes and nested cgroups (e.g. isolated sessions), not only the sandbox main process. cgroup v2 hosts are covered fully; cgroup v1 reports a single increment without `level`. Kernel logs (dmesg) are intentionally not used: the sandbox container has no `CAP_SYSLOG`, and the kernel ring buffer is not sandbox-scoped.
+Execd polls the sandbox cgroup every 5 seconds. On cgroup v2, the sandbox base's `memory.events` reports `oom_kill` for the entire subtree, including nested cgroups such as isolated sessions. On cgroup v1, `memory.oom_control` supplies a per-cgroup increment without `level`. Kernel logs (dmesg) are intentionally not used because the kernel ring buffer is shared across sandboxes and sandbox containers lack `CAP_SYSLOG`.
+
+In a guest with cgroup QoS enabled, the sandbox base can be the cgroup v2 root, which has no `memory.events`. Execd then reads the hierarchical counters of the registered system, workload, and optional external cgroups that expose `memory.events` at startup. This includes nested workload cgroups through their parent counter and excludes unregistered root children. Kills in the registered subtrees are reported with `level=descendant` relative to the sandbox base. The `kill_cgroups` log field names the registered subtrees whose counters increased in the sampled interval.
 
 Every detection produces two signals:
 
 - Metric `execd.system.oom.kills` with a `level` attribute: `local` for kills of processes in the sandbox cgroup itself, `descendant` for kills in nested cgroups.
 - A structured warn log line on the container stdout (or the file configured with `EXECD_LOG_FILE`) with troubleshooting context:
-  - `memory=<used>/<limit> peak=<peak>` — where memory stood against the cgroup limit when the detection fired
+  - `memory=<used>/<limit> peak=<peak>` — memory usage at detection time, included when available. The `memory=` field is omitted when the sandbox base is a cgroup v2 root without `memory.current`. The `peak=` value is reported when available.
   - `events=[oom=N oom_kill=N oom_group_kill=N]` — deltas of the `memory.events` sub-counters (cgroup v2 only)
   - `kill_cgroups=a,b` — first-level child cgroups whose subtree received the kills
   - `exited=[pid=N comm=x ppid=N rss=N age=Ns, ...]` — processes that disappeared from `/proc` between the polls surrounding the event (candidates for victims; bounded by the kill count, capped at 5 entries)
 
-On warm sandboxes rebound by `POST /internal/init`, the counter interval that crosses a binding handoff is dropped rather than attributed to the new sandbox identity.
+On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter intervals that cross a binding handoff. The first complete sample taken under a stable new binding establishes the new baseline.
 
 ### Shared attributes
 
@@ -231,6 +233,23 @@ On warm sandboxes rebound by `POST /internal/init`, the counter interval that cr
 - When a runtime binding exists, its `sandbox_id`, `generation`, and telemetry attributes override matching environment attributes.
 
 Execd additionally serves local CPU/memory snapshots and live streams through its `/metrics` and `/metrics/watch` APIs, independent of OTLP export — see [execd architecture](/architecture/data-plane/execd#observability).
+
+### CPU throttling in local metrics
+
+Both endpoints report the same background snapshot. When a CPU throttling field increases between snapshots, the corresponding CPU quota has limited execution.
+
+| Field | Meaning |
+|---|---|
+| `cpu_nr_throttled` | Sandbox base throttled periods |
+| `cpu_throttled_usec` | Sandbox base throttled time in microseconds |
+| `workload_cpu_nr_throttled` | Workload throttled periods |
+| `workload_cpu_throttled_usec` | Workload throttled time in microseconds |
+
+Execd finds the base `cpu.stat` independently of the CPU and memory usage backend. On hybrid hosts it follows the hierarchy that owns the CPU controller. For a v1 CPU controller, it converts throttled time from nanoseconds to microseconds. If v2 QoS workload setup fails after execd moves into the system child, CPU throttling sampling still reads the base cgroup and the OOM watcher follows execd's current cgroup. Execd reports workload fields only when it can confirm a configured, active workload CPU quota.
+
+Each counter starts at zero on its first valid sample for the allocation. Renewing the binding for the same allocation preserves its baseline. An unavailable counter is omitted, while a valid zero is reported as `0`. If a counter goes backwards, execd omits that counter for one sample and uses the lower reading as its new baseline.
+
+For the CLI, use `osb sandbox metrics <sandbox-id> -o json` for a snapshot or add `--watch` for a stream. In Go, use `GetMetricsWithThrottling` to read the counters or decode `WatchMetrics` event data into `MetricsWithThrottling`.
 
 ### Endpoint configuration
 
@@ -493,3 +512,7 @@ See [node agent configuration](/guides/node-agent) for the full agent setup.
 ## SDK metrics
 
 The SDKs report sandbox creation latency to the lifecycle server (`POST /v1/metrics/events`), which the server exports as `opensandbox.sandbox.create.duration` when `[otel]` is enabled, and can emit pool warmup traces through the application's own OpenTelemetry provider. Client-side enablement and disablement are covered in [SDK observability](/sdks/observability).
+
+### Scan containment
+
+Optional [scan detection and quarantine](/guides/scan-detection) emits `egress.quarantine.total{profile,trigger}` after positively confirmed containment, and `egress.quarantine.active` for current or restored isolation. Monitor `egress.drop_telemetry.sampler_up`: counter-only degradation does not provide scan detection. Audit evidence and the independent notification webhook are bounded; they do not change the DNS denied-hostname webhook.

@@ -41,6 +41,72 @@ func TestApplyAndCurrent(t *testing.T) {
 	require.Equal(t, "sandbox-2", Current().SandboxID)
 }
 
+func TestSnapshotPreservesAllocationAndTelemetryIndependently(t *testing.T) {
+	initial := &RuntimeBinding{
+		SandboxID:      "sandbox-1",
+		Generation:     7,
+		TelemetryAttrs: map[string]string{"tenant": "original"},
+	}
+	previous := Current()
+	defer Apply(previous)
+
+	for _, tt := range []struct {
+		name           string
+		change         func(*RuntimeBinding)
+		preserve       bool
+		sameAllocation bool
+		sameTelemetry  bool
+	}{
+		{
+			name:           "environment refresh",
+			change:         func(b *RuntimeBinding) { b.Envs = map[string]string{"USER_ENV": "updated"} },
+			preserve:       true,
+			sameAllocation: true,
+			sameTelemetry:  true,
+		},
+		{
+			name:           "generation change",
+			change:         func(b *RuntimeBinding) { b.Generation++ },
+			preserve:       true,
+			sameAllocation: true,
+		},
+		{
+			name:           "telemetry attributes change",
+			change:         func(b *RuntimeBinding) { b.TelemetryAttrs = map[string]string{"tenant": "updated"} },
+			preserve:       true,
+			sameAllocation: true,
+		},
+		{
+			name:     "sandbox change",
+			change:   func(b *RuntimeBinding) { b.SandboxID = "sandbox-2" },
+			preserve: true,
+		},
+		{name: "unconditional reapply of the same binding"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			Apply(initial)
+			before := CurrentSnapshot()
+			replacement := initial
+			if tt.change != nil {
+				updated := *initial
+				tt.change(&updated)
+				replacement = &updated
+			}
+			if tt.preserve {
+				ApplyPreservingRuntime(replacement)
+			} else {
+				Apply(replacement)
+			}
+
+			after := CurrentSnapshot()
+			require.NotSame(t, before, after)
+			require.Same(t, replacement, after.Binding())
+			require.Equal(t, tt.sameAllocation, before.SameAllocation(after))
+			require.Equal(t, tt.sameTelemetry, before.TelemetryRevision() == after.TelemetryRevision())
+		})
+	}
+}
+
 func TestAccessTokenHashRoundTrip(t *testing.T) {
 	raw := "super-secret-token"
 	hashed := HashAccessToken(raw)

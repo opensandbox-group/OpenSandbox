@@ -15,9 +15,11 @@
 package collector
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1391,6 +1393,10 @@ type ProcMeminfoDetailed struct {
 	SlabKiB         int64
 	SReclaimableKiB int64
 	SUnreclaimKiB   int64
+
+	memAvailableValid bool
+	slabValid         bool
+	sUnreclaimValid   bool
 }
 
 // ParseProcMeminfoDetailed extracts MemTotal, MemAvailable, Cached, Buffers,
@@ -1406,21 +1412,25 @@ func ParseProcMeminfoDetailed(raw string) ProcMeminfoDetailed {
 		if err != nil {
 			continue
 		}
+		validKiB := val >= 0 && len(fields) == 3 && fields[2] == "kB"
 		switch strings.TrimSuffix(fields[0], ":") {
 		case "MemTotal":
 			m.MemTotalKiB = val
 		case "MemAvailable":
 			m.MemAvailableKiB = val
+			m.memAvailableValid = validKiB
 		case "Cached":
 			m.CachedKiB = val
 		case "Buffers":
 			m.BuffersKiB = val
 		case "Slab":
 			m.SlabKiB = val
+			m.slabValid = validKiB
 		case "SReclaimable":
 			m.SReclaimableKiB = val
 		case "SUnreclaim":
 			m.SUnreclaimKiB = val
+			m.sUnreclaimValid = validKiB
 		}
 	}
 	return m
@@ -1436,8 +1446,9 @@ func ParseProcMeminfo(raw string) (memAvailableKiB int64, pageCacheKiB int64) {
 // host /proc/meminfo (including Slab/SReclaimable/SUnreclaim), all Firecracker
 // process /proc/<pid>/smaps_rollup PSS/RSS totals, daemon RSS (fsb-fastlet,
 // egress, overlaybd-ublkd, fastlet-proxy), and host CPU/load/PSI across running
-// firecracker-runtime pods (optionally scoped to targetNodes when non-empty).
-func (s *LoadSampler) TakeHostMemoryAndProcessSnapshot(ctx context.Context, targetNodes ...string) (*HostMemoryAndProcessSnapshot, error) {
+// firecracker-runtime pods on targetNodes, falling back to all pods when none
+// match. Additional memoryNodes contribute only per-node memory readings.
+func (s *LoadSampler) TakeHostMemoryAndProcessSnapshot(ctx context.Context, targetNodes, memoryNodes []string) (*HostMemoryAndProcessSnapshot, error) {
 	if s == nil || s.clients == nil || s.clients.Clientset == nil || s.clients.Execer == nil {
 		return nil, fmt.Errorf("load sampler kubernetes/exec clients not configured")
 	}
@@ -1445,40 +1456,22 @@ func (s *LoadSampler) TakeHostMemoryAndProcessSnapshot(ctx context.Context, targ
 	if err != nil {
 		return nil, err
 	}
-	if len(targetNodes) > 0 {
-		allowed := make(map[string]struct{}, len(targetNodes))
-		for _, n := range targetNodes {
-			if trimmed := strings.TrimSpace(n); trimmed != "" {
-				allowed[trimmed] = struct{}{}
-			}
-		}
-		if len(allowed) > 0 {
-			filtered := make([]corev1.Pod, 0, len(rtPods))
-			for _, p := range rtPods {
-				n := p.Spec.NodeName
-				if n == "" {
-					n = p.Name
-				}
-				if _, ok := allowed[n]; ok {
-					filtered = append(filtered, p)
-				}
-			}
-			if len(filtered) > 0 {
-				rtPods = filtered
-			}
-		}
-	}
 	if len(rtPods) == 0 {
 		return nil, fmt.Errorf("no running firecracker-runtime pods found")
 	}
+	hasTelemetryTargets := slices.ContainsFunc(rtPods, func(p corev1.Pod) bool {
+		return slices.Contains(targetNodes, cmp.Or(p.Spec.NodeName, p.Name))
+	})
 
-	const script = `
+	const meminfoScript = `echo "===MEMINFO==="
+grep -E '^(MemTotal|MemAvailable|Cached|Buffers|Slab|SReclaimable|SUnreclaim):' /proc/meminfo 2>/dev/null || true
+`
+	const telemetryScript = `
 echo "===STAT==="
 head -n 1 /proc/stat 2>/dev/null || true
 echo "===LOADAVG==="
 cat /proc/loadavg 2>/dev/null || true
-echo "===MEMINFO==="
-grep -E '^(MemTotal|MemAvailable|Cached|Buffers|Slab|SReclaimable|SUnreclaim):' /proc/meminfo 2>/dev/null || true
+` + meminfoScript + `
 echo "===PSI_CPU==="
 cat /proc/pressure/cpu 2>/dev/null || true
 echo "===PSI_MEM==="
@@ -1540,26 +1533,33 @@ echo "proxy_rss_kib=$proxy_rss"
 `
 
 	type nodeRes struct {
-		sample *nodeMemProcSample
-		err    error
+		sample     *nodeMemProcSample
+		err        error
+		memoryOnly bool
 	}
 	results := make([]nodeRes, len(rtPods))
 	sem := make(chan struct{}, maxConcurrentNodeProbes)
 	var wg sync.WaitGroup
 	for i := range rtPods {
+		p := &rtPods[i]
+		nodeName := cmp.Or(p.Spec.NodeName, p.Name)
+		memoryOnly := hasTelemetryTargets && !slices.Contains(targetNodes, nodeName)
+		if memoryOnly && !slices.Contains(memoryNodes, nodeName) {
+			continue
+		}
+		script := telemetryScript
+		if memoryOnly {
+			script = meminfoScript
+		}
 		wg.Add(1)
-		go func(idx int, p *corev1.Pod) {
+		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			nodeName := p.Spec.NodeName
-			if nodeName == "" {
-				nodeName = p.Name
-			}
 			container := pickRuntimeContainer(p, DefaultJanitorContainer, DefaultUblkdContainer, DefaultFirecrackerAgentContainer)
 			stdout, stderr, execErr := execCommand(ctx, s.clients.Execer, p.Namespace, p.Name, container, []string{"/bin/sh", "-c", script}, s.cfg.ExecTimeout)
 			if execErr != nil {
-				results[idx] = nodeRes{err: fmt.Errorf("node %s memory/process snapshot: %w (%s)", nodeName, execErr, strings.TrimSpace(stderr))}
+				results[i] = nodeRes{err: fmt.Errorf("node %s memory/process snapshot: %w (%s)", nodeName, execErr, strings.TrimSpace(stderr)), memoryOnly: memoryOnly}
 				return
 			}
 			parsed := ParseHostMemoryAndProcessOutput(nodeName, stdout)
@@ -1574,8 +1574,8 @@ echo "proxy_rss_kib=$proxy_rss"
 					parsed.CPUUtilPct = tmp.CPUUtilPct
 				}
 			}
-			results[idx] = nodeRes{sample: &parsed}
-		}(i, &rtPods[i])
+			results[i] = nodeRes{sample: &parsed, memoryOnly: memoryOnly}
+		}()
 	}
 	wg.Wait()
 
@@ -1588,7 +1588,7 @@ echo "proxy_rss_kib=$proxy_rss"
 	var firstErr error
 	for _, r := range results {
 		if r.err != nil {
-			if firstErr == nil {
+			if firstErr == nil && !r.memoryOnly {
 				firstErr = r.err
 			}
 			continue
@@ -1597,6 +1597,14 @@ echo "proxy_rss_kib=$proxy_rss"
 			continue
 		}
 		ns := r.sample
+		if ns.NodeName != "" && ns.validMemory {
+			snap.PerNodeMemAvailableMiB[ns.NodeName] = ns.MemAvailableMiB
+			snap.PerNodeSlabMiB[ns.NodeName] = ns.SlabMiB
+			snap.PerNodeSUnreclaimMiB[ns.NodeName] = ns.SUnreclaimMiB
+		}
+		if r.memoryOnly {
+			continue
+		}
 		snap.NodeCount++
 		snap.MemTotalMiB += ns.MemTotalMiB
 		snap.MemAvailableMiB += ns.MemAvailableMiB
@@ -1605,11 +1613,6 @@ echo "proxy_rss_kib=$proxy_rss"
 		snap.SlabMiB += ns.SlabMiB
 		snap.SReclaimableMiB += ns.SReclaimableMiB
 		snap.SUnreclaimMiB += ns.SUnreclaimMiB
-		if ns.NodeName != "" {
-			snap.PerNodeMemAvailableMiB[ns.NodeName] = ns.MemAvailableMiB
-			snap.PerNodeSlabMiB[ns.NodeName] = ns.SlabMiB
-			snap.PerNodeSUnreclaimMiB[ns.NodeName] = ns.SUnreclaimMiB
-		}
 		snap.FCPIDCount += ns.FCPIDCount
 		snap.FCPssTotalMiB += ns.FCPssTotalMiB
 		snap.FCRssTotalMiB += ns.FCRssTotalMiB
@@ -1630,7 +1633,7 @@ echo "proxy_rss_kib=$proxy_rss"
 			snap.MemPressureFullAvg60 = ns.MemoryPSI.FullAvg60
 		}
 	}
-	if snap.NodeCount == 0 {
+	if snap.NodeCount == 0 && len(snap.PerNodeMemAvailableMiB) == 0 {
 		if firstErr != nil {
 			return nil, firstErr
 		}
@@ -1644,7 +1647,7 @@ echo "proxy_rss_kib=$proxy_rss"
 	// Keep per-process /proc VmRSS for fastlet and fastlet-proxy whenever available so
 	// same-pod Prometheus port collisions cannot overwrite them with identical values;
 	// use Prometheus only as fallback when /proc returned 0.
-	if s.scraper != nil {
+	if snap.NodeCount > 0 && s.scraper != nil {
 		if promSnap, _ := s.scraper.Snapshot(ctx); promSnap != nil {
 			var promFastletRSS float64
 			if ms := promSnap.ByComponent[ComponentFSBFastlet]; ms != nil {
@@ -1685,6 +1688,7 @@ type nodeMemProcSample struct {
 	SlabMiB         float64
 	SReclaimableMiB float64
 	SUnreclaimMiB   float64
+	validMemory     bool
 	FCPIDCount      int
 	FCPssTotalMiB   float64
 	FCRssTotalMiB   float64
@@ -1721,6 +1725,7 @@ func ParseHostMemoryAndProcessOutput(nodeName, raw string) nodeMemProcSample {
 	out.SlabMiB = float64(mem.SlabKiB) / 1024.0
 	out.SReclaimableMiB = float64(mem.SReclaimableKiB) / 1024.0
 	out.SUnreclaimMiB = float64(mem.SUnreclaimKiB) / 1024.0
+	out.validMemory = mem.memAvailableValid && mem.slabValid && mem.sUnreclaimValid
 
 	out.CPUPSI = ParseProcPSI(sections["PSI_CPU"])
 	out.MemoryPSI = ParseProcPSI(sections["PSI_MEM"])

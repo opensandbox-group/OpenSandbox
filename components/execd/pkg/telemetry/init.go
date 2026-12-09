@@ -52,11 +52,13 @@ func Init(ctx context.Context) (shutdown func(context.Context) error, err error)
 	return inttelemetry.Init(ctx, inttelemetry.Config{
 		ServiceName:        serviceName + "-" + version.Version,
 		ResourceAttributes: resourceAttrs,
-		RegisterMetrics:    registerExecdMetrics,
+		RegisterMetrics: func() error {
+			return registerExecdMetrics(resources.Latest)
+		},
 	})
 }
 
-func registerExecdMetrics() error {
+func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error {
 	meter := otel.Meter("opensandbox/execd")
 
 	var err error
@@ -79,7 +81,7 @@ func registerExecdMetrics() error {
 		return err
 	}
 
-	if err := registerSystemMetrics(meter); err != nil {
+	if err := registerSystemMetrics(meter, readSnapshot); err != nil {
 		return err
 	}
 
@@ -108,7 +110,7 @@ func registerExecdMetrics() error {
 
 // registerSystemMetrics registers the periodic system-observability gauges
 // and counters: process/CPU/memory/network plus disk usage and IO.
-func registerSystemMetrics(meter metric.Meter) error {
+func registerSystemMetrics(meter metric.Meter, readSnapshot func() (resources.Snapshot, bool)) error {
 	_, err := meter.Int64ObservableGauge(
 		"execd.system.process.count",
 		metric.WithDescription("Current number of processes in the system"),
@@ -126,19 +128,10 @@ func registerSystemMetrics(meter metric.Meter) error {
 		return err
 	}
 
-	_, err = meter.Float64ObservableGauge(
+	cpuUsage, err := meter.Float64ObservableGauge(
 		"execd.system.cpu.usage",
 		metric.WithDescription("Sandbox CPU usage percentage (sandbox cgroup when limited, host fallback)"),
 		metric.WithUnit("%"),
-		metric.WithFloat64Callback(func(ctx context.Context, obs metric.Float64Observer) error {
-			usage, err := systemCPUUsagePercent()
-			if err != nil {
-				log.Warn("telemetry: CPU usage unavailable: %v", err)
-				return nil
-			}
-			obs.Observe(usage, metric.WithAttributes(sharedAttrs()...))
-			return nil
-		}),
 	)
 	if err != nil {
 		return err
@@ -161,16 +154,24 @@ func registerSystemMetrics(meter metric.Meter) error {
 		return err
 	}
 	_, err = meter.RegisterCallback(func(ctx context.Context, obs metric.Observer) error {
-		stats, err := systemMemoryStats()
-		if err != nil {
-			log.Warn("telemetry: memory stats unavailable: %v", err)
+		sample, ok := readSnapshot()
+		if !ok {
 			return nil
 		}
-		attrs := metric.WithAttributes(sharedAttrs()...)
-		obs.ObserveInt64(memoryUsage, stats.UsedBytes, attrs)
-		obs.ObserveInt64(memoryLimit, stats.TotalBytes, attrs)
+		attrs := metric.WithAttributes(sharedAttrsForBinding(sample.Binding)...)
+		if sample.CPUErr == nil {
+			obs.ObserveFloat64(cpuUsage, sample.CPUPercent, attrs)
+		} else {
+			log.Warn("telemetry: CPU usage unavailable: %v", sample.CPUErr)
+		}
+		if sample.MemoryErr == nil {
+			obs.ObserveInt64(memoryUsage, sample.Memory.UsedBytes, attrs)
+			obs.ObserveInt64(memoryLimit, sample.Memory.TotalBytes, attrs)
+		} else {
+			log.Warn("telemetry: memory stats unavailable: %v", sample.MemoryErr)
+		}
 		return nil
-	}, memoryUsage, memoryLimit)
+	}, cpuUsage, memoryUsage, memoryLimit)
 	if err != nil {
 		return err
 	}
@@ -291,8 +292,11 @@ func diskUsageAttrs(base []attribute.KeyValue, usage resources.DiskUsage) []attr
 
 // RuntimeBinding attributes override static environment attributes at record time.
 func sharedAttrs() []attribute.KeyValue {
+	return sharedAttrsForBinding(binding.Current())
+}
+
+func sharedAttrsForBinding(b *binding.RuntimeBinding) []attribute.KeyValue {
 	staticAttrs := execdSharedAttrs()
-	b := binding.Current()
 	if b == nil {
 		return staticAttrs
 	}

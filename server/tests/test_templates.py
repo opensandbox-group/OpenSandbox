@@ -248,6 +248,19 @@ def test_repository_metadata_filter(repo):
     assert dotted.items[0].template_id == "tpl-3"
 
 
+@pytest.mark.parametrize("key", ['a"b', "a\\b", "a[0]", "$"])
+def test_repository_metadata_filter_keys_are_literal(repo, key):
+    # Filter keys come straight from the query string, so characters that
+    # mean something in a JSON path must neither break the query nor nest.
+    repo.create(service_record("tpl-match", "ns-1", metadata={key: "x"}))
+    repo.create(service_record("tpl-other", "ns-1", metadata={"a": "x"}))
+
+    result = repo.list(FastSandboxTemplateListQuery(namespace="ns-1", metadata={key: "x"}))
+
+    assert [item.template_id for item in result.items] == ["tpl-match"]
+    assert result.total_items == 1
+
+
 def service_record(template_id, namespace, metadata=None):
     return FastSandboxTemplateRecord(
         template_id=template_id,
@@ -1198,6 +1211,7 @@ def test_composite_routes_template_id_create_to_fsb(service, crs):
             id="sbx-k8s",
             status=SandboxStatus(state="Pending"),
             created_at=datetime.now(timezone.utc),
+            entrypoint=[],
         )
     )
     composite = CompositeSandboxService(kubernetes, fsb)

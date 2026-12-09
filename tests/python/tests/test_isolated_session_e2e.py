@@ -71,15 +71,24 @@ class TestIsolatedSessionE2E:
 
         caps = await sandbox.isolation.capabilities()
         logger.info(
-            "Isolation capabilities: available=%s isolator=%s version=%s "
-            "commit_supported=%s diff_supported=%s message=%s",
-            caps.available, caps.isolator, caps.version,
-            caps.commit_supported, caps.diff_supported, caps.message,
+            "Isolation capabilities: available=%s isolator=%s version=%s message=%s",
+            caps.available, caps.isolator, caps.version, caps.message,
         )
         if not caps.available:
             pytest.fail(f"Isolation NOT available: {caps.message or 'unknown reason'}")
 
-        cls.overlay_supported = caps.commit_supported or caps.diff_supported
+        try:
+            probe = await sandbox.isolation.create(
+                CreateIsolatedSessionRequest(
+                    workspace=IsolatedWorkspaceSpec(path="/tmp", mode="overlay"),
+                )
+            )
+            try:
+                cls.overlay_supported = True
+            finally:
+                await probe.delete()
+        except Exception:
+            cls.overlay_supported = False
 
         yield
 

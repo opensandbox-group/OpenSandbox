@@ -358,15 +358,15 @@ func TestFastSandboxSubjectMetricsReplaySource(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		var out []source
-		for _, intent := range s.subjectDrain.queue {
+		for _, intent := range s.subjectDrain.queue.contents() {
 			out = append(out, source{subjectTransition(intent), intent.replay})
 		}
 		return out
 	}
 	require.Equal(t, []source{{"replay", true}, {"replay", true}}, queued(), "rebuilt Register and install")
 	s.mu.Lock()
-	require.Nil(t, s.subjectDrain.queue[0].snapshot)
-	require.NotNil(t, s.subjectDrain.queue[1].snapshot)
+	require.Nil(t, s.subjectDrain.queue.contents()[0].snapshot)
+	require.NotNil(t, s.subjectDrain.queue.contents()[1].snapshot)
 	s.mu.Unlock()
 	// A normal committed snapshot replaces the queued replay install in place.
 	s.policyCommitMu.Lock()
@@ -523,7 +523,8 @@ func TestFastSandboxSubjectMetricsLifecycleClassification(t *testing.T) {
 		subj := subject.FromSandboxUID(testUID)
 		stale := fastSandboxSubjectIntent{subj: subj, fence: subject.Fencing{RuntimeInstanceID: "old", AttachmentID: "old"}, target: lifecycleTarget(t, testUID, "old", "old")}
 		unload := fastSandboxSubjectIntent{subj: subj, fence: subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}, target: lifecycleTarget(t, testUID, testFenceR, testFenceA), unload: true}
-		s.subjectDrain.queue = append(s.subjectDrain.queue, stale, unload)
+		s.subjectDrain.queue.push(stale)
+		s.subjectDrain.queue.push(unload)
 		s.subjectDrain.signal()
 		s.mu.Unlock()
 		waitLifecycleIdle(t, s, h, 1)

@@ -182,14 +182,18 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 	}
 	stop := func() {}
 	stopped := false
+	samplingReady := false
 	if cfg.Mode == Sample {
 		closeNF, err := bind(ctx, cfg, func(p Packet) {
 			r.mu.Lock()
-			if !stopped && r.config.Mode == Sample && ctx.Err() == nil {
+			active := samplingReady && !stopped && r.config.Mode == Sample && ctx.Err() == nil
+			if active {
 				telemetry.SetDropSampler(true, "")
 			}
 			r.mu.Unlock()
-			onPacket(p)
+			if active {
+				onPacket(p)
+			}
 		}, func(err error) {
 			telemetry.SetDropSampler(false, "receive")
 			log.Warnf("drop telemetry receiver: %v", err)
@@ -212,6 +216,9 @@ func (r *Runtime) Start(ctx context.Context, run Runner, bind Binder, onPacket f
 			telemetry.SetDropSampler(false, cause)
 			log.Warnf("drop telemetry: sampling disabled (cause=%s): %v", cause, err)
 		} else {
+			r.mu.Lock()
+			samplingReady = true
+			r.mu.Unlock()
 			stop = closeNF
 			telemetry.SetDropSampler(true, "")
 		}

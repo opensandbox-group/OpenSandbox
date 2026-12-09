@@ -221,6 +221,7 @@ test("Sandbox.create uses the default timeout when timeoutSeconds is undefined",
 
   assert.equal(recordedRequests.length, 1);
   assert.equal(recordedRequests[0].timeout, DEFAULT_TIMEOUT_SECONDS);
+  assert.deepEqual(recordedRequests[0].entrypoint, ["tail", "-f", "/dev/null"]);
 });
 
 test("Sandbox.create rejects non-finite timeoutSeconds", async () => {
@@ -239,61 +240,199 @@ test("Sandbox.create rejects non-finite timeoutSeconds", async () => {
   }
 });
 
-test("Sandbox.create restores from snapshot without entrypoint", async () => {
-  const { adapterFactory, recordedRequests } = createAdapterFactory();
-
-  await Sandbox.create({
-    adapterFactory,
-    connectionConfig: { domain: "http://127.0.0.1:8080" },
-    snapshotId: "snap-123",
-    skipHealthCheck: true,
+for (const [name, options] of [
+  ["omitted", {}],
+  ["empty", { entrypoint: [] }],
+  ["custom", { entrypoint: ["python", "app.py"] }],
+]) {
+  test(`Sandbox.create sends snapshot restore with ${name} entrypoint`, async (t) => {
+    const config = new ConnectionConfig({
+      domain: "http://127.0.0.1:8080",
+      disableMetrics: true,
+    }).withTransportIfMissing();
+    t.after(() => config.closeTransport());
+    let body;
+    Object.defineProperty(config, "fetch", {
+      value: async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (request.method === "POST" && path === "/v1/sandboxes") {
+          body = await request.json();
+          return Response.json({ id: "sbx", status: { state: "Running" },
+            createdAt: "2026-01-01T00:00:00Z", entrypoint: [] }, { status: 201 });
+        }
+        assert.match(path, /^\/v1\/sandboxes\/sbx\/endpoints\/\d+$/);
+        return Response.json({ endpoint: "127.0.0.1:44772" }, {
+          headers: { "OPEN-SANDBOX-ORIGIN": "template" },
+        });
+      },
+    });
+    const sandbox = await Sandbox.create({
+      ...options,
+      snapshotId: "snap-123",
+      connectionConfig: config,
+      skipHealthCheck: true,
+    });
+    t.after(() => sandbox.close());
+    assert.equal(body.snapshotId, "snap-123");
+    assert.equal(Object.hasOwn(body, "image"), false);
+    assert.equal(Object.hasOwn(body, "entrypoint"), Object.hasOwn(options, "entrypoint"));
+    assert.deepEqual(body.entrypoint, options.entrypoint);
   });
-
-  assert.equal(recordedRequests.length, 1);
-  assert.equal(recordedRequests[0].snapshotId, "snap-123");
-  assert.equal(recordedRequests[0].image, undefined);
-  assert.deepEqual(recordedRequests[0].entrypoint, ["tail", "-f", "/dev/null"]);
-});
-
-test("Sandbox.create restores from snapshot with explicit entrypoint", async () => {
-  const { adapterFactory, recordedRequests } = createAdapterFactory();
-
-  await Sandbox.create({
-    adapterFactory,
-    connectionConfig: { domain: "http://127.0.0.1:8080" },
-    snapshotId: "snap-123",
-    entrypoint: ["python", "app.py"],
-    skipHealthCheck: true,
-  });
-
-  assert.equal(recordedRequests.length, 1);
-  assert.equal(recordedRequests[0].snapshotId, "snap-123");
-  assert.deepEqual(recordedRequests[0].entrypoint, ["python", "app.py"]);
-});
+}
 
 test("Sandbox.create requires exactly one startup source", async () => {
   const { adapterFactory } = createAdapterFactory();
 
-  await assert.rejects(
-    Sandbox.create({
-      adapterFactory,
-      connectionConfig: { domain: "http://127.0.0.1:8080" },
-      skipHealthCheck: true,
-    }),
-    /Exactly one of image or snapshotId must be provided/
-  );
-
-  await assert.rejects(
-    Sandbox.create({
-      adapterFactory,
-      connectionConfig: { domain: "http://127.0.0.1:8080" },
-      image: "python:3.12",
-      snapshotId: "snap-123",
-      skipHealthCheck: true,
-    }),
-    /Exactly one of image or snapshotId must be provided/
-  );
+  for (const invalidOpts of [
+    {},
+    { extensions: { poolRef: " " } },
+    { snapshotId: "snap-123", extensions: { poolRef: "python-pool" } },
+    { image: "python:3.12", snapshotId: "snap-123" },
+    { inheritSnapshotResources: true, extensions: { poolRef: "python-pool" } },
+  ]) {
+    await assert.rejects(
+      Sandbox.create({
+        adapterFactory,
+        connectionConfig: { domain: "http://127.0.0.1:8080" },
+        skipHealthCheck: true,
+        ...invalidOpts,
+      }),
+      /Specify exactly one of image or snapshotId|snapshotId cannot be used together with extensions\.poolRef|inheritSnapshotResources requires a snapshot ID/
+    );
+  }
 });
+
+for (const [name, poolRef, extraOptions, expectedFields] of [
+  ["pool-only", "python-pool", {}, {}],
+  ["blank-snapshot", "python-pool", { snapshotId: " " }, {}],
+  [
+    "explicit-fields",
+    "*",
+    { entrypoint: ["sleep", "30"], resource: { cpu: "2" } },
+    { entrypoint: ["sleep", "30"], resourceLimits: { cpu: "2" } },
+  ],
+  [
+    "image-with-pool",
+    "python-pool",
+    { image: "python:3.11" },
+    {
+      image: { uri: "python:3.11" },
+      entrypoint: ["tail", "-f", "/dev/null"],
+      resourceLimits: { cpu: "1", memory: "2Gi" },
+    },
+  ],
+]) {
+  test(`Sandbox.create supports poolRef (${name}) and kill`, async (t) => {
+    const config = new ConnectionConfig({
+      domain: "http://127.0.0.1:8080",
+      disableMetrics: true,
+    }).withTransportIfMissing();
+    t.after(() => config.closeTransport());
+    const requests = [];
+    Object.defineProperty(config, "fetch", {
+      value: async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (request.method === "POST" && path === "/v1/sandboxes") {
+          const body = await request.json();
+          requests.push({ method: request.method, path, body });
+          const responsePayload = {
+            id: "allocated-id",
+            status: { state: "Running" },
+            createdAt: "2026-01-01T00:00:00Z",
+            ...(Object.hasOwn(expectedFields, "entrypoint")
+              ? { entrypoint: expectedFields.entrypoint }
+              : {}),
+          };
+          return Response.json(responsePayload, { status: 202 });
+        }
+        if (request.method === "DELETE") {
+          requests.push({ method: request.method, path });
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ endpoint: "127.0.0.1:44772" });
+      },
+    });
+
+    const sandbox = await Sandbox.create({
+      extensions: { poolRef },
+      skipHealthCheck: true,
+      connectionConfig: config,
+      ...extraOptions,
+    });
+    t.after(() => sandbox.close());
+    await sandbox.kill();
+
+    assert.equal(sandbox.id, "allocated-id");
+    assert.deepEqual(
+      requests.map((r) => [r.method, r.path]),
+      [
+        ["POST", "/v1/sandboxes"],
+        ["DELETE", "/v1/sandboxes/allocated-id"],
+      ]
+    );
+    assert.deepEqual(requests[0].body, {
+      extensions: { poolRef },
+      timeout: DEFAULT_TIMEOUT_SECONDS,
+      secureAccess: false,
+      env: {},
+      metadata: {},
+      ...expectedFields,
+    });
+  });
+}
+
+for (const [name, createCall, missingField] of [
+  [
+    "image missing entrypoint",
+    (config) => Sandbox.create({ image: "python:3.11", connectionConfig: config, skipHealthCheck: true }),
+    "entrypoint",
+  ],
+  [
+    "template with pool missing entrypoint",
+    (config) =>
+      Sandbox.createFromTemplate({
+        templateId: "tpl",
+        timeoutSeconds: 60,
+        extensions: { poolRef: "pool" },
+        connectionConfig: config,
+        skipHealthCheck: true,
+      }),
+    "entrypoint",
+  ],
+  [
+    "pool missing id",
+    (config) => Sandbox.create({ extensions: { poolRef: "pool" }, connectionConfig: config, skipHealthCheck: true }),
+    "id",
+  ],
+]) {
+  test(`Sandbox.create rejects malformed 202 response (${name})`, async (t) => {
+    const config = new ConnectionConfig({
+      domain: "http://127.0.0.1:8080",
+      disableMetrics: true,
+    }).withTransportIfMissing();
+    t.after(() => config.closeTransport());
+    Object.defineProperty(config, "fetch", {
+      value: async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        assert.equal(request.method, "POST");
+        assert.equal(path, "/v1/sandboxes");
+        const payload = {
+          id: "allocated-id",
+          status: { state: "Running" },
+          createdAt: "2026-01-01T00:00:00Z",
+          entrypoint: [],
+        };
+        delete payload[missingField];
+        return Response.json(payload, { status: 202 });
+      },
+    });
+
+    await assert.rejects(createCall(config), new RegExp(`missing ${missingField}`));
+  });
+}
 
 test("Sandbox creates and reuses egress service during sandbox lifecycle", async () => {
   const { adapterFactory, endpointCalls, egressStackCalls } = createAdapterFactory();

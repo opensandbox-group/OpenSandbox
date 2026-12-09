@@ -182,6 +182,8 @@ jobs:
         working-directory: components/execd
         run: |
           bash tests/runtime_init.sh
+          go test -c -o "${RUNNER_TEMP}/execd-init.test" .
+          sudo "${RUNNER_TEMP}/execd-init.test" -test.run '^TestInitModeExitsWithStalledSampler$' -test.v -test.timeout=45s
       - name: SIGTERM forward test
         if: matrix.os == 'ubuntu-latest'
         working-directory: components/execd

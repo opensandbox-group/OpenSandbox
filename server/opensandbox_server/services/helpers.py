@@ -26,7 +26,7 @@ import math
 import re
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal, localcontext
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from opensandbox_server.api.schema import (
     Endpoint,
@@ -476,3 +476,37 @@ __all__ = [
     "validate_forward_identity_value",
     "validate_upstream_proxy_request",
 ]
+
+
+def scan_detection_egress_env(egress_config: Optional[EgressConfig]) -> Dict[str, str]:
+    """Trusted settings appended after request env; never extend its allowlist."""
+    if egress_config is None or egress_config.scan_detection.mode == "off":
+        return {}
+    scan = egress_config.scan_detection
+    prefix = "OPENSANDBOX_EGRESS_"
+    env = {
+        prefix + "SCAN_DETECTION": scan.mode,
+        prefix + "DROP_TELEMETRY": "sample",
+        prefix + "DROP_LOG_RATE": f"{scan.sample_rate}/second",
+        prefix + "DROP_COUNTER_POLL": "15s",
+        prefix + "SCAN_CANARY_CIDRS": ",".join(scan.canary_cidrs),
+        prefix + "SCAN_CANARY_PORTS": ",".join(map(str, scan.canary_ports)),
+        prefix + "QUARANTINE_ALLOW_INGRESS_PORTS": ",".join(map(str, scan.allow_ingress_ports)),
+        prefix + "QUARANTINE_WEBHOOK": scan.webhook or "",
+    }
+    for field in ("canary_cidr_hits", "canary_port_hosts", "port_fanout", "ip_fanout"):
+        env[prefix + "SCAN_" + field.upper()] = str(getattr(scan, field))
+    return env
+
+
+def validate_scan_docker_host_config(config: Dict[str, Any]) -> None:
+    """Check the final workload HostConfig before container creation."""
+    if not str(config.get("network_mode", "")).startswith("container:"):
+        raise ValueError("quarantine requires the egress sidecar network namespace")
+    forbidden = {"NET_ADMIN", "NET_RAW", "ALL", "SYS_ADMIN"}
+    added = {cap.upper().removeprefix("CAP_") for cap in config.get("cap_add") or []}
+    dropped = {cap.upper().removeprefix("CAP_") for cap in config.get("cap_drop") or []}
+    if config.get("privileged") or added & forbidden or not ({"NET_ADMIN", "NET_RAW"} <= dropped or "ALL" in dropped):
+        raise ValueError("quarantine requires non-privileged workloads without NET_ADMIN, NET_RAW or SYS_ADMIN")
+    if config.get("pid_mode") in ("host",) or str(config.get("pid_mode", "")).startswith("container:"):
+        raise ValueError("quarantine requires an isolated workload PID namespace")

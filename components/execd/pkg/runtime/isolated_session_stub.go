@@ -18,7 +18,6 @@ package runtime
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
@@ -126,16 +125,6 @@ func (r *IsolatedRunner) removeSessionBackgroundRuns(_ string) {}
 // DeleteIsolatedSession returns an error on Windows.
 func (r *IsolatedRunner) DeleteIsolatedSession(_ string) error {
 	return ErrContextNotFound
-}
-
-// DiffUpper returns an error on Windows.
-func (r *IsolatedRunner) DiffUpper(_ string, _ io.Writer) error {
-	return nil
-}
-
-// CommitUpper returns an error on Windows.
-func (r *IsolatedRunner) CommitUpper(_ string) error {
-	return nil
 }
 
 // GetMergedView returns an error on Windows.

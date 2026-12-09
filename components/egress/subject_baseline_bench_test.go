@@ -105,7 +105,7 @@ func BenchmarkSubjectRecordSnapshot(b *testing.B) {
 				d := s.subjectDrain
 				snap := subjectBenchSnapshot(b, bindings, 1)
 				for i := 0; i < n; i++ {
-					d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+					d.queue.push(subjectBenchIntent(d, i, snap))
 				}
 				subj := subject.Subject(subjectBenchTarget(n - 1).SubjectKey)
 				store := credentialvault.NewSubjectStore()
@@ -132,7 +132,7 @@ func BenchmarkSubjectRecordSnapshot(b *testing.B) {
 					s.mu.Unlock()
 				}
 				b.StopTimer()
-				if len(d.queue) != n || d.snapshots[subj] == nil {
+				if d.queue.fifo.Len() != n || d.snapshots[subj] == nil {
 					b.Fatal("snapshot was not enqueued/coalesced")
 				}
 				b.ReportMetric(float64(hold.Nanoseconds())/float64(b.N), "lock-ns/op")
@@ -149,23 +149,22 @@ func BenchmarkSubjectEnqueue(b *testing.B) {
 				d := subjectBenchDrain()
 				snap := subjectBenchSnapshot(b, 1, 1)
 				for i := 0; i < n; i++ {
-					d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+					d.queue.push(subjectBenchIntent(d, i, snap))
 				}
 				next := subjectBenchIntent(d, n, snap)
 				if mode == "coalesce-tail" {
-					next = d.queue[n-1]
+					next = *d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent)
 				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					d.enqueueInstallLocked(next)
 					if mode == "append" {
-						d.queue[n] = fastSandboxSubjectIntent{}
-						d.queue = d.queue[:n]
+						d.queue.remove(d.queue.fifo.Back())
 					}
 				}
 				b.StopTimer()
-				if len(d.queue) != n {
+				if d.queue.fifo.Len() != n {
 					b.Fatal("queue shape changed")
 				}
 			})
@@ -272,12 +271,12 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 	for i := 0; i < n; i++ {
 		intent := subjectBenchIntent(d, i, nil)
 		intent.sourceAddresses = []netip.Addr{netip.MustParseAddr(fmt.Sprintf("10.20.%d.%d", i/256, i%256))}
-		d.queue = append(d.queue, intent)
+		d.queue.push(intent)
 	}
 	// Last registration and installation ACK form a setup barrier for the
 	// real drain's private installer map. No test-only ACK is fabricated.
 	snap := subjectBenchSnapshot(tb, bindings, 1)
-	d.queue = append(d.queue, subjectBenchIntent(d, n-1, snap))
+	d.queue.push(subjectBenchIntent(d, n-1, snap))
 	ch := subjectBenchWatcher(s, n-1)
 	go d.run(ctx, s)
 	subjectBenchWait(tb, ch)
@@ -388,15 +387,15 @@ func TestSubjectBaselineQueueShape(t *testing.T) {
 		d := subjectBenchDrain()
 		snap := subjectBenchSnapshot(t, 1, 1)
 		for i := 0; i < n; i++ {
-			d.queue = append(d.queue, subjectBenchIntent(d, i, snap))
+			d.queue.push(subjectBenchIntent(d, i, snap))
 		}
-		next := d.queue[n-1]
+		next := *d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent)
 		next.snapshot = subjectBenchSnapshot(t, 16, 2)
 		d.enqueueInstallLocked(next)
-		if len(d.queue) != n || d.queue[n-1].snapshot != next.snapshot {
+		if d.queue.fifo.Len() != n || d.queue.fifo.Back().Value.(*fastSandboxSubjectIntent).snapshot != next.snapshot {
 			t.Fatal("coalescing lost FIFO position or snapshot")
 		}
-		for i, intent := range d.queue {
+		for i, intent := range d.queue.contents() {
 			if intent.target != subjectBenchTarget(i) {
 				t.Fatal("coalescing changed another subject")
 			}

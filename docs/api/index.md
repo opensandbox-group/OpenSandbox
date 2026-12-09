@@ -51,13 +51,21 @@ Defines the complete lifecycle interfaces for creating, managing, and destroying
 - `GET /templates/{templateId}` - Get template status and artifact references
 - `DELETE /templates/{templateId}` - Delete a template
 
+On server startup, the Docker runtime checks the image for each snapshot still in `Creating`. If Docker confirms the image exists, the snapshot becomes `Ready`. If Docker confirms the image is missing, it becomes `Failed`. If the image lookup is unavailable, the snapshot stays in `Creating` and the server checks it again on the next startup.
+
 **Expiration updates:** `renew-expiration` sets `expiresAt` to the supplied future timestamp, which may be earlier than, equal to, or later than the current expiration. The configured `server.max_sandbox_timeout_seconds` applies only to `timeout` on creation; it does not cap expiration updates. See [Sandbox expiration](/getting-started/configuration#sandbox-expiration).
 
-**Unknown fields:** In sandbox creation requests, `image`, `image.auth`, `platform`, each `volumes[]` object and its `host`, `pvc` or `ossfs` backend, and `credentialProxy` reject unrecognized fields with HTTP 422 (`extra_forbidden`), matching their `additionalProperties: false` schemas. The `renew-expiration` and snapshot-creation bodies do the same. Correct misspellings such as `readonly` to `readOnly`.
+**Validation errors:** A request that fails schema validation (a missing or out-of-range field, a malformed query or path parameter, or a body that is not valid JSON) returns `400` with the standard error body. `code` is `SANDBOX::INVALID_PARAMETER`, and `message` lists each failure as `<location>: <reason>`, joined by `; ` (for example `body.timeout: Input should be greater than or equal to 60`). Only the location and message of each failure are returned, not the submitted body. Earlier server releases returned `422` with a FastAPI `{"detail": [...]}` body instead.
 
-Supported aliases and snake_case field names remain accepted individually; sending both for one field in these objects now returns 422. Unknown top-level fields in `CreateSandboxRequest` are still ignored. The `metadata`, `env`, `extensions` and `resourceLimits` maps remain open, subject to existing key/value validation.
+**Unknown fields:** In sandbox creation requests, `image`, `image.auth`, `platform`, each `volumes[]` object and its `host`, `pvc` or `ossfs` backend, and `credentialProxy` reject unrecognized fields with HTTP 400 (`Extra inputs are not permitted`), matching their `additionalProperties: false` schemas. The `renew-expiration` and snapshot-creation bodies do the same. Correct misspellings such as `readonly` to `readOnly`.
 
-For `image.auth`, send only `username` and `password`; `password` may contain a registry authentication token. Remove extra fields such as `token` or Docker-config metadata. The JavaScript/TypeScript SDK forwards this object as supplied, so its legacy `token` property also causes 422.
+Supported aliases and snake_case field names remain accepted individually; sending both for one field in these objects now returns 400. Unknown top-level fields in `CreateSandboxRequest` are still ignored. The `metadata`, `env`, `extensions` and `resourceLimits` maps remain open, subject to existing key/value validation.
+
+For `image.auth`, send only `username` and `password`; `password` may contain a registry authentication token. Remove extra fields such as `token` or Docker-config metadata. The JavaScript/TypeScript SDK forwards this object as supplied, so its legacy `token` property also causes 400.
+
+**Kubernetes Pod names.** To identify an image revision in `kubectl get pods`, include `"extensions": {"kubernetes.podNamePrefix": "worker-v2.1"}` in `POST /v1/sandboxes`. A dedicated BatchSandbox then creates Pods named `<prefix>-<stable suffix>-<replica index>`. Use a lowercase Kubernetes DNS subdomain of up to 126 characters. Omitting the key gives the usual `<sandbox ID>-<replica index>` name. Continue using the returned sandbox ID for API calls. Pool Pods are already named when allocated, so combining the prefix with `extensions.poolRef` returns HTTP 400.
+
+On an existing installation, update the BatchSandbox CRD, controller, and lifecycle server before using the prefix. To look up the actual Pods for a sandbox, run `kubectl get pods -n <namespace> -l batch-sandbox.sandbox.opensandbox.io/name=<sandbox-id>`.
 
 **Concurrent Docker lifecycle requests:** Recognized conflicts on the main container return `409 Conflict` when removal is already in progress or the container is no longer in the state required by pause or resume. A missing main container returns `404 Not Found` when reported by the operation or confirmed by the follow-up lookup. For resume, these mappings apply only after any required sidecar rollback succeeds. Pause/resume sidecar failures, failed rollbacks, and unrelated main-container or lookup failures retain their existing `500` responses.
 
@@ -160,7 +168,9 @@ On Linux, `GET /files/info`, `GET /files/search`, and `GET /directories/list` us
 
 The download routes serve a single satisfiable byte range as `206 Partial Content`. If a `Range` header contains multiple satisfiable byte ranges, the handler ignores the header and uses the whole-file response (`200 OK` for an unconditional request).
 
-A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range starting past the end of a file retains the existing plain-text `416` response.
+A `Range` header rejected by the download handler returns `416` with JSON code `UNKNOWN` and message `invalid Range header: <header>`. A well-formed range selecting no bytes returns JSON `416` with code `UNKNOWN`, message `requested range not satisfiable: <header>`, and `Content-Range: bytes */<size>`.
+
+Conditional requests are honoured before the JSON `416`: a matching `If-Modified-Since` still returns `304 Not Modified`, while a stale or invalid `If-Range` makes the server ignore the `Range` header and return the full `200 OK` response. `If-None-Match: *` also returns `304 Not Modified`, and a failed `If-Unmodified-Since` or an unmatched `If-Match` returns `412 Precondition Failed`. A `Range` header with more than 200 specs is ignored and the server returns the full `200 OK` response. On an empty file, any otherwise valid `Range` header is ignored and the server returns `200 OK` with an empty body, except `bytes=-0`, which still returns `416`.
 
 **Directory Operations:**
 - `GET /directories/list` - List directory contents with optional depth control
@@ -178,7 +188,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `GET /session/{sessionId}` - Get isolated session state
 - `DELETE /session/{sessionId}` - Delete an isolated session
 - `POST /session/{sessionId}/run` - Run a command in an isolated session (foreground SSE or background execution)
-- `GET/DELETE /session/{sessionId}/runs/{runId}` - Get status or interrupt an isolated run
+- `GET /session/{sessionId}/runs/{runId}` - Get the status of a background isolated run
 - `GET /session/{sessionId}/runs/{runId}/logs` - Retrieve isolated run logs
 - `GET /session/{sessionId}/files/info` - Get file information
 - `GET /session/{sessionId}/files/download` - Download a file
@@ -192,7 +202,7 @@ A `Range` header rejected by the download handler returns `416` with JSON code `
 - `POST /session/{sessionId}/directories` - Create directories
 - `DELETE /session/{sessionId}/directories` - Delete directories
 
-`GET /session/{sessionId}/diff` and `POST /session/{sessionId}/commit` appear in the contract but are not implemented in the current execd: both return `503` with a not-supported error, and capabilities report `diff_supported: false` and `commit_supported: false`. Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
+Check `/v1/isolated/capabilities` before using runtime-dependent isolation features.
 
 ### 4. egress-api.yaml
 

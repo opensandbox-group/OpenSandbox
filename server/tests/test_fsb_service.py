@@ -110,8 +110,10 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.abort_update_with: grpc.StatusCode | None = None
         self.abort_create_with: grpc.StatusCode | None = None
         self.reject_create_with: grpc.StatusCode | None = None
+        self.reject_create_message: str = "scripted rejection before persistence"
         self.abort_pause_with: grpc.StatusCode | None = None
         self.abort_resume_with: grpc.StatusCode | None = None
+        self.abort_resume_message: str = "scripted resume failure"
         self.pause_requests: list[pb2.PauseSandboxRequest] = []
         self.resume_requests: list[pb2.ResumeSandboxRequest] = []
         self.create_pending = False
@@ -167,7 +169,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
     def CreateSandbox(self, request, context):
         self.last_create = request
         if self.reject_create_with is not None:
-            context.abort(self.reject_create_with, "scripted rejection before persistence")
+            context.abort(self.reject_create_with, self.reject_create_message)
         self.create_time_remaining = context.time_remaining()
         uid = f"uid-{request.request_id}"
         self.sandboxes[(request.namespace, request.request_id)] = (uid, 1)
@@ -387,7 +389,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                 "no recorded checkpoint; resume is impossible",
             )
         if self.abort_resume_with is not None:
-            context.abort(self.abort_resume_with, "scripted resume failure")
+            context.abort(self.abort_resume_with, self.abort_resume_message)
         if (namespace, name) in self.crs:
             self.crs[(namespace, name)]["status"]["runtime"]["state"] = "Resuming"
         return pb2.ResumeSandboxResponse(
@@ -1599,6 +1601,24 @@ def test_http_renew_sets_future_timestamp_without_create_limit(http_fsb, delta_s
     assert datetime.fromisoformat(cr["spec"]["expireTime"]) == new_expiration
 
 
+def test_http_renew_reports_the_saved_whole_second_expiry(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    requested = datetime.now(timezone.utc).replace(microsecond=900_000) + timedelta(hours=2)
+
+    renewed = client.post(
+        f"/v1/sandboxes/{sandbox_id}/renew-expiration",
+        json={"expiresAt": requested.isoformat()},
+    )
+    fetched = client.get(f"/v1/sandboxes/{sandbox_id}")
+
+    assert renewed.status_code == 200
+    saved = datetime.fromtimestamp(fake.last_update.expires_at_unix_seconds, tz=timezone.utc)
+    assert saved == requested.replace(microsecond=0)
+    for body in (renewed.json(), fetched.json()):
+        assert datetime.fromisoformat(body["expiresAt"].replace("Z", "+00:00")) == saved
+
+
 def test_http_renew_and_delete_use_uid_fences(http_fsb):
     client, fake, _ = http_fsb
     created = client.post(
@@ -1739,6 +1759,7 @@ def test_get_reports_pause_lifecycle_states(http_fsb):
 
     for cr_state, expected in (
         ("Pausing", "Pausing"),
+        ("Publishing", "Paused"),
         ("Paused", "Paused"),
         ("Resuming", "Resuming"),
         ("Ready", "Running"),
@@ -1898,6 +1919,40 @@ def test_capacity_mapping_propagates_and_logs_underlying_fastpath_error(http_fsb
     assert "Error creating KVM object: No such device" in messages[0]
 
 
+_HARD_AFFINITY_REJECTIONS = (
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, "required Fastlet fastlet-a has insufficient capacity", 429, "required Fastlet fastlet-a has insufficient capacity"),
+    (grpc.StatusCode.UNAVAILABLE, "required Fastlet fastlet-a is not ready or is draining", 503, "required Fastlet fastlet-a is not ready or is draining"),
+    (grpc.StatusCode.FAILED_PRECONDITION, "required Fastlet fastlet-a is no longer registered", 409, "required Fastlet fastlet-a is no longer registered"),
+    (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses; last error: UNKNOWN: ipv4:10.0.0.5:9090: Tls handshake failed", 503, "FastPath backend unavailable."),
+)
+
+
+def test_http_publishing_resume_and_create_hard_affinity_errors(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+    cr_status = fake.crs[("ns-1", sandbox_id)]["status"]
+    cr_status["runtime"] = {"state": "Publishing"}
+    cr_status["dataPlane"]["state"] = "Unavailable"
+
+    assert client.get(f"/v1/sandboxes/{sandbox_id}").json()["status"]["state"] == "Paused"
+    assert client.post(f"/v1/sandboxes/{sandbox_id}/resume").status_code == 202
+
+    create_payload = {
+        "image": {"uri": "oci://registry.example.com/snap@sha256:" + "a" * 64},
+        "entrypoint": ["python"],
+        "timeout": 60,
+        "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+    }
+    for grpc_code, message, expected_http, expected_msg in _HARD_AFFINITY_REJECTIONS:
+        fake.abort_resume_with, fake.abort_resume_message = grpc_code, message
+        resp = client.post(f"/v1/sandboxes/{sandbox_id}/resume")
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
+
+        fake.reject_create_with, fake.reject_create_message = grpc_code, message
+        resp = client.post("/v1/sandboxes", json=create_payload)
+        assert resp.status_code == expected_http and resp.json()["detail"]["message"] == expected_msg
+
+
 def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
     _, _, service = http_fsb
     exc = FastPathUnavailable("UNAVAILABLE", "gRPC deadline exceeded after 30s")
@@ -1912,9 +1967,15 @@ def test_unavailable_mapping_logs_underlying_fastpath_error(http_fsb):
 
     assert error.status_code == 503
     assert error.detail["message"] == "FastPath backend unavailable."
-    messages = [record.getMessage() for record in handler.records]
-    assert messages, "expected a WARNING carrying the underlying FastPath message"
-    assert "gRPC deadline exceeded after 30s" in messages[0]
+    assert "cause" not in error.detail
+    assert handler.records and "gRPC deadline exceeded after 30s" in handler.records[0].getMessage()
+
+    affinity = service._fastpath_http_error(
+        FastPathUnavailable("UNAVAILABLE", "required Fastlet fastlet-a is not ready or is draining", expose_message=True)
+    )
+    assert affinity.status_code == 503
+    assert affinity.detail["message"] == "required Fastlet fastlet-a is not ready or is draining"
+    assert affinity.detail["cause"] == "FastPath backend unavailable."
 
 
 def _gateway_config(mode="header"):
@@ -2234,7 +2295,8 @@ def test_rootfs_http_forwards_partial_limits_to_distinct_rpc(http_fsb, monkeypat
 
     record.mode = "full"
     response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
-    assert response.status_code == 422
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "SANDBOX::INVALID_PARAMETER"
 
 
 def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overrides(

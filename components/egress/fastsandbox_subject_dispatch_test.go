@@ -32,7 +32,7 @@ func dispatchSuspendCount(s *fastSandboxPolicyServer) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
-	for _, intent := range s.subjectDrain.queue {
+	for _, intent := range s.subjectDrain.queue.contents() {
 		field := reflect.ValueOf(intent).FieldByName("suspend")
 		if field.IsValid() && field.Bool() {
 			n++
@@ -220,7 +220,7 @@ func TestFastSandboxSubjectDispatchWriterMatrix(t *testing.T) {
 				if cell == "rollback-restored-entry" || cell == "rollback-restored-absence" {
 					s.mu.Lock()
 					authoritative := s.subjectVaultAuthoritativeLocked(subj)
-					q := append([]fastSandboxSubjectIntent(nil), s.subjectDrain.queue...)
+					q := s.subjectDrain.queue.contents()
 					s.mu.Unlock()
 					require.True(t, authoritative)
 					require.GreaterOrEqual(t, len(q), 2)
@@ -290,7 +290,7 @@ func TestFastSandboxSubjectDispatchRegisterSource(t *testing.T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var address reflect.Value
-	for _, intent := range s.subjectDrain.queue {
+	for _, intent := range s.subjectDrain.queue.contents() {
 		if intent.snapshot == nil && !intent.unload {
 			field := reflect.ValueOf(intent).FieldByName("sourceAddresses")
 			if field.IsValid() {

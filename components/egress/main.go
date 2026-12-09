@@ -33,6 +33,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/forwarder"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
@@ -65,12 +66,24 @@ func main() {
 	// Forward mode (OSEP-0030) is parsed strictly and dispatched before the
 	// legacy mode parsing below, which would fall back to dns-only.
 	rawMode := os.Getenv(constants.EnvEgressMode)
+	scanCfg, scanErr := scanConfigForStartup(profile, rawMode, os.LookupEnv)
+	if scanErr != nil {
+		log.Fatalf("scan configuration: %v", scanErr)
+	}
+	scan, scanErr := newScanRuntime(ctx, scanCfg, nil)
+	if scanErr != nil {
+		log.Fatalf("scan recovery: %v", scanErr)
+	}
+	defer scan.close()
+	if err := scan.configureDNS(); err != nil {
+		log.Fatalf("scan control DNS: %v", err)
+	}
 	if constants.IsForwardMode(rawMode) {
 		fm, err := forwardModeFromEnv(profile)
 		if err != nil {
 			log.Fatalf("invalid forward mode configuration: %v", err)
 		}
-		runForwardSidecar(ctx, fm)
+		runForwardSidecar(ctx, fm, scan)
 		return
 	}
 	if constants.ContainsForwardToken(rawMode) {
@@ -125,7 +138,11 @@ func main() {
 	// generation's export. See PurgeStaleExportedCA / upstream issue #1370.
 	mitmproxy.PurgeStaleExportedCA()
 
-	otelShutdown, err := telemetry.Init(ctx)
+	var dialControl func(string, string, syscall.RawConn) error
+	if len(constants.ScanControlMarks()) > 0 {
+		dialControl = forwarder.MarkControl(constants.TelemetryMarkValue)
+	}
+	otelShutdown, err := telemetry.InitWithDialControl(ctx, dialControl, scan.telemetryDialer())
 	if err != nil {
 		log.Warnf("OpenTelemetry metrics disabled (continuing without OTLP): %v", err)
 		otelShutdown = nil
@@ -160,13 +177,13 @@ func main() {
 	var dropRuntime *droptelemetry.Runtime
 	if constants.ModeUsesNft(mode) {
 		var closeDrop func()
-		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil)
+		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil, scan.observe)
 		if err != nil {
 			log.Fatalf("drop telemetry configuration: %v", err)
 		}
 		defer closeDrop()
 	}
-	nftMgr, err := createNftManager(mode, upstreamSpec, dropRuntime)
+	nftMgr, err := createNftManager(mode, upstreamSpec, dropRuntime, scan.controlReplyPorts())
 	if err != nil {
 		log.Fatalf("nftables options: %v", err)
 	}
@@ -193,6 +210,7 @@ func main() {
 			log.Infof("upstream proxy: registered infra DNS domain %q (uid-scoped nft only)", host)
 		}
 	}
+	scan.start(ctx, proxy)
 	if err := proxy.Start(ctx); err != nil {
 		log.Fatalf("failed to start dns proxy: %v", err)
 	}
@@ -237,6 +255,10 @@ func main() {
 
 	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+			return
+		}
 		log.Fatalf("mitmproxy transparent: %v", err)
 	}
 	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {

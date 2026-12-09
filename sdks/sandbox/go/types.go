@@ -355,17 +355,22 @@ type CreateSandboxRequest struct {
 	Platform         *PlatformSpec          `json:"platform,omitempty"`
 }
 
-// MarshalJSON preserves an explicitly empty limits map while omitting nil.
+// MarshalJSON preserves explicitly empty limits and snapshot entrypoints while omitting nil.
 func (r CreateSandboxRequest) MarshalJSON() ([]byte, error) {
 	type wire CreateSandboxRequest
 	var limits *ResourceLimits
 	if r.ResourceLimits != nil {
 		limits = &r.ResourceLimits
 	}
+	var entrypoint *[]string
+	if len(r.Entrypoint) > 0 || (r.SnapshotID != "" && r.Entrypoint != nil) {
+		entrypoint = &r.Entrypoint
+	}
 	return json.Marshal(struct {
 		wire
 		ResourceLimits *ResourceLimits `json:"resourceLimits,omitempty"`
-	}{wire(r), limits})
+		Entrypoint     *[]string       `json:"entrypoint,omitempty"`
+	}{wire(r), limits, entrypoint})
 }
 
 type AllocationMode string
@@ -481,8 +486,10 @@ type ListSnapshotsOptions struct {
 	SandboxID string
 	Name      string
 	States    []SnapshotState
-	Page      int
-	PageSize  int
+	// Page number (1-based). Zero uses the server default.
+	Page int
+	// PageSize is the number of items per page. Zero uses the server default.
+	PageSize int
 }
 
 type Endpoint struct {
@@ -621,9 +628,9 @@ type TemplateInfo struct {
 type ListTemplatesOptions struct {
 	// Metadata filters by key-value metadata (AND logic).
 	Metadata map[string]string
-	// Page number (1-based). Defaults to 1.
+	// Page number (1-based). Zero uses the server default.
 	Page int
-	// PageSize is the number of items per page (1-200). Defaults to 20.
+	// PageSize is the number of items per page (1-200). Zero uses the server default.
 	PageSize int
 }
 
@@ -741,10 +748,11 @@ const (
 )
 
 // CredentialAuth configures how a binding injects credential material.
-// Static kinds set Type; the typeless exchange form sets only Credential.
+// Static kinds set Type. Typeless exchange auth sets Credential and optionally BodyDigest.
 type CredentialAuth struct {
 	Type          CredentialAuthType       `json:"type,omitempty"`
 	Credential    string                   `json:"credential,omitempty"`
+	BodyDigest    string                   `json:"bodyDigest,omitempty"`
 	Name          string                   `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry      `json:"headers,omitempty"`
 	Substitutions []CredentialSubstitution `json:"substitutions,omitempty"`
@@ -797,20 +805,22 @@ type CredentialMetadata struct {
 }
 
 // CredentialAuthMetadata is sanitized auth metadata. Static kinds carry
-// Type (Name for apiKey); the typeless form carries only Credential.
+// Type (Name for apiKey). Typeless exchange auth can carry Credential and BodyDigest.
 type CredentialAuthMetadata struct {
 	Type       string `json:"type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
-// MarshalJSON enforces the sanitized shape symmetrically: credential only
-// when typeless, name only when typed.
+// MarshalJSON keeps credential and digest fields exclusive to typeless auth
+// and the name field exclusive to typed auth.
 func (m CredentialAuthMetadata) MarshalJSON() ([]byte, error) {
 	type credentialAuthMetadata CredentialAuthMetadata
 	out := credentialAuthMetadata(m)
 	if out.Type != "" {
 		out.Credential = ""
+		out.BodyDigest = ""
 	} else {
 		out.Name = ""
 	}
@@ -1021,4 +1031,14 @@ type Metrics struct {
 	MemTotalMB float64 `json:"mem_total_mib"`
 	MemUsedMB  float64 `json:"mem_used_mib"`
 	Timestamp  int64   `json:"timestamp"`
+}
+
+// MetricsWithThrottling extends a resource snapshot with allocation-relative
+// CPU throttling counters. A nil field indicates an unavailable counter.
+type MetricsWithThrottling struct {
+	Metrics
+	CPUNrThrottled           *int64 `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64 `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
 }

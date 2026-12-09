@@ -437,6 +437,9 @@ class ExchangeCredentialAuth(BaseModel):
         min_length=1,
         description="Name of the exchange-sourced credential to resolve per request.",
     )
+    body_digest: Literal["sha256"] | None = Field(
+        default=None, description="Resolve after hashing the buffered request body."
+    )
 
     model_config = ConfigDict(
         alias_generator=to_camel,
@@ -565,7 +568,7 @@ class CredentialVaultMutationRequest(BaseModel):
 
 
 class CredentialAuthMetadata(BaseModel):
-    """Sanitized auth shape; the typeless form carries `credential` only."""
+    """Sanitized auth shape, including the exchange digest mode when configured."""
 
     type: Optional[str] = Field(
         default=None, description="Injected credential shape type."
@@ -576,6 +579,9 @@ class CredentialAuthMetadata(BaseModel):
     credential: Optional[str] = Field(
         default=None,
         description="Exchange-sourced credential name, typeless form only.",
+    )
+    body_digest: Literal["sha256"] | None = Field(
+        default=None, description="Configured digest mode for typeless exchange auth."
     )
 
     model_config = ConfigDict(
@@ -892,8 +898,8 @@ class PVC(BaseModel):
     delete_on_sandbox_termination: bool = Field(
         False,
         description=(
-            "When true, the volume is automatically removed when the sandbox is "
-            "deleted. Only applies to volumes that were auto-created by the server "
+            "When true, the volume is removed when the sandbox is "
+            "deleted. Only applies to volumes that were created by the server "
             "on this request; pre-existing volumes are never removed. For "
             "Kubernetes, the resulting PVC delete then triggers the bound PV's "
             "StorageClass reclaim policy (Retain/Delete)."
@@ -1176,7 +1182,7 @@ class CreateSandboxRequest(BaseModel):
         description=(
             "Opts the sandbox into secured access for endpoint access. "
             "Currently supported only for Kubernetes sandboxes exposed through ingress gateway mode. "
-            "When enabled, the server provisions access credentials and returns required endpoint headers."
+            "When enabled, the server provisions the required request headers and returns them with endpoint responses."
         ),
     )
     volumes: Optional[List[Volume]] = Field(
@@ -1325,7 +1331,7 @@ class CreateSandboxResponse(BaseModel):
         description="Timestamp when sandbox will auto-terminate. Null when manual cleanup is enabled.",
     )
     created_at: datetime = Field(...,  description="Sandbox creation timestamp")
-    entrypoint: Optional[List[str]] = Field(None, description="Entry process specification from creation request")
+    entrypoint: List[str] = Field(description="Sandbox entrypoint, or an empty list when the command is not reported")
 
     model_config = ConfigDict(
         alias_generator=to_camel,

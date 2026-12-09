@@ -361,6 +361,11 @@ Per-request resolution is bounded: every resolve carries its own timeout, and al
 | --- | --- | --- |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Per-request resolver timeout in **integer seconds** (`2`, not `2s` — the egress parses an integer in `1..120`; any other value fails the resolver gate closed). |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent-resolve limit, integer `1..1024`, shared across all bindings and subjects in the egress process. |
+| `OPENSANDBOX_EGRESS_FSB_CREDENTIAL_RESOLVER_MAX_CONCURRENCY_PER_SANDBOX` | `0` (disabled) | Optional per-sandbox limit for the shared Fast Sandbox Go resolver handler. Set a positive integer below the process-wide limit. An unset, zero, invalid, or out-of-range value leaves only the process-wide limit in effect. A process-wide limit of `1` leaves no valid positive per-sandbox value. |
+
+To enable the Fast Sandbox limit, set the variable on the shared egress process and restart it. Remove the variable or set it to `0` and restart to revert to process-wide admission. Single-binding requests and each exchange binding in a grouped request count toward the same limit for the trusted sandbox identity. Static sibling bindings use no slots. Waiting for both limits and calling the resolver share the existing resolver timeout.
+
+The per-sandbox limit is a cap. Multiple sandboxes can still fill the process-wide slots together and cause other resolves to queue. This setting applies at the Go handler on the shared Fast Sandbox socket. The mitmproxy addon still has a separate process-wide RPC queue, and the single-sandbox sidecar uses only the process-wide limit.
 
 A vault that references an exchange credential is rejected at write time unless the egress was started with resolver configuration (fail closed; inline-only vaults are unaffected).
 
@@ -389,6 +394,18 @@ Hard requirements on a resolver endpoint:
 - **Reachable only by the egress process.** A sandbox that could call the resolver directly could mint credentials and bypass the policy plane. Unix sockets are structurally isolated by directory/socket permissions (for example `0710`/`0660`) — guests have no filesystem path to them. For `https://` endpoints there is **no structural isolation today**: the guarantee comes from the egress policy layer — deny-by-default plus the resolver host never appearing in any sandbox's egress allow list. In the sidecar profile, the UID-scoped exclusion that lets the egress dial the resolver is scoped to the MITM uid (transparently intercepted dials are re-originated by it, the same mechanism as upstream proxies), so that exclusion alone is **not** the trust boundary — a disallowed sandbox dial is denied by policy before any upstream connection, which is exactly why the resolver host must stay out of every allow list. HTTPS caller authentication (egress-presented bearer tokens) is declared follow-up work and is not implemented yet; until it lands, treat an `https://` resolver as reachable by anything that can route to it and protect it accordingly (network segmentation, dedicated resolver ports, no shared allow-list entries).
 - **Bounded responses.** The egress enforces an envelope — 64KiB total, at most 16 headers, 8KiB per value, 64 redaction entries — and denies the request when exceeded.
 - **Per-request semantics.** Input includes request context; caching and rotation are resolver-internal and invisible to the contract.
+
+#### Sign a request body
+
+Set `auth.bodyDigest` to `sha256` on a typeless exchange binding to opt in. Its resolver receives `request.bodySha256`, the lowercase hexadecimal SHA-256 of the exact buffered body bytes, including the digest of an empty body. Other resolvers in the same match group receive their usual frame. Only the digest is sent to the resolver.
+
+```yaml
+auth:
+  credential: spi-signer
+  bodyDigest: sha256
+```
+
+The body must fit within 1 MiB and the proxy's configured buffering threshold. Provide `Content-Length` for non-empty HTTP/1 requests and for all HTTP/2 digest requests. Chunked or streamed bodies, request trailers, and matching static bindings with body substitutions are denied before forwarding. A denial returns 407 when the proxy can send a local response, or closes the stream or connection otherwise. Hashing counts against the resolver deadline after buffering. Digest bindings require an upgraded egress image and only work with the built-in mitmproxy scripts. Existing bindings without `bodyDigest` still resolve at request headers.
 
 A runnable reference resolver (with deterministic signatures and fault injection) ships at `components/egress/tests/resolver/resolver.py` in the repository.
 

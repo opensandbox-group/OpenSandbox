@@ -16,9 +16,10 @@ package proxy
 
 import (
 	"errors"
-	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -40,7 +41,7 @@ func (p *Proxy) resolveRealHost(host *sandboxHost, requestURL *url.URL) (*url.UR
 		if host.endpoint == "" {
 			return nil, http.StatusBadGateway, errors.New("provider returned an empty endpoint")
 		}
-		return &url.URL{Host: fmt.Sprintf("%s:%d", host.endpoint, host.port), Path: requestPath, RawPath: nonCanonicalRawPath(requestPath, requestRawPath), RawQuery: requestURL.RawQuery}, 0, nil
+		return &url.URL{Host: net.JoinHostPort(host.endpoint, strconv.Itoa(host.port)), Path: requestPath, RawPath: nonCanonicalRawPath(requestPath, requestRawPath), RawQuery: requestURL.RawQuery}, 0, nil
 	}
 	upstream, err := url.Parse(host.info.UpstreamURL)
 	if err != nil {

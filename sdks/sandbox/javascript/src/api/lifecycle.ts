@@ -285,8 +285,8 @@ export interface paths {
                      */
                     state?: string[];
                     /**
-                     * @description Arbitrary metadata key-value pairs for filtering，keys and values must be url encoded
-                     *     Example: To filter by `project=Apollo` and `note=Demo Test`: `?metadata=project%3DApollo%26note%3DDemo%252520Test`
+                     * @description Arbitrary metadata key-value pairs for filtering, keys and values must be url encoded
+                     *     Example: To filter by `project=Apollo` and `team=ml`: `?metadata=project%3DApollo%26team%3Dml`
                      */
                     metadata?: string;
                     /** @description Page number for pagination */
@@ -1013,7 +1013,7 @@ export interface paths {
                 200: {
                     headers: {
                         "X-Request-ID": components["headers"]["XRequestId"];
-                        OpenSandboxOrigin: components["headers"]["SandboxOrigin"];
+                        "OPEN-SANDBOX-ORIGIN": components["headers"]["SandboxOrigin"];
                         [name: string]: unknown;
                     };
                     content: {
@@ -1797,10 +1797,10 @@ export interface components {
              * @description Opts the sandbox into secured access for endpoint access.
              *     This is currently supported only for Kubernetes sandboxes exposed
              *     through ingress gateway mode. When enabled, the server provisions
-             *     access credentials and returns the required request headers with
+             *     the required request headers and returns them with
              *     endpoint responses. Clients must include those endpoint headers when
              *     calling the sandbox. When omitted or false, endpoints remain
-             *     accessible without the additional access token for backward
+             *     accessible without the additional header for backward
              *     compatibility.
              * @default false
              */
@@ -1821,6 +1821,7 @@ export interface components {
              *     - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
              *
              *     **Well-known keys**:
+             *     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
              *     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
              *       string from **300** to **86400** (5 minutes to 24 hours
              *       inclusive). Opts the sandbox into OSEP-0009 renew-on-access and
@@ -2101,11 +2102,16 @@ export interface components {
             match?: components["schemas"]["CredentialMatch"];
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
-        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form. */
+        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form. */
         CredentialAuthMetadata: {
             type?: string;
             name?: string;
             credential?: string;
+            /**
+             * @description Configured digest mode for typeless exchange auth.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
         };
         Credential: {
             name: string;
@@ -2183,7 +2189,7 @@ export interface components {
          *     - `apiKey`: `type: apiKey` plus `name` and `credential`.
          *     - `customHeaders`: `type: customHeaders` plus `headers`.
          *     - `passthrough`: `type: passthrough`, no credential reference.
-         *     - typeless exchange: `type` omitted with only `credential` set. The
+         *     - typeless exchange: `type` omitted with `credential` set. The
          *       referenced credential must be exchange-sourced; egress resolves the
          *       header set per request from the credential's endpoint.
          *
@@ -2210,6 +2216,11 @@ export interface components {
             name?: string;
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
+            /**
+             * @description Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
             /**
              * @description Optional placeholder replacement set. Accepted for the five static
              *     kinds; must be absent for the typeless exchange form.
@@ -2301,8 +2312,8 @@ export interface components {
              */
             createIfNotExists: boolean;
             /**
-             * @description When true, the volume is automatically removed when the sandbox
-             *     is deleted. Only applies to volumes that were auto-created by the
+             * @description When true, the volume is removed when the sandbox
+             *     is deleted. Only applies to volumes that were created by the
              *     server on this request; pre-existing volumes are never removed.
              *     For Kubernetes, the resulting PVC delete triggers the bound PV's
              *     StorageClass reclaim policy (`Retain`/`Delete`).

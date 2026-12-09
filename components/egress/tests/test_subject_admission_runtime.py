@@ -74,11 +74,13 @@ class SubjectHarness(h.LiveRuntimeHarness):
             raise AssertionError((status, result))
 
     def install_subject(self, subject="a", epoch=1, bound=True, secret=h.SECRET_ONE,
-                        vault=None, policy=0, exchange=False):
+                        vault=None, policy=0, exchange=False, body_digest=False):
         vault = epoch if vault is None else vault
         bindings = [h.binding(secret)] if bound else []
         if exchange:
             bindings[0].update(headers=[], substitutions=[], exchange={"credential": "spi-signer"})
+            if body_digest:
+                bindings[0]["exchange"]["bodyDigest"] = "sha256"
         payload = h.decision_payload(bindings, [secret] if bound and not exchange else [], vault, policy)
         revision = dict(controlGeneration=h.CONTROL, subjectGeneration=subject,
                         decisionEpoch=epoch, vaultRevision=vault, policyEpoch=policy,
@@ -106,11 +108,17 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         self.h.untracked = untracked
         self.h.start()
         self.requests = []
+        self.bodies = []
         requests = self.requests
+        bodies = self.bodies
         class RecordingOrigin(h.EchoHandler):
             def do_GET(self):
                 requests.append(tuple(self.headers.items()))
                 self._serve()
+
+            def do_POST(self):
+                bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.do_GET()
 
             def send_header(self, name, value):
                 if name.lower() == "content-type":
@@ -124,6 +132,19 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
             connection.close()
 
     def test_exchange_resolves_each_request_and_outage_never_reaches_origin(self):
+        self._verify_exchange()
+
+    def test_exchange_body_digest_matches_real_upstream_bytes(self):
+        directory = tempfile.TemporaryDirectory(prefix="digest-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(directory.cleanup)
+        try:
+            self.h = SubjectHarness(Path(directory.name), origin_port=443)
+        except PermissionError:
+            self.skipTest("binding the canonical loopback port requires permission")
+        self.addCleanup(self.h.stop)
+        self._verify_exchange(body_digest=True)
+
+    def _verify_exchange(self, *, body_digest=False):
         calls = []
         class ResolveHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -151,11 +172,24 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         with patch.dict(os.environ, {"OPENSANDBOX_CREDENTIAL_PROXY_SOCKET": socket_path}):
             self.start_harness()
         self.h.lifecycle("register")
-        self.h.install_subject(exchange=True)
+        self.h.install_subject(exchange=True, body_digest=body_digest)
         connection = self.h.connect(sni=h.BOUND, trust="mitm")
         self.addCleanup(connection.close)
         for index in (1, 2):
-            status, _ = connection.request("GET", "/v1/exchange", h.BOUND)
+            if body_digest:
+                body = bytes([index, 0x00, 0xFF]) * 64
+                connection.tls.sendall(
+                    (f"POST /v1/exchange HTTP/1.1\r\nHost: {h.BOUND}\r\n"
+                     f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+                )
+                status, _ = connection.read_response()
+                self.assertEqual(body, self.bodies[-1])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(), calls[-1][1]["request"]["bodySha256"]
+                )
+            else:
+                status, _ = connection.request("GET", "/v1/exchange", h.BOUND)
+                self.assertNotIn("bodySha256", calls[-1][1]["request"])
             self.assertEqual(status, 200)
             self.assertIn(("Private-Token", "fresh-exchange-" + str(index)), self.requests[-1])
             admission, request = calls[-1]
@@ -163,6 +197,18 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
             self.assertEqual(admission["revision"]["subjectGeneration"], "a")
             self.assertEqual(admission["revision"]["vaultRevision"], 1)
             self.assertEqual(request["request"]["host"], h.BOUND)
+        if body_digest:
+            connection.tls.sendall(
+                (f"POST /v1/exchange HTTP/1.1\r\nHost: {h.BOUND}\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n").encode()
+            )
+            with self.assertRaises((h.ClientError, OSError, ConnectionError)):
+                connection.read_response()
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(len(calls), 2)
+            connection.close()
+            connection = self.h.connect(sni=h.BOUND, trust="mitm")
+            self.addCleanup(connection.close)
         server.shutdown()
         server.server_close()
         with self.assertRaises((h.ClientError, OSError, ConnectionError)):

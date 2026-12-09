@@ -196,6 +196,11 @@ func reconcileDaemonSetContainerEnv(ctx context.Context, rc *resolvedClients, ns
 }
 
 func (p *OverlayBDProvisioner) ensureGoldenTemplate(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, systemNS, resourceNS, benchNS string) error {
+	if prof.Stack.FastSandbox.Pool.EgressEnabled {
+		if err := p.ensureEgressMitmCASeedSecret(ctx, rc.kube, resourceNS); err != nil {
+			return err
+		}
+	}
 	if tplClient := rc.templateCatalogClient(systemNS); tplClient != nil {
 		err := p.ensureGoldenTemplateViaServer(ctx, rc, tplClient, prof, benchNS)
 		if err == nil {
@@ -247,7 +252,7 @@ func (p *OverlayBDProvisioner) ensureGoldenTemplateViaServer(
 		return fmt.Errorf("list server templates: %w", err)
 	}
 
-	if existing := pickMatchingCatalogTemplate(listResp.Items, prof.Stack.Template.BaseImage); existing != nil {
+	if existing := pickMatchingCatalogTemplate(listResp.Items, prof.Stack.Template.BaseImage, desiredTemplateDiskGiB(prof)); existing != nil {
 		switch existing.Status.Phase {
 		case opensandbox.TemplatePhaseSucceeded:
 			if !strings.HasPrefix(existing.Status.ManifestRef, "oci://") {
@@ -274,7 +279,7 @@ func (p *OverlayBDProvisioner) ensureGoldenTemplateViaServer(
 	}
 	diskGiB := tpl.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 	if diskGiB <= 0 {
 		diskGiB = 2
@@ -362,10 +367,21 @@ func (p *OverlayBDProvisioner) waitForServerTemplateReady(
 	})
 }
 
-// pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage.
+func desiredTemplateDiskGiB(prof *profile.BenchmarkProfile) int {
+	if prof == nil {
+		return 0
+	}
+	if prof.Stack.Template.DiskGiB > 0 {
+		return prof.Stack.Template.DiskGiB
+	}
+	return prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
+}
+
+// pickMatchingCatalogTemplate selects an existing OverlayBD template matching baseImage
+// (and diskGiB when wantDiskGiB > 0).
 // Preference order: Succeeded golden -> Succeeded bench-managed -> Succeeded matching image ->
 // Pending/Building golden -> Pending/Building bench-managed -> Pending/Building matching image.
-func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage string) *opensandbox.TemplateInfo {
+func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage string, wantDiskGiB int) *opensandbox.TemplateInfo {
 	var best *opensandbox.TemplateInfo
 	bestRank := 0
 	for i := range items {
@@ -374,6 +390,9 @@ func pickMatchingCatalogTemplate(items []opensandbox.TemplateInfo, baseImage str
 			continue
 		}
 		if baseImage != "" && tpl.Image != baseImage {
+			continue
+		}
+		if !profile.TemplateDiskMatches(tpl.ResourceLimits["disk"], wantDiskGiB) {
 			continue
 		}
 		isGolden := tpl.Metadata[goldenTemplateRoleKey] == goldenTemplateRoleValue
@@ -448,7 +467,7 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 	}
 	diskGiB := tpl.DiskGiB
 	if diskGiB <= 0 {
-		diskGiB = prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB
+		diskGiB = prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB
 	}
 
 	publishTarget := strings.TrimSpace(tpl.Publish)
@@ -479,6 +498,14 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 			"warmupSeconds": int64(60),
 		},
 	}
+	if prof.Stack.FastSandbox.Pool.EgressEnabled {
+		spec["egressMitmCertificate"] = map[string]any{
+			"secretRef": map[string]any{
+				"name": egressMitmCASeedSecretName,
+			},
+			"key": egressMitmCASeedCertKey,
+		}
+	}
 	execdImg := strings.TrimSpace(tpl.ExecdImage)
 	if execdImg == "" {
 		execdImg = defaultExecdImage
@@ -505,6 +532,11 @@ func buildGoldenTemplateCR(prof *profile.BenchmarkProfile, resourceNS, benchNS s
 func (p *OverlayBDProvisioner) ensureResourceAwarePool(ctx context.Context, rc *resolvedClients, prof *profile.BenchmarkProfile, resourceNS string, extraPullSecrets []string) error {
 	if rc.dyn == nil {
 		return fmt.Errorf("dynamic client is required to manage SandboxPool CRs")
+	}
+	if prof.Stack.FastSandbox.Pool.EgressEnabled {
+		if err := p.ensureEgressMitmCASeedSecret(ctx, rc.kube, resourceNS); err != nil {
+			return err
+		}
 	}
 
 	poolCR := buildResourceAwarePoolCRWithPullSecrets(prof, resourceNS, extraPullSecrets)
@@ -596,6 +628,13 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 		map[string]any{"name": "oci-socket", "mountPath": "/run/fast-sandbox/overlaybd"},
 		map[string]any{"name": "host-dev", "mountPath": "/dev"},
 	}
+	spillDir := strings.TrimSpace(pool.SpillDir)
+	if spillDir != "" {
+		fastletMounts = append(fastletMounts, map[string]any{
+			"name":      "snapshot-spill",
+			"mountPath": spillDir,
+		})
+	}
 
 	fastletImage := strings.TrimSpace(pool.FastletImage)
 	if fastletImage == "" {
@@ -643,6 +682,17 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			},
 		},
 	}
+	if spillDir != "" {
+		// Back spillDir with a tmpfs EmptyDir so Firecracker snapshot spills do not hit
+		// Kubernetes's default 64MiB /dev/shm cap and fall back to disk staging.
+		volumes = append(volumes, map[string]any{
+			"name": "snapshot-spill",
+			"emptyDir": map[string]any{
+				"medium":    "Memory",
+				"sizeLimit": "32Gi",
+			},
+		})
+	}
 
 	poolMode := strings.TrimSpace(pool.Mode)
 	if poolMode == "" {
@@ -689,6 +739,8 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			map[string]any{"name": "OPENSANDBOX_EGRESS_MODE", "value": "dns+nft"},
 			map[string]any{"name": "OPENSANDBOX_EGRESS_VAULT_DIR", "value": "/var/lib/opensandbox-egress/vault"},
 			map[string]any{"name": "OPENSANDBOX_EGRESS_POLICY_DIR", "value": "/var/lib/opensandbox-egress/policy"},
+			map[string]any{"name": "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", "value": "true"},
+			map[string]any{"name": "OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR", "value": egressMitmCASeedMountPath},
 		}
 		if tracingEnabled(prof) {
 			egressEnv = append(egressEnv, otelGoComponentEnvMaps(prof)...)
@@ -701,6 +753,7 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			"volumeMounts": []any{
 				map[string]any{"name": "egress-vault", "mountPath": "/var/lib/opensandbox-egress"},
 				map[string]any{"name": "firecracker-state", "mountPath": defaultStateRoot},
+				map[string]any{"name": "mitm-ca-seed", "mountPath": egressMitmCASeedMountPath, "readOnly": true},
 			},
 			"securityContext": map[string]any{
 				"capabilities": map[string]any{
@@ -709,10 +762,18 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			},
 			"resources": buildContainerResources(pool.EgressResources, "2", "4Gi", "8", "16Gi"),
 		})
-		volumes = append(volumes, map[string]any{
-			"name":     "egress-vault",
-			"emptyDir": map[string]any{},
-		})
+		volumes = append(volumes,
+			map[string]any{
+				"name":     "egress-vault",
+				"emptyDir": map[string]any{},
+			},
+			map[string]any{
+				"name": "mitm-ca-seed",
+				"secret": map[string]any{
+					"secretName": egressMitmCASeedSecretName,
+				},
+			},
+		)
 		spec["infraComponents"] = []any{
 			map[string]any{
 				"name":     "egress",
@@ -871,6 +932,7 @@ func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *res
 	}
 	ignoreNotFound(rc.kube.CoreV1().ConfigMaps(resourceNS).Delete(ctx, fastSandboxRegistryConfigMapName, metav1.DeleteOptions{}), resourceNS+"/configmap/"+fastSandboxRegistryConfigMapName)
 	ignoreNotFound(rc.kube.CoreV1().Secrets(systemNS).Delete(ctx, secureAccessSecretName, metav1.DeleteOptions{}), systemNS+"/secret/"+secureAccessSecretName)
+	ignoreNotFound(rc.kube.CoreV1().Secrets(resourceNS).Delete(ctx, egressMitmCASeedSecretName, metav1.DeleteOptions{}), resourceNS+"/secret/"+egressMitmCASeedSecretName)
 
 	// Ephemeral registry + Redis in benchNS.
 	ignoreNotFound(rc.kube.AppsV1().Deployments(benchNS).Delete(ctx, ephemeralRegistryName, metav1.DeleteOptions{}), "deployment/"+ephemeralRegistryName)

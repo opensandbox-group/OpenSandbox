@@ -24,6 +24,7 @@ event-loop responsiveness during slow resolves, and pull-mode H2.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -330,6 +331,80 @@ class ExchangeResolveTest(TestCase):
 
     def _decision_transport(self) -> list[tuple[Any, ...]]:
         return self._install_transport(lambda payload: _parsed_decision())
+
+    def _digest_request(self) -> _Flow:
+        binding = _exchange_binding()
+        binding["match"]["methods"] = ["POST"]
+        binding["exchange"]["bodyDigest"] = "sha256"
+        vault = self.system.ActiveVault(12, [binding], [])
+        self.system._load_active_vault = lambda _client_ip=None: vault
+        flow = _Flow()
+        flow.request.method = "POST"
+        return flow
+
+    def test_body_digest_resolves_only_after_buffering_exact_bytes(self) -> None:
+        for body in (b"", b"\x00\xff\x80" * 64, b"x" * self.system.MAX_DIGEST_BODY_BYTES):
+            with self.subTest(length=len(body)):
+                flow = self._digest_request()
+                if body:
+                    flow.request.headers["Content-Length"] = str(len(body))
+                calls = self._decision_transport()
+                asyncio.run(self.system.requestheaders(flow))
+                self.assertEqual([], calls)
+                self.assertNotIn("authorization", flow.request.headers)
+
+                flow.request.raw_content = body
+                asyncio.run(self.system.request(flow))
+
+                frame = calls[0][3]["request"]
+                self.assertEqual(hashlib.sha256(body).hexdigest(), frame["bodySha256"])
+                self.assertEqual(
+                    {"scheme", "host", "port", "method", "path", "headers", "bodySha256"},
+                    set(frame),
+                )
+                self.assertEqual(body, flow.request.raw_content)
+                self.assertEqual(SECRET, flow.request.headers["authorization"])
+                self.assertIsNone(flow.response)
+
+    def test_body_digest_rejects_unbounded_requests_before_resolution(self) -> None:
+        for kind in ("chunked", "oversized", "streaming", "h2_unknown", "custom_script"):
+            with self.subTest(kind=kind):
+                flow = self._digest_request()
+                self.system.ctx.options.scripts = []
+                if kind == "chunked":
+                    flow.request.headers["Transfer-Encoding"] = "chunked"
+                elif kind == "oversized":
+                    flow.request.headers["Content-Length"] = str(
+                        self.system.MAX_DIGEST_BODY_BYTES + 1
+                    )
+                elif kind == "streaming":
+                    flow.request.stream = True
+                elif kind == "h2_unknown":
+                    flow.request.http_version = "HTTP/2.0"
+                else:
+                    self.system.ctx.options.scripts = ["/custom/body-addon.py"]
+                calls = self._decision_transport()
+
+                asyncio.run(self.system.requestheaders(flow))
+
+                self.assertTrue(flow.killed)
+                self.assertEqual([], calls)
+                self.assertNotIn(self.system.FLOW_BODY_RESOLVE_KEY, flow.metadata)
+
+    def test_body_digest_rejects_missing_body_or_length_mismatch(self) -> None:
+        for body in (None, b"short"):
+            with self.subTest(body=body):
+                flow = self._digest_request()
+                flow.request.headers["Content-Length"] = "7"
+                calls = self._decision_transport()
+                asyncio.run(self.system.requestheaders(flow))
+                flow.request.raw_content = body
+
+                asyncio.run(self.system.request(flow))
+
+                self.assertEqual([], calls)
+                self.assertEqual(407, flow.response.status_code)
+                self.assertNotIn("authorization", flow.request.headers)
 
     # -- happy path -------------------------------------------------------
 
