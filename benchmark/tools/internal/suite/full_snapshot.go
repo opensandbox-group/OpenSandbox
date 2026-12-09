@@ -170,7 +170,18 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 	limits := templateResourceLimits(rc.Profile)
 	if templateID != "" {
 		if tplInfo, tplErr := client.lifecycle.GetTemplate(ctx, templateID); tplErr == nil && len(tplInfo.ResourceLimits) > 0 {
-			limits = tplInfo.ResourceLimits
+			// Full snapshot restore requires resourceLimits matching the snapshot's
+			// recorded cpu/memory shape and rejects keys outside it (such as disk).
+			filtered := make(opensandbox.ResourceLimits, 2)
+			if v, ok := tplInfo.ResourceLimits["cpu"]; ok && v != "" {
+				filtered["cpu"] = v
+			}
+			if v, ok := tplInfo.ResourceLimits["memory"]; ok && v != "" {
+				filtered["memory"] = v
+			}
+			if len(filtered) > 0 {
+				limits = filtered
+			}
 		}
 	}
 	pollInterval := defaultReadinessPollInterval
