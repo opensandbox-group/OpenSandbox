@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func lstatChangeTime(path string) (time.Time, error) {
 	if err := unix.Lstat(path, &stat); err != nil {
 		return time.Time{}, err
 	}
-	return time.Unix(stat.Ctim.Unix()), nil
+	return time.Unix(int64(stat.Ctim.Sec), int64(stat.Ctim.Nsec)), nil
 }
 
 // requireStatIdentity checks that info carries the inode, device and status
@@ -50,8 +51,21 @@ func requireStatIdentity(t *testing.T, path string, info model.FileInfo) {
 	require.NotNil(t, info.ChangedAt, "changed_at of %s", path)
 	require.Equal(t, stat.Ino, *info.Inode, "inode of %s", path)
 	require.Equal(t, stat.Dev, *info.Device, "device of %s", path)
-	changedAt := time.Unix(stat.Ctim.Unix())
-	require.True(t, info.ChangedAt.Equal(changedAt), "changed_at of %s: %s, lstat: %s", path, info.ChangedAt, changedAt)
+	// Field by field rather than through Timespec.Unix, as the code under test
+	// reads st_ctim, so a lost sub-second part shows.
+	require.Equal(t, int64(stat.Ctim.Sec), info.ChangedAt.Unix(), "changed_at seconds of %s", path)
+	require.Equal(t, int(stat.Ctim.Nsec), info.ChangedAt.Nanosecond(), "changed_at nanoseconds of %s", path)
+}
+
+// A rewrite in the same second as the change before it moves only the
+// nanoseconds of st_ctim, so changed_at must keep them.
+func TestStatChangeTimeKeepsNanoseconds(t *testing.T) {
+	stat := syscall.Stat_t{Ctim: syscall.Timespec{Sec: 1700000000, Nsec: 123456789}}
+
+	changedAt := statChangeTime(&stat)
+
+	require.Equal(t, int64(1700000000), changedAt.Unix())
+	require.Equal(t, 123456789, changedAt.Nanosecond())
 }
 
 // changeUntilLaterCtime repeats change until the status change time of path

@@ -256,7 +256,8 @@ func TestFilesystemIdentityFileInfoReportsStatIdentity(t *testing.T) {
 	require.NotNil(t, info.ChangedAt)
 	require.Equal(t, stat.Ino, *info.Inode)
 	require.Equal(t, stat.Dev, *info.Device)
-	require.True(t, info.ChangedAt.Equal(time.Unix(stat.Ctim.Unix())))
+	require.Equal(t, int64(stat.Ctim.Sec), info.ChangedAt.Unix())
+	require.Equal(t, int(stat.Ctim.Nsec), info.ChangedAt.Nanosecond())
 }
 
 func TestFilesystemIdentityConcurrentRequests(t *testing.T) {
