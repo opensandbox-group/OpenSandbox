@@ -96,6 +96,43 @@ type ChainSquashRoundResult struct {
 	Error             string  `json:"error,omitempty"`
 }
 
+// RapidImmediateRoundResult captures one round of a rapid same-host pause -> immediate-resume loop
+// exercising FSEP-0007 Publishing handoff/cancellation and multi-snapshot memory delta chaining.
+type RapidImmediateRoundResult struct {
+	Round              int     `json:"round"`
+	Node               string  `json:"node,omitempty"`
+	SameNode           bool    `json:"same_node"`
+	PauseAPIAckMs      float64 `json:"pause_api_ack_ms"`
+	PauseTotalMs       float64 `json:"pause_total_ms"`
+	ResumeAPIAckMs     float64 `json:"resume_api_ack_ms"`
+	ResumeFirstPingMs  float64 `json:"resume_first_ping_ms"`
+	ResumeFirstExecMs  float64 `json:"resume_first_exec_ms"`
+	DiskMarkerVerified bool    `json:"disk_marker_verified"`
+	MemProcessVerified bool    `json:"mem_process_verified"`
+	Status             string  `json:"status"` // ok | error
+	Error              string  `json:"error,omitempty"`
+}
+
+// RapidImmediateLoopSummary summarizes repeated same-host pause -> immediate-resume rounds.
+type RapidImmediateLoopSummary struct {
+	SandboxID               string                      `json:"sandbox_id,omitempty"`
+	InitialNode             string                      `json:"initial_node,omitempty"`
+	RoundsConfigured        int                         `json:"rounds_configured"`
+	RoundsCompleted         int                         `json:"rounds_completed"`
+	SameNodeAllRounds       bool                        `json:"same_node_all_rounds"`
+	InitialDirtyUpperMiB    int                         `json:"initial_dirty_upper_mib"`
+	DeltaDirtyUpperMiB      int                         `json:"delta_dirty_upper_mib"`
+	InitialDirtyMemoryMiB   int                         `json:"initial_dirty_memory_mib"`
+	DeltaDirtyMemoryMiB     int                         `json:"delta_dirty_memory_mib"`
+	Incompressible          bool                        `json:"incompressible"`
+	Round1PauseAckMs        float64                     `json:"round1_pause_ack_ms,omitempty"`
+	SubsequentPauseAckP50Ms float64                     `json:"subsequent_pause_ack_p50_ms,omitempty"`
+	SubsequentPauseAckMaxMs float64                     `json:"subsequent_pause_ack_max_ms,omitempty"`
+	ResumePingP50Ms         float64                     `json:"resume_ping_p50_ms,omitempty"`
+	ResumePingP99Ms         float64                     `json:"resume_ping_p99_ms,omitempty"`
+	Rounds                  []RapidImmediateRoundResult `json:"rounds"`
+}
+
 // ChainSquashSummary summarizes multi-round layer-chain pause/resume behavior.
 type ChainSquashSummary struct {
 	RoundsConfigured       int                      `json:"rounds_configured"`
@@ -124,7 +161,7 @@ func NewPauseResumeSuite(opts ...SuiteOption) Suite {
 func (s *pauseResumeSuite) Name() string { return "pause-resume" }
 
 func (s *pauseResumeSuite) Description() string {
-	return "Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, incompressible heavy/immediate-resume, concurrent pause, 24-layer squash)"
+	return "Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper, incompressible heavy/immediate-resume, concurrent pause, rapid immediate loop, 24-layer squash)"
 }
 
 func (s *pauseResumeSuite) SupportedRuntimes() []string {
@@ -162,6 +199,9 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		if p.ConcurrentPause != nil && p.ConcurrentPause.Concurrency > 0 {
 			spec.ConcurrentPause = p.ConcurrentPause
 		}
+		if p.RapidImmediateLoop != nil && p.RapidImmediateLoop.Rounds > 0 {
+			spec.RapidImmediateLoop = p.RapidImmediateLoop
+		}
 	}
 
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
@@ -194,6 +234,8 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		heavyPauseTotalMs      []float64
 		heavyResumeFirstPingMs []float64
 		concurrentPauseAckMs   []float64
+		rapidLoopPauseAckMs    []float64
+		rapidLoopResumePingMs  []float64
 		errCounts              = make(map[string]int)
 		totalOps               int
 		succeededOps           int
@@ -282,6 +324,30 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 		}
 	}
 
+	// Part 3b: Rapid same-host pause -> immediate-resume loop exercising FSEP-0007 Publishing
+	// handoff/cancellation and repeated-snapshot memory delta behavior.
+	var rapidLoopSummary *RapidImmediateLoopSummary
+	if spec.RapidImmediateLoop != nil && spec.RapidImmediateLoop.Rounds > 0 {
+		summary, loopSamples, loopErrs := s.runRapidImmediateLoop(
+			ctx, client, rc, templateID, baseImage, limits, pollInterval, *spec.RapidImmediateLoop,
+		)
+		rapidLoopSummary = summary
+		samples = append(samples, loopSamples...)
+		for _, r := range summary.Rounds {
+			totalOps++
+			if r.Status == "ok" {
+				succeededOps++
+				rapidLoopPauseAckMs = append(rapidLoopPauseAckMs, r.PauseAPIAckMs)
+				rapidLoopResumePingMs = append(rapidLoopResumePingMs, r.ResumeFirstPingMs)
+			} else {
+				failedOps++
+			}
+		}
+		for k, v := range loopErrs {
+			errCounts[k] += v
+		}
+	}
+
 	// Part 4: Multi-round long-chain pause/resume to expose defaultMaxRootfsLayers=24 squash cliff.
 	var chainSummary *ChainSquashSummary
 	if spec.ChainSquashRounds > 0 {
@@ -331,6 +397,9 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	if concurrentSummary != nil {
 		extra["concurrent_pause"] = concurrentSummary
 	}
+	if rapidLoopSummary != nil {
+		extra["rapid_immediate_loop"] = rapidLoopSummary
+	}
 	if chainSummary != nil {
 		extra["chain_squash"] = chainSummary
 	}
@@ -349,6 +418,10 @@ func (s *pauseResumeSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	}
 	if len(concurrentPauseAckMs) > 0 {
 		latencies["t_concurrent_pause_api_ack"] = report.ComputeLatencyDist(concurrentPauseAckMs)
+	}
+	if len(rapidLoopPauseAckMs) > 0 {
+		latencies["t_rapid_loop_pause_api_ack"] = report.ComputeLatencyDist(rapidLoopPauseAckMs)
+		latencies["t_rapid_loop_resume_first_ping"] = report.ComputeLatencyDist(rapidLoopResumePingMs)
 	}
 
 	res := &report.SuiteResult{
@@ -872,6 +945,216 @@ func (s *pauseResumeSuite) runConcurrentPause(
 		summary.PauseAckP99Ms = dAck.P99Ms
 		summary.PauseTotalP50Ms = dTot.P50Ms
 		summary.PauseTotalP99Ms = dTot.P99Ms
+	}
+	return summary, samples, errCounts
+}
+
+func (s *pauseResumeSuite) runRapidImmediateLoop(
+	ctx context.Context,
+	client *BenchClient,
+	rc RunContext,
+	templateID, baseImage string,
+	limits opensandbox.ResourceLimits,
+	pollInterval time.Duration,
+	spec profile.PauseResumeRapidLoopSpec,
+) (*RapidImmediateLoopSummary, []OperationSample, map[string]int) {
+	summary := &RapidImmediateLoopSummary{
+		RoundsConfigured:      spec.Rounds,
+		SameNodeAllRounds:     true,
+		InitialDirtyUpperMiB:  spec.InitialDirtyUpperMiB,
+		DeltaDirtyUpperMiB:    spec.DeltaDirtyUpperMiB,
+		InitialDirtyMemoryMiB: spec.InitialDirtyMemoryMiB,
+		DeltaDirtyMemoryMiB:   spec.DeltaDirtyMemoryMiB,
+		Incompressible:        spec.Incompressible,
+	}
+	var samples []OperationSample
+	errCounts := make(map[string]int)
+
+	cRes, err := client.CreateSandbox(ctx, CreateOptions{
+		TemplateID:            templateID,
+		Image:                 baseImage,
+		ResourceLimits:        limits,
+		ReadinessPollInterval: pollInterval,
+		Metadata: map[string]string{
+			"bench-suite": "pause-resume",
+			"bench-run":   rc.RunID,
+			"bench-mode":  "rapid-immediate-loop",
+		},
+	})
+	if err != nil {
+		errCode, _, _, _ := ClassifyError(err)
+		errCounts[errCode]++
+		summary.SameNodeAllRounds = false
+		summary.Rounds = append(summary.Rounds, RapidImmediateRoundResult{
+			Round:  1,
+			Status: "error",
+			Error:  fmt.Sprintf("create sandbox: %v", err),
+		})
+		return summary, samples, errCounts
+	}
+	summary.SandboxID = cRes.SandboxID
+	defer client.BestEffortDelete(cRes.SandboxID)
+
+	initialNode, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
+	summary.InitialNode = initialNode
+
+	baseMarker := fmt.Sprintf("osb-rapid-loop-%d", time.Now().UnixNano())
+	if err := preparePauseState(ctx, client, cRes.Execd, baseMarker, spec.InitialDirtyUpperMiB, spec.InitialDirtyMemoryMiB, spec.Incompressible); err != nil {
+		errCode, _, _, _ := ClassifyError(err)
+		errCounts[errCode]++
+		summary.SameNodeAllRounds = false
+		summary.Rounds = append(summary.Rounds, RapidImmediateRoundResult{
+			Round:  1,
+			Status: "error",
+			Error:  fmt.Sprintf("prepare initial state: %v", err),
+		})
+		return summary, samples, errCounts
+	}
+
+	execd := cRes.Execd
+	var subPauseAckMs, resumePingMs []float64
+
+	for round := 1; round <= spec.Rounds; round++ {
+		rr := RapidImmediateRoundResult{Round: round, Status: "error"}
+		roundMarker := fmt.Sprintf("rapid-r%d-%d", round, time.Now().UnixNano())
+
+		if round > 1 {
+			var deltaCmd string
+			switch {
+			case spec.DeltaDirtyUpperMiB > 0 && spec.Incompressible:
+				deltaCmd = fmt.Sprintf(
+					"printf '%%s' '%s' > /tmp/bench-round-%d.dat && dd if=/dev/urandom of=/tmp/bench-rapid-delta-%d.bin bs=1M count=%d status=none && sync",
+					roundMarker, round, round, spec.DeltaDirtyUpperMiB,
+				)
+			case spec.DeltaDirtyUpperMiB > 0:
+				deltaCmd = fmt.Sprintf(
+					"printf '%%s' '%s' > /tmp/bench-round-%d.dat && dd if=/dev/zero bs=1M count=%d 2>/dev/null | tr '\\0' 'X' > /tmp/bench-rapid-delta-%d.bin && sync",
+					roundMarker, round, spec.DeltaDirtyUpperMiB, round,
+				)
+			default:
+				deltaCmd = fmt.Sprintf("printf '%%s' '%s' > /tmp/bench-round-%d.dat && sync", roundMarker, round)
+			}
+			if _, wErr := client.ExecCommandWithRetry(ctx, execd, deltaCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); wErr != nil {
+				rr.Error = fmt.Sprintf("round %d delta write: %v", round, wErr)
+				summary.SameNodeAllRounds = false
+				summary.Rounds = append(summary.Rounds, rr)
+				errCounts["rapid_loop_write_error"]++
+				break
+			}
+			if spec.DeltaDirtyMemoryMiB > 0 {
+				bgCmd := fmt.Sprintf(
+					"BENCH_RAPID_ROUND=%s python3 -c 'import os, time; bufs = [os.urandom(1024*1024) for _ in range(%d)]; open(\"/tmp/bench-rapid-mem-%d.pid\", \"w\").write(str(os.getpid())); time.sleep(3600)'",
+					roundMarker, spec.DeltaDirtyMemoryMiB, round,
+				)
+				if _, mErr := client.ExecBackground(ctx, execd, bgCmd); mErr != nil {
+					rr.Error = fmt.Sprintf("round %d delta mem start: %v", round, mErr)
+					summary.SameNodeAllRounds = false
+					summary.Rounds = append(summary.Rounds, rr)
+					errCounts["rapid_loop_mem_error"]++
+					break
+				}
+				waitCmd := fmt.Sprintf(
+					"i=0; while [ ! -s /tmp/bench-rapid-mem-%d.pid ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; test -s /tmp/bench-rapid-mem-%d.pid",
+					round, round,
+				)
+				if _, wErr := client.ExecCommand(ctx, execd, waitCmd); wErr != nil {
+					rr.Error = fmt.Sprintf("round %d delta mem pid wait: %v", round, wErr)
+					summary.SameNodeAllRounds = false
+					summary.Rounds = append(summary.Rounds, rr)
+					errCounts["rapid_loop_mem_error"]++
+					break
+				}
+			}
+		}
+
+		// PauseImmediate returns as soon as Pause enters Publishing/LocalConsumable without waiting for Published.
+		pRes, pErr := client.PauseImmediate(ctx, cRes.SandboxID)
+		if pRes != nil {
+			rr.PauseAPIAckMs = pRes.APIAckMs
+			rr.PauseTotalMs = pRes.TotalMs
+		}
+		samples = append(samples, newOperationSample("pause_rapid_immediate", cRes.SandboxID, rr.PauseAPIAckMs, "", pErr))
+		if pErr != nil {
+			rr.Error = fmt.Sprintf("round %d pause: %v", round, pErr)
+			summary.SameNodeAllRounds = false
+			summary.Rounds = append(summary.Rounds, rr)
+			errCode, _, _, _ := ClassifyError(pErr)
+			errCounts[errCode]++
+			break
+		}
+
+		// Immediately resume on the same host while background OCI upload is still in flight.
+		rStart := time.Now()
+		rRes, rErr := client.Resume(ctx, cRes.SandboxID, pollInterval, defaultReadyTimeout)
+		if rRes != nil {
+			rr.ResumeAPIAckMs = rRes.APIAckMs
+			rr.ResumeFirstPingMs = rRes.FirstPingMs
+			execd = rRes.Execd
+		}
+		samples = append(samples, newOperationSample("resume_rapid_immediate", cRes.SandboxID, rr.ResumeFirstPingMs, "", rErr))
+		if rErr != nil {
+			rr.Error = fmt.Sprintf("round %d resume: %v", round, rErr)
+			summary.SameNodeAllRounds = false
+			summary.Rounds = append(summary.Rounds, rr)
+			errCode, _, _, _ := ClassifyError(rErr)
+			errCounts[errCode]++
+			break
+		}
+
+		afterNode, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
+		rr.Node = afterNode
+		rr.SameNode = initialNode != "" && afterNode == initialNode
+		if !rr.SameNode {
+			summary.SameNodeAllRounds = false
+		}
+
+		diskOK, memOK, vErr := verifyRestoredState(ctx, client, execd, baseMarker)
+		if vErr == nil && round > 1 {
+			if mErr := verifyRoundMarker(ctx, client, execd, round, roundMarker); mErr != nil {
+				diskOK = false
+				vErr = mErr
+			}
+		}
+		if vErr == nil && round > 1 && spec.DeltaDirtyMemoryMiB > 0 {
+			checkMemCmd := fmt.Sprintf(
+				"PID=$(cat /tmp/bench-rapid-mem-%d.pid 2>/dev/null); test -n \"$PID\" && kill -0 \"$PID\" 2>/dev/null && tr '\\0' '\\n' < /proc/\"$PID\"/environ 2>/dev/null | grep -qx 'BENCH_RAPID_ROUND=%s'",
+				round, roundMarker,
+			)
+			if _, mErr := client.ExecCommandWithRetry(ctx, execd, checkMemCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); mErr != nil {
+				memOK = false
+				vErr = fmt.Errorf("round %d delta memory process not alive: %w", round, mErr)
+			}
+		}
+		rr.ResumeFirstExecMs = msSince(rStart)
+		rr.DiskMarkerVerified = diskOK
+		rr.MemProcessVerified = memOK
+		if vErr != nil {
+			rr.Error = fmt.Sprintf("round %d verify: %v", round, vErr)
+			summary.Rounds = append(summary.Rounds, rr)
+			errCounts["rapid_loop_verify_error"]++
+			break
+		}
+
+		rr.Status = "ok"
+		summary.RoundsCompleted++
+		summary.Rounds = append(summary.Rounds, rr)
+		if round == 1 {
+			summary.Round1PauseAckMs = rr.PauseAPIAckMs
+		} else {
+			subPauseAckMs = append(subPauseAckMs, rr.PauseAPIAckMs)
+		}
+		resumePingMs = append(resumePingMs, rr.ResumeFirstPingMs)
+	}
+
+	if len(subPauseAckMs) > 0 {
+		dSub := report.ComputeLatencyDist(subPauseAckMs)
+		summary.SubsequentPauseAckP50Ms = dSub.P50Ms
+		summary.SubsequentPauseAckMaxMs = dSub.MaxMs
+	}
+	if len(resumePingMs) > 0 {
+		dRes := report.ComputeLatencyDist(resumePingMs)
+		summary.ResumePingP50Ms = dRes.P50Ms
+		summary.ResumePingP99Ms = dRes.P99Ms
 	}
 	return summary, samples, errCounts
 }
