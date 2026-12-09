@@ -47,8 +47,10 @@ func (q *queue) push(e Event) {
 	if q.ended || !q.queueOverflowLocked() {
 		return
 	}
-	if n := len(q.events); e.Op == OpWrite && n > 0 && q.events[n-1].Op == OpWrite && q.events[n-1].Path == e.Path {
-		return
+	if e.Op == OpWrite && len(q.events) > 0 {
+		if newest := q.events[len(q.events)-1]; newest.Op == OpWrite && newest.Path == e.Path {
+			return
+		}
 	}
 	if len(q.events) >= q.limit {
 		q.lost = true
@@ -70,15 +72,15 @@ func (q *queue) markLost() {
 	q.signal()
 }
 
-// end queues last, if any, even when the queue is full, and then ends the
-// stream with err.
+// end queues last, if any, and then ends the stream with err. Neither last nor
+// a loss before it is dropped, even when the queue is full.
 func (q *queue) end(last *Event, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.ended {
 		return
 	}
-	if q.lost {
+	if !q.queueOverflowLocked() {
 		q.events = append(q.events, overflowEvent())
 		q.lost = false
 	}

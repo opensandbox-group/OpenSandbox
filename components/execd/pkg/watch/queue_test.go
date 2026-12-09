@@ -82,7 +82,7 @@ func TestQueueReportsOverflowOnceDrained(t *testing.T) {
 	require.Equal(t, []Event{{Op: OpCreate, Path: "/a"}, {Op: OpOverflow}}, drain(t, q))
 }
 
-func TestQueueMarkLost(t *testing.T) {
+func TestQueueReportsOneOverflowForRepeatedLosses(t *testing.T) {
 	q := newQueue(4)
 	q.push(Event{Op: OpCreate, Path: "/a"})
 	q.markLost()
@@ -110,6 +110,20 @@ func TestQueueEndDeliversFinalEventPastTheLimit(t *testing.T) {
 	}, drain(t, q))
 	_, err := q.next(context.Background())
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestQueueEndReportsOneOverflowForAdjacentLosses(t *testing.T) {
+	q := newQueue(2)
+	q.push(Event{Op: OpCreate, Path: "/a"})
+	q.markLost()
+	q.push(Event{Op: OpCreate, Path: "/dropped"})
+	q.end(&Event{Op: OpRemove, Path: "/"}, io.EOF)
+
+	require.Equal(t, []Event{
+		{Op: OpCreate, Path: "/a"},
+		{Op: OpOverflow},
+		{Op: OpRemove, Path: "/"},
+	}, drain(t, q))
 }
 
 func TestQueueNextWaitsForEvents(t *testing.T) {

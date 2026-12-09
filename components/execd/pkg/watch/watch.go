@@ -85,9 +85,10 @@ type Watcher struct {
 	stop  func()
 }
 
-// Next returns the next event. After the watched directory itself is removed
-// or renamed, Next returns that event and then io.EOF. Any other end of the
-// watch is reported by an error, after the events queued before it.
+// Next returns the next event, waiting for one until ctx is done. After the
+// watched directory itself is removed or renamed, Next returns that event and
+// then io.EOF. Any other end of the watch is reported by an error, after the
+// events queued before it.
 func (w *Watcher) Next(ctx context.Context) (Event, error) {
 	return w.queue.next(ctx)
 }

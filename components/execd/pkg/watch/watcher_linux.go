@@ -131,10 +131,7 @@ func (t *tree) watchRoot() error {
 		return err
 	}
 	t.rootWD = wd
-	if t.opts.Recursive {
-		return t.addSubdirs(t.root, false)
-	}
-	return nil
+	return t.syncDir(t.root, make(map[int]bool))
 }
 
 func (t *tree) run() {
@@ -227,7 +224,7 @@ func (t *tree) takeMovedTo(cookie uint32) *rawEvent {
 
 func (t *tree) handle(e rawEvent) {
 	if e.mask&unix.IN_Q_OVERFLOW != 0 {
-		t.recover()
+		t.handleOverflow()
 		return
 	}
 	dir, ok := t.dirs[e.wd]
@@ -336,48 +333,27 @@ func (t *tree) report(e Event) {
 	}
 	_, isNew, err := t.addDir(e.Path)
 	t.queue.push(e)
-	if err == nil && isNew {
-		err = t.addSubdirs(e.Path, true)
-	}
-	if err := limitOnly(err); err != nil {
+	if errors.Is(err, ErrLimit) {
 		t.end(nil, err)
+		return
 	}
-}
-
-// addTree watches dir and the directories below it. With reportFound set, it
-// queues OpCreate for every entry it finds below dir.
-func (t *tree) addTree(dir string, reportFound bool) error {
-	_, isNew, err := t.addDir(dir)
-	if err != nil {
-		return limitOnly(err)
+	if err != nil || !isNew {
+		// Gone, unreadable or no longer a directory, or watched already.
+		return
 	}
-	if !isNew {
-		// Already watched through another path, such as a bind mount.
-		return nil
-	}
-	return t.addSubdirs(dir, reportFound)
-}
-
-func (t *tree) addSubdirs(dir string, reportFound bool) error {
-	for _, entry := range t.readDir(dir) {
-		path := filepath.Join(dir, entry.Name())
-		if reportFound {
-			t.queue.push(Event{Op: OpCreate, Path: path, IsDir: entry.IsDir(), Time: time.Now()})
+	for _, entry := range t.readDir(e.Path) {
+		if t.ended {
+			return
 		}
-		if entry.IsDir() {
-			if err := t.addTree(path, reportFound); err != nil {
-				return err
-			}
-		}
+		t.report(Event{Op: OpCreate, Path: filepath.Join(e.Path, entry.Name()), IsDir: entry.IsDir(), Time: time.Now()})
 	}
-	return nil
 }
 
-// recover resynchronizes the watches with the tree after the kernel dropped
-// events, then reports the loss.
-func (t *tree) recover() {
+// handleOverflow resynchronizes the watches with the tree after the kernel
+// dropped events, then reports the loss.
+func (t *tree) handleOverflow() {
 	found := make(map[int]bool)
-	if err := t.resync(t.root, found); err != nil {
+	if err := t.syncDir(t.root, found); err != nil {
 		t.end(nil, err)
 		return
 	}
@@ -388,16 +364,16 @@ func (t *tree) recover() {
 	}
 	for wd := range t.dirs {
 		if !found[wd] {
-			t.removeWatch(wd)
+			t.unwatch(wd)
 		}
 	}
 	t.queue.markLost()
 }
 
-// resync watches dir and, in a recursive watch, the directories below it,
-// recording the current path of every directory it finds, already watched or
-// not.
-func (t *tree) resync(dir string, found map[int]bool) error {
+// syncDir watches dir and, in a recursive watch, the directories below it,
+// recording the current path of each, whether it was watched already or not.
+// found collects their watch descriptors.
+func (t *tree) syncDir(dir string, found map[int]bool) error {
 	wd, _, err := t.addDir(dir)
 	if err != nil {
 		return limitOnly(err)
@@ -412,7 +388,7 @@ func (t *tree) resync(dir string, found map[int]bool) error {
 	}
 	for _, entry := range t.readDir(dir) {
 		if entry.IsDir() {
-			if err := t.resync(filepath.Join(dir, entry.Name()), found); err != nil {
+			if err := t.syncDir(filepath.Join(dir, entry.Name()), found); err != nil {
 				return err
 			}
 		}
@@ -435,7 +411,8 @@ func (t *tree) recheckAccess(wd int, dir string) {
 	t.queue.markLost()
 }
 
-// addDir watches dir and reports whether it was not watched already.
+// addDir watches dir. It returns the watch descriptor and whether dir was not
+// watched already.
 func (t *tree) addDir(dir string) (int, bool, error) {
 	var wd int
 	err := t.control(func(fd int) (err error) {
@@ -453,24 +430,27 @@ func (t *tree) addDir(dir string) (int, bool, error) {
 	}
 	if (t.opts.MaxDirs > 0 && len(t.dirs) >= t.opts.MaxDirs) ||
 		(t.opts.Budget != nil && !t.opts.Budget.Reserve(1)) {
-		_ = t.control(func(fd int) error {
-			_, err := unix.InotifyRmWatch(fd, uint32(wd))
-			return err
-		})
+		t.rmWatch(wd)
 		return 0, false, ErrLimit
 	}
 	t.dirs[wd] = dir
 	return wd, true, nil
 }
 
-func (t *tree) removeWatch(wd int) {
+// unwatch stops watching the directory of wd.
+func (t *tree) unwatch(wd int) {
+	t.rmWatch(wd)
+	t.forget(wd)
+}
+
+func (t *tree) rmWatch(wd int) {
 	_ = t.control(func(fd int) error {
 		_, err := unix.InotifyRmWatch(fd, uint32(wd))
 		return err
 	})
-	t.forget(wd)
 }
 
+// forget drops the bookkeeping for wd once the kernel no longer watches it.
 func (t *tree) forget(wd int) {
 	delete(t.dirs, wd)
 	if t.opts.Budget != nil {
@@ -481,7 +461,7 @@ func (t *tree) forget(wd int) {
 func (t *tree) removeSubtree(dir string) {
 	for wd, path := range t.dirs {
 		if isWithin(path, dir) {
-			t.removeWatch(wd)
+			t.unwatch(wd)
 		}
 	}
 }

@@ -226,22 +226,23 @@ func TestWatchScansNewDirectories(t *testing.T) {
 }
 
 func TestWatchEndsWithRoot(t *testing.T) {
-	for name, change := range map[string]func(root string) error{
-		"removed": os.Remove,
-		"renamed": func(root string) error { return os.Rename(root, root+"-renamed") },
+	for _, tc := range []struct {
+		name   string
+		change func(root string) error
+		op     Op
+	}{
+		{name: "removed", change: os.Remove, op: OpRemove},
+		{name: "renamed", change: func(root string) error { return os.Rename(root, root+"-renamed") }, op: OpRename},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "root")
 			require.NoError(t, os.Mkdir(root, 0o755))
 			w := startWatch(t, root, Options{})
 
-			require.NoError(t, change(root))
+			require.NoError(t, tc.change(root))
 
-			e, err := next(t, w)
-			require.NoError(t, err)
-			require.Equal(t, root, e.Path)
-			require.True(t, e.IsDir)
-			_, err = next(t, w)
+			expectEvents(t, w, Event{Op: tc.op, Path: root, IsDir: true})
+			_, err := next(t, w)
 			require.ErrorIs(t, err, io.EOF)
 		})
 	}
