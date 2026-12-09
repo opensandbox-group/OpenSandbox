@@ -245,9 +245,20 @@ type FullSnapshotCaseSpec struct {
 	CrossNode      bool   `yaml:"crossNode,omitempty" json:"crossNode,omitempty"`
 }
 
+type FullSnapshotRepeatedSpec struct {
+	Rounds                int  `yaml:"rounds" json:"rounds"`
+	InitialDirtyUpperMiB  int  `yaml:"initialDirtyUpperMiB,omitempty" json:"initialDirtyUpperMiB,omitempty"`
+	DeltaDirtyUpperMiB    int  `yaml:"deltaDirtyUpperMiB,omitempty" json:"deltaDirtyUpperMiB,omitempty"`
+	InitialDirtyMemoryMiB int  `yaml:"initialDirtyMemoryMiB,omitempty" json:"initialDirtyMemoryMiB,omitempty"`
+	DeltaDirtyMemoryMiB   int  `yaml:"deltaDirtyMemoryMiB,omitempty" json:"deltaDirtyMemoryMiB,omitempty"`
+	Incompressible        bool `yaml:"incompressible,omitempty" json:"incompressible,omitempty"`
+	CloneLast             bool `yaml:"cloneLast,omitempty" json:"cloneLast,omitempty"`
+}
+
 type FullSnapshotSuiteSpec struct {
-	Cases           []FullSnapshotCaseSpec `yaml:"cases,omitempty" json:"cases,omitempty"`
-	TraceSamplerArg *float64               `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Cases             []FullSnapshotCaseSpec    `yaml:"cases,omitempty" json:"cases,omitempty"`
+	RepeatedSnapshots *FullSnapshotRepeatedSpec `yaml:"repeatedSnapshots,omitempty" json:"repeatedSnapshots,omitempty"`
+	TraceSamplerArg   *float64                  `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ResourceOverrideSpec struct {
@@ -667,6 +678,23 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 			if c.DirtyMemoryMiB < 0 {
 				errs = append(errs, fmt.Errorf("suites.fullSnapshot.cases[%d].dirtyMemoryMiB must be >= 0, got %d", i, c.DirtyMemoryMiB))
+			}
+		}
+		if rs := p.Suites.FullSnapshot.RepeatedSnapshots; rs != nil {
+			if rs.Rounds < 1 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.rounds must be >= 1, got %d", rs.Rounds))
+			}
+			if rs.InitialDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyUpperMiB must be >= 0, got %d", rs.InitialDirtyUpperMiB))
+			}
+			if rs.DeltaDirtyUpperMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyUpperMiB must be >= 0, got %d", rs.DeltaDirtyUpperMiB))
+			}
+			if rs.InitialDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.initialDirtyMemoryMiB must be >= 0, got %d", rs.InitialDirtyMemoryMiB))
+			}
+			if rs.DeltaDirtyMemoryMiB < 0 {
+				errs = append(errs, fmt.Errorf("suites.fullSnapshot.repeatedSnapshots.deltaDirtyMemoryMiB must be >= 0, got %d", rs.DeltaDirtyMemoryMiB))
 			}
 		}
 	}

@@ -64,6 +64,44 @@ type FullSnapshotCaseResult struct {
 	Error                      string  `json:"error,omitempty"`
 }
 
+// FullSnapshotRepeatedRoundResult captures one round of taking repeated Full snapshots
+// against the same live sandbox (exposing diffMemory=true -> false degradation across snapshots).
+type FullSnapshotRepeatedRoundResult struct {
+	Round                 int     `json:"round"`
+	SnapshotID            string  `json:"snapshot_id,omitempty"`
+	SnapshotInitialReason string  `json:"snapshot_initial_reason,omitempty"`
+	SnapshotAPIAckMs      float64 `json:"snapshot_api_ack_ms"`
+	SnapshotPublishedMs   float64 `json:"snapshot_published_ms"`
+	Status                string  `json:"status"` // ok | error
+	Error                 string  `json:"error,omitempty"`
+}
+
+// FullSnapshotRepeatedSummary summarizes repeated Full snapshots on one live sandbox.
+type FullSnapshotRepeatedSummary struct {
+	SourceSandboxID            string                            `json:"source_sandbox_id,omitempty"`
+	SourceNode                 string                            `json:"source_node,omitempty"`
+	RoundsConfigured           int                               `json:"rounds_configured"`
+	RoundsCompleted            int                               `json:"rounds_completed"`
+	InitialDirtyUpperMiB       int                               `json:"initial_dirty_upper_mib"`
+	DeltaDirtyUpperMiB         int                               `json:"delta_dirty_upper_mib"`
+	InitialDirtyMemoryMiB      int                               `json:"initial_dirty_memory_mib"`
+	DeltaDirtyMemoryMiB        int                               `json:"delta_dirty_memory_mib"`
+	Incompressible             bool                              `json:"incompressible"`
+	Round1SnapshotAckMs        float64                           `json:"round1_snapshot_ack_ms,omitempty"`
+	SubsequentSnapshotAckP50Ms float64                           `json:"subsequent_snapshot_ack_p50_ms,omitempty"`
+	SubsequentSnapshotAckMaxMs float64                           `json:"subsequent_snapshot_ack_max_ms,omitempty"`
+	Round1PublishedMs          float64                           `json:"round1_published_ms,omitempty"`
+	SubsequentPublishedP50Ms   float64                           `json:"subsequent_published_p50_ms,omitempty"`
+	SubsequentPublishedMaxMs   float64                           `json:"subsequent_published_max_ms,omitempty"`
+	AckDegradationRatio        float64                           `json:"ack_degradation_ratio,omitempty"`
+	LastCloneSandboxID         string                            `json:"last_clone_sandbox_id,omitempty"`
+	LastCloneFirstPingMs       float64                           `json:"last_clone_first_ping_ms,omitempty"`
+	LastCloneFirstExecMs       float64                           `json:"last_clone_first_exec_ms,omitempty"`
+	LastCloneDiskVerified      bool                              `json:"last_clone_disk_verified,omitempty"`
+	LastCloneMemVerified       bool                              `json:"last_clone_mem_verified,omitempty"`
+	Rounds                     []FullSnapshotRepeatedRoundResult `json:"rounds"`
+}
+
 type fullSnapshotSuite struct {
 	cfg suiteConfig
 }
@@ -80,7 +118,7 @@ func NewFullSnapshotSuite(opts ...SuiteOption) Suite {
 func (s *fullSnapshotSuite) Name() string { return "full-snapshot" }
 
 func (s *fullSnapshotSuite) Description() string {
-	return "Full snapshot create & clone from snapshotId (immediate during Publishing, after Published, cross-node, incompressible dirty upper + guest RAM)"
+	return "Full snapshot create & clone from snapshotId (immediate during Publishing, after Published, cross-node, repeated live snapshots, incompressible dirty upper + guest RAM)"
 }
 
 func (s *fullSnapshotSuite) SupportedRuntimes() []string {
@@ -108,8 +146,17 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 			CrossNode:      true,
 		},
 	}
-	if rc.Profile != nil && rc.Profile.Suites.FullSnapshot != nil && len(rc.Profile.Suites.FullSnapshot.Cases) > 0 {
-		cases = rc.Profile.Suites.FullSnapshot.Cases
+	var repeatedSpec *profile.FullSnapshotRepeatedSpec
+	if rc.Profile != nil && rc.Profile.Suites.FullSnapshot != nil {
+		fs := rc.Profile.Suites.FullSnapshot
+		if fs.RepeatedSnapshots != nil && fs.RepeatedSnapshots.Rounds > 0 {
+			repeatedSpec = fs.RepeatedSnapshots
+		}
+		if len(fs.Cases) > 0 {
+			cases = fs.Cases
+		} else if repeatedSpec != nil {
+			cases = nil
+		}
 	}
 
 	templateID, err := client.ResolveTemplateID(ctx, rc.Profile)
@@ -146,6 +193,8 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 		allClonePingMs     []float64
 		allCloneAPIAckMs   []float64
 		allCloneExecMs     []float64
+		repSnapAPIAckMs    []float64
+		repSnapPublishedMs []float64
 		errCounts          = make(map[string]int)
 		totalOps           int
 		succeededOps       int
@@ -186,6 +235,26 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 		}
 	}
 
+	var repeatedSummary *FullSnapshotRepeatedSummary
+	if repeatedSpec != nil {
+		repSum, repSamples, repErrs := s.runRepeatedSnapshots(ctx, client, rc, templateID, baseImage, limits, pollInterval, *repeatedSpec)
+		repeatedSummary = repSum
+		samples = append(samples, repSamples...)
+		for _, r := range repSum.Rounds {
+			totalOps++
+			if r.Status == "ok" {
+				succeededOps++
+				repSnapAPIAckMs = append(repSnapAPIAckMs, r.SnapshotAPIAckMs)
+				repSnapPublishedMs = append(repSnapPublishedMs, r.SnapshotPublishedMs)
+			} else {
+				failedOps++
+			}
+		}
+		for k, v := range repErrs {
+			errCounts[k] += v
+		}
+	}
+
 	durationSec := time.Since(suiteStart).Seconds()
 	var rps float64
 	if durationSec > 0 {
@@ -209,6 +278,17 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 	if len(crossClonePingMs) > 0 {
 		latencies["t_cross_node_clone_first_ping"] = report.ComputeLatencyDist(crossClonePingMs)
 	}
+	if len(repSnapAPIAckMs) > 0 {
+		latencies["t_repeated_snapshot_api_ack"] = report.ComputeLatencyDist(repSnapAPIAckMs)
+		latencies["t_repeated_snapshot_published"] = report.ComputeLatencyDist(repSnapPublishedMs)
+	}
+
+	extra := map[string]any{
+		"cases": caseResults,
+	}
+	if repeatedSummary != nil {
+		extra["repeated_snapshots"] = repeatedSummary
+	}
 
 	res := &report.SuiteResult{
 		Name:            s.Name(),
@@ -220,9 +300,7 @@ func (s *fullSnapshotSuite) Run(ctx context.Context, rc RunContext) (*report.Sui
 		SucceededOps:    succeededOps,
 		FailedOps:       failedOps,
 		Latencies:       latencies,
-		Extra: map[string]any{
-			"cases": caseResults,
-		},
+		Extra:           extra,
 	}
 	if len(errCounts) > 0 {
 		res.Errors = errCounts
@@ -501,4 +579,276 @@ func (s *fullSnapshotSuite) runCase(
 
 	res.Status = "ok"
 	return res, samples, nil
+}
+
+func (s *fullSnapshotSuite) runRepeatedSnapshots(
+	ctx context.Context,
+	client *BenchClient,
+	rc RunContext,
+	templateID, baseImage string,
+	limits opensandbox.ResourceLimits,
+	pollInterval time.Duration,
+	spec profile.FullSnapshotRepeatedSpec,
+) (*FullSnapshotRepeatedSummary, []OperationSample, map[string]int) {
+	summary := &FullSnapshotRepeatedSummary{
+		RoundsConfigured:      spec.Rounds,
+		InitialDirtyUpperMiB:  spec.InitialDirtyUpperMiB,
+		DeltaDirtyUpperMiB:    spec.DeltaDirtyUpperMiB,
+		InitialDirtyMemoryMiB: spec.InitialDirtyMemoryMiB,
+		DeltaDirtyMemoryMiB:   spec.DeltaDirtyMemoryMiB,
+		Incompressible:        spec.Incompressible,
+	}
+	var samples []OperationSample
+	errCounts := make(map[string]int)
+
+	src, err := client.CreateSandbox(ctx, CreateOptions{
+		TemplateID:            templateID,
+		Image:                 baseImage,
+		ResourceLimits:        limits,
+		ReadinessPollInterval: pollInterval,
+		SkipFirstExec:         true,
+		Metadata: map[string]string{
+			"bench-suite":  s.Name(),
+			"bench-run-id": rc.RunID,
+			"bench-case":   "repeated-snapshots",
+		},
+	})
+	if src != nil && src.SandboxID != "" {
+		summary.SourceSandboxID = src.SandboxID
+		defer client.BestEffortDelete(src.SandboxID)
+	}
+	if err != nil {
+		errCode, _, _, _ := ClassifyError(err)
+		errCounts[errCode]++
+		summary.Rounds = append(summary.Rounds, FullSnapshotRepeatedRoundResult{
+			Round:  1,
+			Status: "error",
+			Error:  fmt.Sprintf("create source sandbox: %v", err),
+		})
+		return summary, samples, errCounts
+	}
+	summary.SourceNode, _ = client.GetSandboxNode(ctx, src.SandboxID)
+
+	baseMarker := fmt.Sprintf("osb-repsnap-%d", time.Now().UnixNano())
+	if err := preparePauseState(ctx, client, src.Execd, baseMarker, spec.InitialDirtyUpperMiB, spec.InitialDirtyMemoryMiB, spec.Incompressible); err != nil {
+		errCode, _, _, _ := ClassifyError(err)
+		errCounts[errCode]++
+		summary.Rounds = append(summary.Rounds, FullSnapshotRepeatedRoundResult{
+			Round:  1,
+			Status: "error",
+			Error:  fmt.Sprintf("prepare source state: %v", err),
+		})
+		return summary, samples, errCounts
+	}
+
+	runCtx, runCancel := context.WithTimeout(ctx, 15*time.Second)
+	running := false
+	for runCtx.Err() == nil {
+		if info, gErr := client.lifecycle.GetSandbox(runCtx, src.SandboxID); gErr == nil && info.Status.State == opensandbox.StateRunning {
+			running = true
+			break
+		}
+		_ = sleepWithContext(runCtx, 100*time.Millisecond)
+	}
+	runCancel()
+	if !running {
+		errCounts["wait_running_timeout"]++
+		summary.Rounds = append(summary.Rounds, FullSnapshotRepeatedRoundResult{
+			Round:  1,
+			Status: "error",
+			Error:  fmt.Sprintf("source sandbox %s did not reach Running within 15s before snapshot", src.SandboxID),
+		})
+		return summary, samples, errCounts
+	}
+
+	var createdSnapIDs []string
+	defer func() {
+		for i := len(createdSnapIDs) - 1; i >= 0; i-- {
+			client.BestEffortDeleteSnapshot(createdSnapIDs[i])
+		}
+	}()
+
+	var lastSnapID, lastRoundMarker string
+	var lastRound int
+	var subAckMs, subPubMs []float64
+
+	for round := 1; round <= spec.Rounds; round++ {
+		rr := FullSnapshotRepeatedRoundResult{Round: round, Status: "error"}
+		roundMarker := fmt.Sprintf("repsnap-r%d-%d", round, time.Now().UnixNano())
+
+		if round > 1 {
+			var deltaCmd string
+			switch {
+			case spec.DeltaDirtyUpperMiB > 0 && spec.Incompressible:
+				deltaCmd = fmt.Sprintf(
+					"printf '%%s' '%s' > /tmp/bench-round-%d.dat && dd if=/dev/urandom of=/tmp/bench-repsnap-delta-%d.bin bs=1M count=%d status=none && sync",
+					roundMarker, round, round, spec.DeltaDirtyUpperMiB,
+				)
+			case spec.DeltaDirtyUpperMiB > 0:
+				deltaCmd = fmt.Sprintf(
+					"printf '%%s' '%s' > /tmp/bench-round-%d.dat && dd if=/dev/zero bs=1M count=%d 2>/dev/null | tr '\\0' 'X' > /tmp/bench-repsnap-delta-%d.bin && sync",
+					roundMarker, round, spec.DeltaDirtyUpperMiB, round,
+				)
+			default:
+				deltaCmd = fmt.Sprintf("printf '%%s' '%s' > /tmp/bench-round-%d.dat && sync", roundMarker, round)
+			}
+			if _, wErr := client.ExecCommandWithRetry(ctx, src.Execd, deltaCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); wErr != nil {
+				rr.Error = fmt.Sprintf("round %d delta write: %v", round, wErr)
+				summary.Rounds = append(summary.Rounds, rr)
+				errCounts["repeated_snapshot_write_error"]++
+				break
+			}
+			if spec.DeltaDirtyMemoryMiB > 0 {
+				bgCmd := fmt.Sprintf(
+					"BENCH_REPSNAP_ROUND=%s python3 -c 'import os, time; bufs = [os.urandom(1024*1024) for _ in range(%d)]; open(\"/tmp/bench-repsnap-mem-%d.pid\", \"w\").write(str(os.getpid())); time.sleep(3600)'",
+					roundMarker, spec.DeltaDirtyMemoryMiB, round,
+				)
+				if _, mErr := client.ExecBackground(ctx, src.Execd, bgCmd); mErr != nil {
+					rr.Error = fmt.Sprintf("round %d delta mem start: %v", round, mErr)
+					summary.Rounds = append(summary.Rounds, rr)
+					errCounts["repeated_snapshot_mem_error"]++
+					break
+				}
+				waitCmd := fmt.Sprintf(
+					"i=0; while [ ! -s /tmp/bench-repsnap-mem-%d.pid ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; test -s /tmp/bench-repsnap-mem-%d.pid",
+					round, round,
+				)
+				if _, wErr := client.ExecCommand(ctx, src.Execd, waitCmd); wErr != nil {
+					rr.Error = fmt.Sprintf("round %d delta mem pid wait: %v", round, wErr)
+					summary.Rounds = append(summary.Rounds, rr)
+					errCounts["repeated_snapshot_mem_error"]++
+					break
+				}
+			}
+		}
+
+		snapStart := time.Now()
+		snapName := fmt.Sprintf("bench-repsnap-r%d-%d", round, time.Now().UnixNano())
+		snapInfo, sErr := client.lifecycle.CreateSnapshot(ctx, src.SandboxID, opensandbox.CreateSnapshotRequest{
+			Name: snapName,
+			Mode: opensandbox.SnapshotModeFull,
+		})
+		rr.SnapshotAPIAckMs = msSince(snapStart)
+		samples = append(samples, newOperationSample("full_snapshot_repeated_create", src.SandboxID, rr.SnapshotAPIAckMs, "", sErr))
+		if sErr != nil {
+			rr.Error = fmt.Sprintf("round %d create snapshot: %v", round, sErr)
+			summary.Rounds = append(summary.Rounds, rr)
+			errCode, _, _, _ := ClassifyError(sErr)
+			errCounts[errCode]++
+			break
+		}
+		rr.SnapshotID = snapInfo.ID
+		rr.SnapshotInitialReason = snapInfo.Status.Reason
+		createdSnapIDs = append(createdSnapIDs, snapInfo.ID)
+
+		if snapInfo.Status.State != opensandbox.SnapshotStateReady {
+			consCtx, consCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+			consInfo, cErr := client.WaitSnapshotConsumable(consCtx, snapInfo.ID, pollInterval)
+			consCancel()
+			if cErr != nil {
+				rr.Error = fmt.Sprintf("round %d wait consumable: %v", round, cErr)
+				summary.Rounds = append(summary.Rounds, rr)
+				errCode, _, _, _ := ClassifyError(cErr)
+				errCounts[errCode]++
+				break
+			}
+			rr.SnapshotAPIAckMs = msSince(snapStart)
+			rr.SnapshotInitialReason = consInfo.Status.Reason
+		}
+
+		pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+		_, pErr := client.WaitSnapshotPublished(pubCtx, snapInfo.ID, pollInterval)
+		pubCancel()
+		rr.SnapshotPublishedMs = msSince(snapStart)
+		samples = append(samples, newOperationSample("full_snapshot_repeated_published", src.SandboxID, rr.SnapshotPublishedMs, "", pErr))
+		if pErr != nil {
+			rr.Error = fmt.Sprintf("round %d wait published: %v", round, pErr)
+			summary.Rounds = append(summary.Rounds, rr)
+			errCode, _, _, _ := ClassifyError(pErr)
+			errCounts[errCode]++
+			break
+		}
+
+		rr.Status = "ok"
+		summary.RoundsCompleted++
+		summary.Rounds = append(summary.Rounds, rr)
+		lastSnapID = snapInfo.ID
+		lastRoundMarker = roundMarker
+		lastRound = round
+		if round == 1 {
+			summary.Round1SnapshotAckMs = rr.SnapshotAPIAckMs
+			summary.Round1PublishedMs = rr.SnapshotPublishedMs
+		} else {
+			subAckMs = append(subAckMs, rr.SnapshotAPIAckMs)
+			subPubMs = append(subPubMs, rr.SnapshotPublishedMs)
+		}
+	}
+
+	if len(subAckMs) > 0 {
+		dAck := report.ComputeLatencyDist(subAckMs)
+		dPub := report.ComputeLatencyDist(subPubMs)
+		summary.SubsequentSnapshotAckP50Ms = dAck.P50Ms
+		summary.SubsequentSnapshotAckMaxMs = dAck.MaxMs
+		summary.SubsequentPublishedP50Ms = dPub.P50Ms
+		summary.SubsequentPublishedMaxMs = dPub.MaxMs
+		if summary.Round1SnapshotAckMs > 0 {
+			summary.AckDegradationRatio = dAck.P50Ms / summary.Round1SnapshotAckMs
+		}
+	}
+
+	if spec.CloneLast && lastSnapID != "" && summary.RoundsCompleted == spec.Rounds {
+		cloneStart := time.Now()
+		clone, cErr := client.CreateSandbox(ctx, CreateOptions{
+			SnapshotID:            lastSnapID,
+			ResourceLimits:        limits,
+			ReadinessPollInterval: pollInterval,
+			SkipFirstExec:         true,
+			Metadata: map[string]string{
+				"bench-suite":  s.Name(),
+				"bench-run-id": rc.RunID,
+				"bench-case":   "repeated-snapshots-clone-last",
+			},
+		})
+		if clone != nil && clone.SandboxID != "" {
+			summary.LastCloneSandboxID = clone.SandboxID
+			defer client.BestEffortDelete(clone.SandboxID)
+			summary.LastCloneFirstPingMs = clone.FirstPingMs
+		}
+		if cErr != nil {
+			errCounts["repeated_snapshot_clone_error"]++
+			summary.Rounds[len(summary.Rounds)-1].Status = "error"
+			summary.Rounds[len(summary.Rounds)-1].Error = fmt.Sprintf("clone last snapshot: %v", cErr)
+			return summary, samples, errCounts
+		}
+		diskOK, memOK, vErr := verifyRestoredState(ctx, client, clone.Execd, baseMarker)
+		// Capture immediately after verifyRestoredState, matching the single-snapshot cases:
+		// verifyRestoredState itself runs the clone's first exec, while the round-marker and
+		// delta-memory checks below are extra round trips that must stay out of the measurement.
+		summary.LastCloneFirstExecMs = msSince(cloneStart)
+		if vErr == nil && lastRound > 1 {
+			if mErr := verifyRoundMarker(ctx, client, clone.Execd, lastRound, lastRoundMarker); mErr != nil {
+				diskOK = false
+				vErr = mErr
+			}
+		}
+		if vErr == nil && lastRound > 1 && spec.DeltaDirtyMemoryMiB > 0 {
+			checkMemCmd := fmt.Sprintf(
+				"PID=$(cat /tmp/bench-repsnap-mem-%d.pid 2>/dev/null); test -n \"$PID\" && kill -0 \"$PID\" 2>/dev/null && tr '\\0' '\\n' < /proc/\"$PID\"/environ 2>/dev/null | grep -qx 'BENCH_REPSNAP_ROUND=%s'",
+				lastRound, lastRoundMarker,
+			)
+			if _, mErr := client.ExecCommandWithRetry(ctx, clone.Execd, checkMemCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); mErr != nil {
+				memOK = false
+				vErr = fmt.Errorf("last clone round %d delta memory process not alive: %w", lastRound, mErr)
+			}
+		}
+		summary.LastCloneDiskVerified = diskOK
+		summary.LastCloneMemVerified = memOK
+		if vErr != nil {
+			errCounts["repeated_snapshot_verify_error"]++
+			summary.Rounds[len(summary.Rounds)-1].Status = "error"
+			summary.Rounds[len(summary.Rounds)-1].Error = fmt.Sprintf("verify last clone: %v", vErr)
+		}
+	}
+
+	return summary, samples, errCounts
 }
