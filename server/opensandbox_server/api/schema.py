@@ -1166,8 +1166,8 @@ class CreateSandboxRequest(BaseModel):
         None,
         description=(
             "Optional outbound network policy. Shape matches the egress sidecar /policy endpoint. "
-            "Empty/omitted means allow-all until updated. Not supported together with "
-            "extensions.poolRef because pooled pods are pre-created."
+            "Empty/omitted means allow-all until updated. With an explicit extensions.poolRef, "
+            "requires a DNS-mode pool with authenticated claim binding, non-restarting pods and Delete recycling."
         ),
     )
     credential_proxy: Optional[CredentialProxyConfig] = Field(

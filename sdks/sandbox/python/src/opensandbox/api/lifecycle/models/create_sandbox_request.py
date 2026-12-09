@@ -59,7 +59,11 @@ class CreateSandboxRequest:
     optional; when omitted, the server creates a per-allocation task using
     `['tail', '-f', '/dev/null']`. The Pool must run task-executor and provide
     bootstrap plus execd.
-    `snapshotId`, `networkPolicy`, `platform`, `volumes`, and
+    `networkPolicy` is supported for DNS-mode pools with authenticated claim binding,
+    non-restarting pods and Delete recycling. The optional `extensions.poolEgressToken`
+    supplies a fresh 32-byte lowercase hex claim credential; otherwise the server
+    generates one. Claim binding must complete before task execution.
+    `snapshotId`, `platform`, `volumes`, and
     `credentialProxy.enabled` must not be provided together with `poolRef`.
 
     **Note**: API Key authentication is required via the `OPEN-SANDBOX-API-KEY` header.

@@ -35,9 +35,6 @@ const claimTokenAnnotation = "opensandbox.io/egress-auth-token"
 
 func (r *BatchSandboxReconciler) bindPoolEgress(ctx context.Context, claim *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) error {
 	raw, present := claim.Annotations[claimPolicyAnnotation]
-	if claim.Spec.PoolRef == "" {
-		return nil
-	}
 	if !present {
 		for _, pod := range pods {
 			for _, container := range pod.Spec.Containers {
@@ -54,12 +51,16 @@ func (r *BatchSandboxReconciler) bindPoolEgress(ctx context.Context, claim *sand
 	if claim.UID == "" || len(token) < 32 || !json.Valid([]byte(raw)) {
 		return errors.New("invalid pool egress binding")
 	}
-	pool := new(sandboxv1alpha1.Pool)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: claim.Namespace, Name: claim.Spec.PoolRef}, pool); err != nil {
-		return errors.New("pool egress requires an explicit existing pool")
-	}
-	if pool.Spec.RecycleStrategy == nil || pool.Spec.RecycleStrategy.Type != sandboxv1alpha1.RecycleTypeDelete {
-		return errors.New("pool egress requires delete-on-release")
+	// Pause copies the pool template into the claim and clears PoolRef.
+	// The restored sidecar still needs binding, but its pod is no longer recycled.
+	if claim.Spec.PoolRef != "" {
+		pool := new(sandboxv1alpha1.Pool)
+		if err := r.Get(ctx, types.NamespacedName{Namespace: claim.Namespace, Name: claim.Spec.PoolRef}, pool); err != nil {
+			return errors.New("pool egress requires an explicit existing pool")
+		}
+		if pool.Spec.RecycleStrategy == nil || pool.Spec.RecycleStrategy.Type != sandboxv1alpha1.RecycleTypeDelete {
+			return errors.New("pool egress requires delete-on-release")
+		}
 	}
 	for _, pod := range pods {
 		if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {

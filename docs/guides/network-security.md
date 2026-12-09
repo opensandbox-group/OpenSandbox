@@ -203,7 +203,7 @@ mode = "dns+nft"
 
 ### 4. Roll out and maintain
 
-On Kubernetes and Docker alike, the server creates the egress sidecar **only when the sandbox creation request carries a `networkPolicy`** — a request without one gets no sidecar at all (the server logs that egress settings are ignored) and sits outside every control on this page, no matter what image `[egress]` points to. To make the baseline universal for pod sandboxes, require every creation request to include a policy: a permissive `defaultAction: allow` policy is enough to trigger injection and changes nothing for user traffic except where the operator floor applies. Pooled sandboxes cannot carry a per-request policy (`poolRef` + `networkPolicy` is rejected) — their controls must ride the pool template. To change rules afterwards: edit the files, rebuild the image, update `[egress].image`, and roll the server; running sandboxes keep the image their sidecar started with until recreated.
+On Kubernetes and Docker alike, the server creates the egress sidecar **only when the sandbox creation request carries a `networkPolicy`** — a request without one gets no sidecar at all (the server logs that egress settings are ignored) and sits outside every control on this page, no matter what image `[egress]` points to. To make the baseline universal for pod sandboxes, require every creation request to include a policy: a permissive `defaultAction: allow` policy is enough to trigger injection and changes nothing for user traffic except where the operator floor applies. For pooled sandboxes, configure the sidecar in the pool template. An explicitly selected DNS-mode pool can also enforce a [per-claim policy](/guides/pool-claim-egress). To change rules afterwards: edit the files, rebuild the image, update `[egress].image`, and roll the server; running sandboxes keep the image their sidecar started with until recreated.
 
 Defense in depth you get for free: the sandbox container's `NET_ADMIN` capability is dropped by the server, and the sidecar is the pod's only holder — the workload cannot uninstall the enforcement it lives under.
 
@@ -271,7 +271,7 @@ The egress polls the rule files' mtime every minute (matched to the kubelet Conf
 
 ### Pool-mode note
 
-Per-request `networkPolicy` is rejected for sandboxes allocated from a pre-warmed Pool via `extensions.poolRef` — pool pods exist before the request, so the server cannot inject a sidecar for one allocation. That is exactly why the ConfigMap path matters: put the required controls in the pool template (the rules mount) and every sandbox allocated from that pool inherits them.
+Mount the required operator rules in the pool template so every allocation inherits them. To apply a per-request `networkPolicy` as well, configure [authenticated pool claim binding](/guides/pool-claim-egress).
 
 ## Allowing legitimate in-cluster services
 

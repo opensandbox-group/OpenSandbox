@@ -261,7 +261,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if taskStrategy.NeedTaskScheduling() && !skipTaskScheduling {
-		ts, err := r.reconcileTasks(ctx, batchSbx, pods)
+		ts, err := r.reconcileTasks(ctx, batchSbx, pods, &runtimeView)
 		if err != nil {
 			aggErrors = append(aggErrors, err)
 		} else if ts != nil {
@@ -442,8 +442,19 @@ func (r *BatchSandboxReconciler) reconcileTasks(
 	ctx context.Context,
 	batchSbx *sandboxv1alpha1.BatchSandbox,
 	pods []*corev1.Pod,
+	view *runtimeView,
 ) (*taskScheduleResult, error) {
 	if err := r.bindPoolEgress(ctx, batchSbx, pods); err != nil {
+		view.endpointIPs = []string{}
+		view.status.Ready = 0
+		if view.status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed {
+			view.status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+			if view.resumeCompleted {
+				view.status.Phase = sandboxv1alpha1.BatchSandboxPhaseResuming
+				view.resumeCompleted = false
+			}
+			applyBatchSandboxPhaseConditions(view.status)
+		}
 		return nil, err
 	}
 	sch, err := r.getTaskScheduler(ctx, batchSbx, pods)
