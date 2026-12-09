@@ -104,6 +104,7 @@ async function collectBytes(
 function toReadableStream(
   it: AsyncIterable<Uint8Array>,
   cancelSource: () => Promise<void>,
+  highWaterMark = 1,
 ): ReadableStream<Uint8Array> {
   const iterator = it[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>({
@@ -119,7 +120,7 @@ function toReadableStream(
       await cancelSource();
       await iterator.return?.();
     },
-  });
+  }, { highWaterMark });
 }
 
 function basename(p: string): string {
@@ -528,11 +529,20 @@ export class FilesystemAdapter implements SandboxFiles {
         file: data,
         fileReader,
       });
-      const stream = toReadableStream(bodyIt, async () => {
-        // Cancel a pending source read before returning from the multipart
-        // generator; otherwise iterator.return() waits behind that read.
-        await fileReader.current?.cancel().catch(() => undefined);
-      });
+      const RS: any = ReadableStream as any;
+      const stream = isReadableStream(data)
+        ? toReadableStream(bodyIt, async () => {
+            // Cancel a pending source read before returning from the multipart
+            // generator; otherwise iterator.return() waits behind that read.
+            await fileReader.current?.cancel().catch(() => undefined);
+          })
+        : typeof RS?.from === "function"
+          ? RS.from(bodyIt)
+          : toReadableStream(
+              bodyIt,
+              async () => undefined,
+              0,
+            );
 
       const res = await this.uploadFetch(url, {
         method: "POST",

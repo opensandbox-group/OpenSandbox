@@ -199,3 +199,54 @@ test("Node streaming upload cancels its source while a read is pending", async (
   assert.equal(bodyCancellationCompleted, true);
   assert.equal(sourceCancelled, true);
 });
+
+test("Node streaming upload does not prefetch async iterable chunks", async () => {
+  let sourceNextPending = false;
+  let sourceFinalized = false;
+  let resolveSourceNext;
+  const sourceNext = new Promise((resolve) => {
+    resolveSourceNext = resolve;
+  });
+  async function* source() {
+    try {
+      yield new Uint8Array([1]);
+      sourceNextPending = true;
+      await sourceNext;
+      yield new Uint8Array([2]);
+    } finally {
+      sourceFinalized = true;
+    }
+  }
+
+  let bodyCancellationCompleted = false;
+  let sourceNextPendingBeforeCancellation = false;
+  const fetchImpl = async (_input, init) => {
+    const reader = init.body.getReader();
+    // The multipart prefix has eight chunks before the first file chunk.
+    for (let i = 0; i < 9; i += 1) {
+      const { done } = await reader.read();
+      assert.equal(done, false);
+    }
+    await sleep(0);
+    sourceNextPendingBeforeCancellation = sourceNextPending;
+
+    const cancellation = reader.cancel();
+    bodyCancellationCompleted = await Promise.race([
+      cancellation.then(() => true),
+      sleep(50).then(() => false),
+    ]);
+    resolveSourceNext();
+    await Promise.race([cancellation, sleep(50)]);
+    return new Response("early rejection", { status: 413 });
+  };
+  const opts = { baseUrl: BASE_URL, fetch: fetchImpl, uploadFetch: fetchImpl };
+  const files = new FilesystemAdapter(createExecdClient(opts), opts);
+
+  await assert.rejects(files.writeFiles([
+    { path: "/tmp/pending.bin", data: source() },
+  ]));
+  assert.equal(sourceNextPendingBeforeCancellation, false);
+  assert.equal(bodyCancellationCompleted, true, `next pending: ${sourceNextPending}`);
+  assert.equal(sourceNextPending, false);
+  assert.equal(sourceFinalized, true);
+});
