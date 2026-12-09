@@ -29,7 +29,9 @@ def _ep(addr: str) -> SandboxEndpoint:
 
 @pytest.mark.parametrize("cache_type", [EndpointCache, AsyncEndpointCache])
 @pytest.mark.parametrize("replace", [False, True])
-def test_cache_entries_are_isolated(cache_type, replace):
+def test_cache_entries_are_isolated(
+    cache_type: type[EndpointCache] | type[AsyncEndpointCache], replace: bool
+) -> None:
     cache = cache_type(maxsize=10, ttl=60.0)
     key = ("sb-1", 8080, False)
     if replace:
