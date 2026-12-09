@@ -26,7 +26,7 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 |-------|------------------|
 | `schedule-burst` | Create latency (`t_api_ack`, `t_first_ping`) and throughput across concurrency steps (`c=1..128`) |
 | `steady-churn` | Sustained fixed-RPS create/delete churn, tail latency, and slot conservation |
-| `pause-resume` | Full checkpoint pause/resume matrix (warm, cache-evicted, cross-node, dirty-upper), incompressible heavy dirty-upper + dirty-memory cases (`heavyCases`, including FSEP-0007 `immediate-resume` during `Publishing`), same-node concurrent pause contention (`concurrentPause`), repeated same-host `rapidImmediateLoop` rounds, and 24-layer squash chain |
+| `pause-resume` | Full checkpoint pause/resume matrix (`warm`, `warm-settled`, `cache-evicted`, `cross-node`, dirty-upper), incompressible heavy dirty-upper + dirty-memory cases (`heavyCases`, including settled warm and FSEP-0007 `immediate-resume` during `Publishing`), same-node concurrent pause contention (`concurrentPause`), repeated same-host `rapidImmediateLoop` rounds, and 24-layer squash chain |
 | `full-snapshot` | Full snapshot create (`mode=full`) and clone from `snapshotId` across baseline and incompressible heavy dirty-upper + dirty-memory workloads (`512 MiB` + `1024 MiB`), covering immediate clone during `Publishing` (FSEP-0007), clone after `Published`, cross-node clone, repeated live snapshots (`repeatedSnapshots`), and disk + live memory continuity verification |
 | `rootfs-only-restore` | RootfsOnly snapshot create/fork across multi-GiB dirty uppers (`16 / 256 / 1024 / 4096 MiB` on a `20 GiB` sparse rootfs template), continuous external `execd` `/ping` + `/command` health/downtime probing (`source_health`), warm/cold cache, fan-out, cross-node, and resource overrides |
 | `wake-storm` | Auto-pause plus concurrent ingress fan-out and singleflight wake bursts (requires Redis) |
@@ -39,6 +39,12 @@ See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-com
 Each `density-ramp` stage reports `memory_delta_covered_sandboxes` alongside `live_sandboxes`. A sandbox is covered when its node is known and that node has valid `MemAvailable`, `Slab`, and `SUnreclaim` readings at both baseline and the stage. Coverage uses placements from the batch lookup and successful GET requests for unresolved sandboxes in the stage's telemetry sample of up to 32 sandboxes. The three per-sandbox delta fields (`delta_mem_available_mib_per_sbx`, `delta_slab_mib_per_sbx`, and `delta_sunreclaim_mib_per_sbx`) are present only when every live sandbox is covered and at least one is live. A reported `0` is a valid delta. When a delta is missing, Markdown and HTML reports show `N/A (covered/total)` where coverage is available.
 
 If any final sandbox placements are unknown, the placement summary merges the known nodes with GET results for unresolved sandboxes in a sample of up to 64 live sandboxes.
+
+### Settled same-node warm resume (`warm-settled`)
+
+The `pause-resume` suite supports a `warm-settled` mode (for both `modes` matrix cells and `heavyCases`) that waits for `PublishWaiter.WaitSandboxPublished` (`status.runtime.state == Paused`) after `Pause` returns before issuing a same-node `Resume`. Under provisional checkpoints and async pause teardown, this separates settled idle-pause warm restores from immediate resumes that overlap in-flight background packing or reaping. `warm-settled` requires an in-cluster `PublishWaiter` hook (failing explicitly rather than silently skipping the wait when unavailable) and asserts that before/after nodes are resolved and equal so soft-affinity cross-node drift never skews same-node warm timings.
+
+The reference profile (`fast-sandbox-overlaybd-ref.yaml`) adds `warm-settled` to `pauseResume.modes` (+3 matrix cells) and `incompressible-512m-1g-warm-settled` to `pauseResume.heavyCases` (+1 heavy case), so `pause-resume` operation counts, latency distributions, duration, and throughput differ from archived baselines recorded before this mode existed: account for the extra settled cases when comparing `report.json` bundles across releases.
 
 ### Rapid same-host loop (`rapidImmediateLoop`)
 

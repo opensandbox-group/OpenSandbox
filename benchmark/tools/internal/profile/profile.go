@@ -636,9 +636,9 @@ func (p *BenchmarkProfile) Validate() error {
 				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].dirtyMemoryMiB must be >= 0, got %d", i, hc.DirtyMemoryMiB))
 			}
 			switch hc.Mode {
-			case "", "warm", "immediate-resume", "cache-evicted", "cross-node":
+			case "", "warm", "warm-settled", "immediate-resume", "cache-evicted", "cross-node":
 			default:
-				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].mode must be one of warm|immediate-resume|cache-evicted|cross-node, got %q", i, hc.Mode))
+				errs = append(errs, fmt.Errorf("suites.pauseResume.heavyCases[%d].mode must be one of warm|warm-settled|immediate-resume|cache-evicted|cross-node, got %q", i, hc.Mode))
 			}
 		}
 		if cp := p.Suites.PauseResume.ConcurrentPause; cp != nil {
