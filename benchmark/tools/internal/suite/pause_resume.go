@@ -457,6 +457,20 @@ func (s *pauseResumeSuite) runMatrixCase(
 	}
 
 	// Mode-specific pre-resume action.
+	// On FSEP-0007, Pause returns once the checkpoint is locally consumable (runtime.state=Publishing)
+	// while the remote OCI upload continues in the background. Both cache-evicted and cross-node
+	// modes discard or isolate the source node's local state, so wait until the upload finishes.
+	if (mode == "cache-evicted" || mode == "cross-node") && hooks.PublishWaiter != nil {
+		pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
+		pubErr := hooks.PublishWaiter.WaitSandboxPublished(pubCtx, cRes.SandboxID, pollInterval)
+		pubCancel()
+		if pubErr != nil {
+			caseRes.Error = fmt.Sprintf("wait published before %s: %v", mode, pubErr)
+			samples = append(samples, newOperationSample("pause_publish_wait_"+mode, cRes.SandboxID, 0, "", pubErr))
+			return caseRes, samples, pubErr
+		}
+	}
+
 	switch mode {
 	case "cache-evicted":
 		if hooks.CacheEvictor == nil {
