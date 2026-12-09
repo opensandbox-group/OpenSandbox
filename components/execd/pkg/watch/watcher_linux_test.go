@@ -18,6 +18,8 @@ package watch
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -343,7 +345,7 @@ func TestTreePairsRenameAcrossOtherEvents(t *testing.T) {
 		{wd: wd, mask: unix.IN_CREATE, name: "x"},
 		{wd: wd, mask: unix.IN_MOVED_TO, cookie: 7, name: "b"},
 	}
-	tr.process(false)
+	tr.process(time.Time{})
 	require.Equal(t, []Event{
 		{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: filepath.Join(root, "b")},
 		{Op: OpCreate, Path: filepath.Join(root, "x")},
@@ -354,9 +356,9 @@ func TestTreePairsRenameAcrossOtherEvents(t *testing.T) {
 		{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 9, name: "c"},
 		{wd: wd, mask: unix.IN_CREATE, name: "y"},
 	}
-	tr.process(false)
+	tr.process(time.Time{})
 	require.Empty(t, drain(t, tr.queue))
-	tr.process(true)
+	tr.process(time.Now())
 	require.Equal(t, []Event{
 		{Op: OpRename, Path: filepath.Join(root, "c")},
 		{Op: OpCreate, Path: filepath.Join(root, "y")},
@@ -402,4 +404,122 @@ func TestIsWithin(t *testing.T) {
 	require.True(t, isWithin("/a/b/c", "/a/b"))
 	require.False(t, isWithin("/a/bc", "/a/b"))
 	require.False(t, isWithin("/a", "/a/b"))
+}
+
+func TestWatchReportsMoveOutDuringSustainedActivity(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "d")
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	w := startWatch(t, root, Options{Recursive: true})
+
+	// Two files in turn, so the kernel cannot merge the writes and its queue
+	// is rarely empty.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ctx.Err() == nil; i++ {
+			_ = os.WriteFile(filepath.Join(root, fmt.Sprintf("f%d", i%2)), []byte("x"), 0o644)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.NoError(t, os.Rename(dir, filepath.Join(t.TempDir(), "d")))
+	expectEventually(t, w, Event{Op: OpRename, Path: dir, IsDir: true})
+}
+
+func TestWatchSkipsDirectoriesItCannotSearch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search any directory")
+	}
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	writeFile(t, filepath.Join(sub, "f"))
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+	budget := NewBudget(10)
+	w := startWatch(t, root, Options{Recursive: true, Budget: budget})
+
+	require.NoError(t, os.Chmod(sub, 0o600))
+	var got []Event
+	for range 2 {
+		e, err := next(t, w)
+		require.NoError(t, err)
+		got = append(got, e)
+	}
+	require.ElementsMatch(t, []Event{{Op: OpChmod, Path: sub, IsDir: true}, {Op: OpOverflow}}, got)
+
+	// Readable but still not searchable: a listing could not show its
+	// entries, so it is not watched again.
+	require.NoError(t, os.Chmod(sub, 0o640))
+	expectEvents(t, w, Event{Op: OpChmod, Path: sub, IsDir: true})
+	expectQuiet(t, w)
+	require.Equal(t, 1, budgetUsed(budget))
+}
+
+func TestWatchFollowsExchangedDirectories(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	require.NoError(t, os.MkdirAll(filepath.Join(a, "suba"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(b, "subb"), 0o755))
+	w := startWatch(t, root, Options{Recursive: true})
+
+	err := unix.Renameat2(unix.AT_FDCWD, a, unix.AT_FDCWD, b, unix.RENAME_EXCHANGE)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
+		t.Skip("the file system cannot exchange directories")
+	}
+	require.NoError(t, err)
+
+	later := filepath.Join(b, "suba", "later")
+	writeFile(t, later)
+	expectEventually(t, w, Event{Op: OpCreate, Path: later})
+}
+
+func TestTreeWatchesDirectoryRenamedBeforeItsCreateWasRead(t *testing.T) {
+	root := t.TempDir()
+	tr := newTestTree(t, root, Options{Recursive: true})
+	// mkdir a, then mv a b, before either event is read.
+	b := filepath.Join(root, "b")
+	require.NoError(t, os.Mkdir(b, 0o755))
+	writeFile(t, filepath.Join(b, "x"))
+
+	tr.held = []rawEvent{
+		{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "a"},
+		{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 3, name: "a"},
+		{wd: tr.rootWD, mask: unix.IN_MOVED_TO | unix.IN_ISDIR, cookie: 3, name: "b"},
+	}
+	tr.process(time.Time{})
+	require.Equal(t, []Event{
+		{Op: OpCreate, Path: filepath.Join(root, "a"), IsDir: true},
+		{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: b, IsDir: true},
+		{Op: OpCreate, Path: filepath.Join(b, "x")},
+	}, drain(t, tr.queue))
+	require.Contains(t, slices.Collect(maps.Values(tr.dirs)), b)
+}
+
+func TestTreeKeepsDirectoryFoundAtItsNewPath(t *testing.T) {
+	root := t.TempDir()
+	a := filepath.Join(root, "a")
+	require.NoError(t, os.Mkdir(a, 0o755))
+	tr := newTestTree(t, root, Options{Recursive: true})
+	// mkdir b, then mv a b/a, before either event is read. b was not watched
+	// yet, so the move has no IN_MOVED_TO.
+	b := filepath.Join(root, "b")
+	require.NoError(t, os.Mkdir(b, 0o755))
+	require.NoError(t, os.Rename(a, filepath.Join(b, "a")))
+
+	tr.held = []rawEvent{
+		{wd: tr.rootWD, mask: unix.IN_CREATE | unix.IN_ISDIR, name: "b"},
+		{wd: tr.rootWD, mask: unix.IN_MOVED_FROM | unix.IN_ISDIR, cookie: 5, name: "a"},
+	}
+	tr.process(time.Now())
+	require.Equal(t, []Event{
+		{Op: OpCreate, Path: b, IsDir: true},
+		{Op: OpCreate, Path: filepath.Join(b, "a"), IsDir: true},
+		{Op: OpRename, Path: a, IsDir: true},
+	}, drain(t, tr.queue))
+	require.ElementsMatch(t, []string{root, b, filepath.Join(b, "a")}, slices.Collect(maps.Values(tr.dirs)))
 }

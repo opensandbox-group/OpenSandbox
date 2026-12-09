@@ -137,29 +137,35 @@ func (t *tree) watchRoot() error {
 func (t *tree) run() {
 	defer t.close()
 	buf := make([]byte, 64*1024)
-	// queued is set when the kernel has events waiting, so the next read
-	// must not time out before taking them.
-	queued := false
+	// When a held IN_MOVED_FROM has waited renameWait, its IN_MOVED_TO, if
+	// any, is queued already. backlog counts the bytes the kernel had queued
+	// then: once they are read, the moves read before cutoff are given up on,
+	// however busy the tree stays.
+	var backlog int
+	var cutoff time.Time
 	for !t.ended {
 		var deadline time.Time
-		if len(t.held) > 0 && !queued {
+		if len(t.held) > 0 && backlog == 0 {
 			deadline = t.held[0].at.Add(renameWait)
 		}
 		_ = t.file.SetReadDeadline(deadline)
 		n, err := t.file.Read(buf)
-		queued = false
 		switch {
 		case err == nil:
 			t.receive(buf[:n])
-			t.process(false)
+			backlog -= n
 		case errors.Is(err, os.ErrDeadlineExceeded):
-			if queued = t.kernelQueued(); !queued {
-				t.process(true)
-			}
+			cutoff = time.Now().Add(-renameWait)
+			backlog = t.queuedBytes()
 		case errors.Is(err, os.ErrClosed):
 			t.end(nil, ErrClosed)
 		default:
 			t.end(nil, fmt.Errorf("watch: read: %w", err))
+		}
+		if backlog <= 0 {
+			backlog = 0
+			t.process(cutoff)
+			cutoff = time.Time{}
 		}
 	}
 }
@@ -193,9 +199,9 @@ func (t *tree) receive(buf []byte) {
 }
 
 // process handles held events in order. An IN_MOVED_FROM waits for its
-// IN_MOVED_TO, holding back the events after it, unless force is set; then
-// it is handled as a move out of the tree.
-func (t *tree) process(force bool) {
+// IN_MOVED_TO, holding back the events after it, unless it was read before
+// cutoff; then it is handled as a move out of the tree.
+func (t *tree) process(cutoff time.Time) {
 	for len(t.held) > 0 && !t.ended {
 		e := t.held[0]
 		if e.mask&unix.IN_MOVED_FROM == 0 {
@@ -204,7 +210,7 @@ func (t *tree) process(force bool) {
 			continue
 		}
 		to := t.takeMovedTo(e.cookie)
-		if to == nil && !force {
+		if to == nil && !e.at.Before(cutoff) {
 			return
 		}
 		t.held = t.held[1:]
@@ -313,11 +319,16 @@ func (t *tree) handleMove(from rawEvent, to *rawEvent) {
 	case t.ignored(from.name):
 		// A staged write being published.
 		t.report(Event{Op: OpCreate, Path: toPath, IsDir: isDir, Time: to.at})
-	default:
+	case isDir && t.watching(toPath):
+		// Exchanged with, or moved over, a watched directory. Its watches
+		// and the moved ones cannot be told apart by their paths.
 		t.queue.push(Event{Op: OpRename, Path: fromPath, NewPath: toPath, IsDir: isDir, Time: from.at})
+		t.handleOverflow()
+	default:
 		if isDir {
 			t.renameSubtree(fromPath, toPath)
 		}
+		t.report(Event{Op: OpRename, Path: fromPath, NewPath: toPath, IsDir: isDir, Time: from.at})
 	}
 }
 
@@ -331,21 +342,33 @@ func (t *tree) report(e Event) {
 		t.queue.push(e)
 		return
 	}
-	_, isNew, err := t.addDir(e.Path)
+	dir := e.Path
+	if e.NewPath != "" {
+		dir = e.NewPath
+	}
+	wd, isNew, err := t.addDir(dir)
 	t.queue.push(e)
 	if errors.Is(err, ErrLimit) {
 		t.end(nil, err)
 		return
 	}
-	if err != nil || !isNew {
-		// Gone, unreadable or no longer a directory, or watched already.
+	if err != nil {
+		// Gone, unreadable or no longer a directory.
 		return
 	}
-	for _, entry := range t.readDir(e.Path) {
+	if !isNew {
+		// Watched already. At another path, it moved here before its
+		// move was read, or from a directory that was not watched yet.
+		if old := t.dirs[wd]; old != dir {
+			t.renameSubtree(old, dir)
+		}
+		return
+	}
+	for _, entry := range t.readDir(dir) {
 		if t.ended {
 			return
 		}
-		t.report(Event{Op: OpCreate, Path: filepath.Join(e.Path, entry.Name()), IsDir: entry.IsDir(), Time: time.Now()})
+		t.report(Event{Op: OpCreate, Path: filepath.Join(dir, entry.Name()), IsDir: entry.IsDir(), Time: time.Now()})
 	}
 }
 
@@ -399,8 +422,7 @@ func (t *tree) syncDir(dir string, found map[int]bool) error {
 // recheckAccess drops the watches on dir and below it once the watcher can no
 // longer list dir, as its later changes would be hidden from a listing too.
 func (t *tree) recheckAccess(wd int, dir string) {
-	err := unix.Faccessat(unix.AT_FDCWD, dir, unix.R_OK|unix.X_OK, unix.AT_EACCESS)
-	if !errors.Is(err, unix.EACCES) {
+	if err := checkListable(dir); !errors.Is(err, unix.EACCES) {
 		return
 	}
 	if wd == t.rootWD {
@@ -414,6 +436,9 @@ func (t *tree) recheckAccess(wd int, dir string) {
 // addDir watches dir. It returns the watch descriptor and whether dir was not
 // watched already.
 func (t *tree) addDir(dir string) (int, bool, error) {
+	if err := checkListable(dir); err != nil {
+		return 0, false, &fs.PathError{Op: "watch", Path: dir, Err: err}
+	}
 	var wd int
 	err := t.control(func(fd int) (err error) {
 		wd, err = unix.InotifyAddWatch(fd, dir, watchMask)
@@ -466,6 +491,16 @@ func (t *tree) removeSubtree(dir string) {
 	}
 }
 
+// watching reports whether a directory is watched at path.
+func (t *tree) watching(path string) bool {
+	for _, p := range t.dirs {
+		if p == path {
+			return true
+		}
+	}
+	return false
+}
+
 // renameSubtree moves the paths of the watches on from and below it to to.
 func (t *tree) renameSubtree(from, to string) {
 	for wd, path := range t.dirs {
@@ -475,14 +510,18 @@ func (t *tree) renameSubtree(from, to string) {
 	}
 }
 
-func (t *tree) kernelQueued() bool {
+// queuedBytes returns the size of the events the kernel has queued.
+func (t *tree) queuedBytes() int {
 	var n int
 	err := t.control(func(fd int) (err error) {
 		// TIOCINQ is FIONREAD.
 		n, err = unix.IoctlGetInt(fd, unix.TIOCINQ)
 		return err
 	})
-	return err == nil && n > 0
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // readDir lists the entries of dir that are reported, ignoring a directory
@@ -509,6 +548,12 @@ func (t *tree) control(f func(fd int) error) error {
 		return cerr
 	}
 	return err
+}
+
+// checkListable fails unless the watcher can read dir and look its entries
+// up, as listing it does. inotify itself needs only read permission.
+func checkListable(dir string) error {
+	return unix.Faccessat(unix.AT_FDCWD, dir, unix.R_OK|unix.X_OK, unix.AT_EACCESS)
 }
 
 // limitOnly keeps ErrLimit from watching a directory below the root and
