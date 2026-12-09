@@ -102,10 +102,9 @@ async function collectBytes(
 }
 
 function toReadableStream(
-  it: AsyncIterable<Uint8Array>
+  it: AsyncIterable<Uint8Array>,
+  cancelSource: () => Promise<void>,
 ): ReadableStream<Uint8Array> {
-  const RS: any = ReadableStream as any;
-  if (typeof RS?.from === "function") return RS.from(it);
   const iterator = it[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -117,6 +116,7 @@ function toReadableStream(
       controller.enqueue(r.value);
     },
     async cancel() {
+      await cancelSource();
       await iterator.return?.();
     },
   });
@@ -155,6 +155,7 @@ async function* multipartUploadBody(opts: {
   fileName: string;
   fileContentType: string;
   file: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
+  fileReader: { current?: ReadableStreamDefaultReader<Uint8Array> };
 }): AsyncIterable<Uint8Array> {
   const b = opts.boundary;
 
@@ -176,6 +177,7 @@ async function* multipartUploadBody(opts: {
 
   if (isReadableStream(opts.file)) {
     const reader = opts.file.getReader();
+    opts.fileReader.current = reader;
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -183,6 +185,7 @@ async function* multipartUploadBody(opts: {
         if (value) yield Uint8Array.from(value);
       }
     } finally {
+      opts.fileReader.current = undefined;
       reader.releaseLock();
     }
   } else {
@@ -516,14 +519,20 @@ export class FilesystemAdapter implements SandboxFiles {
       const boundary = `opensandbox_${Math.random()
         .toString(16)
         .slice(2)}_${Date.now()}`;
+      const fileReader: { current?: ReadableStreamDefaultReader<Uint8Array> } = {};
       const bodyIt = multipartUploadBody({
         boundary,
         metadataJson,
         fileName,
         fileContentType: "application/octet-stream",
         file: data,
+        fileReader,
       });
-      const stream = toReadableStream(bodyIt);
+      const stream = toReadableStream(bodyIt, async () => {
+        // Cancel a pending source read before returning from the multipart
+        // generator; otherwise iterator.return() waits behind that read.
+        await fileReader.current?.cancel().catch(() => undefined);
+      });
 
       const res = await this.uploadFetch(url, {
         method: "POST",

@@ -14,6 +14,7 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
 import {
@@ -149,3 +150,52 @@ for (const kind of ["browser", "isolated", "node"]) {
     assert.deepEqual(uploads, []);
   });
 }
+
+test("Node streaming upload cancels its source while a read is pending", async () => {
+  let sourceCancelled = false;
+  let pulls = 0;
+  let resolveSecondPull;
+  const secondPull = new Promise((resolve) => {
+    resolveSecondPull = resolve;
+  });
+  const source = new ReadableStream({
+    pull(controller) {
+      pulls += 1;
+      if (pulls === 1) controller.enqueue(new Uint8Array([1]));
+      if (pulls === 2) resolveSecondPull();
+    },
+    cancel() {
+      sourceCancelled = true;
+    },
+  }, { highWaterMark: 0 });
+
+  let bodyCancellationCompleted = false;
+  const fetchImpl = async (_input, init) => {
+    const reader = init.body.getReader();
+    // The multipart prefix has eight chunks before the first file chunk.
+    for (let i = 0; i < 9; i += 1) {
+      const { done } = await reader.read();
+      assert.equal(done, false);
+    }
+    await Promise.race([
+      secondPull,
+      sleep(1000).then(() => {
+        throw new Error("upload did not request a second source chunk");
+      }),
+    ]);
+
+    bodyCancellationCompleted = await Promise.race([
+      reader.cancel().then(() => true),
+      sleep(50).then(() => false),
+    ]);
+    return new Response("early rejection", { status: 413 });
+  };
+  const opts = { baseUrl: BASE_URL, fetch: fetchImpl, uploadFetch: fetchImpl };
+  const files = new FilesystemAdapter(createExecdClient(opts), opts);
+
+  await assert.rejects(files.writeFiles([
+    { path: "/tmp/pending.bin", data: source },
+  ]));
+  assert.equal(bodyCancellationCompleted, true);
+  assert.equal(sourceCancelled, true);
+});
