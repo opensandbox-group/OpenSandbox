@@ -305,6 +305,39 @@ func TestFilesystemControllerSearchFilesRejectsInvalidPattern(t *testing.T) {
 	}
 }
 
+func TestFilesystemControllerSearchFilesMatchesLiteralBang(t *testing.T) {
+	tmpDir := t.TempDir()
+	bang := filepath.Join(tmpDir, "report!.txt")
+	require.NoError(t, os.WriteFile(bang, []byte("bang"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "report.txt"), []byte("plain"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("report!*"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []model.FileInfo
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	require.Equal(t, bang, files[0].Path)
+}
+
+func TestFilesystemControllerSearchFilesRejectsUnclosedNegation(t *testing.T) {
+	tmpDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "alpha.txt"), []byte("alpha"), 0o644))
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("!(*.log"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+}
+
 func TestFilesystemControllerSearchFilesHidesUploadStaging(t *testing.T) {
 	tmpDir := t.TempDir()
 	visible := filepath.Join(tmpDir, "visible.txt")

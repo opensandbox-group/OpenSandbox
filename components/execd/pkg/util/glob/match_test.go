@@ -210,6 +210,13 @@ var matchTests = []MatchTest{
 	{"node_modules/!(.cache)/**", "node_modules/.cache/file.txt", false, false, nil, false, false, false, !onWindows, 0, 0},
 	{"node_modules/!(.cache)/**", "node_modules/file.txt", true, false, nil, false, false, false, !onWindows, 0, 0},
 	{"node_modules/!(.cache)/**", "node_modules/others/others/file.txt", true, true, nil, false, false, false, !onWindows, 0, 0},
+	{"report!.txt", "report!.txt", true, true, nil, false, false, true, true, 0, 0},
+	{"*!*", "a!b", true, true, nil, false, false, true, true, 0, 0},
+	{"*!*", "abc", false, false, nil, false, false, true, true, 0, 0},
+	{"a!", "a!", true, true, nil, false, false, true, true, 0, 0},
+	{"a!b(c)", "a!b(c)", true, true, nil, false, false, true, true, 0, 0},
+	{"a!b(c)", "ac", false, false, nil, false, false, true, true, 0, 0},
+	{"\\!(a", "!(a", true, true, nil, false, false, true, !onWindows, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {
@@ -228,6 +235,23 @@ func testValidatePatternWith(t *testing.T, idx int, tt MatchTest) {
 	result := isValidPattern(tt.pattern, '/')
 	if result != (tt.expectedErr == nil) {
 		t.Errorf("#%v. ValidatePattern(%#q) = %v want %v", idx, tt.pattern, result, !result)
+	}
+}
+
+func TestValidPatternNegationGroups(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"report!.txt":               true,
+		"!(*.txt)":                  true,
+		"node_modules/!(.cache)/**": true,
+		"[!(]":                      true,
+		"a!(b":                      false,
+		"!(*.txt":                   false,
+		"x/!(a)/!(b":                false,
+		"\\!(*.txt":                 !onWindows,
+	} {
+		if got := ValidPattern(pattern); got != want {
+			t.Errorf("ValidPattern(%#q) = %v want %v", pattern, got, want)
+		}
 	}
 }
 
