@@ -1120,6 +1120,89 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  /files/watch:
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as they happen: entries created,
+        written, removed, renamed, or having their metadata changed. The path is
+        checked as `/directories/list` checks it, so a path that is missing, not
+        a directory, or a symbolic link fails with a JSON error before the
+        stream starts.
+
+        The first event is `init`, sent once the watch is live. Change events
+        follow, with a `ping` every 3 seconds. `overflow` means events were
+        lost; clients rescan what they care about. The stream ends after the
+        `remove` or `rename` of the watched directory itself, or with an
+        `error` event when the watch cannot go on: the directory became
+        unavailable or unreadable, a limit was reached, execd is shutting
+        down, or `POST /internal/init` moved the sandbox to another allocation
+        or rotated its access token.
+
+        A `write` can arrive while the writer is still writing, `chmod` covers
+        any metadata change, and the same `create` may be reported twice for an
+        entry found in a directory that was just created. Clients must ignore
+        event types and fields they do not know. Requires Linux.
+      operationId: watchFiles
+      tags:
+        - Filesystem
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Filesystem watch is disabled or requires Linux.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /v1/filesystem/{uid}/{gid}/files/info:
     description: |
       Runs this filesystem operation in a separate process as the selected UID/GID.
@@ -2794,6 +2877,54 @@ components:
               type: integer
               description: "Exit status of a command that ran and finished with a non-zero status (-1 when it was terminated by a signal). Present only on `CommandExecError` and `CommandTimeout` events emitted after the process ran; omitted when the process failed to start, no exit status was observed, or the error is not from a command."
               example: 3
+
+    FilesystemWatchEvent:
+      type: object
+      description: One event of a filesystem watch stream
+      properties:
+        type:
+          type: string
+          enum:
+            - init
+            - create
+            - write
+            - remove
+            - rename
+            - chmod
+            - overflow
+            - error
+            - ping
+          description: |
+            `rename` with `new_path` is a move within the watched tree; without
+            it, a move out of the tree. A move into the tree is a `create`.
+            `ping` events have the fields of `ServerStreamEvent`.
+          example: create
+        path:
+          type: string
+          description: Absolute path of the entry, or of the watched directory on `init`
+          example: /workspace/project/out.txt
+        new_path:
+          type: string
+          description: Destination of a `rename` within the watched tree
+          example: /workspace/project/renamed.txt
+        is_dir:
+          type: boolean
+          description: Whether the entry is a directory, on change events
+          example: false
+        recursive:
+          type: boolean
+          description: Whether subdirectories are watched, on `init`
+          example: true
+        error:
+          type: string
+          description: Why the stream ended, on `error`
+          example: "watch: watched directory is no longer available"
+        timestamp:
+          type: integer
+          format: int64
+          description: When execd read the event (Unix milliseconds)
+          example: 1700000000000
+      required: [type, timestamp]
 
     FileInfo:
       type: object

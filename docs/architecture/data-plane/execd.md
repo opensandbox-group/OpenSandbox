@@ -22,7 +22,7 @@ Execd also fronts a small reverse proxy (`/proxy/{port}`), so one exposed host p
 | Command execution | Run any command with live streamed output; foreground or background with status polling and log retrieval |
 | Code execution | Jupyter-backed code contexts and kernels — the foundation of the Code Interpreter SDKs |
 | Interactive terminals | A real terminal (PTY) over WebSocket, shareable with read-only viewers |
-| Files and directories | Upload, download, list, search, move, chmod, remove, in-place content replace — the sandbox filesystem is fully scriptable |
+| Files and directories | Upload, download, list, search, move, chmod, remove, in-place content replace, watch for changes — the sandbox filesystem is fully scriptable |
 | Isolated sessions | Run a shell inside a private namespace for untrusted or exploratory work |
 | Metrics | Sandbox CPU and memory as point-in-time snapshots or a live stream |
 
@@ -39,7 +39,7 @@ Everything execd exposes lives under one API. When the platform configures an ac
 | Shell sessions | `/session` | Persistent stateful shell across calls |
 | Code | `/code`, `/code/contexts` | Contexts and Jupyter-backed execution |
 | Terminals | `/pty` | PTY sessions with a WebSocket attach point |
-| Files | `/files`, `/directories` | The whole filesystem surface |
+| Files | `/files`, `/directories`, `/files/watch` | The whole filesystem surface, and a stream of its changes |
 | Isolated sessions | `/v1/isolated/*` | Private-namespace shells with their own file operations |
 | Metrics | `/metrics`, `/metrics/watch` | Snapshot and live stream |
 | Reverse proxy | `/proxy/{port}` | Reach any sandbox port through execd |
@@ -113,6 +113,23 @@ Before any rename in a batch, the ordinary and isolated-session rename handlers 
 Uploads through the filesystem route are staged next to their destination and renamed into place, so a copy that fails partway leaves the file it was replacing untouched instead of truncating it. This requires write permission on the containing directory. When only the destination file is writable (for example a `0666` file in a `0555` directory), execd falls back to an in-place write: the upload still succeeds, but a partial failure can truncate the old content. The replacement keeps the destination's mode, including setuid/setgid/sticky bits, and, where the platform allows it, its owner and group. Staging replaces the inode, so extended attributes such as POSIX ACLs and file capabilities are not preserved on the staged path; the in-place fallback keeps them. Staging files are created privately when a destination already exists, and execd hides their names from directory listings and search results. The isolated-session file routes (`/v1/isolated/session/:sessionId/files/upload` and `files/replace`) stage and rename the same way, with the same in-place fallback, across every session view: the overlay upper directory, `binds` destinations, and the strict profile's private `/tmp`. Those routes also reassign the written file to the session's UID/GID rather than preserving an existing owner, matching the behavior they have always had.
 
 On Unix, ordinary file uploads, permission updates, and directory creation accept account names or decimal UID/GID strings in the `owner` and `group` fields. Execd tries the name first. File info returns numeric strings for unmapped IDs, which can be reused as metadata. The operating system checks whether the handling process may apply the requested ownership.
+
+### Watching for changes
+
+On Linux, `GET /files/watch?path=<dir>` streams the changes under a directory as JSON events, in the same framing as command output: `create`, `write`, `remove`, `rename` (with `new_path` for a move within the watched tree), and `chmod` for any metadata change. Add `recursive=true` to watch the subdirectories too, and `events=create,write` to deliver only some kinds of change. The first event, `init`, says the watch is live, so start the watch before the work whose changes you want to see.
+
+The stream reports `overflow` when events were lost, for example because the client read too slowly; clients rescan what they care about. It ends after the watched directory itself is removed or renamed, and with an `error` event when the watch cannot go on: the directory became unavailable or unreadable, a limit was reached, execd is shutting down, or `POST /internal/init` moved the sandbox to another allocation or rotated its access token. Staging files are never reported. A `write` can arrive before the writer has finished, and an entry in a directory that was just created can be reported as created twice. The stream does not resume after a disconnect; reconnect and rescan.
+
+Watches use the kernel's inotify budget, which the workload's own tools share, so execd limits them:
+
+| Env | Flag | Default | Meaning |
+|---|---|---|---|
+| `EXECD_WATCH_MAX_STREAMS` | `--watch-max-streams` | 16 | Watch streams open at once; more get `429`. `0` disables the endpoint (`501`). |
+| `EXECD_WATCH_MAX_DIRECTORIES` | `--watch-max-directories` | 4096 | Directories one stream watches. |
+| `EXECD_WATCH_MAX_TOTAL_DIRECTORIES` | `--watch-max-total-directories` | 16384 | Directories all streams watch together. |
+| `EXECD_WATCH_QUEUE_SIZE` | `--watch-queue-size` | 4096 | Events a stream holds for a slow client before reporting `overflow`. |
+
+Reaching a directory limit, or the kernel's, answers `503` when the watch starts and ends the stream with an `error` event later. The identity-prefixed routes do not serve watches yet.
 
 ### Filesystem execution identity
 

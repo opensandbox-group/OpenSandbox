@@ -1,0 +1,256 @@
+// Copyright 2025 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package controller
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
+)
+
+func setWatchLimits(t *testing.T, streams, dirs int) {
+	t.Helper()
+	// Cleanups run last first, so the limits are rebuilt after the flags are
+	// restored.
+	t.Cleanup(InitFileWatches)
+	for setting, value := range map[*int]int{
+		&flag.WatchMaxStreams:          streams,
+		&flag.WatchMaxDirectories:      dirs,
+		&flag.WatchMaxTotalDirectories: dirs,
+		&flag.WatchQueueSize:           64,
+	} {
+		saved := *setting
+		*setting = value
+		t.Cleanup(func() { *setting = saved })
+	}
+	InitFileWatches()
+}
+
+func newWatchServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	router := gin.New()
+	router.GET("/files/watch", func(ctx *gin.Context) {
+		NewFilesystemController(ctx).WatchFiles(binding.CurrentSnapshot())
+	})
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// openWatch starts a stream and returns its events other than pings, without
+// their timestamps. The channel is closed when the stream ends.
+func openWatch(t *testing.T, server *httptest.Server, query url.Values) <-chan model.FilesystemWatchEvent {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/files/watch?"+query.Encode(), nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	events := make(chan model.FilesystemWatchEvent, 16)
+	go func() {
+		defer close(events)
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			if scanner.Text() == "" {
+				continue
+			}
+			var e model.FilesystemWatchEvent
+			if json.Unmarshal(scanner.Bytes(), &e) != nil || e.Type == "ping" {
+				continue
+			}
+			e.Timestamp = 0
+			select {
+			case events <- e:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return events
+}
+
+func nextWatchEvent(t *testing.T, events <-chan model.FilesystemWatchEvent) model.FilesystemWatchEvent {
+	t.Helper()
+	select {
+	case e, ok := <-events:
+		require.True(t, ok, "the stream ended")
+		return e
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event")
+		return model.FilesystemWatchEvent{}
+	}
+}
+
+func requireWatchEnded(t *testing.T, events <-chan model.FilesystemWatchEvent) {
+	t.Helper()
+	select {
+	case e, ok := <-events:
+		require.False(t, ok, "unexpected event %+v", e)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stream did not end")
+	}
+}
+
+func TestWatchFilesRejectsBadRequests(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(dir, link))
+
+	for _, tc := range []struct {
+		name   string
+		query  url.Values
+		status int
+		code   model.ErrorCode
+		// message is part of the error message, if set.
+		message string
+	}{
+		{"no path", url.Values{}, http.StatusBadRequest, model.ErrorCodeMissingQuery, ""},
+		{"missing path", url.Values{"path": {filepath.Join(dir, "missing")}}, http.StatusNotFound, model.ErrorCodeFileNotFound, ""},
+		{"file", url.Values{"path": {file}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
+		{"symlink", url.Values{"path": {link}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, "symbolic link"},
+		{"unknown event", url.Values{"path": {dir}, "events": {"create,open"}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
+		{"bad recursive", url.Values{"path": {dir}, "recursive": {"maybe"}}, http.StatusBadRequest, model.ErrorCodeInvalidRequest, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?"+tc.query.Encode(), nil)
+			ctrl.WatchFiles(nil)
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, tc.code, resp.Code)
+			require.Contains(t, resp.Message, tc.message)
+		})
+	}
+}
+
+func TestWatchFilesDisabled(t *testing.T) {
+	setWatchLimits(t, 0, 16)
+	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?path="+url.QueryEscape(t.TempDir()), nil)
+	ctrl.WatchFiles(nil)
+	require.Equal(t, http.StatusNotImplemented, rec.Code)
+}
+
+func TestWatchFilesStreamsFilteredChanges(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	root := filepath.Join(t.TempDir(), "root")
+	require.NoError(t, os.Mkdir(root, 0o755))
+	events := openWatch(t, newWatchServer(t), url.Values{"path": {root}, "events": {"create"}})
+	require.Equal(t, model.FilesystemWatchEvent{Type: "init", Path: root, Recursive: new(false)}, nextWatchEvent(t, events))
+
+	file := filepath.Join(root, "a")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+	require.Equal(t, model.FilesystemWatchEvent{Type: "create", Path: file, IsDir: new(false)}, nextWatchEvent(t, events))
+
+	// The write and the removal of the file are filtered out; the removal of
+	// the root, which ends the stream, is not.
+	require.NoError(t, os.Remove(file))
+	require.NoError(t, os.Remove(root))
+	require.Equal(t, model.FilesystemWatchEvent{Type: "remove", Path: root, IsDir: new(true)}, nextWatchEvent(t, events))
+	requireWatchEnded(t, events)
+}
+
+func TestWatchFilesLimitsStreams(t *testing.T) {
+	setWatchLimits(t, 1, 16)
+	server := newWatchServer(t)
+	query := url.Values{"path": {t.TempDir()}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/files/watch?"+query.Encode(), nil)
+	require.NoError(t, err)
+	first, err := server.Client().Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, first.StatusCode)
+
+	second, err := server.Client().Get(server.URL + "/files/watch?" + query.Encode())
+	require.NoError(t, err)
+	_ = second.Body.Close()
+	require.Equal(t, http.StatusTooManyRequests, second.StatusCode)
+
+	// The slot is released once the first client goes away.
+	cancel()
+	_ = first.Body.Close()
+	require.Eventually(t, func() bool {
+		return watchStreams.Reserve(1)
+	}, 2*time.Second, 10*time.Millisecond)
+	watchStreams.Release(1)
+}
+
+func TestWatchFilesLimitsDirectories(t *testing.T) {
+	setWatchLimits(t, 4, 1)
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, "/files/watch?recursive=true&path="+url.QueryEscape(root), nil)
+	ctrl.WatchFiles(nil)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestWatchFilesEndsWhenAccessChanges(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	initial := binding.RuntimeBinding{SandboxID: "sandbox", Generation: 1}
+	previous := binding.Apply(&initial)
+	t.Cleanup(func() { binding.Apply(previous) })
+	root := t.TempDir()
+	events := openWatch(t, newWatchServer(t), url.Values{"path": {root}})
+	nextWatchEvent(t, events)
+
+	// A renewal with the same credentials keeps the stream.
+	renewed := initial
+	renewed.Generation++
+	binding.ApplyPreservingRuntime(&renewed)
+	file := filepath.Join(root, "a")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	require.Equal(t, "create", nextWatchEvent(t, events).Type)
+
+	binding.Apply(&initial)
+	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: errAccessChanged.Error()}, nextWatchEvent(t, events))
+	requireWatchEnded(t, events)
+}
+
+func TestWatchFilesEndsOnShutdown(t *testing.T) {
+	setWatchLimits(t, 4, 16)
+	savedShutdown, savedStop := watchShutdown, stopWatches
+	watchShutdown, stopWatches = context.WithCancel(context.Background())
+	t.Cleanup(func() { watchShutdown, stopWatches = savedShutdown, savedStop })
+	events := openWatch(t, newWatchServer(t), url.Values{"path": {t.TempDir()}})
+	nextWatchEvent(t, events)
+
+	StopFileWatches()
+	require.Equal(t, model.FilesystemWatchEvent{Type: "error", Error: errShuttingDown.Error()}, nextWatchEvent(t, events))
+	requireWatchEnded(t, events)
+}

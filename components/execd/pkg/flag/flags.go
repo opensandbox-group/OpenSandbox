@@ -88,4 +88,19 @@ var (
 	// successful commands. Enable it while legacy SDK versions are still
 	// deployed; turn it off once the fleet has upgraded.
 	SseLegacyCompat bool
+
+	// WatchMaxStreams caps the filesystem watch streams open at once. 0
+	// disables GET /files/watch.
+	WatchMaxStreams int
+
+	// WatchMaxDirectories caps the directories one watch stream watches.
+	WatchMaxDirectories int
+
+	// WatchMaxTotalDirectories caps the directories watched by all streams
+	// together, keeping most of the kernel's inotify budget for the workload.
+	WatchMaxTotalDirectories int
+
+	// WatchQueueSize is how many events a watch stream holds for a slow
+	// client before it reports that events were lost.
+	WatchQueueSize int
 )
