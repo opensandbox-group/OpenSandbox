@@ -82,9 +82,9 @@ func (c *CodeInterpretingController) RunCommand() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenDone())
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenCh)
 
-	if !c.sseWriteBroken.Load() && ctx.Err() == nil {
+	if !c.sseBroken() && ctx.Err() == nil {
 		// Keep the SSE connection alive briefly so clients can read all
 		// buffered events and downstream components (e.g. egress sidecar)
 		// have time to synchronise state changes that were triggered

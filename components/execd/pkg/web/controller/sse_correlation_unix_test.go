@@ -29,7 +29,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
-	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,31 +98,20 @@ func TestSSECommandRuntimeOutputBeforeInit(t *testing.T) {
 	require.True(t, earlyOutput, "real command output must arrive before the init adapter runs")
 	require.NotEmpty(t, id)
 	records := correlationLogRecords(t, logPath)
-	failureIndex, initIndex := -1, -1
-	for i, record := range records {
+	foundFailure := false
+	for _, record := range records {
 		if record["command_id"] != id {
 			continue
 		}
 		message := record["msg"].(string)
 		require.Len(t, record, 4)
 		if strings.Contains(message, ": early command transport failure") {
-			failureIndex = i
+			foundFailure = true
 			require.Equal(t, "error", record["level"])
 			require.True(t, strings.HasPrefix(message, "sse: OnExecuteStd"))
 		}
-		if message == "sse: OnExecuteInit write type=init text="+id {
-			initIndex = i
-			require.Equal(t, "info", record["level"])
-		}
+		require.NotEqual(t, "sse: OnExecuteInit write type=init text="+id, message)
 	}
-	require.GreaterOrEqual(t, failureIndex, 0)
-	require.Greater(t, initIndex, failureIndex)
-	foundInit := false
-	for _, event := range correlationEvents(t, recorder) {
-		if event.Type == model.StreamEventTypeInit {
-			foundInit = true
-			require.Equal(t, id, event.Text)
-		}
-	}
-	require.True(t, foundInit)
+	require.True(t, foundFailure)
+	require.Empty(t, correlationEvents(t, recorder))
 }

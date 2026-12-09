@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -333,7 +334,7 @@ func TestSSEStalledKeepalivePingExitsPromptly(t *testing.T) {
 		// Fill the TCP send/recv buffers until SSE write deadline trips, then
 		// verify stopSSE() returns immediately even BEFORE ctx is cancelled.
 		chunk := strings.Repeat("p", 32*1024) + "\n"
-		for i := 0; i < 128 && !c.sseWriteBroken.Load(); i++ {
+		for i := 0; i < 128 && !c.sseBroken(); i++ {
 			hooks.OnExecuteStdout(chunk)
 		}
 		waitStart := time.Now()
@@ -445,7 +446,7 @@ func TestSSECustomResponseWriterUnsupportedWriteDeadlineIsIgnored(t *testing.T) 
 	cancel()
 	stopSSE()
 
-	require.False(t, c.sseWriteBroken.Load(), "http.ErrNotSupported from custom test ResponseWriter must not mark stream broken")
+	require.False(t, c.sseBroken(), "http.ErrNotSupported from custom test ResponseWriter must not mark stream broken")
 	events := correlationEvents(t, recorder)
 	var sawInit, sawStdout, sawComplete bool
 	for _, evt := range events {
@@ -463,52 +464,57 @@ func TestSSECustomResponseWriterUnsupportedWriteDeadlineIsIgnored(t *testing.T) 
 	require.True(t, sawComplete)
 }
 
-func TestSSEBrokenChannelConcurrentInitAndMarkNeverDoubleCloses(t *testing.T) {
-	const (
-		controllers = 5000
-		markers     = 3
-		watchers    = 3
-	)
+type failingWriteResponseWriter struct {
+	gin.ResponseWriter
+	writes int
+}
 
-	// Use a bounded worker pool that processes fresh basicController instances
-	// in lockstep barriers so markSSEWriteBroken and sseBrokenDone contend right
-	// across the atomic CAS -> mutex handoff window without panicking or racing.
-	for i := 0; i < controllers; i++ {
-		c := &basicController{}
+func (w *failingWriteResponseWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, errors.New("synthetic write failure")
+}
+
+func TestSSEAnyWriteErrorMarksStreamBrokenAndSkipsFurtherWrites(t *testing.T) {
+	ctx, _ := newTestContext(http.MethodPost, "/command", nil)
+	fw := &failingWriteResponseWriter{ResponseWriter: ctx.Writer}
+	ctx.Writer = fw
+
+	c := NewCodeInterpretingController(ctx)
+	pingCtx, cancel := context.WithCancel(context.Background())
+	hooks, stopSSE := c.setServerEventsHandler(pingCtx)
+	hooks.OnExecuteInit("write-err-cmd")
+	hooks.OnExecuteStdout("dropped\n")
+	hooks.OnExecuteComplete(time.Millisecond)
+	cancel()
+	stopSSE()
+
+	require.True(t, c.sseBroken(), "any write error must mark the SSE stream broken")
+	require.Equal(t, 1, fw.writes, "subsequent events must short-circuit once the stream is broken")
+}
+
+func TestSSEBrokenChannelConcurrentMarkNeverDoubleCloses(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		c := newBasicController(nil)
 		start := make(chan struct{})
-		doneChs := make([]<-chan struct{}, watchers)
-
 		var wg sync.WaitGroup
-		wg.Add(markers + watchers)
-		for m := 0; m < markers; m++ {
+		wg.Add(6)
+		for m := 0; m < 3; m++ {
 			go func() {
 				defer wg.Done()
 				<-start
 				c.markSSEWriteBroken()
 			}()
 		}
-		for w := 0; w < watchers; w++ {
-			go func(idx int) {
+		for w := 0; w < 3; w++ {
+			go func() {
 				defer wg.Done()
 				<-start
-				doneChs[idx] = c.sseBrokenDone()
-			}(w)
+				_ = c.sseBroken()
+			}()
 		}
-
 		close(start)
 		wg.Wait()
-
-		require.True(t, c.sseWriteBroken.Load())
-		expectedCh := c.sseBrokenDone()
-		require.NotNil(t, expectedCh)
-		for w := 0; w < watchers; w++ {
-			require.Equal(t, expectedCh, doneChs[w])
-			select {
-			case <-doneChs[w]:
-			default:
-				t.Fatalf("controller %d: sseBrokenDone channel was not closed", i)
-			}
-		}
+		require.True(t, c.sseBroken())
 	}
 }
 

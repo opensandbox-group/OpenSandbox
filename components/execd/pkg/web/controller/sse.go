@@ -18,11 +18,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
-	"os"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -35,8 +32,6 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/telemetry"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
-
-const defaultSSEWriteTimeout = 30 * time.Second
 
 var sseHeaders = map[string]string{
 	"Content-Type":      "text/event-stream",
@@ -51,42 +46,24 @@ var ssePingInterval = 3 * time.Second
 
 // sseWriteTimeout bounds each individual SSE write+flush so an unreading TCP
 // peer whose socket buffers fill up cannot block command output tailers,
-// keepalive pings, or handler teardown indefinitely while still permitting
-// multi-hour silent streams whose keepalive writes make progress.
-var sseWriteTimeout = defaultSSEWriteTimeout
+// keepalive pings, or handler teardown indefinitely.
+var sseWriteTimeout = 30 * time.Second
 
-func effectiveSSEWriteTimeout() time.Duration {
-	if sseWriteTimeout > 0 {
-		return sseWriteTimeout
+func (c *basicController) sseBroken() bool {
+	select {
+	case <-c.sseBrokenCh:
+		return true
+	default:
+		return false
 	}
-	return defaultSSEWriteTimeout
-}
-
-func (c *basicController) sseBrokenDone() <-chan struct{} {
-	c.sseBrokenMu.Lock()
-	defer c.sseBrokenMu.Unlock()
-	if c.sseBrokenCh == nil {
-		c.sseBrokenCh = make(chan struct{})
-	}
-	if c.sseWriteBroken.Load() && !c.sseBrokenClosed {
-		c.sseBrokenClosed = true
-		close(c.sseBrokenCh)
-	}
-	return c.sseBrokenCh
 }
 
 func (c *basicController) markSSEWriteBroken() {
-	if c.sseWriteBroken.CompareAndSwap(false, true) {
-		c.sseBrokenMu.Lock()
-		if c.sseBrokenCh == nil {
-			c.sseBrokenCh = make(chan struct{})
-		}
-		if !c.sseBrokenClosed {
-			c.sseBrokenClosed = true
+	c.sseBrokenOnce.Do(func() {
+		if c.sseBrokenCh != nil {
 			close(c.sseBrokenCh)
 		}
-		c.sseBrokenMu.Unlock()
-	}
+	})
 	// Keep an expired write deadline on the underlying connection so net/http's
 	// final chunked-trailer flush on handler exit aborts immediately instead of
 	// blocking again on the full TCP send window.
@@ -113,11 +90,11 @@ func (c *basicController) finishSSEResponse() {
 	if !c.ctx.Writer.Written() {
 		return
 	}
-	if c.sseWriteBroken.Load() {
+	if c.sseBroken() {
 		_ = c.setSSEWriteDeadline(time.Now())
 		return
 	}
-	_ = c.setSSEWriteDeadline(time.Now().Add(effectiveSSEWriteTimeout()))
+	_ = c.setSSEWriteDeadline(time.Now().Add(sseWriteTimeout))
 }
 
 func flushSSEResponse(w gin.ResponseWriter) error {
@@ -147,23 +124,6 @@ func flushSSEResponse(w gin.ResponseWriter) error {
 	return nil
 }
 
-func isFatalSSEWriteError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrDeadlineExceeded) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
-}
-
 // setupSSEResponse is idempotent: once headers are committed, subsequent calls
 // no-op. Callers that need the headers up front (e.g. long-running streaming
 // endpoints with no early-error path) can call it explicitly. Endpoints that
@@ -175,18 +135,14 @@ func (c *basicController) setupSSEResponse() {
 		for key, value := range sseHeaders {
 			c.ctx.Writer.Header().Set(key, value)
 		}
-		if err := c.setSSEWriteDeadline(time.Now().Add(effectiveSSEWriteTimeout())); err != nil {
+		if err := c.setSSEWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil {
 			log.ErrorWithCommandID(c.commandID, "sse: setup write deadline: %v", err)
-			if isFatalSSEWriteError(err) {
-				c.markSSEWriteBroken()
-			}
+			c.markSSEWriteBroken()
 			return
 		}
 		if err := flushSSEResponse(c.ctx.Writer); err != nil {
 			log.ErrorWithCommandID(c.commandID, "sse: setup flush: %v", err)
-			if isFatalSSEWriteError(err) {
-				c.markSSEWriteBroken()
-			}
+			c.markSSEWriteBroken()
 			return
 		}
 		_ = c.setSSEWriteDeadline(time.Time{})
@@ -219,9 +175,6 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 	hooks := runtime.ExecuteResultHook{
 		OnCommandAllocated: func(commandID string) { c.commandID = commandID },
 		OnExecuteInit: func(session string) {
-			if c.sseWriteBroken.Load() {
-				return
-			}
 			event := model.ServerStreamEvent{
 				Type:      model.StreamEventTypeInit,
 				Text:      session,
@@ -229,9 +182,6 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 			}
 			payload := event.ToJSON()
 			c.writeSingleEvent("OnExecuteInit", payload, true, event.Summary())
-			if c.sseWriteBroken.Load() {
-				return
-			}
 
 			pingWg.Add(1)
 			safego.Go(func() {
@@ -240,13 +190,43 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 			})
 		},
 		OnExecuteResult: func(result map[string]any, count int) {
-			c.writeExecuteResultEvents(result, count)
+			var mutated map[string]any
+			if len(result) > 0 {
+				mutated = make(map[string]any)
+				for k, v := range result {
+					switch k {
+					case "text/plain":
+						mutated["text"] = v
+					default:
+						mutated[k] = v
+					}
+				}
+			}
+
+			if count > 0 {
+				event := model.ServerStreamEvent{
+					Type:           model.StreamEventTypeCount,
+					ExecutionCount: count,
+					Timestamp:      time.Now().UnixMilli(),
+				}
+				payload := event.ToJSON()
+				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary())
+			}
+			if len(mutated) > 0 {
+				event := model.ServerStreamEvent{
+					Type:      model.StreamEventTypeResult,
+					Results:   mutated,
+					Timestamp: time.Now().UnixMilli(),
+				}
+				payload := event.ToJSON()
+				c.writeSingleEvent("OnExecuteResult", payload, true, event.Summary())
+			}
 		},
 		OnExecuteComplete: func(executionTime time.Duration) {
 			c.writeExecutionComplete(executionTime, nil)
 		},
 		OnExecuteError: func(err *execute.ErrorOutput) {
-			if err == nil || c.sseWriteBroken.Load() {
+			if err == nil {
 				return
 			}
 
@@ -259,9 +239,6 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 			c.writeSingleEvent("OnExecuteError", payload, true, event.Summary())
 		},
 		OnExecuteStatus: func(status string) {
-			if c.sseWriteBroken.Load() {
-				return
-			}
 			event := model.ServerStreamEvent{
 				Type:      model.StreamEventTypeStatus,
 				Text:      status,
@@ -271,7 +248,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 			c.writeSingleEvent("OnExecuteStatus", payload, true, event.Summary())
 		},
 		OnExecuteStdout: func(text string) {
-			if text == "" || c.sseWriteBroken.Load() {
+			if text == "" {
 				return
 			}
 
@@ -284,7 +261,7 @@ func (c *CodeInterpretingController) setServerEventsHandler(ctx context.Context)
 			c.writeSingleEvent("OnExecuteStdout", payload, false, event.Summary())
 		},
 		OnExecuteStderr: func(text string) {
-			if text == "" || c.sseWriteBroken.Load() {
+			if text == "" {
 				return
 			}
 
@@ -390,44 +367,7 @@ func sseLegacyCompatEvent(event model.ServerStreamEvent) model.ServerStreamEvent
 	return event
 }
 
-func (c *CodeInterpretingController) writeExecuteResultEvents(result map[string]any, count int) {
-	if c.sseWriteBroken.Load() {
-		return
-	}
-	var mutated map[string]any
-	if len(result) > 0 {
-		mutated = make(map[string]any, len(result))
-		for k, v := range result {
-			if k == "text/plain" {
-				mutated["text"] = v
-			} else {
-				mutated[k] = v
-			}
-		}
-	}
-
-	if count > 0 {
-		event := model.ServerStreamEvent{
-			Type:           model.StreamEventTypeCount,
-			ExecutionCount: count,
-			Timestamp:      time.Now().UnixMilli(),
-		}
-		c.writeSingleEvent("OnExecuteResult", event.ToJSON(), true, event.Summary())
-	}
-	if len(mutated) > 0 && !c.sseWriteBroken.Load() {
-		event := model.ServerStreamEvent{
-			Type:      model.StreamEventTypeResult,
-			Results:   mutated,
-			Timestamp: time.Now().UnixMilli(),
-		}
-		c.writeSingleEvent("OnExecuteResult", event.ToJSON(), true, event.Summary())
-	}
-}
-
 func (c *CodeInterpretingController) writeExecutionComplete(executionTime time.Duration, exitCode *int) {
-	if c.sseWriteBroken.Load() {
-		return
-	}
 	event := sseLegacyCompatEvent(model.ServerStreamEvent{
 		Type:          model.StreamEventTypeComplete,
 		ExecutionTime: executionTime.Milliseconds(),
@@ -438,10 +378,8 @@ func (c *CodeInterpretingController) writeExecutionComplete(executionTime time.D
 }
 
 func (c *basicController) writeSSEPayloadWithDeadline(payload []byte) error {
-	if err := c.setSSEWriteDeadline(time.Now().Add(effectiveSSEWriteTimeout())); err != nil {
-		if isFatalSSEWriteError(err) {
-			c.markSSEWriteBroken()
-		}
+	if err := c.setSSEWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil {
+		c.markSSEWriteBroken()
 		return err
 	}
 	n, err := c.ctx.Writer.Write(payload)
@@ -452,11 +390,7 @@ func (c *basicController) writeSSEPayloadWithDeadline(payload []byte) error {
 		err = flushErr
 	}
 	if err != nil {
-		if isFatalSSEWriteError(err) {
-			c.markSSEWriteBroken()
-		} else {
-			_ = c.setSSEWriteDeadline(time.Time{})
-		}
+		c.markSSEWriteBroken()
 		return err
 	}
 	_ = c.setSSEWriteDeadline(time.Time{})
@@ -464,10 +398,7 @@ func (c *basicController) writeSSEPayloadWithDeadline(payload []byte) error {
 }
 
 func (c *basicController) writeSingleEvent(handler string, data []byte, verbose bool, summary string) {
-	if c == nil || c.ctx == nil || c.ctx.Writer == nil {
-		return
-	}
-	if c.sseWriteBroken.Load() {
+	if c == nil || c.ctx == nil || c.ctx.Writer == nil || c.sseBroken() {
 		return
 	}
 
@@ -480,14 +411,14 @@ func (c *basicController) writeSingleEvent(handler string, data []byte, verbose 
 
 	c.chunkWriter.Lock()
 	defer c.chunkWriter.Unlock()
-	if c.sseWriteBroken.Load() {
+	if c.sseBroken() {
 		return
 	}
 	// Lazily commit SSE response headers on the first event. This lets the
 	// surrounding handler return a proper JSON error via RespondError if the
 	// runtime fails synchronously before any event fires.
 	c.setupSSEResponse()
-	if c.sseWriteBroken.Load() {
+	if c.sseBroken() {
 		return
 	}
 
@@ -499,12 +430,10 @@ func (c *basicController) writeSingleEvent(handler string, data []byte, verbose 
 	}
 }
 
-// ping periodically keeps the SSE connection alive until ctx ends or an SSE
-// write fails fatally.
+// ping periodically keeps the SSE connection alive until ctx ends or a write fails.
 func (c *basicController) ping(ctx context.Context) {
-	brokenCh := c.sseBrokenDone()
 	sendPing := func() {
-		if c.ctx == nil || c.ctx.Writer == nil || c.sseWriteBroken.Load() {
+		if c.ctx.Writer == nil {
 			return
 		}
 		event := model.ServerStreamEvent{
@@ -519,23 +448,19 @@ func (c *basicController) ping(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		return
-	case <-brokenCh:
+	case <-c.sseBrokenCh:
 		return
 	default:
 	}
 	sendPing()
 
-	interval := ssePingInterval
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(ssePingInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-brokenCh:
+		case <-c.sseBrokenCh:
 			return
 		case <-ticker.C:
 			sendPing()

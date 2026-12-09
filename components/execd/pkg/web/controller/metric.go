@@ -62,6 +62,9 @@ func (c *MetricController) GetMetrics() {
 func (c *MetricController) WatchMetrics() {
 	c.setupSSEResponse()
 	defer c.finishSSEResponse()
+	if c.sseBroken() {
+		return
+	}
 
 	ctx := c.ctx.Request.Context()
 	ticker := time.NewTicker(time.Second)
@@ -71,9 +74,6 @@ func (c *MetricController) WatchMetrics() {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if c.sseWriteBroken.Load() {
-				return
-			}
 			metrics, err := c.readMetrics()
 			if ctx.Err() != nil {
 				return

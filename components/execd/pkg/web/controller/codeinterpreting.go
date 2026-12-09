@@ -150,7 +150,7 @@ func (c *CodeInterpretingController) RunCode() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenDone())
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenCh)
 }
 
 func (c *CodeInterpretingController) GetContext() {
@@ -364,7 +364,7 @@ func (c *CodeInterpretingController) RunInSession() {
 		return
 	}
 
-	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenDone())
+	waitForExecutionComplete(ctx, tracker.done, c.sseBrokenCh)
 }
 
 func (c *CodeInterpretingController) DeleteSession() {

@@ -312,7 +312,7 @@ func (c *IsolatedSessionController) Run() {
 	})
 
 	onStdout := func(line string) {
-		if line == "" || c.sseWriteBroken.Load() {
+		if line == "" {
 			return
 		}
 		event := model.ServerStreamEvent{
