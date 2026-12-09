@@ -1181,6 +1181,44 @@ class TestSandboxEndpoint:
         mock_sb.get_endpoint.assert_called_once_with(8080)
 
 
+class TestSandboxHealth:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_unhealthy_sandbox_exits_nonzero(
+        self, runner: CliRunner, output_format: str
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = False
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", output_format],
+            sandbox=mock_sb,
+            output_format=output_format,
+        )
+
+        assert result.exit_code == 1
+        mock_sb.close.assert_called_once()
+        if output_format == "json":
+            assert json.loads(result.output)["healthy"] is False
+        elif output_format == "yaml":
+            assert "healthy: false" in result.output
+        else:
+            assert "is unhealthy" in result.output
+
+    def test_healthy_sandbox_exits_zero(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = True
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", "json"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["healthy"] is True
+
+
 # File commands
 
 
