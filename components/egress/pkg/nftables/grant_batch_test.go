@@ -988,7 +988,6 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/c=%d", mode, concurrency), func(b *testing.B) {
 				var nftCalls, clockOffsetNs atomic.Int64
 				base := time.Unix(1_700_000_000, 0)
-
 				m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
 					if script != "" && script[0] == 'a' {
 						nftCalls.Add(1)
@@ -996,18 +995,15 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 					}
 					return nil, nil
 				})
-				m.tracker.now = func() time.Time {
-					return base.Add(time.Duration(clockOffsetNs.Load()))
-				}
+				m.tracker.now = func() time.Time { return base.Add(time.Duration(clockOffsetNs.Load())) }
 				ctx := context.Background()
 				require.NoError(b, m.ApplyStatic(ctx, pol))
 				if mode == "shared_cdn_ip" {
 					require.NoError(b, m.AddResolvedDomain(ctx, "cdn-origin.example.com", sharedLongIP))
 				}
 				nftCalls.Store(0)
-				latencies := make([]time.Duration, b.N)
+				latencies, start := make([]time.Duration, b.N), make(chan struct{})
 				var nextIdx atomic.Int64
-				start := make(chan struct{})
 				var wg sync.WaitGroup
 				for range min(concurrency, max(b.N, 1)) {
 					wg.Go(func() {
@@ -1018,10 +1014,9 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 								return
 							}
 							slot := idx % domainPool
-							var ips []ResolvedIP
+							ips := distinctIPs[slot]
 							if mode == "distinct_ips" {
 								clockOffsetNs.Add(int64(time.Millisecond))
-								ips = distinctIPs[slot]
 							} else {
 								if idx > 0 && idx%100_000 == 0 {
 									clockOffsetNs.Add(int64(time.Second))
@@ -1049,7 +1044,6 @@ func BenchmarkAddResolvedDomainConcurrent(b *testing.B) {
 					p50, p99 := latencies[(len(latencies)-1)*50/100], latencies[(len(latencies)-1)*99/100]
 					calls := nftCalls.Load()
 					b.ReportMetric(float64(b.N)/wallElapsed.Seconds(), "ops/s")
-					b.ReportMetric(float64(calls), "nft_calls")
 					b.ReportMetric(float64(calls)/float64(b.N), "nft/op")
 					b.ReportMetric(float64(p50.Microseconds())/1000.0, "p50_ms")
 					b.ReportMetric(float64(p99.Microseconds())/1000.0, "p99_ms")

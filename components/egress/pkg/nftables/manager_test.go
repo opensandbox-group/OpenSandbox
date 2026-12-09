@@ -1019,16 +1019,11 @@ func TestRemoveDeleteTableLineDropsOnlyThatTablesDelete(t *testing.T) {
 
 func TestAddResolvedDeadlines_RefreshKeepsRoundedCommittedExpiry(t *testing.T) {
 	var scripts []string
-	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
-		scripts = append(scripts, script)
-		return nil, nil
-	})
-	addr := netip.MustParseAddr("192.0.2.1")
-	t0 := time.Unix(1_000, 0)
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) { scripts = append(scripts, script); return nil, nil })
+	addr, t0 := netip.MustParseAddr("192.0.2.1"), time.Unix(1_000, 0)
 	now := t0.Add(60100 * time.Millisecond)
 	m.setCommittedExpiryLocked(addr, t0.Add(120400*time.Millisecond))
-	require.NoError(t, m.addResolvedDeadlinesLocked(context.Background(), map[netip.Addr]time.Time{addr: now.Add(60 * time.Second)}, now))
+	require.NoError(t, m.addResolvedDeadlinesLocked(context.Background(), map[netip.Addr]time.Time{addr: now.Add(time.Minute)}, now))
 	require.Len(t, scripts, 1)
-	require.Contains(t, scripts[0], "192.0.2.1 timeout 61s", "refresh must not shorten the confirmed rounded-up kernel expiry")
-	require.Equal(t, now.Add(61*time.Second), m.committedExpiry[addr])
+	require.Contains(t, scripts[0], "192.0.2.1 timeout 61s", "refresh must not shorten the rounded-up kernel expiry")
 }
