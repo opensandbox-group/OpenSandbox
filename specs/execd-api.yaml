@@ -2802,20 +2802,23 @@ components:
           example: 2025-11-16T14:30:45.123456789Z
         inode:
           type: integer
+          format: uint64
           minimum: 0
           description: >-
             Inode number of the entry itself (a symbolic link's own, as `lstat` reports): a file
             renamed over the path has another one, a file written in place keeps its own. Unique
             only together with `device`. Unix `st_ino`; on Windows the file index. An unsigned 64-bit
-            value, so a client that reads JSON numbers as doubles is exact only below 2^53. Omitted
-            on the isolated-session routes and on Windows when the entry cannot be opened.
+            value that can exceed the signed 64-bit range, so a client that reads JSON numbers as
+            doubles is exact only below 2^53. Omitted on the isolated-session routes and on Windows
+            when the entry cannot be opened.
           example: 1048602
         device:
           type: integer
+          format: uint64
           minimum: 0
           description: >-
-            ID of the device that holds the entry. Unix `st_dev`; on Windows the volume serial number.
-            Omitted where `inode` is.
+            ID of the device that holds the entry, an unsigned 64-bit value. Unix `st_dev`; on Windows
+            the volume serial number. Omitted where `inode` is.
           example: 2049
         owner:
           type: string
