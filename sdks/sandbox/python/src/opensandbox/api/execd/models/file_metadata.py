@@ -41,7 +41,9 @@ class FileMetadata:
             renamed over `path` with `owner`, `group` and `mode` already applied, and is never written in place, so a link
             put at `path` meanwhile is replaced, not followed; the directory must be writable. Nothing is taken from the
             link's target: without `mode` the file gets the mode of a new file. Links in parent directories are followed as
-            before. Ordinary upload routes only; isolated-session uploads ignore it. Default: False. Example: True.
+            before. Isolated-session uploads honor it in every session view, the workspace views included; there the file
+            goes to the session's user as every isolated write does, and a workspace view still refuses a link in a parent
+            directory. Default: False. Example: True.
     """
 
     path: str | Unset = UNSET
