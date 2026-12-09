@@ -230,6 +230,7 @@ Limits:
 - Currently IPv4 `iptables` only; IPv6 is not automatically handled.
 - Non-Linux environments (for example local macOS runtime) are not supported for transparent mode.
 - Full HTTPS decryption introduces CPU/memory and certificate trust overhead; benchmark before production rollout.
+- When an upstream connection fails, mitmdump answers the request with a locally generated 502 and then closes the client connection, forcing the in-sandbox client to re-dial (fresh DNS + upstream connection) on its next request. This is a vendored patch on top of mitmproxy 11.0.2: without it, HTTP/2 keep-alive clients would keep reusing the broken client tunnel and loop on instant 502s until restart (see `mitmproxy/patches/README.md`).
 
 ## Process Supervisor (Crash Recovery)
 

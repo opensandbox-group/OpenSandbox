@@ -142,6 +142,21 @@ RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
     && (command -v mitmdump && mitmdump --version) \
     && mkdir -p /var/egress/mitmscripts
 
+# Vendored mitmproxy patches (see mitmproxy/patches/README.md). Each patch is
+# a std unified diff applied with -p1 against the installed mitmproxy package
+# directory; a failed application must fail the build so an upstream upgrade
+# can never silently drop a fix.
+COPY components/egress/mitmproxy/patches /tmp/mitmproxy-patches
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends patch; \
+    rm -rf /var/lib/apt/lists/*; \
+    MITMPROXY_PKG_DIR="$(python3 -c 'import mitmproxy, os; print(os.path.dirname(mitmproxy.__file__))')"; \
+    for patch_file in /tmp/mitmproxy-patches/*.patch; do \
+        echo "applying $(basename "$patch_file")"; \
+        patch --forward -d "$MITMPROXY_PKG_DIR" -p1 < "$patch_file"; \
+    done
+
 # Static mitmproxy options (mode, listen_host, connection_strategy, stream_large_bodies,
 # http2, ignore_hosts, ssl_verify_upstream_trusted_confdir). mitmdump auto-loads
 # config.yaml from its confdir. Dynamic per-deployment options stay env-driven and

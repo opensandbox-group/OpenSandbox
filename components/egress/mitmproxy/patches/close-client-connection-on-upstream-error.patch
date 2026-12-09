@@ -1,0 +1,21 @@
+--- a/proxy/layers/http/__init__.py
++++ b/proxy/layers/http/__init__.py
+@@ -734,6 +734,18 @@ class HttpStream(layer.Layer):
+         if isinstance(event, ResponseProtocolError):
+             if self.client_state != self.state_errored:
+                 yield SendHttp(event, self.context.client)
++                # OpenSandbox patch (issue #3510): an upstream failure must not
++                # leave the client connection reusable. mitmproxy keeps HTTP/2
++                # client connections open after the locally generated error
++                # response, so keep-alive clients (e.g. Go's http2 transport)
++                # get stuck in a permanent 502 loop: the dead server
++                # connection stays cached for this client connection and every
++                # subsequent request fails instantly without re-dialing.
++                # Close the client connection after the error response so the
++                # next request re-dials. HTTP/1.1 already closes the
++                # connection (see _http1.py); repeating the command here is
++                # idempotent.
++                yield commands.CloseConnection(self.context.client)
+             self.server_state = self.state_errored
+ 
+         self.flow.live = False
