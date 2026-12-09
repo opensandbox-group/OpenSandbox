@@ -15,7 +15,9 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,6 +81,39 @@ func TestFilesystemControllerMakeDirsReturnsBadRequestThroughFile(t *testing.T) 
 			info, err := os.Lstat(file)
 			require.NoError(t, err)
 			require.True(t, info.Mode().IsRegular(), "the file stays a file")
+		})
+	}
+}
+
+// An upload below a file cannot create its directory either.
+func TestFilesystemControllerUploadFileReturnsBadRequestThroughFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file.txt")
+	require.NoError(t, os.WriteFile(file, []byte("file"), 0o644))
+
+	for name, target := range map[string]string{
+		"directly below a file": filepath.Join(file, "y.txt"),
+		"deeper below a file":   filepath.Join(file, "x", "y.txt"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := &bytes.Buffer{}
+			writer := multipart.NewWriter(body)
+			metadata, err := writer.CreateFormFile("metadata", "metadata")
+			require.NoError(t, err)
+			require.NoError(t, json.NewEncoder(metadata).Encode(map[string]any{"path": target}))
+			content, err := writer.CreateFormFile("file", "y.txt")
+			require.NoError(t, err)
+			_, err = content.Write([]byte("uploaded"))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/upload", body.Bytes())
+			ctrl.ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+
+			ctrl.UploadFile()
+
+			requireNotDirectoryResponse(t, rec, file)
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, "file", string(data), "the file stays as it was")
 		})
 	}
 }
