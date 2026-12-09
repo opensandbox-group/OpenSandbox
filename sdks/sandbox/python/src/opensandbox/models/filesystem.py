@@ -157,8 +157,8 @@ class WriteEntry(BaseModel):
             "When path ends in a symbolic link, replace the link itself with the file "
             "instead of writing to where it leads. The file is staged and renamed over "
             "path, so a link put there after a caller checked the path is replaced, not "
-            "followed; the directory must be writable. Ordinary file routes only: "
-            "isolated-session uploads ignore it"
+            "followed; the directory must be writable. Isolated-session uploads "
+            "honor it too"
         ),
     )
     model_config = ConfigDict(arbitrary_types_allowed=True)

@@ -197,6 +197,9 @@ internal class IsolatedFilesystemAdapter(
                         put("owner", entry.owner)
                         put("group", entry.group)
                         put("mode", entry.mode)
+                        if (entry.replaceSymlink) {
+                            put("replace_symlink", true)
+                        }
                     }.toString()
 
                 builder.addFormDataPart(

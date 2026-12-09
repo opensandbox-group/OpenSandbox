@@ -153,8 +153,7 @@ class Filesystem(Protocol):
             owner: Owner name or decimal UID string on ordinary Unix routes
             group: Group name or decimal GID string on ordinary Unix routes
             replace_symlink: When path ends in a symbolic link, replace the link
-                itself instead of writing to where it leads (ordinary routes;
-                isolated sessions ignore it)
+                itself instead of writing to where it leads
 
         Raises:
             SandboxException: if the operation fails
