@@ -1019,7 +1019,10 @@ func TestRemoveDeleteTableLineDropsOnlyThatTablesDelete(t *testing.T) {
 
 func TestAddResolvedDeadlines_RefreshKeepsRoundedCommittedExpiry(t *testing.T) {
 	var scripts []string
-	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) { scripts = append(scripts, script); return nil, nil })
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		scripts = append(scripts, script)
+		return nil, nil
+	})
 	addr, t0 := netip.MustParseAddr("192.0.2.1"), time.Unix(1_000, 0)
 	now := t0.Add(60100 * time.Millisecond)
 	m.setCommittedExpiryLocked(addr, t0.Add(120400*time.Millisecond))

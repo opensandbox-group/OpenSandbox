@@ -33,8 +33,7 @@ import (
 
 func TestAddResolvedDomain_Coalesces100ConcurrentCallsAndWaitsForCommit(t *testing.T) {
 	const totalCallers = 100
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	var dynamicRuns, committedBatches atomic.Int32
 	firstEntered := make(chan struct{})
@@ -79,8 +78,7 @@ func TestAddResolvedDomain_Coalesces100ConcurrentCallsAndWaitsForCommit(t *testi
 }
 
 func TestAddResolvedDomain_HappyEyeballsSameDomainPreservesBothFamilies(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"dual.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"dual.example.com"}]}`)
 
 	batch1Entered := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
@@ -135,8 +133,7 @@ func TestAddResolvedDomain_HappyEyeballsSameDomainPreservesBothFamilies(t *testi
 }
 
 func TestAddResolvedDomain_SkipsCoveredKernelLeasePreservingDomainTrackingAndLimits(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	var dynamicRuns atomic.Int32
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
@@ -187,8 +184,7 @@ func TestAddResolvedDomain_SkipsCoveredKernelLeasePreservingDomainTrackingAndLim
 }
 
 func TestAddResolvedDomain_BatchFailurePropagatesAndInvalidatesUncertainCache(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	batch1Entered := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
@@ -262,10 +258,8 @@ func TestAddResolvedDomain_BatchFailurePropagatesAndInvalidatesUncertainCache(t 
 }
 
 func TestAddResolvedDomain_ConcurrentApplyStaticEpochFenceBlocksRevokedQueuedDomain(t *testing.T) {
-	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
-	tight, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"keep.example.com"}]}`)
-	require.NoError(t, err)
+	wide := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	tight := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"keep.example.com"}]}`)
 
 	batch1Entered := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
@@ -340,8 +334,7 @@ func TestAddResolvedDomain_ConcurrentApplyStaticEpochFenceBlocksRevokedQueuedDom
 }
 
 func TestAddResolvedDomain_CallerContextTimeoutDoesNotCorruptCoWaiters(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	batch1Entered := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
@@ -481,8 +474,7 @@ func TestSetCommittedExpiryLocked_PruneWatermarkAmortizes(t *testing.T) {
 }
 
 func TestAddResolvedDomain_ConcurrentCapacityReservationNeverExceedsMaxDomains(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	batch1Entered := make(chan struct{})
 	releaseBatch1 := make(chan struct{})
@@ -540,10 +532,8 @@ func TestAddResolvedDomain_ConcurrentCapacityReservationNeverExceedsMaxDomains(t
 }
 
 func TestAddResolvedDomain_BatchEdgeCasesCoveredSkipAllCancelAndQuiescePending(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
-	allowAll, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	allowAll := mustPolicy(t, `{"defaultAction":"allow"}`)
 
 	// 1. Batch 2 completely covered by Batch 1's longer TTL -> only 1 nft execution total.
 	t.Run("batch2_covered_by_batch1", func(t *testing.T) {
@@ -693,10 +683,8 @@ func TestAddResolvedDomain_BatchEdgeCasesCoveredSkipAllCancelAndQuiescePending(t
 }
 
 func TestAddResolvedDomain_DefaultAllowQueuedGrantRevalidatesOnPolicyTighten(t *testing.T) {
-	allowDefault, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
-	require.NoError(t, err)
-	tightDeny, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.example.com"},{"action":"allow","target":"*.cap.example.com"}]}`)
-	require.NoError(t, err)
+	allowDefault := mustPolicy(t, `{"defaultAction":"allow"}`)
+	tightDeny := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.example.com"},{"action":"allow","target":"*.cap.example.com"}]}`)
 
 	t.Run("revoked_rejected_and_allowed_switches_to_tracked_domain", func(t *testing.T) {
 		batch1Entered := make(chan struct{})
@@ -850,8 +838,7 @@ func TestAddResolvedDomain_DefaultAllowQueuedGrantRevalidatesOnPolicyTighten(t *
 }
 
 func TestAddResolvedDomain_SameBatchVictimRefreshRejectsOverCapacityNewDomain(t *testing.T) {
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
-	require.NoError(t, err)
+	pol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
 
 	for _, coveredVictimIP := range []bool{false, true} {
 		name := "uncovered_victim_ip"
