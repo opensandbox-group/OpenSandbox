@@ -166,6 +166,7 @@ class TestConfigSet:
 
         assert result.exit_code == 0
         assert 'domain = "team.host"' in cfg_path.read_text()
+        assert "Set connection.domain = team.host" in result.output
 
     def test_set_creates_missing_section(self, runner: CliRunner, tmp_path: Path) -> None:
         cfg_path = tmp_path / "config.toml"

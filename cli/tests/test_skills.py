@@ -490,6 +490,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`config set connection.api_key` also redacts the value" in content
 
     def test_sandbox_troubleshooting_keeps_cli_first_and_http_fallback_guidance(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-troubleshooting.md")
