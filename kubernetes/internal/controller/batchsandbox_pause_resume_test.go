@@ -1652,6 +1652,102 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 	assert.False(t, ok, "completePause should clear the stale in-memory task scheduler")
 }
 
+func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
+	// A failed pause keeps the live Pod running. The scheduler stopped the tasks
+	// for the pause attempt, so it must be discarded; otherwise the next
+	// reconcile treats the Pod as released and hands it back to the Pool.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-bs",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "test-uid",
+			Finalizers: []string{finalizerTaskCleanup},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-0"]}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			PoolRef:  "pool-a",
+			Replicas: ptr.To(int32(1)),
+			TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+				Spec: sandboxv1alpha1.TaskSpec{
+					Process: &sandboxv1alpha1.ProcessTask{
+						Command: []string{"/bin/sh", "-c", "sleep 3600"},
+					},
+				},
+			},
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "sandbox", Image: "img"}},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 2,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+		},
+	}
+	poolPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-0",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "sandbox", Image: "img"}},
+		},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-bs-pause",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "test-bs"},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase: sandboxv1alpha1.SandboxSnapshotPhaseFailed,
+		},
+	}
+	r := newTestReconciler(bs, poolPod, snapshot)
+	key := types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}.String()
+	r.taskSchedulers.Store(key, &recordingTaskScheduler{
+		tasks: []taskscheduler.Task{fakeSchedulerTask{
+			name:     "test-bs-0",
+			state:    taskscheduler.RunningTaskState,
+			podName:  "pool-pod-0",
+			released: true,
+		}},
+	})
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}}
+	_, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, updated))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, updated.Status.Phase)
+	foundPauseFailed := false
+	for _, cond := range updated.Status.Conditions {
+		if cond.Type == sandboxv1alpha1.BatchSandboxConditionPauseFailed &&
+			cond.Status == sandboxv1alpha1.ConditionTrue {
+			foundPauseFailed = true
+		}
+	}
+	require.True(t, foundPauseFailed, "failed pause should be recorded on the BatchSandbox")
+
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	latest := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest))
+	released, err := parseSandboxReleased(latest)
+	require.NoError(t, err)
+	assert.NotContains(t, released.Pods, "pool-pod-0", "failed pause must not release the live Pod")
+
+	livePod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: "pool-pod-0"}, livePod))
+}
+
 func TestPersistRuntimeView_PreservesPauseFailedConditionFromLatestStatus(t *testing.T) {
 	bs := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{
