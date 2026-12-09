@@ -1,0 +1,404 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package watch
+
+import (
+	"context"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+)
+
+func isStagingName(name string) bool {
+	return strings.HasPrefix(name, ".osb-staging-")
+}
+
+func testOptions(opts Options) Options {
+	opts.QueueSize = 256
+	opts.Ignore = isStagingName
+	return opts
+}
+
+func startWatch(t *testing.T, root string, opts Options) *Watcher {
+	t.Helper()
+	w, err := New(root, testOptions(opts))
+	require.NoError(t, err)
+	t.Cleanup(w.Close)
+	return w
+}
+
+// next returns the next event without its time.
+func next(t *testing.T, w *Watcher) (Event, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	e, err := w.Next(ctx)
+	e.Time = time.Time{}
+	return e, err
+}
+
+func expectEvents(t *testing.T, w *Watcher, want ...Event) {
+	t.Helper()
+	for _, expected := range want {
+		e, err := next(t, w)
+		require.NoError(t, err)
+		require.Equal(t, expected, e)
+	}
+}
+
+// expectEventually skips events until want arrives, for changes that may also
+// be reported by a scan racing with them.
+func expectEventually(t *testing.T, w *Watcher, want Event) {
+	t.Helper()
+	for {
+		e, err := next(t, w)
+		require.NoError(t, err, "waiting for %+v", want)
+		if e == want {
+			return
+		}
+	}
+}
+
+func expectQuiet(t *testing.T, w *Watcher) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	e, err := w.Next(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "unexpected event %+v", e)
+}
+
+func writeFile(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+}
+
+func budgetUsed(b *Budget) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+func TestWatchReportsChanges(t *testing.T) {
+	root := t.TempDir()
+	w := startWatch(t, root, Options{})
+	file := filepath.Join(root, "f")
+	dir := filepath.Join(root, "d")
+
+	writeFile(t, file)
+	require.NoError(t, os.Chmod(file, 0o600))
+	require.NoError(t, os.Remove(file))
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	require.NoError(t, os.Remove(dir))
+
+	expectEvents(t, w,
+		Event{Op: OpCreate, Path: file},
+		Event{Op: OpWrite, Path: file},
+		Event{Op: OpChmod, Path: file},
+		Event{Op: OpRemove, Path: file},
+		Event{Op: OpCreate, Path: dir, IsDir: true},
+		Event{Op: OpRemove, Path: dir, IsDir: true},
+	)
+}
+
+func TestWatchReportsRenames(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "a"))
+	writeFile(t, filepath.Join(outside, "in"))
+	w := startWatch(t, root, Options{})
+
+	require.NoError(t, os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b")))
+	require.NoError(t, os.Rename(filepath.Join(root, "b"), filepath.Join(outside, "b")))
+	require.NoError(t, os.Rename(filepath.Join(outside, "in"), filepath.Join(root, "in")))
+
+	expectEvents(t, w,
+		Event{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: filepath.Join(root, "b")},
+		Event{Op: OpRename, Path: filepath.Join(root, "b")},
+		Event{Op: OpCreate, Path: filepath.Join(root, "in")},
+	)
+}
+
+func TestWatchHidesStagedWrites(t *testing.T) {
+	root := t.TempDir()
+	w := startWatch(t, root, Options{})
+	staged := filepath.Join(root, ".osb-staging-0123456789abcdef")
+	target := filepath.Join(root, "target")
+
+	writeFile(t, staged)
+	require.NoError(t, os.Rename(staged, target))
+
+	expectEvents(t, w, Event{Op: OpCreate, Path: target})
+	expectQuiet(t, w)
+}
+
+func TestWatchWithoutRecursionSkipsSubdirectories(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "sub"), 0o755))
+	w := startWatch(t, root, Options{})
+
+	writeFile(t, filepath.Join(root, "sub", "f"))
+	writeFile(t, filepath.Join(root, "g"))
+
+	expectEvents(t, w, Event{Op: OpCreate, Path: filepath.Join(root, "g")})
+}
+
+func TestWatchFollowsDirectoryMovedWithinTree(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "sub"), 0o755))
+	w := startWatch(t, root, Options{Recursive: true})
+
+	require.NoError(t, os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b")))
+	file := filepath.Join(root, "b", "sub", "f")
+	writeFile(t, file)
+
+	expectEvents(t, w,
+		Event{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: filepath.Join(root, "b"), IsDir: true},
+		Event{Op: OpCreate, Path: file},
+		Event{Op: OpWrite, Path: file},
+	)
+}
+
+func TestWatchDropsDirectoryMovedOut(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "sub"), 0o755))
+	budget := NewBudget(10)
+	w := startWatch(t, root, Options{Recursive: true, Budget: budget})
+	require.Equal(t, 3, budgetUsed(budget))
+
+	require.NoError(t, os.Rename(filepath.Join(root, "a"), filepath.Join(outside, "a")))
+	writeFile(t, filepath.Join(outside, "a", "sub", "f"))
+
+	expectEvents(t, w, Event{Op: OpRename, Path: filepath.Join(root, "a"), IsDir: true})
+	expectQuiet(t, w)
+	require.Equal(t, 1, budgetUsed(budget))
+}
+
+func TestWatchScansNewDirectories(t *testing.T) {
+	root := t.TempDir()
+	w := startWatch(t, root, Options{Recursive: true})
+	deepest := filepath.Join(root, "a", "b", "c")
+
+	// The directories and the file can be created before their parent is
+	// watched; the scan of each new directory reports them.
+	require.NoError(t, os.MkdirAll(deepest, 0o755))
+	writeFile(t, filepath.Join(deepest, "f"))
+
+	want := map[string]bool{
+		filepath.Join(root, "a"):      true,
+		filepath.Join(root, "a", "b"): true,
+		deepest:                       true,
+		filepath.Join(deepest, "f"):   true,
+	}
+	for len(want) > 0 {
+		e, err := next(t, w)
+		require.NoError(t, err)
+		if e.Op == OpCreate {
+			delete(want, e.Path)
+		}
+	}
+
+	// The new directories are watched too.
+	file := filepath.Join(deepest, "g")
+	writeFile(t, file)
+	expectEventually(t, w, Event{Op: OpWrite, Path: file})
+}
+
+func TestWatchEndsWithRoot(t *testing.T) {
+	for name, change := range map[string]func(root string) error{
+		"removed": os.Remove,
+		"renamed": func(root string) error { return os.Rename(root, root+"-renamed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "root")
+			require.NoError(t, os.Mkdir(root, 0o755))
+			w := startWatch(t, root, Options{})
+
+			require.NoError(t, change(root))
+
+			e, err := next(t, w)
+			require.NoError(t, err)
+			require.Equal(t, root, e.Path)
+			require.True(t, e.IsDir)
+			_, err = next(t, w)
+			require.ErrorIs(t, err, io.EOF)
+		})
+	}
+}
+
+func TestWatchLimits(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "a"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "b"), 0o755))
+
+	_, err := New(root, testOptions(Options{Recursive: true, MaxDirs: 2}))
+	require.ErrorIs(t, err, ErrLimit)
+
+	budget := NewBudget(4)
+	w := startWatch(t, root, Options{Recursive: true, Budget: budget})
+	_, err = New(root, testOptions(Options{Recursive: true, Budget: budget}))
+	require.ErrorIs(t, err, ErrLimit)
+	require.Equal(t, 3, budgetUsed(budget), "a failed watch must return what it reserved")
+
+	// Running out later ends the stream.
+	require.NoError(t, os.Mkdir(filepath.Join(root, "c"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "d"), 0o755))
+	expectEvents(t, w,
+		Event{Op: OpCreate, Path: filepath.Join(root, "c"), IsDir: true},
+		Event{Op: OpCreate, Path: filepath.Join(root, "d"), IsDir: true},
+	)
+	_, err = next(t, w)
+	require.ErrorIs(t, err, ErrLimit)
+}
+
+func TestWatchCloseReleasesBudget(t *testing.T) {
+	root := t.TempDir()
+	budget := NewBudget(1)
+	w, err := New(root, testOptions(Options{Budget: budget}))
+	require.NoError(t, err)
+
+	w.Close()
+	w.Close()
+
+	_, err = next(t, w)
+	require.ErrorIs(t, err, ErrClosed)
+	require.Equal(t, 0, budgetUsed(budget))
+}
+
+func TestWatchDropsDirectoriesThatBecomeUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	t.Cleanup(func() {
+		_ = os.Chmod(root, 0o755)
+		_ = os.Chmod(sub, 0o755)
+	})
+	budget := NewBudget(10)
+	w := startWatch(t, root, Options{Recursive: true, Budget: budget})
+
+	require.NoError(t, os.Chmod(sub, 0))
+	var got []Event
+	for range 2 {
+		e, err := next(t, w)
+		require.NoError(t, err)
+		got = append(got, e)
+	}
+	require.ElementsMatch(t, []Event{{Op: OpChmod, Path: sub, IsDir: true}, {Op: OpOverflow}}, got)
+	require.Equal(t, 1, budgetUsed(budget))
+
+	// Readable again, it is watched again by the time the change is reported.
+	require.NoError(t, os.Chmod(sub, 0o755))
+	expectEvents(t, w, Event{Op: OpChmod, Path: sub, IsDir: true})
+	file := filepath.Join(sub, "f")
+	writeFile(t, file)
+	expectEventually(t, w, Event{Op: OpWrite, Path: file})
+	require.Equal(t, 2, budgetUsed(budget))
+
+	require.NoError(t, os.Chmod(root, 0))
+	expectEvents(t, w, Event{Op: OpChmod, Path: root, IsDir: true})
+	_, err := next(t, w)
+	require.ErrorIs(t, err, fs.ErrPermission)
+}
+
+func newTestTree(t *testing.T, root string, opts Options) *tree {
+	t.Helper()
+	tr, err := newTree(root, testOptions(opts))
+	require.NoError(t, err)
+	t.Cleanup(tr.close)
+	return tr
+}
+
+func TestTreePairsRenameAcrossOtherEvents(t *testing.T) {
+	root := t.TempDir()
+	tr := newTestTree(t, root, Options{})
+	wd := tr.rootWD
+
+	tr.held = []rawEvent{
+		{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 7, name: "a"},
+		{wd: wd, mask: unix.IN_CREATE, name: "x"},
+		{wd: wd, mask: unix.IN_MOVED_TO, cookie: 7, name: "b"},
+	}
+	tr.process(false)
+	require.Equal(t, []Event{
+		{Op: OpRename, Path: filepath.Join(root, "a"), NewPath: filepath.Join(root, "b")},
+		{Op: OpCreate, Path: filepath.Join(root, "x")},
+	}, drain(t, tr.queue))
+
+	// An unpaired half holds back what follows until it is given up on.
+	tr.held = []rawEvent{
+		{wd: wd, mask: unix.IN_MOVED_FROM, cookie: 9, name: "c"},
+		{wd: wd, mask: unix.IN_CREATE, name: "y"},
+	}
+	tr.process(false)
+	require.Empty(t, drain(t, tr.queue))
+	tr.process(true)
+	require.Equal(t, []Event{
+		{Op: OpRename, Path: filepath.Join(root, "c")},
+		{Op: OpCreate, Path: filepath.Join(root, "y")},
+	}, drain(t, tr.queue))
+}
+
+func TestTreeResyncsAfterKernelOverflow(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "sub"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "gone"), 0o755))
+	tr := newTestTree(t, root, Options{Recursive: true})
+
+	// Changes whose events the kernel dropped.
+	require.NoError(t, os.Rename(filepath.Join(root, "a"), filepath.Join(root, "b")))
+	require.NoError(t, os.Rename(filepath.Join(root, "gone"), filepath.Join(outside, "gone")))
+	require.NoError(t, os.Mkdir(filepath.Join(root, "new"), 0o755))
+	tr.handle(rawEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})
+
+	require.Equal(t, []string{
+		root,
+		filepath.Join(root, "b"),
+		filepath.Join(root, "b", "sub"),
+		filepath.Join(root, "new"),
+	}, slices.Sorted(maps.Values(tr.dirs)))
+	require.Equal(t, []Event{{Op: OpOverflow}}, drain(t, tr.queue))
+}
+
+func TestTreeOverflowEndsWhenRootWasReplaced(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "root")
+	require.NoError(t, os.Mkdir(root, 0o755))
+	tr := newTestTree(t, root, Options{})
+
+	require.NoError(t, os.Remove(root))
+	require.NoError(t, os.Mkdir(root, 0o755))
+	tr.handle(rawEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})
+
+	_, err := tr.queue.next(context.Background())
+	require.ErrorIs(t, err, ErrRootUnavailable)
+}
+
+func TestIsWithin(t *testing.T) {
+	require.True(t, isWithin("/a/b", "/a/b"))
+	require.True(t, isWithin("/a/b/c", "/a/b"))
+	require.False(t, isWithin("/a/bc", "/a/b"))
+	require.False(t, isWithin("/a", "/a/b"))
+}

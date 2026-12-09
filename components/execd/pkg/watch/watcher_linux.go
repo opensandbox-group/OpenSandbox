@@ -1,0 +1,548 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package watch
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/alibaba/opensandbox/internal/safego"
+	"golang.org/x/sys/unix"
+)
+
+const watchMask = unix.IN_CREATE | unix.IN_MODIFY | unix.IN_ATTRIB | unix.IN_DELETE |
+	unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF |
+	unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_EXCL_UNLINK
+
+// renameWait is how long an IN_MOVED_FROM waits for its IN_MOVED_TO. Both are
+// queued by the same rename(2), so once the kernel queue is empty this long
+// after the first half was read, the second half is not coming.
+const renameWait = 10 * time.Millisecond
+
+// New starts watching root, which must be an absolute, clean path to a
+// directory. Changes made before New returns are not reported.
+func New(root string, opts Options) (*Watcher, error) {
+	t, err := newTree(root, opts)
+	if err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	safego.Go(func() {
+		defer close(done)
+		t.run()
+	})
+	return &Watcher{
+		queue: t.queue,
+		stop: func() {
+			_ = t.file.Close()
+			<-done
+		},
+	}, nil
+}
+
+func newTree(root string, opts Options) (*tree, error) {
+	if opts.QueueSize <= 0 {
+		return nil, errors.New("watch: queue size must be positive")
+	}
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if errors.Is(err, unix.EMFILE) {
+		return nil, fmt.Errorf("%w: %w", ErrLimit, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("watch: inotify_init1: %w", err)
+	}
+	// A non-blocking descriptor goes to the runtime poller, so reads honor
+	// deadlines and Close interrupts a blocked read.
+	file := os.NewFile(uintptr(fd), "inotify")
+	conn, err := file.SyscallConn()
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("watch: %w", err)
+	}
+
+	t := &tree{
+		file:  file,
+		conn:  conn,
+		root:  root,
+		opts:  opts,
+		dirs:  make(map[int]string),
+		queue: newQueue(opts.QueueSize),
+	}
+	if err := t.watchRoot(); err != nil {
+		t.close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// tree is the state of one watch. Only the goroutine running run touches it
+// after New returns.
+type tree struct {
+	file *os.File
+	// conn runs every other system call on the inotify descriptor, so Close
+	// waits for them instead of the descriptor being reused under them.
+	conn   syscall.RawConn
+	root   string
+	rootWD int
+	opts   Options
+	// dirs maps each watch descriptor to its directory's current path.
+	dirs  map[int]string
+	queue *queue
+	// held keeps events read behind an IN_MOVED_FROM whose IN_MOVED_TO has
+	// not been read yet, so they are reported in order.
+	held  []rawEvent
+	ended bool
+}
+
+type rawEvent struct {
+	wd     int
+	mask   uint32
+	cookie uint32
+	name   string
+	at     time.Time
+}
+
+func (t *tree) watchRoot() error {
+	wd, _, err := t.addDir(t.root)
+	if err != nil {
+		return err
+	}
+	t.rootWD = wd
+	if t.opts.Recursive {
+		return t.addSubdirs(t.root, false)
+	}
+	return nil
+}
+
+func (t *tree) run() {
+	defer t.close()
+	buf := make([]byte, 64*1024)
+	// queued is set when the kernel has events waiting, so the next read
+	// must not time out before taking them.
+	queued := false
+	for !t.ended {
+		var deadline time.Time
+		if len(t.held) > 0 && !queued {
+			deadline = t.held[0].at.Add(renameWait)
+		}
+		_ = t.file.SetReadDeadline(deadline)
+		n, err := t.file.Read(buf)
+		queued = false
+		switch {
+		case err == nil:
+			t.receive(buf[:n])
+			t.process(false)
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			if queued = t.kernelQueued(); !queued {
+				t.process(true)
+			}
+		case errors.Is(err, os.ErrClosed):
+			t.end(nil, ErrClosed)
+		default:
+			t.end(nil, fmt.Errorf("watch: read: %w", err))
+		}
+	}
+}
+
+func (t *tree) close() {
+	_ = t.file.Close()
+	if t.opts.Budget != nil {
+		t.opts.Budget.Release(len(t.dirs))
+	}
+}
+
+// receive appends the events in buf to held.
+func (t *tree) receive(buf []byte) {
+	now := time.Now()
+	for len(buf) >= unix.SizeofInotifyEvent {
+		nameLen := int(binary.NativeEndian.Uint32(buf[12:16]))
+		end := unix.SizeofInotifyEvent + nameLen
+		if end > len(buf) {
+			return
+		}
+		name, _, _ := strings.Cut(string(buf[unix.SizeofInotifyEvent:end]), "\x00")
+		t.held = append(t.held, rawEvent{
+			wd:     int(int32(binary.NativeEndian.Uint32(buf[0:4]))),
+			mask:   binary.NativeEndian.Uint32(buf[4:8]),
+			cookie: binary.NativeEndian.Uint32(buf[8:12]),
+			name:   name,
+			at:     now,
+		})
+		buf = buf[end:]
+	}
+}
+
+// process handles held events in order. An IN_MOVED_FROM waits for its
+// IN_MOVED_TO, holding back the events after it, unless force is set; then
+// it is handled as a move out of the tree.
+func (t *tree) process(force bool) {
+	for len(t.held) > 0 && !t.ended {
+		e := t.held[0]
+		if e.mask&unix.IN_MOVED_FROM == 0 {
+			t.held = t.held[1:]
+			t.handle(e)
+			continue
+		}
+		to := t.takeMovedTo(e.cookie)
+		if to == nil && !force {
+			return
+		}
+		t.held = t.held[1:]
+		t.handleMove(e, to)
+	}
+}
+
+func (t *tree) takeMovedTo(cookie uint32) *rawEvent {
+	for i := 1; i < len(t.held); i++ {
+		if e := t.held[i]; e.mask&unix.IN_MOVED_TO != 0 && e.cookie == cookie {
+			t.held = slices.Delete(t.held, i, i+1)
+			return &e
+		}
+	}
+	return nil
+}
+
+func (t *tree) handle(e rawEvent) {
+	if e.mask&unix.IN_Q_OVERFLOW != 0 {
+		t.recover()
+		return
+	}
+	dir, ok := t.dirs[e.wd]
+	if !ok {
+		// Queued before its watch was removed.
+		return
+	}
+	if e.mask&unix.IN_IGNORED != 0 {
+		t.forget(e.wd)
+		if e.wd == t.rootWD {
+			t.end(nil, ErrRootUnavailable)
+		}
+		return
+	}
+	if e.name == "" {
+		t.handleSelf(e, dir)
+		return
+	}
+	if t.ignored(e.name) {
+		return
+	}
+
+	path := filepath.Join(dir, e.name)
+	isDir := e.mask&unix.IN_ISDIR != 0
+	switch {
+	case e.mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0:
+		// An IN_MOVED_TO handled on its own is a move into the tree.
+		t.report(Event{Op: OpCreate, Path: path, IsDir: isDir, Time: e.at})
+	case e.mask&unix.IN_MODIFY != 0:
+		t.queue.push(Event{Op: OpWrite, Path: path, IsDir: isDir, Time: e.at})
+	case e.mask&unix.IN_ATTRIB != 0:
+		// A directory that was unreadable lost its watches; it may be
+		// readable now.
+		t.report(Event{Op: OpChmod, Path: path, IsDir: isDir, Time: e.at})
+	case e.mask&unix.IN_DELETE != 0:
+		t.queue.push(Event{Op: OpRemove, Path: path, IsDir: isDir, Time: e.at})
+	}
+}
+
+// handleSelf handles an event about a watched directory itself. Only the
+// root's are reported: a subdirectory's changes come from its parent's watch.
+func (t *tree) handleSelf(e rawEvent, dir string) {
+	isRoot := e.wd == t.rootWD
+	switch {
+	case e.mask&unix.IN_ATTRIB != 0:
+		if isRoot {
+			t.queue.push(Event{Op: OpChmod, Path: dir, IsDir: true, Time: e.at})
+		}
+		t.recheckAccess(e.wd, dir)
+	case isRoot && e.mask&unix.IN_DELETE_SELF != 0:
+		t.end(&Event{Op: OpRemove, Path: dir, IsDir: true, Time: e.at}, io.EOF)
+	case isRoot && e.mask&unix.IN_MOVE_SELF != 0:
+		t.end(&Event{Op: OpRename, Path: dir, IsDir: true, Time: e.at}, io.EOF)
+	case isRoot && e.mask&unix.IN_UNMOUNT != 0:
+		t.end(nil, ErrRootUnavailable)
+	}
+}
+
+// handleMove handles an IN_MOVED_FROM, paired with its IN_MOVED_TO when to is
+// set.
+func (t *tree) handleMove(from rawEvent, to *rawEvent) {
+	fromDir, ok := t.dirs[from.wd]
+	if !ok {
+		if to != nil {
+			t.handle(*to)
+		}
+		return
+	}
+	fromPath := filepath.Join(fromDir, from.name)
+	isDir := from.mask&unix.IN_ISDIR != 0
+	toPath := ""
+	if to != nil && !t.ignored(to.name) {
+		if toDir, ok := t.dirs[to.wd]; ok {
+			toPath = filepath.Join(toDir, to.name)
+		}
+	}
+
+	switch {
+	case toPath == "":
+		if !t.ignored(from.name) {
+			t.queue.push(Event{Op: OpRename, Path: fromPath, IsDir: isDir, Time: from.at})
+		}
+		if isDir {
+			t.removeSubtree(fromPath)
+		}
+	case t.ignored(from.name):
+		// A staged write being published.
+		t.report(Event{Op: OpCreate, Path: toPath, IsDir: isDir, Time: to.at})
+	default:
+		t.queue.push(Event{Op: OpRename, Path: fromPath, NewPath: toPath, IsDir: isDir, Time: from.at})
+		if isDir {
+			t.renameSubtree(fromPath, toPath)
+		}
+	}
+}
+
+// report queues e. When e is about a directory that a recursive watch is not
+// watching yet, as when it is new or readable again, the directory is watched
+// before e is queued, so a client acting on e misses nothing in it. The
+// entries already in it are then reported as created, since they may have
+// appeared before its watch did.
+func (t *tree) report(e Event) {
+	if !e.IsDir || !t.opts.Recursive {
+		t.queue.push(e)
+		return
+	}
+	_, isNew, err := t.addDir(e.Path)
+	t.queue.push(e)
+	if err == nil && isNew {
+		err = t.addSubdirs(e.Path, true)
+	}
+	if err := limitOnly(err); err != nil {
+		t.end(nil, err)
+	}
+}
+
+// addTree watches dir and the directories below it. With reportFound set, it
+// queues OpCreate for every entry it finds below dir.
+func (t *tree) addTree(dir string, reportFound bool) error {
+	_, isNew, err := t.addDir(dir)
+	if err != nil {
+		return limitOnly(err)
+	}
+	if !isNew {
+		// Already watched through another path, such as a bind mount.
+		return nil
+	}
+	return t.addSubdirs(dir, reportFound)
+}
+
+func (t *tree) addSubdirs(dir string, reportFound bool) error {
+	for _, entry := range t.readDir(dir) {
+		path := filepath.Join(dir, entry.Name())
+		if reportFound {
+			t.queue.push(Event{Op: OpCreate, Path: path, IsDir: entry.IsDir(), Time: time.Now()})
+		}
+		if entry.IsDir() {
+			if err := t.addTree(path, reportFound); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// recover resynchronizes the watches with the tree after the kernel dropped
+// events, then reports the loss.
+func (t *tree) recover() {
+	found := make(map[int]bool)
+	if err := t.resync(t.root, found); err != nil {
+		t.end(nil, err)
+		return
+	}
+	if !found[t.rootWD] {
+		// Removed or replaced while its events were being dropped.
+		t.end(nil, ErrRootUnavailable)
+		return
+	}
+	for wd := range t.dirs {
+		if !found[wd] {
+			t.removeWatch(wd)
+		}
+	}
+	t.queue.markLost()
+}
+
+// resync watches dir and, in a recursive watch, the directories below it,
+// recording the current path of every directory it finds, already watched or
+// not.
+func (t *tree) resync(dir string, found map[int]bool) error {
+	wd, _, err := t.addDir(dir)
+	if err != nil {
+		return limitOnly(err)
+	}
+	if found[wd] {
+		return nil
+	}
+	found[wd] = true
+	t.dirs[wd] = dir
+	if !t.opts.Recursive {
+		return nil
+	}
+	for _, entry := range t.readDir(dir) {
+		if entry.IsDir() {
+			if err := t.resync(filepath.Join(dir, entry.Name()), found); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// recheckAccess drops the watches on dir and below it once the watcher can no
+// longer list dir, as its later changes would be hidden from a listing too.
+func (t *tree) recheckAccess(wd int, dir string) {
+	err := unix.Faccessat(unix.AT_FDCWD, dir, unix.R_OK|unix.X_OK, unix.AT_EACCESS)
+	if !errors.Is(err, unix.EACCES) {
+		return
+	}
+	if wd == t.rootWD {
+		t.end(nil, &fs.PathError{Op: "watch", Path: dir, Err: fs.ErrPermission})
+		return
+	}
+	t.removeSubtree(dir)
+	t.queue.markLost()
+}
+
+// addDir watches dir and reports whether it was not watched already.
+func (t *tree) addDir(dir string) (int, bool, error) {
+	var wd int
+	err := t.control(func(fd int) (err error) {
+		wd, err = unix.InotifyAddWatch(fd, dir, watchMask)
+		return err
+	})
+	if errors.Is(err, unix.ENOSPC) {
+		return 0, false, fmt.Errorf("%w: %w", ErrLimit, err)
+	}
+	if err != nil {
+		return 0, false, &fs.PathError{Op: "inotify_add_watch", Path: dir, Err: err}
+	}
+	if _, ok := t.dirs[wd]; ok {
+		return wd, false, nil
+	}
+	if (t.opts.MaxDirs > 0 && len(t.dirs) >= t.opts.MaxDirs) ||
+		(t.opts.Budget != nil && !t.opts.Budget.Reserve(1)) {
+		_ = t.control(func(fd int) error {
+			_, err := unix.InotifyRmWatch(fd, uint32(wd))
+			return err
+		})
+		return 0, false, ErrLimit
+	}
+	t.dirs[wd] = dir
+	return wd, true, nil
+}
+
+func (t *tree) removeWatch(wd int) {
+	_ = t.control(func(fd int) error {
+		_, err := unix.InotifyRmWatch(fd, uint32(wd))
+		return err
+	})
+	t.forget(wd)
+}
+
+func (t *tree) forget(wd int) {
+	delete(t.dirs, wd)
+	if t.opts.Budget != nil {
+		t.opts.Budget.Release(1)
+	}
+}
+
+func (t *tree) removeSubtree(dir string) {
+	for wd, path := range t.dirs {
+		if isWithin(path, dir) {
+			t.removeWatch(wd)
+		}
+	}
+}
+
+// renameSubtree moves the paths of the watches on from and below it to to.
+func (t *tree) renameSubtree(from, to string) {
+	for wd, path := range t.dirs {
+		if isWithin(path, from) {
+			t.dirs[wd] = to + strings.TrimPrefix(path, from)
+		}
+	}
+}
+
+func (t *tree) kernelQueued() bool {
+	var n int
+	err := t.control(func(fd int) (err error) {
+		// TIOCINQ is FIONREAD.
+		n, err = unix.IoctlGetInt(fd, unix.TIOCINQ)
+		return err
+	})
+	return err == nil && n > 0
+}
+
+// readDir lists the entries of dir that are reported, ignoring a directory
+// that is gone or unreadable: its watch, if any, reports what happens to it.
+func (t *tree) readDir(dir string) []fs.DirEntry {
+	entries, _ := os.ReadDir(dir)
+	return slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
+		return t.ignored(entry.Name())
+	})
+}
+
+func (t *tree) ignored(name string) bool {
+	return t.opts.Ignore != nil && t.opts.Ignore(name)
+}
+
+func (t *tree) end(last *Event, err error) {
+	t.queue.end(last, err)
+	t.ended = true
+}
+
+func (t *tree) control(f func(fd int) error) error {
+	var err error
+	if cerr := t.conn.Control(func(fd uintptr) { err = f(int(fd)) }); cerr != nil {
+		return cerr
+	}
+	return err
+}
+
+// limitOnly keeps ErrLimit from watching a directory below the root and
+// drops other failures: a directory that is gone, unreadable or no longer a
+// directory has nothing to watch.
+func limitOnly(err error) error {
+	if errors.Is(err, ErrLimit) {
+		return err
+	}
+	return nil
+}
+
+// isWithin reports whether path is dir or below it.
+func isWithin(path, dir string) bool {
+	rest, ok := strings.CutPrefix(path, dir)
+	return ok && (rest == "" || rest[0] == '/')
+}
