@@ -28,6 +28,7 @@ from opensandbox.models.sandboxes import SandboxEndpoint
 
 from code_interpreter import CodeInterpreter
 from code_interpreter.adapters.code_adapter import CodesAdapter
+from code_interpreter.adapters.factory import AdapterFactory
 from code_interpreter.code_interpreter import RUNTIME_PROCESS_CHECK_COMMAND
 from code_interpreter.sync.code_interpreter import CodeInterpreterSync
 
@@ -212,6 +213,45 @@ async def test_cancelling_create_cancels_the_running_probe(monkeypatch) -> None:
             timeout=0.1,
         )
     await asyncio.wait_for(probe_cancelled.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_create_closes_code_service_clients(monkeypatch) -> None:
+    check_started = asyncio.Event()
+
+    async def wait_for_cancellation(self, timeout, polling_interval) -> None:
+        check_started.set()
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(CodeInterpreter, "check_ready", wait_for_cancellation)
+
+    created = []
+    original = AdapterFactory.create_code_execution_service
+
+    def capture_service(self, endpoint):
+        service = original(self, endpoint)
+        created.append(service)
+        return service
+
+    monkeypatch.setattr(
+        AdapterFactory, "create_code_execution_service", capture_service
+    )
+
+    task = asyncio.create_task(
+        CodeInterpreter.create(  # type: ignore[arg-type]
+            sandbox=_FakeSandbox(),
+            ready_timeout=timedelta(seconds=30),
+        )
+    )
+    await asyncio.wait_for(check_started.wait(), timeout=1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert created
+    assert created[0]._httpx_client.is_closed
+    assert created[0]._sse_client.is_closed
 
 
 @pytest.mark.asyncio
