@@ -563,7 +563,7 @@ def next_layer(data: Any) -> None:
 
 
 def _install_upstream_failure_h2(data: Any, client: Any) -> None:
-    """Wrap the stock H2 client layer so an upstream 502 retires the tunnel."""
+    """Wrap the stock H2 client layer so upstream connection loss retires it."""
     try:
         from credential_bound_h2 import (
             UpstreamFailureH2Server,
@@ -586,7 +586,7 @@ def _install_upstream_failure_h2(data: Any, client: Any) -> None:
         if not isinstance(selected, HttpLayer) or client in selected.connections:
             return
         selected.connections[client] = UpstreamFailureH2Server(
-            selected.context.fork()
+            selected.context.fork(), selected
         )
     except Exception:  # noqa: BLE001 - fall back to the stock layer unchanged
         ctx.log.warn("credential proxy: H2 upstream-failure adapter unavailable")

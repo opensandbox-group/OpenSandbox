@@ -149,7 +149,7 @@ class Harness:
         self.runtime = Runtime(self.client, capacity)
         self.generic = adapter_factory is not None
         self.adapter = (
-            adapter_factory(self.context.fork())
+            adapter_factory(self.context.fork(), self.root)
             if adapter_factory is not None
             else BoundH2Server(
                 self.context.fork(), self.runtime, self.root, self.runtime.token
