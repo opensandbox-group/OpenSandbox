@@ -539,6 +539,15 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
             CreatedAt = element.TryGetProperty("created_at", out var createdAt) && createdAt.ValueKind == JsonValueKind.String
                 ? DateTime.TryParse(createdAt.GetString(), out var createDate) ? createDate : null
                 : null,
+            ChangedAt = element.TryGetProperty("changed_at", out var changedAt) && changedAt.ValueKind == JsonValueKind.String
+                ? DateTime.TryParse(changedAt.GetString(), out var changeDate) ? changeDate : null
+                : null,
+            Inode = element.TryGetProperty("inode", out var inode) && inode.ValueKind == JsonValueKind.Number
+                ? inode.GetUInt64()
+                : null,
+            Device = element.TryGetProperty("device", out var device) && device.ValueKind == JsonValueKind.Number
+                ? device.GetUInt64()
+                : null,
             Mode = element.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.Number
                 ? mode.GetInt32()
                 : null,

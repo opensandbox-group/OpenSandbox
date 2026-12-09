@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ByteRange
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SearchEntry
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.IdentityFilesystem
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.isFileNotFound
@@ -35,6 +36,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.time.OffsetDateTime
 
 class FilesystemAdapterTest {
     private lateinit var mockWebServer: MockWebServer
@@ -136,6 +138,42 @@ class FilesystemAdapterTest {
             assertThrows<IllegalArgumentException> { filesystemAdapter.withIdentity(0, invalid) }
         }
         assertEquals(0, mockWebServer.requestCount)
+    }
+
+    @Test
+    fun `file info, listing and search carry the file identity`() {
+        // The inode is the largest unsigned 64-bit value, beyond Long.
+        val withIdentity =
+            """{"path":"/workspace/a.txt","size":7,"modified_at":"2025-11-16T14:30:45Z",""" +
+                """"created_at":"2025-11-16T14:30:45Z","changed_at":"2025-11-16T14:30:45.123456789Z",""" +
+                """"inode":18446744073709551615,"device":2049,"owner":"root","group":"root","mode":644}"""
+        val withoutIdentity =
+            """{"path":"/workspace/b.txt","size":7,"modified_at":"2025-11-16T14:30:45Z",""" +
+                """"created_at":"2025-11-16T14:30:45Z","owner":"root","group":"root","mode":644}"""
+        for (body in listOf(
+            """{"/workspace/a.txt":$withIdentity,"/workspace/b.txt":$withoutIdentity}""",
+            "[$withIdentity,$withoutIdentity]",
+            "[$withIdentity,$withoutIdentity]",
+        )) {
+            mockWebServer.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(body))
+        }
+
+        val infos = filesystemAdapter.readFileInfo(listOf("/workspace/a.txt", "/workspace/b.txt"))
+        val listed = filesystemAdapter.listDirectory("/workspace", null)
+        val found = filesystemAdapter.search(SearchEntry.builder().path("/workspace").pattern("*.txt").build())
+
+        for ((identified, unidentified) in listOf(
+            infos.getValue("/workspace/a.txt") to infos.getValue("/workspace/b.txt"),
+            listed[0] to listed[1],
+            found[0] to found[1],
+        )) {
+            assertEquals("18446744073709551615", java.lang.Long.toUnsignedString(identified.inode!!))
+            assertEquals(2049L, identified.device)
+            assertEquals(OffsetDateTime.parse("2025-11-16T14:30:45.123456789Z"), identified.changedAt)
+            assertNull(unidentified.inode)
+            assertNull(unidentified.device)
+            assertNull(unidentified.changedAt)
+        }
     }
 
     @Test

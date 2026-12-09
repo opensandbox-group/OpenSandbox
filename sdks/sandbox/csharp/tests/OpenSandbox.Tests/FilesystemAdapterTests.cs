@@ -202,6 +202,62 @@ public class FilesystemAdapterTests
         entries.Should().BeEmpty();
     }
 
+    // The inode is the largest unsigned 64-bit value, which a signed or floating-point property
+    // would not hold exactly.
+    private const string FileWithIdentityJson = """
+        {"path": "/workspace/a.txt", "size": 7, "modified_at": "2025-11-16T14:30:45Z",
+         "created_at": "2025-11-16T14:30:45Z", "changed_at": "2025-11-16T14:30:45.123456789Z",
+         "inode": 18446744073709551615, "device": 2049, "owner": "root", "group": "root", "mode": 644}
+        """;
+
+    private const string FileWithoutIdentityJson = """
+        {"path": "/workspace/b.txt", "size": 7, "modified_at": "2025-11-16T14:30:45Z",
+         "created_at": "2025-11-16T14:30:45Z", "owner": "root", "group": "root", "mode": 644}
+        """;
+
+    [Fact]
+    public async Task FileInfoResponses_ShouldCarryFileIdentity()
+    {
+        using var infoClient = new HttpClient(new CaptureJsonHandler(
+            $$"""{"/workspace/a.txt": {{FileWithIdentityJson}}, "/workspace/b.txt": {{FileWithoutIdentityJson}}}"""));
+        using var listClient = new HttpClient(new CaptureJsonHandler(
+            $"[{FileWithIdentityJson}, {FileWithoutIdentityJson}]"));
+        var infoAdapter = CreateAdapter(infoClient);
+        var listAdapter = CreateAdapter(listClient);
+
+        var infos = await infoAdapter.GetFileInfoAsync(new[] { "/workspace/a.txt", "/workspace/b.txt" });
+        ShouldCarryFileIdentity(infos["/workspace/a.txt"]);
+        ShouldNotCarryFileIdentity(infos["/workspace/b.txt"]);
+
+        foreach (var entries in new[]
+        {
+            await listAdapter.ListDirectoryAsync("/workspace"),
+            await listAdapter.SearchAsync(new SearchEntry { Path = "/workspace", Pattern = "*.txt" }),
+        })
+        {
+            entries.Should().HaveCount(2);
+            ShouldCarryFileIdentity(entries[0]);
+            ShouldNotCarryFileIdentity(entries[1]);
+        }
+    }
+
+    private static void ShouldCarryFileIdentity(SandboxFileInfo info)
+    {
+        info.Inode.Should().Be(ulong.MaxValue);
+        info.Device.Should().Be(2049UL);
+        info.ChangedAt.Should().NotBeNull();
+        // DateTime keeps 100 ns ticks, so the parsed time is within one tick of the nanoseconds sent.
+        var expected = new DateTime(2025, 11, 16, 14, 30, 45, DateTimeKind.Utc).AddTicks(1234567);
+        (info.ChangedAt!.Value.ToUniversalTime() - expected).Duration().Should().BeLessThanOrEqualTo(TimeSpan.FromTicks(1));
+    }
+
+    private static void ShouldNotCarryFileIdentity(SandboxFileInfo info)
+    {
+        info.Inode.Should().BeNull();
+        info.Device.Should().BeNull();
+        info.ChangedAt.Should().BeNull();
+    }
+
     [Fact]
     public async Task ReadBytesDetailedAsync_ShouldExposePartialMetadata()
     {

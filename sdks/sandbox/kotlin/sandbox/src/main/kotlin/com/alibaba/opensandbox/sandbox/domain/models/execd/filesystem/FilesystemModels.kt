@@ -54,6 +54,13 @@ data class ReadBytesResponse<T>(
  * @property size Size of the file in bytes (0 for directories)
  * @property modifiedAt Timestamp when the entry was last modified
  * @property createdAt Timestamp when the entry was created
+ * @property changedAt Status change time: the last change of the entry's content or metadata. With [inode] and
+ * [device] it tells a file rewritten or replaced under the same path, size and modification time from an unchanged
+ * one. Null where the server does not report it (isolated-session routes, older servers), as are [inode] and [device]
+ * @property inode Inode number of the entry itself (a symbolic link's own), unique only together with [device]. An
+ * unsigned 64-bit value carried in a Long, as Java carries one: a value of 2^63 or more reads as negative, equality
+ * compares it exactly, and `java.lang.Long.toUnsignedString` prints it
+ * @property device ID of the device that holds the entry, an unsigned 64-bit value carried in a Long as [inode] is
  */
 class EntryInfo(
     val path: String,
@@ -64,6 +71,9 @@ class EntryInfo(
     val modifiedAt: OffsetDateTime,
     val createdAt: OffsetDateTime,
     val type: String? = null,
+    val changedAt: OffsetDateTime? = null,
+    val inode: Long? = null,
+    val device: Long? = null,
 )
 
 /**
