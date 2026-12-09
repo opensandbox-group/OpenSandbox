@@ -821,6 +821,10 @@ func (s *fullSnapshotSuite) runRepeatedSnapshots(
 			return summary, samples, errCounts
 		}
 		diskOK, memOK, vErr := verifyRestoredState(ctx, client, clone.Execd, baseMarker)
+		// Capture immediately after verifyRestoredState, matching the single-snapshot cases:
+		// verifyRestoredState itself runs the clone's first exec, while the round-marker and
+		// delta-memory checks below are extra round trips that must stay out of the measurement.
+		summary.LastCloneFirstExecMs = msSince(cloneStart)
 		if vErr == nil && lastRound > 1 {
 			if mErr := verifyRoundMarker(ctx, client, clone.Execd, lastRound, lastRoundMarker); mErr != nil {
 				diskOK = false
@@ -837,7 +841,6 @@ func (s *fullSnapshotSuite) runRepeatedSnapshots(
 				vErr = fmt.Errorf("last clone round %d delta memory process not alive: %w", lastRound, mErr)
 			}
 		}
-		summary.LastCloneFirstExecMs = msSince(cloneStart)
 		summary.LastCloneDiskVerified = diskOK
 		summary.LastCloneMemVerified = memOK
 		if vErr != nil {
