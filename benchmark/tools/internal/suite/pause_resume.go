@@ -530,10 +530,12 @@ func (s *pauseResumeSuite) runMatrixCase(
 	}
 
 	// Mode-specific pre-resume action.
-	// On FSEP-0007, Pause returns once the checkpoint is locally consumable (runtime.state=Publishing)
-	// while the remote OCI upload continues in the background. Both cache-evicted and cross-node
-	// modes discard or isolate the source node's local state, so wait until the upload finishes.
-	if (mode == "cache-evicted" || mode == "cross-node") && hooks.PublishWaiter != nil {
+	// On FSEP-0007 / provisional checkpoints, Pause returns once the checkpoint is locally consumable
+	// (runtime.state=Publishing) while background pack, reaper, and remote OCI upload continue.
+	// warm-settled waits until Published so same-node Resume measures pure warm restore without
+	// colliding with background pack/reaper; cache-evicted and cross-node wait because they discard
+	// or isolate the source node's local state.
+	if (mode == "warm-settled" || mode == "cache-evicted" || mode == "cross-node") && hooks.PublishWaiter != nil {
 		pubCtx, pubCancel := context.WithTimeout(ctx, defaultPauseTimeout)
 		pubErr := hooks.PublishWaiter.WaitSandboxPublished(pubCtx, cRes.SandboxID, pollInterval)
 		pubCancel()

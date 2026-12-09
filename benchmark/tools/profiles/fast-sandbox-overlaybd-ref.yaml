@@ -80,13 +80,18 @@ suites:
     durationSeconds: 600
     traceSamplerArg: 0.05
   pauseResume:
-    modes: [warm, cache-evicted, cross-node]
+    modes: [warm, warm-settled, cache-evicted, cross-node]
     dirtyUpperMiB: [0, 16, 256]
     chainSquashRounds: 26
     chainSquashTemplateMemoryMiB: 512
     heavyCases:
       - name: incompressible-512m-1g-warm
         mode: warm
+        dirtyUpperMiB: 512
+        dirtyMemoryMiB: 1024
+        incompressible: true
+      - name: incompressible-512m-1g-warm-settled
+        mode: warm-settled
         dirtyUpperMiB: 512
         dirtyMemoryMiB: 1024
         incompressible: true
