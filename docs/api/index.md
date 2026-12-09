@@ -188,7 +188,7 @@ Conditional requests are honoured before the JSON `416`: a matching `If-Modified
 - `GET /session/{sessionId}` - Get isolated session state
 - `DELETE /session/{sessionId}` - Delete an isolated session
 - `POST /session/{sessionId}/run` - Run a command in an isolated session (foreground SSE or background execution)
-- `GET/DELETE /session/{sessionId}/runs/{runId}` - Get status or interrupt an isolated run
+- `GET /session/{sessionId}/runs/{runId}` - Get the status of a background isolated run
 - `GET /session/{sessionId}/runs/{runId}/logs` - Retrieve isolated run logs
 - `GET /session/{sessionId}/files/info` - Get file information
 - `GET /session/{sessionId}/files/download` - Download a file
