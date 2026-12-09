@@ -104,6 +104,23 @@ type SuiteResult struct {
 	Extra              map[string]any            `json:"extra,omitempty"`
 }
 
+// ScheduleBurstPlacement holds the server and pool observations for one wave.
+// Nil values distinguish missing observations from measured zeroes.
+type ScheduleBurstPlacement struct {
+	FastPathIntentCount       *float64          `json:"fastpath_intent_count"`
+	FastPathIntentRPS         *float64          `json:"fastpath_intent_rps"`
+	CandidateSelectionP99Ms   *float64          `json:"candidate_selection_p99_ms"`
+	CandidateSelectionSamples *float64          `json:"candidate_selection_samples"`
+	WatchedSamples            *float64          `json:"watched_samples"`
+	WatchedMean               *float64          `json:"watched_mean"`
+	EligibleSamples           *float64          `json:"eligible_samples"`
+	EligibleMean              *float64          `json:"eligible_mean"`
+	ReadyFastletNodesBefore   *int              `json:"ready_fastlet_nodes_before"`
+	ReadyFastletNodesAfter    *int              `json:"ready_fastlet_nodes_after"`
+	PoolTopologyChanged       *bool             `json:"pool_topology_changed"`
+	TelemetryMissing          map[string]string `json:"telemetry_missing,omitempty"`
+}
+
 // DensityRampMemoryDeltas is embedded in each density-ramp step. Nil coverage
 // denotes a legacy report, and nil deltas distinguish missing data from zero.
 type DensityRampMemoryDeltas struct {

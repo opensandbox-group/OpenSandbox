@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
@@ -155,6 +157,7 @@ type BenchHooks struct {
 	RequireNodeMemory      bool
 	WakeResumeCounter      func(ctx context.Context) (int64, error)
 	WaitForPoolReplenished func(ctx context.Context) error
+	ObserveScheduleBurst   func(ctx context.Context) func(context.Context, float64) report.ScheduleBurstPlacement
 	TemplateID             string
 }
 
@@ -207,6 +210,9 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.MetricsSnapshotter != nil {
 		merged.MetricsSnapshotter = cfg.hooks.MetricsSnapshotter
+	}
+	if cfg.hooks.ObserveScheduleBurst != nil {
+		merged.ObserveScheduleBurst = cfg.hooks.ObserveScheduleBurst
 	}
 	if cfg.hooks.SoakLoadSampler != nil {
 		merged.SoakLoadSampler = cfg.hooks.SoakLoadSampler
@@ -305,6 +311,7 @@ type CreateOptions struct {
 	ReadyTimeout          time.Duration
 	FirstExecCommand      string
 	SkipFirstExec         bool
+	observeCreatePOST     bool
 }
 
 // CreateResult captures detailed black-box lifecycle timings for a sandbox create.
@@ -312,6 +319,8 @@ type CreateResult struct {
 	SandboxID         string
 	AckState          string // "Running" or "Pending"
 	APIAckMs          float64
+	CreatePOSTSent    bool
+	CreatePOST429     bool
 	EndpointResolveMs float64
 	FirstPingMs       float64
 	FirstExecMs       float64
@@ -528,13 +537,30 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 		}
 	}
 
+	createCtx := ctx
+	var postSent atomic.Bool
+	if opts.observeCreatePOST {
+		createCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					postSent.Store(true)
+				}
+			},
+			GotFirstResponseByte: func() { postSent.Store(true) },
+		})
+	}
 	tStart := time.Now()
-	info, err := c.lifecycle.CreateSandbox(ctx, req)
+	info, err := c.lifecycle.CreateSandbox(createCtx, req)
 	res.APIAckMs = msSince(tStart)
 	if err != nil {
 		res.ErrorCode, res.StatusCode, res.Is429, res.RetryAfter = ClassifyError(err)
+		if opts.observeCreatePOST {
+			res.CreatePOSTSent = postSent.Load() || res.StatusCode != 0
+			res.CreatePOST429 = res.Is429
+		}
 		return res, err
 	}
+	res.CreatePOSTSent = opts.observeCreatePOST
 
 	res.SandboxID = info.ID
 	if info.Status.State == opensandbox.StateRunning {

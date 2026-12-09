@@ -28,6 +28,7 @@ import (
 
 // ScheduleBurstLevelResult records per-concurrency-wave metrics for schedule-burst.
 type ScheduleBurstLevelResult struct {
+	report.ScheduleBurstPlacement
 	Concurrency             int                           `json:"concurrency"`
 	Attempts                int                           `json:"attempts"`
 	Succeeded               int                           `json:"succeeded"`
@@ -37,6 +38,9 @@ type ScheduleBurstLevelResult struct {
 	PendingFallbackRate     float64                       `json:"pending_fallback_rate"`
 	Rate429Count            int                           `json:"rate_429_count"`
 	Rate429Ratio            float64                       `json:"rate_429_ratio"`
+	CreatePOSTCount         int                           `json:"create_post_count"`
+	Create429Count          int                           `json:"create_429_count"`
+	Create429Ratio          *float64                      `json:"create_429_ratio"`
 	DurationSeconds         float64                       `json:"duration_seconds"`
 	SchedulingThroughputRPS float64                       `json:"scheduling_throughput_rps"`
 	Latencies               map[string]report.LatencyDist `json:"latencies"`
@@ -200,9 +204,18 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			attempts = conc
 		}
 
+		var finishObservation func(context.Context, float64) report.ScheduleBurstPlacement
+		if hooks.ObserveScheduleBurst != nil {
+			finishObservation = hooks.ObserveScheduleBurst(ctx)
+		}
 		levelRes, levelSamples, acks, resolves, resolveDeltas, pings, pingWaitDeltas, execs := s.runWave(
 			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts,
 		)
+		if finishObservation != nil {
+			levelRes.ScheduleBurstPlacement = finishObservation(ctx, levelRes.DurationSeconds)
+		} else {
+			levelRes.TelemetryMissing = map[string]string{"placement": "cluster collector unavailable"}
+		}
 
 		levelResults = append(levelResults, levelRes)
 		activeWaveDurationSec += levelRes.DurationSeconds
@@ -330,12 +343,14 @@ func (s *scheduleBurstSuite) runWave(
 		firstPingMs            = make([]float64, 0, attempts)
 		firstPingWaitDeltaMs   = make([]float64, 0, attempts)
 		firstExecMs            = make([]float64, 0, attempts)
-		errCounts         = make(map[string]int)
-		succeeded         int
-		failed            int
-		runningAck        int
-		pendingAck        int
-		rate429Count      int
+		errCounts              = make(map[string]int)
+		succeeded              int
+		failed                 int
+		runningAck             int
+		pendingAck             int
+		rate429Count           int
+		createPOSTCount        int
+		create429Count         int
 	)
 
 	var wg sync.WaitGroup
@@ -352,6 +367,7 @@ func (s *scheduleBurstSuite) runWave(
 					Image:                 baseImage,
 					ResourceLimits:        limits,
 					ReadinessPollInterval: pollInterval,
+					observeCreatePOST:     true,
 					Metadata: map[string]string{
 						"bench-suite":       s.Name(),
 						"bench-run-id":      rc.RunID,
@@ -364,6 +380,14 @@ func (s *scheduleBurstSuite) runWave(
 				}
 
 				mu.Lock()
+				if cRes != nil {
+					if cRes.CreatePOSTSent {
+						createPOSTCount++
+					}
+					if cRes.CreatePOST429 {
+						create429Count++
+					}
+				}
 				if err != nil {
 					failed++
 					errCode := "client_error"
@@ -443,6 +467,11 @@ func (s *scheduleBurstSuite) runWave(
 	if attempts > 0 {
 		rate429Ratio = float64(rate429Count) / float64(attempts)
 	}
+	var create429Ratio *float64
+	if createPOSTCount > 0 {
+		ratio := float64(create429Count) / float64(createPOSTCount)
+		create429Ratio = &ratio
+	}
 
 	levelRes := ScheduleBurstLevelResult{
 		Concurrency:             concurrency,
@@ -454,6 +483,9 @@ func (s *scheduleBurstSuite) runWave(
 		PendingFallbackRate:     pendingRate,
 		Rate429Count:            rate429Count,
 		Rate429Ratio:            rate429Ratio,
+		CreatePOSTCount:         createPOSTCount,
+		Create429Count:          create429Count,
+		Create429Ratio:          create429Ratio,
 		DurationSeconds:         durSec,
 		SchedulingThroughputRPS: rps,
 		Latencies: map[string]report.LatencyDist{

@@ -77,6 +77,34 @@ func NewClusterOps(cfg Config, clients *Clients) *ClusterOps {
 	}
 }
 
+type poolFastletPlacement struct {
+	node  string
+	ready bool
+}
+
+func (c *ClusterOps) benchmarkPoolPlacement(ctx context.Context) (map[types.UID]poolFastletPlacement, int, error) {
+	listCtx, cancel := context.WithTimeout(ctx, c.cfg.ScrapeTimeout)
+	defer cancel()
+	pods, err := c.listPoolFastletPods(listCtx, c.cfg.ResourceNamespace, preferredBenchmarkPoolName)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list Fastlets in pool %s: %w", preferredBenchmarkPoolName, err)
+	}
+	placement := make(map[types.UID]poolFastletPlacement)
+	readyNodes := make(map[string]struct{})
+	for i := range pods {
+		pod := &pods[i]
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		ready := pod.Status.Phase == corev1.PodRunning && isPodReady(pod)
+		placement[pod.UID] = poolFastletPlacement{node: pod.Spec.NodeName, ready: ready}
+		if ready && pod.Spec.NodeName != "" {
+			readyNodes[pod.Spec.NodeName] = struct{}{}
+		}
+	}
+	return placement, len(readyNodes), nil
+}
+
 // EvictOverlayBDCaches evicts fsb-vm blob-cache, manifest-cache, shared_snapfiles, and
 // overlaybd-ublkd block cache on runtime nodes, then waits for /v1/pool to re-warm to poolLow
 // so ublk device cold-create is not conflated with storage cache misses (OSEP-0034 §3).
