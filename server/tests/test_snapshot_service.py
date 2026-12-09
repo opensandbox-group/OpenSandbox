@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRe
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
     SnapshotRecord,
     SnapshotRestoreConfig,
     SnapshotState,
@@ -142,6 +143,7 @@ class StubSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ):
         self.calls.append((snapshot_id, sandbox_id))
         self.create_modes.append(mode)

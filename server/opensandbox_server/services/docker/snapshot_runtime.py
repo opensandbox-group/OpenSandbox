@@ -31,7 +31,7 @@ from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -165,6 +165,7 @@ class DockerSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         del mode  # rootfsOnly is rejected in preflight; Docker commits are full.
         return self._create_snapshot(snapshot_id, sandbox_id)
