@@ -981,6 +981,13 @@ func (s *pauseResumeSuite) runRapidImmediateLoop(
 			"bench-mode":  "rapid-immediate-loop",
 		},
 	})
+	// CreateSandbox can return a populated ID together with an error (readiness polling or
+	// first-exec failure); register cleanup before the error check so the sandbox is not left
+	// alive until its TTL expires, polluting subsequent cases and the leak audit.
+	if cRes != nil && cRes.SandboxID != "" {
+		summary.SandboxID = cRes.SandboxID
+		defer client.BestEffortDelete(cRes.SandboxID)
+	}
 	if err != nil {
 		errCode, _, _, _ := ClassifyError(err)
 		errCounts[errCode]++
@@ -992,8 +999,6 @@ func (s *pauseResumeSuite) runRapidImmediateLoop(
 		})
 		return summary, samples, errCounts
 	}
-	summary.SandboxID = cRes.SandboxID
-	defer client.BestEffortDelete(cRes.SandboxID)
 
 	initialNode, _ := client.GetSandboxNode(ctx, cRes.SandboxID)
 	summary.InitialNode = initialNode
@@ -1013,6 +1018,14 @@ func (s *pauseResumeSuite) runRapidImmediateLoop(
 
 	execd := cRes.Execd
 	var subPauseAckMs, resumePingMs []float64
+	// Markers (and live memory processes) written by each completed round; verified
+	// cumulatively after every resume so an intermediate-delta loss is detected, not just
+	// the newest round's state.
+	var completedRounds []struct {
+		round  int
+		marker string
+		hasMem bool
+	}
 
 	for round := 1; round <= spec.Rounds; round++ {
 		rr := RapidImmediateRoundResult{Round: round, Status: "error"}
@@ -1065,6 +1078,11 @@ func (s *pauseResumeSuite) runRapidImmediateLoop(
 					break
 				}
 			}
+			completedRounds = append(completedRounds, struct {
+				round  int
+				marker string
+				hasMem bool
+			}{round, roundMarker, spec.DeltaDirtyMemoryMiB > 0})
 		}
 
 		// PauseImmediate returns as soon as Pause enters Publishing/LocalConsumable without waiting for Published.
@@ -1105,24 +1123,39 @@ func (s *pauseResumeSuite) runRapidImmediateLoop(
 		rr.Node = afterNode
 		rr.SameNode = initialNode != "" && afterNode == initialNode
 		if !rr.SameNode {
+			// Same-host placement is this scenario's core invariant; an unresolved or
+			// mismatched node makes the round's same-host latency numbers untrustworthy.
 			summary.SameNodeAllRounds = false
+			rr.Error = fmt.Sprintf("round %d same-node check failed: initial node %q, post-resume node %q", round, initialNode, afterNode)
+			summary.Rounds = append(summary.Rounds, rr)
+			errCounts["rapid_loop_same_node_error"]++
+			break
 		}
 
 		diskOK, memOK, vErr := verifyRestoredState(ctx, client, execd, baseMarker)
-		if vErr == nil && round > 1 {
-			if mErr := verifyRoundMarker(ctx, client, execd, round, roundMarker); mErr != nil {
-				diskOK = false
-				vErr = mErr
+		if vErr == nil {
+			for _, e := range completedRounds {
+				if mErr := verifyRoundMarker(ctx, client, execd, e.round, e.marker); mErr != nil {
+					diskOK = false
+					vErr = mErr
+					break
+				}
 			}
 		}
-		if vErr == nil && round > 1 && spec.DeltaDirtyMemoryMiB > 0 {
-			checkMemCmd := fmt.Sprintf(
-				"PID=$(cat /tmp/bench-rapid-mem-%d.pid 2>/dev/null); test -n \"$PID\" && kill -0 \"$PID\" 2>/dev/null && tr '\\0' '\\n' < /proc/\"$PID\"/environ 2>/dev/null | grep -qx 'BENCH_RAPID_ROUND=%s'",
-				round, roundMarker,
-			)
-			if _, mErr := client.ExecCommandWithRetry(ctx, execd, checkMemCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); mErr != nil {
-				memOK = false
-				vErr = fmt.Errorf("round %d delta memory process not alive: %w", round, mErr)
+		if vErr == nil && spec.DeltaDirtyMemoryMiB > 0 {
+			for _, e := range completedRounds {
+				if !e.hasMem {
+					continue
+				}
+				checkMemCmd := fmt.Sprintf(
+					"PID=$(cat /tmp/bench-rapid-mem-%d.pid 2>/dev/null); test -n \"$PID\" && kill -0 \"$PID\" 2>/dev/null && tr '\\0' '\\n' < /proc/\"$PID\"/environ 2>/dev/null | grep -qx 'BENCH_RAPID_ROUND=%s'",
+					e.round, e.marker,
+				)
+				if _, mErr := client.ExecCommandWithRetry(ctx, execd, checkMemCmd, postResumeExecMaxAttempts, postResumeExecRetryBackoff); mErr != nil {
+					memOK = false
+					vErr = fmt.Errorf("round %d delta memory process not alive: %w", e.round, mErr)
+					break
+				}
 			}
 		}
 		rr.ResumeFirstExecMs = msSince(rStart)
