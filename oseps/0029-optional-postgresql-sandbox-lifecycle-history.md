@@ -3,8 +3,8 @@ title: Optional PostgreSQL Sandbox Lifecycle History
 authors:
   - "@comqx"
 creation-date: 2026-11-13
-last-updated: 2026-11-18
-status: draft
+last-updated: 2026-12-10
+status: implementing
 ---
 
 # OSEP-0029: Optional PostgreSQL Sandbox Lifecycle History (Server Writer)
