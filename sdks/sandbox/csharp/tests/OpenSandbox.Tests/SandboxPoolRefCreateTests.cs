@@ -161,11 +161,11 @@ public class SandboxPoolRefCreateTests
             }
             """;
 
-        var cases = new (Action<SandboxCreateOptions> Configure, Dictionary<string, string>? ExpectedLimits)[]
+        var cases = new (Action<SandboxCreateOptions> Configure, Dictionary<string, string?>? ExpectedLimits)[]
         {
             (
                 opts => opts.SnapshotId = "snap-123",
-                new Dictionary<string, string> { ["cpu"] = "1", ["memory"] = "2Gi" }
+                new Dictionary<string, string?> { ["cpu"] = "1", ["memory"] = "2Gi" }
             ),
             (
                 opts =>
@@ -182,7 +182,7 @@ public class SandboxPoolRefCreateTests
                     opts.InheritSnapshotResources = true;
                     opts.Resource = new Dictionary<string, string> { ["memory"] = "4Gi" };
                 },
-                new Dictionary<string, string> { ["memory"] = "4Gi" }
+                new Dictionary<string, string?> { ["memory"] = "4Gi" }
             )
         };
 
