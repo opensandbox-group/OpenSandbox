@@ -2742,7 +2742,7 @@ class TestEnsurePvcVolumes:
 class TestCreateSandboxPvcFailureCleanup:
     """Auto-created PVCs are swept when sandbox creation fails before returning."""
 
-    def _request_with_pvc(self):
+    def _request_with_pvc(self, image_auth=None):
         from opensandbox_server.api.schema import (
             CreateSandboxRequest,
             ImageSpec,
@@ -2752,7 +2752,7 @@ class TestCreateSandboxPvcFailureCleanup:
         )
 
         return CreateSandboxRequest(
-            image=ImageSpec(uri="python:3.11"),
+            image=ImageSpec(uri="python:3.11", auth=image_auth),
             entrypoint=["/bin/bash", "-c", "sleep 3600"],
             timeout=3600,
             resourceLimits=ResourceLimits(root={"cpu": "1", "memory": "1Gi"}),
@@ -2776,9 +2776,22 @@ class TestCreateSandboxPvcFailureCleanup:
             (None, None, ["settled", "rollback", "sweep"]),
             (None, ApiException(status=503), ["settled", "rollback"]),
             (TimeoutError(), Exception("workload not found"), ["settled", "rollback"]),
+            (
+                ApiException(status=403, reason="Forbidden: exceeded quota"),
+                Exception("workload not found"),
+                ["settled", "rollback", "sweep"],
+            ),
+            (
+                ApiException(status=403),
+                ApiException(status=403, reason="role not found"),
+                ["settled", "rollback"],
+            ),
             (ValueError("invalid platform"), None, ["settled", "sweep"]),
         ],
-        ids=["created", "rollback-failed", "create-outcome-unknown", "preflight-rejected"],
+        ids=[
+            "created", "rollback-failed", "create-outcome-unknown", "quota-rejected",
+            "rollback-forbidden", "preflight-rejected",
+        ],
     )
     async def test_cancel_during_create_settles_workload_before_pvc_cleanup(
         self, k8s_service, create_error, rollback_error, expected
@@ -2786,7 +2799,7 @@ class TestCreateSandboxPvcFailureCleanup:
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
         finish_create = threading.Event()
-        cleanup_observed = threading.Event()
+        cleanup_finished = threading.Event()
         calls = []
 
         def create(**kwargs):
@@ -2800,17 +2813,23 @@ class TestCreateSandboxPvcFailureCleanup:
         def rollback(*args):
             calls.append("rollback")
             if rollback_error:
-                cleanup_observed.set()
                 raise rollback_error
 
-        def sweep(sandbox_id):
-            calls.append("sweep")
-            cleanup_observed.set()
+        rollback_create = k8s_service._rollback_create
+
+        def cleanup(*args):
+            rollback_create(*args)
+            cleanup_finished.set()
 
         k8s_service.k8s_client.get_pvc.return_value = None
         k8s_service.workload_provider.create_workload.side_effect = create
         k8s_service.workload_provider.delete_workload.side_effect = rollback
-        with patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=sweep):
+        with (
+            patch.object(k8s_service, "_rollback_create", side_effect=cleanup),
+            patch.object(
+                k8s_service, "_cleanup_managed_pvcs", side_effect=lambda _: calls.append("sweep")
+            ),
+        ):
             task = asyncio.create_task(k8s_service.create_sandbox(self._request_with_pvc()))
             try:
                 await asyncio.wait_for(started.wait(), 5)
@@ -2820,7 +2839,7 @@ class TestCreateSandboxPvcFailureCleanup:
             finally:
                 finish_create.set()
             # Shutdown can block the event loop while the Kubernetes write finishes.
-            assert cleanup_observed.wait(5)
+            assert cleanup_finished.wait(5)
             with pytest.raises(asyncio.CancelledError):
                 await task
 
@@ -3051,19 +3070,11 @@ class TestCreateSandboxPvcFailureCleanup:
         mock_cleanup.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_pvc_cleanup_runs_when_rollback_reports_not_found(
+    async def test_pvc_cleanup_skipped_when_create_times_out_and_workload_is_missing(
         self, k8s_service
     ):
-        # ``create_workload`` raised after the provider's internal rollback
-        # already deleted the CR (e.g. BatchSandboxProvider deletes the CR
-        # itself after imagePullSecret fails, then re-raises). Our outer
-        # rollback then gets "not found" — that's the same safe state as a
-        # successful delete, so PVCs must still be swept.
         k8s_service.k8s_client.get_pvc.return_value = None
-        k8s_service.k8s_client.create_pvc.return_value = None
-        k8s_service.workload_provider.create_workload.side_effect = Exception(
-            "workload api 500"
-        )
+        k8s_service.workload_provider.create_workload.side_effect = TimeoutError()
         k8s_service.workload_provider.delete_workload.side_effect = Exception(
             "BatchSandbox 'sandbox-x' not found"
         )
@@ -3072,6 +3083,27 @@ class TestCreateSandboxPvcFailureCleanup:
             with pytest.raises(HTTPException):
                 await k8s_service.create_sandbox(self._request_with_pvc())
 
+        k8s_service.workload_provider.delete_workload.assert_called_once()
+        mock_cleanup.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_type", [BatchSandboxProvider, AgentSandboxProvider])
+    async def test_pvc_cleanup_runs_after_provider_rolls_back_on_secret_failure(
+        self, k8s_service, provider_type
+    ):
+        client = k8s_service.k8s_client
+        k8s_service.workload_provider = provider_type(client, k8s_service.app_config)
+        request = self._request_with_pvc(ImageAuth(username="user", password="pass"))
+        client.get_pvc.return_value = None
+        client.create_custom_object.return_value = {"metadata": {"name": "sandbox-x", "uid": "abc"}}
+        client.create_secret.side_effect = TimeoutError("secret write timed out")
+        client.get_custom_object.return_value = None
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+            with pytest.raises(HTTPException, match="secret write timed out"):
+                await k8s_service.create_sandbox(request)
+
+        client.delete_custom_object.assert_called_once()
         mock_cleanup.assert_called_once()
 
     @pytest.mark.asyncio

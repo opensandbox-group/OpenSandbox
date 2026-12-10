@@ -1103,18 +1103,25 @@ class KubernetesSandboxService(
                     f"controller-driven (TTL) cleanup may not."
                 )
 
-    def _rollback_workload(self, sandbox_id: str, *, missing_ok: bool = True) -> bool:
+    def _rollback_workload(self, sandbox_id: str, create_error: BaseException | None = None) -> bool:
         """Return whether it is safe to sweep the workload's PVCs."""
+        created = create_error is None or getattr(create_error, "workload_created", False)
+        if isinstance(create_error, ValueError) and not created:
+            return True  # Provider preflight failed before submitting the workload.
         try:
             self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
         except Exception as exc:
-            if missing_ok and _is_not_found_error(exc):
+            # A missing workload can still appear after an ambiguous POST failure.
+            rejected = isinstance(create_error, ApiException) and create_error.status in (
+                400, 401, 403, 404, 405, 409, 413, 415, 422, 429,
+            )
+            if (created or rejected) and _is_not_found_error(exc):
                 return True
             logger.exception(f"Failed to confirm workload rollback for sandbox {sandbox_id}")
             return False
         return True
 
-    def _rollback_cancelled_create(
+    def _rollback_create(
         self, sandbox_id: str, outcome: Future[dict[str, Any]], cleanup_pvcs: bool
     ) -> None:
         try:
@@ -1122,11 +1129,7 @@ class KubernetesSandboxService(
         except FutureCancelledError:
             pass  # The executor skipped the create before it started.
         else:
-            # ValueError is a preflight rejection. After a transport error even
-            # a 404 may precede a delayed create, so require an accepted delete.
-            if not isinstance(create_error, ValueError) and not self._rollback_workload(
-                sandbox_id, missing_ok=create_error is None
-            ):
+            if not self._rollback_workload(sandbox_id, create_error):
                 return
         if cleanup_pvcs:
             self._cleanup_managed_pvcs(sandbox_id)
@@ -1247,25 +1250,12 @@ class KubernetesSandboxService(
             workload_left_alive = True
             try:
                 workload_info = await asyncio.wrap_future(outcome)
-            except asyncio.CancelledError:
-                # Only this worker owns cleanup now. It can finish in the default
-                # executor even if the request is cancelled again during rollback.
+            except (Exception, asyncio.CancelledError) as create_ex:
+                # The worker owns cleanup even if the request is cancelled during rollback.
+                rollback = partial(self._rollback_create, sandbox_id, outcome, managed_pvcs_may_exist)
                 managed_pvcs_may_exist = False
-                rollback = partial(
-                    self._rollback_cancelled_create, sandbox_id, outcome, bool(request.volumes)
-                )
                 await asyncio.shield(loop.run_in_executor(None, copy_context().run, rollback))
-                raise
-            except ValueError:
-                # Preflight failed; no CR. PVCs are safe to sweep.
-                workload_left_alive = False
-                raise
-            except Exception as create_ex:
-                # A 403 quota admission rejection is terminal and deserves a
-                # clean 4xx (not the generic 500 API_ERROR) — classify it up
-                # front, roll back as below, then raise the mapped error.
                 quota_error_message = _quota_rejection_message(create_ex)
-                workload_left_alive = not await asyncio.to_thread(self._rollback_workload, sandbox_id)
                 if quota_error_message:
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise

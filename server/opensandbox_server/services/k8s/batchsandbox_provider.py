@@ -673,7 +673,8 @@ class BatchSandboxProvider(WorkloadProvider):
             try:
                 self.k8s_client.create_secret(namespace=namespace, body=secret)
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
-            except Exception:
+            except Exception as exc:
+                setattr(exc, "workload_created", True)
                 logger.warning(f"Failed to create imagePullSecret for sandbox {sandbox_id}, rolling back BatchSandbox")
                 try:
                     self.k8s_client.delete_custom_object(
