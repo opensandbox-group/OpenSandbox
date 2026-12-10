@@ -150,6 +150,69 @@ public class SandboxPoolRefCreateTests
     }
 
     [Fact]
+    public async Task CreateAsync_SnapshotResources_SerializesDefaultInheritAndPartialOverride()
+    {
+        const string responseBody = """
+            {
+              "id": "sbx-snap-1",
+              "status": { "state": "Running" },
+              "entrypoint": [],
+              "createdAt": "2026-03-14T12:00:00Z"
+            }
+            """;
+
+        var cases = new (Action<SandboxCreateOptions> Configure, Dictionary<string, string>? ExpectedLimits)[]
+        {
+            (
+                opts => opts.SnapshotId = "snap-123",
+                new Dictionary<string, string> { ["cpu"] = "1", ["memory"] = "2Gi" }
+            ),
+            (
+                opts =>
+                {
+                    opts.SnapshotId = "snap-123";
+                    opts.InheritSnapshotResources = true;
+                },
+                null
+            ),
+            (
+                opts =>
+                {
+                    opts.SnapshotId = "snap-123";
+                    opts.InheritSnapshotResources = true;
+                    opts.Resource = new Dictionary<string, string> { ["memory"] = "4Gi" };
+                },
+                new Dictionary<string, string> { ["memory"] = "4Gi" }
+            )
+        };
+
+        foreach (var (configure, expectedLimits) in cases)
+        {
+            var handler = new PoolRefHttpHandler(responseBody);
+            using var httpClient = new HttpClient(handler);
+            var options = CreateBaseOptions(httpClient);
+            configure(options);
+
+            await using var sandbox = await Sandbox.CreateAsync(options);
+
+            handler.PostBodies.Should().ContainSingle();
+            using var doc = JsonDocument.Parse(handler.PostBodies[0]);
+            var root = doc.RootElement;
+            root.GetProperty("snapshotId").GetString().Should().Be("snap-123");
+            if (expectedLimits is null)
+            {
+                root.TryGetProperty("resourceLimits", out _).Should().BeFalse();
+            }
+            else
+            {
+                var actual = root.GetProperty("resourceLimits").EnumerateObject()
+                    .ToDictionary(p => p.Name, p => p.Value.GetString());
+                actual.Should().Equal(expectedLimits);
+            }
+        }
+    }
+
+    [Fact]
     public async Task CreateAsync_InvalidStartupSources_ThrowBeforeSendingHttp()
     {
         var cases = new List<Action<SandboxCreateOptions>>
