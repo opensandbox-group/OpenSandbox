@@ -312,7 +312,7 @@ func (r *PoolReconciler) removePoolAllocationFinalizerIfUnavailable(
 		if err := r.APIReader.Get(ctx, sandboxKey, latestSandbox); err != nil {
 			return err
 		}
-		if latestSandbox.Spec.PoolRef != poolKey.Name ||
+		if utils.EffectivePoolRef(latestSandbox) != poolKey.Name ||
 			latestSandbox.DeletionTimestamp.IsZero() ||
 			!controllerutil.ContainsFinalizer(latestSandbox, finalizerPoolAllocation) {
 			return nil
@@ -492,7 +492,8 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 	}
 	patchData, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]string{annoAllocStatusKey: string(rawAllocation)},
+			"resourceVersion": sandbox.ResourceVersion,
+			"annotations":     map[string]string{annoAllocStatusKey: string(rawAllocation)},
 		},
 	})
 	if err != nil {
@@ -675,7 +676,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 			{
 				NamespacedName: types.NamespacedName{
 					Namespace: batchSandbox.Namespace,
-					Name:      batchSandbox.Spec.PoolRef,
+					Name:      utils.EffectivePoolRef(batchSandbox),
 				},
 			},
 		}
@@ -701,7 +702,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 			q.Add(reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Namespace: oldObj.Namespace,
-					Name:      oldObj.Spec.PoolRef,
+					Name:      utils.EffectivePoolRef(oldObj),
 				},
 			})
 		},
@@ -894,14 +895,14 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 // owned by the live sandbox in this pool and confirmed orphans left behind by
 // an earlier sandbox of the same name.
 func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
-	if sandbox.Spec.PoolRef != poolName || sandbox.Spec.Template != nil {
+	if sandbox.Spec.PoolRef == "" || sandbox.Spec.Template != nil {
 		return nil, podNames, nil
 	}
 	alloc, err := parseSandboxAllocation(sandbox)
 	if err != nil {
 		return nil, nil, err
 	}
-	if alloc.PoolRef != "" && alloc.PoolRef != poolName {
+	if alloc.EffectivePoolRef(sandbox.Spec.PoolRef) != poolName {
 		return nil, podNames, nil
 	}
 	allocated := sets.New(alloc.Pods...)

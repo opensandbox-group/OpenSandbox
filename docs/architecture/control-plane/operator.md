@@ -21,7 +21,7 @@ The controller manager runs three reconcilers, one per custom resource. Each fol
 
 Two contracts connect the reconcilers without coupling them:
 
-- **Allocation annotations.** The pool reconciler writes `sandbox.opensandbox.io/alloc-status` (allocated pods, `poolRef`, generation) and `alloc-release` on the `BatchSandbox`; the `endpoints` annotation carries resolved endpoints consumed server-side. Pods carry the `sandbox.opensandbox.io/pool-name` and `pool-revision` labels.
+- **Allocation annotations.** The pool reconciler writes `sandbox.opensandbox.io/alloc-status` (allocated pods, `poolRef`, generation) and `alloc-release` on the `BatchSandbox`; the `endpoints` annotation carries resolved endpoints consumed server-side. Pods carry the `sandbox.opensandbox.io/pool-name` and `pool-revision` labels. After allocation, the recorded pool continues to serve the BatchSandbox when `spec.poolRef` is edited to another pool. The controller emits a `PoolRefUpdateRejected` warning event. Restore the spec to the recorded pool, or create a new BatchSandbox to use a different pool.
 - **Task dispatch.** The batch reconciler runs an in-process `TaskScheduler` that assigns tasks to pods and calls the task-executor HTTP server running inside each sandbox pod.
 
 ## BatchSandbox

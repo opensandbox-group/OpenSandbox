@@ -589,6 +589,85 @@ var _ = Describe("Pool allocate", func() {
 			Expect(allocation.Pods).To(Equal([]string{allocatedPodName}))
 		})
 
+		It("keeps the original allocation after a poolRef edit", func() {
+			source := &sandboxv1alpha1.Pool{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, source)).To(Succeed())
+			target := &sandboxv1alpha1.Pool{
+				ObjectMeta: metav1.ObjectMeta{Name: source.Name + "-target", Namespace: source.Namespace},
+				Spec:       *source.Spec.DeepCopy(),
+			}
+			Expect(k8sClient.Create(ctx, target)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, target)).To(Succeed()) })
+
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "pool-ref-edit-" + rand.String(8), Namespace: source.Namespace},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: source.Name, Replicas: ptr.To(int32(1))},
+			}
+			Expect(k8sClient.Create(ctx, sandbox)).To(Succeed())
+			DeferCleanup(func() { Expect(kclient.IgnoreNotFound(k8sClient.Delete(ctx, sandbox))).To(Succeed()) })
+			sandboxKey := kclient.ObjectKeyFromObject(sandbox)
+			var firstPod string
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, sandboxKey, sandbox)).To(Succeed())
+				allocation, err := parseSandboxAllocation(sandbox)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(allocation.Pods).To(HaveLen(1))
+				firstPod = allocation.Pods[0]
+			}, timeout, interval).Should(Succeed())
+
+			// Give both pools an eligible Pod so changing the spec can expose
+			// which pool actually serves the next replica.
+			for _, pool := range []*sandboxv1alpha1.Pool{source, target} {
+				pods := &v1.PodList{}
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace),
+						kclient.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(pool.UID)})).To(Succeed())
+					g.Expect(pods.Items).To(ContainElement(HaveField("Name", Not(Equal(firstPod)))))
+				}, timeout, interval).Should(Succeed())
+				for i := range pods.Items {
+					pod := &pods.Items[i]
+					if pod.Name != firstPod {
+						pod.Status.Phase = v1.PodRunning
+						pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+						Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+					}
+				}
+			}
+
+			apiReader := k8sManager.GetAPIReader()
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := apiReader.Get(ctx, sandboxKey, sandbox); err != nil {
+					return err
+				}
+				sandbox.Spec.PoolRef = target.Name
+				sandbox.Spec.Replicas = ptr.To(int32(2))
+				return k8sClient.Update(ctx, sandbox)
+			})).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(apiReader.Get(ctx, sandboxKey, sandbox)).To(Succeed())
+				allocation, err := parseSandboxAllocation(sandbox)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(allocation.PoolRef).To(Equal(source.Name))
+				g.Expect(allocation.Pods).To(HaveLen(2))
+				g.Expect(allocation.Pods).To(ContainElement(firstPod))
+				g.Expect(sandbox.Status.ObservedGeneration).To(Equal(sandbox.Generation))
+				for _, name := range allocation.Pods {
+					pod := &v1.Pod{}
+					g.Expect(apiReader.Get(ctx, types.NamespacedName{Namespace: sandbox.Namespace, Name: name}, pod)).To(Succeed())
+					g.Expect(pod.Labels).To(HaveKeyWithValue(labelPoolName, source.Name))
+					g.Expect(pod.DeletionTimestamp).To(BeNil())
+				}
+			}, timeout, interval).Should(Succeed())
+
+			allocator := NewDefaultAllocator(k8sClient, apiReader)
+			Expect(allocator.GetPoolAllocation(ctx, source)).To(HaveKeyWithValue(firstPod, sandbox.Name))
+			Expect(allocator.GetPoolAllocation(ctx, target)).To(BeEmpty())
+			Expect(k8sClient.Delete(ctx, sandbox)).To(Succeed())
+			Eventually(func() bool {
+				return errors.IsNotFound(apiReader.Get(ctx, sandboxKey, &sandboxv1alpha1.BatchSandbox{}))
+			}, timeout, interval).Should(BeTrue(), "the source Pool must release the allocation finalizer")
+		})
+
 		It("should GC allocation when a pooled BatchSandbox detaches from its pool", func() {
 			pool := &sandboxv1alpha1.Pool{}
 			bsbxNamespaceName := types.NamespacedName{
