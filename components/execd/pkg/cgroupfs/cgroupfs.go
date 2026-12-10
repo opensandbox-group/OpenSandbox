@@ -146,7 +146,7 @@ func V1RelPath(entries []Entry, names ...string) string {
 // absent there, or the path lies outside its root, the path is joined to
 // the mount point unchanged.
 func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
-	if root := mountAt(mountinfo, mountPoint).root; root != "" && root != "/" {
+	if root := mountAt(mountinfo, mountPoint, "").root; root != "" && root != "/" {
 		cgroupPath = cleanSlash(cgroupPath)
 		if cgroupPath == root {
 			return mountPoint
@@ -162,7 +162,7 @@ func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
 // another mount. Callers checking control files can allow an exact self-bind.
 // A nil function means mountinfo does not identify the mount.
 func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, allowSelfBind bool) bool {
-	mount := mountAt(mountinfo, mountPoint)
+	mount := mountAt(mountinfo, mountPoint, "")
 	if mount.id == "" {
 		return nil
 	}
@@ -190,7 +190,7 @@ func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, all
 			}
 			if rel == submount {
 				// The top mount must expose the same filesystem and file as the uncovered path.
-				visible := mountAt(mountinfo, filepath.Join(mount.point, rel))
+				visible := mountAt(mountinfo, filepath.Join(mount.point, rel), mount.id)
 				if visible.device != mount.device || visible.root != filepath.ToSlash(filepath.Join(mount.root, rel)) {
 					return true
 				}
@@ -202,13 +202,15 @@ func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, all
 
 type mountEntry struct{ id, parent, device, root, point string }
 
-// mountAt finds the visible entry for mountPoint. In a stack, a mount's
-// parent ID points to the mount it covers at the same path.
-func mountAt(mountinfo []byte, mountPoint string) mountEntry {
+// mountAt finds the visible entry for mountPoint. When parentID is known,
+// only mounts reachable from that parent at the given point are visible.
+func mountAt(mountinfo []byte, mountPoint, parentID string) mountEntry {
 	var matches []mountEntry
 	targets := []string{filepath.Clean(mountPoint)}
-	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
-		targets = append(targets, resolved)
+	if parentID == "" {
+		if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
+			targets = append(targets, resolved)
+		}
 	}
 	for line := range strings.SplitSeq(string(mountinfo), "\n") {
 		// mountinfo separates fields with ASCII spaces and leaves Unicode whitespace in paths.
@@ -218,6 +220,19 @@ func mountAt(mountinfo []byte, mountPoint string) mountEntry {
 		}
 		if target := unescapeMountField(fields[4]); slices.Contains(targets, target) {
 			matches = append(matches, mountEntry{fields[0], fields[1], fields[2], cleanSlash(unescapeMountField(fields[3])), target})
+		}
+	}
+	if parentID != "" {
+		var visible mountEntry
+		for {
+			child := slices.IndexFunc(matches, func(entry mountEntry) bool {
+				return entry.parent == parentID && entry.id != parentID
+			})
+			if child < 0 {
+				return visible
+			}
+			visible = matches[child]
+			parentID = visible.id
 		}
 	}
 	for i := len(matches) - 1; i >= 0; i-- {
