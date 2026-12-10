@@ -59,12 +59,12 @@ func (c *Controller) createBashSession(req *CreateContextRequest) (string, error
 	env := newBashSessionEnv()
 	resolvedCwd, err := pathutil.ExpandPathWithEnv(req.Cwd, env)
 	if err != nil {
-		return "", fmt.Errorf("resolve request cwd %s: %w", req.Cwd, err)
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 	}
 	if resolvedCwd != "" {
 		err := os.MkdirAll(resolvedCwd, os.ModePerm)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 		}
 	}
 
