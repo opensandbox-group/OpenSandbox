@@ -108,6 +108,24 @@ class RetryPolicyTest {
     }
 
     @Test
+    fun `validation rejects non-finite backoff multipliers`() {
+        for (multiplier in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val exception =
+                assertThrows(IllegalArgumentException::class.java) {
+                    RetryPolicy(backoffMultiplier = multiplier)
+                }
+            assertTrue(exception.message.orEmpty().contains("backoffMultiplier"))
+        }
+    }
+
+    @Test
+    fun `validation accepts valid finite backoff multipliers`() {
+        assertEquals(1.0, RetryPolicy(backoffMultiplier = 1.0).backoffMultiplier)
+        assertEquals(2.5, RetryPolicy(backoffMultiplier = 2.5).backoffMultiplier)
+        assertEquals(Double.MAX_VALUE, RetryPolicy(backoffMultiplier = Double.MAX_VALUE).backoffMultiplier)
+    }
+
+    @Test
     fun `retry cause maps known statuses`() {
         assertEquals(RetryCause.STATUS_429, RetryCause.forStatus(429))
         assertEquals(RetryCause.STATUS_502, RetryCause.forStatus(502))

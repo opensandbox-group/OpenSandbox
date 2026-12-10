@@ -324,7 +324,8 @@ func (c *CodeInterpretingController) RunInSession() {
 	// The cwd may reference EXECD_ENVS file variables or variables exported in
 	// earlier runs of this session, so it must be validated against the
 	// session's environment. Skip validation when the session is missing and
-	// let RunInBashSession surface the not-found error as before.
+	// let RunInBashSession report it, so a session deleted between the two
+	// calls gets the same 404.
 	if err := codeRunner.ValidateBashSessionCwd(sessionID, request.Cwd); err != nil && !errors.Is(err, runtime.ErrContextNotFound) {
 		c.RespondError(
 			http.StatusBadRequest,
@@ -360,6 +361,14 @@ func (c *CodeInterpretingController) RunInSession() {
 	err := codeRunner.RunInBashSession(ctx, runReq)
 	if err != nil {
 		tracker.record("failure")
+		if errors.Is(err, runtime.ErrContextNotFound) && !c.streamStarted() {
+			c.RespondError(
+				http.StatusNotFound,
+				model.ErrorCodeContextNotFound,
+				fmt.Sprintf("session %s not found", sessionID),
+			)
+			return
+		}
 		c.respondRunError(runReq.Hooks, tracker.done, fmt.Sprintf("error running in session. %v", err))
 		return
 	}

@@ -91,6 +91,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -277,6 +279,8 @@ osb command interrupt <sandbox-id> <execution-id> -o json
 ```
 
 Foreground `command run` accepts `-o raw`; background execution accepts `table`, `json`, or `yaml`.
+
+Foreground `command run` and `command session run` keep stdout and stderr separate. If the final output chunk lacks a newline, the CLI appends one to that same stream, so a command that writes only to stderr leaves redirected stdout empty.
 
 Background execution metadata is returned only after execd confirms startup. An execution error or a stream that ends before this confirmation makes the CLI exit non-zero without printing success metadata. A successful background start does not mean the process has finished; use `command status` and `command logs` to check its eventual result.
 

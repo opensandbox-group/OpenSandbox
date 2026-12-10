@@ -417,8 +417,7 @@ func TestBuildRuleset_InfraAcceptsPrecedeEstablishedTeardown(t *testing.T) {
 	for _, infra := range []string{
 		"meta mark 0x1 accept",
 		`oifname "lo" accept`,
-		"ip daddr 127.0.0.1 udp dport 15353 accept",
-		"ip daddr 127.0.0.1 tcp dport 15353 accept",
+		"ip daddr 127.0.0.0/8 accept",
 		"ip6 daddr ::1 accept",
 	} {
 		i := ruleIndex(t, script, infra)
