@@ -84,7 +84,7 @@ type Entry struct {
 func ParseEntries(data []byte) []Entry {
 	var entries []Entry
 	for _, line := range strings.Split(string(data), "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 || parts[2] == "" {
 			continue
 		}
@@ -146,7 +146,7 @@ func V1RelPath(entries []Entry, names ...string) string {
 // absent there, or the path lies outside its root, the path is joined to
 // the mount point unchanged.
 func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
-	if _, root, _ := mountAt(mountinfo, mountPoint); root != "" && root != "/" {
+	if root := mountAt(mountinfo, mountPoint).root; root != "" && root != "/" {
 		cgroupPath = cleanSlash(cgroupPath)
 		if cgroupPath == root {
 			return mountPoint
@@ -159,53 +159,65 @@ func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
 }
 
 // SubmountCoverage reports whether paths under mountPoint are covered by
-// another mount. A nil function means mountinfo does not identify the mount.
-func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string) bool {
-	id, _, point := mountAt(mountinfo, mountPoint)
-	if id == "" {
+// another mount. Callers checking control files can allow an exact self-bind.
+// A nil function means mountinfo does not identify the mount.
+func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, allowSelfBind bool) bool {
+	mount := mountAt(mountinfo, mountPoint)
+	if mount.id == "" {
 		return nil
 	}
 	var submounts []string
 	for line := range strings.SplitSeq(string(mountinfo), "\n") {
-		fields := strings.Fields(line)
+		fields := strings.SplitN(line, " ", 6)
 		// A deeper mount is already covered by its first mount below point.
 		// Match parent IDs so mounts hidden below a stacked mount are ignored.
-		if len(fields) < 5 || fields[1] != id {
+		if len(fields) < 5 || fields[1] != mount.id {
 			continue
 		}
-		rel, err := filepath.Rel(point, unescapeMountField(fields[4]))
+		rel, err := filepath.Rel(mount.point, unescapeMountField(fields[4]))
 		if err == nil && rel != "." && filepath.IsLocal(rel) {
-			submounts = append(submounts, filepath.Join(mountPoint, rel))
+			submounts = append(submounts, rel)
 		}
 	}
-	return func(path string) bool {
-		path = filepath.Clean(path)
+	return func(path string, allowSelfBind bool) bool {
+		rel, err := filepath.Rel(mountPoint, path)
+		if err != nil {
+			return false
+		}
 		for _, submount := range submounts {
-			if path == submount || strings.HasPrefix(path, submount+string(filepath.Separator)) {
+			if strings.HasPrefix(rel, submount+string(filepath.Separator)) || (rel == submount && !allowSelfBind) {
 				return true
+			}
+			if rel == submount {
+				// The top mount must expose the same filesystem and file as the uncovered path.
+				visible := mountAt(mountinfo, filepath.Join(mount.point, rel))
+				if visible.device != mount.device || visible.root != filepath.ToSlash(filepath.Join(mount.root, rel)) {
+					return true
+				}
 			}
 		}
 		return false
 	}
 }
 
+type mountEntry struct{ id, parent, device, root, point string }
+
 // mountAt finds the visible entry for mountPoint. In a stack, a mount's
 // parent ID points to the mount it covers at the same path.
-func mountAt(mountinfo []byte, mountPoint string) (string, string, string) {
-	type mountEntry struct{ id, parent, root, point string }
+func mountAt(mountinfo []byte, mountPoint string) mountEntry {
 	var matches []mountEntry
 	targets := []string{filepath.Clean(mountPoint)}
 	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
 		targets = append(targets, resolved)
 	}
 	for line := range strings.SplitSeq(string(mountinfo), "\n") {
-		// "id parent major:minor root mountpoint options ..."
-		fields := strings.Fields(line)
+		// mountinfo separates fields with ASCII spaces and leaves Unicode whitespace in paths.
+		fields := strings.SplitN(line, " ", 6)
 		if len(fields) < 5 {
 			continue
 		}
 		if target := unescapeMountField(fields[4]); slices.Contains(targets, target) {
-			matches = append(matches, mountEntry{fields[0], fields[1], fields[3], target})
+			matches = append(matches, mountEntry{fields[0], fields[1], fields[2], cleanSlash(unescapeMountField(fields[3])), target})
 		}
 	}
 	for i := len(matches) - 1; i >= 0; i-- {
@@ -214,10 +226,10 @@ func mountAt(mountinfo []byte, mountPoint string) (string, string, string) {
 			return other.id != entry.id && other.parent == entry.id && other.point == entry.point
 		})
 		if !covered {
-			return entry.id, cleanSlash(unescapeMountField(entry.root)), entry.point
+			return entry
 		}
 	}
-	return "", "", ""
+	return mountEntry{}
 }
 
 // cleanSlash cleans a slash-separated cgroup or mount root path.

@@ -34,6 +34,11 @@ func TestParseEntries(t *testing.T) {
 			wantV2: "/system.slice/docker/abc",
 		},
 		{
+			name:   "cgroup path ending in Unicode whitespace",
+			data:   "0::/delegated\u00a0\n",
+			wantV2: "/delegated\u00a0",
+		},
+		{
 			name:      "pure cgroup v1",
 			data:      "10:cpuset:/\n12:memory:/sandbox\n3:cpu,cpuacct:/sandbox\n",
 			wantV1CPU: "/sandbox",
@@ -217,6 +222,11 @@ func TestSubmountCoverage(t *testing.T) {
 35 34 0:17 / /sys/fs/cgroup/child\040dir/nested rw - tmpfs tmpfs rw
 36 33 0:15 /elsewhere/cpu.max /sys/fs/cgroup/base/cpu.max rw - cgroup2 cgroup rw
 37 24 0:18 / /sys/fs/cgroup-other rw - tmpfs tmpfs rw
+38 33 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
+39 33 0:15 /elsewhere/cpu.max /sys/fs/cgroup/child dir/cpu.max ro - cgroup2 cgroup rw
+40 33 0:15 /delegated/base/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
+41 40 0:15 /elsewhere/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
+42 33 0:19 /delegated/other/memory.max /sys/fs/cgroup/other/memory.max ro - tmpfs tmpfs rw
 `
 	covers := SubmountCoverage([]byte(mountinfo), "/sys/fs/cgroup")
 	if covers == nil {
@@ -237,11 +247,17 @@ func TestSubmountCoverage(t *testing.T) {
 		{"/sys/fs/cgroup/base", false},
 		{"/sys/fs/cgroup/base/cpu.max", true},
 		{"/sys/fs/cgroup/base/memory.max", false},
+		{"/sys/fs/cgroup/base/pids.max", true},
+		{"/sys/fs/cgroup/child\u00a0dir/cpu.max", true},
+		{"/sys/fs/cgroup/other/memory.max", true},
 		{"/sys/fs/cgroup-other", false},
 	} {
-		if got := covers(tt.path); got != tt.want {
+		if got := covers(tt.path, true); got != tt.want {
 			t.Errorf("coverage of %q = %t, want %t", tt.path, got, tt.want)
 		}
+	}
+	if !covers("/sys/fs/cgroup/base/memory.max", false) {
+		t.Error("self-bind must count as a submount when checking the hierarchy")
 	}
 	if SubmountCoverage([]byte(mountinfo), "/missing") != nil || SubmountCoverage(nil, "/sys/fs/cgroup") != nil {
 		t.Error("coverage available without a matching mountinfo entry")
