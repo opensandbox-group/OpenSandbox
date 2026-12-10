@@ -104,7 +104,11 @@ func (c *CodeInterpretingController) GetCommandStatus() {
 
 	status, err := codeRunner.GetCommandStatus(commandID)
 	if err != nil {
-		c.RespondError(http.StatusNotFound, model.ErrorCodeInvalidRequest, err.Error())
+		if errors.Is(err, runtime.ErrCommandNotFound) {
+			c.RespondError(http.StatusNotFound, model.ErrorCodeCommandNotFound, err.Error())
+			return
+		}
+		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 		return
 	}
 
@@ -148,11 +152,11 @@ func (c *CodeInterpretingController) GetBackgroundCommandOutput() {
 
 	output, lastCursor, err := codeRunner.SeekBackgroundCommandOutput(id, cursor)
 	if err != nil {
-		status := http.StatusBadRequest
 		if errors.Is(err, runtime.ErrCommandNotFound) {
-			status = http.StatusNotFound
+			c.RespondError(http.StatusNotFound, model.ErrorCodeCommandNotFound, err.Error())
+			return
 		}
-		c.RespondError(status, model.ErrorCodeInvalidRequest, err.Error())
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 
