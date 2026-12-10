@@ -280,6 +280,14 @@ func (c *CodeInterpretingController) CreateSession() {
 	sessionID, err := codeRunner.CreateBashSession(&runtime.CreateContextRequest{
 		Cwd: request.Cwd,
 	})
+	if errors.Is(err, runtime.ErrInvalidContextCwd) {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("error creating session. %v", err),
+		)
+		return
+	}
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,

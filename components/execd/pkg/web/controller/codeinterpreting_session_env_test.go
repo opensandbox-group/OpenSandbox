@@ -17,6 +17,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
 func TestRunInSession_CwdWithExecdEnvsVarPassesValidation(t *testing.T) {
@@ -55,4 +57,24 @@ func TestRunInSession_CwdWithExecdEnvsVarPassesValidation(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code, "cwd referencing an EXECD_ENVS variable must pass validation: %s", w.Body.String())
 	require.Contains(t, w.Body.String(), workspace)
+}
+
+// A cwd that cannot be a directory is the caller's mistake, as on
+// POST /code/context.
+func TestCreateSession_CwdIsFileReturnsBadRequest(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0o644))
+
+	body := fmt.Sprintf(`{"cwd":%q}`, file)
+	ctx, w := newTestContext(http.MethodPost, "/session", []byte(body))
+	NewCodeInterpretingController(ctx).CreateSession()
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
