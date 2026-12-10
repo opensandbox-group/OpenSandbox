@@ -65,6 +65,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 KIND_CLUSTER ?= sandbox-k8s-test-e2e
 KIND_K8S_VERSION ?= v1.22.4
+KEEP_KIND_CLUSTER ?= 0
 GINKGO_ARGS ?=
 E2E_TIMEOUT ?= 60m
 
@@ -90,19 +91,19 @@ setup-test-e2e: install-kind ## Set up a Kind cluster for e2e tests if it does n
 test-e2e-core: setup-test-e2e manifests generate fmt vet ## Run only Core-labelled e2e tests
 	CONTROLLER_IMG=$(CONTROLLER_IMG) TASK_EXECUTOR_IMG=$(TASK_EXECUTOR_IMG) E2E_LABEL_FILTER=Core \
 		KIND_CLUSTER=$(KIND_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -ginkgo.label-filter=Core -timeout $(E2E_TIMEOUT) $(GINKGO_ARGS)
-	$(MAKE) cleanup-test-e2e
+	@if [ "$(KEEP_KIND_CLUSTER)" != "1" ]; then $(MAKE) cleanup-test-e2e; fi
 
 .PHONY: test-e2e-pause-resume
 test-e2e-pause-resume: setup-test-e2e manifests generate fmt vet ## Run only PauseResume-labelled e2e tests
 	CONTROLLER_IMG=$(CONTROLLER_IMG) TASK_EXECUTOR_IMG=$(TASK_EXECUTOR_IMG) E2E_LABEL_FILTER=PauseResume \
 		KIND_CLUSTER=$(KIND_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -ginkgo.label-filter=PauseResume -timeout $(E2E_TIMEOUT) $(GINKGO_ARGS)
-	$(MAKE) cleanup-test-e2e
+	@if [ "$(KEEP_KIND_CLUSTER)" != "1" ]; then $(MAKE) cleanup-test-e2e; fi
 
 .PHONY: test-e2e-main
 test-e2e-main: setup-test-e2e manifests generate fmt vet 
 	CONTROLLER_IMG=$(CONTROLLER_IMG) TASK_EXECUTOR_IMG=$(TASK_EXECUTOR_IMG) E2E_LABEL_FILTER= \
 		KIND_CLUSTER=$(KIND_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -timeout $(E2E_TIMEOUT) $(GINKGO_ARGS)
-	$(MAKE) cleanup-test-e2e
+	@if [ "$(KEEP_KIND_CLUSTER)" != "1" ]; then $(MAKE) cleanup-test-e2e; fi
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind. Use GINKGO_ARGS to pass additional arguments.
