@@ -95,6 +95,14 @@ func (c *FilesystemController) RemoveFiles() {
 			return
 		}
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
