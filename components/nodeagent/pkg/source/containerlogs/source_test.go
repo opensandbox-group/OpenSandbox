@@ -3039,6 +3039,80 @@ func TestSourceReadsCRIAndCommitsAck(t *testing.T) {
 	}
 }
 
+func TestNormalRotationWithDelayedCreateRemainsComplete(t *testing.T) {
+	ctx := context.Background()
+	dir := testLogDirectory(t)
+	base := filepath.Join(dir, "0.log")
+	rotated := filepath.Join(dir, "0.log.20260723-100000")
+	const line = "2026-07-23T10:00:00Z stdout F initial\n"
+	if err := os.WriteFile(base, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Second}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 4)
+	source.out = events
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close()
+
+	if err := source.scanAll(ctx, watcher); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		if event.Delivery == nil || string(event.Delivery.Record.Body) != "initial" {
+			t.Fatalf("expected initial delivery, got %+v", event)
+		}
+		if err := source.Acknowledge(ctx, []api.AckResult{{Token: event.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("scan did not deliver initial record")
+	}
+
+	if err := os.Rename(base, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.scanAll(ctx, watcher); err != nil {
+		t.Fatal(err)
+	}
+	ref := streamRef(resource)
+	checkpoint, found, err := source.state.GetFileCheckpoint(ref.ID, rotated)
+	if err != nil || !found || checkpoint.Offset != int64(len(line)) || checkpoint.ObservedSize != checkpoint.Offset {
+		t.Fatalf("expected covered rotation checkpoint, got %+v found=%v err=%v", checkpoint, found, err)
+	}
+	if err := os.Remove(rotated); err != nil {
+		t.Fatal(err)
+	}
+	runtime := source.streams[ref.ID]
+	if err := source.reconcileMissingFiles(runtime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, tracked := runtime.files[rotated]; tracked {
+		t.Fatal("reconciliation left the rotated file in the runtime")
+	}
+	if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Create}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.finishStream(ctx, ref, runtime); err != nil {
+		t.Fatal(err)
+	}
+	end := waitEnd(t, events)
+	if end.Outcome.HadSourceGaps || end.Outcome.HadDrops || slices.Contains(end.Outcome.LossReasons, "watch-discontinuity") {
+		t.Fatalf("expected complete outcome after delayed rotation CREATE, got %+v", end.Outcome)
+	}
+}
+
 func TestAppendedTailOnKnownRotatedFileUnlinkedBeforeScanMarksIncomplete(t *testing.T) {
 	t.Run("deterministic-schedules", func(t *testing.T) {
 		for _, schedule := range []string{"stat-observed-grow-then-unlink", "write-enoent-after-unlink", "stat-observed-grow-then-compress"} {

@@ -974,7 +974,7 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 			continue
 		}
 		checkpointPath := strings.TrimSuffix(event.Name, ".gz")
-		if relevantFile && isRotatedLog(checkpointPath) && (isCompressed || event.Op&(fsnotify.Write|fsnotify.Create) == 0) && s.state != nil {
+		if relevantFile && isRotatedLog(checkpointPath) && (isCompressed || event.Op&fsnotify.Write == 0) && s.state != nil {
 			checkpoint, found, err := s.state.GetFileCheckpoint(persistedStreamRef, checkpointPath)
 			if err != nil {
 				return err
