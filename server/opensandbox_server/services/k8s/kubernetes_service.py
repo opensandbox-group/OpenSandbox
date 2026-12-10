@@ -18,7 +18,11 @@ import asyncio
 import logging
 import math
 import time
+from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future
+from contextvars import copy_context
 from datetime import datetime, timezone
+from functools import partial
 from typing import Optional, Dict, Any
 
 from fastapi import HTTPException, status
@@ -1099,6 +1103,34 @@ class KubernetesSandboxService(
                     f"controller-driven (TTL) cleanup may not."
                 )
 
+    def _rollback_workload(self, sandbox_id: str, *, missing_ok: bool = True) -> bool:
+        """Return whether it is safe to sweep the workload's PVCs."""
+        try:
+            self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
+        except Exception as exc:
+            if missing_ok and _is_not_found_error(exc):
+                return True
+            logger.exception(f"Failed to confirm workload rollback for sandbox {sandbox_id}")
+            return False
+        return True
+
+    def _rollback_cancelled_create(
+        self, sandbox_id: str, outcome: Future[dict[str, Any]], cleanup_pvcs: bool
+    ) -> None:
+        try:
+            create_error = outcome.exception()
+        except FutureCancelledError:
+            pass  # The executor skipped the create before it started.
+        else:
+            # ValueError is a preflight rejection. After a transport error even
+            # a 404 may precede a delayed create, so require an accepted delete.
+            if not isinstance(create_error, ValueError) and not self._rollback_workload(
+                sandbox_id, missing_ok=create_error is None
+            ):
+                return
+        if cleanup_pvcs:
+            self._cleanup_managed_pvcs(sandbox_id)
+
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
         """
         Create a new sandbox workload via the workload provider and wait for
@@ -1180,61 +1212,60 @@ class KubernetesSandboxService(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
 
-            # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
+            # The rollback worker must be able to observe the create result even
+            # when shutdown cancels the request and stops servicing the event loop.
+            outcome: Future[dict[str, Any]] = Future()
+
+            def create_workload() -> None:
+                if not outcome.set_running_or_notify_cancel():
+                    return
+                try:
+                    info = self.workload_provider.create_workload(
+                        sandbox_id=sandbox_id,
+                        namespace=self._resolve_namespace(),
+                        image_spec=request.image,
+                        entrypoint=request.entrypoint,
+                        env=context.sandbox_env,
+                        resource_limits=context.resource_limits,
+                        resource_requests=context.resource_requests or None,
+                        labels=context.labels,
+                        annotations=context.annotations or None,
+                        expires_at=context.expires_at,
+                        execd_image=self.execd_image,
+                        extensions=request.extensions,
+                        egress_settings=context.egress_settings,
+                        volumes=request.volumes,
+                        platform=request.platform,
+                    )
+                except BaseException as exc:
+                    outcome.set_exception(exc)
+                else:
+                    outcome.set_result(info)
+
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, copy_context().run, create_workload)
+            workload_left_alive = True
             try:
-                workload_info = await asyncio.to_thread(
-                    self.workload_provider.create_workload,
-                    sandbox_id=sandbox_id,
-                    namespace=self._resolve_namespace(),
-                    image_spec=request.image,
-                    entrypoint=request.entrypoint,
-                    env=context.sandbox_env,
-                    resource_limits=context.resource_limits,
-                    resource_requests=context.resource_requests or None,
-                    labels=context.labels,
-                    annotations=context.annotations or None,
-                    expires_at=context.expires_at,
-                    execd_image=self.execd_image,
-                    extensions=request.extensions,
-                    egress_settings=context.egress_settings,
-                    volumes=request.volumes,
-                    platform=request.platform,
+                workload_info = await asyncio.wrap_future(outcome)
+            except asyncio.CancelledError:
+                # Only this worker owns cleanup now. It can finish in the default
+                # executor even if the request is cancelled again during rollback.
+                managed_pvcs_may_exist = False
+                rollback = partial(
+                    self._rollback_cancelled_create, sandbox_id, outcome, bool(request.volumes)
                 )
-                workload_left_alive = True
+                await asyncio.shield(loop.run_in_executor(None, copy_context().run, rollback))
+                raise
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
+                workload_left_alive = False
                 raise
             except Exception as create_ex:
                 # A 403 quota admission rejection is terminal and deserves a
                 # clean 4xx (not the generic 500 API_ERROR) — classify it up
                 # front, roll back as below, then raise the mapped error.
                 quota_error_message = _quota_rejection_message(create_ex)
-                # A rollback 404 is equivalent to successful deletion for PVC cleanup.
-                try:
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
-                    logger.info(
-                        f"Rolled back partial workload for sandbox {sandbox_id} "
-                        f"after create_workload failure: {create_ex}"
-                    )
-                except Exception as rb_ex:
-                    if _is_not_found_error(rb_ex):
-                        logger.info(
-                            f"Rollback found no workload for sandbox {sandbox_id} "
-                            f"(already gone); treating as deleted. create_ex={create_ex}"
-                        )
-                    else:
-                        # Retain PVCs when rollback fails: the workload may still use them.
-                        workload_left_alive = True
-                        logger.error(
-                            f"sandbox={sandbox_id} | create_workload raised and rollback "
-                            f"delete_workload also failed; managed PVCs will be left for "
-                            f"the next delete_sandbox to sweep. create_ex={create_ex}, "
-                            f"rollback_ex={rb_ex}"
-                        )
+                workload_left_alive = not await asyncio.to_thread(self._rollback_workload, sandbox_id)
                 if quota_error_message:
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
@@ -1298,27 +1329,8 @@ class KubernetesSandboxService(
                 return response
 
             except HTTPException as e:
-                try:
-                    logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
-                    workload_left_alive = False
-                except Exception as cleanup_ex:
-                    # 404 means the CR is already gone (e.g. controller deleted
-                    # it on TTL expiry while we were waiting) — that's the same
-                    # safe state as a successful rollback, so allow the PVC
-                    # sweep to proceed.
-                    if _is_not_found_error(cleanup_ex):
-                        workload_left_alive = False
-                        logger.info(
-                            f"Cleanup found no workload for sandbox {sandbox_id} "
-                            f"(already gone); treating as deleted"
-                        )
-                    else:
-                        logger.error(f"Failed to cleanup sandbox {sandbox_id}", exc_info=cleanup_ex)
+                logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
+                workload_left_alive = not await asyncio.to_thread(self._rollback_workload, sandbox_id)
                 raise
 
         except HTTPException:

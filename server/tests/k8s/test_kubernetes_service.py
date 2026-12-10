@@ -2770,6 +2770,63 @@ class TestCreateSandboxPvcFailureCleanup:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "create_error, rollback_error, expected",
+        [
+            (None, None, ["settled", "rollback", "sweep"]),
+            (None, ApiException(status=503), ["settled", "rollback"]),
+            (TimeoutError(), Exception("workload not found"), ["settled", "rollback"]),
+            (ValueError("invalid platform"), None, ["settled", "sweep"]),
+        ],
+        ids=["created", "rollback-failed", "create-outcome-unknown", "preflight-rejected"],
+    )
+    async def test_cancel_during_create_settles_workload_before_pvc_cleanup(
+        self, k8s_service, create_error, rollback_error, expected
+    ):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish_create = threading.Event()
+        cleanup_observed = threading.Event()
+        calls = []
+
+        def create(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert finish_create.wait(5)
+            calls.append("settled")
+            if create_error:
+                raise create_error
+            return {"name": kwargs["sandbox_id"]}
+
+        def rollback(*args):
+            calls.append("rollback")
+            if rollback_error:
+                cleanup_observed.set()
+                raise rollback_error
+
+        def sweep(sandbox_id):
+            calls.append("sweep")
+            cleanup_observed.set()
+
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.workload_provider.create_workload.side_effect = create
+        k8s_service.workload_provider.delete_workload.side_effect = rollback
+        with patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=sweep):
+            task = asyncio.create_task(k8s_service.create_sandbox(self._request_with_pvc()))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+            finally:
+                finish_create.set()
+            # Shutdown can block the event loop while the Kubernetes write finishes.
+            assert cleanup_observed.wait(5)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert calls == expected
+
+    @pytest.mark.asyncio
     async def test_shared_pvc_mixed_read_only_mounts_are_allowed(
         self, k8s_service, mock_workload
     ):
