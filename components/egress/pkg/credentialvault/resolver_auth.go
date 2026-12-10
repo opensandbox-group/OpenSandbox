@@ -206,7 +206,9 @@ func (c resolverJWTClaims) GetIssuedAt() (*jwt.NumericDate, error) {
 func (c resolverJWTClaims) GetNotBefore() (*jwt.NumericDate, error) { return nil, nil }
 func (c resolverJWTClaims) GetIssuer() (string, error)              { return c.Iss, nil }
 func (c resolverJWTClaims) GetSubject() (string, error)             { return c.Sub, nil }
-func (c resolverJWTClaims) GetAudience() (jwt.ClaimStrings, error)  { return jwt.ClaimStrings{c.Aud}, nil }
+func (c resolverJWTClaims) GetAudience() (jwt.ClaimStrings, error) {
+	return jwt.ClaimStrings{c.Aud}, nil
+}
 
 // mintResolverCredential signs one ES512 compact JWT via golang-jwt/v5, which
 // uses Go stdlib crypto/ecdsa + crypto/rand.Reader and emits the RFC 7518

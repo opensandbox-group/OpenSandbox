@@ -138,12 +138,12 @@ func TestKidGrammar(t *testing.T) {
 		"pool.team-.v1",
 		"pool.Team.v1",
 		"pool." + strings.Repeat("a", 254) + ".v1",
-		"sbx.default.sbx1.short",              // incarnation < 8 chars
-		"sbx.default.sbx1.0123456789abcdefg",  // incarnation > 16 chars
-		"sbx.default.SBX.a1b2c3d4",            // uppercase
-		"sbx.default.sbx1.a1b2c3d4.extra",     // extra dot segment
-		"sbx.default/../etc.a1b2c3d4",         // traversal
-		"sbx.default.sbx%2f1.a1b2c3d4",        // encoded slash
+		"sbx.default.sbx1.short",             // incarnation < 8 chars
+		"sbx.default.sbx1.0123456789abcdefg", // incarnation > 16 chars
+		"sbx.default.SBX.a1b2c3d4",           // uppercase
+		"sbx.default.sbx1.a1b2c3d4.extra",    // extra dot segment
+		"sbx.default/../etc.a1b2c3d4",        // traversal
+		"sbx.default.sbx%2f1.a1b2c3d4",       // encoded slash
 	}
 	for _, kid := range invalid {
 		require.False(t, ValidCredentialKid(kid), "kid %q must be rejected", kid)
@@ -457,7 +457,7 @@ func TestResolverAuthVectorsContract(t *testing.T) {
 			Endpoint string `json:"endpoint"`
 			Expected string `json:"expected"`
 		} `json:"audience_cases"`
-		Keys map[string]json.RawMessage `json:"keys"`
+		Keys            map[string]json.RawMessage `json:"keys"`
 		PositiveVectors []struct {
 			Name       string `json:"name"`
 			Credential string `json:"credential"`
