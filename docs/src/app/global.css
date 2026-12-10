@@ -1,0 +1,226 @@
+/*
+Copyright 2026 The OpenSandbox Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+@import "tailwindcss";
+@source "../lib";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+/*
+ * OpenSandbox High-Contrast Brand Palette (derived from docs/public/images/logo.svg):
+ * - Deep Obsidian Slate: #05070B / #0D131D / #141D2B
+ * - Crisp Steel Rail:    #334663 / #435A7D
+ * - Ice-Sky Blue:        #67CEF7 / #8BE0FF (light anchor #0C53A3)
+ * - Solar Amber:         #FFAD2E / #FFC45C
+ */
+
+@theme {
+  --font-sans: "InterVariable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Light mode — high-contrast OpenSandbox Cobalt + crisp borders */
+  --color-fd-background: #ffffff;
+  --color-fd-foreground: #090e1a;
+  --color-fd-muted: #f1f5f9;
+  --color-fd-muted-foreground: #334155;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #090e1a;
+  --color-fd-card: #f8fafc;
+  --color-fd-card-foreground: #090e1a;
+  --color-fd-border: #94a3b8;
+  --color-fd-primary: #0a4b96;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: #e0f2fe;
+  --color-fd-secondary-foreground: #0a4b96;
+  --color-fd-accent: #e0f2fe;
+  --color-fd-accent-foreground: #0a4b96;
+  --color-fd-ring: #0a4b96;
+}
+
+/* Dark mode (default) — high-contrast obsidian slate + luminous Ice Blue & Solar Amber */
+.dark {
+  --color-fd-background: #05070b;
+  --color-fd-foreground: #ffffff;
+  --color-fd-muted: #0d131d;
+  --color-fd-muted-foreground: #b4c3d6;
+  --color-fd-popover: #0b1019;
+  --color-fd-popover-foreground: #ffffff;
+  --color-fd-card: #0e1521;
+  --color-fd-card-foreground: #ffffff;
+  --color-fd-border: #334663;
+  --color-fd-primary: #67cef7;
+  --color-fd-primary-foreground: #040c14;
+  --color-fd-secondary: #141e2e;
+  --color-fd-secondary-foreground: #f1f6fc;
+  --color-fd-accent: rgba(103, 206, 247, 0.16);
+  --color-fd-accent-foreground: #9ae2ff;
+  --color-fd-ring: #67cef7;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-feature-settings: "cv01" 1, "ss03" 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.dark body {
+  background-color: #05070b;
+  color: #ffffff;
+}
+
+/* Shiki dual-theme variable bridging */
+pre.shiki,
+pre.shiki span {
+  color: var(--shiki-light);
+}
+
+.dark pre.shiki,
+.dark pre.shiki span {
+  color: var(--shiki-dark);
+}
+
+/* High-contrast hard-lined Fumadocs dark chrome */
+.dark #nd-subnav,
+.dark #nd-nav,
+.dark #nd-sidebar,
+.dark header[id="nd-nav"] {
+  background-color: #05070b !important;
+  border-color: #334663 !important;
+}
+
+[data-search-full],
+[data-search] {
+  border-radius: 2px !important;
+}
+
+.dark .prose {
+  --tw-prose-body: #e2e8f0;
+  --tw-prose-headings: #ffffff;
+  --tw-prose-bold: #ffffff;
+  --tw-prose-links: #7ad7fb;
+  --tw-prose-hr: #334663;
+  --tw-prose-quote-borders: #67cef7;
+}
+
+.dark .prose :where(code):not(:where(pre *)) {
+  border-radius: 2px;
+  padding: 0.12em 0.4em;
+  background-color: #141e2e;
+  border: 1px solid #3c5273;
+  color: #9ae2ff;
+  font-size: 0.85em;
+  font-weight: 400;
+}
+
+.dark .prose :where(a):not(:where([data-card] *)) {
+  color: #7ad7fb;
+  text-decoration: underline;
+  text-decoration-color: rgba(122, 215, 251, 0.55);
+  text-underline-offset: 4px;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+.dark .prose :where(a):not(:where([data-card] *)):hover {
+  color: #b5ecff;
+  text-decoration-color: #b5ecff;
+}
+
+.dark figure[class*="shiki"],
+.dark .fd-codeblock {
+  background-color: #090e16 !important;
+  border-color: #334663 !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+}
+
+.os-table-wrap table {
+  margin: 0 !important;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.os-table-wrap th {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Crisp higher-contrast architectural blueprint grid */
+.os-blueprint-grid {
+  background-image:
+    linear-gradient(to right, rgba(103, 206, 247, 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(103, 206, 247, 0.1) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.os-subtle-dots {
+  background-image: radial-gradient(circle, rgba(103, 206, 247, 0.24) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* High-contrast precision architectural corner L-brackets */
+.os-corner-frame {
+  position: relative;
+}
+
+.os-corner-frame::before,
+.os-corner-frame::after {
+  content: "";
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.os-corner-frame::before {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid #67cef7;
+  border-left: 2px solid #67cef7;
+}
+
+.os-corner-frame::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid #ffad2e;
+  border-right: 2px solid #ffad2e;
+}
+
+@keyframes os-cursor-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.os-blink-cursor {
+  animation: os-cursor-blink 1.05s steps(2, start) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-blink-cursor {
+    animation: none !important;
+  }
+}

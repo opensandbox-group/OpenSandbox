@@ -1,6 +1,6 @@
 # OpenSandbox Docs Site
 
-This directory hosts the VitePress site for OpenSandbox.
+This directory hosts the Fumadocs (Next.js + React + Tailwind CSS) documentation and landing site for OpenSandbox, exported statically to `docs/out/` for GitHub Pages.
 
 ## Local development
 
@@ -22,5 +22,6 @@ pnpm docs:build
 
 ## Notes
 
-- Site content is maintained directly under `docs/` — not auto-generated from monorepo READMEs.
+- Site content is maintained directly under `docs/` (`getting-started/`, `architecture/`, `guides/`, `sdks/`, `api/`, `cli/`, `deployment/`, `examples/`, `community/`, `reference/`) — not auto-generated from monorepo READMEs.
+- Existing Markdown container syntax (`::: tip`, `::: warning`, `::: info`, `::: code-group`) and Mermaid fenced blocks are supported automatically by the Markdown compiler in `docs/src/lib/markdown.tsx`.
 - See `AGENTS.md` → "Documentation Rules" for content ownership and conventions.

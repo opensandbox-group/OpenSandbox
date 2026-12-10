@@ -125,6 +125,7 @@ jspm_packages/
 # Next.js build output
 .next
 out
+next-env.d.ts
 
 # Nuxt.js build / generate output
 .nuxt
@@ -171,6 +172,8 @@ downloads/
 eggs/
 .eggs/
 lib/
+!docs/src/lib/
+!docs/src/lib/**
 lib64/
 parts/
 sdist/

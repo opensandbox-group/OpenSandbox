@@ -103,12 +103,12 @@ docs/
 
 ### Docs conventions
 
-- Engine: VitePress. Config is a static `config.mts` with no build-time code generation.
-- All images go in `docs/public/images/`. Reference them with a document-relative path to that directory (for example, `../public/images/filename` from `docs/guides/`) so they render in both repository previews and VitePress.
+- Engine: Fumadocs (Next.js App Router + React + Tailwind CSS) with static export (`output: "export"` -> `docs/out/`). Navigation lives in `docs/src/lib/page-tree.ts` with no build-time markdown generation.
+- All images go in `docs/public/images/`. Reference them with a document-relative path to that directory (for example, `../public/images/filename` from `docs/guides/`) so they render in both repository previews and the docs site.
 - Every page must have YAML frontmatter with `title` and `description`.
-- Internal links use VitePress absolute paths (e.g., `/sdks/python`, `/guides/credential-vault`).
+- Internal links use root-relative paths (e.g., `/sdks/python`, `/guides/credential-vault`).
 - Links to source code or specs use full GitHub URLs.
-- Use VitePress custom containers (`::: tip`, `::: warning`, `::: info`) and code groups where appropriate.
+- Use custom containers (`::: tip`, `::: warning`, `::: info`) and `::: code-group` where appropriate — rendered via Fumadocs `Callout` and `CodeBlockTabs`.
 - Build and verify: `cd docs && pnpm docs:build` — must complete with zero errors.
 - The README.md in `docs/` is for docs-site contributors only (how to run dev server), and must stay excluded from the published site.
 - Markdown prose style, for all `.md` files in the repo: do not hard-wrap prose — a sentence or paragraph is written on a single line and editors soft-wrap. One line per list item and per blockquote paragraph.

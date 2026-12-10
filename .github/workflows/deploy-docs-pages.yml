@@ -62,13 +62,13 @@ jobs:
           make -C benchmark/tools build
           for report in benchmark/reports/*/report.json; do
             run=$(basename "$(dirname "$report")")
-            benchmark/tools/bin/opensandbox-bench plot "$report" --output "docs/.vitepress/dist/benchmarks/$run/index.html"
+            benchmark/tools/bin/opensandbox-bench plot "$report" --output "docs/out/benchmarks/$run/index.html"
           done
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v4
         with:
-          path: docs/.vitepress/dist
+          path: docs/out
 
   deploy:
     runs-on: ubuntu-latest

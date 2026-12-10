@@ -12,13 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import DefaultTheme from "vitepress/theme";
-import Layout from "./Layout.vue";
-import "./styles.css";
+import { createSearchAPI } from "fumadocs-core/search/server";
+import { getAllDocs } from "@/lib/docs";
+import { SECTION_LABELS } from "@/lib/page-tree";
 
-export default {
-  extends: DefaultTheme,
-  // Layout.vue redirects legacy /zh/* and overview/* URLs to the post-#1090
-  // structure before the default 404 renders.
-  Layout,
-};
+export const dynamic = "force-static";
+
+const searchAPI = createSearchAPI("simple", {
+  indexes: () =>
+    getAllDocs().map((doc) => ({
+      title: doc.title,
+      description: doc.description,
+      url: doc.url,
+      breadcrumbs: [SECTION_LABELS[doc.section] || doc.section],
+      content: doc.plainText,
+    })),
+});
+
+export const GET = searchAPI.staticGET;
