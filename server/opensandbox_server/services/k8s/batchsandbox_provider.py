@@ -64,12 +64,19 @@ from opensandbox_server.services.k8s.client import (
     POOL_AUTO_ASSIGN_REF,
     POOL_PLURAL,
 )
+from opensandbox_server.services.egress_signing import (
+    build_egress_signing_secret,
+    build_egress_signing_secret_name,
+    generate_sidecar_signing_material,
+)
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    build_egress_signing_rotation_patch,
     reject_quarantine_pause_resume,
     validate_forward_mode_pod_spec,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
+    workload_has_egress_signing,
 )
 from opensandbox_server.services.k8s.workload_mapper import (
     allocated_pod_names,
@@ -430,6 +437,7 @@ class BatchSandboxProvider(WorkloadProvider):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
@@ -675,6 +683,37 @@ class BatchSandboxProvider(WorkloadProvider):
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
             except Exception:
                 logger.warning(f"Failed to create imagePullSecret for sandbox {sandbox_id}, rolling back BatchSandbox")
+                try:
+                    self.k8s_client.delete_custom_object(
+                        group=self.group,
+                        version=self.version,
+                        namespace=namespace,
+                        plural=self.plural,
+                        name=sandbox_id,
+                        grace_period_seconds=0,
+                        propagation_policy=self._deletion_propagation_policy(batchsandbox),
+                    )
+                except Exception as del_exc:
+                    logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
+                raise
+
+        if egress_signing_private_pem and egress_settings is not None:
+            signing_secret = build_egress_signing_secret(
+                sandbox_id=sandbox_id,
+                private_pem=egress_signing_private_pem,
+                owner_uid=created["metadata"]["uid"],
+                owner_api_version=f"{self.group}/{self.version}",
+                owner_kind="BatchSandbox",
+                owner_name=created["metadata"]["name"],
+            )
+            try:
+                self.k8s_client.create_secret(namespace=namespace, body=signing_secret)
+                logger.info(f"Created egress signing Secret for sandbox {sandbox_id}")
+            except Exception:
+                logger.warning(
+                    f"Failed to create egress signing Secret for sandbox {sandbox_id}, "
+                    "rolling back BatchSandbox"
+                )
                 try:
                     self.k8s_client.delete_custom_object(
                         group=self.group,
@@ -1265,6 +1304,29 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError(f"Cannot resume sandbox in phase {phase}, expected Paused")
 
         reject_quarantine_pause_resume(batchsandbox, "template")
+        if workload_has_egress_signing(batchsandbox, "template"):
+            material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
+            metadata = batchsandbox.get("metadata") or {}
+            secret = build_egress_signing_secret(
+                sandbox_id=sandbox_id,
+                private_pem=material.private_pem,
+                owner_uid=metadata["uid"],
+                owner_api_version=f"{self.group}/{self.version}",
+                owner_kind="BatchSandbox",
+                owner_name=metadata["name"],
+            )
+            self.k8s_client.upsert_secret(
+                namespace=namespace,
+                name=build_egress_signing_secret_name(sandbox_id),
+                body=secret,
+            )
+            rotation_patch = build_egress_signing_rotation_patch(
+                batchsandbox,
+                "template",
+                new_kid=material.kid,
+                new_jwk_json=material.jwk_json,
+            )
+            self.patch_workload(sandbox_id, namespace, rotation_patch)
         if resume_failed:
             self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
             logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")

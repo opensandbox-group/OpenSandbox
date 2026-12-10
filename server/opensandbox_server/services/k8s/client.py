@@ -512,6 +512,25 @@ class K8sClient:
             body=body,
         )
 
+    def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
+        """Replace an existing namespaced Secret, or create it on 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        api = self.get_core_v1_api()
+        try:
+            return api.replace_namespaced_secret(
+                name=name,
+                namespace=namespace,
+                body=body,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return api.create_namespaced_secret(
+                    namespace=namespace,
+                    body=body,
+                )
+            raise
+
 
     def patch_pod_labels(
         self, namespace: str, name: str, labels: Dict[str, Optional[str]]

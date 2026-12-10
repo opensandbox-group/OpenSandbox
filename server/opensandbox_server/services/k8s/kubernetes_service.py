@@ -44,6 +44,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.config import AppConfig, INGRESS_MODE_GATEWAY, SecureAccessConfig, get_config
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     EXECD_ACCESS_TOKEN_ENV,
     EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
@@ -51,6 +52,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.egress_signing import parse_recorded_jwk
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -186,6 +188,7 @@ class KubernetesSandboxService(
                 execd_cfg.auth_signing_key_file,
             )
         self._tenant_provider: Optional[TenantProvider] = None
+        self._jwks_invalidator: Optional[Any] = None
         # Monotonic timestamp of the last RBAC-forbidden cluster-wide lookup;
         # lookups are skipped until the backoff window elapses. Thread-race
         # tolerant: a stale read costs at most one extra denied LIST.
@@ -1199,7 +1202,9 @@ class KubernetesSandboxService(
                     egress_settings=context.egress_settings,
                     volumes=request.volumes,
                     platform=request.platform,
+                    egress_signing_private_pem=context.egress_signing_private_pem,
                 )
+                context.egress_signing_private_pem = None
                 workload_left_alive = True
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
@@ -1563,6 +1568,8 @@ class KubernetesSandboxService(
             if get_current_tenant() is not None:
                 _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
             self.workload_provider.resume_sandbox(sandbox_id, ns)
+            if self._jwks_invalidator is not None:
+                self._jwks_invalidator(sandbox_id)
         except HTTPException:
             raise
         except NotImplementedError:
@@ -1599,6 +1606,43 @@ class KubernetesSandboxService(
                     "message": f"Failed to resume sandbox: {e}",
                 },
             )
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._jwks_invalidator = invalidator
+
+    def _allowed_jwks_namespaces(self) -> set[str]:
+        allowed = {self.namespace or "default"}
+        if self._tenant_provider is not None:
+            try:
+                for entry in self._tenant_provider.list_tenants():
+                    if entry.namespace:
+                        allowed.add(entry.namespace)
+            except Exception:
+                logger.warning("jwks: failed to enumerate tenant namespaces", exc_info=True)
+        return allowed
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) scoped sidecar JWK lookup via namespace (never cluster-wide list)."""
+        if scope not in self._allowed_jwks_namespaces():
+            return None
+        workload = self.workload_provider.get_workload(
+            sandbox_id=sandbox_id,
+            namespace=scope,
+        )
+        if not workload:
+            return None
+        if isinstance(workload, dict):
+            annotations = workload.get("metadata", {}).get("annotations") or {}
+        else:
+            md = getattr(workload, "metadata", None)
+            raw_ann = getattr(md, "annotations", None) if md else None
+            annotations = raw_ann if isinstance(raw_ann, dict) else {}
+        raw = annotations.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
 
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> Optional[int]:
         ns = self._resolve_namespace_for_lookup(sandbox_id)

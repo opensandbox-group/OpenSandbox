@@ -42,6 +42,15 @@ class SandboxService(ABC):
     def set_tenant_provider(self, provider: object) -> None:
         """Inject tenant provider (no-op for non-K8s implementations)."""
 
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        """Register an optional callback(sandbox_id) invoked when a sidecar key rotates."""
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) scoped lookup of a sidecar sandbox's public ES512 JWK, or None."""
+        return None
+
     def close(self) -> None:
         """Release service-owned background readers and connections."""
 

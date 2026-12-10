@@ -111,6 +111,7 @@ from opensandbox_server.api.lifecycle import router, sandbox_service, snapshot_s
 from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
+from opensandbox_server.api.jwks import router as jwks_router  # noqa: E402
 from opensandbox_server.api.templates import router as templates_router  # noqa: E402
 from opensandbox_server.integrations.otel import (  # noqa: E402
     setup_otel_metrics,
@@ -276,6 +277,45 @@ app = _DateHeaderFastAPI(
 app.state.config = app_config
 app.state.tenant_provider = tenant_provider
 
+
+def _build_jwks_service():
+    from opensandbox_server.services.jwks import (
+        JWKSService,
+        build_k8s_secret_reader,
+        build_sidecar_only_jwks_service,
+    )
+
+    k8s_cfg = app_config.kubernetes
+    has_pool_secrets = bool(k8s_cfg and k8s_cfg.egress_signing_key_secrets)
+    has_egress = app_config.egress is not None
+    if not has_pool_secrets and not has_egress:
+        return None
+    if has_pool_secrets and k8s_cfg is not None:
+        namespace = k8s_cfg.namespace or "default"
+
+        def lazy_secret_reader(name: str):
+            k8s_service = getattr(sandbox_service, "_kubernetes", sandbox_service)
+            k8s_client = getattr(k8s_service, "k8s_client", None)
+            if k8s_client is None:
+                from opensandbox_server.services.k8s.client import K8sClient
+
+                k8s_client = K8sClient(k8s_cfg)
+            reader = build_k8s_secret_reader(k8s_client.get_core_v1_api(), namespace)
+            return reader(name)
+
+        service = JWKSService(
+            secret_names=k8s_cfg.egress_signing_key_secrets,
+            reader=lazy_secret_reader,
+            sidecar_reader=sandbox_service.get_egress_signing_jwk,
+        )
+    else:
+        service = build_sidecar_only_jwks_service(sandbox_service.get_egress_signing_jwk)
+    sandbox_service.set_jwks_invalidator(service.invalidate_sandbox)
+    return service
+
+
+app.state.jwks_service = _build_jwks_service()
+
 # User middleware run in reverse order of addition: last added = first to run.
 # DateHeaderMiddleware wraps the complete stack, including ServerErrorMiddleware.
 # Add auth and CORS first so they run after RequestIdMiddleware.
@@ -309,6 +349,7 @@ app.include_router(templates_router)
 app.include_router(proxy_router)
 app.include_router(policy_router)
 app.include_router(credential_vault_router)
+app.include_router(jwks_router)
 app.include_router(router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
 app.include_router(pool_router, prefix="/v1")
@@ -317,6 +358,7 @@ app.include_router(metrics_router, prefix="/v1")
 app.include_router(proxy_router, prefix="/v1")
 app.include_router(policy_router, prefix="/v1")
 app.include_router(credential_vault_router, prefix="/v1")
+app.include_router(jwks_router, prefix="/v1")
 
 DEFAULT_ERROR_CODE = "GENERAL::UNKNOWN_ERROR"
 DEFAULT_ERROR_MESSAGE = "An unexpected error occurred."

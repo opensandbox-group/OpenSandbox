@@ -31,8 +31,13 @@ from opensandbox_server.api.schema import Endpoint, NetworkPolicy
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RULES_ENV,
+    EGRESS_SIGNING_JWK_ANNOTATION,
+    EGRESS_SIGNING_KEY_FILE,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR,
+    OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_TOKEN,
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
@@ -41,6 +46,12 @@ from opensandbox_server.services.constants import (
     SANDBOX_EMBEDDING_PROXY_PORT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
     SandboxErrorCodes,
+)
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    cleanup_docker_signing_key_file,
+    generate_sidecar_signing_material,
+    write_docker_signing_key_file,
 )
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
@@ -541,6 +552,7 @@ class DockerNetworkingMixin:
         # The shared runtime volume can outlive a successfully removed app.
         # Removal is best effort and still checks the server-managed label.
         self._cleanup_managed_volumes(sandbox_id, [f"opensandbox-runtime-{sandbox_id}"])
+        cleanup_docker_signing_key_file(sandbox_id)
 
     def _start_egress_sidecar(
         self,
@@ -591,6 +603,23 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
+        # OSEP-0025 ES512 caller auth: write 0400 host signing.key file and
+        # bind-mount read-only into egress only (never in env); record public
+        # JWK on the sidecar container label.
+        signing_material = generate_sidecar_signing_material(
+            sandbox_id, scope=DOCKER_SIGNING_SCOPE
+        )
+        signing_key_host_path = write_docker_signing_key_file(
+            sandbox_id, signing_material.private_pem
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
+        )
+        sidecar_env.append(
+            f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID}={signing_material.kid}"
+        )
+        sidecar_labels[EGRESS_SIGNING_JWK_ANNOTATION] = signing_material.jwk_json
+
         if extra_env:
             skip_keys = (
                 {OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT} if credential_proxy_enabled else set()
@@ -617,7 +646,9 @@ class DockerNetworkingMixin:
             "cap_add": ["NET_ADMIN"],
             "port_bindings": normalize_port_bindings(sidecar_port_bindings),
         }
-        sidecar_binds: list[str] = []
+        sidecar_binds: list[str] = [
+            f"{signing_key_host_path}:{EGRESS_SIGNING_KEY_MOUNT_PATH}/{EGRESS_SIGNING_KEY_FILE}:ro"
+        ]
         if runtime_volume_name:
             sidecar_binds.append(
                 f"{runtime_volume_name}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
@@ -719,6 +750,7 @@ class DockerNetworkingMixin:
                     logger.warning(
                         f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
                     )
+            cleanup_docker_signing_key_file(sandbox_id)
             if isinstance(exc, HTTPException):
                 raise exc
             raise HTTPException(

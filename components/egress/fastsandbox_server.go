@@ -801,6 +801,9 @@ func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence sub
 // dropVault purges the subject's vault slice (rebind cleanup): memory and,
 // when persistence is enabled, the per-subject file. The caller holds s.mu.
 func (s *fastSandboxPolicyServer) dropVault(subj subject.Subject) error {
+	if sandboxID := s.subjSandbox[subj]; sandboxID != "" {
+		credentialvault.EvictDefaultResolverCredentialSubject(sandboxID)
+	}
 	delete(s.vaults, subj)
 	return s.purgeVaultFile(subj)
 }
