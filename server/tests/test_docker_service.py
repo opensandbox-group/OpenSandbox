@@ -215,6 +215,80 @@ async def test_create_sandbox_applies_security_defaults(mock_docker):
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_lifecycle_calls_sent_while_provisioning(mock_docker, tmp_path):
+    """A sandbox is listed once its container exists, before create returns.
+
+    A renew sent in that window used to return 200 and then be overwritten by
+    create's own expiration scheduling, so the sandbox expired at its original
+    time; a delete made create fail with 500. Such calls now run after create.
+    """
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    renewed = datetime.now(timezone.utc) + timedelta(minutes=30)
+    renew_done = threading.Event()
+    renew_threads: list[threading.Thread] = []
+
+    def provision_step(container, sandbox_id, *args, **kwargs):
+        # The container exists now; another client renews the sandbox it just listed.
+        listed = MagicMock()
+        original_expiry = datetime.now(timezone.utc) + timedelta(seconds=120)
+        listed.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                    SANDBOX_EXPIRES_AT_LABEL: original_expiry.isoformat(),
+                }
+            }
+        }
+
+        def renew():
+            with patch.object(service, "_get_container_by_sandbox_id", return_value=listed):
+                service.renew_expiration(
+                    sandbox_id, RenewSandboxExpirationRequest(expiresAt=renewed)
+                )
+            renew_done.set()
+
+        t = threading.Thread(target=renew)
+        renew_threads.append(t)
+        t.start()
+        renew_done.wait(0.5)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    renew_threads[0].join(5)
+    assert renew_done.is_set()
+    assert service._get_tracked_expiration(response.id, {}) == renewed
+    service._remove_expiration_tracking(response.id)
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
 async def test_create_sandbox_unconfines_system_paths_for_bwrap_isolation(mock_docker):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []

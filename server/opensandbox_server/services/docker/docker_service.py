@@ -771,11 +771,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 pvc_inspect_cache, auto_created_volumes = self._validate_volumes(
                     request, sandbox_id
                 )
-                result = self._provision_sandbox(
-                    sandbox_id, request, created_at, expires_at, resource_limits,
-                    pvc_inspect_cache, auto_created_volumes,
-                    sandbox_env=sandbox_env, egress_env=egress_env,
-                )
+                # The sandbox is visible to GET and list as soon as its
+                # container exists. Hold its lifecycle lock until provisioning
+                # ends, so a delete, renew or pause sent meanwhile runs after
+                # create instead of racing its remaining steps.
+                with self._sandbox_lifecycle_lock(sandbox_id):
+                    result = self._provision_sandbox(
+                        sandbox_id, request, created_at, expires_at, resource_limits,
+                        pvc_inspect_cache, auto_created_volumes,
+                        sandbox_env=sandbox_env, egress_env=egress_env,
+                    )
                 with state_lock:
                     if cancelled:
                         should_rollback = True
@@ -1204,8 +1209,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         )
 
         if expires_at is not None:
-            with self._sandbox_lifecycle_lock(sandbox_id):
-                self._schedule_expiration(sandbox_id, expires_at)
+            # Caller (create_sandbox) already holds this sandbox's lifecycle lock.
+            self._schedule_expiration(sandbox_id, expires_at)
 
         effective_platform = self._resolve_platform_for_container(created_container, labels)
         return CreateSandboxResponse(
