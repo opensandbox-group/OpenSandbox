@@ -170,6 +170,12 @@ Create from a snapshot:
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
 
+To inherit the snapshot's resource limits on a backend that supports it:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
+```
+
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
 
 Create from a request file (`-f`, like `kubectl apply -f`):

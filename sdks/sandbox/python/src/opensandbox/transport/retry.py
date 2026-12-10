@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -231,9 +232,10 @@ class RetryPolicy:
             raise ValueError(
                 f"max_backoff must be >= 0, got {self.max_backoff!r}"
             )
-        if self.backoff_multiplier < 1.0:
+        if not math.isfinite(self.backoff_multiplier) or self.backoff_multiplier < 1.0:
             raise ValueError(
-                f"backoff_multiplier must be >= 1.0, got {self.backoff_multiplier!r}"
+                "backoff_multiplier must be finite and >= 1.0, got "
+                f"{self.backoff_multiplier!r}"
             )
         if (
             self.per_attempt_timeout is not None

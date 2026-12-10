@@ -18,8 +18,8 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0010](0010-opentelemetry-instrumentation.md)             |      OpenTelemetry Metrics and Logs (execd, egress, and ingress)           |  implemented  |  2026-07-03  |
 | [OSEP-0011](0011-secure-access-endpoint.md)                    |      Secure Access on GetEndpoint and Signed Endpoint                     |  implemented  |  2026-04-25  |
 | [OSEP-0012](0012-credential-vault.md)                          |      Credential Vault and Credential Proxy                                |  implemented  |  2026-06-23  |
-| [OSEP-0013](0013-isolated-execution-api.md)                    |      Isolated Execution API                                               | implementing  |  2026-06-23  |
-| [OSEP-0014](0014-multi-tenancy.md)                             |      Multi-Tenancy Support for Kubernetes Runtime                         |  implemented  |  2026-07-27  |
+| [OSEP-0013](0013-isolated-execution-api.md)                    |      Isolated Execution API                                               |  implemented  |  2026-12-07  |
+| [OSEP-0014](0014-multi-tenancy.md)                             |      Multi-Tenancy Support for Kubernetes Runtime                         |  implemented  |  2026-12-03  |
 | [OSEP-0015](0015-pod-snapshot.md)                              |      Spec-Driven Pod Snapshot for Pause and Resume                        |  implemented  |  2026-06-27  |
 | [OSEP-0016](0016-unified-umbrella-release-governance.md)       |      Unified Umbrella Release Governance                                  |  implemented  |  2026-09-21  |
 | [OSEP-0017](0017-resilient-sdk-transport.md)                   |      Resilient SDK Transport                                              |  implemented  |  2026-07-22  |
@@ -41,3 +41,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0033](0033-mcp-native-oauth-resource-server.md)          |      Native OAuth 2.1 Resource-Server Support for OpenSandbox MCP |     draft     |  2026-11-23  |
 | [OSEP-0034](0034-fast-sandbox-overlaybd-benchmark-and-tracing.md) | Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD) | implementing | 2026-11-26 |
 | [OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md)    |      Near-End Runtime Initialization for Fast Sandbox             | implementing  |  2026-11-26  |
+| [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |

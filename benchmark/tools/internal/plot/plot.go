@@ -87,19 +87,19 @@ type HostMemoryBaseline struct {
 }
 
 type HostMemorySnapshot struct {
-	Label                              string  `json:"label"`
-	FirecrackerCount                   int     `json:"firecracker_count"`
-	MemAvailableMiB                    float64 `json:"mem_available_mib"`
-	HostMemAvailableDeltaMiB           float64 `json:"host_mem_available_delta_mib"`
-	HostMemAvailableDeltaMiBPerSandbox float64 `json:"host_mem_available_delta_mib_per_sandbox"`
-	SlabDeltaMiB                       float64 `json:"slab_delta_mib"`
-	FirecrackerRSSMiBPerSandbox        float64 `json:"firecracker_rss_mib_per_sandbox"`
-	FirecrackerPSSMiBPerSandbox        float64 `json:"firecracker_pss_mib_per_sandbox"`
-	FirecrackerPrivateDirtyMiBPerSbx   float64 `json:"firecracker_private_dirty_mib_per_sandbox"`
-	FastletRSSMiB                      float64 `json:"fastlet_rss_mib"`
-	EgressRSSMiB                       float64 `json:"egress_rss_mib"`
-	OverlayBDUblkdRSSMiB               float64 `json:"overlaybd_ublkd_rss_mib"`
-	FastletProxyRSSMiB                 float64 `json:"fastlet_proxy_rss_mib"`
+	Label                              string   `json:"label"`
+	FirecrackerCount                   int      `json:"firecracker_count"`
+	MemAvailableMiB                    float64  `json:"mem_available_mib"`
+	HostMemAvailableDeltaMiB           float64  `json:"host_mem_available_delta_mib"`
+	HostMemAvailableDeltaMiBPerSandbox *float64 `json:"host_mem_available_delta_mib_per_sandbox"`
+	SlabDeltaMiB                       float64  `json:"slab_delta_mib"`
+	FirecrackerRSSMiBPerSandbox        float64  `json:"firecracker_rss_mib_per_sandbox"`
+	FirecrackerPSSMiBPerSandbox        float64  `json:"firecracker_pss_mib_per_sandbox"`
+	FirecrackerPrivateDirtyMiBPerSbx   float64  `json:"firecracker_private_dirty_mib_per_sandbox"`
+	FastletRSSMiB                      float64  `json:"fastlet_rss_mib"`
+	EgressRSSMiB                       float64  `json:"egress_rss_mib"`
+	OverlayBDUblkdRSSMiB               float64  `json:"overlaybd_ublkd_rss_mib"`
+	FastletProxyRSSMiB                 float64  `json:"fastlet_proxy_rss_mib"`
 }
 
 // LoadHostMemoryProfile reads a host-memory-profile.json file from disk.
@@ -328,14 +328,63 @@ func extractBurstLevels(extra map[string]any) []burstLevelData {
 }
 
 type densityStepData struct {
-	TargetCount                int     `json:"target_count"`
-	LiveSandboxes              int     `json:"live_sandboxes"`
-	PingP99Ms                  float64 `json:"ping_p99_ms"`
-	PingHealthy                int     `json:"ping_healthy"`
-	PingSampled                int     `json:"ping_sampled"`
-	DeltaMemAvailableMiBPerSbx float64 `json:"delta_mem_available_mib_per_sbx"`
-	FCPssMiBPerSbx             float64 `json:"fc_pss_mib_per_sbx"`
-	FCRssMiBPerSbx             float64 `json:"fc_rss_mib_per_sbx"`
+	TargetCount   int     `json:"target_count"`
+	LiveSandboxes int     `json:"live_sandboxes"`
+	PingP99Ms     float64 `json:"ping_p99_ms"`
+	PingHealthy   int     `json:"ping_healthy"`
+	PingSampled   int     `json:"ping_sampled"`
+	report.DensityRampMemoryDeltas
+	FCPssMiBPerSbx float64 `json:"fc_pss_mib_per_sbx"`
+	FCRssMiBPerSbx float64 `json:"fc_rss_mib_per_sbx"`
+}
+
+func (st densityStepData) hostMemoryLabel(unit string) string {
+	if st.DeltaMemAvailableMiBPerSbx != nil {
+		return fmt.Sprintf("%.2f%s", *st.DeltaMemAvailableMiBPerSbx, unit)
+	}
+	if st.MemoryDeltaCoveredSandboxes != nil {
+		return fmt.Sprintf("N/A (%d/%d)", *st.MemoryDeltaCoveredSandboxes, st.LiveSandboxes)
+	}
+	return "N/A"
+}
+
+func (st densityStepData) withHostMemorySnapshot(snap *HostMemorySnapshot) densityStepData {
+	st.MemoryDeltaCoveredSandboxes = nil
+	st.DeltaMemAvailableMiBPerSbx = snap.HostMemAvailableDeltaMiBPerSandbox
+	st.FCPssMiBPerSbx = snap.FirecrackerPSSMiBPerSandbox
+	return st
+}
+
+func (snap *HostMemorySnapshot) densityStep() densityStepData {
+	return densityStepData{LiveSandboxes: snap.FirecrackerCount}.withHostMemorySnapshot(snap)
+}
+
+func densityMemorySteps(steps []densityStepData, hostMem *HostMemoryProfile) []densityStepData {
+	if hostMem == nil || len(hostMem.StepSnapshots) == 0 {
+		return steps
+	}
+	if len(steps) == 0 {
+		out := make([]densityStepData, 0, len(hostMem.StepSnapshots))
+		for i := range hostMem.StepSnapshots {
+			out = append(out, hostMem.StepSnapshots[i].densityStep())
+		}
+		return out
+	}
+	out := make([]densityStepData, 0, len(steps))
+	for _, st := range steps {
+		out = append(out, st.withHostMemorySnapshot(nearestMemorySnapshot(hostMem.StepSnapshots, st.LiveSandboxes)))
+	}
+	return out
+}
+
+func peakDensityStep(steps []densityStepData) *densityStepData {
+	var peak *densityStepData
+	for i := range steps {
+		if peak == nil || steps[i].LiveSandboxes >= peak.LiveSandboxes {
+			peak = &steps[i]
+		}
+	}
+	return peak
 }
 
 func extractDensitySteps(extra map[string]any) []densityStepData {
@@ -662,28 +711,18 @@ func renderSummarySection(secNum int, rep *report.Report, hostMem *HostMemoryPro
 	}
 
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
-		pk := hostMem.PeakSnapshot
+		peak := hostMem.PeakSnapshot.densityStep()
 		rows = append(rows, summaryRow{
 			Metric:  "Per-Sandbox Memory Footprint",
-			Value:   fmt.Sprintf("%.2f MiB/sbx", pk.HostMemAvailableDeltaMiBPerSandbox),
-			Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerCount),
+			Value:   peak.hostMemoryLabel(" MiB/sbx"),
+			Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", peak.FCPssMiBPerSbx, peak.LiveSandboxes),
 		})
 	} else if dr, ok := rep.Suites["density-ramp"]; ok {
-		steps := extractDensitySteps(dr.Extra)
-		var peakMem, peakPSS float64
-		var peakCount int
-		for _, st := range steps {
-			if st.LiveSandboxes >= peakCount {
-				peakCount = st.LiveSandboxes
-				peakMem = st.DeltaMemAvailableMiBPerSbx
-				peakPSS = st.FCPssMiBPerSbx
-			}
-		}
-		if peakMem > 0 {
+		if peak := peakDensityStep(extractDensitySteps(dr.Extra)); peak != nil {
 			rows = append(rows, summaryRow{
 				Metric:  "Per-Sandbox Memory Footprint",
-				Value:   fmt.Sprintf("%.2f MiB/sbx", peakMem),
-				Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", peakPSS, peakCount),
+				Value:   peak.hostMemoryLabel(" MiB/sbx"),
+				Details: fmt.Sprintf("Firecracker PSS %.2f MiB/sbx at peak %d live VMs", peak.FCPssMiBPerSbx, peak.LiveSandboxes),
 			})
 		} else if peak, ok := dr.Extra["peak_active_sandboxes"]; ok {
 			rows = append(rows, summaryRow{
@@ -1287,49 +1326,10 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 		innerR = w - padR - 20.0
 	)
 
-	type point struct {
-		sandboxes    int
-		pingP99Ms    float64
-		hasPing      bool
-		hostMemPerVM float64
-		pssPerVM     float64
-		hasMem       bool
-	}
-	var pts []point
-	if len(steps) > 0 {
-		for _, st := range steps {
-			p := point{
-				sandboxes: st.LiveSandboxes,
-				pingP99Ms: st.PingP99Ms,
-				hasPing:   st.PingP99Ms > 0,
-			}
-			if st.DeltaMemAvailableMiBPerSbx > 0 || st.FCPssMiBPerSbx > 0 {
-				p.hostMemPerVM = st.DeltaMemAvailableMiBPerSbx
-				p.pssPerVM = st.FCPssMiBPerSbx
-				p.hasMem = true
-			}
-			if hostMem != nil {
-				if snap := nearestMemorySnapshot(hostMem.StepSnapshots, st.LiveSandboxes); snap != nil {
-					p.hostMemPerVM = snap.HostMemAvailableDeltaMiBPerSandbox
-					p.pssPerVM = snap.FirecrackerPSSMiBPerSandbox
-					p.hasMem = true
-				}
-			}
-			pts = append(pts, p)
-		}
-	} else if hostMem != nil {
-		for _, snap := range hostMem.StepSnapshots {
-			pts = append(pts, point{
-				sandboxes:    snap.FirecrackerCount,
-				hostMemPerVM: snap.HostMemAvailableDeltaMiBPerSandbox,
-				pssPerVM:     snap.FirecrackerPSSMiBPerSandbox,
-				hasMem:       true,
-			})
-		}
-	}
-	sort.Slice(pts, func(i, j int) bool { return pts[i].sandboxes < pts[j].sandboxes })
+	pts := append([]densityStepData(nil), densityMemorySteps(steps, hostMem)...)
+	sort.SliceStable(pts, func(i, j int) bool { return pts[i].LiveSandboxes < pts[j].LiveSandboxes })
 
-	minX, maxX := pts[0].sandboxes, pts[len(pts)-1].sandboxes
+	minX, maxX := pts[0].LiveSandboxes, pts[len(pts)-1].LiveSandboxes
 	mapX := func(v int) float64 {
 		if maxX <= minX {
 			return (innerL + innerR) / 2.0
@@ -1341,21 +1341,25 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	maxMem := 1.0
 	hasAnyPing := false
 	hasAnyMem := false
+	var missingStages []string
 	for _, p := range pts {
-		if p.hasPing {
+		if p.PingP99Ms > 0 {
 			hasAnyPing = true
-			if p.pingP99Ms > maxPing {
-				maxPing = p.pingP99Ms
-			}
+			maxPing = math.Max(maxPing, p.PingP99Ms)
 		}
-		if p.hasMem {
+		if p.DeltaMemAvailableMiBPerSbx != nil {
 			hasAnyMem = true
-			if p.hostMemPerVM > maxMem {
-				maxMem = p.hostMemPerVM
+			maxMem = math.Max(maxMem, *p.DeltaMemAvailableMiBPerSbx)
+		} else {
+			stage := fmt.Sprintf("target %d", p.TargetCount)
+			if len(steps) == 0 {
+				stage = fmt.Sprintf("%d live VMs", p.LiveSandboxes)
 			}
-			if p.pssPerVM > maxMem {
-				maxMem = p.pssPerVM
-			}
+			missingStages = append(missingStages, fmt.Sprintf("%s, %s", stage, p.hostMemoryLabel("")))
+		}
+		if p.FCPssMiBPerSbx > 0 {
+			hasAnyMem = true
+			maxMem = math.Max(maxMem, p.FCPssMiBPerSbx)
 		}
 	}
 	maxPing = niceCeiling(maxPing * 1.15)
@@ -1365,7 +1369,7 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	labelAllowed := make([]bool, len(pts))
 	lastLabelX := -1e9
 	for i, p := range pts {
-		cx := mapX(p.sandboxes)
+		cx := mapX(p.LiveSandboxes)
 		if i == 0 || i == len(pts)-1 || cx-lastLabelX >= 38 {
 			if i == len(pts)-1 && cx-lastLabelX < 38 && i > 0 {
 				for j := i - 1; j >= 0; j-- {
@@ -1386,7 +1390,7 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	if hasAnyPing {
 		minGap := innerR - innerL
 		for i := 1; i < len(pts); i++ {
-			if g := mapX(pts[i].sandboxes) - mapX(pts[i-1].sandboxes); g > 0 && g < minGap {
+			if g := mapX(pts[i].LiveSandboxes) - mapX(pts[i-1].LiveSandboxes); g > 0 && g < minGap {
 				minGap = g
 			}
 		}
@@ -1399,17 +1403,17 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 			return fmt.Sprintf("%.1f", v)
 		})
 		for i, p := range pts {
-			cx := mapX(p.sandboxes)
-			if p.hasPing {
-				bh := (p.pingP99Ms / maxPing) * plotH
+			cx := mapX(p.LiveSandboxes)
+			if p.PingP99Ms > 0 {
+				bh := (p.PingP99Ms / maxPing) * plotH
 				by := padT + plotH - bh
-				tip := fmt.Sprintf("%d live sandboxes | /ping P99: %.2f ms", p.sandboxes, p.pingP99Ms)
+				tip := fmt.Sprintf("%d live sandboxes | /ping P99: %.2f ms", p.LiveSandboxes, p.PingP99Ms)
 				leftSVG.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="0" fill="%s" stroke="#111111" stroke-width="0.8" class="hoverable" tabindex="0" data-tip="%s"/>`,
 					cx-barW/2, by, barW, math.Max(1.5, bh), matlabBlue, html.EscapeString(tip)))
 			}
 			lbl := ""
 			if labelAllowed[i] {
-				lbl = fmt.Sprintf("%d", p.sandboxes)
+				lbl = fmt.Sprintf("%d", p.LiveSandboxes)
 			}
 			renderMATLABXTick(&leftSVG, cx, padT, plotH, lbl)
 		}
@@ -1430,42 +1434,42 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 		renderMATLABYGridAndTicks(&rightSVG, padL, padT, plotW, plotH, 4, maxMem, func(v float64) string {
 			return fmt.Sprintf("%.1f", v)
 		})
-		var hostMemPts, pssPts []string
+		var hostMemPath strings.Builder
+		var pssPts []string
+		hostMemCommand := "M"
 		for i, p := range pts {
-			cx := mapX(p.sandboxes)
-			if p.hasMem {
-				if p.hostMemPerVM > 0 {
-					hostMemPts = append(hostMemPts, fmt.Sprintf("%.1f,%.1f", cx, padT+plotH*(1-p.hostMemPerVM/maxMem)))
-				}
-				if p.pssPerVM > 0 {
-					pssPts = append(pssPts, fmt.Sprintf("%.1f,%.1f", cx, padT+plotH*(1-p.pssPerVM/maxMem)))
-				}
+			cx := mapX(p.LiveSandboxes)
+			if mem := p.DeltaMemAvailableMiBPerSbx; mem != nil {
+				fmt.Fprintf(&hostMemPath, "%s%.1f,%.1f ", hostMemCommand, cx, padT+plotH*(1-*mem/maxMem))
+				hostMemCommand = "L"
+			} else {
+				hostMemCommand = "M"
+			}
+			if p.FCPssMiBPerSbx > 0 {
+				pssPts = append(pssPts, fmt.Sprintf("%.1f,%.1f", cx, padT+plotH*(1-p.FCPssMiBPerSbx/maxMem)))
 			}
 			lbl := ""
 			if labelAllowed[i] {
-				lbl = fmt.Sprintf("%d", p.sandboxes)
+				lbl = fmt.Sprintf("%d", p.LiveSandboxes)
 			}
 			renderMATLABXTick(&rightSVG, cx, padT, plotH, lbl)
 		}
-		if len(hostMemPts) > 0 {
-			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="%s" stroke-width="1.8"/>`, strings.Join(hostMemPts, " "), matlabBlue))
+		if hostMemPath.Len() > 0 {
+			fmt.Fprintf(&rightSVG, `<path d="%s" fill="none" stroke="%s" stroke-width="1.8"/>`, hostMemPath.String(), matlabBlue)
 		}
 		if len(pssPts) > 0 {
 			rightSVG.WriteString(fmt.Sprintf(`<polyline points="%s" fill="none" stroke="%s" stroke-width="1.8" stroke-dasharray="6,3"/>`, strings.Join(pssPts, " "), matlabOrange))
 		}
 		for _, p := range pts {
-			if !p.hasMem {
-				continue
-			}
-			cx := mapX(p.sandboxes)
-			if p.hostMemPerVM > 0 {
-				hy := padT + plotH*(1-p.hostMemPerVM/maxMem)
-				tip := fmt.Sprintf("%d VMs | Host ΔMemAvailable: %.2f MiB/sbx", p.sandboxes, p.hostMemPerVM)
+			cx := mapX(p.LiveSandboxes)
+			if mem := p.DeltaMemAvailableMiBPerSbx; mem != nil {
+				hy := padT + plotH*(1-*mem/maxMem)
+				tip := fmt.Sprintf("%d VMs | Host ΔMemAvailable: %.2f MiB/sbx", p.LiveSandboxes, *mem)
 				rightSVG.WriteString(renderSVGMarker("circle", cx, hy, 3.6, matlabBlue, "#ffffff", 1.6, tip))
 			}
-			if p.pssPerVM > 0 {
-				py := padT + plotH*(1-p.pssPerVM/maxMem)
-				tip := fmt.Sprintf("%d VMs | Firecracker PSS: %.2f MiB/sbx", p.sandboxes, p.pssPerVM)
+			if p.FCPssMiBPerSbx > 0 {
+				py := padT + plotH*(1-p.FCPssMiBPerSbx/maxMem)
+				tip := fmt.Sprintf("%d VMs | Firecracker PSS: %.2f MiB/sbx", p.LiveSandboxes, p.FCPssMiBPerSbx)
 				rightSVG.WriteString(renderSVGMarker("square", cx, py, 3.5, matlabOrange, "#ffffff", 1.6, tip))
 			}
 		}
@@ -1482,11 +1486,15 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
 	panels.WriteString(`</div>`)
 
 	var extraTable strings.Builder
+	if len(missingStages) > 0 {
+		fmt.Fprintf(&extraTable, `<p>Host ΔMemAvailable was unavailable at %s.</p>`, strings.Join(missingStages, " · "))
+	}
 	if hostMem != nil && hostMem.PeakSnapshot != nil {
 		pk := hostMem.PeakSnapshot
+		peak := pk.densityStep()
 		extraTable.WriteString("<table class=\"booktabs\"><thead><tr><th>Target Node</th><th class=\"num\">Peak VMs</th><th class=\"num\">Host ΔMemAvail (MiB/sbx)</th><th class=\"num\">Firecracker PSS (MiB/sbx)</th><th class=\"num\">Firecracker RSS (MiB/sbx)</th></tr></thead><tbody>")
-		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
-			html.EscapeString(hostMem.TargetNode), pk.FirecrackerCount, pk.HostMemAvailableDeltaMiBPerSandbox, pk.FirecrackerPSSMiBPerSandbox, pk.FirecrackerRSSMiBPerSandbox))
+		extraTable.WriteString(fmt.Sprintf("<tr><td class=\"mono-cell\">%s</td><td class=\"num\">%d</td><td class=\"num\">%s</td><td class=\"num\">%.2f</td><td class=\"num\">%.2f</td></tr>",
+			html.EscapeString(hostMem.TargetNode), peak.LiveSandboxes, peak.hostMemoryLabel(""), peak.FCPssMiBPerSbx, pk.FirecrackerRSSMiBPerSandbox))
 		extraTable.WriteString("</tbody></table>")
 	}
 
@@ -1495,7 +1503,7 @@ func renderDensityMemorySection(secNum, figNum int, steps []densityStepData, hos
   <h2>%d. High-Density &amp; Memory Scaling</h2>
   <figure class="figure">
     %s
-    <figcaption><strong>Fig. %d.</strong> Single-host scaling behavior across live sandbox count (proportional X-axis): guest <code>/ping</code> P99 latency (a) and per-sandbox host memory consumption vs Firecracker PSS (b).</figcaption>
+    <figcaption><strong>Fig. %d.</strong> Guest <code>/ping</code> P99 latency (a) and per-sandbox host memory vs Firecracker PSS (b) across live sandbox counts.</figcaption>
   </figure>
   %s
 </section>

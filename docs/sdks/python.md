@@ -641,6 +641,8 @@ config = ConnectionConfig(
 
 The SDK retries transient failures automatically. `ConnectionConfig` / `ConnectionConfigSync` install a retry wrapper around the default shared transport, controlled by `retry_policy` (`opensandbox.transport.RetryPolicy`).
 
+`RetryPolicy.backoff_multiplier` must be finite and at least `1.0` (default: `2.0`). Policy construction rejects `NaN` and positive or negative infinity with `ValueError`; replace these values with a finite multiplier before upgrading.
+
 Default behavior:
 
 - **Enabled by default.** Idempotent methods (`GET/HEAD/PUT/DELETE/OPTIONS`) are retried on `429`, `502`, `503`, and on pre-send transport failures (DNS, TCP connect, TLS handshake, fresh-connection reset).
@@ -692,10 +694,10 @@ The `Sandbox.create()` allows configuring the sandbox environment.
 
 | Parameter       | Description                              | Default                         |
 | --------------- | ---------------------------------------- | ------------------------------- |
-| `image`    | Docker image specification               | One of image or snapshot ID |
+| `image`    | Docker image specification               | Optional for snapshot restore or pool-only allocation |
 | `timeout`       | Automatic termination timeout            | 10 minutes                      |
-| `entrypoint`    | Container entrypoint command             | `["tail", "-f", "/dev/null"]`   |
-| `resource`      | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
+| `entrypoint`    | Container entrypoint command             | `["tail", "-f", "/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`      | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}`, provider-defined for pool-only allocation |
 | `env`           | Environment variables                    | Empty                           |
 | `metadata`      | Custom metadata tags                     | Empty                           |
 | `network_policy` | Optional outbound network policy (egress) | -                             |
@@ -708,6 +710,14 @@ The `Sandbox.create()` allows configuring the sandbox environment.
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secure_access` | Require endpoint access credentials | `False` |
 | `skip_health_check` | Skip health checks; endpoint publication is still awaited | `False` |
+
+With a provider that supports pool-only allocation, pass the pool name to `Sandbox.create()` or `SandboxSync.create()`.
+
+```python
+sandbox = await Sandbox.create(extensions={"poolRef": "python-pool"})
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -757,7 +767,7 @@ await sandbox.patch_egress_rules(
 
 ### 5. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `credential_proxy` enabled, then write credentials and bindings through `sandbox.credential_vault`.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.credential_vault` calls through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `credential_proxy` enabled, then write credentials and bindings through `sandbox.credential_vault`.
 
 ```python
 from opensandbox.models.sandboxes import (

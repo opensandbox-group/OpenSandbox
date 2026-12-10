@@ -410,18 +410,21 @@ func startMitmproxyTransparentIfEnabled(
 		port: mpPort, uid: mpUID, dports: dports, cfg: cfg, revisionOwner: revisionOwner,
 		restartCh: make(chan exitEvent, 64), shutdownCh: make(chan struct{}), watchDone: make(chan struct{}),
 	}
+	var redirects *mitmTransparent
 	err = m.startInitial(ctx, defaultMitmLaunchDependencies(), func() error {
 		if err := iptables.SetupTransparentHTTP(mpPort, mpUID, dports); err != nil {
 			return fmt.Errorf("iptables transparent: %w", err)
 		}
+		redirects = m
 		log.Infof("mitmproxy: transparent intercept active (OUTPUT tcp %s -> %d; trust mitm CA in clients)", dports, mpPort)
-		if err := mitmproxy.SyncRootCA("", mpHome); err != nil {
+		if err := mitmproxy.SyncRootCAContext(ctx, "", mpHome); err != nil {
 			return fmt.Errorf("mitm CA export: %w", err)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		close(m.watchDone)    // The restart watcher is started only after successful startup.
+		return redirects, err // Graceful shutdown owns only redirects actually installed.
 	}
 	return m, nil
 }

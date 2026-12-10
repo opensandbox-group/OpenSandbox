@@ -22,6 +22,7 @@ from typing import Callable, Dict, Optional
 from opensandbox_server.api.schema import CreateSandboxRequest
 from opensandbox_server.config import AppConfig
 from opensandbox_server.services.constants import (
+    EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
@@ -37,6 +38,7 @@ from opensandbox_server.services.helpers import (
     apply_execd_isolation_config,
     is_egress_forward_mode,
     split_egress_env,
+    scan_detection_egress_env,
     validate_forward_identity_value,
     validate_upstream_proxy_request,
 )
@@ -94,6 +96,8 @@ def _build_create_workload_context(
     )
     forward_mode = is_egress_forward_mode(app_config.egress)
     attach_egress = bool(request.network_policy) or forward_mode
+    if app_config.egress is not None and app_config.egress.scan_detection.mode != "off" and not attach_egress:
+        raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
     if attach_egress:
         egress_auth_token = egress_token_factory()
         annotations[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_auth_token
@@ -108,6 +112,12 @@ def _build_create_workload_context(
 
     sandbox_env, egress_env = split_egress_env(request.env)
     apply_execd_isolation_config(sandbox_env, app_config.runtime.execd_isolation_config)
+    if secure_access_token:
+        # execd requires this token on every route except /ping and /ready, so
+        # a peer pod that reaches the execd port directly can no longer use the
+        # sandbox. Routed access keeps working: the same value is published as
+        # the X-EXECD-ACCESS-TOKEN endpoint header and forwarded by the proxy.
+        sandbox_env[EXECD_ACCESS_TOKEN_ENV] = secure_access_token
     if request.lifecycle is not None and request.lifecycle.has_hooks:
         # Transport hooks only. idlePolicy/renewalPolicy are control-plane
         # state; an empty payload would still overwrite hooks persisted in
@@ -176,6 +186,7 @@ def _build_create_workload_context(
             auth_token=egress_auth_token,
             credential_proxy_enabled=credential_proxy_enabled,
             env=egress_env,
+            scan_env=scan_detection_egress_env(egress_config),
             disable_ipv6=egress_config.disable_ipv6,
             resource_requests=egress_config.requests,
             resource_limits=egress_config.limits,

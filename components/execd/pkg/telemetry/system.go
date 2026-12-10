@@ -31,12 +31,6 @@ var systemProcessCount = func() (int64, error) {
 	return int64(len(pids)), err
 }
 
-var systemCPUUsagePercent = func() (float64, error) {
-	return resources.CPUPercent(0)
-}
-
-var systemMemoryStats = resources.MemoryStats
-
 var systemNetworkIOBytes = func() (inBytes int64, outBytes int64, err error) {
 	counters, err := gopsnet.IOCounters(false)
 	if err != nil {

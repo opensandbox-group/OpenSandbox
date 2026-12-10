@@ -377,7 +377,7 @@ func TestFastSandboxSubjectSnapshotMutationImports(t *testing.T) {
 			if when == "before-set" {
 				s.mu.Lock()
 				require.Empty(t, s.subjectDrain.snapshots)
-				require.Empty(t, s.subjectDrain.queue)
+				require.Empty(t, s.subjectDrain.queue.contents())
 				s.mu.Unlock()
 				waitSubjectKnown(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), false)
 				set()
@@ -414,7 +414,7 @@ func TestFastSandboxSubjectSnapshotMutationCoalesce(t *testing.T) {
 	want := committedMutationSnapshot(t, s, testUID)
 	require.NotEqual(t, first.payload, want.payload)
 	s.mu.Lock()
-	queued := append([]fastSandboxSubjectIntent(nil), s.subjectDrain.queue...)
+	queued := s.subjectDrain.queue.contents()
 	s.mu.Unlock()
 	require.Len(t, queued, 1)
 	requireSnapshotContent(t, want, queued[0].snapshot)

@@ -83,13 +83,15 @@ class SQLiteFastSandboxTemplateRepository:
         clauses = ["namespace = ?"]
         params: list[object] = [query.namespace]
         if query.metadata:
-            # AND semantics over json_extract; correctness over index speed at
-            # the expected template-catalog scale. Keys are quoted inside the
-            # path so label keys containing dots or slashes (e.g.
-            # app.example.com/team) stay literal instead of nesting.
+            # AND semantics over json_each; correctness over index speed at
+            # the expected template-catalog scale. Keys are compared as plain
+            # values rather than built into a JSON path, so any key, including
+            # app.example.com/team or one with quotes, matches literally.
             for key, value in query.metadata.items():
-                clauses.append("json_extract(metadata_json, ?) = ?")
-                params.extend([f'$."{key}"', value])
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(metadata_json) WHERE key = ? AND value = ?)"
+                )
+                params.extend([key, value])
         where_clause = f"WHERE {' AND '.join(clauses)}"
         page = max(query.page, 1)
         page_size = max(query.page_size, 1)

@@ -14,22 +14,14 @@
 
 package model
 
-import "time"
-
 type Metrics struct {
-	CpuCount    float64 `json:"cpu_count"`
-	CpuUsedPct  float64 `json:"cpu_used_pct"`
-	MemTotalMiB float64 `json:"mem_total_mib"`
-	MemUsedMiB  float64 `json:"mem_used_mib"`
-	Timestamp   int64   `json:"timestamp"`
-}
-
-func NewMetrics() *Metrics {
-	return &Metrics{
-		CpuCount:    0,
-		CpuUsedPct:  0,
-		MemTotalMiB: 0,
-		MemUsedMiB:  0,
-		Timestamp:   time.Now().UnixMilli(),
-	}
+	CpuCount                 float64 `json:"cpu_count"`
+	CpuUsedPct               float64 `json:"cpu_used_pct"`
+	MemTotalMiB              float64 `json:"mem_total_mib"`
+	MemUsedMiB               float64 `json:"mem_used_mib"`
+	Timestamp                int64   `json:"timestamp"`
+	CPUNrThrottled           *int64  `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64  `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64  `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64  `json:"workload_cpu_throttled_usec,omitempty"`
 }

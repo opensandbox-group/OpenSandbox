@@ -25,7 +25,7 @@ def test_diagnostics_logs_require_scope(client: TestClient, auth_headers: dict) 
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_diagnostics_events_require_scope(client: TestClient, auth_headers: dict) -> None:
@@ -34,7 +34,7 @@ def test_diagnostics_events_require_scope(client: TestClient, auth_headers: dict
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_diagnostics_logs_with_scope_returns_stable_inline_descriptor(

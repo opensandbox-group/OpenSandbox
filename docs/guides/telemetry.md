@@ -211,18 +211,20 @@ Disk I/O is reported as cumulative counters and aggregated over the sandbox (no 
 
 ### OOM kill observation
 
-Execd polls its own cgroup every 5 seconds and diffs the kernel OOM kill counter: `memory.events` (`oom_kill`) on cgroup v2, `memory.oom_control` on cgroup v1. Coverage spans the whole sandbox cgroup subtree — user and business processes and nested cgroups (e.g. isolated sessions), not only the sandbox main process. cgroup v2 hosts are covered fully; cgroup v1 reports a single increment without `level`. Kernel logs (dmesg) are intentionally not used: the sandbox container has no `CAP_SYSLOG`, and the kernel ring buffer is not sandbox-scoped.
+Execd polls the sandbox cgroup every 5 seconds. On cgroup v2, the sandbox base's `memory.events` reports `oom_kill` for the entire subtree, including nested cgroups such as isolated sessions. On cgroup v1, `memory.oom_control` supplies a per-cgroup increment without `level`. Kernel logs (dmesg) are intentionally not used because the kernel ring buffer is shared across sandboxes and sandbox containers lack `CAP_SYSLOG`.
+
+In a guest with cgroup QoS enabled, the sandbox base can be the cgroup v2 root, which has no `memory.events`. Execd then reads the hierarchical counters of the registered system, workload, and optional external cgroups that expose `memory.events` at startup. This includes nested workload cgroups through their parent counter and excludes unregistered root children. Kills in the registered subtrees are reported with `level=descendant` relative to the sandbox base. The `kill_cgroups` log field names the registered subtrees whose counters increased in the sampled interval.
 
 Every detection produces two signals:
 
 - Metric `execd.system.oom.kills` with a `level` attribute: `local` for kills of processes in the sandbox cgroup itself, `descendant` for kills in nested cgroups.
 - A structured warn log line on the container stdout (or the file configured with `EXECD_LOG_FILE`) with troubleshooting context:
-  - `memory=<used>/<limit> peak=<peak>` — where memory stood against the cgroup limit when the detection fired
+  - `memory=<used>/<limit> peak=<peak>` — memory usage at detection time, included when available. The `memory=` field is omitted when the sandbox base is a cgroup v2 root without `memory.current`. The `peak=` value is reported when available.
   - `events=[oom=N oom_kill=N oom_group_kill=N]` — deltas of the `memory.events` sub-counters (cgroup v2 only)
   - `kill_cgroups=a,b` — first-level child cgroups whose subtree received the kills
   - `exited=[pid=N comm=x ppid=N rss=N age=Ns, ...]` — processes that disappeared from `/proc` between the polls surrounding the event (candidates for victims; bounded by the kill count, capped at 5 entries)
 
-On warm sandboxes rebound by `POST /internal/init`, the counter interval that crosses a binding handoff is dropped rather than attributed to the new sandbox identity.
+On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter intervals that cross a binding handoff. The first complete sample taken under a stable new binding establishes the new baseline.
 
 ### Shared attributes
 
@@ -231,6 +233,23 @@ On warm sandboxes rebound by `POST /internal/init`, the counter interval that cr
 - When a runtime binding exists, its `sandbox_id`, `generation`, and telemetry attributes override matching environment attributes.
 
 Execd additionally serves local CPU/memory snapshots and live streams through its `/metrics` and `/metrics/watch` APIs, independent of OTLP export — see [execd architecture](/architecture/data-plane/execd#observability).
+
+### CPU throttling in local metrics
+
+Both endpoints report the same background snapshot. When a CPU throttling field increases between snapshots, the corresponding CPU quota has limited execution.
+
+| Field | Meaning |
+|---|---|
+| `cpu_nr_throttled` | Sandbox base throttled periods |
+| `cpu_throttled_usec` | Sandbox base throttled time in microseconds |
+| `workload_cpu_nr_throttled` | Workload throttled periods |
+| `workload_cpu_throttled_usec` | Workload throttled time in microseconds |
+
+Execd finds the base `cpu.stat` independently of the CPU and memory usage backend. On hybrid hosts it follows the hierarchy that owns the CPU controller. For a v1 CPU controller, it converts throttled time from nanoseconds to microseconds. If v2 QoS workload setup fails after execd moves into the system child, CPU throttling sampling still reads the base cgroup and the OOM watcher follows execd's current cgroup. Execd reports workload fields only when it can confirm a configured, active workload CPU quota.
+
+Each counter starts at zero on its first valid sample for the allocation. Renewing the binding for the same allocation preserves its baseline. An unavailable counter is omitted, while a valid zero is reported as `0`. If a counter goes backwards, execd omits that counter for one sample and uses the lower reading as its new baseline.
+
+For the CLI, use `osb sandbox metrics <sandbox-id> -o json` for a snapshot or add `--watch` for a stream. In Go, use `GetMetricsWithThrottling` to read the counters or decode `WatchMetrics` event data into `MetricsWithThrottling`.
 
 ### Endpoint configuration
 
@@ -254,6 +273,7 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 | `egress.mitm.tls.registry.configured_budget` | Histogram | `{slot}` | Configured TLS connection budget at the same observations, by `profile` and `scope`. Per-subject capacity is not reserved. |
 | `egress.credential_vault.transitions_total` | Counter | - | Experimental Fast Sandbox credential-bound worker IPC calls, by closed `transition` and `result` labels. Counts calls, including retries and reconciles; not user operations. |
 | `egress.credential_vault.transition.duration` | Histogram | `s` | Duration of each call counted by `egress.credential_vault.transitions_total`, with the same labels. |
+| `egress.credential_vault.install.queue.duration` | Histogram | `s` | Queue wait before a Fast Sandbox credential-bound snapshot first enters installation, by `transition` (`install` or `replay`). |
 | `egress.policy.denied_total` | Counter | - | Number of DNS queries denied by policy. |
 | `egress.nftables.rules.count` | Observable Gauge | `{element}` | Approximate policy size after last successful static apply (fast-sandbox profile: summed across every installed subject's policy, 0 while deny-first). |
 | `egress.nftables.updates.count` | Counter | - | Number of successful nftables updates (static apply + dynamic IP add). |
@@ -301,7 +321,11 @@ These metrics exist only for the experimental Fast Sandbox credential-bound mode
 
 `replay` marks the Register and snapshot install rebuilt when a new child is published, including their reconciles. `ok` is a confirmed success, including the existing no-op Suspend when the receiver has no matching subject generation. `rejected` is a structured rejection, including receiver rejection and locally detected decision-epoch exhaustion. `indeterminate` means the outcome is not yet confirmed and the worker keeps reconciling. `failed` covers local validation failures and confirmed non-installs, such as an acknowledged Abort. `unknown` is a fixed fallback for an unrecognized value; normal execution does not produce it. Results come from protocol state, never from error text. Intents dropped before sending, and results from a cancelled or replaced child, are not recorded.
 
-No subject, hostname, credential, socket path, revision, generation or error text becomes a label or a new log field. Collection is best effort and does not change worker behavior. The counter and histogram are updated separately, so collection can observe a temporary difference between their counts. These metrics are operational observations only: they are not evidence that requests drained, that isolation holds or that credential injection succeeded.
+`egress.credential_vault.install.queue.duration` records one sample when the worker dispatches a queued snapshot to an installer for the current credential-bound child. It measures from queue acceptance to the first dispatch, excluding snapshot construction, Apply, readback, and retries of that install. A coalesced snapshot keeps its queue position and starts timing at the newer snapshot's acceptance. A replay starts timing when the new child queues it. Its only metric-specific label is `transition`, with `install` for a normal snapshot and `replay` for a rebuilt one. It uses the IPC duration histogram's bucket boundaries, with waits longer than `10` seconds in the overflow bucket.
+
+The queue histogram covers dispatched installs, including rejected installs and installs whose HTTP caller timed out or cancelled. Superseded, removed, stale, or otherwise undispatched intents contribute no sample. Read the distribution alongside HTTP 503 and timeout rates to account for requests that never reach dispatch. Mode `all`, revision-only children, and legacy sidecars do not emit this histogram.
+
+No subject, hostname, credential, socket path, revision, generation or error text becomes a label or a new log field. Collection is best effort and does not change worker behavior. The transition counter and IPC duration histogram are updated separately, so collection can observe a temporary difference between their counts. These metrics are operational observations only: they are not evidence that requests drained, that isolation holds or that credential injection succeeded.
 
 ### `system` vs `process`
 
@@ -493,3 +517,7 @@ See [node agent configuration](/guides/node-agent) for the full agent setup.
 ## SDK metrics
 
 The SDKs report sandbox creation latency to the lifecycle server (`POST /v1/metrics/events`), which the server exports as `opensandbox.sandbox.create.duration` when `[otel]` is enabled, and can emit pool warmup traces through the application's own OpenTelemetry provider. Client-side enablement and disablement are covered in [SDK observability](/sdks/observability).
+
+### Scan containment
+
+Optional [scan detection and quarantine](/guides/scan-detection) emits `egress.quarantine.total{profile,trigger}` after positively confirmed containment, and `egress.quarantine.active` for current or restored isolation. Monitor `egress.drop_telemetry.sampler_up`: counter-only degradation does not provide scan detection. Audit evidence and the independent notification webhook are bounded; they do not change the DNS denied-hostname webhook.

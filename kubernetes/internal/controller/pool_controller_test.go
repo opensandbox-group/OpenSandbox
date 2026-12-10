@@ -874,16 +874,16 @@ var _ = Describe("Pool deletion and recreation", func() {
 					},
 				}
 				toRecycle := map[string][]string{oldSandbox.Name: {oldPod.Name}}
-				succeeded, deletePods, err := reconciler.doRecycle(ctx, newPool, nil, nil, toRecycle)
+				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle)
 				Expect(err).To(MatchError(unavailable))
-				Expect(succeeded).To(BeEmpty())
-				Expect(deletePods).To(BeEmpty())
+				Expect(outcome.succeeded).To(BeEmpty())
+				Expect(outcome.toDelete).To(BeEmpty())
 
 				reconciler.APIReader = reader
-				succeeded, deletePods, err = reconciler.doRecycle(ctx, newPool, nil, nil, toRecycle)
+				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle)
 				Expect(err).NotTo(HaveOccurred())
-				Expect(succeeded).To(Equal(toRecycle))
-				Expect(deletePods).To(BeEmpty())
+				Expect(outcome.succeeded).To(Equal(toRecycle))
+				Expect(outcome.toDelete).To(BeEmpty())
 			}
 			reconcileAllocations := func(a Allocator, sandboxes []*sandboxv1alpha1.BatchSandbox, pods []*v1.Pod) map[string]string {
 				GinkgoHelper()

@@ -166,8 +166,6 @@ private data class IsolatedCapabilitiesResponse(
     val message: String? = null,
     val setpriv_available: Boolean = false,
     val userns_available: Boolean = false,
-    val commit_supported: Boolean = false,
-    val diff_supported: Boolean = false,
     val hardening: HardeningStatusResponse? = null,
 )
 
@@ -600,8 +598,6 @@ internal class IsolatedSessionsAdapter(
                     message = resp.message,
                     setprivAvailable = resp.setpriv_available,
                     usernsAvailable = resp.userns_available,
-                    commitSupported = resp.commit_supported,
-                    diffSupported = resp.diff_supported,
                     hardening =
                         resp.hardening?.let {
                             HardeningStatus(

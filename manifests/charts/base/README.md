@@ -1,6 +1,6 @@
 # base
 
-![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-informational?style=flat-square)
+![Version: 1.3.1-rc.4](https://img.shields.io/badge/Version-1.3.1--rc.4-informational?style=flat-square)
 
 Helm chart for deploying OpenSandbox cluster resources and CRDs
 

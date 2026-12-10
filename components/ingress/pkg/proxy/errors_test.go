@@ -32,7 +32,7 @@ func TestWriteIngressError(t *testing.T) {
 	} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			writer := httptest.NewRecorder()
-			writeIngressError(writer, errors.New("route unavailable"), status)
+			writeIngressError(writer, httptest.NewRequest(http.MethodGet, "/", nil), errors.New("route unavailable"), status)
 			if writer.Code != status || writer.Body.String() != "OpenSandbox Ingress: route unavailable\n" {
 				t.Fatalf("response = %d %q", writer.Code, writer.Body.String())
 			}

@@ -58,11 +58,12 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		Environment: &report.EnvironmentFingerprint{
 			PoolMode: prof.Stack.FastSandbox.Pool.Mode,
 			OverlayBD: map[string]any{
-				"enabled":              prof.Stack.FastSandbox.Runtime.OCI.Enabled,
-				"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OCI.CacheSizeGB,
-				"pool_low":             prof.Stack.FastSandbox.Runtime.OCI.PoolLow,
-				"pool_high":            prof.Stack.FastSandbox.Runtime.OCI.PoolHigh,
-				"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OCI.PoolSizeGB,
+				"enabled":              prof.Stack.FastSandbox.Runtime.OverlayBD.Enabled,
+				"cache_size_gb":        prof.Stack.FastSandbox.Runtime.OverlayBD.CacheSizeGB,
+				"pool_low":             prof.Stack.FastSandbox.Runtime.OverlayBD.PoolLow,
+				"pool_high":            prof.Stack.FastSandbox.Runtime.OverlayBD.PoolHigh,
+				"pool_size_gb":         prof.Stack.FastSandbox.Runtime.OverlayBD.PoolSizeGB,
+				"template_disk_gib":    prof.Stack.Template.DiskGiB,
 				"spill_dir":            prof.Stack.FastSandbox.Pool.SpillDir,
 				"blob_cache_max_bytes": prof.Stack.FastSandbox.Pool.BlobCacheMaxBytes,
 			},

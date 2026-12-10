@@ -188,7 +188,7 @@ def test_list_sandboxes_validates_page_bounds(
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_list_sandboxes_validates_page_size_upper_bound(
@@ -201,7 +201,7 @@ def test_list_sandboxes_validates_page_size_upper_bound(
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_list_sandboxes_runs_in_threadpool_for_concurrency(

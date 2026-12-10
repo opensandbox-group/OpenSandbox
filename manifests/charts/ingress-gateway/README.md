@@ -1,6 +1,6 @@
 # ingress-gateway
 
-![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-informational?style=flat-square) ![AppVersion: 1.3.0](https://img.shields.io/badge/AppVersion-1.3.0-informational?style=flat-square)
+![Version: 1.3.1-rc.4](https://img.shields.io/badge/Version-1.3.1--rc.4-informational?style=flat-square) ![AppVersion: 1.3.1-rc.4](https://img.shields.io/badge/AppVersion-1.3.1--rc.4-informational?style=flat-square)
 
 Helm chart for deploying the OpenSandbox ingress gateway (components/ingress)
 
@@ -40,6 +40,7 @@ Kubernetes: `>=1.22.0-0`
 | gateway.fastpathAuth.serverName | string | `""` | Expected FastPath certificate DNS name. Empty uses the endpoint hostname. |
 | gateway.fastpathEndpoint | string | `""` | FastPath gRPC endpoint; required for fast-sandbox, enables mixed routing otherwise. |
 | gateway.gatewayRouteMode | string | `"header"` | Routing mode: header (including wildcard hosts) or uri. |
+| gateway.h2cEnabled | bool | `false` | Accept cleartext HTTP/2 (h2c) on the gateway port so native gRPC clients can reach sandboxes. Requires an ingress image that supports the h2c-enabled flag. |
 | gateway.httpConnectionPool.idleConnTimeout | string | `"90s"` | Maximum HTTP connection idle time (Go duration). Zero disables idle expiration; must be nonnegative. |
 | gateway.httpConnectionPool.maxIdleConns | int | `100` | Maximum idle HTTP connections across all upstream hosts. Zero means no total limit; must be nonnegative. |
 | gateway.httpConnectionPool.maxIdleConnsPerHost | int | `2` | Maximum idle HTTP connections per upstream host. Zero uses Go's default of 2; must be nonnegative. |
@@ -55,6 +56,11 @@ Kubernetes: `>=1.22.0-0`
 | gateway.port | int | `28888` | Gateway container port. |
 | gateway.priorityClassName | string | `""` | Priority class name for the gateway pod. |
 | gateway.providerType | string | `"batchsandbox"` | Gateway provider type (e.g. batchsandbox). |
+| gateway.renewIntent.enabled | bool | `false` | Enable renew-intent publishing. |
+| gateway.renewIntent.minIntervalSeconds | int | `60` | Min seconds between intents for the same sandbox (integer seconds, not a duration). |
+| gateway.renewIntent.queueKey | string | `"opensandbox:renew:intent"` | Redis list key; must match the server's [renew_intent] redis.queue_key. |
+| gateway.renewIntent.queueMaxLen | int | `0` | Max queue length (0 = no cap). |
+| gateway.renewIntent.redisDsn | string | `"redis://127.0.0.1:6379/0"` | Redis DSN; must match the server's [renew_intent] redis.dsn. |
 | gateway.replicaCount | int | `2` | Number of gateway replicas. |
 | gateway.resources | object | `{"limits":{"cpu":"2","memory":"8Gi"},"requests":{"cpu":"1","memory":"4Gi"}}` | Resource requests and limits for the gateway. |
 | gateway.secureAccess.existingSecret | string | `""` | Name of an existing Secret holding the signing key ring. Mutually exclusive with keys. The Secret must carry a `keys` entry containing the ring, "a=<base64-secret>[,b=<base64-secret>...]". The chart wires it into the `--secure-access-keys` arg via $(...) env expansion, so key material never appears in values or pod args. |

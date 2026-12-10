@@ -128,8 +128,8 @@ internal fun CredentialAuth.toJsonObject(): JsonObject =
     buildJsonObject {
         val authType = type
         if (authType == null) {
-            // Typeless exchange form: credential reference only, no `type` key.
             put("credential", JsonPrimitive(credential ?: throw IllegalStateException("Credential auth credential missing")))
+            bodyDigest?.let { put("bodyDigest", JsonPrimitive(it)) }
             return@buildJsonObject
         }
         put("type", JsonPrimitive(authType.wireName()))
@@ -249,15 +249,19 @@ internal fun JsonObject.toCredentialAuthMetadata(): CredentialAuthMetadata {
     if (authType != null) {
         return CredentialAuthMetadata(type = authType, name = optionalString("name"))
     }
-    // Typeless exchange form (also tolerates the legacy `"type": null` skew):
-    // a credential reference only, never a surfaced null type.
+    // The typeless exchange form also tolerates the legacy `"type": null` skew.
     val credential =
         optionalString("credential")
             ?: throw IllegalStateException("Credential Vault response auth metadata must carry either 'type' or 'credential'")
     if (optionalString("name") != null || optionalArray("headers") != null || optionalArray("substitutions") != null) {
         throw IllegalStateException("Credential Vault response typeless auth metadata must carry only 'credential'")
     }
-    return CredentialAuthMetadata(type = null, name = null, credential = credential)
+    return CredentialAuthMetadata(
+        type = null,
+        name = null,
+        credential = credential,
+        bodyDigest = optionalString("bodyDigest"),
+    )
 }
 
 internal fun String.toCredentialMatchScheme(): CredentialMatch.Scheme =

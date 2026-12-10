@@ -42,6 +42,8 @@ from pydantic import (
     model_validator,
 )
 
+from opensandbox_server.constants import DEFAULT_SWEEP_CONCURRENCY
+
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
 except ModuleNotFoundError:  # Python 3.10 fallback
@@ -306,6 +308,15 @@ class IdlePauseConfig(BaseModel):
         default=15,
         ge=1,
         description="Period between idle sweeps per server replica.",
+    )
+    sweep_concurrency: int = Field(
+        default=DEFAULT_SWEEP_CONCURRENCY,
+        ge=1,
+        strict=True,
+        description=(
+            "Maximum concurrent candidate evaluations across namespaces "
+            "within a sweep; also bounds the dedicated pause RPC thread pool."
+        ),
     )
     activity_ttl_seconds: int = Field(
         default=1800,
@@ -829,6 +840,14 @@ class KubernetesRuntimeConfig(BaseModel):
         ge=1.0,
         description="Bounded readiness wait for DataPlaneReady after Create.",
     )
+    fastpath_checkpoint_timeout_seconds: float = Field(
+        default=120.0,
+        ge=1.0,
+        description=(
+            "Per-RPC gRPC deadline for synchronous snapshot and pause operations "
+            "(local capture/pack, VM release, and remote upload fallback)."
+        ),
+    )
     fastpath_resource_pool: str = Field(
         default="default-pool",
         description="Default fast-sandbox SandboxPool when extensions.poolRef is unset.",
@@ -1159,7 +1178,61 @@ class EgressUpstreamProxyConfig(BaseModel):
         return name
 
 
+class EgressScanConfig(BaseModel):
+    """Administrator-owned scan detection and containment configuration."""
+
+    mode: Literal["off", "detect", "quarantine"] = "off"
+    sample_rate: int = Field(default=20, ge=1, le=1000)
+    canary_cidrs: list[str] = Field(default_factory=lambda: ["169.254.169.254/32", "fd00:ec2::254/128"], max_length=64)
+    canary_ports: list[int] = Field(default_factory=lambda: [22, 2375, 2376, 2379, 6443, 10250], max_length=256)
+    canary_cidr_hits: int = Field(default=5, ge=1, le=4096)
+    canary_port_hosts: int = Field(default=3, ge=1, le=4096)
+    port_fanout: int = Field(default=16, ge=1, le=4096)
+    ip_fanout: int = Field(default=32, ge=1, le=4096)
+    allow_ingress_ports: list[int] = Field(default_factory=list, max_length=63)
+    webhook: Optional[str] = None
+
+    @field_validator("canary_cidrs")
+    @classmethod
+    def validate_scan_cidrs(cls, values: list[str]) -> list[str]:
+        result = []
+        for value in values:
+            address = ipaddress.ip_interface(value).ip
+            network = ipaddress.ip_network(value, strict=False)
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+                if network.prefixlen < 96:
+                    raise ValueError("mapped canary CIDRs must stay within IPv4")
+                network = ipaddress.ip_network(f"{address.ipv4_mapped}/{network.prefixlen - 96}", strict=False)
+            result.append(str(network))
+        return result
+
+    @field_validator("canary_ports", "allow_ingress_ports")
+    @classmethod
+    def validate_scan_ports(cls, values: list[int]) -> list[int]:
+        if any(port < 1 or port > 65535 for port in values):
+            raise ValueError("scan ports must be in [1,65535]")
+        return values
+
+    @field_validator("webhook")
+    @classmethod
+    def validate_scan_webhook(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            parsed = urlparse(value)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment or "\r" in value or "\n" in value or value != value.strip():
+                raise ValueError("scan webhook requires an http(s) URL without credentials or fragment")
+            _ = parsed.port  # Reject malformed ports before creating workloads.
+        return value
+
+
 class EgressConfig(BaseModel):
+    scan_detection: EgressScanConfig = Field(default_factory=EgressScanConfig)
+
+    @model_validator(mode="after")
+    def validate_scan_mode(self) -> EgressConfig:
+        if self.scan_detection.mode != "off" and self.mode not in (EGRESS_MODE_DNS_NFT, EGRESS_MODE_FORWARD):
+            raise ValueError("scan detection requires egress.mode dns+nft or forward")
+        return self
+
     image: Optional[str] = Field(
         default=None,
         description="Container image for the egress sidecar (used when network policy is requested).",
@@ -1669,9 +1742,12 @@ class StoreConfig(BaseModel):
 
 
 class TenantsConfig(BaseModel):
-    provider: Literal["file", "http"] = Field(
+    provider: Literal["file", "http", "configmap"] = Field(
         default="file",
-        description="Tenant provider type: 'file' (tenants.toml) or 'http' (remote endpoint).",
+        description=(
+            "Tenant provider type: 'file' (tenants.toml), 'http' (remote endpoint), "
+            "or 'configmap' (labeled ConfigMaps holding key digests in tenant namespaces)."
+        ),
     )
     endpoint: Optional[str] = Field(
         default=None,
@@ -1680,7 +1756,10 @@ class TenantsConfig(BaseModel):
     max_stale_seconds: float = Field(
         default=300.0,
         ge=0,
-        description="Maximum seconds to serve stale cache when HTTP endpoint is unreachable.",
+        description=(
+            "Maximum seconds to serve stale tenant data when the HTTP endpoint or "
+            "the Kubernetes API (configmap provider) is unreachable."
+        ),
     )
     timeout_seconds: float = Field(
         default=5.0,
@@ -1700,6 +1779,18 @@ class TenantsConfig(BaseModel):
     def require_endpoint_for_http(self) -> "TenantsConfig":
         if self.provider == "http" and not self.endpoint:
             raise ValueError("[tenants] endpoint must be set when provider='http'.")
+        return self
+
+    @model_validator(mode="after")
+    def require_min_max_stale_for_configmap(self) -> "TenantsConfig":
+        # The configmap provider measures freshness from the last API server contact,
+        # and a quiet watch only confirms it every max_stale_seconds / 2 (at least 1s),
+        # so shorter windows would reject lookups on a healthy cluster.
+        # HTTP treats 0 as "never serve stale".
+        if self.provider == "configmap" and self.max_stale_seconds < 2:
+            raise ValueError(
+                "[tenants] max_stale_seconds must be at least 2 when provider='configmap'."
+            )
         return self
 
 

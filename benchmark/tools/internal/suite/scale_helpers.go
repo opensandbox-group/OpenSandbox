@@ -229,11 +229,27 @@ func (c *scaleClient) probeURL(ctx context.Context, targetURL string, headers ma
 	return resp.StatusCode, resp.Header.Clone(), elapsedMs, nil
 }
 
-// runCommand executes a shell command against execd and returns combined stdout.
-// Non-zero exit codes from execution_complete or error events always return an error.
+// runCommand executes a shell command against execd using the default bounded
+// HTTP client timeout (protecting short commands from hanging SSE streams).
 func (c *scaleClient) runCommand(ctx context.Context, endpointURL string, headers map[string]string, command string) (string, error) {
+	return c.runCommandWithClient(ctx, c.http, endpointURL, headers, command)
+}
+
+// runCommandWithTimeout executes a long-running streaming command (such as
+// multi-GiB dirty upper writes) bounded explicitly by timeout rather than the
+// short unary HTTP Client.Timeout.
+func (c *scaleClient) runCommandWithTimeout(ctx context.Context, endpointURL string, headers map[string]string, command string, timeout time.Duration) (string, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	streamHTTP := &http.Client{
+		Transport: c.http.Transport,
+	}
+	return c.runCommandWithClient(cmdCtx, streamHTTP, endpointURL, headers, command)
+}
+
+func (c *scaleClient) runCommandWithClient(ctx context.Context, httpClient *http.Client, endpointURL string, headers map[string]string, command string) (string, error) {
 	opts := []opensandbox.Option{
-		opensandbox.WithHTTPClient(c.http),
+		opensandbox.WithHTTPClient(httpClient),
 	}
 	if len(headers) > 0 {
 		opts = append(opts, opensandbox.WithHeaders(headers))
