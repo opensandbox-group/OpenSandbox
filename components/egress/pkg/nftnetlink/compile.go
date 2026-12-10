@@ -26,6 +26,14 @@ import (
 	"github.com/mdlayher/netlink"
 )
 
+const (
+	// Keep each NFTA_SET_ELEM_LIST_ELEMENTS payload well under the uint16
+	// netlink attribute length limit (65,535 bytes).
+	maxSetElemListBytes = 16 * 1024
+	// Fall back to nft CLI when a single sendmsg() batch would approach default SO_SNDBUF.
+	maxBatchWireBytes = 64 * 1024
+)
+
 type CompiledBatch struct {
 	Messages []netlink.Message
 	Tables   []string
@@ -77,10 +85,18 @@ func CompileScript(script string) (CompiledBatch, bool, error) {
 			return CompiledBatch{}, false, nil
 		}
 	}
-	if len(c.msgs) == 0 {
+	if len(c.msgs) == 0 || batchWireBytes(c.msgs) > maxBatchWireBytes {
 		return CompiledBatch{}, false, nil
 	}
 	return CompiledBatch{Messages: c.msgs, Tables: c.tables}, true, nil
+}
+
+func batchWireBytes(msgs []netlink.Message) int {
+	total := 2 * (16 + 4) // NFNL_MSG_BATCH_BEGIN + NFNL_MSG_BATCH_END
+	for _, m := range msgs {
+		total += 16 + ((len(m.Data) + 3) &^ 3)
+	}
+	return total
 }
 
 func (c *compiler) recordTable(table string) {
@@ -431,48 +447,67 @@ func (c *compiler) compileElementOp(isAdd bool, table, name, line string) (bool,
 		return false, nil
 	}
 
-	elemAttrs := make([]netlink.Attribute, 0, len(elems))
-	for i, el := range elems {
-		encoded, err := marshalSetElem(el)
-		if err != nil {
-			return false, err
-		}
-		elemAttrs = append(elemAttrs, netlink.Attribute{
-			Type: uint16(i+1) | nlaFNested,
-			Data: encoded,
-		})
-	}
-	encodedList, err := netlink.MarshalAttributes(elemAttrs)
-	if err != nil {
-		return false, err
-	}
-
-	attrs := []netlink.Attribute{
-		{Type: nftaSetElemListTable, Data: cstring(table)},
-		{Type: nftaSetElemListSet, Data: cstring(name)},
-		{Type: nftaSetElemListElements | nlaFNested, Data: encodedList},
-	}
-	if meta.id != 0 {
-		attrs = append(attrs, netlink.Attribute{Type: nftaSetElemListSetID, Data: putUint32BE(meta.id)})
-	}
-	payload, err := netlink.MarshalAttributes(attrs)
-	if err != nil {
-		return false, err
-	}
-
 	msgType := uint16(nftMsgDelSetElem)
 	flags := netlink.Request
 	if isAdd {
 		msgType = nftMsgNewSetElem
 		flags |= netlink.Create
 	}
-	c.msgs = append(c.msgs, netlink.Message{
-		Header: netlink.Header{
-			Type:  netlink.HeaderType((nfnlSubsysNftables << 8) | msgType),
-			Flags: flags,
-		},
-		Data: append(nfgenHeader(nfprotoInet, 0), payload...),
-	})
+
+	flushChunk := func(elemAttrs []netlink.Attribute) error {
+		encodedList, err := netlink.MarshalAttributes(elemAttrs)
+		if err != nil {
+			return err
+		}
+		attrs := []netlink.Attribute{
+			{Type: nftaSetElemListTable, Data: cstring(table)},
+			{Type: nftaSetElemListSet, Data: cstring(name)},
+			{Type: nftaSetElemListElements | nlaFNested, Data: encodedList},
+		}
+		if meta.id != 0 {
+			attrs = append(attrs, netlink.Attribute{Type: nftaSetElemListSetID, Data: putUint32BE(meta.id)})
+		}
+		payload, err := netlink.MarshalAttributes(attrs)
+		if err != nil {
+			return err
+		}
+		c.msgs = append(c.msgs, netlink.Message{
+			Header: netlink.Header{
+				Type:  netlink.HeaderType((nfnlSubsysNftables << 8) | msgType),
+				Flags: flags,
+			},
+			Data: append(nfgenHeader(nfprotoInet, 0), payload...),
+		})
+		return nil
+	}
+
+	var chunk []netlink.Attribute
+	chunkBytes := 0
+	for _, el := range elems {
+		encoded, err := marshalSetElem(el)
+		if err != nil {
+			return false, err
+		}
+		attrLen := 4 + ((len(encoded) + 3) &^ 3)
+		// Keep [start, intervalEnd] pairs together in the same message.
+		if len(chunk) > 0 && !el.intervalEnd && chunkBytes+attrLen > maxSetElemListBytes {
+			if err := flushChunk(chunk); err != nil {
+				return false, err
+			}
+			chunk = chunk[:0]
+			chunkBytes = 0
+		}
+		chunk = append(chunk, netlink.Attribute{
+			Type: nftaListElem | nlaFNested,
+			Data: encoded,
+		})
+		chunkBytes += attrLen
+	}
+	if len(chunk) > 0 {
+		if err := flushChunk(chunk); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
 }
 
@@ -626,7 +661,9 @@ func parseIPBytes(raw string, wantV6 bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return nil, fmt.Errorf("unexpected zone in address %q", raw)
+	}
 	if wantV6 {
 		if !addr.Is6() {
 			return nil, fmt.Errorf("expected IPv6 address, got %q", raw)
@@ -702,19 +739,16 @@ func prefixToRange(raw string, isV6 bool) (start, end u128, err error) {
 		if err != nil {
 			return u128{}, u128{}, err
 		}
-		p = p.Masked()
-		addr := p.Addr().Unmap()
-		if addr.Is6() != isV6 {
+		if !p.IsValid() || p.Addr().Is6() != isV6 {
 			return u128{}, u128{}, fmt.Errorf("prefix %q family mismatch", raw)
 		}
-		p = netip.PrefixFrom(addr, p.Bits()).Masked()
+		p = p.Masked()
 	} else {
 		addr, parseErr := netip.ParseAddr(raw)
 		if parseErr != nil {
 			return u128{}, u128{}, parseErr
 		}
-		addr = addr.Unmap()
-		if addr.Is6() != isV6 {
+		if addr.Zone() != "" || addr.Is6() != isV6 {
 			return u128{}, u128{}, fmt.Errorf("address %q family mismatch", raw)
 		}
 		bits := 32

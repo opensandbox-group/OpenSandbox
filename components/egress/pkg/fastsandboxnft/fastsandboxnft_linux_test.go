@@ -19,6 +19,7 @@ package fastsandboxnft
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -127,6 +128,41 @@ func TestNetlinkFastPathMitmKernelPrivateNS(t *testing.T) {
 	require.Contains(t, text, "10.99.0.0/24")
 	require.Contains(t, text, "2001:db8::/64")
 	require.Contains(t, text, "192.0.2.1")
+
+	// Verify both multi-chunk direct netlink (>16 KiB) and CLI fallback (>64 KiB)
+	// preserve every deny CIDR in the kernel set without silent truncation.
+	for _, count := range []int{350, 1050} {
+		rules := make([]policy.EgressRule, 0, count)
+		for i := 0; i < count; i++ {
+			rules = append(rules, policy.EgressRule{
+				Action: policy.ActionDeny,
+				Target: fmt.Sprintf("2001:db8:%x::/64", i*2),
+			})
+		}
+		largePol := &policy.NetworkPolicy{
+			DefaultAction: policy.ActionAllow,
+			Egress:        rules,
+		}
+		require.NoError(t, a.ApplyPolicy(ctx, s, largePol))
+
+		snapshot, err := exec.CommandContext(ctx, "nft", "-j", "list", "set", "inet", TableName, denySetName(s, "v6")).CombinedOutput()
+		require.NoError(t, err, "%s", snapshot)
+		var parsed struct {
+			Nftables []struct {
+				Set *struct {
+					Elem []json.RawMessage `json:"elem"`
+				} `json:"set"`
+			} `json:"nftables"`
+		}
+		require.NoError(t, json.Unmarshal(snapshot, &parsed))
+		gotCount := 0
+		for _, entry := range parsed.Nftables {
+			if entry.Set != nil {
+				gotCount += len(entry.Set.Elem)
+			}
+		}
+		require.Equal(t, count, gotCount, "all %d IPv6 deny CIDRs must be present in kernel set", count)
+	}
 
 	require.NoError(t, a.Remove(ctx, s))
 }

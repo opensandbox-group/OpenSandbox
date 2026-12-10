@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"syscall"
 	"time"
 
@@ -95,7 +96,7 @@ func formatNetlinkErr(op string, err error, tables []string) error {
 	if errors.Is(err, syscall.ENOENT) {
 		// Match CLI missing-table wording for callers' self-heal checks.
 		if len(tables) > 0 {
-			return fmt.Errorf("nft netlink %s (table %s): No such file or directory: %w", op, tables[0], err)
+			return fmt.Errorf("nft netlink %s (tables %s): No such file or directory: %w", op, strings.Join(tables, ", "), err)
 		}
 		return fmt.Errorf("nft netlink %s: No such file or directory: %w", op, err)
 	}

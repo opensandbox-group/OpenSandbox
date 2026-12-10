@@ -155,7 +155,7 @@ func (c *gatewayDNSController) ensure(ctx context.Context, r redirectRunner, por
 		return fmt.Errorf("gateway DNS redirect init: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 	c.readyPort = port
-	log.Infof("gateway DNS redirect table initialized (0 unique gateway(s) -> :%d)", port)
+	log.Infof("gateway DNS redirect table ensured (-> :%d)", port)
 	return nil
 }
 

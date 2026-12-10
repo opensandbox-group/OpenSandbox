@@ -17,7 +17,10 @@ package nftnetlink
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"net/netip"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -34,6 +37,19 @@ func decodeAttrs(t *testing.T, data []byte) map[uint16][]byte {
 	out := make(map[uint16][]byte)
 	for ad.Next() {
 		out[ad.Type()] = append([]byte(nil), ad.Bytes()...)
+	}
+	require.NoError(t, ad.Err())
+	return out
+}
+
+func decodeListElems(t *testing.T, data []byte) [][]byte {
+	t.Helper()
+	ad, err := netlink.NewAttributeDecoder(data)
+	require.NoError(t, err)
+	var out [][]byte
+	for ad.Next() {
+		assert.Equal(t, uint16(nftaListElem), ad.Type(), "list element must use NFTA_LIST_ELEM")
+		out = append(out, append([]byte(nil), ad.Bytes()...))
 	}
 	require.NoError(t, ad.Err())
 	return out
@@ -88,8 +104,9 @@ add element inet opensandbox_gateway_mitm dnat_v4 { 172.30.0.5 : 172.30.0.1 . 18
 	assert.Equal(t, "dispatch_v4\x00", string(dispAttrs[nftaSetElemListSet]))
 	_, hasSetID := dispAttrs[nftaSetElemListSetID]
 	assert.False(t, hasSetID, "pre-existing kernel map must be looked up by name without SET_ID")
-	elem1 := decodeAttrs(t, dispAttrs[nftaSetElemListElements])[1]
-	elem1Attrs := decodeAttrs(t, elem1)
+	elemList := decodeListElems(t, dispAttrs[nftaSetElemListElements])
+	require.Len(t, elemList, 1)
+	elem1Attrs := decodeAttrs(t, elemList[0])
 	assert.Equal(t, []byte{172, 30, 0, 5}, decodeAttrs(t, elem1Attrs[nftaSetElemKey])[nftaDataValue])
 	verdictWrap := decodeAttrs(t, elem1Attrs[nftaSetElemData])[nftaDataVerdict]
 	verdictAttrs := decodeAttrs(t, verdictWrap)
@@ -140,7 +157,9 @@ add element inet opensandbox_gateway_mitm dnat_v4 { 172.30.0.5 : 172.30.0.1 . 18
 	dnatMsg := batch.Messages[24]
 	dnatAttrs := decodeAttrs(t, dnatMsg.Data[4:])
 	assert.Equal(t, "opensandbox_gateway_mitm\x00", string(dnatAttrs[nftaSetElemListTable]))
-	dnatElem := decodeAttrs(t, decodeAttrs(t, dnatAttrs[nftaSetElemListElements])[1])
+	dnatList := decodeListElems(t, dnatAttrs[nftaSetElemListElements])
+	require.Len(t, dnatList, 1)
+	dnatElem := decodeAttrs(t, dnatList[0])
 	assert.Equal(t, []byte{172, 30, 0, 5}, decodeAttrs(t, dnatElem[nftaSetElemKey])[nftaDataValue])
 	assert.Equal(t, []byte{172, 30, 0, 1, 0x46, 0xa1, 0x00, 0x00}, decodeAttrs(t, dnatElem[nftaSetElemData])[nftaDataValue])
 }
@@ -217,8 +236,9 @@ add rule inet opensandbox-fast-sandbox subj_u1_in drop
 		require.True(t, ok)
 		require.Len(t, batch.Messages, 15)
 
-		elemList := decodeAttrs(t, batch.Messages[7].Data[4:])[nftaSetElemListElements]
-		endElem := decodeAttrs(t, decodeAttrs(t, elemList)[2])
+		elemList := decodeListElems(t, decodeAttrs(t, batch.Messages[7].Data[4:])[nftaSetElemListElements])
+		require.Len(t, elemList, 4)
+		endElem := decodeAttrs(t, elemList[1])
 		assert.Equal(t, uint32(nftSetElemIntervalEnd), binary.BigEndian.Uint32(endElem[nftaSetElemFlags]))
 	})
 
@@ -232,7 +252,9 @@ add element inet opensandbox-fast-sandbox subj_u1_dyn_v4 { 192.0.2.1 timeout 300
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Len(t, batch.Messages, 3)
-		elem := decodeAttrs(t, decodeAttrs(t, decodeAttrs(t, batch.Messages[2].Data[4:])[nftaSetElemListElements])[1])
+		elems := decodeListElems(t, decodeAttrs(t, batch.Messages[2].Data[4:])[nftaSetElemListElements])
+		require.Len(t, elems, 1)
+		elem := decodeAttrs(t, elems[0])
 		assert.Equal(t, uint64(300_000), binary.BigEndian.Uint64(elem[nftaSetElemTimeout]))
 	})
 
@@ -319,17 +341,18 @@ add element inet opensandbox_gateway_dns gateways_v4 { 172.30.0.1 }
 		assert.Equal(t, netlink.HeaderType(nfnlMsgBatchEnd), gotReq[3].Header.Type)
 	})
 
-	t.Run("ENOENT preserves table name and missing-table wording", func(t *testing.T) {
+	t.Run("ENOENT preserves all table names and missing-table wording", func(t *testing.T) {
 		conn := nltest.Dial(func(_ []netlink.Message) ([]netlink.Message, error) {
 			return nil, syscall.ENOENT
 		})
 		defer func() { _ = conn.Close() }()
 
-		err := executeBatchOnConn(context.Background(), conn, batch.Messages, batch.Tables)
+		err := executeBatchOnConn(context.Background(), conn, batch.Messages, []string{"opensandbox-fast-sandbox", "opensandbox_gateway_mitm"})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, syscall.ENOENT)
 		assert.Contains(t, err.Error(), "No such file or directory")
-		assert.Contains(t, err.Error(), "opensandbox_gateway_dns")
+		assert.Contains(t, err.Error(), "opensandbox-fast-sandbox")
+		assert.Contains(t, err.Error(), "opensandbox_gateway_mitm")
 	})
 
 	t.Run("canceled context short-circuits before send", func(t *testing.T) {
@@ -345,5 +368,194 @@ add element inet opensandbox_gateway_dns gateways_v4 { 172.30.0.1 }
 		err := executeBatchOnConn(ctx, conn, batch.Messages, batch.Tables)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.False(t, called)
+	})
+}
+
+func TestCompileSetElemChunkingAndBatchSizeCap(t *testing.T) {
+	t.Run("medium large IPv6 interval set chunks cleanly under 16 KiB per message", func(t *testing.T) {
+		const count = 450
+		cidrs := make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			// Non-adjacent /64s so each produces a [start, intervalEnd] pair.
+			cidrs = append(cidrs, fmt.Sprintf("2001:db8:%x::/64", i*2))
+		}
+		script := fmt.Sprintf("add element inet opensandbox-fast-sandbox subj_u1_deny_v6 { %s }\n", strings.Join(cidrs, ", "))
+
+		batch, ok, err := CompileScript(script)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Greater(t, len(batch.Messages), 1, "payload >16 KiB must split into multiple NFT_MSG_NEWSETELEM messages")
+		assert.LessOrEqual(t, batchWireBytes(batch.Messages), maxBatchWireBytes)
+
+		totalElems := 0
+		for _, msg := range batch.Messages {
+			assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgNewSetElem), msg.Header.Type)
+			attrs := decodeAttrs(t, msg.Data[4:])
+			rawList := attrs[nftaSetElemListElements]
+			assert.Less(t, len(rawList), 65535, "NFTA_SET_ELEM_LIST_ELEMENTS must never overflow uint16 nla_len")
+			elems := decodeListElems(t, rawList)
+			require.NotEmpty(t, elems)
+			firstElem := decodeAttrs(t, elems[0])
+			_, startsWithEnd := firstElem[nftaSetElemFlags]
+			assert.False(t, startsWithEnd, "chunk boundary must not split an interval [start, end] pair")
+			totalElems += len(elems)
+		}
+		assert.Equal(t, count*2, totalElems)
+	})
+
+	t.Run("huge IPv6 deny set >64 KiB falls back to CLI instead of overflowing uint16 or SO_SNDBUF", func(t *testing.T) {
+		const count = 1026
+		cidrs := make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			cidrs = append(cidrs, fmt.Sprintf("2001:db8:%x::/64", i*2))
+		}
+		script := fmt.Sprintf("add element inet opensandbox-fast-sandbox subj_u1_deny_v6 { %s }\n", strings.Join(cidrs, ", "))
+
+		_, ok, err := CompileScript(script)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+
+	t.Run("huge IPv4 gateway set >64 KiB falls back to CLI", func(t *testing.T) {
+		const count = 4100
+		ips := make([]string, 0, count)
+		for i := 0; i < count; i++ {
+			ips = append(ips, fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff))
+		}
+		script := fmt.Sprintf("add element inet opensandbox_gateway_dns gateways_v4 { %s }\n", strings.Join(ips, ", "))
+
+		_, ok, err := CompileScript(script)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+}
+
+func TestPrefixToRangeIPv4MappedAndFamilyValidation(t *testing.T) {
+	t.Run("ipv4-mapped ipv6 prefix rejected for ipv4 set without panic", func(t *testing.T) {
+		_, _, err := prefixToRange("::ffff:10.0.0.0/104", false)
+		require.Error(t, err)
+	})
+
+	t.Run("ipv4-mapped ipv6 prefix accepted for ipv6 set", func(t *testing.T) {
+		start, end, err := prefixToRange("::ffff:10.0.0.0/104", true)
+		require.NoError(t, err)
+		assert.Equal(t, netip.MustParseAddr("::ffff:10.0.0.0").As16(), [16]byte(u128ToBytes(start, true)))
+		assert.Equal(t, netip.MustParseAddr("::ffff:10.255.255.255").As16(), [16]byte(u128ToBytes(end, true)))
+	})
+
+	t.Run("zoned ipv6 address rejected", func(t *testing.T) {
+		_, _, err := prefixToRange("fe80::1%eth0", true)
+		require.Error(t, err)
+		_, err = parseIPBytes("fe80::1%eth0", true)
+		require.Error(t, err)
+	})
+}
+
+func TestNewRunnerFallbackAndErrorPropagation(t *testing.T) {
+	validScript := "flush set inet opensandbox_gateway_dns gateways_v4\n"
+
+	t.Run("unsupported script falls back to CLI", func(t *testing.T) {
+		cliCalls := 0
+		execCalls := 0
+		r := newRunnerWithExec(
+			func(_ context.Context, _ string) ([]byte, error) {
+				cliCalls++
+				return []byte("cli-ok"), nil
+			},
+			func(_ context.Context, _ []netlink.Message, _ []string) error {
+				execCalls++
+				return nil
+			},
+		)
+		out, err := r(context.Background(), "add table inet opensandbox_gateway_dns\n")
+		require.NoError(t, err)
+		assert.Equal(t, "cli-ok", string(out))
+		assert.Equal(t, 1, cliCalls)
+		assert.Zero(t, execCalls)
+	})
+
+	t.Run("compile error falls back to CLI", func(t *testing.T) {
+		cliCalls := 0
+		execCalls := 0
+		r := newRunnerWithExec(
+			func(_ context.Context, _ string) ([]byte, error) {
+				cliCalls++
+				return nil, nil
+			},
+			func(_ context.Context, _ []netlink.Message, _ []string) error {
+				execCalls++
+				return nil
+			},
+		)
+		_, err := r(context.Background(), "add element inet opensandbox-fast-sandbox subj_u1_deny_v4 { ::ffff:10.0.0.0/104 }\n")
+		require.NoError(t, err)
+		assert.Equal(t, 1, cliCalls)
+		assert.Zero(t, execCalls)
+	})
+
+	t.Run("unsupported platform falls back to CLI", func(t *testing.T) {
+		cliCalls := 0
+		r := newRunnerWithExec(
+			func(_ context.Context, _ string) ([]byte, error) {
+				cliCalls++
+				return nil, nil
+			},
+			func(_ context.Context, _ []netlink.Message, _ []string) error {
+				return errUnsupportedPlatform
+			},
+		)
+		_, err := r(context.Background(), validScript)
+		require.NoError(t, err)
+		assert.Equal(t, 1, cliCalls)
+	})
+
+	t.Run("kernel error propagates without CLI fallback", func(t *testing.T) {
+		cliCalls := 0
+		kernelErr := errors.Join(syscall.ENOENT, errors.New("missing table"))
+		r := newRunnerWithExec(
+			func(_ context.Context, _ string) ([]byte, error) {
+				cliCalls++
+				return nil, nil
+			},
+			func(_ context.Context, _ []netlink.Message, _ []string) error {
+				return kernelErr
+			},
+		)
+		_, err := r(context.Background(), validScript)
+		require.ErrorIs(t, err, syscall.ENOENT)
+		assert.Zero(t, cliCalls)
+	})
+
+	t.Run("NewRunner delegates unsupported script to CLI", func(t *testing.T) {
+		cliCalls := 0
+		r := NewRunner(func(_ context.Context, _ string) ([]byte, error) {
+			cliCalls++
+			return []byte("cli-ok"), nil
+		})
+		out, err := r(context.Background(), "add table inet opensandbox_gateway_dns\n")
+		require.NoError(t, err)
+		assert.Equal(t, "cli-ok", string(out))
+		assert.Equal(t, 1, cliCalls)
+	})
+
+	t.Run("direct netlink success skips CLI fallback", func(t *testing.T) {
+		cliCalls := 0
+		execCalls := 0
+		r := newRunnerWithExec(
+			func(_ context.Context, _ string) ([]byte, error) {
+				cliCalls++
+				return nil, nil
+			},
+			func(_ context.Context, msgs []netlink.Message, tables []string) error {
+				execCalls++
+				assert.Len(t, msgs, 1)
+				assert.Equal(t, []string{"opensandbox_gateway_dns"}, tables)
+				return nil
+			},
+		)
+		_, err := r(context.Background(), validScript)
+		require.NoError(t, err)
+		assert.Zero(t, cliCalls)
+		assert.Equal(t, 1, execCalls)
 	})
 }

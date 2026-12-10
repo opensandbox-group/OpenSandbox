@@ -17,19 +17,27 @@ package nftnetlink
 import (
 	"context"
 	"errors"
+
+	"github.com/mdlayher/netlink"
 )
 
 type Runner func(ctx context.Context, script string) ([]byte, error)
 
+type batchExecFn func(ctx context.Context, inner []netlink.Message, tables []string) error
+
 // NewRunner runs hot-path scripts over NETLINK_NETFILTER and falls back to
 // cliFallback for unsupported statements or non-Linux hosts.
 func NewRunner(cliFallback Runner) Runner {
+	return newRunnerWithExec(cliFallback, execBatch)
+}
+
+func newRunnerWithExec(cliFallback Runner, execFn batchExecFn) Runner {
 	return func(ctx context.Context, script string) ([]byte, error) {
 		batch, ok, err := CompileScript(script)
 		if err != nil || !ok {
 			return cliFallback(ctx, script)
 		}
-		if err := execBatch(ctx, batch.Messages, batch.Tables); err != nil {
+		if err := execFn(ctx, batch.Messages, batch.Tables); err != nil {
 			if errors.Is(err, errUnsupportedPlatform) {
 				return cliFallback(ctx, script)
 			}
