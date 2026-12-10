@@ -68,6 +68,25 @@ func formatAddrList(addrs []netip.Addr) string {
 	return strings.Join(parts, ", ")
 }
 
+func gatewayDNSEnsureScript(port int) (string, error) {
+	if port <= 0 {
+		return "", fmt.Errorf("gateway DNS redirect: invalid port %d", port)
+	}
+	var b strings.Builder
+	// Omit flush set so surviving gateway redirects stay active across egress restarts
+	// until Fastlet replays SET_BINDING.
+	fmt.Fprintf(&b, "add table inet %s\n", gatewayDNSNftTable)
+	fmt.Fprintf(&b, "add set inet %s %s { type ipv4_addr; }\n", gatewayDNSNftTable, gatewayDNSV4Set)
+	fmt.Fprintf(&b, "add set inet %s %s { type ipv6_addr; }\n", gatewayDNSNftTable, gatewayDNSV6Set)
+	fmt.Fprintf(&b, "add chain inet %s gw { type nat hook prerouting priority dstnat; }\n", gatewayDNSNftTable)
+	fmt.Fprintf(&b, "flush chain inet %s gw\n", gatewayDNSNftTable)
+	fmt.Fprintf(&b, "add rule inet %s gw ip daddr @%s udp dport 53 redirect to :%d\n", gatewayDNSNftTable, gatewayDNSV4Set, port)
+	fmt.Fprintf(&b, "add rule inet %s gw ip daddr @%s tcp dport 53 redirect to :%d\n", gatewayDNSNftTable, gatewayDNSV4Set, port)
+	fmt.Fprintf(&b, "add rule inet %s gw ip6 daddr @%s udp dport 53 redirect to :%d\n", gatewayDNSNftTable, gatewayDNSV6Set, port)
+	fmt.Fprintf(&b, "add rule inet %s gw ip6 daddr @%s tcp dport 53 redirect to :%d\n", gatewayDNSNftTable, gatewayDNSV6Set, port)
+	return b.String(), nil
+}
+
 func gatewayDNSInitScript(v4, v6 []netip.Addr, port int) (string, error) {
 	if port <= 0 {
 		return "", fmt.Errorf("gateway DNS redirect: invalid port %d", port)
@@ -121,7 +140,7 @@ func RemoveGatewayDNSRedirects(ctx context.Context) error {
 }
 
 func (c *gatewayDNSController) ensure(ctx context.Context, r redirectRunner, port int) error {
-	script, err := gatewayDNSInitScript(nil, nil, port)
+	script, err := gatewayDNSEnsureScript(port)
 	if err != nil {
 		return err
 	}

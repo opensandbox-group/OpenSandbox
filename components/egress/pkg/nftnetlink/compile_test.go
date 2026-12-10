@@ -117,10 +117,25 @@ add element inet opensandbox_gateway_mitm dnat_v4 { 172.30.0.5 : 172.30.0.1 . 18
 	}
 	require.NoError(t, ad.Err())
 	assert.Equal(t, []string{"ct\x00", "lookup\x00", "immediate\x00"}, exprNames)
-	assert.Equal(t, uint32(nftCtDstIP), binary.BigEndian.Uint32(ctData[nftaCtKey]))
+	assert.Equal(t, uint32(20), binary.BigEndian.Uint32(ctData[nftaCtKey]), "NFT_CT_DST_IP must equal kernel enum value 20")
 	assert.Equal(t, []byte{ipCtDirOriginal}, ctData[nftaCtDirection], "NFTA_CT_DIRECTION must be NLA_U8")
 	assert.Equal(t, denyV4ID, binary.BigEndian.Uint32(lookupData[nftaLookupSetID]),
 		"lookup against a set created in the same batch must carry its batch SET_ID")
+
+	ctV6Rule := batch.Messages[17]
+	ruleV6Attrs := decodeAttrs(t, ctV6Rule.Data[4:])
+	adV6, err := netlink.NewAttributeDecoder(ruleV6Attrs[nftaRuleExpressions])
+	require.NoError(t, err)
+	var ctV6Data map[uint16][]byte
+	for adV6.Next() {
+		ea := decodeAttrs(t, adV6.Bytes())
+		if string(ea[nftaExprName]) == "ct\x00" {
+			ctV6Data = decodeAttrs(t, ea[nftaExprData])
+		}
+	}
+	require.NoError(t, adV6.Err())
+	assert.Equal(t, uint32(22), binary.BigEndian.Uint32(ctV6Data[nftaCtKey]), "NFT_CT_DST_IP6 must equal kernel enum value 22")
+	assert.Equal(t, []byte{ipCtDirOriginal}, ctV6Data[nftaCtDirection])
 
 	dnatMsg := batch.Messages[24]
 	dnatAttrs := decodeAttrs(t, dnatMsg.Data[4:])

@@ -79,6 +79,7 @@ func TestGatewayDNSControllerUsesSetOnlyFastPathAfterEnsure(t *testing.T) {
 	require.NoError(t, ctrl.ensure(context.Background(), r, 15353))
 	require.Len(t, scripts, 1)
 	assert.Contains(t, scripts[0], "add chain inet "+gatewayDNSNftTable+" gw")
+	assert.NotContains(t, scripts[0], "flush set", "startup ensure must preserve surviving gateway sets across restarts")
 	assert.NotContains(t, scripts[0], "add element")
 
 	require.NoError(t, ctrl.replace(context.Background(), r, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, 15353))

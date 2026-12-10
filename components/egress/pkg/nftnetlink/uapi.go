@@ -118,8 +118,8 @@ const (
 	nftaCtKey       = 2
 	nftaCtDirection = 3
 
-	nftCtDstIP  = 17
-	nftCtDstIP6 = 19
+	nftCtDstIP  = 20
+	nftCtDstIP6 = 22
 
 	ipCtDirOriginal = 0
 

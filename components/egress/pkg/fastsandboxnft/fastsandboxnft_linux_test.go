@@ -93,3 +93,40 @@ func TestResolvedIPRenewalExtendsKernelExpiry(t *testing.T) {
 		require.Greater(t, expires[address.String()], 120, "renewal must extend kernel expiry for %s", address)
 	}
 }
+
+func TestNetlinkFastPathMitmKernelPrivateNS(t *testing.T) {
+	switch os.Getenv("OPENSANDBOX_NFT_TEST") {
+	case "1":
+		command := exec.Command("unshare", "--net", os.Args[0], "-test.run=^TestNetlinkFastPathMitmKernelPrivateNS$", "-test.v")
+		command.Env = append(os.Environ(), "OPENSANDBOX_NFT_TEST=netns")
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Logf("%s", output)
+		return
+	case "netns":
+	default:
+		t.Skip("set OPENSANDBOX_NFT_TEST=1 to run with nft and permission to create a network namespace")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	a := NewApplier(nil, Options{MitmRedirectPort: 18081})
+	require.NoError(t, a.ApplyReset(ctx))
+
+	s := subject.FromSandboxUID("nl-mitm")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("nl-mitm", "10.0.0.5")))
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"10.99.0.0/24"},{"action":"allow","target":"2001:db8::/64"},{"action":"deny","target":"192.0.2.1"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+
+	out, err := exec.CommandContext(ctx, "nft", "-n", "list", "table", "inet", TableName).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	text := string(out)
+	require.Contains(t, text, "ct original ip daddr @"+denySetName(s, "v4")+" drop")
+	require.Contains(t, text, "ct original ip6 daddr @"+denySetName(s, "v6")+" drop")
+	require.Contains(t, text, "10.99.0.0/24")
+	require.Contains(t, text, "2001:db8::/64")
+	require.Contains(t, text, "192.0.2.1")
+
+	require.NoError(t, a.Remove(ctx, s))
+}
