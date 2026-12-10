@@ -194,6 +194,33 @@ func TestLifecycleClientNetworkPolicyReplaceAndOptions(t *testing.T) {
 }
 
 func TestSandboxEgressReplaceAndDropEstablishedRouting(t *testing.T) {
+	t.Run("replace forwards secure access token from resolved endpoint", func(t *testing.T) {
+		var gotToken string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				require.Equal(t, "/sandboxes/sb-secure/endpoints/18080", r.URL.Path)
+				jsonResponse(w, http.StatusOK, Endpoint{Endpoint: "http://gateway.test", Headers: map[string]string{
+					"OpenSandbox-Secure-Access": "sandbox-token",
+				}})
+				return
+			}
+			require.Equal(t, http.MethodPut, r.Method)
+			gotToken = r.Header.Get("OpenSandbox-Secure-Access")
+			jsonResponse(w, http.StatusOK, PolicyStatusResponse{Status: "ok"})
+		}))
+		defer srv.Close()
+
+		config := ConnectionConfig{}
+		sb := &Sandbox{
+			id:        "sb-secure",
+			config:    &config,
+			lifecycle: NewLifecycleClient(srv.URL, "k"),
+		}
+		_, err := sb.ReplaceEgressPolicy(context.Background(), NetworkPolicy{DefaultAction: "deny"})
+		require.NoError(t, err)
+		require.Equal(t, "sandbox-token", gotToken)
+	})
+
 	t.Run("standard sandbox routes patch/delete options to sidecar and replace to lifecycle", func(t *testing.T) {
 		dropped := 4
 		var sidecarCalls []string

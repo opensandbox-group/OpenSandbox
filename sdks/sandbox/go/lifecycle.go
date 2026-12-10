@@ -202,6 +202,19 @@ func (c *LifecycleClient) ReplaceNetworkPolicy(ctx context.Context, sandboxID st
 	return &resp, nil
 }
 
+func (c *LifecycleClient) replaceNetworkPolicyWithSecureAccess(ctx context.Context, sandboxID string, policy NetworkPolicy, token string) (*PolicyStatusResponse, error) {
+	client := c.Client.cloneWithBaseURL(c.baseURL)
+	deleteHeaderFold(client.headers, secureAccessHeader)
+	if token != "" {
+		if client.headers == nil {
+			client.headers = make(map[string]string, 1)
+		}
+		client.headers[secureAccessHeader] = token
+	}
+	lifecycle := &LifecycleClient{Client: client, cache: c.cache}
+	return lifecycle.ReplaceNetworkPolicy(ctx, sandboxID, policy)
+}
+
 // PatchNetworkPolicy replaces matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays.
 func (c *LifecycleClient) PatchNetworkPolicy(ctx context.Context, sandboxID string, rules []NetworkRule) (*PolicyStatusResponse, error) {
 	return c.PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, PolicyMutationOptions{})

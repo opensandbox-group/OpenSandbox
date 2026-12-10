@@ -17,6 +17,7 @@ package opensandbox
 import (
 	"context"
 	"fmt"
+	"strings"
 )
 
 // GetEgressPolicy retrieves the current egress network policy.
@@ -36,6 +37,18 @@ func (s *Sandbox) GetEgressPolicy(ctx context.Context) (*PolicyStatusResponse, e
 // ReplaceEgressPolicy replaces the sandbox's complete egress network policy
 // (defaultAction and all rules) through the lifecycle control plane.
 func (s *Sandbox) ReplaceEgressPolicy(ctx context.Context, policy NetworkPolicy) (*PolicyStatusResponse, error) {
+	if !s.templateBacked() && s.config != nil {
+		useProxy := s.config.UseServerProxy
+		endpoint, err := s.lifecycle.GetEndpoint(ctx, s.id, DefaultEgressPort, &useProxy)
+		if err != nil {
+			return nil, err
+		}
+		for name, token := range endpoint.Headers {
+			if strings.EqualFold(name, secureAccessHeader) {
+				return s.lifecycle.replaceNetworkPolicyWithSecureAccess(ctx, s.id, policy, token)
+			}
+		}
+	}
 	return s.lifecycle.ReplaceNetworkPolicy(ctx, s.id, policy)
 }
 
