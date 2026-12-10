@@ -139,10 +139,13 @@ func TestNetlinkFastPathMitmKernelPrivateNS(t *testing.T) {
 				Target: fmt.Sprintf("2001:db8:%x::/64", i*2),
 			})
 		}
-		largePol := &policy.NetworkPolicy{
+		rawPol, err := json.Marshal(&policy.NetworkPolicy{
 			DefaultAction: policy.ActionAllow,
 			Egress:        rules,
-		}
+		})
+		require.NoError(t, err)
+		largePol, err := policy.ParsePolicy(string(rawPol))
+		require.NoError(t, err)
 		require.NoError(t, a.ApplyPolicy(ctx, s, largePol))
 
 		snapshot, err := exec.CommandContext(ctx, "nft", "-j", "list", "set", "inet", TableName, denySetName(s, "v6")).CombinedOutput()
