@@ -75,13 +75,23 @@ func newFakeGatewayDNSRedirectApplier() *fakeGatewayDNSRedirectApplier {
 	return &fakeGatewayDNSRedirectApplier{gateways: make(map[netip.Addr]struct{})}
 }
 
-func (f *fakeGatewayDNSRedirectApplier) apply(_ context.Context, gateways []netip.Addr, _ int) error {
+func (f *fakeGatewayDNSRedirectApplier) add(_ context.Context, gateways []netip.Addr, _ int) error {
+	return f.record(gateways, true)
+}
+
+func (f *fakeGatewayDNSRedirectApplier) replace(_ context.Context, gateways []netip.Addr, _ int) error {
+	return f.record(gateways, false)
+}
+
+func (f *fakeGatewayDNSRedirectApplier) record(gateways []netip.Addr, appendOnly bool) error {
 	f.calls++
 	fail := f.calls == f.failAt
 	if fail && !f.applyThenFail {
 		return f.failErr
 	}
-	f.gateways = make(map[netip.Addr]struct{}, len(gateways))
+	if !appendOnly {
+		f.gateways = make(map[netip.Addr]struct{}, len(gateways))
+	}
 	for _, gateway := range gateways {
 		f.gateways[gateway.Unmap()] = struct{}{}
 	}
@@ -89,6 +99,11 @@ func (f *fakeGatewayDNSRedirectApplier) apply(_ context.Context, gateways []neti
 		return f.failErr
 	}
 	return nil
+}
+
+func (f *fakeGatewayDNSRedirectApplier) wire(srv *fastSandboxPolicyServer) {
+	srv.dnsRedirectApply = f.add
+	srv.dnsRedirectReplace = f.replace
 }
 
 func (f *fakeGatewayDNSRedirectApplier) failOnCall(call int, err error, afterApply bool) {
@@ -162,7 +177,9 @@ func fastSandboxTestServer(t *testing.T) (*fastSandboxPolicyServer, *subject.Mem
 	nft := &fakeNft{}
 	srv := newFastSandboxPolicyServer(context.Background(), reg, nft)
 	// no-op the gateway DNS redirect (no iptables/nft in unit tests)
-	srv.dnsRedirectApply = func(context.Context, []netip.Addr, int) error { return nil }
+	noopGatewayDNS := func(context.Context, []netip.Addr, int) error { return nil }
+	srv.dnsRedirectApply = noopGatewayDNS
+	srv.dnsRedirectReplace = noopGatewayDNS
 	// Policy persistence is REQUIRED in the fast-sandbox profile — every
 	// test server carries a store, mirroring the production posture (no
 	// memory-only mode). The file seam defaults to a cross-platform fake
@@ -750,7 +767,7 @@ func TestActionsSetBindingTakeoverGatewayRefcountConsistent(t *testing.T) {
 	srv := newFastSandboxPolicyServer(context.Background(), reg, nft)
 	wireTestPolicyPersistence(t, srv)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	inst := &fakeMitmInstaller{}
 	srv.mitmInstall = inst.install
 	srv.mitmRemove = inst.remove
@@ -1342,7 +1359,7 @@ func TestFastSandboxServerGatewayRedirectRefcounted(t *testing.T) {
 	srv := newFastSandboxPolicyServer(context.Background(), reg, nft)
 	wireTestPolicyPersistence(t, srv)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 
 	attA := mitmAtt(t, "10.0.0.5", "10.10.0.1")
 	attB := mitmAtt(t, "10.0.0.6", "10.10.0.1")
@@ -1364,6 +1381,31 @@ func TestFastSandboxServerGatewayRedirectRefcounted(t *testing.T) {
 
 	require.NoError(t, srv.OnUnloaded(subject.FromSandboxUID("c"), attC))
 	assert.Empty(t, dns.snapshot(), "the final release removes the DNS table contents")
+}
+
+func TestFastSandboxServerGatewayDNSRedirectAppendFailureFallsBackToReplace(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	var replaced []netip.Addr
+	srv.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
+		return errors.New("committed table disappeared")
+	}
+	srv.dnsRedirectReplace = func(_ context.Context, gateways []netip.Addr, _ int) error {
+		replaced = append([]netip.Addr(nil), gateways...)
+		return nil
+	}
+
+	base := netip.MustParseAddr("10.255.0.1")
+	srv.gwMu.Lock()
+	srv.gatewayDNSRefs[subject.FromSandboxUID("baseline")] = base
+	srv.appliedGateways = map[netip.Addr]struct{}{base: {}}
+	srv.gwMu.Unlock()
+
+	gw := netip.MustParseAddr("10.1.0.1")
+	require.NoError(t, srv.installGatewayDNSRedirect(context.Background(), subject.FromSandboxUID("new"), gw))
+	require.ElementsMatch(t, []netip.Addr{base, gw}, replaced)
+	srv.gwMu.Lock()
+	assert.Equal(t, map[netip.Addr]struct{}{base: {}, gw: {}}, srv.appliedGateways)
+	srv.gwMu.Unlock()
 }
 
 func TestFastSandboxServerGatewayDNSDedupSkipsRedundantApplies(t *testing.T) {
@@ -1451,7 +1493,7 @@ func TestFastSandboxServerMitmBatchedRollbackOnDNSFailureAndRetry(t *testing.T) 
 	srv := newFastSandboxPolicyServer(context.Background(), reg, applier)
 	wireTestPolicyPersistence(t, srv)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	gate := mitmproxy.NewHealthGate()
 	srv.SetMitm(gate, 18081, []int{80, 443})
 	var deleted []iptables.MitmRedirectEntry
@@ -1661,10 +1703,11 @@ func TestFastSandboxServerMitmHeaderReinstallKeepsLiveEntries(t *testing.T) {
 func TestFastSandboxServerGatewayRedirectUsesLifecycleDeadline(t *testing.T) {
 	srv, _, _ := fastSandboxTestServer(t)
 	var contexts []context.Context
-	srv.dnsRedirectApply = func(ctx context.Context, _ []netip.Addr, _ int) error {
+	recordContext := func(ctx context.Context, _ []netip.Addr, _ int) error {
 		contexts = append(contexts, ctx)
 		return nil
 	}
+	srv.SetGatewayDNSRedirects(recordContext, recordContext)
 	subj := subject.FromSandboxUID("dns-context")
 	att := mitmAtt(t, "10.0.0.5", "10.10.0.1")
 
@@ -1683,7 +1726,7 @@ func TestFastSandboxServerGatewayRedirectUsesLifecycleDeadline(t *testing.T) {
 func TestFastSandboxServerReleaseCleansUncommittedInstallAfterLostResult(t *testing.T) {
 	srv, _, _ := fastSandboxTestServer(t)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	subj, gw := subject.FromSandboxUID("uncommitted"), netip.MustParseAddr("10.10.0.1")
 	dns.failOnCall(1, errors.New("result lost"), true)
 	require.Error(t, srv.installGatewayDNSRedirect(context.Background(), subj, gw))
@@ -1699,7 +1742,7 @@ func TestFastSandboxServerReleaseCleansUncommittedInstallAfterLostResult(t *test
 func TestActionsSetAndRemoveRetryAfterGatewayDNSFailures(t *testing.T) {
 	srv, reg, _ := fastSandboxTestServer(t)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	input := `{"defaultAction":"deny"}`
 	subj := subject.FromSandboxUID("dns-remove")
 	dns.failOnCall(1, errors.New("nft busy"), false)
@@ -1741,7 +1784,7 @@ func TestActionsSetAndRemoveRetryAfterGatewayDNSFailures(t *testing.T) {
 func TestActionsSetBindingTakeoverRetriesAfterGatewayDNSFailure(t *testing.T) {
 	srv, reg, _ := fastSandboxTestServer(t)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	staleUID, successorUID := "dns-stale", "dns-successor"
 	stale, successor := subject.FromSandboxUID(staleUID), subject.FromSandboxUID(successorUID)
 	input := `{"defaultAction":"deny"}`
@@ -1769,7 +1812,7 @@ func TestActionsSetBindingTakeoverRetriesAfterGatewayDNSFailure(t *testing.T) {
 func TestActionsMITMFailureRollbackAndTerminalCleanup(t *testing.T) {
 	srv, reg, _ := fastSandboxTestServer(t)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 	srv.mitmInstall = func([]iptables.MitmRedirectEntry) error { return errors.New("mitm failed") }
 	input := `{"defaultAction":"deny"}`
 
@@ -1902,7 +1945,7 @@ func TestFastSandboxServerGatewayRedirectDuplicateSetBindingIdempotent(t *testin
 	srv := newFastSandboxPolicyServer(context.Background(), reg, nft)
 	wireTestPolicyPersistence(t, srv)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 
 	att := mitmAtt(t, "10.0.0.5", "10.10.0.1")
 	s := subject.FromSandboxUID("a")
@@ -1928,7 +1971,7 @@ func TestFastSandboxServerGatewayRedirectRebindMovesGateway(t *testing.T) {
 	srv := newFastSandboxPolicyServer(context.Background(), reg, nft)
 	wireTestPolicyPersistence(t, srv)
 	dns := newFakeGatewayDNSRedirectApplier()
-	srv.dnsRedirectApply = dns.apply
+	dns.wire(srv)
 
 	s := subject.FromSandboxUID("a")
 	att1 := mitmAtt(t, "10.0.0.5", "10.10.0.1")

@@ -112,6 +112,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	fastSandboxSrv.SetGatewayDNSRedirects(iptables.AppendGatewayDNSRedirects, iptables.ReplaceGatewayDNSRedirects)
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	// The startup snapshot above is re-staged by the reload job every minute,
 	// so configmap-mounted rule changes need no restart.

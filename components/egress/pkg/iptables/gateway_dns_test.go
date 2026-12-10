@@ -188,3 +188,50 @@ func TestReplaceGatewayDNSRedirectsPropagatesFailures(t *testing.T) {
 		assert.Equal(t, 2, calls)
 	})
 }
+
+func TestGatewayDNSAppendScriptOnlyRendersNewGateways(t *testing.T) {
+	script, gatewayCount, err := gatewayDNSAppendScript([]netip.Addr{
+		netip.MustParseAddr("10.0.0.10"),
+		netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("::ffff:10.0.0.1"),
+		netip.MustParseAddr("fd00::1"),
+		netip.MustParseAddr("10.0.0.10"),
+	}, 15353)
+	require.NoError(t, err)
+	assert.Equal(t, 3, gatewayCount)
+	assert.NotContains(t, script, "delete table", "append must never replace the live table")
+	assert.NotContains(t, script, "add table", "append assumes the committed table exists")
+	assert.NotContains(t, script, "add chain", "append assumes the committed chain exists")
+	assert.Equal(t, 6, strings.Count(script, "add rule "), "three unique gateways each need UDP and TCP rules")
+	assert.Contains(t, script, "ip daddr 10.0.0.1 udp dport 53 redirect to :15353")
+	assert.Contains(t, script, "ip daddr 10.0.0.10 tcp dport 53 redirect to :15353")
+	assert.Contains(t, script, "ip6 daddr fd00::1 udp dport 53 redirect to :15353")
+	assert.NotContains(t, script, "::ffff:10.0.0.1", "mapped IPv4 must normalize to one IPv4 gateway")
+}
+
+func TestGatewayDNSAppendScriptEmptyAndValidation(t *testing.T) {
+	script, gatewayCount, err := gatewayDNSAppendScript(nil, 15353)
+	require.NoError(t, err)
+	assert.Equal(t, 0, gatewayCount)
+	assert.Empty(t, script)
+	_, _, err = gatewayDNSAppendScript([]netip.Addr{netip.Addr{}}, 15353)
+	assert.Error(t, err)
+	_, _, err = gatewayDNSAppendScript(nil, 0)
+	assert.Error(t, err)
+}
+
+func TestAppendGatewayDNSRedirectsSkipsEmptyAndPropagatesFailures(t *testing.T) {
+	calls := 0
+	r := redirectRunner{runNft: func(_ context.Context, script string) ([]byte, error) {
+		calls++
+		assert.NotContains(t, script, "delete table")
+		return []byte("no such table"), errors.New("exit status 1")
+	}}
+	require.NoError(t, appendGatewayDNSRedirects(context.Background(), r, nil, 15353))
+	assert.Equal(t, 0, calls, "an empty append is a no-op")
+
+	err := appendGatewayDNSRedirects(context.Background(), r, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, 15353)
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Contains(t, err.Error(), "gateway DNS redirect append")
+}

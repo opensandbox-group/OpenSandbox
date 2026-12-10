@@ -27,18 +27,14 @@ import (
 
 const gatewayDNSNftTable = "opensandbox_gateway_dns"
 
-// gatewayDNSRedirectScript builds one transactional replacement of the
-// shared table. Empty gateways means remove the table; addresses are
-// normalized and deduplicated before rendering so mapped IPv4 values cannot
-// create a second spelling of the same gateway.
-func gatewayDNSRedirectScript(gateways []netip.Addr, port int) (string, int, error) {
-	if port <= 0 {
-		return "", 0, fmt.Errorf("gateway DNS redirect: invalid port %d", port)
-	}
+// normalizeGatewayDNSAddrs deduplicates, normalizes and sorts gateways so
+// mapped IPv4 values cannot create a second spelling of the same address and
+// generated scripts stay deterministic.
+func normalizeGatewayDNSAddrs(gateways []netip.Addr) ([]netip.Addr, error) {
 	unique := make(map[netip.Addr]struct{}, len(gateways))
 	for _, gateway := range gateways {
 		if !gateway.IsValid() {
-			return "", 0, fmt.Errorf("gateway DNS redirect: invalid gateway %s", gateway)
+			return nil, fmt.Errorf("gateway DNS redirect: invalid gateway %s", gateway)
 		}
 		unique[gateway.Unmap()] = struct{}{}
 	}
@@ -47,6 +43,30 @@ func gatewayDNSRedirectScript(gateways []netip.Addr, port int) (string, int, err
 		normalized = append(normalized, gateway)
 	}
 	sort.Slice(normalized, func(i, j int) bool { return normalized[i].Compare(normalized[j]) < 0 })
+	return normalized, nil
+}
+
+func writeGatewayDNSRedirectRules(b *strings.Builder, normalized []netip.Addr, port int) {
+	for _, gateway := range normalized {
+		family, addr := "ip6", gateway.String()
+		if gateway.Is4() {
+			family = "ip"
+		}
+		fmt.Fprintf(b, "add rule inet %s gw %s daddr %s udp dport 53 redirect to :%d\n", gatewayDNSNftTable, family, addr, port)
+		fmt.Fprintf(b, "add rule inet %s gw %s daddr %s tcp dport 53 redirect to :%d\n", gatewayDNSNftTable, family, addr, port)
+	}
+}
+
+// gatewayDNSRedirectScript builds one transactional replacement of the
+// shared table. Empty gateways means remove the table.
+func gatewayDNSRedirectScript(gateways []netip.Addr, port int) (string, int, error) {
+	if port <= 0 {
+		return "", 0, fmt.Errorf("gateway DNS redirect: invalid port %d", port)
+	}
+	normalized, err := normalizeGatewayDNSAddrs(gateways)
+	if err != nil {
+		return "", 0, err
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "delete table inet %s\n", gatewayDNSNftTable)
@@ -55,14 +75,26 @@ func gatewayDNSRedirectScript(gateways []netip.Addr, port int) (string, int, err
 	}
 	fmt.Fprintf(&b, "add table inet %s\n", gatewayDNSNftTable)
 	fmt.Fprintf(&b, "add chain inet %s gw { type nat hook prerouting priority dstnat; }\n", gatewayDNSNftTable)
-	for _, gateway := range normalized {
-		family, addr := "ip6", gateway.String()
-		if gateway.Is4() {
-			family = "ip"
-		}
-		fmt.Fprintf(&b, "add rule inet %s gw %s daddr %s udp dport 53 redirect to :%d\n", gatewayDNSNftTable, family, addr, port)
-		fmt.Fprintf(&b, "add rule inet %s gw %s daddr %s tcp dport 53 redirect to :%d\n", gatewayDNSNftTable, family, addr, port)
+	writeGatewayDNSRedirectRules(&b, normalized, port)
+	return b.String(), len(normalized), nil
+}
+
+// gatewayDNSAppendScript builds an O(1) update that adds new gateways to an
+// already-installed table without deleting or replaying the existing rules.
+// The caller only passes gateways that are not yet in the kernel set.
+func gatewayDNSAppendScript(gateways []netip.Addr, port int) (string, int, error) {
+	if port <= 0 {
+		return "", 0, fmt.Errorf("gateway DNS redirect: invalid port %d", port)
 	}
+	normalized, err := normalizeGatewayDNSAddrs(gateways)
+	if err != nil {
+		return "", 0, err
+	}
+	if len(normalized) == 0 {
+		return "", 0, nil
+	}
+	var b strings.Builder
+	writeGatewayDNSRedirectRules(&b, normalized, port)
 	return b.String(), len(normalized), nil
 }
 
@@ -100,5 +132,34 @@ func replaceGatewayDNSRedirects(ctx context.Context, r redirectRunner, gateways 
 		}
 	}
 	log.Infof("gateway DNS redirects replaced (%d unique gateway(s) -> :%d)", uniqueGatewayCount, port)
+	return nil
+}
+
+// AppendGatewayDNSRedirects adds gateways to an already-installed shared
+// prerouting table in one atomic transaction. It never deletes the table or
+// replays existing rules, so adding one gateway stays independent of the
+// number already installed. The table/chain must already exist; callers fall
+// back to ReplaceGatewayDNSRedirects when this fails so an externally removed
+// table self-heals.
+func AppendGatewayDNSRedirects(ctx context.Context, gateways []netip.Addr, port int) error {
+	return appendGatewayDNSRedirects(ctx, defaultRedirectRunner(), gateways, port)
+}
+
+func appendGatewayDNSRedirects(ctx context.Context, r redirectRunner, gateways []netip.Addr, port int) error {
+	script, gatewayCount, err := gatewayDNSAppendScript(gateways, port)
+	if err != nil {
+		return err
+	}
+	if gatewayCount == 0 {
+		return nil
+	}
+	out, err := r.runNft(ctx, script)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("gateway DNS redirect append: %w (output: %s)", ctxErr, strings.TrimSpace(string(out)))
+		}
+		return fmt.Errorf("gateway DNS redirect append: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Infof("gateway DNS redirects appended (%d gateway(s) -> :%d)", gatewayCount, port)
 	return nil
 }

@@ -99,9 +99,10 @@ func TestTransitionChangedIPRebuildRemovesCumulativeOldDispatch(t *testing.T) {
 			srv.nft = fastsandboxnft.NewApplier(model.run, fastsandboxnft.Options{MitmRedirectPort: 18080})
 			subj := subject.FromSandboxUID(testUID)
 			if unknownAfterPartialInstall {
-				srv.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
+				failing := func(context.Context, []netip.Addr, int) error {
 					return errors.New("gateway redirect failure after nft install")
 				}
+				srv.SetGatewayDNSRedirects(failing, failing)
 			}
 			initial := doAction(t, srv, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy()))
 			if unknownAfterPartialInstall {
@@ -111,7 +112,8 @@ func TestTransitionChangedIPRebuildRemovesCumulativeOldDispatch(t *testing.T) {
 				srv.mu.Lock()
 				delete(srv.subjAtt, subj)
 				srv.mu.Unlock()
-				srv.dnsRedirectApply = func(context.Context, []netip.Addr, int) error { return nil }
+				noop := func(context.Context, []netip.Addr, int) error { return nil }
+				srv.SetGatewayDNSRedirects(noop, noop)
 			} else {
 				require.Equal(t, http.StatusOK, initial.Code)
 				require.Equal(t, http.StatusOK, doAction(t, srv, hookBody(t, testUID, testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)

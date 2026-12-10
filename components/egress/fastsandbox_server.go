@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,10 +122,15 @@ type fastSandboxPolicyServer struct {
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
 	// (startup or after a failed apply) and forces a full reconcile.
-	gwMu             sync.Mutex
-	gatewayDNSRefs   map[subject.Subject]netip.Addr
-	appliedGateways  map[netip.Addr]struct{}
+	gwMu            sync.Mutex
+	gatewayDNSRefs  map[subject.Subject]netip.Addr
+	appliedGateways map[netip.Addr]struct{}
+	// dnsRedirectApply adds newly observed gateways to the committed table
+	// without replaying the existing set (the create hot path).
 	dnsRedirectApply func(ctx context.Context, gateways []netip.Addr, port int) error
+	// dnsRedirectReplace installs exactly the supplied gateway set; used for
+	// removals/rebinds and as the append fallback when kernel state is unknown.
+	dnsRedirectReplace func(ctx context.Context, gateways []netip.Addr, port int) error
 
 	// Under mitmMu, track per-subject MITM entries; nil mitmInstall disables interception.
 	// When mitmIncremental is true (wired via SetMitm), OnRegistered folds O(1) set/map
@@ -186,6 +192,14 @@ func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry
 
 func (s *fastSandboxPolicyServer) SetActionsAPIVersion(version string) {
 	s.actionsAPIVersion = version
+}
+
+// SetGatewayDNSRedirects wires the shared gateway DNS applier: apply adds new
+// gateways incrementally, replace installs an exact set (removals/rebinds and
+// append fallback). The fast-sandbox profile calls this once at assembly.
+func (s *fastSandboxPolicyServer) SetGatewayDNSRedirects(apply, replace func(ctx context.Context, gateways []netip.Addr, port int) error) {
+	s.dnsRedirectApply = apply
+	s.dnsRedirectReplace = replace
 }
 
 func (s *fastSandboxPolicyServer) ownerLock(subj subject.Subject) *sync.RWMutex {
@@ -272,10 +286,16 @@ func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(ctx context.Context,
 // reconcileGatewayDNSRedirectsLocked derives a normalized gateway set from
 // the staged subject map. Callers hold gwMu; when the desired unique set
 // matches the last committed kernel set, the redundant nft rebuild is skipped.
-// Any apply failure clears appliedGateways so the next install/release always
-// reconciles ambiguous kernel state.
+// Adding gateways to a known committed set is incremental (only the new
+// gateways are appended), so SET_BINDING cost does not grow with the number of
+// subjects already installed. Any apply failure clears appliedGateways so the
+// next install/release always reconciles ambiguous kernel state.
 func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, refs map[subject.Subject]netip.Addr) error {
-	if s.dnsRedirectApply == nil {
+	replace := s.dnsRedirectReplace
+	if replace == nil {
+		replace = s.dnsRedirectApply
+	}
+	if replace == nil {
 		return nil
 	}
 	set := make(map[netip.Addr]struct{}, len(refs))
@@ -285,16 +305,54 @@ func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context
 	if s.appliedGateways != nil && sameAddrSet(s.appliedGateways, set) {
 		return nil
 	}
-	gateways := make([]netip.Addr, 0, len(set))
-	for gateway := range set {
-		gateways = append(gateways, gateway)
+	gateways := sortedAddrSet(set)
+	if s.dnsRedirectApply != nil && s.appliedGateways != nil && strictAddrSuperset(set, s.appliedGateways) {
+		added := sortedAddrSet(differenceAddrSet(set, s.appliedGateways))
+		if err := s.dnsRedirectApply(ctx, added, fastSandboxDNSProxyPort); err == nil {
+			s.appliedGateways = set
+			return nil
+		}
+		// A missing externally-deleted table (or any append failure) is
+		// recovered by the transactional full replacement below.
 	}
-	if err := s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort); err != nil {
+	if err := replace(ctx, gateways, fastSandboxDNSProxyPort); err != nil {
 		s.appliedGateways = nil
 		return err
 	}
 	s.appliedGateways = set
 	return nil
+}
+
+func sortedAddrSet(set map[netip.Addr]struct{}) []netip.Addr {
+	addrs := make([]netip.Addr, 0, len(set))
+	for addr := range set {
+		addrs = append(addrs, addr)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return addrs[i].Compare(addrs[j]) < 0 })
+	return addrs
+}
+
+func strictAddrSuperset(a, b map[netip.Addr]struct{}) bool {
+	return len(a) > len(b) && addrSetContains(a, b)
+}
+
+func addrSetContains(a, b map[netip.Addr]struct{}) bool {
+	for addr := range b {
+		if _, ok := a[addr]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func differenceAddrSet(a, b map[netip.Addr]struct{}) map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(a))
+	for addr := range a {
+		if _, ok := b[addr]; !ok {
+			out[addr] = struct{}{}
+		}
+	}
+	return out
 }
 
 func sameAddrSet(a, b map[netip.Addr]struct{}) bool {
