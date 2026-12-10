@@ -40,7 +40,7 @@ level = "INFO"
 
 [runtime]
 type = "docker"
-execd_image = "opensandbox/execd:v1.1.0"
+execd_image = "opensandbox/execd:release-1.3.0"
 # Set to the mounted TOML path inside sandboxes to reserve EXECD_ISOLATION_CONFIG.
 # execd_isolation_config = "/etc/opensandbox/isolation.toml"
 
@@ -101,7 +101,7 @@ seccomp_profile = ""
 mode = "direct"
 
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 mode = "dns"
 readiness_timeout_seconds = 30.0
 # Optional: export the egress sidecar's OpenTelemetry metrics (OTLP/HTTP only).

@@ -856,35 +856,50 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
                 egress_token = generate_egress_token()
                 labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_token
-                sidecar_port_bindings = allocate_port_bindings(
-                    [*exposed_ports, "18080"],
-                    min_port=self.app_config.docker.port_range_min,
-                    max_port=self.app_config.docker.port_range_max,
-                    publish_host=self.app_config.docker.publish_host,
-                )
-                reserved_port_bindings = sidecar_port_bindings
-                host_execd_port = sidecar_port_bindings["44772"][1]
-                host_http_port = sidecar_port_bindings["8080"][1]
-                egress_api_binding = sidecar_port_bindings.get("18080")
-                extra_sidecar_port_bindings = {
-                    port: binding
-                    for port, binding in sidecar_port_bindings.items()
-                    if port not in {"44772", "8080"}
-                }
-                sidecar_container = self._start_egress_sidecar(
-                    sandbox_id=sandbox_id,
-                    network_policy=request.network_policy,
-                    egress_token=egress_token,
-                    host_execd_port=host_execd_port,
-                    host_http_port=host_http_port,
-                    extra_port_bindings=extra_sidecar_port_bindings,
-                    egress_api_host_port=(
-                        egress_api_binding[1] if egress_api_binding is not None else None
-                    ),
-                    runtime_volume_name=runtime_volume_name,
-                    credential_proxy_enabled=credential_proxy_enabled,
-                    extra_env=egress_env or None,
-                )
+                attempt = 1
+                while True:
+                    sidecar_port_bindings = allocate_port_bindings(
+                        [*exposed_ports, "18080"],
+                        min_port=self.app_config.docker.port_range_min,
+                        max_port=self.app_config.docker.port_range_max,
+                        publish_host=self.app_config.docker.publish_host,
+                    )
+                    reserved_port_bindings = sidecar_port_bindings
+                    host_execd_port = sidecar_port_bindings["44772"][1]
+                    host_http_port = sidecar_port_bindings["8080"][1]
+                    egress_api_binding = sidecar_port_bindings.get("18080")
+                    extra_sidecar_port_bindings = {
+                        port: binding
+                        for port, binding in sidecar_port_bindings.items()
+                        if port not in {"44772", "8080"}
+                    }
+                    try:
+                        sidecar_container = self._start_egress_sidecar(
+                            sandbox_id=sandbox_id,
+                            network_policy=request.network_policy,
+                            egress_token=egress_token,
+                            host_execd_port=host_execd_port,
+                            host_http_port=host_http_port,
+                            extra_port_bindings=extra_sidecar_port_bindings,
+                            egress_api_host_port=(
+                                egress_api_binding[1] if egress_api_binding is not None else None
+                            ),
+                            runtime_volume_name=runtime_volume_name,
+                            credential_proxy_enabled=credential_proxy_enabled,
+                            extra_env=egress_env or None,
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt >= MAX_PORT_PUBLISH_ATTEMPTS or not is_port_publish_error(exc):
+                            raise
+                        logger.warning(
+                            f"sandbox {sandbox_id}: egress sidecar start failed on attempt "
+                            f"{attempt}/{MAX_PORT_PUBLISH_ATTEMPTS} due to host port conflict: "
+                            f"{exc.__cause__ or exc}. Retrying with fresh ports."
+                        )
+                        release_port_bindings(reserved_port_bindings)
+                        reserved_port_bindings = {}
+                        attempt += 1
                 labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] = str(host_execd_port)
                 labels[SANDBOX_HTTP_PORT_LABEL] = str(host_http_port)
                 host_config_kwargs = self._base_host_config_kwargs(

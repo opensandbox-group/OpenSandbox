@@ -84,3 +84,15 @@ func RecordCredentialVaultTransition(transition, result string, elapsed time.Dur
 	credentialVaultTransitions.Add(context.Background(), 1, opt)
 	credentialVaultTransitionDur.Record(context.Background(), elapsed.Seconds(), opt)
 }
+
+// RecordCredentialVaultInstallQueueDuration records one wait for a dispatched snapshot.
+func RecordCredentialVaultInstallQueueDuration(transition string, elapsed time.Duration) {
+	if credentialVaultInstallQueueDur == nil || elapsed < 0 {
+		return
+	}
+	switch transition {
+	case CredentialTransitionInstall, CredentialTransitionReplay:
+		credentialVaultInstallQueueDur.Record(context.Background(), elapsed.Seconds(),
+			egressMetricOptWith(attribute.String("transition", transition)))
+	}
+}
