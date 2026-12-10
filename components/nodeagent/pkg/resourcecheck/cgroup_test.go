@@ -17,12 +17,14 @@ package resourcecheck
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
 )
@@ -46,7 +48,12 @@ func TestCgroupAncestorFiles(t *testing.T) {
 	}
 }
 
-func TestCgroupMemoryLimitWithReadFile(t *testing.T) {
+func TestCgroupMemoryLimit(t *testing.T) {
+	hostOnlyLeaf := hostNamespaceV2CgroupFiles()
+	delete(hostOnlyLeaf, "/sys/fs/cgroup/docker-123.scope/memory.max")
+	missingHostLeaf := hostNamespaceV2CgroupFiles()
+	delete(missingHostLeaf, "/host/sys/fs/cgroup/parent.slice/docker-123.scope/memory.max")
+	missingHostLeaf["/host/sys/fs/cgroup/parent.slice/memory.max"] = "67108864\n"
 	tests := []struct {
 		name        string
 		files       map[string]string
@@ -107,6 +114,24 @@ func TestCgroupMemoryLimitWithReadFile(t *testing.T) {
 			wantLimited: true,
 		},
 		{
+			name:        "v2 Docker host cgroup namespace with namespace mount rooted at the parent slice",
+			files:       hostNamespaceV2CgroupFiles(),
+			wantLimit:   128 << 20,
+			wantLimited: true,
+		},
+		{
+			name:        "v2 Docker host cgroup namespace leaf available only through the host mount",
+			files:       hostOnlyLeaf,
+			wantLimit:   128 << 20,
+			wantLimited: true,
+		},
+		{
+			name:        "v2 host parent limit ignored when the host mount has no matching descendant",
+			files:       missingHostLeaf,
+			wantLimit:   128 << 20,
+			wantLimited: true,
+		},
+		{
 			name: "v2 private cgroupns 0::/ resolves ancestor pod limit via mountinfo and host cgroup mount",
 			files: map[string]string{
 				procCgroupPath:              "0::/\n",
@@ -126,15 +151,31 @@ func TestCgroupMemoryLimitWithReadFile(t *testing.T) {
 			files: map[string]string{
 				procCgroupPath:    "5:memory:/\n",
 				procMountInfoPath: "40 25 0:34 /kubepods/burstable/pod-123/container-abc /sys/fs/cgroup/memory ro,nosuid,nodev,noexec - cgroup cgroup rw,memory\n",
-				"/sys/fs/cgroup/memory/memory.limit_in_bytes":                                 "1152921504606846976\n",
-				"/host/sys/fs/cgroup/memory/kubepods/burstable/pod-123/memory.use_hierarchy":  "1\n",
-				"/host/sys/fs/cgroup/memory/kubepods/burstable/pod-123/memory.limit_in_bytes": "134217728\n",
-				"/host/sys/fs/cgroup/memory/kubepods/burstable/memory.use_hierarchy":          "1\n",
-				"/host/sys/fs/cgroup/memory/kubepods/burstable/memory.limit_in_bytes":         "1152921504606846976\n",
-				"/host/sys/fs/cgroup/memory/kubepods/memory.use_hierarchy":                    "0\n",
-				"/host/sys/fs/cgroup/memory/kubepods/memory.limit_in_bytes":                   "67108864\n",
+				"/host/sys/fs/cgroup/memory/kubepods/burstable/pod-123/container-abc/memory.limit_in_bytes": "1152921504606846976\n",
+				"/sys/fs/cgroup/memory/memory.limit_in_bytes":                                               "1152921504606846976\n",
+				"/host/sys/fs/cgroup/memory/kubepods/burstable/pod-123/memory.use_hierarchy":                "1\n",
+				"/host/sys/fs/cgroup/memory/kubepods/burstable/pod-123/memory.limit_in_bytes":               "134217728\n",
+				"/host/sys/fs/cgroup/memory/kubepods/burstable/memory.use_hierarchy":                        "1\n",
+				"/host/sys/fs/cgroup/memory/kubepods/burstable/memory.limit_in_bytes":                       "1152921504606846976\n",
+				"/host/sys/fs/cgroup/memory/kubepods/memory.use_hierarchy":                                  "0\n",
+				"/host/sys/fs/cgroup/memory/kubepods/memory.limit_in_bytes":                                 "67108864\n",
 			},
 			wantLimit:   134217728,
+			wantLimited: true,
+		},
+		{
+			name: "v1 Docker host cgroup namespace with memory controller mount rooted at the parent slice",
+			files: map[string]string{
+				procCgroupPath:    "5:memory:/parent.slice/docker-123.scope\n",
+				procMountInfoPath: "40 25 0:34 /parent.slice /sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n41 25 0:34 / /host/sys/fs/cgroup/memory ro - cgroup cgroup rw,memory\n",
+				"/sys/fs/cgroup/memory/docker-123.scope/memory.limit_in_bytes":                   "134217728\n",
+				"/sys/fs/cgroup/memory/memory.use_hierarchy":                                     "1\n",
+				"/sys/fs/cgroup/memory/memory.limit_in_bytes":                                    "536870912\n",
+				"/host/sys/fs/cgroup/memory/parent.slice/docker-123.scope/memory.limit_in_bytes": "134217728\n",
+				"/host/sys/fs/cgroup/memory/parent.slice/memory.use_hierarchy":                   "1\n",
+				"/host/sys/fs/cgroup/memory/parent.slice/memory.limit_in_bytes":                  "536870912\n",
+			},
+			wantLimit:   128 << 20,
 			wantLimited: true,
 		},
 		{
@@ -270,30 +311,54 @@ func TestCgroupMemoryLimitWithReadFile(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			readFile := func(path string) ([]byte, error) {
-				if err, ok := tt.readErrs[path]; ok {
-					return nil, err
-				}
-				if contents, ok := tt.files[path]; ok {
-					return []byte(contents), nil
-				}
-				return nil, fmt.Errorf("%s: %w", path, os.ErrNotExist)
-			}
-
-			limit, limited, err := cgroupMemoryLimitWithReadFile(readFile)
+			limit, limited, err := cgroupFixtureProber(tt.files, tt.readErrs).memoryLimit()
 			if tt.wantErrPath != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrPath) {
-					t.Fatalf("cgroupMemoryLimitWithReadFile() error = %v, want path %q", err, tt.wantErrPath)
+					t.Fatalf("memoryLimit() error = %v, want path %q", err, tt.wantErrPath)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("cgroupMemoryLimitWithReadFile() error = %v", err)
+				t.Fatalf("memoryLimit() error = %v", err)
 			}
 			if limit != tt.wantLimit || limited != tt.wantLimited {
-				t.Fatalf("cgroupMemoryLimitWithReadFile() = (%d, %t), want (%d, %t)", limit, limited, tt.wantLimit, tt.wantLimited)
+				t.Fatalf("memoryLimit() = (%d, %t), want (%d, %t)", limit, limited, tt.wantLimit, tt.wantLimited)
 			}
 		})
+	}
+}
+
+func cgroupFixtureProber(files map[string]string, readErrs map[string]error) cgroupProber {
+	fixture := make(fstest.MapFS, len(files)+len(readErrs))
+	for filePath, contents := range files {
+		fixture[strings.TrimPrefix(filePath, "/")] = &fstest.MapFile{Data: []byte(contents)}
+	}
+	for filePath := range readErrs {
+		fixture[strings.TrimPrefix(filePath, "/")] = &fstest.MapFile{}
+	}
+	return cgroupProber{
+		nsCgroupRoot:   defaultNsCgroupRoot,
+		hostCgroupRoot: defaultHostCgroupRoot,
+		readFile: func(filePath string) ([]byte, error) {
+			if err, ok := readErrs[filePath]; ok {
+				return nil, err
+			}
+			return fixture.ReadFile(strings.TrimPrefix(filePath, "/"))
+		},
+		stat: func(filePath string) (fs.FileInfo, error) {
+			return fixture.Stat(strings.TrimPrefix(filePath, "/"))
+		},
+	}
+}
+
+func hostNamespaceV2CgroupFiles() map[string]string {
+	return map[string]string{
+		procCgroupPath:    "0::/parent.slice/docker-123.scope\n",
+		procMountInfoPath: "36 25 0:31 /parent.slice /sys/fs/cgroup ro - cgroup2 cgroup2 rw\n37 25 0:31 / /host/sys/fs/cgroup ro - cgroup2 cgroup2 rw\n",
+		"/sys/fs/cgroup/docker-123.scope/memory.max":                   "134217728\n",
+		"/sys/fs/cgroup/memory.max":                                    "536870912\n",
+		"/host/sys/fs/cgroup/parent.slice/docker-123.scope/memory.max": "134217728\n",
+		"/host/sys/fs/cgroup/parent.slice/memory.max":                  "536870912\n",
 	}
 }
 

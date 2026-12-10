@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
 )
 
 func TestReadUintAndDiskReserveLinux(t *testing.T) {
@@ -44,5 +46,27 @@ func TestReadUintAndDiskReserveLinux(t *testing.T) {
 
 	if err := checkDiskReserve(dir, 1); err != nil {
 		t.Fatalf("checkDiskReserve(1) = %v", err)
+	}
+}
+
+func TestValidateHostDockerHostCgroupNamespaceMemoryBudget(t *testing.T) {
+	memoryLimit := func(hostCgroupRoot string) (uint64, bool, error) {
+		prober := cgroupFixtureProber(hostNamespaceV2CgroupFiles(), nil)
+		prober.hostCgroupRoot = hostCgroupRoot
+		return prober.memoryLimit()
+	}
+	cfg := config.Config{
+		StateDir:          t.TempDir(),
+		SyscallCgroupRoot: defaultHostCgroupRoot,
+		MemoryBudgetBytes: 256 << 20,
+	}
+	wantErr := "queue memory budget 268435456 exceeds 75% of cgroup memory limit 134217728"
+	if err := validateHostWithCgroupMemoryLimit(cfg, memoryLimit); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("validateHost with a 256 MiB budget = %v, want %q", err, wantErr)
+	}
+
+	cfg.MemoryBudgetBytes = 96 << 20
+	if err := validateHostWithCgroupMemoryLimit(cfg, memoryLimit); err != nil {
+		t.Fatalf("validateHost with a 96 MiB budget = %v", err)
 	}
 }

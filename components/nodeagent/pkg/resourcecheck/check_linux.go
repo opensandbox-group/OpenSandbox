@@ -29,6 +29,10 @@ import (
 )
 
 func validateHost(cfg config.Config) error {
+	return validateHostWithCgroupMemoryLimit(cfg, cgroupMemoryLimit)
+}
+
+func validateHostWithCgroupMemoryLimit(cfg config.Config, memoryLimitForRoot func(string) (uint64, bool, error)) error {
 	var errs []error
 	var limit unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
@@ -57,7 +61,7 @@ func validateHost(cfg config.Config) error {
 			errs = append(errs, fmt.Errorf("durable-file disk reserve: %w", err))
 		}
 	}
-	if memoryLimit, limited, err := cgroupMemoryLimit(cfg.SyscallCgroupRoot); err != nil {
+	if memoryLimit, limited, err := memoryLimitForRoot(cfg.SyscallCgroupRoot); err != nil {
 		errs = append(errs, err)
 	} else if limited && cfg.MemoryBudgetBytes > int64(memoryLimit*3/4) {
 		errs = append(errs, fmt.Errorf("queue memory budget %d exceeds 75%% of cgroup memory limit %d", cfg.MemoryBudgetBytes, memoryLimit))

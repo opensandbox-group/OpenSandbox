@@ -86,15 +86,8 @@ type cgroupProber struct {
 	nsCgroupRoot     string
 	hostCgroupRoot   string
 	readFile         func(string) ([]byte, error)
+	stat             func(string) (fs.FileInfo, error)
 	findHostRelative func(hostRoot, nsLeafDir string) (string, bool, error)
-}
-
-func cgroupMemoryLimitWithReadFile(readFile func(string) ([]byte, error)) (uint64, bool, error) {
-	return (cgroupProber{
-		nsCgroupRoot:   defaultNsCgroupRoot,
-		hostCgroupRoot: defaultHostCgroupRoot,
-		readFile:       readFile,
-	}).memoryLimit()
 }
 
 func (p cgroupProber) memoryLimit() (uint64, bool, error) {
@@ -136,7 +129,22 @@ func (p cgroupProber) memoryLimit() (uint64, bool, error) {
 		}
 	}
 
-	collectV1Ancestors := func(memRoot, rel string) error {
+	collectV1Files := func(memRoot, rel string) error {
+		leafDir := path.Join(memRoot, rel)
+		exactPaths = append(exactPaths, path.Join(leafDir, "memory.limit_in_bytes"))
+
+		// Honor the kernel-computed hierarchical_memory_limit when available.
+		statPath := path.Join(leafDir, "memory.stat")
+		if rawStat, err := p.readFile(statPath); err == nil {
+			if hierLimit, found, parseErr := parseCgroupV1HierarchicalStat(rawStat); parseErr != nil {
+				return fmt.Errorf("parse %s: %w", statPath, parseErr)
+			} else if found {
+				recordLimit(hierLimit)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read %s: %w", statPath, err)
+		}
+
 		for _, parentDir := range cgroupParentDirs(memRoot, rel) {
 			useHierPath := path.Join(parentDir, "memory.use_hierarchy")
 			rawHier, hierErr := p.readFile(useHierPath)
@@ -165,9 +173,15 @@ func (p cgroupProber) memoryLimit() (uint64, bool, error) {
 		}
 		relative := strings.TrimPrefix(path.Clean("/"+parts[2]), "/")
 		if parts[0] == "0" && parts[1] == "" {
+			nsRel, hostRel := cgroupRelativePaths(relative, v2MountRoot)
+			nsLeafDir := path.Join(nsRoot, nsRel)
 			// Cgroup v2 enforces memory.max hierarchically across all ancestors.
-			exactPaths = append(exactPaths, cgroupAncestorFiles(nsRoot, relative, "memory.max")...)
-			if hostRel, ok, hostErr := p.resolveHostRelative(hostRoot, path.Join(nsRoot, relative), v2MountRoot, relative); hostErr != nil {
+			if exists, err := p.cgroupDirExists(nsLeafDir); err != nil {
+				return 0, false, err
+			} else if exists {
+				exactPaths = append(exactPaths, cgroupAncestorFiles(nsRoot, nsRel, "memory.max")...)
+			}
+			if hostRel, ok, hostErr := p.resolveHostRelative(hostRoot, nsLeafDir, hostRel); hostErr != nil {
 				return 0, false, hostErr
 			} else if ok {
 				exactPaths = append(exactPaths, cgroupAncestorFiles(hostRoot, hostRel, "memory.max")...)
@@ -178,34 +192,25 @@ func (p cgroupProber) memoryLimit() (uint64, bool, error) {
 				continue
 			}
 			nsMemRoot := path.Join(nsRoot, "memory")
-			leafDir := path.Join(nsMemRoot, relative)
-			exactPaths = append(exactPaths, path.Join(leafDir, "memory.limit_in_bytes"))
-
-			// Honor kernel-computed hierarchical_memory_limit from leaf memory.stat when available.
-			statPath := path.Join(leafDir, "memory.stat")
-			if rawStat, statErr := p.readFile(statPath); statErr == nil {
-				if hierLimit, found, parseErr := parseCgroupV1HierarchicalStat(rawStat); parseErr != nil {
-					return 0, false, fmt.Errorf("parse %s: %w", statPath, parseErr)
-				} else if found {
-					recordLimit(hierLimit)
-				}
-			} else if !errors.Is(statErr, os.ErrNotExist) {
-				return 0, false, fmt.Errorf("read %s: %w", statPath, statErr)
-			}
-
-			if err := collectV1Ancestors(nsMemRoot, relative); err != nil {
+			nsRel, hostRel := cgroupRelativePaths(relative, v1MemMountRoot)
+			leafDir := path.Join(nsMemRoot, nsRel)
+			if exists, err := p.cgroupDirExists(leafDir); err != nil {
 				return 0, false, err
+			} else if exists {
+				if err := collectV1Files(nsMemRoot, nsRel); err != nil {
+					return 0, false, err
+				}
 			}
 			for _, hostMemRoot := range []string{path.Join(hostRoot, "memory"), hostRoot} {
 				if hostMemRoot == nsMemRoot {
 					continue
 				}
-				hostRel, ok, hostErr := p.resolveHostRelative(hostMemRoot, leafDir, v1MemMountRoot, relative)
+				resolvedRel, ok, hostErr := p.resolveHostRelative(hostMemRoot, leafDir, hostRel)
 				if hostErr != nil {
 					return 0, false, hostErr
 				}
 				if ok {
-					if err := collectV1Ancestors(hostMemRoot, hostRel); err != nil {
+					if err := collectV1Files(hostMemRoot, resolvedRel); err != nil {
 						return 0, false, err
 					}
 					break
@@ -263,17 +268,53 @@ func (p cgroupProber) memoryLimit() (uint64, bool, error) {
 	return minLimit, limited, nil
 }
 
-func (p cgroupProber) resolveHostRelative(hostRoot, nsLeafDir, mountRoot, relative string) (string, bool, error) {
+func (p cgroupProber) cgroupDirExists(dir string) (bool, error) {
+	stat := p.stat
+	if stat == nil {
+		stat = os.Stat
+	}
+	info, err := stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", dir, err)
+	}
+	return info.IsDir(), nil
+}
+
+func (p cgroupProber) resolveHostRelative(hostRoot, nsLeafDir, relative string) (string, bool, error) {
 	if hostRoot == "" || hostRoot == path.Clean(p.nsCgroupRoot) {
 		return "", false, nil
 	}
-	if mountRel, ok := cleanConcreteMountRoot(mountRoot); ok {
-		return strings.TrimPrefix(path.Join(mountRel, relative), "/"), true, nil
+	if relative != "" {
+		exists, err := p.cgroupDirExists(path.Join(hostRoot, relative))
+		if exists || err != nil {
+			return relative, exists, err
+		}
 	}
 	if p.findHostRelative != nil {
 		return p.findHostRelative(hostRoot, nsLeafDir)
 	}
 	return "", false, nil
+}
+
+// cgroupRelativePaths maps membership to the namespace mount and the full host
+// hierarchy. An empty host path leaves host resolution to the inode lookup.
+func cgroupRelativePaths(membership, mountRoot string) (nsRel, hostRel string) {
+	mountRel, ok := cleanConcreteMountRoot(mountRoot)
+	if !ok {
+		return membership, ""
+	}
+	// In the host cgroup namespace, membership already includes the mount root.
+	if membership == mountRel {
+		return "", membership
+	}
+	if suffix, ok := strings.CutPrefix(membership, mountRel+"/"); ok {
+		return suffix, membership
+	}
+	// With a namespace-relative membership, the mount root locates it on the host.
+	return membership, path.Join(mountRel, membership)
 }
 
 func parseCgroupMountRoots(raw []byte, nsCgroupRoot string) (v2Root, v1MemoryRoot string) {
