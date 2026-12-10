@@ -43,6 +43,15 @@ BIN_STDOUT = 0x01
 BIN_STDERR = 0x02
 BIN_REPLAY = 0x03
 
+# End-to-end application heartbeat. L7 proxies answer RFC 6455 pings locally,
+# so only a frame produced by execd proves the sandbox is still alive.
+PTY_HEARTBEAT_INTERVAL_SECONDS = 10.0
+PTY_HEARTBEAT_TIMEOUT_SECONDS = 30.0
+# Bound the close handshake and best-effort teardown on a dead socket so raw
+# mode is restored promptly instead of waiting on the full request timeout.
+PTY_CLOSE_TIMEOUT_SECONDS = 2.0
+PTY_TEARDOWN_TIMEOUT_SECONDS = 2.0
+
 ReadFn = Callable[[], Awaitable[bytes]]
 WriteFn = Callable[[bytes], None]
 SizeFn = Callable[[], tuple[int, int]]
@@ -113,7 +122,7 @@ def _delete_pty_session(
         httpx.delete(
             f"{base_url}/pty/{session_id}",
             headers=headers,
-            timeout=timeout.total_seconds(),
+            timeout=min(timeout.total_seconds(), PTY_TEARDOWN_TIMEOUT_SECONDS),
         )
     except httpx.HTTPError:
         pass
@@ -185,19 +194,55 @@ def _consume_task_result(task: asyncio.Future) -> None:
         task.exception()
 
 
+class _LocalEscape:
+    """SSH-style local escape: ``<Enter>~.`` disconnects, ``~~`` sends ``~``."""
+
+    def __init__(self) -> None:
+        self._at_line_start = True
+        self._escape_pending = False
+
+    def feed(self, data: bytes) -> tuple[bytes, bool]:
+        """Return the bytes to forward and whether a local disconnect was hit."""
+        forwarded = bytearray()
+        for byte in data:
+            if self._escape_pending:
+                self._escape_pending = False
+                if byte == ord("."):
+                    return bytes(forwarded), True
+                forwarded.append(ord("~"))
+                if byte == ord("~"):
+                    self._at_line_start = False
+                    continue
+            elif self._at_line_start and byte == ord("~"):
+                self._escape_pending = True
+                continue
+            forwarded.append(byte)
+            self._at_line_start = byte in (ord("\r"), ord("\n"))
+        return bytes(forwarded), False
+
+
 async def _pump_stdin(
     ws: WSDuplex, send_lock: asyncio.Lock, stdin_read: ReadFn
-) -> None:
-    """Forward local stdin to the PTY as binary frames until EOF or close."""
+) -> bool:
+    """Forward local stdin to the PTY until EOF, close, or local escape.
+
+    Returns ``True`` when the user requested a local disconnect.
+    """
+    escape = _LocalEscape()
     while True:
         data = await stdin_read()
         if not data:
-            return
+            return False
+        data, disconnect = escape.feed(data)
+        if disconnect:
+            return True
+        if not data:
+            continue
         try:
             async with send_lock:
                 await ws.send(bytes([BIN_STDIN]) + data)
         except websockets.ConnectionClosed:
-            return
+            return False
 
 
 async def stream_pty(
@@ -211,11 +256,15 @@ async def stream_pty(
     """Relay frames; the exit code is ``None`` without an ``exit`` frame."""
     exit_code: int | None = None
     errors: list[str] = []
+    lock = send_lock or asyncio.Lock()
+    loop = asyncio.get_running_loop()
+    last_activity = loop.time()
 
     async def read_ws() -> None:
-        nonlocal exit_code
+        nonlocal exit_code, last_activity
         try:
             async for message in ws:
+                last_activity = loop.time()
                 if isinstance(message, bytes) and message:
                     kind, payload = message[0], message[1:]
                     if kind == BIN_REPLAY:
@@ -243,17 +292,48 @@ async def stream_pty(
             # Abnormal close (e.g. execd START_FAILED): keep collected state.
             pass
 
-    stdin_task = asyncio.create_task(
-        _pump_stdin(ws, send_lock or asyncio.Lock(), stdin_read)
-    )
+    async def heartbeat() -> bool:
+        """Send end-to-end pings; return ``True`` when the sandbox goes silent."""
+        while True:
+            await asyncio.sleep(PTY_HEARTBEAT_INTERVAL_SECONDS)
+            if loop.time() - last_activity >= PTY_HEARTBEAT_TIMEOUT_SECONDS:
+                return True
+            try:
+                async with lock:
+                    await ws.send(json.dumps({"type": "ping"}))
+            except websockets.ConnectionClosed:
+                return False
+
+    read_task = asyncio.create_task(read_ws())
+    stdin_task = asyncio.create_task(_pump_stdin(ws, lock, stdin_read))
+    heartbeat_task = asyncio.create_task(heartbeat())
+    pending = {read_task, stdin_task, heartbeat_task}
     try:
         # Give the stdin pump a head start before the read loop drains frames.
         await asyncio.sleep(0)
         # A local stdin EOF must not cut output: keep reading until exit/close.
-        await read_ws()
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            if read_task in done:
+                read_task.result()
+                break
+            if heartbeat_task in done:
+                heartbeat_task.result()
+                break
+            if (
+                stdin_task in done
+                and not stdin_task.cancelled()
+                and stdin_task.exception() is None
+                and stdin_task.result()
+            ):
+                break
     finally:
-        stdin_task.cancel()
-        await asyncio.gather(stdin_task, return_exceptions=True)
+        tasks = (read_task, stdin_task, heartbeat_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return exit_code, errors
 
 
@@ -268,7 +348,11 @@ async def _connect_and_stream(
     on_connected: Callable[[], None] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Connect to the PTY WebSocket, drive the relay loop, handle resize."""
-    async with websockets.connect(ws_url, additional_headers=headers or None) as ws:
+    async with websockets.connect(
+        ws_url,
+        additional_headers=headers or None,
+        close_timeout=PTY_CLOSE_TIMEOUT_SECONDS,
+    ) as ws:
         if on_connected is not None:
             on_connected()
         # websockets forbids concurrent sends: stdin and resize frames share

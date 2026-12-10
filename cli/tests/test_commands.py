@@ -2218,6 +2218,41 @@ class _FakePTYWebSocket:
         self.sent.append(data)
 
 
+class _HangingPTYWebSocket:
+    """Stand-in for a half-open connection: the peer never sends a frame."""
+
+    def __init__(self) -> None:
+        self.sent: list = []
+        self._closed = asyncio.Event()
+
+    def __aiter__(self) -> _HangingPTYWebSocket:
+        return self
+
+    async def __anext__(self) -> object:
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+    async def send(self, data: object) -> None:
+        self.sent.append(data)
+
+
+class _ScriptedPTYWebSocket(_HangingPTYWebSocket):
+    """Deliver scripted frames after delays, then go silent."""
+
+    def __init__(self, script: list[tuple[float, object]]) -> None:
+        super().__init__()
+        self._script = list(script)
+        self.delivered = 0
+
+    async def __anext__(self) -> object:
+        if not self._script:
+            return await super().__anext__()
+        delay, message = self._script.pop(0)
+        await asyncio.sleep(delay)
+        self.delivered += 1
+        return message
+
+
 def _replay_frame(payload: bytes, offset: int = 0) -> bytes:
     return b"\x03" + offset.to_bytes(8, "big") + payload
 
@@ -2256,7 +2291,7 @@ def _invoke_terminal(
             return chunks.pop(0)
         return b""
 
-    def fake_connect(url: str, additional_headers: dict | None = None):
+    def fake_connect(url: str, additional_headers: dict | None = None, **_kwargs):
         connect_calls.append((url, additional_headers))
         if connect_error is not None:
             raise connect_error
@@ -2423,3 +2458,95 @@ class TestStreamPTY:
             return bytes(chunks)
 
         assert asyncio.run(scenario()) == b"scrollback"
+
+    def test_heartbeat_times_out_when_the_sandbox_goes_silent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS",
+            0.05,
+            raising=False,
+        )
+
+        async def scenario():
+            ws = _HangingPTYWebSocket()
+
+            async def stdin_read() -> bytes:
+                return b""
+
+            chunks = bytearray()
+            result = await asyncio.wait_for(
+                stream_pty(ws, stdin_read=stdin_read, stdout_write=chunks.extend),
+                timeout=1.0,
+            )
+            return result, ws
+
+        (exit_code, errors), ws = asyncio.run(scenario())
+        assert (exit_code, errors) == (None, [])
+        assert '{"type": "ping"}' in ws.sent
+
+    def test_heartbeat_liveness_resets_on_incoming_frames(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL_SECONDS",
+            0.01,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS",
+            0.06,
+            raising=False,
+        )
+
+        async def scenario():
+            ws = _ScriptedPTYWebSocket([(0.02, '{"type":"pong"}')] * 5)
+
+            async def stdin_read() -> bytes:
+                return b""
+
+            chunks = bytearray()
+            await asyncio.wait_for(
+                stream_pty(ws, stdin_read=stdin_read, stdout_write=chunks.extend),
+                timeout=1.0,
+            )
+            return ws
+
+        assert asyncio.run(scenario()).delivered == 5
+
+    def test_local_escape_disconnects_without_forwarding_the_sequence(self) -> None:
+        async def scenario():
+            ws = _HangingPTYWebSocket()
+            chunks = [b"\r~."]
+
+            async def stdin_read() -> bytes:
+                return chunks.pop(0) if chunks else b""
+
+            result = await asyncio.wait_for(
+                stream_pty(ws, stdin_read=stdin_read, stdout_write=lambda _: None),
+                timeout=1.0,
+            )
+            return result, ws.sent
+
+        assert asyncio.run(scenario()) == ((None, []), [])
+
+    def test_double_escape_sends_a_literal_tilde(self) -> None:
+        async def scenario():
+            ws = _ScriptedPTYWebSocket([(0.05, '{"type":"exit","exit_code":0}')])
+            chunks = [b"~~"]
+
+            async def stdin_read() -> bytes:
+                return chunks.pop(0) if chunks else b""
+
+            result = await asyncio.wait_for(
+                stream_pty(ws, stdin_read=stdin_read, stdout_write=lambda _: None),
+                timeout=1.0,
+            )
+            return result, ws.sent
+
+        assert asyncio.run(scenario()) == ((0, []), [b"\x00~"])
