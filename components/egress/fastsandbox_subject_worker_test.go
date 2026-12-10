@@ -1183,18 +1183,18 @@ func TestFastSandboxSubjectSnapshotCoalesceKeysAndDiscard(t *testing.T) {
 	d.queue.push(marker)
 	same := old
 	same.snapshot = &fastSandboxSubjectSnapshot{payload: []byte("latest")}
-	d.enqueueInstallLocked(same)
+	same = d.enqueueInstallLocked(same)
 	require.Equal(t, []fastSandboxSubjectIntent{same, marker}, d.queue.contents())
 	changedEpoch := same
 	changedEpoch.epoch = newEpoch
-	d.enqueueInstallLocked(changedEpoch)
+	changedEpoch = d.enqueueInstallLocked(changedEpoch)
 	require.Equal(t, []fastSandboxSubjectIntent{marker, changedEpoch}, d.queue.contents(), "epoch change appends, never substitutes in place")
 	d.fences[subj] = oldFence
 	d.snapshots[subj] = same.snapshot
 	s.recordSubjectIntentLocked(subj, newFence, false)
 	next := old
 	next.fence, next.target, next.epoch = newFence, mustSubjectTarget(subj, newFence), newEpoch
-	d.enqueueInstallLocked(next)
+	next = d.enqueueInstallLocked(next)
 	require.Len(t, d.queue.contents(), 3)
 	require.Equal(t, []fastSandboxSubjectIntent{marker, next}, []fastSandboxSubjectIntent{d.queue.contents()[0], d.queue.contents()[2]})
 	registered := d.queue.contents()[1]

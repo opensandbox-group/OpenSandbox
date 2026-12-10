@@ -601,10 +601,10 @@ execution requests.
 
 | Parameter                    | Description                                      | Default                      |
 | ---------------------------- | ------------------------------------------------ | ---------------------------- |
-| `image`                      | Docker image to use                              | One of image or snapshot ID |
+| `image`                      | Docker image to use                              | Optional for snapshot restore or pool-only allocation |
 | `timeoutSeconds`             | Automatic termination timeout (server-side TTL)  | 10 minutes                   |
-| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`  |
-| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}` |
+| `entrypoint`                 | Container entrypoint command                     | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`                   | CPU and memory limits (string map)               | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `env`                        | Environment variables                            | `{}`                         |
 | `metadata`                   | Custom metadata tags                             | `{}`                         |
 | `networkPolicy`              | Optional outbound network policy (egress)        | -                            |
@@ -620,6 +620,17 @@ execution requests.
 | `platform` | OS/architecture constraint | - |
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secureAccess` | Require endpoint access credentials | `false` |
+
+With a provider that supports pool-only allocation, pass the pool name to `Sandbox.create()`.
+
+```ts
+const sandbox = await Sandbox.create({
+  connectionConfig: config,
+  extensions: { poolRef: "python-pool" },
+});
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.

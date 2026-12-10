@@ -92,6 +92,24 @@ func TestGetBackgroundCommandOutput_UnknownIDReturnsNotFound(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, w.Code)
 	var resp model.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeCommandNotFound, resp.Code)
+	require.Contains(t, resp.Message, "command not found")
+}
+
+func TestGetCommandStatus_UnknownIDReturnsNotFound(t *testing.T) {
+	previous := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previous })
+
+	ctrl, w := setupCommandController(http.MethodGet, "/command/status/missing")
+	ctrl.ctx.Params = gin.Params{{Key: "id", Value: "missing"}}
+
+	ctrl.GetCommandStatus()
+
+	require.Equal(t, http.StatusNotFound, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeCommandNotFound, resp.Code)
 	require.Contains(t, resp.Message, "command not found")
 }
 

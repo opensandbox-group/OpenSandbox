@@ -1572,7 +1572,11 @@ export interface components {
              */
             replacedCount: number;
         };
-        /** @description System resource usage metrics */
+        /**
+         * @description System resource usage metrics. Optional CPU throttling counters are relative to
+         *     the first valid reading for the current sandbox allocation. Unavailable counters
+         *     are omitted. Workload counters require a configured and active workload CPU quota.
+         */
         Metrics: {
             /**
              * Format: float
@@ -1586,6 +1590,26 @@ export interface components {
              * @example 45.5
              */
             cpu_used_pct: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the sandbox base CPU quota.
+             */
+            cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the sandbox base CPU quota, in microseconds.
+             */
+            cpu_throttled_usec?: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the workload CPU quota (cgroup v2 only).
+             */
+            workload_cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+             */
+            workload_cpu_throttled_usec?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -3803,6 +3827,15 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description Requested range not satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };

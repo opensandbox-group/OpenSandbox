@@ -164,11 +164,24 @@ func (s *Sandbox) templateBacked() bool {
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
 func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCreateOptions) (*Sandbox, error) {
-	if opts.InheritSnapshotResources && opts.SnapshotID == "" {
-		return nil, &InvalidArgumentError{Field: "InheritSnapshotResources", Message: "requires a snapshot ID"}
+	hasPoolRef := strings.TrimSpace(opts.Extensions["poolRef"]) != ""
+	snapshotID := opts.SnapshotID
+	if hasPoolRef {
+		if strings.TrimSpace(snapshotID) != "" {
+			return nil, &InvalidArgumentError{
+				Field:   "SnapshotID",
+				Message: "cannot be used together with extensions.poolRef",
+			}
+		}
+		snapshotID = ""
+	} else if (opts.Image == "") == (snapshotID == "") {
+		return nil, &InvalidArgumentError{
+			Field:   "Image/SnapshotID",
+			Message: "specify exactly one of image or snapshotID, or use extensions.poolRef for a pool allocation",
+		}
 	}
-	if (opts.Image == "") == (opts.SnapshotID == "") {
-		return nil, &InvalidArgumentError{Field: "Image/SnapshotID", Message: "exactly one of image or snapshotID is required"}
+	if opts.InheritSnapshotResources && snapshotID == "" {
+		return nil, &InvalidArgumentError{Field: "InheritSnapshotResources", Message: "requires a snapshot ID"}
 	}
 
 	entrypoint := opts.Entrypoint
@@ -176,7 +189,7 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 		entrypoint = DefaultEntrypoint
 	}
 	limits := opts.ResourceLimits
-	if limits == nil && !(opts.InheritSnapshotResources && opts.SnapshotID != "") {
+	if (opts.Image != "" || snapshotID != "") && limits == nil && !opts.InheritSnapshotResources {
 		limits = DefaultResourceLimits
 	}
 	var timeout *int
@@ -192,13 +205,13 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 	lc := config.lifecycleClient()
 	startupSource := opts.Image
 	if startupSource == "" {
-		startupSource = opts.SnapshotID
+		startupSource = snapshotID
 	}
 	started := time.Now()
 
 	req := CreateSandboxRequest{
 		Image:            nil,
-		SnapshotID:       opts.SnapshotID,
+		SnapshotID:       snapshotID,
 		Entrypoint:       entrypoint,
 		ResourceLimits:   limits,
 		ResourceRequests: opts.ResourceRequests,
@@ -221,6 +234,10 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 	if err != nil {
 		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
 		return nil, fmt.Errorf("opensandbox: create sandbox: %w", err)
+	}
+	if created.ID == "" {
+		reportSandboxCreateMetric(config, "", startupSource, time.Since(started).Milliseconds(), false)
+		return nil, fmt.Errorf("opensandbox: create sandbox: missing sandbox ID in response")
 	}
 
 	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, opts.readyOptions())

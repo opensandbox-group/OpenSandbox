@@ -34,6 +34,7 @@ _NO_DOCKER = "import docker; from unittest.mock import MagicMock; docker.from_en
         "opensandbox_server.services",
         "opensandbox_server.services.fast_sandbox.service",
         "opensandbox_server.services.snapshot_service",
+        "opensandbox_server.config",
         "opensandbox_server.api.lifecycle",
         "opensandbox_server.integrations.idle_pause",
     ],

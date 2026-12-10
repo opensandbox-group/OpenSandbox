@@ -2183,6 +2183,12 @@ paths:
                 format: binary
         "404":
           $ref: "#/components/responses/NotFound"
+        "416":
+          description: Requested range not satisfiable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2891,7 +2897,11 @@ components:
 
     Metrics:
       type: object
-      description: System resource usage metrics
+      x-kotlin-metrics-legacy-overloads: true
+      description: |
+        System resource usage metrics. Optional CPU throttling counters are relative to
+        the first valid reading for the current sandbox allocation. Unavailable counters
+        are omitted. Workload counters require a configured and active workload CPU quota.
       properties:
         cpu_count:
           type: number
@@ -2903,6 +2913,22 @@ components:
           format: float
           description: CPU usage percentage
           example: 45.5
+        cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the sandbox base CPU quota.
+        cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the sandbox base CPU quota, in microseconds.
+        workload_cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the workload CPU quota (cgroup v2 only).
+        workload_cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
         mem_total_mib:
           type: number
           format: float

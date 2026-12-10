@@ -42,6 +42,8 @@ from pydantic import (
     model_validator,
 )
 
+from opensandbox_server.constants import DEFAULT_SWEEP_CONCURRENCY
+
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
 except ModuleNotFoundError:  # Python 3.10 fallback
@@ -306,6 +308,15 @@ class IdlePauseConfig(BaseModel):
         default=15,
         ge=1,
         description="Period between idle sweeps per server replica.",
+    )
+    sweep_concurrency: int = Field(
+        default=DEFAULT_SWEEP_CONCURRENCY,
+        ge=1,
+        strict=True,
+        description=(
+            "Maximum concurrent candidate evaluations across namespaces "
+            "within a sweep; also bounds the dedicated pause RPC thread pool."
+        ),
     )
     activity_ttl_seconds: int = Field(
         default=1800,
