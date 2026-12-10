@@ -262,15 +262,17 @@ func renderCompareHeader(title, baseLabel, candLabel string, base, cand *report.
 			fmt.Sprintf(`<span class="%s">%+.2f pp</span>`, cls, diff), accent))
 	}
 
-	bHostMem, bPSS := extractPeakPerSandboxMem(base, baseMem)
-	cHostMem, cPSS := extractPeakPerSandboxMem(cand, candMem)
-	if bHostMem > 0 || cHostMem > 0 {
-		deltaHTML, accent := formatDeltaHTML(bHostMem, cHostMem, false)
+	bMem, hasBaseMem := extractPeakPerSandboxMem(base, baseMem)
+	cMem, hasCandMem := extractPeakPerSandboxMem(cand, candMem)
+	if hasBaseMem || hasCandMem {
+		deltaHTML, accent := formatHostMemoryChange(bMem, cMem)
 		sub := deltaHTML
+		bPSS, cPSS := bMem.FCPssMiBPerSbx, cMem.FCPssMiBPerSbx
 		if bPSS > 0 || cPSS > 0 {
 			sub = fmt.Sprintf("PSS %.2f → %.2f MiB · %s", bPSS, cPSS, deltaHTML)
 		}
-		b.WriteString(renderCompareKPICard("Per-Sandbox Memory", fmt.Sprintf("%.2f → %.2f MiB", bHostMem, cHostMem), sub, accent))
+		value := fmt.Sprintf("%s → %s", bMem.hostMemoryLabel(" MiB"), cMem.hostMemoryLabel(" MiB"))
+		b.WriteString(renderCompareKPICard("Per-Sandbox Memory", value, sub, accent))
 	}
 
 	if base.LeakAudit != nil || cand.LeakAudit != nil {
@@ -311,6 +313,14 @@ func formatDeltaHTML(baseVal, candVal float64, higherIsBetter bool) (string, str
 		cls, accent = "delta-bad", "accent-red"
 	}
 	return fmt.Sprintf(`<span class="%s">%+.1f%% (%.2fx)</span>`, cls, pct, ratio), accent
+}
+
+func formatHostMemoryChange(base, cand densityStepData) (string, string) {
+	b, c := base.DeltaMemAvailableMiBPerSbx, cand.DeltaMemAvailableMiBPerSbx
+	if b == nil || c == nil || *b <= 0 {
+		return `<span class="delta-neutral">N/A</span>`, "accent-blue"
+	}
+	return formatDeltaHTML(*b, *c, false)
 }
 
 func peakThroughputRPS(r *report.Report) float64 {
@@ -374,20 +384,22 @@ func overallSuccessPct(r *report.Report) float64 {
 	return float64(succ) * 100.0 / float64(total)
 }
 
-func extractPeakPerSandboxMem(r *report.Report, hm *HostMemoryProfile) (hostDelta, pss float64) {
+func extractPeakPerSandboxMem(r *report.Report, hm *HostMemoryProfile) (densityStepData, bool) {
 	if hm != nil && hm.PeakSnapshot != nil {
-		return hm.PeakSnapshot.HostMemAvailableDeltaMiBPerSandbox, hm.PeakSnapshot.FirecrackerPSSMiBPerSandbox
+		return hm.PeakSnapshot.densityStep(), true
 	}
 	steps := extractDensitySteps(suiteExtra(r, "density-ramp"))
+	peak := peakDensityStep(steps)
+	if peak == nil {
+		return densityStepData{}, false
+	}
+	out := *peak
 	for _, st := range steps {
-		if st.DeltaMemAvailableMiBPerSbx > 0 {
-			hostDelta = st.DeltaMemAvailableMiBPerSbx
-		}
 		if st.FCPssMiBPerSbx > 0 {
-			pss = st.FCPssMiBPerSbx
+			out.FCPssMiBPerSbx = st.FCPssMiBPerSbx
 		}
 	}
-	return hostDelta, pss
+	return out, true
 }
 
 func leakAuditLabel(la *report.LeakAudit) string {
@@ -673,62 +685,22 @@ func renderCompareLatencySection(suiteName, baseLabel, candLabel string, bAck, b
 
 func renderCompareDensitySection(baseLabel, candLabel string, baseSteps, candSteps []densityStepData, baseMem, candMem *HostMemoryProfile) string {
 	type stepPair struct {
-		sandboxes int
-		bPing     float64
-		cPing     float64
-		bMem      float64
-		cMem      float64
-		bPSS      float64
-		cPSS      float64
+		base, cand densityStepData
 	}
 	byCount := make(map[int]*stepPair)
 	get := func(n int) *stepPair {
 		if p, ok := byCount[n]; ok {
 			return p
 		}
-		p := &stepPair{sandboxes: n}
+		p := &stepPair{}
 		byCount[n] = p
 		return p
 	}
-	for _, st := range baseSteps {
-		p := get(st.LiveSandboxes)
-		p.bPing = st.PingP99Ms
-		p.bMem = st.DeltaMemAvailableMiBPerSbx
-		p.bPSS = st.FCPssMiBPerSbx
-		if baseMem != nil {
-			if snap := nearestMemorySnapshot(baseMem.StepSnapshots, st.LiveSandboxes); snap != nil {
-				p.bMem = snap.HostMemAvailableDeltaMiBPerSandbox
-				p.bPSS = snap.FirecrackerPSSMiBPerSandbox
-			}
-		}
+	for _, st := range densityMemorySteps(baseSteps, baseMem) {
+		get(st.LiveSandboxes).base = st
 	}
-	for _, st := range candSteps {
-		p := get(st.LiveSandboxes)
-		p.cPing = st.PingP99Ms
-		p.cMem = st.DeltaMemAvailableMiBPerSbx
-		p.cPSS = st.FCPssMiBPerSbx
-		if candMem != nil {
-			if snap := nearestMemorySnapshot(candMem.StepSnapshots, st.LiveSandboxes); snap != nil {
-				p.cMem = snap.HostMemAvailableDeltaMiBPerSandbox
-				p.cPSS = snap.FirecrackerPSSMiBPerSandbox
-			}
-		}
-	}
-	if len(byCount) == 0 {
-		if baseMem != nil {
-			for _, s := range baseMem.StepSnapshots {
-				p := get(s.FirecrackerCount)
-				p.bMem = s.HostMemAvailableDeltaMiBPerSandbox
-				p.bPSS = s.FirecrackerPSSMiBPerSandbox
-			}
-		}
-		if candMem != nil {
-			for _, s := range candMem.StepSnapshots {
-				p := get(s.FirecrackerCount)
-				p.cMem = s.HostMemAvailableDeltaMiBPerSandbox
-				p.cPSS = s.FirecrackerPSSMiBPerSandbox
-			}
-		}
+	for _, st := range densityMemorySteps(candSteps, candMem) {
+		get(st.LiveSandboxes).cand = st
 	}
 	keys := make([]int, 0, len(byCount))
 	for k := range byCount {
@@ -738,23 +710,17 @@ func renderCompareDensitySection(baseLabel, candLabel string, baseSteps, candSte
 
 	var rows strings.Builder
 	for _, k := range keys {
-		p := byCount[k]
-		pingCell := fmt.Sprintf("%.2f → %.2f ms", p.bPing, p.cPing)
-		if p.bPing == 0 && p.cPing == 0 {
+		b, c := byCount[k].base, byCount[k].cand
+		pingCell := fmt.Sprintf("%.2f → %.2f ms", b.PingP99Ms, c.PingP99Ms)
+		if b.PingP99Ms == 0 && c.PingP99Ms == 0 {
 			pingCell = "-"
 		}
-		memCell := fmt.Sprintf("%.2f → %.2f MiB", p.bMem, p.cMem)
-		if p.bMem == 0 && p.cMem == 0 {
-			memCell = "-"
-		}
-		pssCell := fmt.Sprintf("%.2f → %.2f MiB", p.bPSS, p.cPSS)
-		if p.bPSS == 0 && p.cPSS == 0 {
+		memCell := fmt.Sprintf("%s → %s", b.hostMemoryLabel(" MiB"), c.hostMemoryLabel(" MiB"))
+		pssCell := fmt.Sprintf("%.2f → %.2f MiB", b.FCPssMiBPerSbx, c.FCPssMiBPerSbx)
+		if b.FCPssMiBPerSbx == 0 && c.FCPssMiBPerSbx == 0 {
 			pssCell = "-"
 		}
-		deltaMem := "-"
-		if p.bMem > 0 && p.cMem > 0 {
-			deltaMem, _ = formatDeltaHTML(p.bMem, p.cMem, false)
-		}
+		deltaMem, _ := formatHostMemoryChange(b, c)
 		rows.WriteString(fmt.Sprintf(`<tr><td><strong>%d</strong></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
 			k, pingCell, memCell, deltaMem, pssCell))
 	}

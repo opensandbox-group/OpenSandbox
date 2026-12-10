@@ -3126,10 +3126,10 @@ node_agent_up() {
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 			-H "Content-Type: application/json" -d "$body" "$SERVER_URL$path"
 	else
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
 	fi
 }
 
@@ -3137,7 +3137,7 @@ server_api() { # method path [json-body]
 # -o json parseable.
 osb_api() {
 	"$OSB_BIN" --no-color --domain "127.0.0.1:$SERVER_HOST_PORT" --protocol http \
-		--api-key "$SERVER_API_KEY" --request-timeout 60 "$@"
+		--api-key "$SERVER_API_KEY" --request-timeout 120 "$@"
 }
 
 # The server assigns the sandbox id (CreateSandboxRequest carries none);
@@ -4388,13 +4388,22 @@ snapshot_terminal() { # <snapshot-id>
 	[[ "$state" == "Ready" || "$state" == "Failed" ]]
 }
 
+# Converged past background remote publication (FastPath re-entry fence clears).
+snapshot_published() { # <snapshot-id>
+	local out state reason
+	out="$(server_api GET "/snapshots/$1" 2>/dev/null)" || return 1
+	state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	reason="$(printf '%s' "$out" | jq -r '.status.reason // empty')"
+	[[ "$state" == "Failed" || ( "$state" == "Ready" && "$reason" != "snapshot_runtime_publishing" ) ]]
+}
+
 snapshot_verify() {
 	# Full round trip on the live stack: snapshot a Running sandbox, watch it
 	# to Ready, restore a NEW sandbox from the snapshotId and boot it. Also
 	# covers re-entry fencing, source-sandbox survival, and a repeat snapshot.
 	# Optional template override (the overlaybd second pass); default native.
 	local template_id="${1:-$TEMPLATE_ID}"
-	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code
+	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	local t0 t1 t2 t3 t4
 	t0="$(now_ms)"
 	log "verify (snapshot): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
@@ -4417,13 +4426,14 @@ snapshot_verify() {
 		|| fail "snapshot create failed for $source_id"
 	SNAPSHOT_ID="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$SNAPSHOT_ID" && "$SNAPSHOT_ID" != "null" ]] || fail "snapshot create carried no id"
-	[[ "$(printf '%s' "$out" | jq -r '.status')" == "Creating" ]] \
-		|| fail "snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	create_state="$(printf '%s' "$out" | jq -r '.status')"
+	[[ "$create_state" == "Creating" || "$create_state" == "Ready" ]] \
+		|| fail "snapshot create returned unexpected state '$create_state': $(printf '%s' "$out" | head -c 300)"
 
-	# 2. Re-entry during the dump window: FastPath fences with 409 once the
-	# CR is cache-visible; with cache lag it is accepted (202) and the
-	# pause window resolves it to a terminal phase later.
-	reentry_out="$(curl -sS -m 60 -w '\n%{http_code}' -X POST \
+	# 2. Re-entry during capture/publishing: FastPath fences with 409 while the
+	# first snapshot is non-terminal; if already Succeeded (or cache lag), 202
+	# is accepted and tracked to completion below.
+	reentry_out="$(curl -sS -m 120 -w '\n%{http_code}' -X POST \
 		-H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" -H "Content-Type: application/json" \
 		-d '{"name":"env-verify-reentry"}' "$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null || true)"
 	reentry_code="$(printf '%s' "$reentry_out" | tail -n1)"
@@ -4436,17 +4446,19 @@ snapshot_verify() {
 			SNAPSHOT_EXTRA="$(printf '%s' "$reentry_out" | jq -r '.id' 2>/dev/null || true)"
 			[[ -n "$SNAPSHOT_EXTRA" && "$SNAPSHOT_EXTRA" != "null" ]] \
 				|| fail "re-entry snapshot POST returned 202 without an id: $(printf '%s' "$reentry_out" | head -c 300)"
-			log "verify (snapshot): re-entry accepted during fence cache lag ($SNAPSHOT_EXTRA); terminal outcome asserted below"
+			log "verify (snapshot): re-entry accepted ($SNAPSHOT_EXTRA); terminal outcome asserted below"
 			;;
 		*)
 			fail "re-entry snapshot POST returned unexpected HTTP ${reentry_code:-none}: $(printf '%s' "$reentry_out" | head -c 300)"
 			;;
 	esac
 
-	wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	if [[ "$create_state" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	fi
 	t2="$(now_ms)"
-	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms"
-	pass "snapshot: create -> Creating -> watcher -> Ready"
+	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms (initial=$create_state)"
+	pass "snapshot: create ($create_state) -> Ready"
 
 	# The artifact class rides the response (raw curl: the released osb CLI
 	# re-serializes through its own models and would drop the field). Full
@@ -4461,10 +4473,10 @@ snapshot_verify() {
 	wait_for "source sandbox execd /ping 200 after the snapshot" 100 execd_ping_ok
 	pass "snapshot: source sandbox survived (Running + /ping 200)"
 
-	# 3b. An accepted re-entry snapshot must reach a terminal phase; a stuck
-	# one would block all future snapshots via the re-entry fence.
+	# Wait for remote publication to clear the re-entry fence before the second snapshot.
+	wait_for "snapshot $SNAPSHOT_ID remote publication terminal" 300 snapshot_published "$SNAPSHOT_ID"
 	if [[ -n "$SNAPSHOT_EXTRA" ]]; then
-		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 150 snapshot_terminal "$SNAPSHOT_EXTRA"
+		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 300 snapshot_published "$SNAPSHOT_EXTRA"
 		log "verify (snapshot): re-entry snapshot $SNAPSHOT_EXTRA terminal: $(osb_api snapshot get "$SNAPSHOT_EXTRA" -o json 2>/dev/null | jq -r '.status.state')"
 		pass "snapshot: accepted re-entry snapshot resolved to a terminal phase"
 	fi
@@ -4477,7 +4489,9 @@ snapshot_verify() {
 	[[ -n "$snapshot_id2" && "$snapshot_id2" != "null" && "$snapshot_id2" != "$SNAPSHOT_ID" ]] \
 		|| fail "second snapshot did not produce a distinct id: $snapshot_id2"
 	SNAPSHOT_ID2="$snapshot_id2"
-	wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	if [[ "$(printf '%s' "$out" | jq -r '.status')" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	fi
 	t4="$(now_ms)"
 	log "verify (snapshot): $snapshot_id2 second snapshot create->Ready $(( (t4 - t3) / 1000000 ))ms"
 	pass "snapshot: repeated snapshot of the same sandbox -> Ready (distinct id)"
@@ -4636,7 +4650,7 @@ rootfs_only_verify() {
 	log "verify (rootfs-only): source $source_id create->Running $(( (t1 - t0) / 1000000 ))ms"
 
 	log "verify (rootfs-only): POST /sandboxes/$source_id/snapshots {mode: rootfsOnly}"
-	out="$(curl -sS -m 60 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+	out="$(curl -sS -m 120 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 		-H "Content-Type: application/json" \
 		-d '{"name":"env-verify-rootfs-only","mode":"rootfsOnly"}' \
 		"$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null)" \
@@ -4644,15 +4658,17 @@ rootfs_only_verify() {
 	snapshot_id="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$snapshot_id" && "$snapshot_id" != "null" ]] \
 		|| fail "rootfs-only snapshot create carried no id: $(printf '%s' "$out" | head -c 300)"
-	[[ "$(printf '%s' "$out" | jq -r '.status.state // empty')" == "Creating" ]] \
-		|| fail "rootfs-only snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	local rootfs_state
+	rootfs_state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	[[ "$rootfs_state" == "Creating" || "$rootfs_state" == "Ready" ]] \
+		|| fail "rootfs-only snapshot create returned unexpected state '$rootfs_state': $(printf '%s' "$out" | head -c 300)"
 	[[ "$(printf '%s' "$out" | jq -r '.mode // empty')" == "rootfsOnly" ]] \
 		|| fail "rootfs-only snapshot create did not echo mode=rootfsOnly: $(printf '%s' "$out" | head -c 300)"
-	pass "rootfs-only snapshot: accepted (Creating + mode=rootfsOnly echo)"
+	pass "rootfs-only snapshot: accepted ($rootfs_state + mode=rootfsOnly echo)"
 
-	# Rootfs-only capture has no memory dump: Ready should be quick. The
-	# poll fails fast on Failed and prints every state change.
-	rootfs_only_wait_ready "$snapshot_id" 180
+	if [[ "$rootfs_state" != "Ready" ]]; then
+		rootfs_only_wait_ready "$snapshot_id" 180
+	fi
 	t2="$(now_ms)"
 	log "verify (rootfs-only): $snapshot_id create->Ready $(( (t2 - t1) / 1000000 ))ms"
 

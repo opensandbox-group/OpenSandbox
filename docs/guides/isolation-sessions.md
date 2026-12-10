@@ -408,9 +408,9 @@ Point execd at an optional TOML file:
 # Parent directory for per-session overlay upper dirs.
 upper_root = "/var/lib/execd/isolation"
 
-# Allocation-time threshold for total overlay upper-directory size (bytes).
-# Existing sessions can write beyond this value.
-# Default: 8 GiB. Set to 0 to disable the allocation check.
+# Soft allocation-time threshold for total overlay upper-directory size (bytes),
+# sampled asynchronously on a 5 s cache TTL. Existing sessions can write beyond
+# this value. Default: 8 GiB. Set to 0 to disable the allocation check.
 upper_max_bytes = 8589934592  # 8 GiB
 
 # Sources allowed for extra_writable / binds (symlink-resolved).
@@ -420,7 +420,7 @@ allowed_writable = ["/workspace", "/mnt", "/media", "/data"]
 
 Example: `components/execd/configs/isolation.example.toml`.
 
-`upper_max_bytes` is checked when creating an `overlay` workspace (the default mode). If a successful usage scan reports a total at or above the configured positive limit, the new session is rejected. This setting does not cap writes by existing sessions and does not apply to `rw` or `ro` workspaces.
+`upper_max_bytes` is checked when creating an `overlay` workspace (the default mode). Usage is sampled asynchronously and cached with a 5 s TTL so session creation does not block on full-tree directory walks: admissions within a sampling window are not throttled, and once a background scan commits a total at or above the configured positive limit (or encounters a fatal measurement error such as a missing in-use upper directory), subsequent session creations fail closed until usage drops below the threshold or a later scan recovers. This setting does not cap writes by existing sessions (recent writes may overshoot the threshold until the next scan completes) and does not apply to `rw` or `ro` workspaces.
 
 Deleting an overlay session can restore admission once its cleanup succeeds and total usage falls below the threshold. Deletion discards that session's private upper data, so preserve any data you need before deleting it.
 

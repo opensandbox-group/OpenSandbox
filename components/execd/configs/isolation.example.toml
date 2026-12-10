@@ -24,9 +24,11 @@
 # Parent directory for per-session overlay upper directories.
 upper_root = "/var/lib/execd/isolation"
 
-# Allocation-time threshold for total overlay upper-directory size (bytes).
-# Existing sessions can write beyond this value.
-# Default: 8 GiB. Set to 0 to disable the allocation check.
+# Soft allocation-time threshold for total overlay upper-directory size (bytes),
+# sampled asynchronously on a 5 s cache TTL. Admissions within a sampling window
+# are not blocked and existing sessions can write beyond this value; once a scan
+# commits usage at or above the limit (or fails), new sessions are rejected
+# until usage recovers. Default: 8 GiB. Set to 0 to disable the check.
 upper_max_bytes = 8589934592  # 8 GiB
 
 # Host paths callers may request via extra_writable or binds. Sources are
