@@ -41,9 +41,10 @@ var wsUpgrader = websocket.Upgrader{
 }
 
 const (
-	wsPingInterval  = 30 * time.Second
-	wsReadDeadline  = 60 * time.Second
-	wsWriteDeadline = 10 * time.Second
+	wsPingInterval      = 30 * time.Second
+	wsHeartbeatInterval = 10 * time.Second
+	wsReadDeadline      = 60 * time.Second
+	wsWriteDeadline     = 10 * time.Second
 	// wsTakeoverTimeout bounds how long a ?takeover=1 request waits for the current
 	// holder to release after being evicted, before giving up with 409.
 	wsTakeoverTimeout = 5 * time.Second
@@ -54,6 +55,10 @@ const (
 
 // PTYSessionWebSocket handles GET /pty/:sessionId/ws.
 func PTYSessionWebSocket(ctx *gin.Context) {
+	ptySessionWebSocket(ctx, wsHeartbeatInterval)
+}
+
+func ptySessionWebSocket(ctx *gin.Context, heartbeatInterval time.Duration) {
 	id := ctx.Param("sessionId")
 	if id == "" {
 		ctx.JSON(http.StatusBadRequest, model.ErrorResponse{
@@ -110,6 +115,7 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 	// defer below), only after all pump goroutines have exited.
 
 	pipeMode := ctx.Query("pty") == "0"
+	heartbeat := ctx.Query("heartbeat") == "1"
 	since := queryInt64(ctx.Query("since"), 0)
 
 	if !session.IsRunning() {
@@ -227,6 +233,7 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 		SessionID: id,
 		Mode:      mode,
 		Role:      "holder",
+		Heartbeat: heartbeat,
 	}); err2 != nil {
 		log.Warn("pty ws: send connected session=%s: %v", id, err2)
 		return
@@ -244,6 +251,11 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 
 	// 10a. RFC 6455 binary ping goroutine (30 s interval).
 	safego.Go(func() { ptyPingLoop(conn, &connMu, cancelCh, cancelOnce) })
+	if heartbeat {
+		// A foreground process can block WriteStdin in the client read
+		// loop; heartbeat delivery must not depend on that loop.
+		safego.Go(func() { ptyHeartbeatLoop(heartbeatInterval, writeJSON, cancelCh, cancelOnce) })
+	}
 
 	// 10b. Launch stdout pump.
 	pumpWg.Add(1)
@@ -602,6 +614,22 @@ func ptyPingLoop(conn *websocket.Conn, connMu *sync.Mutex, cancelCh <-chan struc
 			pingErr := conn.WriteMessage(websocket.PingMessage, nil)
 			connMu.Unlock()
 			if pingErr != nil {
+				cancelOnce()
+				return
+			}
+		}
+	}
+}
+
+func ptyHeartbeatLoop(interval time.Duration, writeJSON func(any) error, cancelCh <-chan struct{}, cancelOnce func()) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-cancelCh:
+			return
+		case <-t.C:
+			if err := writeJSON(model.ServerFrame{Type: "heartbeat"}); err != nil {
 				cancelOnce()
 				return
 			}

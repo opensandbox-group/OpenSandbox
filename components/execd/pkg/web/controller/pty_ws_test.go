@@ -485,7 +485,8 @@ func TestPTYWS_PingPong(t *testing.T) {
 
 	id := ptyCreateSession(t, srv)
 	conn := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "")
-	ptyWaitFrame(t, conn, "connected", 10*time.Second)
+	connected := ptyWaitFrame(t, conn, "connected", 10*time.Second)
+	require.False(t, connected.Heartbeat)
 
 	require.NoError(t, conn.WriteJSON(model.ClientFrame{Type: "ping"}))
 	f := ptyWaitFrame(t, conn, "pong", 5*time.Second)
@@ -567,6 +568,50 @@ func newFakePTYSessionServer(t *testing.T, session runtime.PTYSession) *httptest
 	srv := httptest.NewServer(buildPTYRouter())
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+type pausedInputPTYSession struct {
+	*exitedPipePTYSession
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (s *pausedInputPTYSession) WriteStdin(p []byte) (int, error) {
+	close(s.started)
+	<-s.resume
+	return len(p), nil
+}
+
+func TestPTYWS_HeartbeatWhileStdinIsBlocked(t *testing.T) {
+	session := &pausedInputPTYSession{
+		exitedPipePTYSession: newExitedPipePTYSession(),
+		started:              make(chan struct{}),
+		resume:               make(chan struct{}),
+	}
+	prev := codeRunner
+	codeRunner = &fakePTYSessionRunner{codeExecutionRunner: runtime.NewController("", ""), session: session}
+	t.Cleanup(func() { codeRunner = prev })
+	router := gin.New()
+	router.GET("/pty/:sessionId/ws", func(ctx *gin.Context) {
+		ptySessionWebSocket(ctx, 50*time.Millisecond)
+	})
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	defer close(session.resume)
+
+	conn := wsDialPTY(t, srv.URL, "/pty/fake/ws", "heartbeat=1")
+	defer conn.Close()
+	connected := ptyWaitFrame(t, conn, "connected", 2*time.Second)
+	require.True(t, connected.Heartbeat)
+
+	ptyWriteStdin(t, conn, "hello")
+	select {
+	case <-session.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stdin write did not start")
+	}
+	ptyWaitFrame(t, conn, "heartbeat", 2*time.Second)
+	ptyWaitFrame(t, conn, "heartbeat", 2*time.Second)
 }
 
 // TestPTYWS_HolderPipeModeFlushesOutputBeforeExit reproduces issue #2643: in pipe

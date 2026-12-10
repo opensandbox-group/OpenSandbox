@@ -25,7 +25,7 @@ import os
 import signal
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from typing import IO, Protocol
 
@@ -45,11 +45,11 @@ BIN_REPLAY = 0x03
 
 # End-to-end application heartbeat. L7 proxies answer RFC 6455 pings locally,
 # so only a frame produced by execd proves the sandbox is still alive.
-PTY_HEARTBEAT_INTERVAL_SECONDS = 10.0
 PTY_HEARTBEAT_TIMEOUT_SECONDS = 30.0
 # Bound the close handshake and best-effort teardown on a dead socket so raw
 # mode is restored promptly instead of waiting on the full request timeout.
 PTY_CLOSE_TIMEOUT_SECONDS = 2.0
+PTY_ESCAPE_FLUSH_TIMEOUT_SECONDS = 0.25
 PTY_TEARDOWN_TIMEOUT_SECONDS = 2.0
 
 ReadFn = Callable[[], Awaitable[bytes]]
@@ -228,6 +228,10 @@ async def _pump_stdin(
 
     Returns ``True`` when the user requested a local disconnect.
     """
+    async def send_stdin(data: bytes) -> None:
+        async with send_lock:
+            await ws.send(bytes([BIN_STDIN]) + data)
+
     escape = _LocalEscape()
     while True:
         data = await stdin_read()
@@ -235,12 +239,18 @@ async def _pump_stdin(
             return False
         data, disconnect = escape.feed(data)
         if disconnect:
+            if data:
+                # Preserve input coalesced with the escape, but escape still
+                # needs to work when the connection cannot accept that input.
+                with suppress(asyncio.TimeoutError, websockets.ConnectionClosed):
+                    await asyncio.wait_for(
+                        send_stdin(data), timeout=PTY_ESCAPE_FLUSH_TIMEOUT_SECONDS
+                    )
             return True
         if not data:
             continue
         try:
-            async with send_lock:
-                await ws.send(bytes([BIN_STDIN]) + data)
+            await send_stdin(data)
         except websockets.ConnectionClosed:
             return False
 
@@ -259,9 +269,10 @@ async def stream_pty(
     lock = send_lock or asyncio.Lock()
     loop = asyncio.get_running_loop()
     last_activity = loop.time()
+    heartbeat_expected = True
 
     async def read_ws() -> None:
-        nonlocal exit_code, last_activity
+        nonlocal exit_code, last_activity, heartbeat_expected
         try:
             async for message in ws:
                 last_activity = loop.time()
@@ -279,6 +290,10 @@ async def stream_pty(
                     except json.JSONDecodeError:
                         continue
                     frame_type = frame.get("type")
+                    if frame_type == "connected":
+                        # Older execd can stop answering client pings while
+                        # the PTY is still alive and waiting to read stdin.
+                        heartbeat_expected = frame.get("heartbeat") is True
                     if frame_type == "exit":
                         exit_code = int(frame.get("exit_code") or 0)
                         return
@@ -292,22 +307,19 @@ async def stream_pty(
             # Abnormal close (e.g. execd START_FAILED): keep collected state.
             pass
 
-    async def heartbeat() -> bool:
-        """Send end-to-end pings; return ``True`` when the sandbox goes silent."""
-        while True:
-            await asyncio.sleep(PTY_HEARTBEAT_INTERVAL_SECONDS)
-            if loop.time() - last_activity >= PTY_HEARTBEAT_TIMEOUT_SECONDS:
+    async def watchdog() -> bool:
+        # No dependency on the send lock or socket's outbound buffer.
+        while heartbeat_expected:
+            remaining = last_activity + PTY_HEARTBEAT_TIMEOUT_SECONDS - loop.time()
+            if remaining <= 0:
                 return True
-            try:
-                async with lock:
-                    await ws.send(json.dumps({"type": "ping"}))
-            except websockets.ConnectionClosed:
-                return False
+            await asyncio.sleep(remaining)
+        return False
 
     read_task = asyncio.create_task(read_ws())
     stdin_task = asyncio.create_task(_pump_stdin(ws, lock, stdin_read))
-    heartbeat_task = asyncio.create_task(heartbeat())
-    pending = {read_task, stdin_task, heartbeat_task}
+    watchdog_task = asyncio.create_task(watchdog())
+    pending = {read_task, stdin_task, watchdog_task}
     try:
         # Give the stdin pump a head start before the read loop drains frames.
         await asyncio.sleep(0)
@@ -319,8 +331,7 @@ async def stream_pty(
             if read_task in done:
                 read_task.result()
                 break
-            if heartbeat_task in done:
-                heartbeat_task.result()
+            if watchdog_task in done and watchdog_task.result():
                 break
             if (
                 stdin_task in done
@@ -330,7 +341,7 @@ async def stream_pty(
             ):
                 break
     finally:
-        tasks = (read_task, stdin_task, heartbeat_task)
+        tasks = (read_task, stdin_task, watchdog_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -373,7 +384,7 @@ async def _connect_and_stream(
                 return
             await send_frame(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
 
-        await send_resize()
+        initial_resize = asyncio.create_task(send_resize())
         loop = asyncio.get_running_loop()
         has_winch = hasattr(signal, "SIGWINCH")
         if has_winch:
@@ -397,6 +408,9 @@ async def _connect_and_stream(
         finally:
             if has_winch:
                 loop.remove_signal_handler(signal.SIGWINCH)
+            initial_resize.cancel()
+            with suppress(asyncio.CancelledError):
+                await initial_resize
 
 
 def _require_posix_tty() -> None:
@@ -464,7 +478,7 @@ def terminal(
         with _raw_mode(stdin_fd):
             exit_code, errors = asyncio.run(
                 _connect_and_stream(
-                    f"{ws_url}/pty/{session_id}/ws",
+                    f"{ws_url}/pty/{session_id}/ws?heartbeat=1",
                     headers,
                     stdin_read=stdin_read,
                     stdout_write=stdout_write,

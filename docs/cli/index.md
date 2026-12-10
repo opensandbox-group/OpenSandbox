@@ -301,7 +301,7 @@ osb terminal <sandbox-id>
 osb terminal <sandbox-id> -w /workspace
 ```
 
-Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the connection drops while the shell is still running, the session is kept server-side and its id is printed so it can be inspected or removed via the execd API; a clean exit tears the session down. An application-level heartbeat ends the session when the sandbox stops responding instead of leaving the terminal frozen; press Enter then `~.` to disconnect locally at any time, or type `~~` to send a literal `~`.
+Requires an interactive TTY, and is supported on Unix, macOS, and Linux. If the connection drops while the shell is still running, the session is kept server-side and its id is printed so it can be inspected or removed via the execd API; a clean exit tears the session down. With an execd version that supports PTY heartbeats, the CLI disconnects after 30 seconds without an incoming frame; older versions rely on the WebSocket keepalive. Press Enter then `~.` to disconnect locally, or type `~~` to send a literal `~`.
 
 ### Work with files
 

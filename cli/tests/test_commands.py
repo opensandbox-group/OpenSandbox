@@ -2327,7 +2327,7 @@ class TestTerminal:
         self, runner: CliRunner
     ) -> None:
         incoming = [
-            '{"type":"connected","mode":"pty","role":"holder"}',
+            '{"type":"connected","mode":"pty","role":"holder","heartbeat":true}',
             b"\x01hello",
             _replay_frame(b" world"),
             '{"type":"exit","exit_code":7}',
@@ -2348,7 +2348,7 @@ class TestTerminal:
         assert create.call_args.args[0] == "http://execd.example:44772"
         assert create.call_args.kwargs["workdir"] is None
         assert connect_calls == [
-            ("ws://execd.example:44772/pty/sess-1/ws", {"User-Agent": "osb-test"})
+            ("ws://execd.example:44772/pty/sess-1/ws?heartbeat=1", {"User-Agent": "osb-test"})
         ]
         assert delete.call_args.args[2] == "sess-1"
 
@@ -2419,7 +2419,7 @@ class TestTerminal:
 
         assert result.exit_code == 0
         assert create.call_args.args[0] == http_base
-        assert connect_calls[0][0] == f"{ws_base}/pty/sess-1/ws"
+        assert connect_calls[0][0] == f"{ws_base}/pty/sess-1/ws?heartbeat=1"
         assert delete.call_args.args[0] == http_base
 
 
@@ -2463,11 +2463,6 @@ class TestStreamPTY:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
-            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL_SECONDS",
-            0.01,
-            raising=False,
-        )
-        monkeypatch.setattr(
             "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS",
             0.05,
             raising=False,
@@ -2488,16 +2483,11 @@ class TestStreamPTY:
 
         (exit_code, errors), ws = asyncio.run(scenario())
         assert (exit_code, errors) == (None, [])
-        assert '{"type": "ping"}' in ws.sent
+        assert ws.sent == []
 
     def test_heartbeat_liveness_resets_on_incoming_frames(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(
-            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL_SECONDS",
-            0.01,
-            raising=False,
-        )
         monkeypatch.setattr(
             "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS",
             0.06,
@@ -2505,24 +2495,97 @@ class TestStreamPTY:
         )
 
         async def scenario():
-            ws = _ScriptedPTYWebSocket([(0.02, '{"type":"pong"}')] * 5)
+            ws = _ScriptedPTYWebSocket(
+                [(0, '{"type":"connected","heartbeat":true}')]
+                + [(0.02, '{"type":"heartbeat"}')] * 5
+                + [(0.02, '{"type":"exit","exit_code":7}')]
+            )
 
             async def stdin_read() -> bytes:
                 return b""
 
             chunks = bytearray()
-            await asyncio.wait_for(
+            return await asyncio.wait_for(
                 stream_pty(ws, stdin_read=stdin_read, stdout_write=chunks.extend),
                 timeout=1.0,
             )
-            return ws
 
-        assert asyncio.run(scenario()).delivered == 5
+        assert asyncio.run(scenario()) == (7, [])
 
-    def test_local_escape_disconnects_without_forwarding_the_sequence(self) -> None:
+    @pytest.mark.parametrize("blocked", ["lock", "send"])
+    def test_heartbeat_deadline_ignores_blocked_outbound_writes(
+        self, monkeypatch: pytest.MonkeyPatch, blocked: str
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS", 0.05
+        )
+
+        async def scenario() -> None:
+            send_started = asyncio.Event()
+            send_cancelled = asyncio.Event()
+            send_lock = asyncio.Lock()
+            if blocked == "lock":
+                await send_lock.acquire()
+
+            class BlockedWebSocket(_HangingPTYWebSocket):
+                async def send(self, data: object) -> None:
+                    send_started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        send_cancelled.set()
+
+            stdin_requested = asyncio.Event()
+
+            async def stdin_read() -> bytes:
+                stdin_requested.set()
+                return b"echo hi\r"
+
+            result = await asyncio.wait_for(
+                stream_pty(
+                    BlockedWebSocket(),
+                    stdin_read=stdin_read,
+                    stdout_write=lambda _: None,
+                    send_lock=send_lock,
+                ),
+                timeout=1.0,
+            )
+            assert result == (None, [])
+            assert stdin_requested.is_set()
+            assert send_started.is_set() == (blocked == "send")
+            assert send_cancelled.is_set() == (blocked == "send")
+
+        asyncio.run(scenario())
+
+    def test_legacy_execd_without_heartbeat_can_delay_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT_SECONDS", 0.02
+        )
+
+        async def scenario() -> tuple[int | None, list[str]]:
+            ws = _ScriptedPTYWebSocket(
+                [(0, '{"type":"connected"}'), (0.06, '{"type":"exit","exit_code":7}')]
+            )
+
+            async def stdin_read() -> bytes:
+                return b""
+
+            return await asyncio.wait_for(
+                stream_pty(ws, stdin_read=stdin_read, stdout_write=lambda _: None),
+                timeout=1.0,
+            )
+
+        assert asyncio.run(scenario()) == (7, [])
+
+    @pytest.mark.parametrize("input_chunks", [[b"echo hi\r~.trailing"], [b"echo hi\r", b"~."]])
+    def test_local_escape_preserves_input_before_escape(
+        self, input_chunks: list[bytes]
+    ) -> None:
         async def scenario():
             ws = _HangingPTYWebSocket()
-            chunks = [b"\r~."]
+            chunks = list(input_chunks)
 
             async def stdin_read() -> bytes:
                 return chunks.pop(0) if chunks else b""
@@ -2533,7 +2596,37 @@ class TestStreamPTY:
             )
             return result, ws.sent
 
-        assert asyncio.run(scenario()) == ((None, []), [])
+        assert asyncio.run(scenario()) == ((None, []), [b"\x00echo hi\r"])
+
+    def test_local_escape_does_not_wait_for_blocked_prefix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_ESCAPE_FLUSH_TIMEOUT_SECONDS", 0.02
+        )
+
+        async def scenario() -> None:
+            send_cancelled = asyncio.Event()
+
+            class BlockedWebSocket(_HangingPTYWebSocket):
+                async def send(self, data: object) -> None:
+                    assert data == b"\x00echo hi\r"
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        send_cancelled.set()
+
+            async def stdin_read() -> bytes:
+                return b"echo hi\r~."
+
+            result = await asyncio.wait_for(
+                stream_pty(BlockedWebSocket(), stdin_read=stdin_read, stdout_write=lambda _: None),
+                timeout=1.0,
+            )
+            assert result == (None, [])
+            assert send_cancelled.is_set()
+
+        asyncio.run(scenario())
 
     def test_double_escape_sends_a_literal_tilde(self) -> None:
         async def scenario():
