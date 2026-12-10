@@ -163,15 +163,15 @@ func main() {
 	}
 
 	const (
-		sbxID          = "550e8400-e29b-41d4-a716-446655440000"
-		sidecarKid     = "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6"
-		poolKid        = "pool.pool-a.v2"
-		dottedPoolKid  = "pool.team.a.v1"
-		issuer         = "opensandbox"
-		aud            = "credential-resolver@https://resolver.internal"
-		iat            = int64(1790000000)
-		exp            = int64(1790000900)
-		jti            = "kX9sT2vZ8qLm4NpR6wYb3A"
+		sbxID         = "550e8400-e29b-41d4-a716-446655440000"
+		sidecarKid    = "sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6"
+		poolKid       = "pool.pool-a.v2"
+		dottedPoolKid = "pool.team.a.v1"
+		issuer        = "opensandbox"
+		aud           = "credential-resolver@https://resolver.internal"
+		iat           = int64(1790000000)
+		exp           = int64(1790000900)
+		jti           = "kX9sT2vZ8qLm4NpR6wYb3A"
 	)
 
 	baseClaims := func(sub string) map[string]any {
