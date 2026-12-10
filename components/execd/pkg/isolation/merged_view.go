@@ -422,7 +422,8 @@ func (m *MergedView) Remove(path string) error {
 
 	if m.UpperDir != "" {
 		upperPath := m.resolveUpper(rel)
-		if _, err := os.Stat(upperPath); err == nil {
+		_, err = os.Stat(upperPath)
+		if err == nil {
 			if err := os.Remove(upperPath); err != nil {
 				return err
 			}
@@ -432,18 +433,20 @@ func (m *MergedView) Remove(path string) error {
 			}
 			return nil
 		}
+		// Only a missing upper entry means the file may be in lower alone.
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 	}
 
 	// File exists only in lower — create whiteout to mask it.
-	lowerPath := m.resolveLower(rel)
-	if _, err := os.Stat(lowerPath); err == nil {
-		if m.UpperDir == "" {
-			return fmt.Errorf("remove denied: no upper directory")
-		}
-		return m.createWhiteout(rel)
+	if _, err := os.Stat(m.resolveLower(rel)); err != nil {
+		return err
 	}
-
-	return fs.ErrNotExist
+	if m.UpperDir == "" {
+		return fmt.Errorf("remove denied: no upper directory")
+	}
+	return m.createWhiteout(rel)
 }
 
 // RemoveAll deletes a path recursively. In overlay mode, removes the upper
