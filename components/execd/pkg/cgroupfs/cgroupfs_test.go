@@ -209,6 +209,45 @@ func TestDir(t *testing.T) {
 	}
 }
 
+func TestSubmountCoverage(t *testing.T) {
+	const mountinfo = `33 31 0:15 /delegated /sys/fs/cgroup rw - cgroup2 cgroup rw
+31 24 0:15 / /sys/fs/cgroup rw - cgroup2 cgroup rw
+32 31 0:15 /elsewhere /sys/fs/cgroup/hidden rw - cgroup2 cgroup rw
+34 33 0:16 / /sys/fs/cgroup/child\040dir rw - tmpfs tmpfs rw
+35 34 0:17 / /sys/fs/cgroup/child\040dir/nested rw - tmpfs tmpfs rw
+36 33 0:15 /elsewhere/cpu.max /sys/fs/cgroup/base/cpu.max rw - cgroup2 cgroup rw
+37 24 0:18 / /sys/fs/cgroup-other rw - tmpfs tmpfs rw
+`
+	covers := SubmountCoverage([]byte(mountinfo), "/sys/fs/cgroup")
+	if covers == nil {
+		t.Fatal("mount missing from coverage")
+	}
+	if got := Dir([]byte(mountinfo), "/sys/fs/cgroup", "/delegated/base"); got != "/sys/fs/cgroup/base" {
+		t.Errorf("Dir used the covered mount: %s", got)
+	}
+	for _, tt := range []struct {
+		path string
+		want bool
+	}{
+		{"/sys/fs/cgroup", false},
+		{"/sys/fs/cgroup/child dir", true},
+		{"/sys/fs/cgroup/child dir/nested/base", true},
+		{"/sys/fs/cgroup/child dir-other/base", false},
+		{"/sys/fs/cgroup/hidden/base", false},
+		{"/sys/fs/cgroup/base", false},
+		{"/sys/fs/cgroup/base/cpu.max", true},
+		{"/sys/fs/cgroup/base/memory.max", false},
+		{"/sys/fs/cgroup-other", false},
+	} {
+		if got := covers(tt.path); got != tt.want {
+			t.Errorf("coverage of %q = %t, want %t", tt.path, got, tt.want)
+		}
+	}
+	if SubmountCoverage([]byte(mountinfo), "/missing") != nil || SubmountCoverage(nil, "/sys/fs/cgroup") != nil {
+		t.Error("coverage available without a matching mountinfo entry")
+	}
+}
+
 func TestSandboxV2Scope(t *testing.T) {
 	t.Cleanup(ResetSandboxV2Scope)
 	ResetSandboxV2Scope()

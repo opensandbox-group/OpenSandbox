@@ -24,6 +24,7 @@
 #   6. Workload-contained OOM kill leaving execd healthy
 #   7. CPU throttling counters for base and workload quotas
 #   8. Base throttling and system OOM detection after partial QoS setup
+#   9. Visible ancestor budgets, workload throttling and workload-contained OOM
 #
 # Prerequisites: docker (with cgroup v2), go
 #
@@ -260,15 +261,20 @@ cat >"${TMP_DIR}/verify-throttling.sh" <<'EOF'
 set -eu
 
 echo "=== Verify CPU throttling attribution (${QOS_SMOKE_MODE}) ==="
-CGROUP_BASE=/sys/fs/cgroup
+CGROUP_ROOT=/sys/fs/cgroup
+CGROUP_BASE="${CGROUP_ROOT}/sandbox"
+# nsdelegate can prevent limit writes at the cgroup namespace root.
+mkdir "${CGROUP_ROOT}/runner" "${CGROUP_BASE}"
+printf '0\n' >"${CGROUP_ROOT}/runner/cgroup.procs"
+printf '+cpu +memory +pids\n' >"${CGROUP_ROOT}/cgroup.subtree_control"
 if [ "${QOS_SMOKE_MODE}" = degraded ]; then
-  mkdir "${CGROUP_BASE}/runner" "${CGROUP_BASE}/sandbox"
-  printf '0\n' >"${CGROUP_BASE}/runner/cgroup.procs"
-  printf '+cpu +memory +pids\n' >"${CGROUP_BASE}/cgroup.subtree_control"
-  CGROUP_BASE="${CGROUP_BASE}/sandbox"
   printf '1\n' >"${CGROUP_BASE}/cgroup.max.descendants"
   # Emulate memory_localevents for the base in this mount namespace.
   mount --bind "${CGROUP_BASE}/memory.events.local" "${CGROUP_BASE}/memory.events"
+else
+  for control in cpu.max memory.max pids.max; do
+    cat "${CGROUP_ROOT}/${control}" >"${CGROUP_BASE}/${control}"
+  done
 fi
 export CGROUP_BASE
 
@@ -282,9 +288,7 @@ workload_cpu_max_percent = 50
 TOML
 
 (
-  if [ "${QOS_SMOKE_MODE}" = degraded ]; then
-    printf '0\n' >"${CGROUP_BASE}/cgroup.procs"
-  fi
+  printf '0\n' >"${CGROUP_BASE}/cgroup.procs"
   EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-throttling.toml \
     exec /usr/local/bin/execd --init --port 44774 -- /bin/sleep 300
 ) >/tmp/execd-throttling.log 2>&1 &
@@ -431,6 +435,152 @@ echo "=== CPU THROTTLING ATTRIBUTION CHECKS PASSED ==="
 EOF
 chmod +x "${TMP_DIR}/verify-throttling.sh"
 
+cat >"${TMP_DIR}/verify-ancestor-budgets.sh" <<'EOF'
+#!/bin/sh
+set -eu
+
+echo "=== Verify budgets under a limited ancestor ==="
+cd /sys/fs/cgroup
+mkdir runner limit
+printf '0\n' >runner/cgroup.procs
+printf '+cpu +memory +pids\n' >cgroup.subtree_control
+printf '50000 50000\n' >limit/cpu.max
+printf '268435456\n' >limit/memory.max
+printf '+cpu +memory +pids\n' >limit/cgroup.subtree_control
+mkdir limit/base
+printf '256\n' >limit/base/pids.max
+
+cat >/tmp/isolation-ancestor.toml <<'TOML'
+[qos]
+entrypoint = "high"
+
+[qos.cgroup]
+enabled = true
+workload_cpu_max_percent = 50
+TOML
+
+(
+  printf '0\n' >limit/base/cgroup.procs
+  EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-ancestor.toml \
+    exec /usr/local/bin/execd --init --port 44775 -- /bin/sleep 300
+) >/tmp/execd-ancestor.log 2>&1 &
+EXECD_PID=$!
+export EXECD_PID
+trap 'kill "${EXECD_PID}" 2>/dev/null || true' EXIT
+
+if ! python3 - <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url = "http://127.0.0.1:44775"
+ancestor = Path("/sys/fs/cgroup/limit")
+base = ancestor / "base"
+system = base / "opensandbox-system"
+workload = base / "opensandbox-workload"
+execd_pid = os.environ["EXECD_PID"]
+
+def ping():
+    with urllib.request.urlopen(url + "/ping", timeout=1) as response:
+        assert response.status == 200, response.status
+
+def command(argv):
+    req = urllib.request.Request(
+        url + "/command",
+        data=json.dumps({"argv": argv, "timeout": 12000}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return response.read().decode()
+
+def counters(group, file):
+    return {k: int(v) for k, v in (line.split() for line in (group / file).read_text().splitlines())}
+
+def assert_complete(body):
+    assert '"type":"execution_complete"' in body and '"type":"error"' not in body, body
+
+for _ in range(50):
+    try:
+        ping()
+        break
+    except urllib.error.URLError:
+        time.sleep(0.1)
+else:
+    raise AssertionError("execd did not become ready")
+
+assert (base / "cpu.max").read_text().split()[0] == "max"
+assert (base / "memory.max").read_text().strip() == "max"
+budgets = tuple((group / file).read_text().strip() for group, file in (
+    (workload, "cpu.max"), (workload, "memory.max"), (system, "memory.low"),
+))
+assert budgets == ("50000 100000", "234881024", "16777216"), f"ancestor budgets: {budgets}"
+assert execd_pid in (system / "cgroup.procs").read_text().split()
+print(f"ancestor budgets: cpu.max={budgets[0]}, memory.max={budgets[1]}, memory.low={budgets[2]}", flush=True)
+
+cpu_before = [counters(group, "cpu.stat")["nr_throttled"] for group in (workload, ancestor)]
+burn = "import time\nend = time.monotonic() + 3\nwhile time.monotonic() < end: pass"
+latencies = []
+timeouts = 0
+with ThreadPoolExecutor(max_workers=1) as pool:
+    cpu_load = pool.submit(command, [sys.executable, "-c", burn])
+    for _ in range(50):
+        if (workload / "cgroup.procs").read_text().strip():
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("CPU load did not enter workload cgroup")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not cpu_load.done():
+        start = time.monotonic()
+        try:
+            ping()
+        except TimeoutError:
+            timeouts += 1
+        except urllib.error.URLError as exc:
+            if not isinstance(exc.reason, TimeoutError):
+                raise
+            timeouts += 1
+        else:
+            latencies.append((time.monotonic() - start) * 1000)
+        time.sleep(0.05)
+    assert_complete(cpu_load.result())
+
+cpu_delta = [counters(group, "cpu.stat")["nr_throttled"] - before
+             for group, before in zip((workload, ancestor), cpu_before)]
+ordered = sorted(latencies)
+p95 = f"{ordered[math.ceil(len(ordered) * 0.95) - 1]:.2f} ms" if ordered else "n/a"
+print(f"CPU nr_throttled delta: workload={cpu_delta[0]}, ancestor={cpu_delta[1]}", flush=True)
+print(f"/ping under CPU load: success={len(latencies)}, timeouts={timeouts}, p95={p95}", flush=True)
+assert cpu_delta[0] > 0, cpu_delta
+assert len(latencies) >= 20 and timeouts == 0
+
+oom_scopes = ((workload, "oom"), (workload, "oom_kill"), (ancestor, "oom"), (system, "oom_kill"))
+oom_before = [counters(group, "memory.events.local")[key] for group, key in oom_scopes]
+body = command([sys.executable, "-c", "bytearray(300 * 1024 * 1024)"])
+oom_delta = [counters(group, "memory.events.local")[key] - before
+             for (group, key), before in zip(oom_scopes, oom_before)]
+print(f"memory.events.local delta: workload oom={oom_delta[0]}, oom_kill={oom_delta[1]}, "
+      f"ancestor oom={oom_delta[2]}, system oom_kill={oom_delta[3]}", flush=True)
+assert oom_delta[0] > 0 and oom_delta[1] > 0 and oom_delta[2:] == [0, 0], (oom_delta, body)
+assert execd_pid in (system / "cgroup.procs").read_text().split()
+ping()
+assert_complete(command(["/bin/true"]))
+PY
+then
+  cat /tmp/execd-ancestor.log >&2
+  exit 1
+fi
+
+echo "=== ANCESTOR BUDGET AND SATURATION CHECKS PASSED ==="
+EOF
+chmod +x "${TMP_DIR}/verify-ancestor-budgets.sh"
+
 echo ">> Running cgroup v2 smoke container (${SMOKE_IMAGE})..."
 docker run --rm \
   --cgroupns=private \
@@ -457,3 +607,14 @@ for mode in active degraded; do
     -v "${TMP_DIR}/verify-throttling.sh:/verify.sh:ro" \
     "${SMOKE_IMAGE}" /verify.sh
 done
+
+echo ">> Running ancestor budget container (${SMOKE_IMAGE})..."
+docker run --rm \
+  --cgroupns=private \
+  --privileged \
+  --memory=512m \
+  --memory-swap=512m \
+  --pids-limit=256 \
+  -v "${TMP_DIR}/execd:/usr/local/bin/execd:ro" \
+  -v "${TMP_DIR}/verify-ancestor-budgets.sh:/verify.sh:ro" \
+  "${SMOKE_IMAGE}" /verify.sh

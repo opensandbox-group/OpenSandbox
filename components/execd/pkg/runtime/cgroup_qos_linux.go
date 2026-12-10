@@ -184,7 +184,7 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	baseRel, baseDir, err := resolveBaseCgroupV2Dir(mount)
+	baseRel, baseDir, mountinfo, err := resolveBaseCgroupV2Dir(mount)
 	if err != nil {
 		log.Warn("qos.cgroup: base cgroup unavailable (continuing without cgroup isolation): %v", err)
 		cgroupQoS.setState(LayerState{State: "unsupported", Message: err.Error()})
@@ -234,11 +234,17 @@ func InitCgroupQoS(cfg isolation.Config, initMode bool, clone3Compat bool) error
 		return nil
 	}
 
-	if slices.Contains(activeCtrls, "cpu") {
-		warnings = append(warnings, applyCPULimits(baseDir, systemDir, workloadDir, cc)...)
+	cpuActive := slices.Contains(activeCtrls, "cpu")
+	memoryActive := slices.Contains(activeCtrls, "memory")
+	var budgetPaths cgroupBudgetPaths
+	if memoryActive || (cpuActive && cc.WorkloadCPUMaxPercent > 0) {
+		budgetPaths = visibleCgroupBudgetPaths(mountinfo, mount, baseDir)
 	}
-	if slices.Contains(activeCtrls, "memory") {
-		warnings = append(warnings, applyMemoryLimits(baseDir, systemDir, workloadDir, cc)...)
+	if cpuActive {
+		warnings = append(warnings, applyCPULimits(budgetPaths, systemDir, workloadDir, cc)...)
+	}
+	if memoryActive {
+		warnings = append(warnings, applyMemoryLimits(budgetPaths, systemDir, workloadDir, cc)...)
 	}
 	if slices.Contains(activeCtrls, "pids") {
 		warnings = append(warnings, applyPIDsLimits(baseDir, workloadDir, cc)...)
@@ -468,22 +474,22 @@ func filesystemsHas(data []byte, target string) bool {
 	return false
 }
 
-func resolveBaseCgroupV2Dir(mount string) (rel string, dir string, err error) {
+func resolveBaseCgroupV2Dir(mount string) (rel string, dir string, mountinfo []byte, err error) {
 	data, err := os.ReadFile(cgroupQoSProcCgroup)
 	if err != nil {
-		return "", "", fmt.Errorf("read %s: %w", cgroupQoSProcCgroup, err)
+		return "", "", nil, fmt.Errorf("read %s: %w", cgroupQoSProcCgroup, err)
 	}
 	entries := cgroupfs.ParseEntries(data)
 	rel = cgroupfs.V2RelPath(entries)
 	if rel == "" {
-		return "", "", errors.New("no pure cgroup v2 hierarchy in /proc/self/cgroup")
+		return "", "", nil, errors.New("no pure cgroup v2 hierarchy in /proc/self/cgroup")
 	}
-	mountinfo, _ := os.ReadFile(cgroupQoSProcMountinfo)
+	mountinfo, _ = os.ReadFile(cgroupQoSProcMountinfo)
 	dir = cgroupfs.Dir(mountinfo, mount, rel)
 	if _, err := os.Stat(filepath.Join(dir, "cgroup.controllers")); err != nil {
-		return "", "", fmt.Errorf("cgroup v2 base %s not accessible: %w", dir, err)
+		return "", "", nil, fmt.Errorf("cgroup v2 base %s not accessible: %w", dir, err)
 	}
-	return rel, dir, nil
+	return rel, dir, mountinfo, nil
 }
 
 func moveExistingBaseProcs(baseDir, systemDir, externalDir string) error {
@@ -600,7 +606,42 @@ func isTerminalSubtreeWriteError(err error) bool {
 		errors.Is(err, unix.ENOTDIR)
 }
 
-func applyCPULimits(baseDir, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {
+type cgroupBudgetPaths struct {
+	dirs    []string
+	covered func(string) bool
+}
+
+func visibleCgroupBudgetPaths(mountinfo []byte, mount, baseDir string) cgroupBudgetPaths {
+	dirs := []string{baseDir}
+	covered := cgroupfs.SubmountCoverage(mountinfo, mount)
+	if covered == nil || covered(baseDir) {
+		return cgroupBudgetPaths{dirs: dirs}
+	}
+	mount = filepath.Clean(mount)
+	for dir := baseDir; dir != mount; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return cgroupBudgetPaths{dirs: dirs[:1]}
+		}
+		dirs = append(dirs, parent)
+		dir = parent
+	}
+	return cgroupBudgetPaths{dirs: dirs, covered: covered}
+}
+
+func (paths cgroupBudgetPaths) readLimit(dir, control string) []byte {
+	path := filepath.Join(dir, control)
+	if paths.covered != nil && paths.covered(path) {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func applyCPULimits(paths cgroupBudgetPaths, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {
 	var warnings []string
 	if err := os.WriteFile(filepath.Join(systemDir, "cpu.weight"), []byte(strconv.Itoa(cgroupSystemCPUWeight)), 0o600); err != nil {
 		warnings = append(warnings, fmt.Sprintf("system cpu.weight: %v", err))
@@ -609,7 +650,7 @@ func applyCPULimits(baseDir, systemDir, workloadDir string, cfg isolation.Cgroup
 		warnings = append(warnings, fmt.Sprintf("workload cpu.weight: %v", err))
 	}
 	if cfg.WorkloadCPUMaxPercent > 0 {
-		cores := effectiveCPUCores(baseDir)
+		cores := effectiveCPUCores(paths)
 		quota := int64(math.Round(cores * float64(cfg.WorkloadCPUMaxPercent) / 100.0 * cgroupCPUPeriodUSec))
 		if quota < 1000 {
 			quota = 1000
@@ -622,27 +663,28 @@ func applyCPULimits(baseDir, systemDir, workloadDir string, cfg isolation.Cgroup
 	return warnings
 }
 
-func effectiveCPUCores(baseDir string) float64 {
-	if data, err := os.ReadFile(filepath.Join(baseDir, "cpu.max")); err == nil {
-		fields := strings.Fields(string(data))
-		if len(fields) == 2 && fields[0] != cgroupMaxValue {
-			quota, qErr := strconv.ParseInt(fields[0], 10, 64)
-			period, pErr := strconv.ParseInt(fields[1], 10, 64)
-			if qErr == nil && pErr == nil && quota > 0 && period > 0 {
-				return float64(quota) / float64(period)
-			}
+func effectiveCPUCores(paths cgroupBudgetPaths) float64 {
+	cores := math.Inf(1)
+	for _, dir := range paths.dirs {
+		fields := strings.Fields(string(paths.readLimit(dir, "cpu.max")))
+		if len(fields) != 2 || fields[0] == cgroupMaxValue {
+			continue
+		}
+		quota, qErr := strconv.ParseInt(fields[0], 10, 64)
+		period, pErr := strconv.ParseInt(fields[1], 10, 64)
+		if qErr == nil && pErr == nil && quota > 0 && period > 0 {
+			cores = min(cores, float64(quota)/float64(period))
 		}
 	}
-	n := cgroupQoSNumCPU()
-	if n < 1 {
-		n = 1
+	if !math.IsInf(cores, 1) {
+		return cores
 	}
-	return float64(n)
+	return float64(max(cgroupQoSNumCPU(), 1))
 }
 
-func applyMemoryLimits(baseDir, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {
+func applyMemoryLimits(paths cgroupBudgetPaths, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {
 	var warnings []string
-	total, ok := effectiveTotalMemoryBytes(baseDir)
+	total, ok := effectiveTotalMemoryBytes(paths)
 	if !ok {
 		return []string{"workload memory.max skipped: unable to determine total memory"}
 	}
@@ -671,14 +713,19 @@ func applyMemoryLimits(baseDir, systemDir, workloadDir string, cfg isolation.Cgr
 	return warnings
 }
 
-func effectiveTotalMemoryBytes(baseDir string) (int64, bool) {
-	if data, err := os.ReadFile(filepath.Join(baseDir, "memory.max")); err == nil {
-		s := strings.TrimSpace(string(data))
-		if s != "" && s != cgroupMaxValue {
-			if v, parseErr := strconv.ParseInt(s, 10, 64); parseErr == nil && v > 0 {
-				return v, true
-			}
+func effectiveTotalMemoryBytes(paths cgroupBudgetPaths) (int64, bool) {
+	var total int64 = -1
+	for _, dir := range paths.dirs {
+		s := strings.TrimSpace(string(paths.readLimit(dir, "memory.max")))
+		if s == "" || s == cgroupMaxValue {
+			continue
 		}
+		if limit, err := strconv.ParseInt(s, 10, 64); err == nil && limit >= 0 && (total < 0 || limit < total) {
+			total = limit
+		}
+	}
+	if total >= 0 {
+		return total, true
 	}
 	data, err := os.ReadFile(cgroupQoSProcMeminfo)
 	if err != nil {
