@@ -145,8 +145,13 @@ func TestSubjectQuarantineKernelPrivateNS(t *testing.T) {
 	run("sysctl", "-w", "net.ipv4.ip_forward=1")
 	_, ipv6Err := os.Stat("/proc/sys/net/ipv6/conf/all/forwarding")
 	hasIPv6 := ipv6Err == nil
+	families := []bool{false}
 	if hasIPv6 {
 		run("sysctl", "-w", "net.ipv6.conf.all.forwarding=1")
+		families = append(families, true)
+	} else {
+		require.ErrorIs(t, ipv6Err, os.ErrNotExist)
+		t.Log("IPv6 packet cases not run: private netns lacks an IPv6 stack")
 	}
 	pids := make([]string, 3)
 	for i := range pids {
@@ -253,11 +258,8 @@ func TestSubjectQuarantineKernelPrivateNS(t *testing.T) {
 		require.NoError(t, err, "%s allow=%v: %s", address, allow, out)
 	}
 	for _, mitm := range []int{0, 18000} {
-		for _, v6 := range []bool{false, true} {
+		for _, v6 := range families {
 			t.Run(fmt.Sprintf("MITM=%d/IPv6=%v", mitm, v6), func(t *testing.T) {
-				if v6 && !hasIPv6 {
-					t.Skip("IPv6 stack unavailable in private netns; no host module/config change")
-				}
 				ip := func(i int, end int) string {
 					if v6 {
 						return fmt.Sprintf("fd33:%d::%d", i, end)
@@ -277,6 +279,10 @@ func TestSubjectQuarantineKernelPrivateNS(t *testing.T) {
 					probe(pids[i], net.JoinHostPort(ip(i+1, 1), "15551"), false, allow) // local INPUT
 					probe(pids[i], net.JoinHostPort(ip(i+1, 1), "53"), true, allow)     // gateway DNS, DNAT INPUT
 					probe(pids[i], net.JoinHostPort(ip(3, 2), "15550"), false, allow)   // FORWARD
+					if mitm != 0 {
+						// Only the redirected Pod listener on port 18000 can answer.
+						probe(pids[i], net.JoinHostPort(ip(3, 2), "18081"), false, allow)
+					}
 				}
 				check(0, true)
 				check(1, true)
