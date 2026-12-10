@@ -224,6 +224,30 @@ def test_docker_pids_limit_keeps_positive_and_rejects_negative():
         config_module.DockerConfig(pids_limit=-1)
 
 
+def test_docker_instance_id_empty_in_toml_is_unset(tmp_path):
+    toml = """
+        [runtime]
+        type = "docker"
+        execd_image = "opensandbox/execd:test"
+
+        [docker]
+        instance_id = ""
+        """
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(toml)
+
+    loaded = config_module.load_config(config_path)
+    assert loaded.docker.instance_id is None
+
+
+def test_docker_instance_id_accepts_label_safe_names_only():
+    assert config_module.DockerConfig().instance_id is None
+    assert config_module.DockerConfig(instance_id="team-a.1_x").instance_id == "team-a.1_x"
+    for value in ["-team", "team a", "team/a", "x" * 64]:
+        with pytest.raises(ValidationError):
+            config_module.DockerConfig(instance_id=value)
+
+
 def test_docker_runtime_disallows_kubernetes_block():
     server_cfg = ServerConfig()
     runtime_cfg = RuntimeConfig(type="docker", execd_image="busybox:latest")

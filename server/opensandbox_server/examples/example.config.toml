@@ -94,6 +94,11 @@ pids_limit = 4096
 # sandbox_env = { NODE_EXTRA_CA_CERTS = "/etc/ssl/private-ca/root-ca.crt" }
 # Optional: host bind mounts applied to every sandbox container (docker -v syntax)
 # sandbox_binds = ["/opt/certs/root-ca.crt:/etc/ssl/private-ca/root-ca.crt:ro"]
+# Optional: set when other OpenSandbox servers use this Docker daemon too, one value per server.
+# Each server then manages only the sandboxes created with its value (unset: those created
+# without one); otherwise a restarting server ends the others' sandboxes once past the expiry
+# they were created with, as it does not know their renewals.
+# instance_id = "team-a"
 # Seccomp profile: empty string uses Docker default; set to an absolute path for a custom profile
 seccomp_profile = ""
 

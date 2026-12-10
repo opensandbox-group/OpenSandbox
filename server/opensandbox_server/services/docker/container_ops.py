@@ -37,6 +37,7 @@ from opensandbox_server.services.constants import (
     RESERVED_LABEL_PREFIX,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
+    SANDBOX_INSTANCE_ID_LABEL,
     SANDBOX_METADATA_KEYS_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_PLATFORM_ARCH_LABEL,
@@ -288,6 +289,8 @@ class DockerContainerOpsMixin:
         labels = {key: str(value) for key, value in metadata.items()}
         labels[SANDBOX_METADATA_KEYS_LABEL] = json.dumps(sorted(metadata))
         labels[SANDBOX_ID_LABEL] = sandbox_id
+        if self.app_config.docker.instance_id:
+            labels[SANDBOX_INSTANCE_ID_LABEL] = self.app_config.docker.instance_id
         if expires_at is None:
             labels[SANDBOX_MANUAL_CLEANUP_LABEL] = "true"
         else:

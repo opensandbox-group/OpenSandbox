@@ -1617,6 +1617,26 @@ class DockerConfig(BaseModel):
             "volumes. Useful for mounting a private CA certificate into all sandboxes."
         ),
     )
+    instance_id: Optional[str] = Field(
+        default=None,
+        max_length=63,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+        description=(
+            "Tells this server's sandboxes apart from those of other OpenSandbox servers on the "
+            "same Docker daemon. The server labels the sandboxes it creates with it and lists, "
+            "looks up, renews and expires only the sandboxes that carry the same value; unset "
+            "means the sandboxes created without one. Give each server that shares a daemon its "
+            "own value (replicas of one server share theirs)."
+        ),
+    )
+
+    @field_validator("instance_id", mode="before")
+    @classmethod
+    def _empty_instance_id_is_unset(cls, value: object) -> object:
+        # TOML has no null literal: an empty string leaves the instance id unset.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("pids_limit", mode="after")
     @classmethod

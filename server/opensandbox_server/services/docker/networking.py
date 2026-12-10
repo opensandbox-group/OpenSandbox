@@ -40,6 +40,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
     SANDBOX_EMBEDDING_PROXY_PORT_LABEL,
     SANDBOX_HTTP_PORT_LABEL,
+    SANDBOX_INSTANCE_ID_LABEL,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.docker.port_allocator import (
@@ -519,6 +520,13 @@ class DockerNetworkingMixin:
         except DockerException as exc:
             logger.warning(f"sandbox={sandbox_id} | failed to list egress sidecar: {exc}")
             return
+        if not all(
+            self._is_own_container(container.attrs.get("Config", {}).get("Labels") or {})
+            for container in containers
+        ):
+            # A sandbox of another server on this Docker daemon (docker.instance_id): its
+            # sidecar and runtime volume are that server's to remove.
+            return
 
         for container in containers:
             try:
@@ -559,6 +567,8 @@ class DockerNetworkingMixin:
         sidecar_labels = {
             EGRESS_SIDECAR_LABEL: sandbox_id,
         }
+        if self.app_config.docker.instance_id:
+            sidecar_labels[SANDBOX_INSTANCE_ID_LABEL] = self.app_config.docker.instance_id
 
         egress_image = self.app_config.egress.image if self.app_config.egress else None
         if not egress_image:
