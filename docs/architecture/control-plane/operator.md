@@ -30,6 +30,8 @@ The controller manager runs three independent, level-triggered reconcilers that 
 - **Task orchestration**: Optional `taskTemplate` (and `shardTaskPatches`) instructs an in-pod task executor to run structured workloads with `preStart`/`postStop` hooks and configurable post-completion retention (`Retain` or `Release`).
 - **Status reporting**: Separates infrastructure health (`Pending`, `Succeed` when Pods are running and ready, `Pausing`, `Paused`, `Resuming`, `Completed`, `Failed` with structured `PodFailed` conditions) from task execution counters.
 
+After allocation, changing `spec.poolRef` to another `Pool` keeps existing Pods and additional replicas in the recorded source `Pool`. The controller emits a `PoolRefUpdateRejected` warning. To switch pools, create a new `BatchSandbox`.
+
 ### `Pool` (Two-Level Pre-Warmed Capacity)
 
 Creating a Pod from scratch incurs Kubernetes scheduling, kubelet admission, and image-pull latency. `Pool` eliminates this cold-start path by holding pre-warmed Pods ready for constant-time assignment:

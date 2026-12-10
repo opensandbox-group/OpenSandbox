@@ -23,7 +23,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,8 +81,7 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 	newPools := make(map[string]*poolEntry)
 
 	for _, sbx := range batchSandboxList.Items {
-		poolRef := sbx.Spec.PoolRef
-		if poolRef == "" {
+		if sbx.Spec.PoolRef == "" {
 			continue
 		}
 		allocation, err := store.syncer.GetAllocation(ctx, &sbx)
@@ -91,6 +89,7 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 			log.Error(err, "Failed to unmarshal sandbox allocation during recovery", "sandbox", sbx.Name)
 			return err
 		}
+		poolRef := allocation.EffectivePoolRef(sbx.Spec.PoolRef)
 		key := store.poolKey(sbx.Namespace, poolRef)
 		entry, exists := newPools[key]
 		if !exists {
@@ -271,43 +270,33 @@ func newAnnoAllocationSyncer(c client.Client, apiReader client.Reader) allocatio
 }
 
 func (syncer *annoAllocationSyncer) SetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, allocation *sandboxAllocation) error {
-	allocation.PoolRef = sandbox.Spec.PoolRef
+	currentAllocation, err := parseSandboxAllocation(sandbox)
+	if err != nil {
+		return fmt.Errorf("read current sandbox allocation: %w", err)
+	}
+	allocation.PoolRef = currentAllocation.EffectivePoolRef(sandbox.Spec.PoolRef)
 	allocation.Generation = sandbox.Generation
 	js, err := json.Marshal(allocation)
 	if err != nil {
 		return err
 	}
-	anno := sandbox.GetAnnotations()
-	if anno == nil {
-		anno = make(map[string]string)
+	updated := sandbox.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = make(map[string]string)
 	}
-	anno[annoAllocStatusKey] = string(js)
-	sandbox.SetAnnotations(anno)
+	updated.Annotations[annoAllocStatusKey] = string(js)
+	controllerutil.AddFinalizer(updated, finalizerPoolAllocation)
 
-	needAddFinalizer := !controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation)
-	if needAddFinalizer {
-		sandbox.SetFinalizers(append(sandbox.GetFinalizers(), finalizerPoolAllocation))
-	}
-
-	meta := map[string]any{
-		"annotations": map[string]string{
-			annoAllocStatusKey: string(js),
-		},
-	}
-	if needAddFinalizer {
-		meta["finalizers"] = sandbox.GetFinalizers()
-	}
-	patchData, err := json.Marshal(map[string]any{"metadata": meta})
-	if err != nil {
-		return err
-	}
-	obj := &sandboxv1alpha1.BatchSandbox{}
-	obj.Name = sandbox.Name
-	obj.Namespace = sandbox.Namespace
+	// A stale scheduling decision must not commit after the requested pool
+	// changed or a different controller committed an allocation.
+	patch := client.MergeFromWithOptions(sandbox, client.MergeFromWithOptimisticLock{})
 	persistStart := time.Now()
-	patchErr := syncer.client.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patchData))
-	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), patchErr)
-	return patchErr
+	err = syncer.client.Patch(ctx, updated, patch)
+	recordAllocatorPersistAllocStateDuration(ctx, sandbox, time.Since(persistStart), err)
+	if err == nil {
+		updated.DeepCopyInto(sandbox)
+	}
+	return err
 }
 
 func (syncer *annoAllocationSyncer) GetAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*sandboxAllocation, error) {
@@ -604,30 +593,16 @@ func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns
 	allocator.store.ReleaseAllocation(ctx, ns, poolName, pods)
 }
 
-// SyncSandboxAllocation updates the in-memory allocation store and then persists to the sandbox annotation.
-// If annotation sync fails, the in-memory store is rolled back to the previous state to maintain consistency.
+// SyncSandboxAllocation persists the allocation before updating the in-memory
+// store, so a stale scheduling decision cannot change local reservations.
 func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
 	log := logf.FromContext(ctx)
 	log.Info("Syncing sandbox allocation", "sandbox", sandbox.Name, "pods", pods)
-	poolRef := sandbox.Spec.PoolRef
-
-	// Snapshot the current in-memory state for rollback on failure.
-	oldState, err := allocator.syncer.GetAllocation(ctx, sandbox)
-	if err != nil {
-		return fmt.Errorf("failed to get current sandbox allocation: %w", err)
-	}
-
-	// Phase 1: update in-memory store optimistically.
-	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
-
-	// Phase 2: persist to sandbox annotation.
 	allocation := &sandboxAllocation{Pods: pods}
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
-		// Rollback in-memory store to the previous state.
-		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", oldState.Pods)
-		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, oldState.Pods)
 		return err
 	}
+	allocator.store.UpdateAllocation(ctx, sandbox.Namespace, allocation.PoolRef, sandbox.Name, pods)
 	return nil
 }
 
@@ -637,7 +612,7 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, pods []string) error {
 	log := logf.FromContext(ctx)
 	log.Info("Syncing sandbox released", "sandbox", sandbox.Name, "pods", pods)
-	poolRef := sandbox.Spec.PoolRef
+	poolRef := utils.EffectivePoolRef(sandbox)
 
 	// Phase 1: persist to sandbox annotation.
 	released := &allocationReleased{Pods: pods}
