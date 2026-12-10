@@ -234,6 +234,23 @@ On warm sandboxes rebound by `POST /internal/init`, execd drops OOM counter inte
 
 Execd additionally serves local CPU/memory snapshots and live streams through its `/metrics` and `/metrics/watch` APIs, independent of OTLP export — see [execd architecture](/architecture/data-plane/execd#observability).
 
+### CPU throttling in local metrics
+
+Both endpoints report the same background snapshot. When a CPU throttling field increases between snapshots, the corresponding CPU quota has limited execution.
+
+| Field | Meaning |
+|---|---|
+| `cpu_nr_throttled` | Sandbox base throttled periods |
+| `cpu_throttled_usec` | Sandbox base throttled time in microseconds |
+| `workload_cpu_nr_throttled` | Workload throttled periods |
+| `workload_cpu_throttled_usec` | Workload throttled time in microseconds |
+
+Execd finds the base `cpu.stat` independently of the CPU and memory usage backend. On hybrid hosts it follows the hierarchy that owns the CPU controller. For a v1 CPU controller, it converts throttled time from nanoseconds to microseconds. If v2 QoS workload setup fails after execd moves into the system child, CPU throttling sampling still reads the base cgroup and the OOM watcher follows execd's current cgroup. Execd reports workload fields only when it can confirm a configured, active workload CPU quota.
+
+Each counter starts at zero on its first valid sample for the allocation. Renewing the binding for the same allocation preserves its baseline. An unavailable counter is omitted, while a valid zero is reported as `0`. If a counter goes backwards, execd omits that counter for one sample and uses the lower reading as its new baseline.
+
+For the CLI, use `osb sandbox metrics <sandbox-id> -o json` for a snapshot or add `--watch` for a stream. In Go, use `GetMetricsWithThrottling` to read the counters or decode `WatchMetrics` event data into `MetricsWithThrottling`.
+
 ### Endpoint configuration
 
 Export is enabled only when at least one OTLP endpoint is set (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, fallback `OTEL_EXPORTER_OTLP_ENDPOINT`); otherwise execd keeps metrics local. If both are unset, the node-IP fallback described [above](#export-endpoints) applies.
@@ -256,6 +273,7 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 | `egress.mitm.tls.registry.configured_budget` | Histogram | `{slot}` | Configured TLS connection budget at the same observations, by `profile` and `scope`. Per-subject capacity is not reserved. |
 | `egress.credential_vault.transitions_total` | Counter | - | Experimental Fast Sandbox credential-bound worker IPC calls, by closed `transition` and `result` labels. Counts calls, including retries and reconciles; not user operations. |
 | `egress.credential_vault.transition.duration` | Histogram | `s` | Duration of each call counted by `egress.credential_vault.transitions_total`, with the same labels. |
+| `egress.credential_vault.install.queue.duration` | Histogram | `s` | Queue wait before a Fast Sandbox credential-bound snapshot first enters installation, by `transition` (`install` or `replay`). |
 | `egress.policy.denied_total` | Counter | - | Number of DNS queries denied by policy. |
 | `egress.nftables.rules.count` | Observable Gauge | `{element}` | Approximate policy size after last successful static apply (fast-sandbox profile: summed across every installed subject's policy, 0 while deny-first). |
 | `egress.nftables.updates.count` | Counter | - | Number of successful nftables updates (static apply + dynamic IP add). |
@@ -303,7 +321,11 @@ These metrics exist only for the experimental Fast Sandbox credential-bound mode
 
 `replay` marks the Register and snapshot install rebuilt when a new child is published, including their reconciles. `ok` is a confirmed success, including the existing no-op Suspend when the receiver has no matching subject generation. `rejected` is a structured rejection, including receiver rejection and locally detected decision-epoch exhaustion. `indeterminate` means the outcome is not yet confirmed and the worker keeps reconciling. `failed` covers local validation failures and confirmed non-installs, such as an acknowledged Abort. `unknown` is a fixed fallback for an unrecognized value; normal execution does not produce it. Results come from protocol state, never from error text. Intents dropped before sending, and results from a cancelled or replaced child, are not recorded.
 
-No subject, hostname, credential, socket path, revision, generation or error text becomes a label or a new log field. Collection is best effort and does not change worker behavior. The counter and histogram are updated separately, so collection can observe a temporary difference between their counts. These metrics are operational observations only: they are not evidence that requests drained, that isolation holds or that credential injection succeeded.
+`egress.credential_vault.install.queue.duration` records one sample when the worker dispatches a queued snapshot to an installer for the current credential-bound child. It measures from queue acceptance to the first dispatch, excluding snapshot construction, Apply, readback, and retries of that install. A coalesced snapshot keeps its queue position and starts timing at the newer snapshot's acceptance. A replay starts timing when the new child queues it. Its only metric-specific label is `transition`, with `install` for a normal snapshot and `replay` for a rebuilt one. It uses the IPC duration histogram's bucket boundaries, with waits longer than `10` seconds in the overflow bucket.
+
+The queue histogram covers dispatched installs, including rejected installs and installs whose HTTP caller timed out or cancelled. Superseded, removed, stale, or otherwise undispatched intents contribute no sample. Read the distribution alongside HTTP 503 and timeout rates to account for requests that never reach dispatch. Mode `all`, revision-only children, and legacy sidecars do not emit this histogram.
+
+No subject, hostname, credential, socket path, revision, generation or error text becomes a label or a new log field. Collection is best effort and does not change worker behavior. The transition counter and IPC duration histogram are updated separately, so collection can observe a temporary difference between their counts. These metrics are operational observations only: they are not evidence that requests drained, that isolation holds or that credential injection succeeded.
 
 ### `system` vs `process`
 

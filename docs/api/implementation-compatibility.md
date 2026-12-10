@@ -50,7 +50,7 @@ The presence of an operation in a spec or SDK does not mean every runtime, image
 | --- | --- |
 | Pause/resume and snapshots | Depend on the workload provider, runtime, and storage configuration. In particular, the Kubernetes rootfs snapshot committer rejects gVisor RuntimeClasses. Do not infer snapshot support from basic create/execute support. |
 | Templates | Template management uses the Kubernetes Fast Sandbox integration; the reference Docker server rejects it with HTTP `501`. |
-| Egress policy and Credential Vault | Depend on egress configuration and backend routing. Template-backed Python sandboxes manage policy through the lifecycle service; `credential_vault` access raises an SDK exception for that origin. Policy support does not imply Vault support. |
+| Egress policy and Credential Vault | Depend on egress configuration and backend routing. Template-backed Python sandboxes route both egress policy and `credential_vault` calls through the lifecycle service (`/sandboxes/{sandboxId}/networkpolicy` and `/sandboxes/{sandboxId}/credential-vault`). Policy support does not imply Vault support. |
 | Code execution | The reference execd uses Jupyter and installed kernels for code contexts. A shell-only image does not thereby support notebook-style code execution. A native implementation must reproduce the code API semantics if it claims that feature. |
 | PTY and isolated sessions | Depend on platform facilities and reference extensions. `/v1/isolated/capabilities` describes the isolator/hardening environment, not all lifecycle and execution features. |
 

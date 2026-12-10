@@ -138,19 +138,20 @@ export interface SandboxCreateOptions {
   adapterFactory?: AdapterFactory;
 
   /**
-   * Container image uri, e.g. `python:3.11`
+   * Container image uri, e.g. `python:3.11`. Optional for snapshot restore or pool-only allocation.
    */
   image?:
     | string
     | { uri: string; auth?: { username: string; password: string } };
   /**
    * Snapshot identifier to restore from.
-   * Mutually exclusive with `image`.
+   * Mutually exclusive with `image` and `extensions.poolRef`.
    */
   snapshotId?: string;
 
   /**
-   * Entrypoint command. Image creation defaults to tail -f /dev/null.
+   * Entrypoint command. Image creation defaults to `["tail", "-f", "/dev/null"]`;
+   * omitted for snapshot restore or pool-only allocation so the provider can supply it.
    */
   entrypoint?: string[];
   /**
@@ -196,6 +197,8 @@ export interface SandboxCreateOptions {
 
   /**
    * Resource limits applied to the sandbox container.
+   * Defaults to `{"cpu": "1", "memory": "2Gi"}` for image/snapshot creation;
+   * omitted for pool-only allocation so the provider can supply them.
    *
    * This is forwarded to the Lifecycle API as `resourceLimits`.
    */
@@ -527,11 +530,20 @@ export class Sandbox {
   }
 
   static async create(opts: SandboxCreateOptions): Promise<Sandbox> {
-    if (opts.inheritSnapshotResources && !opts.snapshotId) {
-      throw new Error("inheritSnapshotResources requires a snapshot ID");
+    const hasPoolRef = Boolean(opts.extensions?.poolRef?.trim());
+    const hasSnapshotId = Boolean(opts.snapshotId?.trim());
+    const snapshotId = hasPoolRef ? undefined : opts.snapshotId;
+    if (hasPoolRef) {
+      if (hasSnapshotId) {
+        throw new Error("snapshotId cannot be used together with extensions.poolRef");
+      }
+    } else if ((opts.image == null) === (opts.snapshotId == null)) {
+      throw new Error(
+        "Specify exactly one of image or snapshotId, or use extensions.poolRef for a pool allocation"
+      );
     }
-    if ((opts.image == null) === (opts.snapshotId == null)) {
-      throw new Error("Exactly one of image or snapshotId must be provided");
+    if (opts.inheritSnapshotResources && !snapshotId) {
+      throw new Error("inheritSnapshotResources requires a snapshot ID");
     }
     if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
@@ -599,11 +611,20 @@ export class Sandbox {
       );
     }
 
+    const hasWorkloadSource = opts.image != null || snapshotId != null;
     const req: CreateSandboxRequest = {
-      image: opts.image == null ? undefined : toImageSpec(opts.image),
-      snapshotId: opts.snapshotId,
-      entrypoint: opts.entrypoint ?? (opts.image != null ? DEFAULT_ENTRYPOINT : undefined),
-      resourceLimits: opts.resource ?? (opts.inheritSnapshotResources && opts.snapshotId ? undefined : DEFAULT_RESOURCE_LIMITS),
+      ...(opts.image == null ? {} : { image: toImageSpec(opts.image) }),
+      ...(snapshotId == null ? {} : { snapshotId }),
+      ...(opts.entrypoint !== undefined
+        ? { entrypoint: opts.entrypoint }
+        : opts.image != null
+          ? { entrypoint: DEFAULT_ENTRYPOINT }
+          : {}),
+      ...(opts.resource !== undefined
+        ? { resourceLimits: opts.resource }
+        : hasWorkloadSource && !opts.inheritSnapshotResources
+          ? { resourceLimits: DEFAULT_RESOURCE_LIMITS }
+          : {}),
       resourceRequests: opts.resourceRequests,
       secureAccess: opts.secureAccess ?? false,
       env: opts.env ?? {},
@@ -628,7 +649,7 @@ export class Sandbox {
     const startupSource =
       typeof opts.image === "string"
         ? opts.image
-        : opts.image?.uri ?? opts.snapshotId;
+        : opts.image?.uri ?? snapshotId;
     const createStarted = Date.now();
     try {
       const created = await sandboxes.createSandbox(req, opts.signal);
