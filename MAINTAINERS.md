@@ -19,6 +19,7 @@ In addition to the Project Maintainers above:
 - [@hpliStartAgain](https://github.com/hpliStartAgain)
 - [@jianpingpei](https://github.com/jianpingpei)
 - [@kevinlynx](https://github.com/kevinlynx)
+- [@noxlys](https://github.com/noxlys)
 
 ## Emeritus Maintainers
 

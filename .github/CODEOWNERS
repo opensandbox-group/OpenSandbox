@@ -19,6 +19,15 @@
 
 # SDKs
 /sdks/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/sandbox/python/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/code-interpreter/python/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/sandbox/javascript/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/code-interpreter/javascript/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/sandbox/kotlin/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/sandbox/go/ @ninan-nn @jwx0925 @hittyt @Pangjiping @noxlys
+/sdks/sandbox/csharp/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/code-interpreter/csharp/ @ninan-nn @jwx0925 @hittyt @Pangjiping
+/sdks/mcp/ @ninan-nn @jwx0925 @hittyt @Pangjiping
 
 # OpenSandbox Enhancement Proposals
 /oseps/ @Spground @Generalwin @fengcone @kevinlynx @Pangjiping @ninan-nn @jwx0925 @hittyt
