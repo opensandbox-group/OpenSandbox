@@ -227,6 +227,9 @@ func TestSubmountCoverage(t *testing.T) {
 40 33 0:15 /delegated/base/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
 41 40 0:15 /elsewhere/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
 42 33 0:19 /delegated/other/memory.max /sys/fs/cgroup/other/memory.max ro - tmpfs tmpfs rw
+43 38 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
+44 31 0:15 /elsewhere/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
+45 31 0:15 /delegated/base/cpu.max /sys/fs/cgroup/base/cpu.max ro - cgroup2 cgroup rw
 `
 	covers := SubmountCoverage([]byte(mountinfo), "/sys/fs/cgroup")
 	if covers == nil {
