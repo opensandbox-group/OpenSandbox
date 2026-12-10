@@ -394,10 +394,8 @@ A resolver enforces three simple checks on every request:
 ```
 
 **`kid` format** — dot-separated, URL-safe (`[a-z0-9.-]`, no colons):
-- **Sidecar**: `sbx.<scope>.<sandboxId>.<incarnation>`
-  (`<scope>` is the Kubernetes namespace or `docker`; `<incarnation>` is a fresh 8–16 char server-generated token per pod/container start.)
-- **Fast Sandbox**: `pool.<pool>.<version>`
-  (`<pool>` is the pool name; `<version>` is `v1`, `v2`, …)
+- **Sidecar**: `sbx.<scope>.<sandboxId>.<incarnation>` (`<scope>` is the Kubernetes namespace or `docker`; `<incarnation>` is a fresh 8–16 char server-generated token per pod/container start).
+- **Fast Sandbox**: `pool.<pool>.<version>` (`<pool>` is the Kubernetes `SandboxPool` RFC 1123 DNS-subdomain name, up to 253 chars, which may include dots such as `team.a`; `<version>` is `v1`, `v2`, …; stripping the fixed `pool.` prefix and `.v<N>` suffix recovers `<pool>` unambiguously).
 
 **Canonical `aud` rule** — derived deterministically from `source.endpoint`:
 ```text
@@ -414,7 +412,7 @@ Omit default ports (`:443` for `https`, `:80` for `http`) and bare `/` paths; st
 |---|---|
 | `alg` | Must be in the SDK's static allowlist (default `["ES512"]`) and match `JWK.alg`. Reject `none`, `HS*`, `RS*`, `ES256`, `ES384`, `EdDSA`. |
 | `typ` | Optional; if present, must be `JWT`. |
-| `kid` | Must match `^sbx\.[a-z0-9-]+\.[a-z0-9-]+\.[a-z0-9]{8,16}$` or `^pool\.[a-z0-9-]+\.v[1-9][0-9]*$`. Reject invalid kids locally before any HTTP call. |
+| `kid` | Must match `^sbx\.[a-z0-9-]+\.[a-z0-9-]+\.[a-z0-9]{8,16}$` or `^pool\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)\.v([1-9][0-9]*)$` (with `<pool>` ≤ 253 chars, allowing dotted Kubernetes `SandboxPool` names while forbidding `..`). Reject invalid kids locally before any HTTP call. |
 | `iss` | Must equal the configured issuer. |
 | `aud` | Must equal this resolver's canonical `aud`. |
 | `sub` | Must equal `body.subject`. For `sbx.*` keys, must also equal `<sandboxId>` from `kid`. |
@@ -531,7 +529,7 @@ What *must* be authenticated is the server to the resolver, so an attacker canno
 - **Happy path**: Both profiles sign ES512 (132-byte P1363), fetch RFC 7517 `{"keys": [...]}` from `/jwks/{kid}`, cache keys, and enforce `±30s` leeway on expiry.
 - **Rotation & lifecycle**: Sidecar recreate and K8s pause/resume rotate `<incarnation>` and invalidate the old `kid`; Fast Sandbox dual-kid rollout keeps both versions valid through `TTL + leeway`.
 - **Scope & anti-impersonation**: Wrong `aud` (different host, scheme, port, or path prefix) → 401; `JWT.sub != body.subject` → 401; Sidecar `sbx-A` signing `sub = sbx-B` → 401; Fast Sandbox `pool-a` rejected when `allowed_pools = ["pool-b"]`.
-- **Hardening**: Malformed `kid` (colons, `..`, encoded slashes) rejected locally and by `AuthMiddleware`; sprayed unknown kids hit negative cache and never trigger cluster-wide listing.
+- **Hardening**: Dotted pool names (such as `pool.team.a.v1`) verify and parse `<pool>` cleanly; malformed `kid` values (colons, `..`, leading/trailing dots, encoded slashes, `<pool>` > 253 chars) are rejected locally and by `AuthMiddleware`; sprayed unknown kids hit negative cache and never trigger cluster-wide listing.
 - **Caches**: Positive key cache refreshes after 15m and honors `404`; Fast Sandbox subject teardown evicts cached JWTs and LRU bounds cache growth.
 - **Crypto matrix**: Reject `none`, `HS256`, `RS256`, `ES256`, `ES384`, `EdDSA`, ASN.1 DER signatures, mismatched JWK `kty`/`crv`/`alg`, bad `typ`, and unknown headers (`jku`, `x5u`, `jwk`, `crit`); ignore unknown payload claims.
 - **Isolation & gate**: Missing signing key rejects TCP exchange vaults only (`unix://` and `inline` still work); sidecar private key never appears in Pod/CR `env` or app container; direct sandbox dial to resolver returns 401; egress records `401` as `caller_auth_rejected`; signing Secret stays independent of `opensandbox-mitm-ca-*`.
