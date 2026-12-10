@@ -228,6 +228,8 @@ osb sandbox metrics <sandbox-id>
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
 
+With `--watch -o yaml`, each metrics sample is a separate YAML document starting with `---`.
+
 ### Pause, resume, and renew
 
 ```bash
