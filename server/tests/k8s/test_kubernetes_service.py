@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import json
+import logging
 import threading
 import time
 import pytest
@@ -2504,6 +2505,23 @@ class TestDeleteSandboxPvcInventory:
 
         k8s_service.k8s_client.list_pvcs.assert_not_called()
         k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_claim_gone_before_delete_is_not_logged_as_deleted(self, k8s_service):
+        # The app logger does not propagate, so attach a handler directly.
+        k8s_service.k8s_client.get_pvc.return_value = _managed_pvc("a", "uid-a")
+        k8s_service.k8s_client.delete_pvc.return_value = False
+        records: list = []
+        handler = logging.Handler(level=logging.INFO)
+        handler.emit = records.append
+        kubernetes_service_module.logger.addHandler(handler)
+        try:
+            self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+        finally:
+            kubernetes_service_module.logger.removeHandler(handler)
+
+        messages = [r.getMessage() for r in records]
+        assert not any("deleted managed PVC" in m for m in messages)
+        assert any("already gone" in m for m in messages)
 
     def test_precondition_conflict_continues_with_next_claim(self, k8s_service):
         k8s_service.k8s_client.get_pvc.side_effect = lambda ns, name: _managed_pvc(name, f"uid-{name}")

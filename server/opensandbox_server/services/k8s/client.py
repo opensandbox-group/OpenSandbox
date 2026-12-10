@@ -453,11 +453,12 @@ class K8sClient:
         namespace: str,
         name: str,
         uid: Optional[str] = None,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed.
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
 
-        If ``uid`` is set, the API server rejects the delete with 409 when the
-        claim has a different UID.
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
         """
         if self._write_limiter:
             self._write_limiter.acquire()
@@ -470,9 +471,10 @@ class K8sClient:
                 namespace=namespace,
                 **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(

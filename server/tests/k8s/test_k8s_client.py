@@ -573,6 +573,12 @@ class TestK8sClient:
         assert kwargs["name"] == "pvc-a"
         assert kwargs["body"].preconditions.uid == "uid-1"
 
+    def test_delete_pvc_reports_whether_claim_was_deleted(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        assert c.delete_pvc("ns", "pvc-a") is True
+        c._core_v1_api.delete_namespaced_persistent_volume_claim.side_effect = ApiException(status=404)
+        assert c.delete_pvc("ns", "pvc-a") is False
+
     def test_delete_pvc_without_uid_sends_no_precondition(self, k8s_runtime_config):
         c = self._make_client(k8s_runtime_config)
         c.delete_pvc("ns", "pvc-a")

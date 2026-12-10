@@ -996,6 +996,9 @@ class KubernetesSandboxService(
                         )
                     self._reject_pvc_owned_by_other_sandbox(racer, claim_name, sandbox_id)
                     # Don't add to managed_pvcs — whoever created it owns it.
+                    # Sandbox ids are generated per request, so the racer is
+                    # either unlabeled or labeled for another sandbox (rejected
+                    # above); a same-id racer is not reachable.
                     logger.info(f"PVC '{claim_name}' was created concurrently, proceeding")
                 elif e.status == 403:
                     logger.warning(
@@ -1035,8 +1038,9 @@ class KubernetesSandboxService(
         Letting a new sandbox mount a PVC owned by another would expose the
         new sandbox to the owner's cleanup (label sweep on delete, or
         ownerReference GC on TTL/cascade) yanking the storage out mid-run.
-        Same-sandbox retries (matching id) and unlabeled user-managed PVCs
-        are intentionally allowed.
+        Unlabeled user-managed PVCs are allowed. A matching id is also
+        allowed, but ids are generated per request, so that branch is
+        defensive rather than reachable.
         """
         meta = getattr(pvc, "metadata", None)
         existing_labels = getattr(meta, "labels", None) or {}
@@ -1579,10 +1583,12 @@ class KubernetesSandboxService(
         """Delete one managed claim. Return False when the remaining claims must be skipped."""
         namespace = self._resolve_namespace()
         try:
-            self.k8s_client.delete_pvc(namespace, name, uid=uid)
-            logger.info(
-                f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
-            )
+            if self.k8s_client.delete_pvc(namespace, name, uid=uid):
+                logger.info(
+                    f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
+                )
+            else:
+                logger.info(f"sandbox={sandbox_id} | managed PVC '{name}' already gone")
         except ApiException as e:
             if e.status == 403:
                 logger.warning(
