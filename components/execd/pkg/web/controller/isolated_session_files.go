@@ -347,7 +347,8 @@ func (c *IsolatedSessionController) RemoveFiles() {
 
 	paths := c.ctx.QueryArray("path")
 	for _, p := range paths {
-		if err := mv.Remove(p); err != nil {
+		// A file that is already gone is not an error, as on DELETE /files.
+		if err := mv.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
 		}
@@ -410,7 +411,11 @@ func (c *IsolatedSessionController) ChmodFiles() {
 				return
 			}
 			if err := mv.Chmod(file, os.FileMode(mode)); err != nil {
-				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+				if errors.Is(err, os.ErrNotExist) {
+					c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+				} else {
+					c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+				}
 				return
 			}
 		}
