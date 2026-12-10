@@ -25,6 +25,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 )
 
 const dnsRedirectNftTable = "opensandbox_dns_redirect"
@@ -52,15 +53,19 @@ type redirectRunner struct {
 	runNft     nftRunner
 }
 
+var defaultRedirectNftRunner = nftnetlink.NewRunner(func(ctx context.Context, script string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	return cmd.CombinedOutput()
+})
+
 func defaultRedirectRunner() redirectRunner {
 	return redirectRunner{
 		runCommand: func(ctx context.Context, args []string) ([]byte, error) {
 			return exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 		},
 		runNft: func(ctx context.Context, script string) ([]byte, error) {
-			cmd := exec.CommandContext(ctx, "nft", "-f", "-")
-			cmd.Stdin = strings.NewReader(script)
-			return cmd.CombinedOutput()
+			return defaultRedirectNftRunner(ctx, script)
 		},
 	}
 }

@@ -218,6 +218,15 @@ func (s *fastSandboxPolicyServer) SetMitm(gate *mitmproxy.HealthGate, port int, 
 	s.mitmRemove = iptables.RemoveMitmRedirects
 }
 
+// MarkMitmTableReady marks opensandbox_gateway_mitm as pre-installed at startup.
+func (s *fastSandboxPolicyServer) MarkMitmTableReady() {
+	s.mitmMu.Lock()
+	defer s.mitmMu.Unlock()
+	if s.mitmIncremental && s.mitmInstall != nil {
+		s.mitmTableReady = true
+	}
+}
+
 // mitmRedirectRebuild installs the interception table from the current entry
 // map. Callers hold mitmMu. A nil installer (MITM disabled) is a no-op.
 func (s *fastSandboxPolicyServer) mitmRedirectRebuild() error {
