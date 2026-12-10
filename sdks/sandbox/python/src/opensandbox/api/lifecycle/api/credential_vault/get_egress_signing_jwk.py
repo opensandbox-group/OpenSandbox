@@ -47,6 +47,10 @@ def _parse_response(
 
         return response_200
 
+    if response.status_code == 401:
+        response_401 = cast(Any, None)
+        return response_401
+
     if response.status_code == 404:
         response_404 = cast(Any, None)
         return response_404
@@ -91,9 +95,10 @@ def sync_detailed(
     `{\"keys\": [<JWK>]}`) and requires no API key. Request rate limiting is
     handled by the trusted ingress/API gateway. `kid` follows either the
     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
-    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
-    rejected locally without any backend read; valid unknown kids resolve
-    via O(1) scoped/indexed lookup and answer 404.
+    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+    paths do not qualify for the unauthenticated exemption (returning 401
+    when API-key auth is enabled, or 404 when auth is disabled); valid
+    unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
 
     Args:
         kid (str):
@@ -132,9 +137,10 @@ def sync(
     `{\"keys\": [<JWK>]}`) and requires no API key. Request rate limiting is
     handled by the trusted ingress/API gateway. `kid` follows either the
     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
-    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
-    rejected locally without any backend read; valid unknown kids resolve
-    via O(1) scoped/indexed lookup and answer 404.
+    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+    paths do not qualify for the unauthenticated exemption (returning 401
+    when API-key auth is enabled, or 404 when auth is disabled); valid
+    unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
 
     Args:
         kid (str):
@@ -168,9 +174,10 @@ async def asyncio_detailed(
     `{\"keys\": [<JWK>]}`) and requires no API key. Request rate limiting is
     handled by the trusted ingress/API gateway. `kid` follows either the
     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
-    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
-    rejected locally without any backend read; valid unknown kids resolve
-    via O(1) scoped/indexed lookup and answer 404.
+    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+    paths do not qualify for the unauthenticated exemption (returning 401
+    when API-key auth is enabled, or 404 when auth is disabled); valid
+    unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
 
     Args:
         kid (str):
@@ -207,9 +214,10 @@ async def asyncio(
     `{\"keys\": [<JWK>]}`) and requires no API key. Request rate limiting is
     handled by the trusted ingress/API gateway. `kid` follows either the
     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
-    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
-    rejected locally without any backend read; valid unknown kids resolve
-    via O(1) scoped/indexed lookup and answer 404.
+    Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+    paths do not qualify for the unauthenticated exemption (returning 401
+    when API-key auth is enabled, or 404 when auth is disabled); valid
+    unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
 
     Args:
         kid (str):

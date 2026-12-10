@@ -204,18 +204,17 @@ def _load_public_pyjwk(
     return pyjwk
 
 
-def verify_credential(
+def precheck_credential_header(
     credential: str,
     *,
-    jwk: Mapping[str, Any] | None,
     document_subject: str,
     config: VerifierConfig,
-    now: int,
-) -> str:
-    """Verify one ``OpenSandbox-Egress-Credential`` ES512 compact JWT via PyJWT.
+) -> tuple[str, ParsedKid]:
+    """Validate unverified JWS header and kid scope locally before any JWKS fetch.
 
-    Returns the egress-attested subject (JWT ``sub``). Raises :class:`VerifyError`
-    on any failure; callers map every failure to HTTP 401.
+    Rejects disallowed algorithms, unexpected header parameters, malformed kids,
+    disallowed pools, and mismatched sidecar subjects without issuing HTTP calls
+    or polluting the negative cache.
     """
     if not isinstance(credential, str):
         raise VerifyError("signature", "credential is not a string")
@@ -250,13 +249,49 @@ def verify_credential(
             "header_parameter", f"unexpected header parameters: {sorted(unknown)}"
         )
 
+    if not config.expected_audience:
+        raise VerifyError("audience", "expected_audience is not configured")
+
+    if isinstance(parsed_kid, ParsedSidecarKid):
+        if parsed_kid.sandbox_id != document_subject:
+            raise VerifyError(
+                "kid_scope_mismatch",
+                f"sidecar kid sandboxId {parsed_kid.sandbox_id!r} != document_subject {document_subject!r}",
+            )
+    elif isinstance(parsed_kid, ParsedPoolKid):
+        if config.allowed_pools is not None and parsed_kid.pool not in config.allowed_pools:
+            raise VerifyError(
+                "pool_not_allowed",
+                f"pool {parsed_kid.pool!r} is not in allowed_pools",
+            )
+
+    return alg, parsed_kid
+
+
+def verify_credential(
+    credential: str,
+    *,
+    jwk: Mapping[str, Any] | None,
+    document_subject: str,
+    config: VerifierConfig,
+    now: int,
+) -> str:
+    """Verify one ``OpenSandbox-Egress-Credential`` ES512 compact JWT via PyJWT.
+
+    Returns the egress-attested subject (JWT ``sub``). Raises :class:`VerifyError`
+    on any failure; callers map every failure to HTTP 401.
+    """
+    alg, parsed_kid = precheck_credential_header(
+        credential,
+        document_subject=document_subject,
+        config=config,
+    )
+    kid = parsed_kid.raw
+
     if jwk is None:
         raise VerifyError("unknown_kid", f"kid {kid!r} absent from JWKS")
 
     pyjwk = _load_public_pyjwk(jwk, expected_kid=kid, expected_alg=alg)
-
-    if not config.expected_audience:
-        raise VerifyError("audience", "expected_audience is not configured")
 
     try:
         # Delegate signature verification (132-byte RFC 7518 P1363; rejects DER),
@@ -304,6 +339,10 @@ def verify_credential(
         raise VerifyError(
             "iat_future", f"iat {iat} is more than {LEEWAY_SECONDS}s in the future"
         )
+
+    jti = claims.get("jti")
+    if not isinstance(jti, str) or not jti:
+        raise VerifyError("jti_missing", "jti claim must be a non-empty string")
 
     sub = claims.get("sub")
     if not isinstance(sub, str) or not sub:

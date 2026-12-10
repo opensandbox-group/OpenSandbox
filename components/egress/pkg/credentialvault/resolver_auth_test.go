@@ -502,4 +502,79 @@ func TestResolverAuthVectorsContract(t *testing.T) {
 		require.True(t, ok, pv.Name)
 		require.LessOrEqual(t, pv.Now, int64(exp)+int64(CredentialLeeway.Seconds()), pv.Name)
 	}
+
+	// Reject userinfo, query, and fragment in CanonicalResolverAudience.
+	for _, bad := range []string{
+		"https://user:pass@resolver.internal",
+		"https://resolver.internal/resolve?foo=bar",
+		"https://resolver.internal/?",
+		"https://resolver.internal#frag",
+	} {
+		_, err := CanonicalResolverAudience(bad)
+		require.Error(t, err, bad)
+	}
+}
+
+func TestLazyDefaultCredentialProviderRotationEvictionAndEpochPruning(t *testing.T) {
+	resetDefaultResolverCredentialProvider()
+	t.Cleanup(resetDefaultResolverCredentialProvider)
+
+	dir := t.TempDir()
+	key1 := testP521Key(t)
+	key2 := testP521Key(t)
+	kid1 := "pool.pool-a.v1"
+	kid2 := "pool.pool-a.v2"
+
+	s1 := &ResolverCredentialSigner{key: key1, kid: kid1}
+	s2 := &ResolverCredentialSigner{key: key2, kid: kid2}
+	require.NotEqual(t, s1.fingerprint(), s2.fingerprint())
+
+	writeKey := func(k *ecdsa.PrivateKey, kid string) {
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		require.NoError(t, err)
+		tmp := filepath.Join(dir, ".signing.key.tmp")
+		require.NoError(t, os.WriteFile(tmp, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o400))
+		require.NoError(t, os.Rename(tmp, filepath.Join(dir, constants.CredentialResolverSigningKeyFile)))
+		tmpKid := filepath.Join(dir, ".kid.tmp")
+		require.NoError(t, os.WriteFile(tmpKid, []byte(kid+"\n"), 0o400))
+		require.NoError(t, os.Rename(tmpKid, filepath.Join(dir, constants.CredentialResolverSigningKidFile)))
+	}
+
+	writeKey(key1, kid1)
+	t.Setenv(constants.EnvCredentialResolverSigningKeyDir, dir)
+	t.Setenv(constants.EnvCredentialResolverSigningKid, "")
+	t.Setenv(constants.EnvSandboxID, "")
+
+	provider := defaultResolverCredentialProvider()
+	tok1, err := provider.Credential("sbx-1", "credential-resolver@https://r1.internal")
+	require.NoError(t, err)
+	tok1Cached, err := provider.Credential("sbx-1", "credential-resolver@https://r1.internal")
+	require.NoError(t, err)
+	require.Equal(t, tok1, tok1Cached)
+
+	// EvictDefaultResolverCredentialSubject drops cached JWT and prunes evictEpoch.
+	EvictDefaultResolverCredentialSubject("sbx-1")
+	processDefaultCredentialProvider.mu.Lock()
+	mgr := processDefaultCredentialProvider.manager
+	processDefaultCredentialProvider.mu.Unlock()
+	require.NotNil(t, mgr)
+	require.Equal(t, 0, mgr.Len())
+	mgr.mu.Lock()
+	require.Empty(t, mgr.evictEpoch)
+	mgr.mu.Unlock()
+
+	tokAfterEvict, err := provider.Credential("sbx-1", "credential-resolver@https://r1.internal")
+	require.NoError(t, err)
+	require.NotEqual(t, tok1, tokAfterEvict)
+
+	// Atomic file swap triggers automatic reload and swaps manager to kid2.
+	writeKey(key2, kid2)
+	tok2, err := provider.Credential("sbx-1", "credential-resolver@https://r1.internal")
+	require.NoError(t, err)
+	require.NotEqual(t, tokAfterEvict, tok2)
+
+	headerPart := strings.Split(tok2, ".")[0]
+	headerBytes, err := base64.RawURLEncoding.DecodeString(headerPart)
+	require.NoError(t, err)
+	require.Contains(t, string(headerBytes), kid2)
 }

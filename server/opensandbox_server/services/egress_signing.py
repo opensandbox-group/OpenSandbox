@@ -15,22 +15,21 @@
 """Per-sandbox ES512 caller-authentication key provisioning (OSEP-0025).
 
 Generates ECDSA P-521 keypairs for egress sidecars. Private keys are delivered
-only via read-only 0400 file mounts (owned K8s Secret or Docker bind-mounted
-file) and discarded immediately server-side; only the public JWK is stored on
-workload metadata for O(1) JWKS publication.
+only via read-only 0400 files inside the egress container (owned K8s Secret or
+Docker ``put_archive`` tar injection) and discarded immediately server-side;
+only the public JWK is stored on workload metadata for O(1) JWKS publication.
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import json
-import os
 import re
 import secrets
-import shutil
-import tempfile
+import tarfile
+import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -46,6 +45,7 @@ from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
 
 from opensandbox_server.services.constants import (
     EGRESS_SIGNING_KEY_FILE,
+    EGRESS_SIGNING_KEY_MOUNT_PATH,
     EGRESS_SIGNING_SECRET_PREFIX,
 )
 
@@ -252,47 +252,41 @@ def build_egress_signing_secret(
     )
 
 
-def default_docker_signing_key_root() -> Path:
-    return Path(tempfile.gettempdir()) / "opensandbox-egress-signing"
-
-
-def write_docker_signing_key_file(
-    sandbox_id: str,
+def build_docker_signing_key_archive(
     private_pem: str,
     *,
-    root: Optional[Path] = None,
-) -> Path:
-    """Write a 0400 host signing.key file for Docker read-only bind mounting."""
-    base = (root or default_docker_signing_key_root()) / sandbox_id
-    base.mkdir(parents=True, exist_ok=True)
-    os.chmod(base, 0o700)
-    key_path = base / EGRESS_SIGNING_KEY_FILE
-    if key_path.exists():
-        os.chmod(key_path, 0o600)
-    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
-    try:
-        os.write(fd, private_pem.encode("ascii"))
-    finally:
-        os.close(fd)
-    os.chmod(key_path, 0o400)
-    return key_path
+    mount_path: str = EGRESS_SIGNING_KEY_MOUNT_PATH,
+) -> bytes:
+    """Build an in-memory tar archive delivering a 0400 signing.key via Docker put_archive.
 
+    Injecting directly into the egress sidecar rootfs before container start
+    avoids host ``/tmp`` files, works across containerized/remote/Windows
+    daemons, and guarantees automatic cleanup when the sidecar container is removed.
+    """
+    parts = [p for p in mount_path.strip("/").split("/") if p]
+    if not parts:
+        raise ValueError(f"Invalid egress signing mount path: {mount_path!r}")
+    now = int(time.time())
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as tar:
+        # Leave existing top-level directory (e.g. /run) permissions untouched.
+        start_idx = 1 if len(parts) > 1 else 0
+        for idx in range(start_idx, len(parts)):
+            dir_info = tarfile.TarInfo(name="/".join(parts[: idx + 1]))
+            dir_info.type = tarfile.DIRTYPE
+            dir_info.mode = 0o700 if idx == len(parts) - 1 else 0o755
+            dir_info.uid = 0
+            dir_info.gid = 0
+            dir_info.mtime = now
+            tar.addfile(dir_info)
 
-def cleanup_docker_signing_key_file(
-    sandbox_id: str,
-    *,
-    root: Optional[Path] = None,
-) -> None:
-    """Remove the host signing key directory created for a Docker sandbox."""
-    base = (root or default_docker_signing_key_root()) / sandbox_id
-    if not base.exists():
-        return
-    try:
-        for child in base.iterdir():
-            try:
-                os.chmod(child, 0o600)
-            except OSError:
-                pass
-        shutil.rmtree(base, ignore_errors=True)
-    except OSError:
-        pass
+        key_bytes = private_pem.encode("ascii")
+        file_info = tarfile.TarInfo(name=f"{'/'.join(parts)}/{EGRESS_SIGNING_KEY_FILE}")
+        file_info.type = tarfile.REGTYPE
+        file_info.size = len(key_bytes)
+        file_info.mode = 0o400
+        file_info.uid = 0
+        file_info.gid = 0
+        file_info.mtime = now
+        tar.addfile(file_info, io.BytesIO(key_bytes))
+    return stream.getvalue()

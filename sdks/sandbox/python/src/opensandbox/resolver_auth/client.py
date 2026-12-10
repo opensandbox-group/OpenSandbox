@@ -81,6 +81,16 @@ class CredentialVaultCallerAuth:
         """Total JWKS fetches performed (observability/test seam)."""
         return self._client.fetch_count
 
+    def close(self) -> None:
+        """Close the underlying JWKS HTTP client."""
+        self._client.close()
+
+    def __enter__(self) -> CredentialVaultCallerAuth:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def verify_caller(
         self,
         credential: str,

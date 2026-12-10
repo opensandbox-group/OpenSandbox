@@ -38,6 +38,7 @@ from .verifier import (
     VerifierConfig,
     VerifyError,
     is_valid_kid,
+    precheck_credential_header,
     verify_credential,
 )
 
@@ -74,6 +75,9 @@ class _HTTPXTransport:
         response = self._client.get(url, timeout=timeout)
         return response.status_code, response.content
 
+    def close(self) -> None:
+        self._client.close()
+
 
 class JWKSFetchError(Exception):
     """Transient JWKS fetch failure (5xx, network, malformed body); never negative-cached."""
@@ -99,7 +103,12 @@ class JWKSClient:
                 "jwks_base must be an https:// URL; TLS verification is never disabled"
             )
         self._config = config
-        self._transport = transport or _HTTPXTransport(ca_cert=ca_cert)
+        self._owned_transport: _HTTPXTransport | None = (
+            _HTTPXTransport(ca_cert=ca_cert) if transport is None else None
+        )
+        self._transport: Transport = (
+            transport if transport is not None else self._owned_transport  # type: ignore[assignment]
+        )
         self._now = now or time.time
         self._max_cache_age = max_cache_age
         self._negative_ttl = negative_ttl
@@ -112,6 +121,17 @@ class JWKSClient:
         self._inflight: dict[str, threading.Lock] = {}
         self._total_fetches = 0
 
+    def close(self) -> None:
+        """Close the underlying HTTP transport if owned by this client."""
+        if self._owned_transport is not None:
+            self._owned_transport.close()
+
+    def __enter__(self) -> JWKSClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def verify(
         self,
         credential: str,
@@ -120,9 +140,13 @@ class JWKSClient:
         now: int | None = None,
     ) -> str:
         """Verify one ES512 credential, fetching its JWK from JWKS when needed."""
-        kid = _header_kid(credential)
+        _, parsed_kid = precheck_credential_header(
+            credential,
+            document_subject=document_subject,
+            config=self._config,
+        )
         try:
-            jwk = self._key_for_kid(kid)
+            jwk = self._key_for_kid(parsed_kid.raw)
         except JWKSFetchError as exc:
             raise VerifyError("unknown_kid", str(exc)) from exc
         if now is None:
@@ -238,15 +262,3 @@ class JWKSClient:
         if len(store) > self._cache_cap:
             for stale in list(store)[: len(store) // 2]:
                 del store[stale]
-
-
-def _header_kid(credential: str) -> str:
-    """Extract unverified kid via PyJWT purely for key selection."""
-    try:
-        header = jwt.get_unverified_header(credential)
-    except jwt.PyJWTError as exc:
-        raise VerifyError("signature", "credential header is not decodable") from exc
-    kid = header.get("kid")
-    if not isinstance(kid, str) or not kid:
-        raise VerifyError("kid_missing", "header carries no kid")
-    return kid

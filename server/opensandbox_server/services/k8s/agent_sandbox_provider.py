@@ -45,6 +45,7 @@ from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_egress_signing_rotation_patch,
     reject_quarantine_pause_resume,
+    validate_egress_signing_pod_spec,
     validate_forward_mode_pod_spec,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
@@ -251,6 +252,8 @@ class AgentSandboxProvider(WorkloadProvider):
         if egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD:
             validate_forward_mode_pod_spec(merged_pod_spec)
         if egress_settings is not None:
+            if egress_settings.signing_key_secret_name:
+                validate_egress_signing_pod_spec(merged_pod_spec)
             validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
         if egress_settings is not None and egress_settings.scan_quarantine:
             validate_scan_quarantine_pod_spec(merged_pod_spec, trusted_scan_init)
@@ -573,6 +576,8 @@ class AgentSandboxProvider(WorkloadProvider):
         if state != "Paused":
             raise ValueError(f"Cannot resume sandbox in state {state}, expected Paused")
 
+        reject_quarantine_pause_resume(sandbox, "podTemplate")
+        rotation_patch: Optional[Dict[str, Any]] = None
         if workload_has_egress_signing(sandbox, "podTemplate"):
             material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
             metadata = sandbox.get("metadata") or {}
@@ -595,16 +600,14 @@ class AgentSandboxProvider(WorkloadProvider):
                 new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
             )
-            self.k8s_client.patch_custom_object(
-                group=self.group,
-                version=self.version,
-                namespace=namespace,
-                plural=self.plural,
-                name=metadata["name"],
-                body=rotation_patch,
-            )
 
-        self._patch_operating_mode(sandbox, namespace, sandbox_id, "Running")
+        self._patch_operating_mode(
+            sandbox,
+            namespace,
+            sandbox_id,
+            "Running",
+            extra_patch=rotation_patch,
+        )
         logger.info(f"Patched Sandbox {sandbox_id} spec.operatingMode=Running")
 
     def _patch_operating_mode(
@@ -613,13 +616,17 @@ class AgentSandboxProvider(WorkloadProvider):
         namespace: str,
         sandbox_id: str,
         operating_mode: str,
+        *,
+        extra_patch: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Patch spec.operatingMode.
+        """Patch spec.operatingMode (atomically combined with any extra_patch).
 
         A patch-time 404 (CR deleted between the read and the patch) maps
         to the public not-found error.
         """
         reject_quarantine_pause_resume(sandbox, "podTemplate")
+        body: Dict[str, Any] = extra_patch if extra_patch is not None else {"spec": {}}
+        body.setdefault("spec", {})["operatingMode"] = operating_mode
         try:
             self.k8s_client.patch_custom_object(
                 group=self.group,
@@ -627,7 +634,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 namespace=namespace,
                 plural=self.plural,
                 name=sandbox["metadata"]["name"],
-                body={"spec": {"operatingMode": operating_mode}},
+                body=body,
             )
         except ApiException as e:
             if e.status == 404:

@@ -1332,7 +1332,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         {"Id": "sidecar-id"},
         {"Id": "main-id"},
     ]
-    mock_client.containers.get.side_effect = [MagicMock(id="sidecar-id"), MagicMock(id="main-id")]
+    sidecar_mock = MagicMock(id="sidecar-id")
+    main_mock = MagicMock(id="main-id")
+    mock_client.containers.get.side_effect = [sidecar_mock, main_mock]
     mock_docker.from_env.return_value = mock_client
 
     cfg = _app_config()
@@ -1375,13 +1377,17 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     expected_runtime_bind = f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
     sidecar_binds = sidecar_kwargs["host_config"]["binds"]
     assert expected_runtime_bind in sidecar_binds
-    assert any(
-        b.endswith(":/run/opensandbox/egress-signing/signing.key:ro") for b in sidecar_binds
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in sidecar_binds
     )
     assert not any(
         "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
     )
     assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    sidecar_mock.put_archive.assert_called_once()
+    assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
+    assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
