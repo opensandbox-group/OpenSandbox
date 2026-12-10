@@ -1383,6 +1383,28 @@ func TestFastSandboxServerGatewayRedirectRefcounted(t *testing.T) {
 	assert.Empty(t, dns.snapshot(), "the final release removes the DNS table contents")
 }
 
+func TestFastSandboxServerGatewayDNSReplacementOnlyAppliesCompleteSet(t *testing.T) {
+	ctx := context.Background()
+	srv := newFastSandboxPolicyServer(ctx, subject.NewRegistry(nil, nil), &fakeNft{})
+	var replaced []netip.Addr
+	srv.dnsRedirectApply = func(_ context.Context, gateways []netip.Addr, _ int) error {
+		replaced = append([]netip.Addr(nil), gateways...)
+		return nil
+	}
+
+	first := netip.MustParseAddr("192.0.2.1")
+	second := netip.MustParseAddr("192.0.2.2")
+	srv.appliedGateways = map[netip.Addr]struct{}{first: {}}
+	refs := map[subject.Subject]netip.Addr{
+		subject.FromSandboxUID("first"):  first,
+		subject.FromSandboxUID("second"): second,
+	}
+	srv.gwMu.Lock()
+	defer srv.gwMu.Unlock()
+	require.NoError(t, srv.reconcileGatewayDNSRedirectsLocked(ctx, refs))
+	require.Equal(t, []netip.Addr{first, second}, replaced)
+}
+
 func TestFastSandboxServerGatewayDNSRedirectAppendFailureFallsBackToReplace(t *testing.T) {
 	srv, _, _ := fastSandboxTestServer(t)
 	var replaced []netip.Addr

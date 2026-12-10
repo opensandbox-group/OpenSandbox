@@ -286,10 +286,10 @@ func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(ctx context.Context,
 // reconcileGatewayDNSRedirectsLocked derives a normalized gateway set from
 // the staged subject map. Callers hold gwMu; when the desired unique set
 // matches the last committed kernel set, the redundant nft rebuild is skipped.
-// Adding gateways to a known committed set is incremental (only the new
-// gateways are appended), so SET_BINDING cost does not grow with the number of
-// subjects already installed. Any apply failure clears appliedGateways so the
-// next install/release always reconciles ambiguous kernel state.
+// With an explicit append/replace pair, adding gateways to a known set
+// appends only the new entries. The constructor's default callback only
+// supports full replacement. If applying the complete set fails, clear
+// appliedGateways so the next install/release can reconcile it again.
 func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, refs map[subject.Subject]netip.Addr) error {
 	replace := s.dnsRedirectReplace
 	if replace == nil {
@@ -306,7 +306,7 @@ func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context
 		return nil
 	}
 	gateways := sortedAddrSet(set)
-	if s.dnsRedirectApply != nil && s.appliedGateways != nil && strictAddrSuperset(set, s.appliedGateways) {
+	if s.dnsRedirectReplace != nil && s.dnsRedirectApply != nil && s.appliedGateways != nil && strictAddrSuperset(set, s.appliedGateways) {
 		added := sortedAddrSet(differenceAddrSet(set, s.appliedGateways))
 		if err := s.dnsRedirectApply(ctx, added, fastSandboxDNSProxyPort); err == nil {
 			s.appliedGateways = set
