@@ -1,0 +1,298 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Per-sandbox ES512 caller-authentication key provisioning (OSEP-0025).
+
+Generates ECDSA P-521 keypairs for egress sidecars. Private keys are delivered
+only via read-only 0400 file mounts (owned K8s Secret or Docker bind-mounted
+file) and discarded immediately server-side; only the public JWK is stored on
+workload metadata for O(1) JWKS publication.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import secrets
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    load_pem_public_key,
+)
+from jwt import PyJWK
+from jwt.algorithms import ECAlgorithm
+from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
+
+from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_KEY_FILE,
+    EGRESS_SIGNING_SECRET_PREFIX,
+)
+
+# Frozen OSEP-0025 kid grammars (shared with Go egress and Python resolver SDK).
+SIDECAR_KID_RE = re.compile(r"^sbx\.([a-z0-9-]+)\.([a-z0-9-]+)\.([a-z0-9]{8,16})$")
+POOL_KID_RE = re.compile(
+    r"^pool\.([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)\.v([1-9][0-9]*)$"
+)
+MAX_POOL_NAME_LEN = 253
+ES512_COORD_BYTES = 66  # ceil(521 / 8)
+DOCKER_SIGNING_SCOPE = "docker"
+
+
+@dataclass(frozen=True)
+class ParsedSidecarKid:
+    raw: str
+    scope: str
+    sandbox_id: str
+    incarnation: str
+
+
+@dataclass(frozen=True)
+class ParsedPoolKid:
+    raw: str
+    pool: str
+    version: str
+
+
+ParsedKid = ParsedSidecarKid | ParsedPoolKid
+
+
+def parse_kid(kid: str) -> Optional[ParsedKid]:
+    """Validate and parse an OSEP-0025 kid (sidecar or fast-sandbox pool)."""
+    if not isinstance(kid, str):
+        return None
+    m = SIDECAR_KID_RE.fullmatch(kid)
+    if m is not None:
+        return ParsedSidecarKid(
+            raw=kid,
+            scope=m.group(1),
+            sandbox_id=m.group(2),
+            incarnation=m.group(3),
+        )
+    m = POOL_KID_RE.fullmatch(kid)
+    if m is not None:
+        pool = m.group(1)
+        if len(pool) > MAX_POOL_NAME_LEN:
+            return None
+        return ParsedPoolKid(raw=kid, pool=pool, version=f"v{m.group(2)}")
+    return None
+
+
+def is_valid_kid(kid: str) -> bool:
+    return parse_kid(kid) is not None
+
+
+def ec_public_key_to_jwk(public_key: ec.EllipticCurvePublicKey, kid: str) -> dict[str, Any]:
+    """Encode an EC P-521 public key as a canonical RFC 7517 public JWK via PyJWT."""
+    if not isinstance(public_key.curve, ec.SECP521R1):
+        raise ValueError(f"Expected P-521 EC public key, got {public_key.curve.name}")
+    if not is_valid_kid(kid):
+        raise ValueError(f"Invalid caller-auth kid: {kid!r}")
+    jwk = ECAlgorithm.to_jwk(public_key, as_dict=True)
+    return {
+        "kty": jwk["kty"],
+        "crv": jwk["crv"],
+        "x": jwk["x"],
+        "y": jwk["y"],
+        "kid": kid,
+        "alg": "ES512",
+        "use": "sig",
+    }
+
+
+def validate_public_jwk(value: Any, *, expected_kid: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Validate an EC P-521 ES512 public JWK via PyJWT (never accepts private 'd')."""
+    if not isinstance(value, dict) or "d" in value:
+        return None
+    if (
+        value.get("kty") != "EC"
+        or value.get("crv") != "P-521"
+        or value.get("alg") != "ES512"
+        or value.get("use") != "sig"
+    ):
+        return None
+    kid = value.get("kid")
+    if not isinstance(kid, str) or not is_valid_kid(kid):
+        return None
+    if expected_kid is not None and kid != expected_kid:
+        return None
+    try:
+        pyjwk = PyJWK.from_dict(value, algorithm="ES512")
+    except Exception:
+        return None
+    if not isinstance(pyjwk.key, ec.EllipticCurvePublicKey) or not isinstance(
+        pyjwk.key.curve, ec.SECP521R1
+    ):
+        return None
+    return ec_public_key_to_jwk(pyjwk.key, kid)
+
+
+def parse_recorded_jwk(raw: str, *, expected_kid: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Decode and validate a workload-recorded EC P-521 JWK JSON string."""
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return validate_public_jwk(value, expected_kid=expected_kid)
+
+
+def parse_public_key_bytes_to_jwk(raw: bytes, kid: str) -> Optional[dict[str, Any]]:
+    """Parse signing.pub bytes (PEM SubjectPublicKeyInfo or public JWK JSON) into a canonical JWK."""
+    if not is_valid_kid(kid):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    if stripped.startswith(b"{"):
+        try:
+            parsed = json.loads(stripped.decode("utf-8"))
+        except Exception:
+            return None
+        if isinstance(parsed, dict) and "kid" not in parsed:
+            parsed = {**parsed, "kid": kid}
+        return validate_public_jwk(parsed, expected_kid=kid)
+    try:
+        pub = load_pem_public_key(stripped)
+    except Exception:
+        return None
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP521R1):
+        return None
+    return ec_public_key_to_jwk(pub, kid)
+
+
+@dataclass(frozen=True)
+class SidecarSigningMaterial:
+    """One per-sandbox ES512 keypair, split between private file and public JWK."""
+
+    kid: str
+    private_pem: str
+    jwk: dict[str, Any]
+
+    @property
+    def jwk_json(self) -> str:
+        return json.dumps(self.jwk, separators=(",", ":"), sort_keys=True)
+
+
+def generate_sidecar_signing_material(
+    sandbox_id: str,
+    *,
+    scope: str,
+    incarnation: Optional[str] = None,
+) -> SidecarSigningMaterial:
+    """Generate a fresh EC P-521 keypair with kid sbx.<scope>.<sandboxId>.<incarnation>."""
+    inc = incarnation if incarnation is not None else secrets.token_hex(6)
+    kid = f"sbx.{scope}.{sandbox_id}.{inc}"
+    if not is_valid_kid(kid):
+        raise ValueError(
+            f"Generated sidecar kid {kid!r} does not match OSEP-0025 grammar; "
+            "refusing to provision caller-auth material"
+        )
+    private_key = ec.generate_private_key(ec.SECP521R1())
+    private_pem = private_key.private_bytes(
+        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+    ).decode("ascii")
+    jwk = ec_public_key_to_jwk(private_key.public_key(), kid)
+    return SidecarSigningMaterial(kid=kid, private_pem=private_pem, jwk=jwk)
+
+
+def build_egress_signing_secret_name(sandbox_id: str) -> str:
+    """Derive a deterministic per-sandbox signing Secret name."""
+    return f"{EGRESS_SIGNING_SECRET_PREFIX}-{sandbox_id}"
+
+
+def build_egress_signing_secret(
+    *,
+    sandbox_id: str,
+    private_pem: str,
+    owner_uid: str,
+    owner_api_version: str,
+    owner_kind: str,
+    owner_name: Optional[str] = None,
+) -> V1Secret:
+    """Build the owned per-sandbox K8s Secret carrying only signing.key."""
+    secret_name = build_egress_signing_secret_name(sandbox_id)
+    key_b64 = base64.b64encode(private_pem.encode("ascii")).decode("ascii")
+    return V1Secret(
+        api_version="v1",
+        kind="Secret",
+        metadata=V1ObjectMeta(
+            name=secret_name,
+            owner_references=[
+                V1OwnerReference(
+                    api_version=owner_api_version,
+                    kind=owner_kind,
+                    name=owner_name if owner_name is not None else sandbox_id,
+                    uid=owner_uid,
+                    controller=False,
+                )
+            ],
+        ),
+        type="Opaque",
+        data={EGRESS_SIGNING_KEY_FILE: key_b64},
+    )
+
+
+def default_docker_signing_key_root() -> Path:
+    return Path(tempfile.gettempdir()) / "opensandbox-egress-signing"
+
+
+def write_docker_signing_key_file(
+    sandbox_id: str,
+    private_pem: str,
+    *,
+    root: Optional[Path] = None,
+) -> Path:
+    """Write a 0400 host signing.key file for Docker read-only bind mounting."""
+    base = (root or default_docker_signing_key_root()) / sandbox_id
+    base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    key_path = base / EGRESS_SIGNING_KEY_FILE
+    if key_path.exists():
+        os.chmod(key_path, 0o600)
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
+    try:
+        os.write(fd, private_pem.encode("ascii"))
+    finally:
+        os.close(fd)
+    os.chmod(key_path, 0o400)
+    return key_path
+
+
+def cleanup_docker_signing_key_file(
+    sandbox_id: str,
+    *,
+    root: Optional[Path] = None,
+) -> None:
+    """Remove the host signing key directory created for a Docker sandbox."""
+    base = (root or default_docker_signing_key_root()) / sandbox_id
+    if not base.exists():
+        return
+    try:
+        for child in base.iterdir():
+            try:
+                os.chmod(child, 0o600)
+            except OSError:
+                pass
+        shutil.rmtree(base, ignore_errors=True)
+    except OSError:
+        pass

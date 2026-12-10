@@ -1373,7 +1373,15 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in sidecar_env
     runtime_volume = "opensandbox-runtime-" + main_kwargs["labels"][SANDBOX_ID_LABEL]
     expected_runtime_bind = f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
-    assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
+    sidecar_binds = sidecar_kwargs["host_config"]["binds"]
+    assert expected_runtime_bind in sidecar_binds
+    assert any(
+        b.endswith(":/run/opensandbox/egress-signing/signing.key:ro") for b in sidecar_binds
+    )
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
+    )
+    assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
 
     forwarded_env = main_kwargs["environment"]
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env

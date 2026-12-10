@@ -639,7 +639,7 @@ func testExchangePolicy(t *testing.T) *policy.NetworkPolicy {
 
 func testResolverReadyStore() *Store {
 	store := NewStore(nil, func() bool { return true })
-	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true, SigningKeyReady: true})
 	return store
 }
 

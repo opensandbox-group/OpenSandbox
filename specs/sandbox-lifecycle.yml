@@ -620,6 +620,56 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalServerError'
+  /credential-vault/jwks/{kid}:
+    get:
+      tags: [ Credential Vault ]
+      security: []
+      operationId: getEgressSigningJwk
+      summary: Publish one credential-vault resolver caller-authentication public key
+      description: |
+        Credential-vault resolver caller authentication (OSEP-0025): TCP
+        credential resolvers verify the `OpenSandbox-Egress-Credential` ES512
+        JWT offline against the EC P-521 public key identified by `kid`.
+
+        The endpoint is public by design — it serves public keys only (RFC 7517
+        `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
+        handled by the trusted ingress/API gateway. `kid` follows either the
+        Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
+        Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
+        rejected locally without any backend read; valid unknown kids resolve
+        via O(1) scoped/indexed lookup and answer 404.
+      parameters:
+        - name: kid
+          in: path
+          required: true
+          description: Platform key identifier, e.g. `pool.pool-a.v2` or `sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6`.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: RFC 7517 JWK Set containing the single EC P-521 public key for this kid
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressSigningJwks'
+              example:
+                keys:
+                  - kty: EC
+                    crv: P-521
+                    x: AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrj3DvVNcC4wB1mY0b7gS9q-d-3h5X9-l4W2Z9c8H7k6J5M
+                    y: ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaNrhB2-0B8L7M6K5N4
+                    kid: pool.pool-a.v2
+                    alg: ES512
+                    use: sig
+        '404':
+          description: Unknown or off-grammar kid
+        '501':
+          description: JWKS publication is not configured on this server (no egress configuration)
+        '503':
+          description: Transient backend failure; retry later
   /sandboxes:
     get:
       tags: [ Sandboxes ]
@@ -1694,6 +1744,45 @@ components:
           type: boolean
           description: Whether create + readiness completed successfully
       required: [eventType, createDurationMs, success]
+    EgressSigningJwks:
+      type: object
+      description: |
+        RFC 7517 JWK Set carrying one egress caller-authentication public key
+        (OSEP-0025).
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/EgressSigningJwk'
+      required: [keys]
+    EgressSigningJwk:
+      type: object
+      description: |
+        One egress caller-authentication EC P-521 public key (OSEP-0025).
+        Public material only — never carries the private coordinate `d`.
+      properties:
+        kty:
+          type: string
+          enum: [EC]
+        crv:
+          type: string
+          enum: [P-521]
+        x:
+          type: string
+          description: 66-byte big-endian P-521 X coordinate, base64url without padding
+        y:
+          type: string
+          description: 66-byte big-endian P-521 Y coordinate, base64url without padding
+        kid:
+          type: string
+          description: Platform key identifier (`sbx.<scope>.<sandboxId>.<incarnation>` or `pool.<pool>.<version>`)
+        alg:
+          type: string
+          enum: [ES512]
+        use:
+          type: string
+          enum: [sig]
+      required: [kty, crv, x, y, kid, alg, use]
     ListSandboxesResponse:
       type: object
       properties:

@@ -84,14 +84,27 @@ OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH = (
 )
 # OSEP-0025 credential resolver tuning env forwarded to the egress sidecar
 # (must match components/egress/pkg/constants/configuration.go
-# EnvCredentialResolver{Timeout,MaxConcurrency}). Resolver caller auth (D5)
-# is deferred: no auth env exists on either side.
+# EnvCredentialResolver{Timeout,MaxConcurrency}).
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"
 )
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
 )
+# OSEP-0025 ES512 resolver caller authentication: private keys are delivered
+# strictly via read-only 0400 file mounts (never Pod/CR env).
+OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR = (
+    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+)
+OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID = (
+    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID"
+)
+EGRESS_SIGNING_KEY_MOUNT_PATH = "/run/opensandbox/egress-signing"
+EGRESS_SIGNING_KEY_VOLUME_NAME = "opensandbox-egress-signing-key"
+EGRESS_SIGNING_KEY_FILE = "signing.key"
+EGRESS_SIGNING_SECRET_PREFIX = "opensandbox-egress-signing"
+# Workload annotation / container label carrying the public EC P-521 JWK only.
+EGRESS_SIGNING_JWK_ANNOTATION = "opensandbox.io/egress-signing-jwk"
 # Server-injected from [egress.upstream_proxy]; admin-only, deliberately not in
 # ALLOWED_EGRESS_ENV_VARS so request env cannot set them.
 # Must match components/egress/pkg/constants/configuration.go EnvUpstreamProxy{,Auth}.

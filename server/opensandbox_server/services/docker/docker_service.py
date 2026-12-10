@@ -85,6 +85,7 @@ from opensandbox_server.services.docker.windows_profile import (
 )
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.constants import (
+    EGRESS_SIGNING_JWK_ANNOTATION,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
@@ -99,6 +100,10 @@ from opensandbox_server.services.constants import (
     SANDBOX_OSSFS_MOUNTS_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
+)
+from opensandbox_server.services.egress_signing import (
+    DOCKER_SIGNING_SCOPE,
+    parse_recorded_jwk,
 )
 from opensandbox_server.services.endpoint_auth import (
     generate_egress_token,
@@ -1190,6 +1195,22 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": code, "message": conflict_message},
         ) from exc
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        """O(1) Docker sidecar JWK lookup via the deterministic sidecar container name."""
+        if scope != DOCKER_SIGNING_SCOPE:
+            return None
+        try:
+            container = self.docker_client.containers.get(f"sandbox-egress-{sandbox_id}")
+        except DockerNotFound:
+            return None
+        labels = container.attrs.get("Config", {}).get("Labels") or {}
+        raw = labels.get(EGRESS_SIGNING_JWK_ANNOTATION)
+        if not isinstance(raw, str) or not raw:
+            return None
+        return parse_recorded_jwk(raw, expected_kid=kid)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):

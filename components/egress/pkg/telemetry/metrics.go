@@ -436,9 +436,10 @@ func RecordNftablesUpdateFailed(operation string) {
 // Closed-set credential resolution outcomes (OSEP-0025 R10); tenant-provided
 // names stay in audit logs, never metric dimensions.
 const (
-	ResolutionOutcomeResolved = "resolved"
-	ResolutionOutcomeDenied   = "denied"
-	ResolutionOutcomeTimeout  = "timeout"
+	ResolutionOutcomeResolved           = "resolved"
+	ResolutionOutcomeDenied             = "denied"
+	ResolutionOutcomeTimeout            = "timeout"
+	ResolutionOutcomeCallerAuthRejected = "caller_auth_rejected"
 )
 
 // RecordCredentialResolution records one resolve RPC outcome. outcome must be

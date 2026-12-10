@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from opensandbox_server.config import AppConfig, get_config
+from opensandbox_server.services.egress_signing import is_valid_kid
 from opensandbox_server.tenants.context import set_current_tenant
 from opensandbox_server.tenants.provider import TenantProvider, TenantProviderUnavailable
 
@@ -51,12 +52,34 @@ class AuthMiddleware(BaseHTTPMiddleware):
     # Matches the actual route in proxy.py; rejects path traversal (..) and malformed port.
     _PROXY_PATH_RE = re.compile(r"^(/v1)?/sandboxes/[^/]+/proxy/\d+(/|$)")
 
+    # Strict pattern for public JWKS: GET (/v1)?/credential-vault/jwks/<valid-kid>.
+    # Blocks "..", encoded slashes, extra segments, and non-GET methods.
+    _JWKS_PATH_RE = re.compile(r"^(?:/v1)?/credential-vault/jwks/([^/]+)$")
+
     @staticmethod
     def _is_proxy_path(path: str) -> bool:
         """True only for the exact proxy-route shape; rejects path traversal (..)."""
         if ".." in path:
             return False
         return bool(AuthMiddleware._PROXY_PATH_RE.match(path))
+
+    @staticmethod
+    def _is_jwks_request(request: Request) -> bool:
+        """True only for GET (/v1)?/credential-vault/jwks/<valid-kid> with no traversal or encoded slashes."""
+        if request.method != "GET":
+            return False
+        raw_path = request.scope.get("raw_path")
+        if isinstance(raw_path, (bytes, bytearray)):
+            raw_text = raw_path.decode("latin-1")
+            if ".." in raw_text or "%2f" in raw_text.lower() or "%5c" in raw_text.lower() or "%2e" in raw_text.lower():
+                return False
+        path = request.url.path
+        if ".." in path:
+            return False
+        match = AuthMiddleware._JWKS_PATH_RE.fullmatch(path)
+        if match is None:
+            return False
+        return is_valid_kid(match.group(1))
 
     def __init__(self, app, config: Optional[AppConfig] = None, tenant_provider: Optional[TenantProvider] = None):
         super().__init__(app)
@@ -76,6 +99,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         if any(request.url.path.startswith(path) for path in self.EXEMPT_PATHS):
+            return await call_next(request)
+
+        if self._is_jwks_request(request):
             return await call_next(request)
 
         if self._is_proxy_path(request.url.path) and not self._is_multi_tenant:
