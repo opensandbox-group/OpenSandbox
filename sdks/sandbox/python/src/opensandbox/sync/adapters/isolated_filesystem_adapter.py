@@ -241,6 +241,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                     "owner": entry.owner,
                     "group": entry.group,
                     "mode": entry.mode,
+                    "replace_symlink": entry.replace_symlink,
                 }
                 multipart_parts.append(
                     ("metadata", ("metadata", json.dumps(metadata), "application/json"))
@@ -286,9 +287,16 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        replace_symlink: bool = False,
     ) -> None:
         entry = WriteEntry(
-            path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
+            path=path,
+            data=data,
+            mode=mode,
+            owner=owner,
+            group=group,
+            encoding=encoding,
+            replace_symlink=replace_symlink,
         )
         self.write_files([entry])
 

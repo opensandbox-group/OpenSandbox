@@ -103,6 +103,7 @@ class _LegacyAsyncFilesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        replace_symlink: bool = False,
     ) -> None: ...
 
     async def create_directories(self, entries: list[WriteEntry]) -> None: ...
@@ -169,6 +170,7 @@ class _LegacySyncFilesystem(Protocol):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        replace_symlink: bool = False,
     ) -> None: ...
 
     def create_directories(self, entries: list[WriteEntry]) -> None: ...

@@ -79,6 +79,9 @@ class EntryInfo(
  * @property owner Owner name or decimal UID string on ordinary Unix routes (null to omit)
  * @property group Group name or decimal GID string on ordinary Unix routes (null to omit)
  * @property encoding Character encoding for String data (default: UTF-8)
+ * @property replaceSymlink Replace a symbolic link at [path] with the file instead of writing to
+ * where the link leads (default: false). The file is staged and renamed over the path, never
+ * written in place, so the directory must be writable; links in parent directories are followed.
  */
 class WriteEntry private constructor(
     val path: String,
@@ -87,6 +90,7 @@ class WriteEntry private constructor(
     val owner: String?,
     val group: String?,
     val encoding: String,
+    val replaceSymlink: Boolean,
 ) {
     companion object {
         @JvmStatic
@@ -100,6 +104,7 @@ class WriteEntry private constructor(
         private var owner: String? = null
         private var group: String? = null
         private var encoding: String = "UTF-8"
+        private var replaceSymlink: Boolean = false
 
         fun path(path: String): Builder {
             require(path.isNotBlank()) { "Path cannot be blank" }
@@ -134,6 +139,11 @@ class WriteEntry private constructor(
             return this
         }
 
+        fun replaceSymlink(replaceSymlink: Boolean): Builder {
+            this.replaceSymlink = replaceSymlink
+            return this
+        }
+
         fun build(): WriteEntry {
             return WriteEntry(
                 path = path ?: throw IllegalArgumentException("Path must be specified"),
@@ -142,6 +152,7 @@ class WriteEntry private constructor(
                 owner = owner,
                 group = group,
                 encoding = encoding,
+                replaceSymlink = replaceSymlink,
             )
         }
     }

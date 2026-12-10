@@ -27,6 +27,11 @@ type FS interface {
 	ReadFile(path string) ([]byte, error)
 	WriteFile(path string, data []byte, perm os.FileMode) error
 	WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error)
+	// WriteFileReaderNoFollow is WriteFileReader for an upload with
+	// replace_symlink: a symlink in the final component of path is replaced
+	// by the file instead of written through or refused, nothing is taken
+	// from where it leads, and the file is never written in place.
+	WriteFileReaderNoFollow(path string, r io.Reader, perm os.FileMode) (int64, error)
 	Remove(path string) error
 	RemoveAll(path string) error
 	MkdirAll(path string, perm os.FileMode) error

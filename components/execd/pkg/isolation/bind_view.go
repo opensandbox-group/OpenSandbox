@@ -125,6 +125,17 @@ func (b *BindView) WriteFile(path string, data []byte, perm os.FileMode) error {
 }
 
 func (b *BindView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return b.writeReader(path, r, perm, false)
+}
+
+// WriteFileReaderNoFollow replaces a symlink in the final component of path
+// with the file instead of writing to where it leads; symlinks in parent
+// directories are followed, as the namespace follows them.
+func (b *BindView) WriteFileReaderNoFollow(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return b.writeReader(path, r, perm, true)
+}
+
+func (b *BindView) writeReader(path string, r io.Reader, perm os.FileMode, noFollow bool) (int64, error) {
 	if b.ReadOnly {
 		return 0, b.denyWrite("write")
 	}
@@ -135,7 +146,11 @@ func (b *BindView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return 0, err
 	}
-	return writeReaderStaged(p, r, perm, true, newFileOwner(b.Uid, b.Gid))
+	owner := newFileOwner(b.Uid, b.Gid)
+	if noFollow {
+		return replaceReaderStaged(osStagingFS{}, p, r, perm, owner)
+	}
+	return writeReaderStaged(p, r, perm, true, owner)
 }
 
 func (b *BindView) Remove(path string) error {

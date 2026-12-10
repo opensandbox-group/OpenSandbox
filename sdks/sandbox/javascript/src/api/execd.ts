@@ -1537,6 +1537,12 @@ export interface components {
              * @example 755
              */
             mode?: number;
+            /**
+             * @description When the last component of `path` is a symbolic link, replace the link itself with the uploaded file instead of writing to where it leads (a dangling link too). The file is staged and renamed over `path` with `owner`, `group` and `mode` already applied, and is never written in place, so a link put at `path` meanwhile is replaced, not followed; the directory must be writable. Nothing is taken from the link's target: without `mode` the file gets the mode of a new file. Links in parent directories are followed as before. Isolated-session uploads honor it in every session view, the workspace views included; there the file goes to the session's user as every isolated write does, and a workspace view still refuses a link in a parent directory.
+             * @default false
+             * @example true
+             */
+            replace_symlink: boolean;
         };
         /** @description File rename/move operation. Both src and dest must be non-empty. On ordinary filesystem routes, including execution-identity routes, paths must also remain non-empty after environment-variable and home-directory expansion; isolated-session paths are literal. Missing or empty paths, or empty expansions on ordinary routes, return 400 INVALID_REQUEST_BODY before any rename in the batch. Other path-expansion and filesystem errors retain their existing handling and can leave earlier renames applied. */
         RenameFileItem: {

@@ -15,8 +15,10 @@
 #
 from __future__ import annotations
 
+import json
 from io import BytesIO, IOBase, UnsupportedOperation
 from tempfile import TemporaryFile
+from typing import Any
 
 import httpx
 import pytest
@@ -492,5 +494,123 @@ def test_sync_isolated_upload_does_not_follow_redirects(status_code: int) -> Non
     assert "transfer-encoding" not in headers
     assert "content-length" in headers
     assert LARGE_PAYLOAD in transport.bodies[0]
+
+    adapter._httpx_client.close()
+
+
+def _upload_metadata(body: bytes) -> dict[str, Any]:
+    start = body.index(b"\r\n\r\n", body.index(b'name="metadata"')) + 4
+    return json.loads(body[start : body.index(b"\r\n--", start)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_server_proxy", [False, True])
+@pytest.mark.parametrize("replace_symlink", [False, True])
+async def test_async_write_files_sends_replace_symlink(
+    use_server_proxy: bool, replace_symlink: bool
+) -> None:
+    transport = _CaptureAsyncTransport()
+    adapter = FilesystemAdapter(
+        ConnectionConfig(
+            protocol="http", transport=transport, use_server_proxy=use_server_proxy
+        ),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+
+    await adapter.write_files(
+        [WriteEntry(path="/tmp/link", data="hello", replace_symlink=replace_symlink)]
+    )
+
+    assert _upload_metadata(transport.body)["replace_symlink"] is replace_symlink
+
+    await adapter._httpx_client.aclose()
+
+
+@pytest.mark.parametrize("use_server_proxy", [False, True])
+@pytest.mark.parametrize("replace_symlink", [False, True])
+def test_sync_write_files_sends_replace_symlink(
+    use_server_proxy: bool, replace_symlink: bool
+) -> None:
+    transport = _CaptureSyncTransport()
+    adapter = FilesystemAdapterSync(
+        ConnectionConfigSync(
+            protocol="http", transport=transport, use_server_proxy=use_server_proxy
+        ),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+
+    adapter.write_files(
+        [WriteEntry(path="/tmp/link", data="hello", replace_symlink=replace_symlink)]
+    )
+
+    assert _upload_metadata(transport.body)["replace_symlink"] is replace_symlink
+
+    adapter._httpx_client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_isolated_write_files_sends_replace_symlink() -> None:
+    transport = _CaptureAsyncTransport()
+    adapter = IsolatedFilesystemAdapter(
+        ConnectionConfig(protocol="http", transport=transport),
+        SandboxEndpoint(endpoint="localhost:44772"),
+        SESSION_ID,
+    )
+
+    await adapter.write_files(
+        [WriteEntry(path="/tmp/link", data="hello", replace_symlink=True)]
+    )
+
+    assert _upload_metadata(transport.body)["replace_symlink"] is True
+
+    await adapter._httpx_client.aclose()
+
+
+def test_sync_isolated_write_files_sends_replace_symlink() -> None:
+    transport = _CaptureSyncTransport()
+    adapter = IsolatedFilesystemAdapterSync(
+        ConnectionConfigSync(protocol="http", transport=transport),
+        SandboxEndpoint(endpoint="localhost:44772"),
+        SESSION_ID,
+    )
+
+    adapter.write_files(
+        [WriteEntry(path="/tmp/link", data="hello", replace_symlink=True)]
+    )
+
+    assert _upload_metadata(transport.body)["replace_symlink"] is True
+
+    adapter._httpx_client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_write_file_sends_replace_symlink() -> None:
+    transport = _CaptureAsyncTransport()
+    adapter = FilesystemAdapter(
+        ConnectionConfig(protocol="http", transport=transport),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+
+    await adapter.write_file("/tmp/file", "hello")
+    assert _upload_metadata(transport.body)["replace_symlink"] is False
+
+    await adapter.write_file("/tmp/link", "hello", replace_symlink=True)
+    assert _upload_metadata(transport.body)["replace_symlink"] is True
+
+    await adapter._httpx_client.aclose()
+
+
+def test_sync_write_file_sends_replace_symlink() -> None:
+    transport = _CaptureSyncTransport()
+    adapter = FilesystemAdapterSync(
+        ConnectionConfigSync(protocol="http", transport=transport),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+
+    adapter.write_file("/tmp/file", "hello")
+    assert _upload_metadata(transport.body)["replace_symlink"] is False
+
+    adapter.write_file("/tmp/link", "hello", replace_symlink=True)
+    assert _upload_metadata(transport.body)["replace_symlink"] is True
 
     adapter._httpx_client.close()

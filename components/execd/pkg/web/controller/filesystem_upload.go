@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,8 +105,12 @@ func (c *FilesystemController) processUploadPair(metadataHeader, fileHeader *mul
 		return uerr
 	}
 
-	if uerr := writeUploadFile(resolvedPath, fileHeader); uerr != nil {
+	if uerr := writeUploadFile(resolvedPath, fileHeader, meta); uerr != nil {
 		return uerr
+	}
+	if meta.ReplaceSymlink {
+		// replaceUploadStream gave the staged file its permission.
+		return nil
 	}
 
 	return applyUploadPermission(resolvedPath, meta.Permission)
@@ -164,7 +169,7 @@ func resolveUploadTarget(targetPath string, perm model.Permission) (string, *upl
 	return resolvedPath, nil
 }
 
-func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader) *uploadError {
+func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader, meta *model.FileMetadata) *uploadError {
 	file, err := fileHeader.Open()
 	if err != nil {
 		return newUploadError(
@@ -175,6 +180,9 @@ func writeUploadFile(resolvedPath string, fileHeader *multipart.FileHeader) *upl
 	}
 	defer file.Close()
 
+	if meta.ReplaceSymlink {
+		return replaceUploadStream(resolvedPath, file, meta.Permission)
+	}
 	return writeUploadStream(resolvedPath, file)
 }
 
@@ -199,18 +207,63 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 	if uerr != nil {
 		return uerr
 	}
+	existing, uerr := uploadDestination(resolvedTarget, os.Stat)
+	if uerr != nil {
+		return uerr
+	}
+	return stageUpload(resolvedTarget, existing, r, nil)
+}
 
-	existing, statErr := os.Stat(resolvedTarget)
+// replaceUploadStream replaces target itself with the bytes read from r, for an
+// upload with replace_symlink: a symlink in the final path component is renamed
+// over like a missing file, never written through, and nothing is taken from
+// where it leads. The permission is applied to the staged file before the
+// rename and the upload is never written in place, so nothing acts on target
+// once the file is in place: a link put there meanwhile is replaced, not
+// followed. Symlinks in parent directories are followed as for any upload.
+func replaceUploadStream(target string, r io.Reader, perm model.Permission) *uploadError {
+	existing, uerr := uploadDestination(target, os.Lstat)
+	if uerr != nil {
+		return uerr
+	}
+	return stageUpload(target, existing, r, &perm)
+}
+
+// uploadDestination returns the regular file an upload replaces at path, as
+// stat describes it, or nil when the upload creates the file there, including
+// over a symlink that stat does not follow.
+func uploadDestination(path string, stat func(string) (os.FileInfo, error)) (os.FileInfo, *uploadError) {
+	existing, err := stat(path)
 	switch {
-	case statErr == nil && !existing.Mode().IsRegular():
-		// A device or a FIFO cannot be staged and renamed over without replacing
-		// the node with a regular file, so refuse them.
-		return newUploadError(
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, newUploadError(
 			http.StatusInternalServerError,
 			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error opening destination file %s. not a regular file", resolvedTarget),
+			fmt.Sprintf("error opening destination file %s. %v", path, err),
 		)
-	case statErr == nil:
+	case existing.Mode()&os.ModeSymlink != 0:
+		return nil, nil
+	case !existing.Mode().IsRegular():
+		// A device or a FIFO cannot be staged and renamed over without replacing
+		// the node with a regular file, so refuse them.
+		return nil, newUploadError(
+			http.StatusInternalServerError,
+			model.ErrorCodeRuntimeError,
+			fmt.Sprintf("error opening destination file %s. not a regular file", path),
+		)
+	}
+	return existing, nil
+}
+
+// stageUpload writes r to a staging file next to resolvedTarget and renames it
+// over resolvedTarget: the file a final symlink leads to for an ordinary
+// upload, the path itself with replace_symlink. existing is the regular file it
+// replaces there, nil for a new file. perm, when set, is applied to the staged
+// file before the rename, and the in-place fallback is not used.
+func stageUpload(resolvedTarget string, existing os.FileInfo, r io.Reader, perm *model.Permission) *uploadError {
+	if existing != nil {
 		// A rename only needs a writable directory, so probe the file itself to
 		// keep rejecting a read-only destination the way an in-place write did.
 		probe, err := os.OpenFile(resolvedTarget, os.O_WRONLY, 0)
@@ -222,16 +275,10 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 			)
 		}
 		_ = probe.Close()
-	case !errors.Is(statErr, fs.ErrNotExist):
-		return newUploadError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error opening destination file %s. %v", resolvedTarget, statErr),
-		)
 	}
 
 	stagingPerm := os.FileMode(os.ModePerm)
-	if statErr == nil {
+	if existing != nil {
 		// The destination mode is applied before the rename. Keep the content
 		// private while it is being copied instead of exposing it through the
 		// staging file's default mode.
@@ -242,7 +289,7 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		// A directory that is only traversable (0555, or a 0666 file in it) was
 		// writable in place before staging existed. Keep that upload working
 		// through the legacy path; its tradeoff is documented on the route.
-		if statErr == nil && errors.Is(err, fs.ErrPermission) {
+		if existing != nil && perm == nil && errors.Is(err, fs.ErrPermission) {
 			return writeUploadInPlace(resolvedTarget, r)
 		}
 		return newUploadError(
@@ -265,7 +312,7 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		return uploadWriteError(resolvedTarget, err)
 	}
 
-	if statErr == nil {
+	if existing != nil {
 		// Apply metadata after the content: writing and chown both clear
 		// setuid/setgid, so doing this before io.Copy silently dropped them.
 		if err := copyFileOwnership(tmp, existing); err != nil {
@@ -273,6 +320,15 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		}
 		if err := tmp.Chmod(uploadDestinationMode(existing.Mode())); err != nil {
 			return uploadWriteError(resolvedTarget, err)
+		}
+	}
+	if perm != nil {
+		if err := applyStagedPermission(tmp, *perm); err != nil {
+			return newUploadError(
+				http.StatusInternalServerError,
+				model.ErrorCodeRuntimeError,
+				fmt.Sprintf("error chmoding file %s. %v", resolvedTarget, err),
+			)
 		}
 	}
 
@@ -428,6 +484,23 @@ func resolveUploadTargetPath(path string) (string, *uploadError) {
 		model.ErrorCodeRuntimeError,
 		fmt.Sprintf("error resolving destination file %s. too many levels of symbolic links", path),
 	)
+}
+
+// applyStagedPermission gives the staged file of an upload the owner, group and
+// mode of its metadata, through the open file rather than a path. chown clears
+// setuid and setgid, so the mode is applied after it.
+func applyStagedPermission(file *os.File, perm model.Permission) error {
+	if err := setFileOwnership(file, perm.Owner, perm.Group); err != nil {
+		return err
+	}
+	if perm.Mode == 0 {
+		return nil
+	}
+	mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
+	if err != nil {
+		return err
+	}
+	return file.Chmod(os.FileMode(mode))
 }
 
 // applyUploadPermission applies the metadata permission with one retry to

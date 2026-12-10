@@ -151,6 +151,16 @@ class WriteEntry(BaseModel):
     encoding: str = Field(
         default="utf-8", description="Character encoding for string data"
     )
+    replace_symlink: bool = Field(
+        default=False,
+        description=(
+            "When path ends in a symbolic link, replace the link itself with the file "
+            "instead of writing to where it leads. The file is staged and renamed over "
+            "path, so a link put there after a caller checked the path is replaced, not "
+            "followed; the directory must be writable. Isolated-session uploads "
+            "honor it too"
+        ),
+    )
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @field_validator("path")

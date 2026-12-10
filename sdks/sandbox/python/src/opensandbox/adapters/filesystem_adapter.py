@@ -372,6 +372,7 @@ class FilesystemAdapter(Filesystem):
                 "owner": entry.owner,
                 "group": entry.group,
                 "mode": entry.mode,
+                "replace_symlink": entry.replace_symlink,
             }
             metadata_json = json.dumps(metadata)
             multipart_parts.append(
@@ -432,6 +433,7 @@ class FilesystemAdapter(Filesystem):
                     "owner": entry.owner,
                     "group": entry.group,
                     "mode": entry.mode,
+                    "replace_symlink": entry.replace_symlink,
                 }
                 metadata_json = json.dumps(metadata)
 
@@ -503,6 +505,7 @@ class FilesystemAdapter(Filesystem):
         mode: int = 755,
         owner: str | None = None,
         group: str | None = None,
+        replace_symlink: bool = False,
     ) -> None:
         """Write single file (convenience method)."""
         entry = WriteEntry(
@@ -512,6 +515,7 @@ class FilesystemAdapter(Filesystem):
             owner=owner,
             group=group,
             encoding=encoding,
+            replace_symlink=replace_symlink,
         )
         await self.write_files([entry])
 

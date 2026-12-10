@@ -1022,6 +1022,11 @@ type FileMetadata struct {
 	Owner string `json:"owner,omitempty"`
 	Group string `json:"group,omitempty"`
 	Mode  int    `json:"mode,omitempty"`
+	// ReplaceSymlink replaces a symbolic link at Path with the uploaded file
+	// instead of writing to where the link leads. The file is staged and
+	// renamed over Path, never written in place, so the directory must be
+	// writable. Links in parent directories are followed as before.
+	ReplaceSymlink bool `json:"replace_symlink,omitempty"`
 }
 
 // Metrics contains system resource usage metrics.

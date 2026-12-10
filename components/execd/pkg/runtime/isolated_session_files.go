@@ -82,6 +82,16 @@ func (f *isolatedSessionFS) WriteFileReader(
 	})
 }
 
+func (f *isolatedSessionFS) WriteFileReaderNoFollow(
+	path string,
+	reader io.Reader,
+	perm os.FileMode,
+) (int64, error) {
+	return withSessionFSLease(f, func() (int64, error) {
+		return f.delegate.WriteFileReaderNoFollow(path, reader, perm)
+	})
+}
+
 func (f *isolatedSessionFS) Remove(path string) error {
 	return f.withLease(func() error {
 		return f.delegate.Remove(path)

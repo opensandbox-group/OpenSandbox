@@ -135,30 +135,64 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 		}
 		target = resolved
 	}
+	existing, err := stagedDestination(fsys, target, fsys.Stat)
+	if err != nil {
+		return 0, err
+	}
+	return stageAndRename(fsys, target, existing, perm, true, owner, write)
+}
 
-	existing, statErr := fsys.Stat(target)
+// stagedReplace replaces target itself with the bytes produced by write, for an
+// upload with replace_symlink: a symlink in the final path component is renamed
+// over like a missing file, never written through, and nothing is taken from
+// where it leads. The write is never made in place, so nothing opens target by
+// name once the content is staged: a link put there meanwhile is replaced, not
+// followed.
+func stagedReplace(fsys stagingFS, target string, perm os.FileMode, owner fileOwner, write func(io.Writer) (int64, error)) (int64, error) {
+	existing, err := stagedDestination(fsys, target, fsys.Lstat)
+	if err != nil {
+		return 0, err
+	}
+	return stageAndRename(fsys, target, existing, perm, false, owner, write)
+}
+
+// stagedDestination returns the regular file a staged write replaces at
+// target, as stat describes it, or nil when the write creates the file there,
+// including over a symlink that stat does not follow.
+func stagedDestination(fsys stagingFS, target string, stat func(string) (os.FileInfo, error)) (os.FileInfo, error) {
+	existing, err := stat(target)
 	switch {
-	case statErr == nil && !existing.Mode().IsRegular():
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case existing.Mode()&os.ModeSymlink != 0:
+		return nil, nil
+	case !existing.Mode().IsRegular():
 		// A device or a FIFO cannot be staged and renamed over without
 		// replacing the node with a regular file, so refuse them.
-		return 0, &os.PathError{Op: "write", Path: target, Err: errNotRegularFile}
-	case statErr == nil:
-		// A rename only needs a writable directory, so probe the file itself to
-		// keep rejecting a read-only destination the way an in-place write did.
-		probe, err := fsys.OpenFile(target, os.O_WRONLY, 0)
-		if err != nil {
-			return 0, err
-		}
-		_ = probe.Close()
-	case !errors.Is(statErr, fs.ErrNotExist):
-		return 0, statErr
+		return nil, &os.PathError{Op: "write", Path: target, Err: errNotRegularFile}
 	}
+	// A rename only needs a writable directory, so probe the file itself to
+	// keep rejecting a read-only destination the way an in-place write did.
+	probe, err := fsys.OpenFile(target, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	_ = probe.Close()
+	return existing, nil
+}
 
+// stageAndRename stages the bytes produced by write next to target and renames
+// them over it. existing is the regular file replaced there, nil for a new
+// file; inPlace allows the in-place fallback for a directory the caller cannot
+// write.
+func stageAndRename(fsys stagingFS, target string, existing os.FileInfo, perm os.FileMode, inPlace bool, owner fileOwner, write func(io.Writer) (int64, error)) (int64, error) {
 	// An existing destination keeps its content private while it is copied
 	// instead of exposing it through the staging file's mode; a new one takes
 	// perm, exactly as the plain create did.
 	stagingPerm := perm
-	if statErr == nil {
+	if existing != nil {
 		stagingPerm = 0o600
 	}
 	staging, err := createStagingFile(fsys, filepath.Dir(target), stagingPerm)
@@ -167,7 +201,7 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 		// it) was writable in place before staging existed. Keep that write
 		// working through the legacy path; its tradeoff is documented on the
 		// route.
-		if statErr == nil && errors.Is(err, fs.ErrPermission) {
+		if existing != nil && inPlace && errors.Is(err, fs.ErrPermission) {
 			return writeInPlace(fsys, target, existing.Mode(), owner, write)
 		}
 		// Name the destination the caller asked for, not the staging entry.
@@ -197,7 +231,7 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 			return n, writeError(target, err)
 		}
 	}
-	if statErr == nil {
+	if existing != nil {
 		// Restore the destination mode after the copy and after the chown, so
 		// setuid/setgid/sticky survive into the renamed inode.
 		if err := staging.file.Chmod(existing.Mode() & destinationModeMask); err != nil {
@@ -427,6 +461,15 @@ func writeFileConfinedStaged(root *os.Root, name string, data []byte, perm os.Fi
 // writeReaderConfinedStaged replaces name (root-relative) with r inside root.
 func writeReaderConfinedStaged(root *os.Root, name string, r io.Reader, perm os.FileMode, owner fileOwner) (int64, error) {
 	return stagedWrite(root, name, perm, true, owner, func(w io.Writer) (int64, error) {
+		return io.Copy(w, r)
+	})
+}
+
+// replaceReaderStaged replaces target itself with r, a symlink there included
+// (see stagedReplace); fsys is os for a plain view and the root for a confined
+// one.
+func replaceReaderStaged(fsys stagingFS, target string, r io.Reader, perm os.FileMode, owner fileOwner) (int64, error) {
+	return stagedReplace(fsys, target, perm, owner, func(w io.Writer) (int64, error) {
 		return io.Copy(w, r)
 	})
 }

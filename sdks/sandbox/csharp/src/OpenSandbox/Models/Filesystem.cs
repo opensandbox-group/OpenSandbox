@@ -152,6 +152,13 @@ public class FileMetadata
     /// </summary>
     [JsonPropertyName("group")]
     public string? Group { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a symbolic link at the path is replaced instead of written through.
+    /// Left out of the request when null.
+    /// </summary>
+    [JsonPropertyName("replace_symlink")]
+    public bool? ReplaceSymlink { get; set; }
 }
 
 /// <summary>
@@ -184,6 +191,14 @@ public class WriteEntry
     /// Gets or sets the file group.
     /// </summary>
     public string? Group { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether a symbolic link at <see cref="Path"/> is replaced with the file
+    /// instead of written through to where it leads. The file is staged and renamed over the
+    /// path, never written in place, so the directory must be writable; links in parent
+    /// directories are followed.
+    /// </summary>
+    public bool ReplaceSymlink { get; set; }
 }
 
 /// <summary>

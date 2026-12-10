@@ -135,6 +135,17 @@ func (c *ConfinedView) WriteFile(path string, data []byte, perm os.FileMode) err
 }
 
 func (c *ConfinedView) WriteFileReader(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return c.writeReader(path, r, perm, false)
+}
+
+// WriteFileReaderNoFollow replaces a symlink in the final component of path
+// with the file instead of writing to where it leads, an escaping link
+// included: the link is renamed over, never opened.
+func (c *ConfinedView) WriteFileReaderNoFollow(path string, r io.Reader, perm os.FileMode) (int64, error) {
+	return c.writeReader(path, r, perm, true)
+}
+
+func (c *ConfinedView) writeReader(path string, r io.Reader, perm os.FileMode, noFollow bool) (int64, error) {
 	name, err := c.rel(path)
 	if err != nil {
 		return 0, err
@@ -149,7 +160,11 @@ func (c *ConfinedView) WriteFileReader(path string, r io.Reader, perm os.FileMod
 			return 0, err
 		}
 	}
-	return writeReaderConfinedStaged(root, name, r, perm, newFileOwner(c.Uid, c.Gid))
+	owner := newFileOwner(c.Uid, c.Gid)
+	if noFollow {
+		return replaceReaderStaged(root, name, r, perm, owner)
+	}
+	return writeReaderConfinedStaged(root, name, r, perm, owner)
 }
 
 func (c *ConfinedView) Remove(path string) error {

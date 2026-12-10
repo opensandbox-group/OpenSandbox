@@ -327,7 +327,11 @@ func (c *IsolatedSessionController) UploadFile() {
 			}
 		}
 
-		if _, err := mv.WriteFileReader(filePath, file, perm); err != nil {
+		write := mv.WriteFileReader
+		if meta.ReplaceSymlink {
+			write = mv.WriteFileReaderNoFollow
+		}
+		if _, err := write(filePath, file, perm); err != nil {
 			file.Close()
 			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
 			return
