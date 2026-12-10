@@ -26,6 +26,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSubjectQuarantineHooksDropByAddress(t *testing.T) {
@@ -185,4 +186,88 @@ func TestSubjectQuarantineSampleInstrumentation(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, rendered, `counter drop comment "subject quarantine"`)
 	require.NotContains(t, rendered, `prefix "osb:quarantin`)
+}
+
+func TestSubjectQuarantineDisabledIgnoresRestoredState(t *testing.T) {
+	ctx := context.Background()
+	s := subject.FromSandboxUID("a")
+	att := testSlot("a", "10.0.0.5")
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{Quarantined: map[subject.Subject]netip.Addr{s: att.IP}})
+	require.NoError(t, a.ApplyReset(ctx))
+	require.NoError(t, a.Remove(ctx, s))
+	require.Equal(t, 1, r.count(), "a restored marker has no effect while disabled")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, att))
+	require.NoError(t, a.ApplyPolicy(ctx, s, &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}))
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.org", []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.8"), TTL: time.Minute}}))
+	require.NoError(t, a.Remove(ctx, s))
+	for _, batch := range r.scripts {
+		require.NotContains(t, batch, "quarantined_")
+	}
+}
+
+func TestSubjectQuarantineInvalidRestoredAddress(t *testing.T) {
+	ctx := context.Background()
+	s := subject.FromSandboxUID("a")
+	for _, ip := range []netip.Addr{{}, netip.MustParseAddr("fe80::1%eth0")} {
+		r := &fakeRunner{}
+		a := NewApplier(r.Run, Options{SubjectQuarantine: true, Quarantined: map[subject.Subject]netip.Addr{s: ip}})
+		require.Error(t, a.ApplyReset(ctx))
+		require.Error(t, a.ApplyDenyFirst(ctx, s, testSlot("a", "10.0.0.5")))
+		require.Error(t, a.Remove(ctx, s))
+		require.Zero(t, r.count())
+	}
+}
+
+func TestSubjectQuarantineRebuildSeedsOnlyRetainedAddresses(t *testing.T) {
+	ctx := context.Background()
+	s, neighbor := subject.FromSandboxUID("a"), subject.FromSandboxUID("b")
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true, Quarantined: map[subject.Subject]netip.Addr{
+		s: netip.MustParseAddr("10.0.0.5"), neighbor: netip.MustParseAddr("10.0.0.6"),
+	}})
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("a", "10.0.0.9")))
+	require.NotContains(t, r.last(), "quarantined_v4 { 10.0.0.5 }")
+	require.Contains(t, r.last(), "quarantined_v4 { 10.0.0.6 }")
+	require.Contains(t, r.last(), "quarantined_v4 { 10.0.0.9 }")
+
+	r.fail = func(batch string) error {
+		if !strings.HasPrefix(batch, "delete table") {
+			return errors.New("incremental removal failed")
+		}
+		return nil
+	}
+	require.NoError(t, a.Remove(ctx, s))
+	require.Equal(t, 3, r.count())
+	require.Contains(t, r.last(), "add element inet "+TableName+" quarantined_v4 { 10.0.0.6 }")
+	require.NotContains(t, r.last(), "10.0.0.9")
+	require.NotContains(t, a.quarantined, s)
+}
+
+func TestSubjectQuarantineDiscardsLateMirrorRetry(t *testing.T) {
+	ctx := context.Background()
+	s := subject.FromSandboxUID("a")
+	att := testSlot("a", "10.0.0.5")
+	dst := netip.MustParseAddr("192.0.2.8")
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectQuarantine: true})
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, att))
+	require.NoError(t, a.ApplyPolicy(ctx, s, &policy.NetworkPolicy{DefaultAction: policy.ActionAllow}))
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.org", []nftables.ResolvedIP{{Addr: dst, TTL: time.Minute}}))
+	a.conntrack = func(context.Context) ([]conntrackEntry, error) {
+		return []conntrackEntry{{src: att.IP, dst: dst, state: "ESTABLISHED"}}, nil
+	}
+	calls := 0
+	a.sandboxMir = func(context.Context, subject.Subject, []nftables.ResolvedIP) error {
+		calls++
+		require.NoError(t, a.Quarantine(ctx, s))
+		return errors.New("mirror unavailable")
+	}
+	a.refreshTick(ctx)
+	require.Equal(t, 1, calls)
+	require.NotContains(t, a.states, s)
+	writes := r.count()
+	a.refreshTick(ctx)
+	require.Equal(t, writes, r.count())
+	require.Equal(t, 1, calls)
 }

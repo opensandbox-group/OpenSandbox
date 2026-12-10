@@ -37,6 +37,9 @@ func writeQuarantineElement(b *strings.Builder, verb string, ip netip.Addr) {
 
 // Restored slots can have an owner before its binding is replayed.
 func (a *Applier) checkQuarantineOwner(s subject.Subject, ip netip.Addr) error {
+	if err := validateQuarantineAddress(ip); err != nil {
+		return err
+	}
 	for owner, held := range a.quarantined {
 		if held == ip && owner != s {
 			return fmt.Errorf("slot %s is quarantined for subject %s", ip, owner)
@@ -45,7 +48,14 @@ func (a *Applier) checkQuarantineOwner(s subject.Subject, ip netip.Addr) error {
 	return nil
 }
 
-func (a *Applier) writeQuarantineHeader(b *strings.Builder) error {
+func validateQuarantineAddress(ip netip.Addr) error {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return fmt.Errorf("invalid quarantine slot address %q", ip)
+	}
+	return nil
+}
+
+func (a *Applier) writeQuarantineHeader(b *strings.Builder, omit *subject.Subject) error {
 	for _, fam := range []string{"4", "6"} {
 		fmt.Fprintf(b, "add set inet %s quarantined_v%s { type ipv%s_addr; }\n", TableName, fam, fam)
 	}
@@ -70,11 +80,16 @@ func (a *Applier) writeQuarantineHeader(b *strings.Builder) error {
 	owners := make(map[netip.Addr]subject.Subject, len(subjects))
 	for _, s := range subjects {
 		ip := a.quarantined[s]
+		if err := validateQuarantineAddress(ip); err != nil {
+			return err
+		}
 		if owner, exists := owners[ip]; exists {
 			return fmt.Errorf("quarantine slot %s has multiple owners: %s and %s", ip, owner, s)
 		}
 		owners[ip] = s
-		writeQuarantineElement(b, "add", ip)
+		if omit == nil || s != *omit {
+			writeQuarantineElement(b, "add", ip)
+		}
 	}
 	return nil
 }

@@ -206,9 +206,11 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 	if len(opts) > 0 {
 		a.opts = opts[0]
 	}
-	a.quarantined = make(map[subject.Subject]netip.Addr)
-	for subj, ip := range a.opts.Quarantined {
-		a.quarantined[subj] = ip.Unmap()
+	if a.opts.SubjectQuarantine {
+		a.quarantined = make(map[subject.Subject]netip.Addr, len(a.opts.Quarantined))
+		for subj, ip := range a.opts.Quarantined {
+			a.quarantined[subj] = ip.Unmap()
+		}
 	}
 	if a.opts.DropTelemetry != nil {
 		a.run = func(ctx context.Context, script string) ([]byte, error) {
@@ -233,7 +235,7 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, nil); err != nil {
 		return err
 	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
@@ -313,7 +315,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		var finish func()
 		ctx, finish = a.opts.DropTelemetry.BeginReplacement(ctx)
 		defer finish()
-		if err := a.writeTableHeader(&b); err != nil {
+		if err := a.writeTableHeader(&b, &s); err != nil {
 			return err
 		}
 	}
@@ -343,7 +345,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 			}
 			quarantined = persisted
 		}
-		if old, ok := a.quarantined[s]; ok && old != att.IP {
+		if old, ok := a.quarantined[s]; ok && a.tableReady && old != att.IP {
 			writeQuarantineElement(&b, "delete", old)
 		}
 		if quarantined {
@@ -487,6 +489,9 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 		writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
 	}
 	if quarantined {
+		if err := validateQuarantineAddress(qip); err != nil {
+			return err
+		}
 		writeQuarantineElement(&b, "delete", qip)
 	}
 	if _, err := a.run(ctx, b.String()); err != nil {
@@ -516,11 +521,8 @@ func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subje
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, &exclude); err != nil {
 		return err
-	}
-	if ip, ok := a.quarantined[exclude]; ok {
-		writeQuarantineElement(&b, "delete", ip)
 	}
 	now := a.now()
 	for subj, inst := range a.subjects {
@@ -564,7 +566,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	previousFloor := a.opts.PortFloorDenyRanges
 	a.opts.PortFloorDenyRanges = portFloor
 	var b strings.Builder
-	if err := a.writeTableHeader(&b); err != nil {
+	if err := a.writeTableHeader(&b, nil); err != nil {
 		a.opts.PortFloorDenyRanges = previousFloor
 		return err
 	}
@@ -616,11 +618,11 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 // global — they live in the master chain ahead of the dispatch vmaps, so they
 // apply to every subject regardless of policy, matching the sidecar profile's
 // semantics.
-func (a *Applier) writeTableHeader(b *strings.Builder) error {
+func (a *Applier) writeTableHeader(b *strings.Builder, omitQuarantine *subject.Subject) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
 	if a.opts.SubjectQuarantine {
-		if err := a.writeQuarantineHeader(b); err != nil {
+		if err := a.writeQuarantineHeader(b, omitQuarantine); err != nil {
 			return err
 		}
 	}
