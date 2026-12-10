@@ -77,7 +77,6 @@ from opensandbox_server.services.k8s.workload_mapper import (
 )
 from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.runtime_class import (
-    BATCHSANDBOX_NAME_LABEL,
     RuntimeClassLookupError,
     is_gvisor_handler,
     source_pod_runtime,
@@ -135,6 +134,17 @@ _PUBLIC_STATE_BY_PHASE = {
     # A workload whose main container exited 0 is terminal; report it with the
     # existing terminal vocabulary instead of a running state.
     "Completed": "Terminated",
+}
+
+# The condition the controller turns on when a sandbox enters each phase. False
+# conditions are dropped, so its lastTransitionTime marks the phase change.
+_TRANSITION_CONDITIONS_BY_PHASE = {
+    "Succeed": ["Ready"],
+    "Running": ["Ready"],
+    "Pausing": ["Progressing"],
+    "Paused": ["Paused"],
+    "Resuming": ["Progressing"],
+    "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
 }
 
 
@@ -328,6 +338,19 @@ class BatchSandboxProvider(WorkloadProvider):
                         "credentialProxy.enabled cannot be used together with "
                         "extensions.poolRef because pooled pods are pre-created. "
                         "Disable credential proxy or use template mode."
+                    ),
+                },
+            )
+        if request.secure_access:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "secureAccess cannot be used together with extensions.poolRef "
+                        "because pooled pods are pre-created: execd cannot receive the "
+                        "sandbox token at startup, so the pod-IP path would stay open. "
+                        "Use template mode."
                     ),
                 },
             )
@@ -1049,6 +1072,15 @@ class BatchSandboxProvider(WorkloadProvider):
                     return message
         return None
 
+    @classmethod
+    def _phase_transition_time(
+        cls, phase: str, conditions: List[Dict[str, Any]]
+    ) -> Optional[str]:
+        condition_types = _TRANSITION_CONDITIONS_BY_PHASE.get(phase)
+        if not condition_types:
+            return None
+        return cls._first_true_condition_text(conditions, condition_types, "lastTransitionTime")
+
     @staticmethod
     def _completed_condition(conditions: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """The Ready condition (reason=Completed) that the controller records when
@@ -1360,7 +1392,9 @@ class BatchSandboxProvider(WorkloadProvider):
                 "message": self._first_true_condition_text(
                     conditions, ["PodFailed", "ResumeFailed", "PauseFailed"], "message"
                 ) or "Operation failed",
-                "last_transition_at": creation_timestamp,
+                "last_transition_at": (
+                    self._phase_transition_time(phase, conditions) or creation_timestamp
+                ),
             }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
@@ -1395,7 +1429,9 @@ class BatchSandboxProvider(WorkloadProvider):
 
         if phase in phase_map and phase != "Pending":
             reason, message = phase_map[phase]
-            last_transition_at = creation_timestamp
+            last_transition_at = (
+                self._phase_transition_time(phase, conditions) or creation_timestamp
+            )
             if phase == "Completed":
                 # Prefer the controller's completion detail (pod, container, exit
                 # code, finishedAt) recorded on the Ready condition, and report the

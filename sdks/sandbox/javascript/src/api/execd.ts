@@ -1038,40 +1038,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/isolated/session/{sessionId}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download upper directory diff (stub) */
-        get: operations["isolatedSessionDiff"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/commit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Commit upper changes to workspace (stub) */
-        post: operations["isolatedSessionCommit"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/isolated/session/{sessionId}/files/info": {
         parameters: {
             query?: never;
@@ -1606,7 +1572,11 @@ export interface components {
              */
             replacedCount: number;
         };
-        /** @description System resource usage metrics */
+        /**
+         * @description System resource usage metrics. Optional CPU throttling counters are relative to
+         *     the first valid reading for the current sandbox allocation. Unavailable counters
+         *     are omitted. Workload counters require a configured and active workload CPU quota.
+         */
         Metrics: {
             /**
              * Format: float
@@ -1620,6 +1590,26 @@ export interface components {
              * @example 45.5
              */
             cpu_used_pct: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the sandbox base CPU quota.
+             */
+            cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the sandbox base CPU quota, in microseconds.
+             */
+            cpu_throttled_usec?: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the workload CPU quota (cgroup v2 only).
+             */
+            workload_cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+             */
+            workload_cpu_throttled_usec?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -1683,7 +1673,7 @@ export interface components {
             /** @enum {string} */
             mode?: "rw" | "overlay" | "ro";
         };
-        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (the substrate for the diff/commit endpoints); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
+        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (observable through the session files API and able to host background-run logs); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
         IsolatedOverlaySpec: {
             /**
              * @description Mount destination inside the namespace (absolute).
@@ -1869,8 +1859,6 @@ export interface components {
             setpriv_net_available?: boolean;
             /** @description Whether sessions using uid_mode userns can also create the private network namespace required by share_net=false. */
             userns_net_available?: boolean;
-            commit_supported?: boolean;
-            diff_supported?: boolean;
             /** @description execd init-mode and workload-hardening state (OSEP-0018): whether execd is the sandbox init and which of its controls are in effect. Not an isolation capability; reported here so operators see enforcement state in one place. */
             hardening?: {
                 /**
@@ -2230,6 +2218,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -3769,34 +3758,6 @@ export interface operations {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
-    isolatedSessionDiff: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionCommit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
     isolatedGetFilesInfo: {
         parameters: {
             query: {
@@ -3866,6 +3827,15 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description Requested range not satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };

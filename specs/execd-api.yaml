@@ -376,6 +376,8 @@ paths:
                 $ref: "#/components/schemas/ServerStreamEvent"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -2085,40 +2087,6 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
-  /v1/isolated/session/{sessionId}/diff:
-    get:
-      summary: Download upper directory diff (stub)
-      operationId: isolatedSessionDiff
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /v1/isolated/session/{sessionId}/commit:
-    post:
-      summary: Commit upper changes to workspace (stub)
-      operationId: isolatedSessionCommit
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
   /v1/isolated/session/{sessionId}/files/info:
     get:
       summary: Get file information
@@ -2215,6 +2183,12 @@ paths:
                 format: binary
         "404":
           $ref: "#/components/responses/NotFound"
+        "416":
+          description: Requested range not satisfiable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2538,8 +2512,8 @@ components:
       in: header
       name: X-EXECD-ACCESS-TOKEN
       description: |
-        Access token for API authentication. All requests must include this header
-        with a valid token. The token is configured during server initialization.
+        Header-based API authentication. All requests must include this header
+        with a valid value. The value is configured during server initialization.
 
   schemas:
     CreateSessionRequest:
@@ -2923,7 +2897,11 @@ components:
 
     Metrics:
       type: object
-      description: System resource usage metrics
+      x-kotlin-metrics-legacy-overloads: true
+      description: |
+        System resource usage metrics. Optional CPU throttling counters are relative to
+        the first valid reading for the current sandbox allocation. Unavailable counters
+        are omitted. Workload counters require a configured and active workload CPU quota.
       properties:
         cpu_count:
           type: number
@@ -2935,6 +2913,22 @@ components:
           format: float
           description: CPU usage percentage
           example: 45.5
+        cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the sandbox base CPU quota.
+        cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the sandbox base CPU quota, in microseconds.
+        workload_cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the workload CPU quota (cgroup v2 only).
+        workload_cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
         mem_total_mib:
           type: number
           format: float
@@ -3067,9 +3061,9 @@ components:
         One overlay mount inside the isolated namespace. `mode=overlay`
         mounts a copy-on-write view: with `persist=true` (default) writes
         land in a host upper directory tracked and usage-accounted by execd
-        (the substrate for the diff/commit endpoints); with
-        `persist=false` the upper is an ephemeral tmpfs whose writes are
-        discarded when the session ends. `rw` and `ro` bind the host path
+        (observable through the session files API and able to host
+        background-run logs); with `persist=false` the upper is an ephemeral
+        tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path
         directly; `persist` applies to overlay mode only and must be
         omitted for them (execd rejects the request otherwise). Overlay
         mode is one-directional for the session files API: while the
@@ -3388,10 +3382,6 @@ components:
           description: >-
             Whether sessions using uid_mode userns can also create the private
             network namespace required by share_net=false.
-        commit_supported:
-          type: boolean
-        diff_supported:
-          type: boolean
         hardening:
           type: object
           description: >-

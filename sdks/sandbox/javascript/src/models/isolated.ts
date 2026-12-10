@@ -149,8 +149,6 @@ export interface IsolatedCapabilities {
   message?: string;
   setpriv_available?: boolean;
   userns_available?: boolean;
-  commit_supported: boolean;
-  diff_supported: boolean;
   hardening?: HardeningStatus;
 }
 

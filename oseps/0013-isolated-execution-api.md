@@ -3,8 +3,8 @@ title: Isolated Execution API
 authors:
   - "@Pangjiping"
 creation-date: 2026-06-06
-last-updated: 2026-06-23
-status: implementing
+last-updated: 2026-12-07
+status: implemented
 ---
 
 # OSEP-0013: Isolated Execution API
@@ -18,7 +18,7 @@ status: implementing
 - [Proposal](#proposal)
   - [API Overview](#api-overview)
   - [Isolation Model](#isolation-model)
-  - [Workspace Modes and Artifact Recovery](#workspace-modes-and-artifact-recovery)
+  - [Workspace Modes](#workspace-modes)
   - [Filesystem Proxy](#filesystem-proxy)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
@@ -32,7 +32,7 @@ status: implementing
   - [7. bwrap argv Fixed Segment Order](#7-bwrap-argv-fixed-segment-order)
   - [8. Startup Probing](#8-startup-probing)
   - [9. Upper Directory Management](#9-upper-directory-management)
-  - [10. Commit Implementation](#10-commit-implementation)
+  - [10. Diff and Commit (Not Planned)](#10-diff-and-commit-not-planned)
   - [11. Filesystem Proxy Implementation](#11-filesystem-proxy-implementation)
   - [12. Concurrency Model](#12-concurrency-model)
   - [13. Session Idle GC](#13-session-idle-gc)
@@ -46,7 +46,7 @@ status: implementing
 
 ## Summary
 
-Introduce [bubblewrap](https://github.com/containers/bubblewrap) into execd to provide per-execution namespace isolation within a running sandbox Pod. A new HTTP API prefix (`/v1/isolated/*`) exposes isolated sessions with independent PID/mount/tmpfs/env namespaces, workspace overlay with artifact recovery, and a full filesystem proxy — all with < 1ms cold-start overhead. Existing execd endpoints remain unchanged.
+Introduce [bubblewrap](https://github.com/containers/bubblewrap) into execd to provide per-execution namespace isolation within a running sandbox Pod. A new HTTP API prefix (`/v1/isolated/*`) exposes isolated sessions with independent PID/mount/tmpfs/env namespaces, copy-on-write workspace overlays, and a full filesystem proxy — all with < 1ms cold-start overhead. Existing execd endpoints remain unchanged.
 
 ## Motivation
 
@@ -62,7 +62,7 @@ bubblewrap (~200KB static C binary, the Flatpak sandbox core) uses Linux mount/p
 
 - New API (`/v1/isolated/*`) — callers explicitly opt into isolated execution; existing API behavior is unchanged.
 - Independent PID/mount/tmpfs/env namespace per isolated execution within a single sandbox Pod.
-- Workspace overlay mounting with artifact recovery: tar download (diff, option A) or write-back to workspace (commit, option B), composable in any order.
+- Copy-on-write workspace overlay mounting (host-backed upper directory or ephemeral tmpfs upper).
 - Full filesystem operations (info/download/upload/delete/mv/chmod/search/ replace/mkdir/rmdir) within isolated sessions, proxied by execd outside the namespace.
 - Abstract `Isolator` interface — bwrap is the first implementation, extensible to future backends.
 - Static bwrap distribution — execd embeds a musl-compiled static bwrap binary (~800KB), no base image pre-installation required.
@@ -75,14 +75,14 @@ bubblewrap (~200KB static C binary, the Flatpak sandbox core) uses Linux mount/p
 - Replacing the outer container runtime (runc/gVisor/Firecracker).
 - Introducing cgroup resource limits (deferred to outer Pod cgroup).
 - Blocking data exfiltration via stdout encoding (DLP scope).
+- Overlay artifact recovery (`GET /v1/isolated/session/<id>/diff` tar export and `POST /v1/isolated/session/<id>/commit` write-back) — originally sketched as Phase 2, later closed as not planned and removed from the contract ([#3431](https://github.com/opensandbox-group/OpenSandbox/issues/3431)). Callers that need persistent writes use `rw` mode or bind mounts, or read modified files through the session filesystem proxy.
 
 ## Requirements
 
 - Isolated sessions must create independent PID, mount, and tmpfs namespaces per session.
 - Namespace startup overhead must be < 1ms.
 - Namespace destruction must be automatic on session close (process exit → kernel cleanup).
-- Workspace overlay mode must support copy-on-write with optional artifact persistence.
-- Both diff (tar export) and commit (merge back) must be available on the same upper directory, composable in any order.
+- Workspace overlay mode must support copy-on-write isolation (host-backed upper directory or ephemeral tmpfs).
 - The filesystem proxy must handle overlay semantics (whiteout, opaque markers) transparently outside the namespace.
 - Capabilities endpoint must reflect runtime probe results so callers can make explicit fallback decisions.
 - SDK must not silently fall back to non-isolated APIs — callers decide.
@@ -101,8 +101,6 @@ POST   /v1/isolated/session              Create isolated bash session
 GET    /v1/isolated/session/<id>         Query session state
 POST   /v1/isolated/session/<id>/run     Execute within session (SSE streaming)
 DELETE /v1/isolated/session/<id>         Destroy session
-GET    /v1/isolated/session/<id>/diff    Download upper directory as tar.gz
-POST   /v1/isolated/session/<id>/commit  Merge upper back into workspace
 
        /v1/isolated/session/<id>/files/* Filesystem proxy (same schema as /files/*)
        /v1/isolated/session/<id>/directories  Directory operations
@@ -137,22 +135,15 @@ Filesystem inheritance follows a "read-only root + selective overlay" strategy:
 
 Two profiles (`strict` and `balanced`) provide preset defaults. All fields can be overridden per-session.
 
-### Workspace Modes and Artifact Recovery
+### Workspace Modes
 
 | Mode | Implementation | Write-through | Rollback | Use Case |
 |------|---------------|---------------|----------|----------|
 | `rw` | `--bind <ws> <ws>` | Yes | No | Persistent artifacts (RL rollout data) |
-| `overlay` | `--overlay-src <ws> --overlay <upper> <work> <ws>` | Upper only | Yes | Prevent workspace corruption; optional recovery |
+| `overlay` | `--overlay-src <ws> --overlay <upper> <work> <ws>` | Upper only | Yes | Prevent workspace corruption (writes discarded on session delete) |
 | `ro` | `--ro-bind <ws> <ws>` | No | No | Static analysis, read-only scanning |
 
-Artifact recovery (overlay mode with `persist.enabled = true`):
-
-| Operation | Meaning | Implementation |
-|-----------|---------|----------------|
-| A: `GET .../diff` | Export upper as tar.gz | Streaming tar output |
-| B: `POST .../commit` | Merge upper into workspace via overlayfs semantics | Re-mount overlayfs + rsync |
-
-A and B operate on the same upper directory. B does not consume the upper (reads upper, writes lower). They compose in any order. Concurrency is controlled by a per-session `sync.RWMutex`: B holds a write lock; A and run hold read locks.
+> **Decision ([#3431](https://github.com/opensandbox-group/OpenSandbox/issues/3431)):** Overlay artifact recovery (`GET .../diff` tar export and `POST .../commit` write-back), along with the `diff_supported` / `commit_supported` capability fields and `diff_max_bytes` config key, is **not planned** and has been removed from the execd contract. Overlay `persist` (`true` vs `false`) retains its runtime meaning: `persist=true` allocates a host upper directory tracked by execd (observable through the session filesystem proxy and usable for background-run logs), whereas `persist=false` uses an ephemeral tmpfs upper inside the namespace.
 
 ### Filesystem Proxy
 
@@ -183,7 +174,6 @@ execd proxies filesystem operations outside the bwrap namespace, simulating the 
 | Mount order sensitivity — argv builder is a bug-prone area | Fixed segment order with unit test coverage for every segment |
 | seccomp blocklist only — does not prevent 0-day syscalls | Defense-in-depth; primary boundary remains namespace isolation |
 | No per-execution cgroup — CPU/memory/pids quota falls to outer Pod | Accept for v1; cgroup wrapper planned for v2 |
-| Mount restrictions — commit unavailable | Capabilities endpoint marks `commit_supported = false`; diff and isolated execution still work |
 | Overlay upper not persistent across Pods | Upper lives on Pod filesystem; cross-Pod persistence requires caller-side upload to object storage |
 
 ## Design Details
@@ -195,8 +185,6 @@ POST   /v1/isolated/session              Create session
 GET    /v1/isolated/session/<id>         Get session state
 POST   /v1/isolated/session/<id>/run     Execute (SSE streaming)
 DELETE /v1/isolated/session/<id>         Destroy session
-GET    /v1/isolated/session/<id>/diff    Download upper tar.gz (option A)
-POST   /v1/isolated/session/<id>/commit  Merge upper to workspace (option B)
 
 GET    /v1/isolated/session/<id>/files/info        Stat (batch paths)
 GET    /v1/isolated/session/<id>/files/download    Read file (streaming)
@@ -227,7 +215,7 @@ isolation:
     path: string                       # Required
     mode: rw | overlay | ro
     persist:
-      enabled: bool                    # Overlay: persist upper for diff/commit
+      enabled: bool                    # Overlay: allocate host upper dir vs ephemeral tmpfs
       retain_seconds: int              # Upper GC window
       max_size_bytes: int              # Upper size limit
   extra_writable: [string]             # Additional bind-rw paths (allowlisted)
@@ -296,15 +284,9 @@ AWS_*, ALI_*, ALIYUN_*, K8S_*, KUBE_*
   "isolation": {
     "profile": "strict",
     "workspace": { "path": "/workspace", "mode": "overlay" }
-  },
-  "artifacts": {
-    "diff_url": "/v1/isolated/session/abc123/diff",
-    "commit_url": "/v1/isolated/session/abc123/commit"
   }
 }
 ```
-
-`artifacts` is null when `persist.enabled = false`.
 
 #### Run Response (SSE streaming, final frame)
 
@@ -328,7 +310,6 @@ AWS_*, ALI_*, ALIYUN_*, K8S_*, KUBE_*
   "allowed_workspaces": ["/workspace", "/data"],
   "allowed_extra_writable_prefixes": ["/data/"],
   "share_net_overridable": true,
-  "commit_supported": true,
   "seccomp_profile_sha256": "...",
   "persist": {
     "available": true,
@@ -340,8 +321,7 @@ AWS_*, ALI_*, ALIYUN_*, K8S_*, KUBE_*
 ```
 
 - `available = false`: all `/v1/isolated/*` write operations return `503 Service Unavailable`. Callers should fall back to the existing API or error. **SDK does not silently fall back.**
-- `persist.available = false`: `--isolation-upper-root` emptyDir not mounted. diff/commit/`persist.enabled=true` unavailable; isolated execution still works (upper on tmpfs).
-- `commit_supported = false`: no mount permission (can be caused by missing `CAP_SYS_ADMIN` or a restrictive seccomp/AppArmor profile). diff still works; commit returns 503.
+- `persist.available = false`: `--isolation-upper-root` emptyDir not mounted. Host-backed overlay uppers are unavailable; isolated execution still works with ephemeral tmpfs uppers.
 
 ### 6. Isolator Interface
 
@@ -401,7 +381,6 @@ execd runs probes at startup in order:
 1. `bwrap --version` — binary check
 2. `bwrap --ro-bind / / --unshare-pid -- true` — smoke test
 3. Load `/etc/execd/seccomp.bpf` — failure: seccomp field returns empty (non-fatal)
-4. Probe commit capability (mount overlayfs) — failure: commit marked unavailable; diff still works
 
 Results are reflected in `/v1/isolated/capabilities`.
 
@@ -412,31 +391,11 @@ Results are reflected in `/v1/isolated/capabilities`.
 - Per-session subdirectory: `<id>/upper`, `<id>/work`.
 - Size limit: default 2 GiB, hard limit 8 GiB (execd flag `--isolation-upper-max-bytes`). Periodic `du` check; exceeding limit → SIGKILL wrapper process and mark execution failed.
 - GC: background goroutine scans expired directories every 60s. Startup scan cleans orphaned directories.
-- Abnormal exits (non-zero, SIGKILL, timeout) are treated identically to success — upper is retained until `retain_seconds` expires, enabling diff for crash artifact inspection.
+- Abnormal exits (non-zero, SIGKILL, timeout) are treated identically to success — upper is retained while the session lives or until `retain_seconds` expires.
 
-### 10. Commit Implementation
+### 10. Diff and Commit (Not Planned)
 
-Server-side commit (option B):
-
-```text
-mkdir -p /tmp/merged-<id>
-mount -t overlay overlay \
-  -o lowerdir=<workspace>,upperdir=<upper>,workdir=<work> \
-  /tmp/merged-<id>
-rsync -aHAX --delete /tmp/merged-<id>/ <workspace>/
-umount /tmp/merged-<id>
-rmdir  /tmp/merged-<id>
-if reset_upper_after:
-  rm -rf <upper>/* <work>/*
-```
-
-Handles whiteout (character device 0,0 → delete corresponding workspace path) and opaque (`trusted.overlay.opaque=y` xattr → delete subtree then copy upper).
-
-v1 supports only `strategy = overwrite`. `skip-existing`, `fail-on-conflict`, and selective commit (path whitelist) are deferred to v2.
-
-Where overlayfs cannot be mounted (either missing `CAP_SYS_ADMIN` or a restrictive seccomp/AppArmor profile), commit is marked `commit_supported = false` in capabilities; diff and isolated execution remain available.
-
-Diff output: `GET .../diff` streams tar.gz via `Transfer-Encoding: chunked`. execd flag `--isolation-diff-max-bytes` (default 4 GiB) rejects oversized downloads with 413.
+*Not planned (removed in [#3431](https://github.com/opensandbox-group/OpenSandbox/issues/3431)).* Server-side diff export (`GET .../diff`) and overlay write-back (`POST .../commit`) were originally deferred to Phase 2 and later closed as not planned. Their stub endpoints, `diff_supported` / `commit_supported` capability fields, and `diff_max_bytes` configuration key have been removed from the contract and implementation. Callers that need persistent writes use `rw` mode or bind mounts, or read modified files through the session filesystem proxy (§11).
 
 ### 11. Filesystem Proxy Implementation
 
@@ -460,7 +419,7 @@ Simulated merged view without mounting:
 | Permissions (chmod/chown) | Upper has file → direct; lower only → copy-up to upper first |
 | mkdir | Create in upper; existing lower directory → create opaque marker |
 
-Whiteout handling reuses `commit.go` logic, extracted to `merged_view.go`.
+Whiteout handling is implemented in `merged_view.go`.
 
 #### ro mode
 
@@ -477,13 +436,8 @@ Per-session `sync.RWMutex`:
 | Operation | Lock |
 |-----------|------|
 | run (within session) | Read |
-| diff (option A) | Read |
 | Filesystem read (info/download/search) | Read |
 | Filesystem write (upload/replace/mv/delete/mkdir/rmdir/chmod) | Read |
-| commit (option B) | Write |
-| reset upper | Write |
-
-`reset_upper_after = true`: commit clears upper/work after completion. No active run can be in progress (enforced by lock).
 
 ### 13. Session Idle GC
 
@@ -511,24 +465,21 @@ Cost: execd binary grows by ~800KB (negligible).
 - bwrap argv builder produces correct segment order for each profile × workspace mode combination.
 - Segment mutual exclusion: strict vs balanced `/tmp` handling.
 - `extra_writable` paths validated against allowlist; out-of-bounds → 400.
-- Capabilities reflect probe results (available, commit_supported, persist).
+- Capabilities reflect probe results (available, uid/net mode availability).
 - Upper directory allocation and cleanup lifecycle.
 - Merged view resolution: upper priority, whiteout handling, opaque directory semantics.
 - Env passthrough: deny mode blacklist filtering, allow mode whitelist injection.
 - `run.envs` overrides `env_passthrough` for conflicting keys.
 - Idle GC fires at correct intervals; `idle_timeout_seconds = 0` disables.
-- Concurrent diff + run (read locks) do not block each other.
-- Commit (write lock) blocks concurrent run and filesystem operations.
 
 ### Integration Tests
 
-- End-to-end session lifecycle: create → run → run → diff → commit → delete.
-- Overlay CoW: write in session does not modify original workspace; commit merges correctly.
+- End-to-end session lifecycle: create → run → run → delete.
+- Overlay CoW: write in session does not modify original workspace.
 - PID isolation: `ps` inside session shows only session processes.
 - `/tmp` isolation: files written to `/tmp` in one session are invisible to another.
 - Filesystem proxy: upload → download round-trip through overlay; delete creates whiteout; search merges upper + lower.
-- `persist.enabled = false`: upper destroyed on session close; diff returns 404.
-- `commit_supported = false` (simulated mount denial): commit returns 503; diff works.
+- `persist = false`: upper uses ephemeral tmpfs and is discarded on session close.
 - Multi-session: two concurrent sessions have independent namespaces.
 - Idle GC: session auto-destroyed after timeout; `run` resets timer.
 
@@ -536,7 +487,6 @@ Cost: execd binary grows by ~800KB (negligible).
 
 - Verify bwrap namespace startup overhead is < 1ms under typical workload.
 - Verify upper size enforcement triggers SIGKILL at configured limit.
-- Verify commit correctly handles overlayfs whiteout and opaque semantics.
 - Verify multi-user scenario: workspace write isolation confirmed, read-only cross-visibility documented.
 
 ## Drawbacks
@@ -551,7 +501,7 @@ Cost: execd binary grows by ~800KB (negligible).
 
 ### SDK-side bwrap integration
 
-Investigated in [sdk-bwrap-integration-feasibility.md](https://github.com/opensandbox-group/opensandbox/blob/main/docs/investigation/2026-04-30-sdk-bwrap-integration-feasibility.md). Complementary but not overlapping — SDK-side cannot provide the filesystem proxy, artifact recovery, or session management that execd-side integration offers.
+Investigated in [sdk-bwrap-integration-feasibility.md](https://github.com/opensandbox-group/opensandbox/blob/main/docs/investigation/2026-04-30-sdk-bwrap-integration-feasibility.md). Complementary but not overlapping — SDK-side cannot provide the filesystem proxy or session management that execd-side integration offers.
 
 ### Per-path allowlist instead of read-only root
 

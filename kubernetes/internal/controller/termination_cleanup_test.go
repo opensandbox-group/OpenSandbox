@@ -412,7 +412,7 @@ func TestDoReleaseFinalizesWithoutResyncingHistoricalReleasedPods(t *testing.T) 
 	allocator.EXPECT().GetSandboxReleased(gomock.Any(), sandbox).Return([]string{"pod-1"}, nil)
 
 	r := &PoolReconciler{Client: fakeClient, Allocator: allocator}
-	if _, err := r.doRelease(context.Background(), pool, []*sandboxv1alpha1.BatchSandbox{sandbox}, nil, nil); err != nil {
+	if _, _, err := r.doRelease(context.Background(), pool, []*sandboxv1alpha1.BatchSandbox{sandbox}, nil, nil); err != nil {
 		t.Fatalf("doRelease() error = %v", err)
 	}
 

@@ -146,7 +146,9 @@ class RetryPolicy
             require(maxRetries >= 0) { "maxRetries must be >= 0, got $maxRetries" }
             require(!initialBackoff.isNegative) { "initialBackoff must be >= 0, got $initialBackoff" }
             require(!maxBackoff.isNegative) { "maxBackoff must be >= 0, got $maxBackoff" }
-            require(backoffMultiplier >= 1.0) { "backoffMultiplier must be >= 1.0, got $backoffMultiplier" }
+            require(backoffMultiplier.isFinite() && backoffMultiplier >= 1.0) {
+                "backoffMultiplier must be finite and >= 1.0, got $backoffMultiplier"
+            }
             require(perAttemptTimeout == null || (!perAttemptTimeout.isNegative && !perAttemptTimeout.isZero)) {
                 "perAttemptTimeout must be > 0 when set, got $perAttemptTimeout"
             }

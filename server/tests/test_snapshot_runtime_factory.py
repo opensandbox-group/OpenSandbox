@@ -29,6 +29,7 @@ from opensandbox_server.config import (
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.fast_sandbox.snapshot_runtime import FastSandboxSnapshotRuntime
 from opensandbox_server.services.k8s.snapshot_runtime import KubernetesSnapshotRuntime
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource
 from opensandbox_server.services.snapshot_runtime import SnapshotRuntime
 from opensandbox_server.services.snapshot_runtime_factory import (
     CompositeSnapshotRuntime,
@@ -136,6 +137,7 @@ class _DispatchStubRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ):
         self.created.append((snapshot_id, sandbox_id, namespace))
         return None

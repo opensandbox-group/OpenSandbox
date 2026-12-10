@@ -141,6 +141,25 @@ func TestInitCgroupQoS_HappyPath(t *testing.T) {
 	assert.Nil(t, skippedCmd.SysProcAttr)
 }
 
+func TestInitCgroupQoS_DoesNotRegisterScopeWhenWorkloadCreationFails(t *testing.T) {
+	baseDir := setupFakeCgroupV2Env(t, "cpu memory pids")
+	workloadDir := filepath.Join(baseDir, cgroupWorkloadDirName)
+	require.NoError(t, os.WriteFile(workloadDir, nil, 0o644))
+
+	cfg := isolation.DefaultConfig()
+	cfg.QoS.Cgroup.Enabled = true
+	cfg.QoS.Cgroup.WorkloadCPUMaxPercent = 50
+	require.NoError(t, InitCgroupQoS(cfg, true, false))
+	require.False(t, cgroupQoS.enabled.Load())
+	require.Equal(t, "degraded", cgroupQoS.layerState.Load().State)
+	moved, err := os.ReadFile(filepath.Join(baseDir, cgroupSystemDirName, "cgroup.procs"))
+	require.NoError(t, err)
+	require.Equal(t, "4242", string(moved))
+
+	_, registered := cgroupfs.GetSandboxV2Scope()
+	require.False(t, registered)
+}
+
 func TestInitCgroupQoS_AutoMount(t *testing.T) {
 	baseDir := setupFakeCgroupV2Env(t, "cpu memory pids")
 	cgroupQoSScanV2Mount = func() (string, error) { return "", errors.New("not mounted") }
@@ -208,4 +227,97 @@ func TestInitCgroupQoS_AdaptiveSmallMemoryReserve(t *testing.T) {
 	wkMax, err := os.ReadFile(filepath.Join(baseDir, cgroupWorkloadDirName, "memory.max"))
 	require.NoError(t, err)
 	assert.Equal(t, "234881024", string(wkMax)) // 224 MiB
+}
+
+func TestEnableSubtreeControllersBatchesReadOnlyWrite(t *testing.T) {
+	baseDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o600))
+	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	require.NoError(t, os.WriteFile(subtreePath, nil, 0o600))
+	var writes []string
+	writeFile := func(path string, data []byte, _ os.FileMode) error {
+		assert.Equal(t, subtreePath, path)
+		writes = append(writes, string(data))
+		return &os.PathError{Op: "write", Path: path, Err: syscall.EROFS}
+	}
+
+	active, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"}, writeFile)
+
+	assert.Equal(t, []string{"+cpu +memory +pids"}, writes)
+	assert.Empty(t, active)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "+cpu +memory +pids")
+}
+
+func TestEnableSubtreeControllersSkipsAlreadyEnabledWrites(t *testing.T) {
+	baseDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o600))
+	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	require.NoError(t, os.WriteFile(subtreePath, []byte("cpu memory pids\n"), 0o600))
+	var writes []string
+	writeFile := func(_ string, data []byte, _ os.FileMode) error {
+		writes = append(writes, string(data))
+		return syscall.EROFS
+	}
+
+	active, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"}, writeFile)
+
+	assert.Empty(t, writes)
+	assert.Equal(t, []string{"cpu", "memory", "pids"}, active)
+	assert.Empty(t, warnings)
+}
+
+func TestEnableSubtreeControllersFallsBackAfterRejectedBatch(t *testing.T) {
+	baseDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.controllers"), []byte("cpu memory pids\n"), 0o600))
+	subtreePath := filepath.Join(baseDir, "cgroup.subtree_control")
+	require.NoError(t, os.WriteFile(subtreePath, []byte("pids\n"), 0o600))
+	var writes []string
+	writeFile := func(path string, data []byte, _ os.FileMode) error {
+		assert.Equal(t, subtreePath, path)
+		writes = append(writes, string(data))
+		if string(data) == "+cpu" {
+			return nil
+		}
+		return syscall.EBUSY
+	}
+
+	active, warnings := enableSubtreeControllers(baseDir, []string{"cpu", "memory", "pids"}, writeFile)
+
+	assert.Equal(t, []string{"+cpu +memory", "+cpu", "+memory"}, writes)
+	assert.Equal(t, []string{"cpu", "pids"}, active)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "enable +memory failed")
+}
+
+func TestMoveExistingBaseProcsPreservesSystemMembership(t *testing.T) {
+	origSelfPID := cgroupQoSSelfPID
+	cgroupQoSSelfPID = func() int { return 4242 }
+	t.Cleanup(func() { cgroupQoSSelfPID = origSelfPID })
+
+	for _, tt := range []struct {
+		name        string
+		baseProcs   string
+		systemProcs string
+		want        string
+	}{
+		{name: "already in system group", systemProcs: "4242\n7\n", want: "4242\n7\n"},
+		{name: "absent from base and system group", systemProcs: "14242\n", want: "4242"},
+		{name: "still in base", baseProcs: "4242\n", want: "4242"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			systemDir := filepath.Join(baseDir, cgroupSystemDirName)
+			require.NoError(t, os.MkdirAll(systemDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(baseDir, "cgroup.procs"), []byte(tt.baseProcs), 0o600))
+			systemProcsPath := filepath.Join(systemDir, "cgroup.procs")
+			require.NoError(t, os.WriteFile(systemProcsPath, []byte(tt.systemProcs), 0o600))
+
+			require.NoError(t, moveExistingBaseProcs(baseDir, systemDir, ""))
+
+			procs, err := os.ReadFile(systemProcsPath)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(procs))
+		})
+	}
 }

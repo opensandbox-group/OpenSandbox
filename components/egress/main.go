@@ -255,6 +255,10 @@ func main() {
 
 	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+			return
+		}
 		log.Fatalf("mitmproxy transparent: %v", err)
 	}
 	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {
