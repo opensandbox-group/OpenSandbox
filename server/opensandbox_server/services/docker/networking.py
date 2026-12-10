@@ -370,6 +370,18 @@ class DockerNetworkingMixin:
         ports are judged by the sandbox container.
         """
         labels = container.attrs.get("Config", {}).get("Labels") or {}
+        if (container.attrs.get("State") or {}).get("Running") is False:
+            # Every proxied port, the egress API included, is reached through
+            # execd's /proxy route in the sandbox container (host-mapped
+            # endpoint <execd port>/proxy/<port>), so an exited sandbox
+            # container cannot serve any of them, whatever the sidecar's state.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_RUNNING,
+                    "message": f"Sandbox {sandbox_id} is not running.",
+                },
+            )
         targets = [container]
         if port == 18080 and labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY):
             try:
