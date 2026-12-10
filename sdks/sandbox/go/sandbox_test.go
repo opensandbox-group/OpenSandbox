@@ -141,6 +141,49 @@ func TestCreateSandboxEntrypointOnWire(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxSnapshotResourcesOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts SandboxCreateOptions
+		want string
+	}{
+		{"snapshot default", SandboxCreateOptions{SnapshotID: "snap"}, `{"cpu":"1","memory":"2Gi"}`},
+		{"snapshot inherit", SandboxCreateOptions{SnapshotID: "snap", InheritSnapshotResources: true}, ""},
+		{
+			"snapshot partial override",
+			SandboxCreateOptions{
+				SnapshotID:               "snap",
+				InheritSnapshotResources: true,
+				ResourceLimits:           ResourceLimits{"memory": "4Gi"},
+			},
+			`{"memory":"4Gi"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" {
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+					jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				if r.URL.Path == "/v1/sandboxes/sbx" {
+					jsonResponse(w, http.StatusOK, SandboxInfo{ID: "sbx", Status: SandboxStatus{State: StateRunning}})
+					return
+				}
+				jsonResponse(w, http.StatusOK, Endpoint{Endpoint: r.Host})
+			}))
+			defer srv.Close()
+			tc.opts.SkipHealthCheck = true
+			_, err := CreateSandbox(context.Background(), ConnectionConfig{Domain: srv.URL, DisableMetrics: true}, tc.opts)
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.Equal(t, `"snap"`, string(payload["snapshotId"]))
+			require.Equal(t, tc.want, string(payload["resourceLimits"]))
+		})
+	}
+}
+
 func TestCreateSandboxPoolRef(t *testing.T) {
 	t.Run("valid pool configurations and legacy 202 response", func(t *testing.T) {
 		for _, tc := range []struct {
