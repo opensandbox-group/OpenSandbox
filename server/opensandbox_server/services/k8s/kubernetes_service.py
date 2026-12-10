@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 
+import anyio
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
 
@@ -1141,6 +1142,7 @@ class KubernetesSandboxService(
         # Accepted deletion allows cleanup; PVC protection retains in-use claims
         # until pod teardown.
         workload_left_alive = False
+        post_create_rollback_completed = False
         created_managed_pvcs: list[str] = []
         try:
             ensure_volumes_valid(
@@ -1239,21 +1241,18 @@ class KubernetesSandboxService(
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
 
-            logger.info(
-                f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
-            )
-
-            # Attach ownerReferences so K8s GC removes PVCs whenever the CR is
-            # deleted — including TTL expiry handled by the controller, which
-            # never invokes our delete_sandbox API and so bypasses
-            # _cleanup_managed_pvcs.
-            await asyncio.to_thread(
-                self._attach_pvc_owner_references,
-                created_managed_pvcs,
-                workload_info,
-            )
-
             try:
+                logger.info(
+                    f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
+                )
+
+                # Owner references let Kubernetes GC remove PVCs on controller-driven TTL expiry.
+                await asyncio.to_thread(
+                    self._attach_pvc_owner_references,
+                    created_managed_pvcs,
+                    workload_info,
+                )
+
                 kubernetes_config = self.app_config.kubernetes
                 assert kubernetes_config is not None
                 workload = await self._wait_for_sandbox_ready(
@@ -1298,17 +1297,18 @@ class KubernetesSandboxService(
                 return response
 
             except (Exception, asyncio.CancelledError) as e:
-                # CancelledError is a BaseException and non-HTTP failures
-                # (e.g. ApiException from readiness polling) are not
-                # HTTPException, so both would otherwise skip the rollback
-                # and strand the live workload plus its managed PVCs.
-                try:
+                if isinstance(e, asyncio.CancelledError):
+                    logger.info(f"Creation cancelled, cleaning up sandbox {sandbox_id}")
+                else:
                     logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
+                try:
+                    # AnyIO request cancellation is repeated at unshielded awaits.
+                    with anyio.CancelScope(shield=True):
+                        await asyncio.to_thread(
+                            self.workload_provider.delete_workload,
+                            sandbox_id,
+                            self._resolve_namespace(),
+                        )
                     workload_left_alive = False
                 except Exception as cleanup_ex:
                     # 404 means the CR is already gone (e.g. controller deleted
@@ -1323,6 +1323,7 @@ class KubernetesSandboxService(
                         )
                     else:
                         logger.error(f"Failed to cleanup sandbox {sandbox_id}", exc_info=cleanup_ex)
+                post_create_rollback_completed = not workload_left_alive
                 raise
 
         except HTTPException:
@@ -1376,7 +1377,10 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
+                    # Only shield after confirmed post-create rollback: an
+                    # interrupted provider create may still be running in its thread.
+                    with anyio.CancelScope(shield=post_create_rollback_completed):
+                        await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         try:
