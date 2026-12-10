@@ -1214,6 +1214,10 @@ class BatchSandboxProvider(WorkloadProvider):
 
         pause_failed = self._has_true_condition(conditions, "PauseFailed")
 
+        # GET reports Stopping once deletion starts, while status.phase still
+        # says Succeed until the Pod is gone.
+        if (batchsandbox.get("metadata") or {}).get("deletionTimestamp"):
+            raise ValueError("Cannot pause: sandbox is being deleted")
         if phase == "Succeed":
             pass
         elif phase == "Pausing":

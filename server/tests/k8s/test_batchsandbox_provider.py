@@ -3019,6 +3019,24 @@ spec:
         with pytest.raises(ValueError, match=expected_match):
             provider.pause_sandbox("test-id", "test-ns")
 
+    def test_pause_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        """A deleting BatchSandbox keeps phase Succeed while its Pod terminates."""
+        provider = BatchSandboxProvider(mock_k8s_client)
+        workload = {
+            "metadata": {
+                "name": "test-id",
+                "namespace": "test-ns",
+                "deletionTimestamp": "2026-12-10T10:33:47Z",
+            },
+            "status": {"phase": "Succeed", "conditions": []},
+        }
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.get_status(workload)["state"] == "Stopping"
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.pause_sandbox("test-id", "test-ns")
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
     def test_resume_sandbox_paused_allows(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {

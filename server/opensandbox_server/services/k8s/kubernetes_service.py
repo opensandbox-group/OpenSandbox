@@ -1718,6 +1718,16 @@ class KubernetesSandboxService(
                 sandbox_id,
             )
 
+            metadata = workload.get("metadata") if isinstance(workload, dict) else None
+            if (metadata or {}).get("deletionTimestamp"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_STATE,
+                        "message": f"Sandbox {sandbox_id} is being deleted.",
+                    },
+                )
+
             current_expiration = self.workload_provider.get_expiration(workload)
             if current_expiration is None:
                 raise HTTPException(
