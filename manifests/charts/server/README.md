@@ -123,6 +123,24 @@ so key material stays out of values, the server ConfigMap, and pod args. Point
 the ingress-gateway chart at the same Secret via `gateway.secureAccess.existingSecret`
 for verification. The two forms are mutually exclusive.
 
+### OpenShift and other non-root environments
+
+The default server container port is `80`. OpenShift's restricted security profile runs the Pod as a random non-root UID, which cannot bind port `80`. Set both `server.port` and `[server].port` in `configToml` to an unprivileged port such as `8080`, keeping the rest of your complete `configToml` unchanged:
+
+```yaml
+server:
+  port: 8080
+
+configToml: |
+  [server]
+  host = "0.0.0.0"
+  port = 8080
+  api_key = ""
+  # ... keep the rest of your complete configToml ...
+```
+
+The chart fails to render when `server.port` and `[server].port` disagree. Leave the named `http` port, the probes, and the Service `targetPort` unchanged; they follow `server.port`.
+
 ## Configuration
 
 The following table lists the configurable parameters of the chart and their default values.
@@ -153,6 +171,7 @@ The following table lists the configurable parameters of the chart and their def
 | server.podAnnotations | object | `{}` | Extra annotations for the server pod. |
 | server.podLabels | object | `{}` | Extra labels for the server pod. |
 | server.podSecurityContext | object | `{}` | Pod-level security context for the server pod. |
+| server.port | int | `80` | Port the server container listens on. Must match [server].port in configToml. Set both to an unprivileged port such as 8080 when port 80 is unavailable (for example under OpenShift's restricted security profile). |
 | server.priorityClassName | string | `""` | Priority class name for the server pod. |
 | server.replicaCount | int | `1` | Number of server replicas. Keep one active server; multi-replica HA is not supported yet. |
 | server.resources | object | `{"limits":{"cpu":"2","memory":"8Gi"},"requests":{"cpu":"1","memory":"4Gi"}}` | Resource requests and limits |
@@ -173,7 +192,7 @@ Versioning note:
 
 **Gateway**: When `server.gateway.enabled=true`, the chart writes `[ingress] mode = "gateway"` in config.toml so the server returns the gateway address to clients. The gateway workload itself runs from the separate `ingress-gateway` chart (`manifests/charts/ingress-gateway`); its `--mode` is `header` for server `header`/`wildcard` routing, or `uri` for server `uri` routing. External access must be configured separately.
 
-Set `[kubernetes].namespace` in config for the sandbox workload namespace and create that namespace before submitting workloads. Configure `OPENSANDBOX_SERVER_API_KEY` from a Secret in production. The container and its Service use port `80`; keep `[server].port = 80` when replacing `configToml`. The Service is `ClusterIP` unless `server.service.type` says otherwise.
+Set `[kubernetes].namespace` in config for the sandbox workload namespace and create that namespace before submitting workloads. Configure `OPENSANDBOX_SERVER_API_KEY` from a Secret in production. Set `server.port` and `[server].port` in `configToml` to the same value; both default to `80`. The Service is `ClusterIP` unless `server.service.type` says otherwise.
 
 ## Upgrade and uninstall
 

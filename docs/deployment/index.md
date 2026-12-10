@@ -211,13 +211,32 @@ curl --fail http://127.0.0.1:8080/health
 | `server.image.repository` | Server image registry and repository | Override for a private mirror or custom build. |
 | `server.image.tag` | Server image version | Defaults to the `release-<appVersion>` image published with the chart version; override only for custom builds. |
 | `server.replicaCount` | Number of server Pods | Defaults to `1`; general multi-replica Server HA is not supported yet. |
+| `server.port` | Port the server container listens on | Defaults to `80`. Must match `[server].port` in `configToml`; set both to an unprivileged port such as `8080` on OpenShift. |
 | `server.env` | Additional container environment variables | Use it with `secretKeyRef` for `OPENSANDBOX_SERVER_API_KEY`. |
 | `configToml` | Complete server configuration | Mounted at `/etc/opensandbox/config.toml`; overriding it replaces the complete default TOML, including the workload namespace. |
 | `server.gateway.enabled` | Announce an ingress gateway to clients | Defaults to `false`. The gateway itself is deployed by the [ingress-gateway chart](https://github.com/opensandbox-group/OpenSandbox/tree/main/manifests/charts/ingress-gateway). |
 | `server.service.type` | Service type for the server | Defaults to `ClusterIP`. Use `NodePort` or `LoadBalancer` for access from outside the cluster; pin the port with `server.service.nodePort`. |
 | `namespaceOverride` | Namespace used by chart resources | Defaults to `opensandbox-system`. |
 
-The server container and its Service use port `80`. Keep `[server].port = 80` when replacing `configToml` unless the chart templates are also updated to use a different port. The Service is `ClusterIP` by default; set `server.service.type` to reach the server from outside the cluster.
+Set `server.port` and `[server].port` in `configToml` to the same value; both default to `80`. The Service is `ClusterIP` by default; set `server.service.type` to reach the server from outside the cluster.
+
+### OpenShift and other non-root environments
+
+The default server container port is `80`. OpenShift's restricted security profile runs the Pod as a random non-root UID, which cannot bind port `80`. Set both `server.port` and `[server].port` in `configToml` to an unprivileged port such as `8080`, keeping the rest of your complete `configToml` unchanged:
+
+```yaml
+server:
+  port: 8080
+
+configToml: |
+  [server]
+  host = "0.0.0.0"
+  port = 8080
+  api_key = ""
+  # ... keep the rest of your complete configToml ...
+```
+
+The chart fails to render when `server.port` and `[server].port` disagree. Leave the named `http` port, the probes, and the Service `targetPort` unchanged; they follow `server.port`.
 
 ### Configure egress sidecar resources
 
