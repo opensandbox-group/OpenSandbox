@@ -7,7 +7,7 @@ last-updated: 2026-11-18
 status: draft
 ---
 
-# OSEP-0029: Enforcement-State Anchors for Egress Policy
+# OSEP-0039: Enforcement-State Anchors for Egress Policy
 
 <!-- toc -->
 - [Summary](#summary)
