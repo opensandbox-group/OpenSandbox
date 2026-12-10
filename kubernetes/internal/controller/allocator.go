@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -452,7 +453,7 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 	// handles them without any special-casing outside this function.
 	// Terminating sandboxes are handled inside getSandboxRequest: they receive no new supplement and
 	// task cleanup hands back pods before they can be recycled.
-	allRequest, err := allocator.getAllRequest(ctx, spec.Sandboxes, podAllocation)
+	allRequest, err := allocator.getAllRequest(ctx, spec, podAllocation)
 	if err != nil {
 		return nil, err
 	}
@@ -473,15 +474,19 @@ func (allocator *defaultAllocator) Schedule(ctx context.Context, spec *allocSpec
 // orphan entries for pods in podAllocation whose sandbox is no longer in the sandboxes list
 // (e.g. force-deleted). Orphan entries carry PodSupplement=0 and ToRelease set to the orphan
 // pods so the normal recycle path handles them without special-casing in the caller.
-func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes []*sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) ([]*algorithm.SandboxRequest, error) {
+func (allocator *defaultAllocator) getAllRequest(ctx context.Context, spec *allocSpec, podAllocation map[string]string) ([]*algorithm.SandboxRequest, error) {
 	log := logf.FromContext(ctx)
-	existingSandboxes := make(map[string]struct{}, len(sandboxes))
-	allRequest := make([]*algorithm.SandboxRequest, 0, len(sandboxes))
-	for _, sandbox := range sandboxes {
+	existingSandboxes := make(map[string]struct{}, len(spec.Sandboxes))
+	allRequest := make([]*algorithm.SandboxRequest, 0, len(spec.Sandboxes))
+	for _, sandbox := range spec.Sandboxes {
 		existingSandboxes[sandbox.Name] = struct{}{}
 		request, err := allocator.getSandboxRequest(ctx, sandbox)
 		if err != nil {
 			return nil, err
+		}
+		if request.PodSupplement > 0 && sandbox.Spec.PoolRef != "" && sandbox.Spec.PoolRef != spec.Pool.Name &&
+			!hasSourcePoolReservation(spec, sandbox.Name, request.CurAllocation, podAllocation) {
+			request.PodSupplement = 0
 		}
 		allRequest = append(allRequest, request)
 	}
@@ -500,6 +505,18 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 		})
 	}
 	return allRequest, nil
+}
+
+// A recorded source that differs from the requested Pool may grow its
+// allocation only while the current Pool actually owns a reserved Pod.
+func hasSourcePoolReservation(spec *allocSpec, sandbox string, allocated []string, reservations map[string]string) bool {
+	for _, pod := range spec.Pods {
+		if reservations[pod.Name] == sandbox && slices.Contains(allocated, pod.Name) &&
+			podBelongsToSourcePool(pod, spec.Pool.Name, spec.Pool) {
+			return true
+		}
+	}
+	return false
 }
 
 func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*algorithm.SandboxRequest, error) {

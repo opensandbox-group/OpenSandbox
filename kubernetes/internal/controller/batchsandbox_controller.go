@@ -486,6 +486,22 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		releasedSet.Insert(released.Pods...)
 
 		activePods := allocSet.Difference(releasedSet)
+		var sourcePool *sandboxv1alpha1.Pool
+		sourceRef := alloc.EffectivePoolRef(batchSbx.Spec.PoolRef)
+		verifySource := sourceRef != batchSbx.Spec.PoolRef && len(activePods) != 0
+		if verifySource {
+			sourcePool = &sandboxv1alpha1.Pool{}
+			key := client.ObjectKey{Namespace: batchSbx.Namespace, Name: sourceRef}
+			poolReader := reader
+			if r.APIReader != nil {
+				poolReader = r.APIReader
+			}
+			if err := poolReader.Get(ctx, key, sourcePool); errors.IsNotFound(err) {
+				sourcePool = nil
+			} else if err != nil {
+				return nil, fmt.Errorf("verify source pool %s: %w", key, err)
+			}
+		}
 		for name := range activePods {
 			pod := &corev1.Pod{}
 			// TODO maybe performance is problem
@@ -494,6 +510,9 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 					continue
 				}
 				return nil, err
+			}
+			if verifySource && !podBelongsToSourcePool(pod, sourceRef, sourcePool) {
+				continue
 			}
 			ret = append(ret, pod)
 		}
@@ -519,6 +538,13 @@ func (r *BatchSandboxReconciler) listPods(ctx context.Context, poolStrategy stra
 		}
 	}
 	return ret, nil
+}
+
+func podBelongsToSourcePool(pod *corev1.Pod, sourceRef string, pool *sandboxv1alpha1.Pool) bool {
+	owner := metav1.GetControllerOfNoCopy(pod)
+	return owner != nil && owner.APIVersion == sandboxv1alpha1.GroupVersion.String() &&
+		owner.Kind == "Pool" && owner.Name == sourceRef && owner.UID != "" &&
+		(pool == nil || owner.UID == pool.UID)
 }
 
 func (r *BatchSandboxReconciler) getTaskScheduler(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) (taskscheduler.TaskScheduler, error) {
