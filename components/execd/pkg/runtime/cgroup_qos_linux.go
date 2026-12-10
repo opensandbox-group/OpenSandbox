@@ -608,13 +608,13 @@ func isTerminalSubtreeWriteError(err error) bool {
 
 type cgroupBudgetPaths struct {
 	dirs    []string
-	covered func(string) bool
+	covered func(string, bool) bool
 }
 
 func visibleCgroupBudgetPaths(mountinfo []byte, mount, baseDir string) cgroupBudgetPaths {
 	dirs := []string{baseDir}
 	covered := cgroupfs.SubmountCoverage(mountinfo, mount)
-	if covered == nil || covered(baseDir) {
+	if covered == nil || covered(baseDir, false) {
 		return cgroupBudgetPaths{dirs: dirs}
 	}
 	mount = filepath.Clean(mount)
@@ -631,7 +631,7 @@ func visibleCgroupBudgetPaths(mountinfo []byte, mount, baseDir string) cgroupBud
 
 func (paths cgroupBudgetPaths) readLimit(dir, control string) []byte {
 	path := filepath.Join(dir, control)
-	if paths.covered != nil && paths.covered(path) {
+	if paths.covered != nil && paths.covered(path, true) {
 		return nil
 	}
 	data, err := os.ReadFile(path)
@@ -664,69 +664,82 @@ func applyCPULimits(paths cgroupBudgetPaths, systemDir, workloadDir string, cfg 
 }
 
 func effectiveCPUCores(paths cgroupBudgetPaths) float64 {
-	cores := math.Inf(1)
-	for _, dir := range paths.dirs {
-		fields := strings.Fields(string(paths.readLimit(dir, "cpu.max")))
-		if len(fields) != 2 || fields[0] == cgroupMaxValue {
-			continue
-		}
-		quota, qErr := strconv.ParseInt(fields[0], 10, 64)
-		period, pErr := strconv.ParseInt(fields[1], 10, 64)
-		if qErr == nil && pErr == nil && quota > 0 && period > 0 {
-			cores = min(cores, float64(quota)/float64(period))
+	cores := paths.cpuLimit(paths.dirs[0])
+	if cores == 0 {
+		cores = float64(max(cgroupQoSNumCPU(), 1))
+	}
+	for _, dir := range paths.dirs[1:] {
+		if limit := paths.cpuLimit(dir); limit > 0 {
+			cores = min(cores, limit)
 		}
 	}
-	if !math.IsInf(cores, 1) {
-		return cores
+	return cores
+}
+
+func (paths cgroupBudgetPaths) cpuLimit(dir string) float64 {
+	fields := strings.Fields(string(paths.readLimit(dir, "cpu.max")))
+	if len(fields) != 2 || fields[0] == cgroupMaxValue {
+		return 0
 	}
-	return float64(max(cgroupQoSNumCPU(), 1))
+	quota, qErr := strconv.ParseInt(fields[0], 10, 64)
+	period, pErr := strconv.ParseInt(fields[1], 10, 64)
+	if qErr != nil || pErr != nil || quota <= 0 || period <= 0 {
+		return 0
+	}
+	return float64(quota) / float64(period)
 }
 
 func applyMemoryLimits(paths cgroupBudgetPaths, systemDir, workloadDir string, cfg isolation.CgroupQoSConfig) []string {
-	var warnings []string
-	total, ok := effectiveTotalMemoryBytes(paths)
+	baseTotal, ok := paths.memoryLimit(paths.dirs[0])
+	if !ok {
+		baseTotal, ok = hostMemoryBytes()
+	}
+	total := baseTotal
+	for _, dir := range paths.dirs[1:] {
+		if limit, found := paths.memoryLimit(dir); found && (!ok || limit < total) {
+			total, ok = limit, true
+		}
+	}
 	if !ok {
 		return []string{"workload memory.max skipped: unable to determine total memory"}
 	}
-	reserve := cfg.MemoryReserveBytes
-	if reserve == 0 {
-		reserve = total / 8
-		if reserve < cgroupMinMemoryReserve {
-			reserve = cgroupMinMemoryReserve
-		}
-		if reserve > cgroupMaxMemoryReserve {
-			reserve = cgroupMaxMemoryReserve
-		}
-	}
+	var warnings []string
+	reserve := memoryReserve(total, cfg.MemoryReserveBytes)
+	workloadMax := total - reserve
 	if total <= reserve {
-		return []string{fmt.Sprintf("workload memory.max skipped: total (%d) <= reserve (%d)", total, reserve)}
+		detail := fmt.Sprintf("total (%d) <= reserve (%d)", total, reserve)
+		baseReserve := memoryReserve(baseTotal, cfg.MemoryReserveBytes)
+		workloadMax = baseTotal - baseReserve
+		if workloadMax <= 0 || workloadMax >= total {
+			return []string{"workload memory.max skipped: " + detail}
+		}
+		warnings = append(warnings, "ancestor memory reserve unavailable: "+detail+"; keeping the original workload cap")
+		reserve = baseReserve
 	}
 	if systemLow := reserve / 2; systemLow > 0 {
 		if err := os.WriteFile(filepath.Join(systemDir, "memory.low"), []byte(strconv.FormatInt(systemLow, 10)), 0o600); err != nil {
 			warnings = append(warnings, fmt.Sprintf("system memory.low: %v", err))
 		}
 	}
-	workloadMax := total - reserve
 	if err := os.WriteFile(filepath.Join(workloadDir, "memory.max"), []byte(strconv.FormatInt(workloadMax, 10)), 0o600); err != nil {
 		warnings = append(warnings, fmt.Sprintf("workload memory.max: %v", err))
 	}
 	return warnings
 }
 
-func effectiveTotalMemoryBytes(paths cgroupBudgetPaths) (int64, bool) {
-	var total int64 = -1
-	for _, dir := range paths.dirs {
-		s := strings.TrimSpace(string(paths.readLimit(dir, "memory.max")))
-		if s == "" || s == cgroupMaxValue {
-			continue
-		}
-		if limit, err := strconv.ParseInt(s, 10, 64); err == nil && limit >= 0 && (total < 0 || limit < total) {
-			total = limit
-		}
+func memoryReserve(total, configured int64) int64 {
+	if configured > 0 {
+		return configured
 	}
-	if total >= 0 {
-		return total, true
-	}
+	return min(max(total/8, cgroupMinMemoryReserve), cgroupMaxMemoryReserve)
+}
+
+func (paths cgroupBudgetPaths) memoryLimit(dir string) (int64, bool) {
+	limit, err := strconv.ParseInt(strings.TrimSpace(string(paths.readLimit(dir, "memory.max"))), 10, 64)
+	return limit, err == nil && limit >= 0
+}
+
+func hostMemoryBytes() (int64, bool) {
 	data, err := os.ReadFile(cgroupQoSProcMeminfo)
 	if err != nil {
 		return 0, false

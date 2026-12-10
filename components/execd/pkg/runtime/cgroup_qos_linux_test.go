@@ -219,7 +219,7 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 	tests := []struct {
 		name                      string
 		base, parent, root        limits
-		submounts                 []string
+		submounts, selfBinds      []string
 		noMountinfo, noMeminfo    bool
 		reserve                   int64
 		wantCPU, wantMax, wantLow string
@@ -230,6 +230,11 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 			base: limits{"max 100000", "max"}, parent: limits{"50000 50000", "268435456"},
 			root:    limits{"200000 100000", "536870912"},
 			wantCPU: "50000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "loose ancestors preserve the CPU and memory fallbacks",
+			base: limits{"max 100000", "max"}, parent: limits{"800000 100000", "2147483648"},
+			wantCPU: "100000 100000", wantMax: "939524096", wantLow: "67108864",
 		},
 		{
 			name: "looser base and different ancestor periods",
@@ -271,6 +276,12 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 			wantCPU: "25000 100000", wantMax: "469762048", wantLow: "33554432",
 		},
 		{
+			name:      "read-only base controls mounted onto themselves remain usable",
+			selfBinds: []string{"parent/base/cpu.max", "parent/base/memory.max"},
+			base:      limits{"100000 100000", "268435456"},
+			wantCPU:   "50000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
 			name: "no finite limits",
 			base: limits{"max 100000", "max"}, parent: limits{"100000 0", unreadable},
 			root:    limits{"-1 50000", "invalid"},
@@ -279,6 +290,17 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 		{
 			name: "memory fallback unavailable", noMeminfo: true,
 			wantCPU: "100000 100000", warning: "unable to determine total memory",
+		},
+		{
+			name: "ancestor supplies memory when the fallback is unavailable", noMeminfo: true,
+			parent:  limits{"", "268435456"},
+			wantCPU: "100000 100000", wantMax: "234881024", wantLow: "16777216",
+		},
+		{
+			name: "ancestor cannot fit the reserve but the original cap still fits",
+			base: limits{"", "max"}, parent: limits{"", "536870912"}, reserve: 900 * 1024 * 1024,
+			wantCPU: "100000 100000", wantMax: "130023424", wantLow: "471859200",
+			warning: "ancestor memory reserve unavailable",
 		},
 		{
 			name: "zero memory is a finite hard limit",
@@ -314,6 +336,9 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 			mountinfo := fmt.Sprintf("17 10 0:15 /delegated %s rw - cgroup2 cgroup rw", mount)
 			for i, submount := range tt.submounts {
 				mountinfo += fmt.Sprintf("\n%d 17 0:15 /other %s rw - cgroup2 cgroup rw", 18+i, filepath.Join(mount, submount))
+			}
+			for i, submount := range tt.selfBinds {
+				mountinfo += fmt.Sprintf("\n%d 17 0:15 /delegated/%s %s ro - cgroup2 cgroup rw", 18+len(tt.submounts)+i, submount, filepath.Join(mount, submount))
 			}
 			write(cgroupQoSProcMountinfo, mountinfo)
 			if tt.noMountinfo {
