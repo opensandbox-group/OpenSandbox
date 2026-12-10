@@ -45,8 +45,9 @@ var (
 	credentialResolutions   metric.Int64Counter
 	credentialResolutionDur metric.Float64Histogram
 
-	credentialVaultTransitions   metric.Int64Counter
-	credentialVaultTransitionDur metric.Float64Histogram
+	credentialVaultTransitions     metric.Int64Counter
+	credentialVaultTransitionDur   metric.Float64Histogram
+	credentialVaultInstallQueueDur metric.Float64Histogram
 
 	lastNftRuleCount atomic.Int64
 )
@@ -252,15 +253,23 @@ func registerEgressMetrics() error {
 	if err != nil {
 		return err
 	}
+	credentialVaultDurationBuckets := metric.WithExplicitBucketBoundaries(
+		0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10,
+	)
 	credentialVaultTransitionDur, err = meter.Float64Histogram(
 		"egress.credential_vault.transition.duration",
 		metric.WithDescription("Duration of one Fast Sandbox credential-bound worker IPC call; excludes queueing and retry delay."),
 		metric.WithUnit("s"),
-		// Seconds, not the SDK's millisecond ladder: a local IPC call is
-		// sub-millisecond to a few milliseconds, and the per-call deadline is 2s.
-		metric.WithExplicitBucketBoundaries(
-			0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10,
-		),
+		credentialVaultDurationBuckets,
+	)
+	if err != nil {
+		return err
+	}
+	credentialVaultInstallQueueDur, err = meter.Float64Histogram(
+		"egress.credential_vault.install.queue.duration",
+		metric.WithDescription("Wait from snapshot enqueue to first dispatch by the Fast Sandbox credential-bound worker."),
+		metric.WithUnit("s"),
+		credentialVaultDurationBuckets,
 	)
 	if err != nil {
 		return err

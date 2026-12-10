@@ -870,6 +870,15 @@ paths:
               $ref: '#/components/headers/RetryAfter'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend or required affinity host is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /snapshots:
     get:
       tags: [Snapshots]
@@ -1160,9 +1169,11 @@ paths:
           description: |
             Snapshot creation accepted.
 
-            The returned snapshot includes `status.state: "Creating"`.
-            Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-            transitions to `Ready` or `Failed`.
+            The returned snapshot includes `status.state: "Creating"` while capture
+            is in progress, or `"Ready"` immediately when the backend reaches a
+            consumable point synchronously (for example, local pinning during
+            background remote publication). Poll GET /snapshots/{snapshotId} while
+            `Creating` until it transitions to `Ready` or `Failed`.
           content:
             application/json:
               schema:
@@ -1196,8 +1207,9 @@ paths:
           description: |
             Pause operation accepted.
 
-            Sandbox will transition to Pausing state and eventually Paused.
-            Poll GET /sandboxes/{sandboxId} to track progress.
+            Sandbox transitions through `Pausing` to `Paused`, or may already be
+            `Paused` when the backend completes local checkpoint pinning
+            synchronously. Poll GET /sandboxes/{sandboxId} to confirm `Paused`.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
@@ -1211,6 +1223,15 @@ paths:
           $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /sandboxes/{sandboxId}/resume:
     post:
       tags: [Sandboxes]
@@ -1236,8 +1257,28 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          description: Required resume capacity is temporarily exhausted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Runtime backend or required affinity host is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
   /sandboxes/{sandboxId}/renew-expiration:
     post:
       tags: [Sandboxes]
@@ -2498,10 +2539,10 @@ components:
             Opts the sandbox into secured access for endpoint access.
             This is currently supported only for Kubernetes sandboxes exposed
             through ingress gateway mode. When enabled, the server provisions
-            access credentials and returns the required request headers with
+            the required request headers and returns them with
             endpoint responses. Clients must include those endpoint headers when
             calling the sandbox. When omitted or false, endpoints remain
-            accessible without the additional access token for backward
+            accessible without the additional header for backward
             compatibility.
 
         volumes:
@@ -3191,8 +3232,8 @@ components:
           type: boolean
           default: false
           description: |
-            When true, the volume is automatically removed when the sandbox
-            is deleted. Only applies to volumes that were auto-created by the
+            When true, the volume is removed when the sandbox
+            is deleted. Only applies to volumes that were created by the
             server on this request; pre-existing volumes are never removed.
             For Kubernetes, the resulting PVC delete triggers the bound PV's
             StorageClass reclaim policy (`Retain`/`Delete`).

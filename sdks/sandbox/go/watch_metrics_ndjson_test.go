@@ -30,9 +30,12 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
-		for i := 1; i <= 2; i++ {
-			msg, _ := json.Marshal(Metrics{CPUCount: float64(i), Timestamp: int64(i)})
-			_, _ = w.Write(append(msg, '\n'))
+		for _, msg := range []string{
+			`{"cpu_count":1,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":1}`,
+			`{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":2,"cpu_nr_throttled":0,"cpu_throttled_usec":0,"workload_cpu_nr_throttled":0,"workload_cpu_throttled_usec":0}`,
+			`{"cpu_count":3,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":3,"cpu_nr_throttled":7,"cpu_throttled_usec":900,"workload_cpu_nr_throttled":11,"workload_cpu_throttled_usec":2800}`,
+		} {
+			_, _ = w.Write([]byte(msg + "\n"))
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -43,24 +46,37 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	errDone := errors.New("got two snapshots")
-	var got []Metrics
+	errDone := errors.New("got three snapshots")
+	var got []MetricsWithThrottling
 	err := client.WatchMetrics(ctx, func(event StreamEvent) error {
-		var m Metrics
+		var m MetricsWithThrottling
 		if err := json.Unmarshal([]byte(event.Data), &m); err != nil {
 			return err
 		}
 		got = append(got, m)
-		if len(got) == 2 {
+		if len(got) == 3 {
 			return errDone
 		}
 		return nil
 	})
 
 	if !errors.Is(err, errDone) {
-		t.Fatalf("WatchMetrics returned %v after %d snapshots, want 2 snapshots", err, len(got))
+		t.Fatalf("WatchMetrics returned %v after %d snapshots, want 3 snapshots", err, len(got))
 	}
-	if got[0].CPUCount != 1 || got[1].CPUCount != 2 {
-		t.Fatalf("snapshots = %+v, want cpu_count 1 then 2", got)
-	}
+	zero, basePeriods, baseTime, workloadPeriods, workloadTime := int64(0), int64(7), int64(900), int64(11), int64(2800)
+	require.Equal(t, MetricsWithThrottling{Metrics: Metrics{CPUCount: 1, MemTotalMB: 100, Timestamp: 1}}, got[0])
+	require.Equal(t, MetricsWithThrottling{
+		Metrics:                  Metrics{CPUCount: 2, MemTotalMB: 100, Timestamp: 2},
+		CPUNrThrottled:           &zero,
+		CPUThrottledUsec:         &zero,
+		WorkloadCPUNrThrottled:   &zero,
+		WorkloadCPUThrottledUsec: &zero,
+	}, got[1])
+	require.Equal(t, MetricsWithThrottling{
+		Metrics:                  Metrics{CPUCount: 3, MemTotalMB: 100, Timestamp: 3},
+		CPUNrThrottled:           &basePeriods,
+		CPUThrottledUsec:         &baseTime,
+		WorkloadCPUNrThrottled:   &workloadPeriods,
+		WorkloadCPUThrottledUsec: &workloadTime,
+	}, got[2])
 }

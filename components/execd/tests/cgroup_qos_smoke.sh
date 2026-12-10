@@ -22,6 +22,8 @@
 #   4. POST /command atomic placement into 0::/opensandbox-workload (CLONE_INTO_CGROUP)
 #   5. /ping responsiveness under 8-worker 1-vCPU contention
 #   6. Workload-contained OOM kill leaving execd healthy
+#   7. CPU throttling counters for base and workload quotas
+#   8. Base throttling and system OOM detection after partial QoS setup
 #
 # Prerequisites: docker (with cgroup v2), go
 #
@@ -43,8 +45,8 @@ trap cleanup EXIT
 
 CGROUP_VER="$(docker info --format '{{.CgroupVersion}}')"
 if [[ "${CGROUP_VER}" != "2" ]]; then
-  echo "SKIP: Docker daemon is not using cgroup v2 (got version=${CGROUP_VER})"
-  exit 0
+  echo "FAIL: Docker daemon is not using cgroup v2 (got version=${CGROUP_VER})" >&2
+  exit 1
 fi
 
 DOCKER_ARCH="$(docker info --format '{{.Architecture}}')"
@@ -111,6 +113,14 @@ test "$(cat /sys/fs/cgroup/opensandbox-workload/cpu.weight)" = "100"
 test "$(cat /sys/fs/cgroup/opensandbox-system/memory.low)" = "16777216"
 test "$(cat /sys/fs/cgroup/opensandbox-workload/memory.max)" = "234881024"
 test "$(cat /sys/fs/cgroup/opensandbox-workload/pids.max)" = "128"
+
+python3 - <<'PY'
+import json, urllib.request
+with urllib.request.urlopen("http://127.0.0.1:44772/metrics", timeout=2) as response:
+    metrics = json.load(response)
+assert "workload_cpu_nr_throttled" not in metrics, metrics
+assert "workload_cpu_throttled_usec" not in metrics, metrics
+PY
 
 echo "=== [4] Verify GET /v1/isolated/capabilities ==="
 python3 - <<'PY'
@@ -245,6 +255,182 @@ echo "=== ALL CGROUP V2 QOS SMOKE CHECKS PASSED ==="
 EOF
 chmod +x "${TMP_DIR}/verify.sh"
 
+cat >"${TMP_DIR}/verify-throttling.sh" <<'EOF'
+#!/bin/sh
+set -eu
+
+echo "=== Verify CPU throttling attribution (${QOS_SMOKE_MODE}) ==="
+CGROUP_BASE=/sys/fs/cgroup
+if [ "${QOS_SMOKE_MODE}" = degraded ]; then
+  mkdir "${CGROUP_BASE}/runner" "${CGROUP_BASE}/sandbox"
+  printf '0\n' >"${CGROUP_BASE}/runner/cgroup.procs"
+  printf '+cpu +memory +pids\n' >"${CGROUP_BASE}/cgroup.subtree_control"
+  CGROUP_BASE="${CGROUP_BASE}/sandbox"
+  printf '1\n' >"${CGROUP_BASE}/cgroup.max.descendants"
+  # Emulate memory_localevents for the base in this mount namespace.
+  mount --bind "${CGROUP_BASE}/memory.events.local" "${CGROUP_BASE}/memory.events"
+fi
+export CGROUP_BASE
+
+cat >/tmp/isolation-throttling.toml <<'TOML'
+[qos]
+entrypoint = "high"
+
+[qos.cgroup]
+enabled = true
+workload_cpu_max_percent = 50
+TOML
+
+(
+  if [ "${QOS_SMOKE_MODE}" = degraded ]; then
+    printf '0\n' >"${CGROUP_BASE}/cgroup.procs"
+  fi
+  EXECD_INIT=1 EXECD_ISOLATION_CONFIG=/tmp/isolation-throttling.toml \
+    exec /usr/local/bin/execd --init --port 44774 -- /bin/sleep 300
+) >/tmp/execd-throttling.log 2>&1 &
+EXECD_PID=$!
+export EXECD_PID
+trap 'kill "${EXECD_PID}" 2>/dev/null || true' EXIT
+
+if ! python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url = "http://127.0.0.1:44774"
+base = Path(os.environ["CGROUP_BASE"])
+system = base / "opensandbox-system"
+workload = base / "opensandbox-workload"
+burn = "import time\nend = time.monotonic() + 3\nwhile time.monotonic() < end: pass"
+base_keys = {
+    "cpu_nr_throttled": (base, "nr_throttled"),
+    "cpu_throttled_usec": (base, "throttled_usec"),
+}
+workload_keys = {
+    "workload_cpu_nr_throttled": (workload, "nr_throttled"),
+    "workload_cpu_throttled_usec": (workload, "throttled_usec"),
+}
+degraded = os.environ["QOS_SMOKE_MODE"] == "degraded"
+keys = base_keys if degraded else base_keys | workload_keys
+
+def get_metrics():
+    with urllib.request.urlopen(url + "/metrics", timeout=2) as response:
+        return json.load(response)
+
+def raw_counters():
+    levels = {
+        path: {k: int(v) for k, v in (line.split() for line in (path / "cpu.stat").read_text().splitlines())}
+        for path in ((base,) if degraded else (base, workload))
+    }
+    return {field: levels[path][key] for field, (path, key) in keys.items()}
+
+def stable_snapshot():
+    deadline = time.monotonic() + 8
+    previous = None
+    while time.monotonic() < deadline:
+        raw = raw_counters()
+        metrics = get_metrics()
+        assert all(key in metrics for key in keys), metrics
+        if degraded:
+            assert not metrics.keys() & workload_keys.keys(), metrics
+        sample = {key: metrics[key] for key in keys}
+        timestamp = metrics["timestamp"]
+        # Require matching values across distinct sampling rounds with no
+        # raw increments between them before comparing load deltas.
+        if previous is not None and timestamp != previous[0] and (raw, sample) == previous[1:]:
+            return raw, sample
+        if previous is None or timestamp != previous[0] or raw != previous[1]:
+            previous = (timestamp, raw, sample)
+        time.sleep(0.1)
+    raise AssertionError(f"counters did not settle: {previous}")
+
+def assert_deltas(before, after, prefix):
+    raw_before, metrics_before = before
+    raw_after, metrics_after = after
+    raw_delta = {key: raw_after[key] - raw_before[key] for key in keys}
+    metrics_delta = {key: metrics_after[key] - metrics_before[key] for key in keys}
+    print(f"{prefix}: raw={raw_delta}, metrics={metrics_delta}", flush=True)
+    assert metrics_delta == raw_delta, (metrics_delta, raw_delta)
+    for key, delta in raw_delta.items():
+        if key.startswith(prefix):
+            assert delta > 0, raw_delta
+        else:
+            assert delta == 0, raw_delta
+
+def join_system():
+    (system / "cgroup.procs").write_text("0")
+
+def oom_kills(group):
+    return int(dict(line.split() for line in (group / "memory.events").read_text().splitlines())["oom_kill"])
+
+for _ in range(50):
+    try:
+        get_metrics()
+        break
+    except urllib.error.URLError:
+        time.sleep(0.1)
+else:
+    raise AssertionError("execd metrics did not become ready")
+
+if degraded:
+    assert not workload.exists()
+    assert os.environ["EXECD_PID"] in (system / "cgroup.procs").read_text().split()
+else:
+    assert (workload / "cpu.max").read_text().split() == ["50000", "100000"]
+(base / "cpu.max").write_text("25000 100000")
+before = stable_snapshot()
+assert all(value == 0 for key, value in before[1].items() if key.startswith("workload_")), before
+subprocess.run([sys.executable, "-c", burn], preexec_fn=join_system, check=True, timeout=8)
+assert_deltas(before, stable_snapshot(), "cpu_")
+
+if degraded:
+    log = Path("/tmp/execd-throttling.log")
+    (system / "memory.max").write_text(str(96 * 1024 * 1024))
+    base_kills, system_kills = oom_kills(base), oom_kills(system)
+    allocate = "from pathlib import Path\nPath('/proc/self/oom_score_adj').write_text('1000')\nbytearray(128 * 1024 * 1024)"
+    victim = subprocess.run([sys.executable, "-c", allocate], preexec_fn=join_system, timeout=12)
+    assert victim.returncode == -signal.SIGKILL, victim.returncode
+    assert oom_kills(system) == system_kills + 1
+    assert oom_kills(base) == base_kills
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if any("detected 1 OOM kill(s)" in line and "cgroup=/sandbox/opensandbox-system" in line
+               for line in log.read_text().splitlines()):
+            print("OK: system OOM detected with local-only base events", flush=True)
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("system OOM was missing from execd's watcher output")
+    sys.exit(0)
+
+(base / "cpu.max").write_text("100000 100000")
+(workload / "cpu.max").write_text("20000 100000")
+before = stable_snapshot()
+req = urllib.request.Request(
+    url + "/command",
+    data=json.dumps({"argv": [sys.executable, "-c", burn]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=10) as response:
+    body = response.read().decode()
+assert '"type":"execution_complete"' in body and '"type":"error"' not in body, body
+assert_deltas(before, stable_snapshot(), "workload_")
+PY
+then
+  cat /tmp/execd-throttling.log >&2
+  exit 1
+fi
+
+echo "=== CPU THROTTLING ATTRIBUTION CHECKS PASSED ==="
+EOF
+chmod +x "${TMP_DIR}/verify-throttling.sh"
+
 echo ">> Running cgroup v2 smoke container (${SMOKE_IMAGE})..."
 docker run --rm \
   --cgroupns=private \
@@ -256,3 +442,18 @@ docker run --rm \
   -v "${TMP_DIR}/execd:/usr/local/bin/execd:ro" \
   -v "${TMP_DIR}/verify.sh:/verify.sh:ro" \
   "${SMOKE_IMAGE}" /verify.sh
+
+for mode in active degraded; do
+  echo ">> Running CPU throttling attribution container (${SMOKE_IMAGE}, ${mode})..."
+  docker run --rm \
+    --cgroupns=private \
+    --privileged \
+    --cpus=1 \
+    --memory=256m \
+    --memory-swap=256m \
+    --pids-limit=256 \
+    -e QOS_SMOKE_MODE="${mode}" \
+    -v "${TMP_DIR}/execd:/usr/local/bin/execd:ro" \
+    -v "${TMP_DIR}/verify-throttling.sh:/verify.sh:ro" \
+    "${SMOKE_IMAGE}" /verify.sh
+done

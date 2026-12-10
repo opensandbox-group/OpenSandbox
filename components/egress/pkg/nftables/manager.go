@@ -80,14 +80,6 @@ type Options struct {
 	// Telemetry, when set, adds a capability-gated (SO_MARK) and endpoint-scoped
 	// accept for the sidecar's own OTLP collector in forward mode (OSEP-0030).
 	Telemetry *UpstreamProxyEndpoint
-	// MitmRedirectPort, when > 0, is the transparent-MITM listener port the
-	// nat OUTPUT REDIRECT rewrites intercepted dports to; the chain must
-	// exempt that rewritten tuple ahead of port-scoped rules or every
-	// intercepted flow is dropped (see the rule below). 0 emits nothing.
-	MitmRedirectPort int
-	// ForwardRedirectPort, when > 0, is the forward-mode forwarder listener
-	// port (OSEP-0030); exempted like MitmRedirectPort for the same reason.
-	ForwardRedirectPort int
 }
 
 var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
@@ -633,22 +625,14 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	// this rule a host whose default route is IPv6 (a link-local gateway) loses its neighbor entry
 	// as soon as the cache goes stale and becomes unreachable in both directions.
 	fmt.Fprintf(&b, "add rule inet %s %s icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n", tableName, chainName)
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 udp dport 15353 accept\n", tableName, chainName)
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport 15353 accept\n", tableName, chainName)
-	// The ip6 OUTPUT REDIRECTs (DNS → :15353, MITM → :18081) land on ::1 with the original egress
-	// interface still selected, so oifname "lo" does not match them: ::1 is the v6 loopback rule.
+	// OUTPUT REDIRECTs (DNS → :15353, MITM → :18081, forwarder → :18082, or a
+	// workload-installed transparent proxy) land on loopback with the original
+	// egress interface still selected, so oifname "lo" does not match them.
+	// Accept loopback destinations explicitly ahead of teardown and port-scoped
+	// rules; direct workload dials already pass via oifname "lo", and re-originated
+	// upstream connections target external IPs and remain policed.
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.0/8 accept\n", tableName, chainName)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr ::1 accept\n", tableName, chainName)
-	// The v4 MITM redirect lands on 127.0.0.1 with the original egress interface
-	// still selected, so oifname "lo" does not match: exempt the rewritten dport
-	// ahead of port-scoped rules (mirrors the dnsproxy rules above). Enforcement
-	// is intact — mitmproxy's own re-originated connections are not exempt — and
-	// direct workload dials already pass via oifname "lo"; v6 is covered by ::1.
-	if opts.MitmRedirectPort > 0 {
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.MitmRedirectPort)
-	}
-	if opts.ForwardRedirectPort > 0 {
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.ForwardRedirectPort)
-	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))
 	}

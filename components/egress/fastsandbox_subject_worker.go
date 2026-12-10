@@ -93,7 +93,8 @@ type fastSandboxSubjectIntent struct {
 	authorityGeneration uint64
 	// Observation only: set when child publication rebuilt this intent. It is
 	// never consulted for validity, queue order, coalescing, ACK or retry.
-	replay bool
+	replay     bool
+	enqueuedAt time.Time
 }
 
 type fastSandboxSubjectSnapshot struct {
@@ -450,6 +451,7 @@ func (d *fastSandboxSubjectDrain) dropInstallsLocked(target revision.SubjectTarg
 
 func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) fastSandboxSubjectIntent {
 	next.authorityGeneration = d.authorityGenerations[next.subj]
+	next.enqueuedAt = time.Now()
 	if entry := d.queue.installs[next.subj]; entry != nil {
 		intent := entry.Value.(*fastSandboxSubjectIntent)
 		intent.finishWrite(false)
@@ -683,6 +685,7 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 		}
 		intent := d.queue.remove(d.queue.fifo.Front())
 		valid := s.subjectIntentCurrentLocked(intent) && (intent.epoch == nil || intent.epoch == epoch)
+		observeQueueWait := valid && !intent.enqueuedAt.IsZero() && d.observeTransitionLocked(ctx, epoch)
 		if !valid && !intent.unload {
 			d.dropInstallsLocked(intent.target)
 		}
@@ -702,6 +705,9 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 		}
 		if intent.snapshot != nil {
 			if installer := installers[intent.target]; installer != nil && !retired[intent.target] {
+				if observeQueueWait {
+					telemetry.RecordCredentialVaultInstallQueueDuration(subjectTransition(intent), time.Since(intent.enqueuedAt))
+				}
 				if !d.install(ctx, s, epoch, intent, installer) {
 					installer.coordinator.Close()
 					delete(installers, intent.target)

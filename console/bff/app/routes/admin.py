@@ -27,7 +27,7 @@ from app.k8s_platform import probe_platform_deployment
 from app.k8s_probe import probe_node_agent
 from app.k8s_resources import list_events, list_workloads
 from app.nodeagent_archive import fetch_archive_logs
-from app.query_params import parse_archive_max_bytes, parse_query_int
+from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
 from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
@@ -142,17 +142,16 @@ async def admin_list_sandboxes(
     """
     require_admin_session(payload)
     tenants = _selected_tenants(request)
-    params = {key: value for key, value in request.query_params.items() if key != "tenant"}
-    page = _query_int(params.get("page"), 1, "page")
+    query = request.query_params
+    page = _query_int(query.get("page"), 1, "page")
     page_size = _query_int(
-        params.get("pageSize") or params.get("page_size"),
+        query.get("pageSize") or query.get("page_size"),
         20,
         "pageSize",
         maximum=_UPSTREAM_PAGE_SIZE,
     )
-    params.pop("page_size", None)
-    params["page"] = str(page)
-    params["pageSize"] = str(page_size)
+    params = forwarded_query_params(request, exclude={"tenant", "page", "pageSize", "page_size"})
+    params += [("page", str(page)), ("pageSize", str(page_size))]
 
     client = LifecycleClient(get_settings())
     now = datetime.now(timezone.utc)
@@ -371,22 +370,14 @@ async def admin_runtime_stats(
     """Aggregate every sandbox, paging each tenant at the lifecycle maximum."""
     require_admin_session(payload)
     tenants = _selected_tenants(request)
-    params = {
-        key: value
-        for key, value in request.query_params.items()
-        if key not in {"tenant", "page", "pageSize", "page_size"}
-    }
+    params = forwarded_query_params(request, exclude={"tenant", "page", "pageSize", "page_size"})
     client = LifecycleClient(get_settings())
     now = datetime.now(timezone.utc)
 
     async def fetch_all(tenant: Any) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
         collected: list[dict[str, Any]] = []
         for page in range(1, _MAX_UPSTREAM_PAGES + 1):
-            page_params = {
-                **params,
-                "page": str(page),
-                "pageSize": str(_UPSTREAM_PAGE_SIZE),
-            }
+            page_params = [*params, ("page", str(page)), ("pageSize", str(_UPSTREAM_PAGE_SIZE))]
             try:
                 resp = await client.request(tenant.api_key, "GET", "/sandboxes", params=page_params)
             except HTTPException as exc:
@@ -445,8 +436,7 @@ async def admin_sandbox_diagnostic_logs(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     api_key = api_key_for_tenant_name(tenant)
-    params = dict(request.query_params)
-    params.pop("tenant", None)
+    params = forwarded_query_params(request, exclude={"tenant"})
     client = LifecycleClient(get_settings())
     resp = await client.request(
         api_key,
@@ -466,8 +456,7 @@ async def admin_sandbox_diagnostic_events(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     api_key = api_key_for_tenant_name(tenant)
-    params = dict(request.query_params)
-    params.pop("tenant", None)
+    params = forwarded_query_params(request, exclude={"tenant"})
     client = LifecycleClient(get_settings())
     resp = await client.request(
         api_key,

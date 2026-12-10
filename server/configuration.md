@@ -174,6 +174,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `fastpath_tls_server_name` | string \| omitted | `null` | Explicit expected TLS DNS identity when different from the connection address. Certificate verification remains mandatory. |
 | `fastpath_timeout_seconds` | number | `30.0` | Per-RPC gRPC deadline. |
 | `fastpath_wait_ready_seconds` | number | `30.0` | Bounded readiness wait for DataPlaneReady after Create. |
+| `fastpath_checkpoint_timeout_seconds` | number | `120.0` | Per-RPC gRPC deadline for synchronous snapshot and pause operations. |
 | `fastpath_resource_pool` | string | `"default-pool"` | SandboxPool when `extensions.poolRef` is unset. |
 | `template_s3_publish_secret` | string | `"sandbox-oss-credentials"` | Object-store credentials secret for server-created SandboxTemplates (`format: native`). |
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
@@ -230,7 +231,7 @@ Egress sidecar image and enforcement mode. The sidecar is only attached to sandb
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 mode = "dns+nft"
 
 [egress.upstream_proxy]
@@ -353,6 +354,7 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 |-----|------|---------|-------------|
 | `enabled` | boolean | `false` | Master switch: enables the idle sweeper. |
 | `sweep_interval_seconds` | integer | `15` | Period between sweeps per replica (≥ 1). |
+| `sweep_concurrency` | integer | `16` | Concurrent candidate evaluations across namespaces within a sweep (≥ 1); also bounds the dedicated pause RPC thread pool. |
 | `activity_ttl_seconds` | integer | `1800` | TTL of per-sandbox activity keys (≥ 30). Must stay >= the largest accepted `idlePolicy.idleTimeoutSeconds` (30–86400). Keep the ingress `--activity-ttl-seconds` equal. |
 | `redis.dsn` | string \| omitted | `null` | Redis for activity keys and pause locks. **Required** when `enabled = true` (the sweeper cannot run without it). Must match the ingress `--activity-redis-dsn`. |
 | `redis.lock_ttl_seconds` | integer | `30` | TTL of the per-sandbox pause admission lock (SET NX EX, ≥ 1). |

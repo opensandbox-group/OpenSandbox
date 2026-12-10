@@ -1032,3 +1032,13 @@ type Metrics struct {
 	MemUsedMB  float64 `json:"mem_used_mib"`
 	Timestamp  int64   `json:"timestamp"`
 }
+
+// MetricsWithThrottling extends a resource snapshot with allocation-relative
+// CPU throttling counters. A nil field indicates an unavailable counter.
+type MetricsWithThrottling struct {
+	Metrics
+	CPUNrThrottled           *int64 `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64 `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
+}

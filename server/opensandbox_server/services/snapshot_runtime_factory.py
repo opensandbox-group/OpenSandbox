@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntime,
     SnapshotRuntimeStatus,
@@ -106,12 +107,14 @@ class CompositeSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         return self._for_source(sandbox_id).create_snapshot(
             snapshot_id,
             sandbox_id,
             namespace=namespace,
             mode=mode,
+            create_source=create_source,
         )
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
@@ -209,6 +212,7 @@ def create_snapshot_runtime(
         fastpath_client = FastPathClient(
             endpoint=kubernetes_config.fastpath_endpoint,
             timeout_seconds=kubernetes_config.fastpath_timeout_seconds,
+            checkpoint_timeout_seconds=kubernetes_config.fastpath_checkpoint_timeout_seconds,
             auth_enabled=kubernetes_config.fastpath_auth_enabled,
             token_source=(
                 TokenSource(
