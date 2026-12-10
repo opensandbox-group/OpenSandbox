@@ -48,12 +48,25 @@ func (c *EgressClient) GetPolicy(ctx context.Context) (*PolicyStatusResponse, er
 	return &resp, nil
 }
 
+func policyMutationPath(basePath string, opts PolicyMutationOptions) string {
+	if opts.DropEstablished {
+		return basePath + "?dropEstablished=true"
+	}
+	return basePath
+}
+
 // PatchPolicy merges the given network rules into the current egress policy.
 // Existing rules remain unless overridden. Rule conflict behavior is determined
 // by the server.
 func (c *EgressClient) PatchPolicy(ctx context.Context, rules []NetworkRule) (*PolicyStatusResponse, error) {
+	return c.PatchPolicyWithOptions(ctx, rules, PolicyMutationOptions{})
+}
+
+// PatchPolicyWithOptions merges the given network rules into the current egress
+// policy with optional mutation parameters such as DropEstablished.
+func (c *EgressClient) PatchPolicyWithOptions(ctx context.Context, rules []NetworkRule, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	var resp PolicyStatusResponse
-	if err := c.doRequest(ctx, "PATCH", "/policy", rules, &resp); err != nil {
+	if err := c.doRequest(ctx, "PATCH", policyMutationPath("/policy", opts), rules, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -64,8 +77,14 @@ func (c *EgressClient) PatchPolicy(ctx context.Context, rules []NetworkRule) (*P
 // policy are silently ignored (idempotent). The current defaultAction is
 // preserved.
 func (c *EgressClient) DeletePolicy(ctx context.Context, targets []string) (*PolicyStatusResponse, error) {
+	return c.DeletePolicyWithOptions(ctx, targets, PolicyMutationOptions{})
+}
+
+// DeletePolicyWithOptions removes egress rules matching the given targets from
+// the current policy with optional mutation parameters such as DropEstablished.
+func (c *EgressClient) DeletePolicyWithOptions(ctx context.Context, targets []string, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	var resp PolicyStatusResponse
-	if err := c.doRequest(ctx, "DELETE", "/policy", targets, &resp); err != nil {
+	if err := c.doRequest(ctx, "DELETE", policyMutationPath("/policy", opts), targets, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

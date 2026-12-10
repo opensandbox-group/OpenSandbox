@@ -192,10 +192,27 @@ func (c *LifecycleClient) GetNetworkPolicy(ctx context.Context, sandboxID string
 	return &resp, nil
 }
 
+// ReplaceNetworkPolicy replaces the sandbox's complete egress network policy
+// (defaultAction and all rules) through the lifecycle control plane.
+func (c *LifecycleClient) ReplaceNetworkPolicy(ctx context.Context, sandboxID string, policy NetworkPolicy) (*PolicyStatusResponse, error) {
+	var resp PolicyStatusResponse
+	if err := c.doRequest(ctx, "PUT", "/sandboxes/"+url.PathEscape(sandboxID)+"/networkpolicy", policy, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // PatchNetworkPolicy replaces matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays.
 func (c *LifecycleClient) PatchNetworkPolicy(ctx context.Context, sandboxID string, rules []NetworkRule) (*PolicyStatusResponse, error) {
+	return c.PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, PolicyMutationOptions{})
+}
+
+// PatchNetworkPolicyWithOptions merges rules into the sandbox's network policy
+// with optional mutation parameters such as DropEstablished.
+func (c *LifecycleClient) PatchNetworkPolicyWithOptions(ctx context.Context, sandboxID string, rules []NetworkRule, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	var resp PolicyStatusResponse
-	if err := c.doRequest(ctx, "PATCH", "/sandboxes/"+url.PathEscape(sandboxID)+"/networkpolicy", rules, &resp); err != nil {
+	path := policyMutationPath("/sandboxes/"+url.PathEscape(sandboxID)+"/networkpolicy", opts)
+	if err := c.doRequest(ctx, "PATCH", path, rules, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -203,8 +220,15 @@ func (c *LifecycleClient) PatchNetworkPolicy(ctx context.Context, sandboxID stri
 
 // DeleteNetworkPolicyRules matches targets case-insensitively; "" removes port-only rules, misses are ignored, and defaultAction stays.
 func (c *LifecycleClient) DeleteNetworkPolicyRules(ctx context.Context, sandboxID string, targets []string) (*PolicyStatusResponse, error) {
+	return c.DeleteNetworkPolicyRulesWithOptions(ctx, sandboxID, targets, PolicyMutationOptions{})
+}
+
+// DeleteNetworkPolicyRulesWithOptions removes matching rules from the sandbox's
+// network policy with optional mutation parameters such as DropEstablished.
+func (c *LifecycleClient) DeleteNetworkPolicyRulesWithOptions(ctx context.Context, sandboxID string, targets []string, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	var resp PolicyStatusResponse
-	if err := c.doRequest(ctx, "DELETE", "/sandboxes/"+url.PathEscape(sandboxID)+"/networkpolicy", targets, &resp); err != nil {
+	path := policyMutationPath("/sandboxes/"+url.PathEscape(sandboxID)+"/networkpolicy", opts)
+	if err := c.doRequest(ctx, "DELETE", path, targets, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

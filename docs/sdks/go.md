@@ -376,6 +376,8 @@ if err != nil {
 
 Template-backed sandboxes have no sandbox-side egress sidecar: the SDK detects them via the server's `OPEN-SANDBOX-ORIGIN` response header (see [Fsb Template Management](#fsb-template-management)) and routes the same `GetEgressPolicy` / `PatchEgressRules` / `DeleteEgressRules` calls through the lifecycle control plane (`/sandboxes/{sandboxId}/networkpolicy`) instead.
 
+To replace the entire policy (`defaultAction` and all rules) through the lifecycle control plane, call `sandbox.ReplaceEgressPolicy(ctx, policy)`. To request that a `dns+nft` egress sidecar tear down established connections to destinations removed by a patch or delete, pass `opensandbox.PolicyMutationOptions{DropEstablished: true}` to `PatchEgressRulesWithOptions` or `DeleteEgressRulesWithOptions` (the response reports the best-effort count in `DroppedEstablished`).
+
 Patch uses merge semantics:
 - Incoming rules take priority over existing rules with the same `target`.
 - Existing rules for other targets remain unchanged.

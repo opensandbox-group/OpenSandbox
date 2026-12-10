@@ -490,8 +490,11 @@ Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 | `ListTemplates(ctx, opts)` | List templates with filtering and pagination |
 | `DeleteTemplate(ctx, id)` | Delete a template |
 | `GetNetworkPolicy(ctx, sandboxID)` | Get the network policy of a sandbox |
+| `ReplaceNetworkPolicy(ctx, sandboxID, policy)` | Replace a sandbox's complete network policy |
 | `PatchNetworkPolicy(ctx, sandboxID, rules)` | Merge rules into a sandbox's network policy |
+| `PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, opts)` | Merge rules with options such as `DropEstablished` |
 | `DeleteNetworkPolicyRules(ctx, sandboxID, targets)` | Remove rules from a sandbox's network policy |
+| `DeleteNetworkPolicyRulesWithOptions(ctx, sandboxID, targets, opts)` | Remove rules with options such as `DropEstablished` |
 
 ### SandboxManager
 
@@ -594,6 +597,9 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 |--------|-------------|
 | `GetPolicy(ctx)` | Get current egress policy |
 | `PatchPolicy(ctx, rules)` | Merge rules into current policy |
+| `PatchPolicyWithOptions(ctx, rules, opts)` | Merge rules into current policy with options such as `DropEstablished` |
+| `DeletePolicy(ctx, targets)` | Remove rules by target from current policy |
+| `DeletePolicyWithOptions(ctx, targets, opts)` | Remove rules by target with options such as `DropEstablished` |
 | `CreateCredentialVault(ctx, req)` | Create sandbox-local Credential Vault state |
 | `GetCredentialVault(ctx)` | Get sanitized Credential Vault state |
 | `PatchCredentialVault(ctx, req)` | Atomically mutate credentials and bindings |

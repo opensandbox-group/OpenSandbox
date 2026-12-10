@@ -33,18 +33,33 @@ func (s *Sandbox) GetEgressPolicy(ctx context.Context) (*PolicyStatusResponse, e
 	return s.egress.GetPolicy(ctx)
 }
 
+// ReplaceEgressPolicy replaces the sandbox's complete egress network policy
+// (defaultAction and all rules) through the lifecycle control plane.
+func (s *Sandbox) ReplaceEgressPolicy(ctx context.Context, policy NetworkPolicy) (*PolicyStatusResponse, error) {
+	return s.lifecycle.ReplaceNetworkPolicy(ctx, s.id, policy)
+}
+
 // PatchEgressRules merges network rules into the current egress policy.
 //
 // Template-backed sandboxes have no sandbox-side egress sidecar: the rules
 // are merged through the lifecycle control plane instead.
 func (s *Sandbox) PatchEgressRules(ctx context.Context, rules []NetworkRule) (*PolicyStatusResponse, error) {
+	return s.PatchEgressRulesWithOptions(ctx, rules, PolicyMutationOptions{})
+}
+
+// PatchEgressRulesWithOptions merges network rules into the current egress
+// policy with optional mutation parameters such as DropEstablished.
+//
+// Template-backed sandboxes route through the lifecycle control plane, where
+// Fsb ignores DropEstablished.
+func (s *Sandbox) PatchEgressRulesWithOptions(ctx context.Context, rules []NetworkRule, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	if s.templateBacked() {
-		return s.lifecycle.PatchNetworkPolicy(ctx, s.id, rules)
+		return s.lifecycle.PatchNetworkPolicyWithOptions(ctx, s.id, rules, opts)
 	}
 	if err := s.resolveEgress(ctx); err != nil {
 		return nil, err
 	}
-	return s.egress.PatchPolicy(ctx, rules)
+	return s.egress.PatchPolicyWithOptions(ctx, rules, opts)
 }
 
 // DeleteEgressRules removes egress rules matching the given targets from the
@@ -53,13 +68,22 @@ func (s *Sandbox) PatchEgressRules(ctx context.Context, rules []NetworkRule) (*P
 // Template-backed sandboxes have no sandbox-side egress sidecar: the rules
 // are removed through the lifecycle control plane instead.
 func (s *Sandbox) DeleteEgressRules(ctx context.Context, targets []string) (*PolicyStatusResponse, error) {
+	return s.DeleteEgressRulesWithOptions(ctx, targets, PolicyMutationOptions{})
+}
+
+// DeleteEgressRulesWithOptions removes egress rules matching the given targets
+// with optional mutation parameters such as DropEstablished.
+//
+// Template-backed sandboxes route through the lifecycle control plane, where
+// Fsb ignores DropEstablished.
+func (s *Sandbox) DeleteEgressRulesWithOptions(ctx context.Context, targets []string, opts PolicyMutationOptions) (*PolicyStatusResponse, error) {
 	if s.templateBacked() {
-		return s.lifecycle.DeleteNetworkPolicyRules(ctx, s.id, targets)
+		return s.lifecycle.DeleteNetworkPolicyRulesWithOptions(ctx, s.id, targets, opts)
 	}
 	if err := s.resolveEgress(ctx); err != nil {
 		return nil, err
 	}
-	return s.egress.DeletePolicy(ctx, targets)
+	return s.egress.DeletePolicyWithOptions(ctx, targets, opts)
 }
 
 // CredentialVault returns the sandbox-scoped egress client used for direct
