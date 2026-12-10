@@ -1297,7 +1297,11 @@ class KubernetesSandboxService(
                 workload_left_alive = False
                 return response
 
-            except HTTPException as e:
+            except (Exception, asyncio.CancelledError) as e:
+                # CancelledError is a BaseException and non-HTTP failures
+                # (e.g. ApiException from readiness polling) are not
+                # HTTPException, so both would otherwise skip the rollback
+                # and strand the live workload plus its managed PVCs.
                 try:
                     logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
                     await asyncio.to_thread(
