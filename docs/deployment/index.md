@@ -221,7 +221,7 @@ The server container and its Service use port `80`. Keep `[server].port = 80` wh
 
 ### Configure shutdown and startup timing
 
-The server and ingress-gateway charts expose `strategy`, `terminationGracePeriodSeconds`, and container `lifecycle` under `server` and `gateway`, respectively. Defaults preserve the existing deployments: the server uses `Recreate`, the gateway leaves its strategy to Kubernetes, and neither chart overrides the Pod grace period or adds hooks. An explicit grace period of `0` is supported, but gives the process no time to finish requests.
+The server and ingress-gateway charts expose `strategy`, `terminationGracePeriodSeconds`, and container `lifecycle` under `server` and `gateway`, respectively. Defaults preserve the existing deployments: the server uses `Recreate`, the gateway leaves its strategy to Kubernetes, and neither chart overrides the Pod grace period or adds hooks. The server also falls back to `Recreate` when `server.strategy` is missing or empty, including upgrades with `--reuse-values` from an older release. An explicit grace period of `0` is supported, but gives the process no time to finish requests.
 
 For an external load balancer, choose a pre-stop delay long enough for deregistration and a Pod grace period that also leaves time for shutdown. For example, add this to the standalone server values:
 

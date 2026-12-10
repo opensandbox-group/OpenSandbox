@@ -22,7 +22,7 @@ metadata:
     {{- include "opensandbox-server.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.server.replicaCount }}
-  {{- with .Values.server.strategy }}
+  {{- with .Values.server.strategy | default (dict "type" "Recreate") }}
   strategy:
     {{- toYaml . | nindent 4 }}
   {{- end }}

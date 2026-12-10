@@ -17,6 +17,7 @@
 
 import argparse
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -88,6 +89,27 @@ class HelmOptionsTests(unittest.TestCase):
             self.assertNotIn("lifecycle", container(deploy))
         self.assertNotIn("startupProbe", container(gateway))
         self.assertEqual(len(container(server)["volumeMounts"]), 1)
+
+    def test_server_strategy_with_legacy_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            chart = Path(directory) / "server"
+            shutil.copytree(CHARTS / "server", chart)
+            values_file = chart / "values.yaml"
+            values = yaml.safe_load(values_file.read_text(encoding="utf-8"))
+            for key in ("strategy", "terminationGracePeriodSeconds", "lifecycle"):
+                values["server"].pop(key)
+            values.pop("extraFiles")
+            # --reuse-values uses the old defaults, so replace the chart values
+            # instead of letting Helm merge the new defaults into an override.
+            for strategy in ("missing", None, {}):
+                with self.subTest(strategy=strategy):
+                    if strategy != "missing":
+                        values["server"]["strategy"] = strategy
+                    values_file.write_text(yaml.safe_dump(values), encoding="utf-8")
+                    deploy = deployment(objects(chart), "opensandbox-server")
+                    self.assertEqual(
+                        deploy["spec"].get("strategy"), {"type": "Recreate"}
+                    )
 
     def test_rollout_and_lifecycle_overrides(self) -> None:
         strategy = {
