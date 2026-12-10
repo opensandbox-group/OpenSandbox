@@ -227,11 +227,13 @@ class OutputFormatter:
         else:
             self._print_table(rows, columns, title=title)
 
-    def print_dict(self, data: dict[str, Any], title: str | None = None) -> None:
+    def print_dict(
+        self, data: dict[str, Any], title: str | None = None, *, yaml_document_start: bool = False
+    ) -> None:
         if self.fmt == "json":
             self._print_json(data)
         elif self.fmt == "yaml":
-            self._print_yaml(data)
+            self._print_yaml(data, explicit_start=yaml_document_start)
         else:
             self._print_kv_table(data, title=title)
 
@@ -241,7 +243,7 @@ class OutputFormatter:
         else:
             click.echo(json.dumps(data, indent=2, default=str))
 
-    def _print_yaml(self, data: Any) -> None:
+    def _print_yaml(self, data: Any, *, explicit_start: bool = False) -> None:
         if yaml is None:
             click.secho(
                 "PyYAML is not installed. Use --output json instead.", fg="red", err=True
@@ -254,7 +256,7 @@ class OutputFormatter:
             text = yaml.dump(
                 data, default_flow_style=False, allow_unicode=False
             ).rstrip()
-        click.echo(text)
+        click.echo(f"---\n{text}" if explicit_start else text)
 
     def _print_kv_table(self, data: dict[str, Any], *, title: str | None = None) -> None:
         table = Table(

@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.exceptions import SandboxError, SandboxInternalException
@@ -1082,8 +1083,6 @@ class TestSandboxResume:
 class TestSandboxMetrics:
     @pytest.mark.parametrize("fmt", ["json", "yaml"])
     def test_metrics_fetches_snapshot(self, runner: CliRunner, fmt: str) -> None:
-        import yaml
-
         mock_sb = MagicMock()
         mock_sb.get_metrics.return_value = SandboxMetrics(
             cpu_count=2,
@@ -1143,9 +1142,10 @@ class TestSandboxMetrics:
             ]
             return
         if fmt == "yaml":
-            # YAML samples are emitted consecutively in the existing stream format.
-            assert result.output.splitlines().count("cpu_nr_throttled: 0") == 1
-            assert result.output.count("workload_cpu_throttled_usec: 100") == 1
+            samples = list(yaml.safe_load_all(result.output))
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert samples[1]["cpu_nr_throttled"] == 0
+            assert samples[1]["workload_cpu_throttled_usec"] == 100
             return
 
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
