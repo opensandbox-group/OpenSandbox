@@ -3,7 +3,7 @@ title: OpenKruise Agents Workload Provider
 authors:
   - "@Kuromesi"
 creation-date: 2026-12-02
-last-updated: 2026-12-08
+last-updated: 2026-12-10
 status: draft
 ---
 
@@ -20,11 +20,18 @@ status: draft
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
-  - [Runtime Type and Configuration](#runtime-type-and-configuration)
-  - [Lifecycle Flow](#lifecycle-flow)
-  - [Ingress Routing](#ingress-routing)
-  - [Observability and Metrics](#observability-and-metrics)
-  - [Implementation Plan](#implementation-plan)
+  - [Provider configuration](#provider-configuration)
+  - [Lifecycle operations](#lifecycle-operations)
+  - [Pool management](#pool-management)
+  - [Pool allocation](#pool-allocation)
+  - [Claim-time execd authentication](#claim-time-execd-authentication)
+  - [Claim-time volumes](#claim-time-volumes)
+  - [Pause and resume](#pause-and-resume)
+  - [Snapshots and forks](#snapshots-and-forks)
+  - [Ingress routing](#ingress-routing)
+  - [Egress policy](#egress-policy)
+  - [Observability and metrics](#observability-and-metrics)
+  - [Implementation plan](#implementation-plan)
 - [Test Plan](#test-plan)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
@@ -44,51 +51,59 @@ A coding service can keep development environments ready for new sessions, pause
 ### Goals
 
 - Support the OpenSandbox lifecycle for Kruise sandboxes, from creation and connection through renewal and termination.
-- Let operators manage named warm pools and let applications claim a ready member through OpenSandbox.
+- Let operators manage named warm pools with fixed or elastic capacity. Let applications claim ready members from those pools.
 - Expose Kruise state retention through explicit pause, resume, and snapshot-based creation.
+- Support `secureAccess` on Kruise endpoints through the OpenSandbox Ingress Gateway.
+- Set egress policy when creating a sandbox from an image and manage it after delivery through the existing OpenSandbox API.
 
 ### Non-Goals
 
-Ingress Gateway routing, automatic pool selection, elastic pool sizing, and changes to volume mounts after delivery are outside the initial scope.
+The initial scope excludes automatic pool selection, total capacity limits for Kruise pools, and volume changes after delivery.
 
 ## Requirements
 
 - Use the existing Kubernetes workload provider interface and the namespace selected by OpenSandbox for the request.
-- Return a usable endpoint once the sandbox is ready. For a pooled sandbox, allocation and any requested mount must also be complete.
+- Expose sandbox endpoints when the workload is ready. For a pooled sandbox, readiness includes completed allocation, requested mounts, and authenticated execd access.
 - Preserve sandbox identity across pause and resume. Give each fork its own ID and lifetime.
 
 ## Proposal
 
 Register `openkruise-agents` alongside the other providers in the OpenSandbox Kubernetes runtime. OpenSandbox serves the lifecycle API and assigns sandbox IDs. The provider submits native resources to the Kubernetes API and reads back their status. The OpenKruise Agents controllers provision Pods, replenish warm pools, and capture or restore sandbox state.
 
+Extend the lifecycle specification to describe how each provider allocates sandboxes through `extensions.poolRef`. Kruise hands over a sandbox with its prewarmed application still running. The same request can use `volumes` to mount an existing, bound persistent volume claim (PVC) for that allocation. BatchSandbox continues to start a task per allocation and retains its existing volume restrictions. [OpenSandbox pool-mode specification](https://github.com/opensandbox-group/OpenSandbox/blob/45f46ccf6f4ea2a2e3ee44064ccc315dfa767e55/specs/sandbox-lifecycle.yml#L2351-L2358)
+
+The proposal also makes `poolMin` and `poolMax` optional in the shared `/v1/pools` request and response schema. `bufferMin` and `bufferMax` remain required. The BatchSandbox backend continues to require and enforce its total capacity limits.
+
+The SDK sends lifecycle and endpoint lookup requests to the Server. Dashed lines show the routes for sandbox traffic. Requests to sandboxes with `secureAccess` use the Ingress Gateway.
+
 ```mermaid
 flowchart LR
     subgraph Server["OpenSandbox Server"]
         Lifecycle["Lifecycle API"] --> Provider["OpenKruise Agents provider"]
-        Proxy["Server Proxy (deprecated)"]
     end
     SDK["OpenSandbox SDK"] -->|lifecycle and endpoint lookup| Lifecycle
     Provider --> API["Kubernetes API"]
     API -->|resource events| Kruise["Kruise controllers"]
     Kruise -->|manage| Pod["Sandbox Pod with execd"]
+    SDK -.->|gateway access| Gateway["OpenSandbox Ingress Gateway"]
+    Gateway -->|resolve sandbox and Pod| API
+    Gateway -.->|forward to Pod| Pod
     SDK -.->|direct access| Pod
-    SDK -.->|opt-in proxy access| Proxy
-    Proxy -.->|forward to Pod| Pod
 ```
 
 ### Notes/Constraints/Caveats
 
-The initial provider targets Linux sandboxes. Direct creation prepares execd at Pod startup. For warm pools, the `SandboxSet` Pod template must start execd during warm-up.
+The initial provider targets Linux sandboxes.
 
 ### Risks and Mitigations
 
-Kruise may replace a Pod on resume, so resolve the endpoint from the Pod currently owned by the sandbox. A warm Pod can already be ready while Kruise is mounting volumes. Wait for the Claim to complete successfully and for the member owned by that Claim to have a ready Pod. During rollback, cancel the Claim before deleting its reserved member.
+Kruise can replace a Pod on resume, so endpoint resolution follows the current ready Pod. A warm Pod can report readiness before the claim and requested mounts are complete. The provider waits for allocation and mounts before delivering the sandbox.
 
 ## Design Details
 
-### Runtime Type and Configuration
+### Provider configuration
 
-Select the provider in an existing OpenSandbox Server configuration.
+The OpenSandbox Server selects `openkruise-agents` through the Kubernetes workload provider setting.
 
 ```toml
 [runtime]
@@ -96,78 +111,138 @@ type = "kubernetes"
 
 [kubernetes]
 workload_provider = "openkruise-agents"
-
-[ingress]
-mode = "direct"
 ```
 
-### Lifecycle Flow
+### Lifecycle operations
+
+The following table maps OpenSandbox operations to Kruise resources and provider actions.
 
 | OpenSandbox operation | Kruise behavior |
 | --- | --- |
 | Create from an image with `Sandbox.create(image=...)` | Create a `Sandbox` with the requested command, resources, and volumes in its Pod template. |
-| Claim from a named pool with `Sandbox.create(extensions={"poolRef": name})` | Create a one-replica `SandboxClaim` for an operator-managed or API-managed `SandboxSet`. Kruise applies the public sandbox ID as a label on the allocated member. |
-| Inspect, list, or connect | Read the native `Sandbox` status. `Sandbox.connect(id)` resolves the ready Pod for that ID. |
-| Pause and resume with `sandbox.pause()` and `Sandbox.resume(id)` | Set `Sandbox.spec.paused`. With the default `Stop` strategy, resume starts a new Pod with a fresh writable layer and retains PVC-backed data. With `Hibernate`, the driver and `persistentContents` determine which filesystem or memory state returns. |
+| Create, list, inspect, resize, or delete a pool through `/v1/pools` | Manage a `SandboxSet`. An elastic pool also uses a `PoolAutoscaler`. |
+| Claim from a named pool with `Sandbox.create(extensions={"poolRef": name})` | Create a one-replica `SandboxClaim` for the named `SandboxSet` and deliver an existing warm member. |
+| Inspect, list, or connect | Read the native `Sandbox` status and resolve an endpoint for the public ID. |
+| Pause and resume with `sandbox.pause()` and `Sandbox.resume(id)` | Set or clear `Sandbox.spec.paused`. |
 | Renew or terminate with `sandbox.renew(duration)` or `sandbox.kill()` | Update the absolute expiry in `spec.shutdownTime`, or delete the sandbox and its associated Claim, if any. |
-| Capture, query, or delete a snapshot | `sandbox.create_snapshot()` starts a `Checkpoint` and keeps the source running. The Checkpoint owns its restore template. The OpenSandbox snapshot catalog handles lookup, listing, and deletion. |
-| Fork with `Sandbox.create(snapshot_id=...)` | Once the snapshot reaches `Ready`, each call creates a sandbox with its own ID. Callers can still fork from the snapshot after deleting the source sandbox. |
-| Create, list, resize, or delete a pool through `/v1/pools` and `/v1/pools/{name}` | The pool API manages only the `SandboxSet` resources it creates. Equal `bufferMin` and `bufferMax` set the idle replica target. The API stores `poolMin` and `poolMax` as metadata and enforces only the idle target. |
-| Set `network_policy` on direct create or update `/v1/sandboxes/{id}/networkpolicy` after delivery | Store the policy on the native `Sandbox`. Agentio translates the rules for enforcement by the Kruise traffic proxy. |
+| Capture, query, or delete a snapshot | Use the OpenSandbox snapshot catalog with a Kruise `Checkpoint` and its restore template. |
+| Fork with `Sandbox.create(snapshot_id=...)` | Create a separate `Sandbox` from a ready Checkpoint and assign it a new ID. |
+| Set egress policy at image-based creation or manage it after delivery | Store the policy on the `Sandbox` for Agentio to apply. |
 
-When a checkpoint includes the container's writable layer, each fork can modify its restored copy independently. An existing PersistentVolumeClaim (PVC) named in the saved Pod template still refers to the same external volume in every fork, including a volume backed by Alibaba Cloud Object Storage Service (OSS).
+### Pool management
 
-For named pools, we propose handing over the member's running process and using `volumes` for additional mounts on that allocation. Before it creates a Claim, the provider checks that each PVC already exists and is bound in the sandbox namespace and that the pool template leaves each requested mount path available. The current OpenSandbox pool contract specifies a new task per allocation and excludes `volumes` on pool requests. [OpenSandbox volume model](0003-volume-and-volumebinding-support.md), [OpenSandbox pool-mode specification](https://github.com/opensandbox-group/OpenSandbox/blob/6d492ae324b7cd24700273c54b71cf7a182eacf5/specs/sandbox-lifecycle.yml#L2307)
+`/v1/pools` manages the `SandboxSet` resources it creates from Pod templates in the server's configured Kubernetes namespace. Applications can also use `poolRef` to claim from a `SandboxSet` that an operator created directly in Kubernetes.
 
-<details>
-<summary>Example of claiming a sandbox with an OSS-backed workspace</summary>
+The buffer bounds in `capacitySpec` apply to the desired number of unclaimed replicas. `status.available` reports how many are ready to claim as Kruise reconciles the pool.
 
-The caller requests a read-only mount of an existing OSS-backed PVC.
+| Requested buffer | Kruise configuration |
+| --- | --- |
+| `bufferMin == bufferMax` | Set `SandboxSet.spec.replicas` to the requested count. |
+| `bufferMin < bufferMax` | Create one `PoolAutoscaler` targeting the `SandboxSet`. Map `bufferMin` to `spec.minReplicas` and `bufferMax` to `spec.maxReplicas`. |
+
+For an elastic pool, the autoscaler adjusts the replica target within the requested range. When the lower bound is zero, it targets one ready sandbox so the pool can replenish from empty. [OpenKruise warm pool autoscaling](https://openkruise.io/kruiseagents/user-manuals/poolautoscaler)
+
+Resizing preserves the `SandboxSet` and the name used by `poolRef`. When a pool switches back to fixed capacity, the provider takes over the replica target once the autoscaler stops reconciling it. Deleting the pool removes the `SandboxSet`, its idle sandboxes, and its autoscaler. Claimed sandboxes keep their own lifetimes.
+
+`poolMin` and `poolMax` govern total capacity, including claimed sandboxes. Kruise pool management requires clients to omit both fields from create and resize requests. The server returns HTTP 400 for explicit total limits and omits those fields from Kruise pool responses.
+
+### Pool allocation
+
+A request with `extensions.poolRef` claims an existing warm member of the named `SandboxSet` in the sandbox namespace. The request supplies the pool name and any allocation-specific options. The pool provides the image, command, environment, resources, and platform. The prewarmed application continues running at handover.
+
+The provider submits a `SandboxClaim`. If capacity stays unavailable through the acquisition timeout, the Server cancels the claim and returns HTTP 429.
+
+The allocated `Sandbox` keeps its Kruise resource name. A label carries the public sandbox ID that the Server and Ingress Gateway use to resolve the allocated member.
+
+The provider applies the requested lifetime at delivery. During cleanup, it cancels the claim before deleting any allocated member. A temporary lease bounds the lifetime of an allocation that completes during cleanup.
+
+### Claim-time execd authentication
+
+The pool stages execd alongside the prewarmed application. After a claim completes, the provider starts execd in the allocated Pod through `agent-runtime` while the application continues running.
+
+Each allocation has its own execd credential. Server replicas share signing keys so any replica can resolve the credential for an endpoint request. The provider verifies authenticated execd access before delivering the sandbox. Clients receive the credential through the existing endpoint response.
+
+### Claim-time volumes
+
+Claim-time mounts require an existing bound PVC in the sandbox namespace and a mount path that the pool template leaves available. The provider resolves the PVC to its persistent volume and records the mount in `SandboxClaim.spec.dynamicVolumesMount`. This mount applies to the allocated sandbox. Mounts in the pool template apply to every member. [OpenSandbox volume model](0003-volume-and-volumebinding-support.md)
+
+This example claims a sandbox and mounts an existing Object Storage Service (OSS) PVC at `/mnt/oss`.
 
 ```python
+from opensandbox import Sandbox
+from opensandbox.models.sandboxes import PVC, Volume
+
 pvc = PVC(claim_name="workspace-oss", create_if_not_exists=False)
+volume = Volume(name="workspace", pvc=pvc, mount_path="/mnt/oss", read_only=True)
 sandbox = await Sandbox.create(
     extensions={"poolRef": "python-pool"},
-    volumes=[Volume(name="workspace", pvc=pvc, mount_path="/mnt/oss", read_only=True)],
+    volumes=[volume],
 )
 ```
 
-The provider resolves the PVC to its bound volume, `workspace-oss-pv`, and adds the mount to this `SandboxClaim` only. Mounts in the pool template apply to every member.
+### Pause and resume
 
-```yaml
-spec:
-  templateName: python-pool
-  dynamicVolumesMount:
-    - pvName: workspace-oss-pv
-      mountPath: /mnt/oss
-      readOnly: true
-```
+With the default `Stop` strategy, Kruise starts a new Pod on resume. The Pod starts with a fresh writable layer and retains PVC-backed data. With `Hibernate`, the checkpoint driver and `persistentContents` determine which filesystem or memory state the sandbox recovers.
 
-</details>
+### Snapshots and forks
 
-### Ingress Routing
+The Server selects a `SnapshotRuntime` for the configured workload provider and tracks captures in its snapshot catalog. The Kruise runtime creates a `Checkpoint` and a restore `SandboxTemplate` owned by the Checkpoint. The source sandbox keeps running during capture.
 
-Both access paths use `ingress.mode = "direct"`. The SDK asks OpenSandbox Server for an endpoint by sandbox ID and port. On resume it resolves the endpoint again because the Pod address can change.
+The snapshot reports `Creating` while capture or restore template preparation is in progress. It reports `Ready` when the Checkpoint succeeds, records a checkpoint ID, and has a restore template. Failed or missing Checkpoints map to `Failed`, and terminating Checkpoints map to `Deleting`.
 
-- **Direct access (default).** The Server returns the ready Pod's IP and the requested port. The client connects to that address and needs a route to the Pod network.
-- **Server Proxy (opt-in).** With `ConnectionConfig(use_server_proxy=True)`, the Python SDK receives a Server URL. The Server forwards requests to the same Pod port. OpenSandbox maintains this deprecated path for security and bug fixes. [OpenSandbox endpoint API](https://github.com/opensandbox-group/OpenSandbox/blob/6d492ae324b7cd24700273c54b71cf7a182eacf5/specs/sandbox-lifecycle.yml#L1303)
+The snapshot survives deletion of its source sandbox. Deleting the snapshot removes the Checkpoint and its restore template. Each fork starts a separate sandbox with its own ID and lifetime. When the snapshot includes the writable filesystem, each fork gets its own restored copy. PVC references in the saved template point to the same external volumes.
 
-### Observability and Metrics
+### Ingress routing
 
-Map Kruise phases and readiness conditions to the OpenSandbox state, reason, and message returned by `sandbox.get_info()`. Clients can read sandbox resource usage through the existing execd metrics endpoint.
+The SDK resolves endpoints by sandbox ID and port. In direct mode, the Server returns the current Pod address. In Gateway mode, the Ingress Gateway resolves the public ID to the current ready Pod owned by the Sandbox. [OpenSandbox endpoint API](https://github.com/opensandbox-group/OpenSandbox/blob/6d492ae324b7cd24700273c54b71cf7a182eacf5/specs/sandbox-lifecycle.yml#L1281)
 
-### Implementation Plan
+Sandboxes with `secureAccess` use the Ingress Gateway. The Gateway authenticates traffic to application and execd ports using the existing access header or a signed URL. Execd on a pooled sandbox separately verifies the allocation credential. [OpenSandbox Secure Access](https://open-sandbox.ai/guides/secure-access)
+
+The deprecated Server Proxy can forward application traffic when `secureAccess` is disabled. With execd signing enabled, execd clients connect through a direct or Gateway endpoint.
+
+### Egress policy
+
+Image-based creation accepts an initial `networkPolicy`. Applications set per-sandbox policy on claimed sandboxes after delivery.
+
+The lifecycle network policy API routes Kruise requests to the Kubernetes service, which delegates policy handling to the Kruise provider. The Server reports the provider origin during endpoint lookup so the SDK uses this API. The provider stores the policy on the Sandbox, and Agentio enforces it through `traffic-proxy` using its native evaluation order. Agentio matches domains against HTTP Host or TLS SNI and applies IP, CIDR, and port rules to the forwarding destination.
+
+### Observability and metrics
+
+The provider maps Kruise resource status to OpenSandbox lifecycle states and reasons. Clients can read resource usage through the execd metrics endpoint.
+
+| Kruise resource and condition | OpenSandbox state | Reason |
+| --- | --- | --- |
+| Claim waiting for a warm sandbox | `Pending` | `POOL_CAPACITY_EXHAUSTED` |
+| Claim has reserved a member and is completing allocation | `Pending` | `AllocationPending` |
+| Claim reports any other terminal failure | `Failed` | Native Claim completion reason |
+| Sandbox reports `Running` and `Ready=True` for the current generation and its owned Pod is ready | `Running` | `Running` |
+| Pause requested, or confirmed by phase `Paused` and condition `SandboxPaused=True` | `Pausing` or `Paused` | Native pause condition reason, or the mapped state |
+| Pause cleared while the phase is `Paused` or `Resuming` | `Resuming` | `Resuming` |
+| Sandbox reports `Failed` | `Failed` | `Failed` |
+| Sandbox reports `Succeeded`, is being deleted, or has expired | `Terminated` | `Succeeded` for normal completion, otherwise `Terminated` |
+| Sandbox has no ready endpoint yet | `Pending` | Native phase, or `Pending` |
+
+### Implementation plan
 
 1. Register the Kubernetes `WorkloadProvider` and implement sandbox creation, lookup, state transitions, endpoint resolution, and cleanup.
-2. Implement named allocation with `SandboxClaim` and back `create_pool_service(namespace)` with `SandboxSet`. Reuse the upstream Python SDK's pool-only create behavior so callers can select a pool with `extensions.poolRef` alone. The create response uses an empty `entrypoint` array when the request leaves the command to the pool. [OpenSandbox pool provider hooks](https://github.com/opensandbox-group/OpenSandbox/pull/2884), [Python pool-only creation](https://github.com/opensandbox-group/OpenSandbox/pull/3276)
-3. Connect Kruise checkpoints to the snapshot catalog through `SnapshotRuntime` and route network policy operations to the allocated sandbox.
+2. Allocate named pool members with `SandboxClaim` through the existing pool-only create flow.
+3. Update the lifecycle spec to describe provider-supported warm process handover and claim-time mounts.
+4. Start and authenticate execd at claim time. Register Kruise endpoint resolution in the Ingress Gateway and reuse the existing `secureAccess` checks.
+5. Connect Kruise checkpoints to the snapshot catalog through `SnapshotRuntime`. Pass egress policy at image-based creation and route policy operations to delivered sandboxes.
+6. Make total capacity limits optional in the shared pool API and retain BatchSandbox validation. Add Kruise pool management using `SandboxSet` and `PoolAutoscaler`.
 
 ## Test Plan
 
-- Test resource construction and lifecycle state mapping against representative Kruise resources.
-- On a cluster with Kruise installed, create from an image and a named pool. Run a command, read a file, renew, pause, resume, and delete. Check direct access and the Server Proxy.
-- Create and resize a warm pool. Verify that a requested workspace is mounted on its allocation before the SDK returns. Check that a missing or unbound PVC or an occupied mount path fails before resource creation. Exercise an outbound allow/deny policy.
-- With filesystem capture enabled, write a file to the container's writable layer and take a snapshot. Wait for `Ready`, delete the source sandbox, and create two forks. Edit the file in one fork and verify that the other still reads the captured contents.
+- Test resource construction and state mapping, including incomplete Claims and stale Pod status.
+- Create sandboxes from an image and a named pool. Run a command, read a file, and renew each sandbox. After pause and resume, verify that the sandbox keeps its ID and a fresh endpoint lookup returns a reachable address. Delete the sandboxes.
+- Verify that pool exhaustion returns HTTP 429 and removes the canceled Claim. Check that requested PVCs are mounted before the SDK returns and that unsupported volume requests fail before allocation.
+- Switch a fixed pool to an elastic range above its current size and verify that the autoscaler raises the replica target. Switch back and verify that the target returns to the fixed count and the autoscaler is removed. Confirm that the `SandboxSet` keeps its UID and that the same `poolRef` works in both modes.
+- Verify that the Kruise pool API accepts omitted total limits and rejects explicitly supplied limits. Verify that BatchSandbox still requires its total limits.
+- Verify that claiming starts execd without replacing the prewarmed Pod or application process. Check that execd accepts its allocation credential and rejects a credential from another allocation.
+- Through the Gateway, verify that application requests with a valid access header succeed and that missing or invalid headers return HTTP 401. Check valid and expired signed URLs. Run an execd command through both Gateway endpoint forms.
+- Verify that a pool claim with `networkPolicy` fails. On both image-based and pool-claimed sandboxes, read, replace, patch, and delete policies after delivery. Check policy access after reconnect and resume.
+- Verify traffic enforcement for a policy supplied on image-based creation and for rules updated after delivery. Cover IP, CIDR, and domain targets.
+- Write a file to the writable layer and take a filesystem snapshot. Wait for `Ready`, delete the source sandbox, and create two forks. Change the file in one fork and verify that the other still reads the captured contents. Delete the snapshot and verify cleanup of the Checkpoint and restore template.
 
 ## Drawbacks
 
@@ -179,8 +254,10 @@ A standalone Kruise service could implement the OpenSandbox API, but it would du
 
 ## Infrastructure Needed
 
-Install the OpenKruise Agents controllers and CRDs and grant the OpenSandbox Server service account access to their resources. Direct creation requests the Kruise `agent-runtime` and `traffic-proxy` runtimes. Operator-managed sets must declare both in `SandboxSet.spec.runtimes`, plus `csi` for claim-time mounts. API-managed sets declare all three. Snapshots require a checkpoint driver, and Agentio supplies the rules for outbound policy enforcement.
+The integration requires the OpenKruise Agents controllers and custom resource definitions (CRDs). The provider uses the `agent-runtime` and `traffic-proxy` runtimes for direct creation, and SandboxSets used for pool claims declare those runtimes. Claim-time mounts use the `csi` runtime. Elastic pools require the `PoolAutoscaler` controller, snapshots require a checkpoint driver, and egress enforcement uses Agentio Sandbox mode.
+
+The Server manages native resources in the configured sandbox namespaces, reads Pod and PVC state, and uses Kubernetes Pod port forwarding to reach `agent-runtime`. The Ingress Gateway watches Sandboxes and Pods to resolve endpoint routes.
 
 ## Upgrade & Migration Strategy
 
-Operators opt in by selecting `openkruise-agents` on a Kubernetes-backed Server. They can direct new sessions to that Server and use an existing named `SandboxSet` or create a warm pool through the OpenSandbox pool API.
+Kubernetes-backed deployments opt in by selecting `openkruise-agents`. Existing Kruise SandboxSets can serve claims when their templates support claim-time execd and declare the required runtimes.
