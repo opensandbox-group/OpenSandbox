@@ -170,7 +170,12 @@ class K8sDiagnosticsMixin:
         )
 
     def _find_pod_for_sandbox(self, sandbox_id: str):
-        namespace = self._resolve_namespace()
+        resolve_lookup = getattr(self, "_resolve_namespace_for_lookup", None)
+        namespace = (
+            resolve_lookup(sandbox_id)
+            if callable(resolve_lookup)
+            else self._resolve_namespace()
+        )
         workload = None
         workload_provider = getattr(self, "workload_provider", None)
         if workload_provider is not None:

@@ -688,6 +688,18 @@ class FastSandboxService(SandboxService, ExtensionService):
         raise self._fastpath_http_error(FastPathNotFound("NOT_FOUND", "Sandbox not found."))
 
     def list_sandbox_objects(self) -> list[Sandbox]:
+        from opensandbox_server.tenants.context import is_admin_context
+
+        if is_admin_context() and self._tenant_provider is not None:
+            default_namespace = self._resolve_namespace()
+            namespaces = dict.fromkeys(
+                [default_namespace]
+                + [entry.namespace for entry in self._tenant_provider.list_tenants()]
+            )
+            sandboxes: list[Sandbox] = []
+            for ns in namespaces:
+                sandboxes.extend(sandbox_from_cr(cr) for cr in self._cr_reader.list(ns))
+            return sandboxes
         return [sandbox_from_cr(cr) for cr in self._cr_reader.list(self._resolve_namespace())]
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
@@ -844,7 +856,7 @@ class FastSandboxService(SandboxService, ExtensionService):
     def _lifecycle_diagnostics(
         self, sandbox_id: str, kind: str, scope: str, limit: int = 50
     ) -> DiagnosticResult:
-        namespace = self._resolve_namespace()
+        namespace = self._resolve_namespace_for_lookup(sandbox_id)
         try:
             response = self._fastpath.get_sandbox_diagnostics(namespace, sandbox_id, limit)
         except FastPathError as exc:
