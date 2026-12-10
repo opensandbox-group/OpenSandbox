@@ -53,6 +53,7 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.egress_signing import parse_recorded_jwk
+from opensandbox_server.services.jwks import JWKSBackendError
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -1452,12 +1453,16 @@ class KubernetesSandboxService(
             # retry can sweep orphans; other errors leave the workload in place,
             # so we must not delete its PVCs.
             if e.status_code == status.HTTP_404_NOT_FOUND:
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
                 self._cleanup_managed_pvcs(sandbox_id)
             raise
         except Exception as e:
             logger.error(f"Error deleting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("delete sandbox", e) from e
 
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
         self._cleanup_managed_pvcs(sandbox_id)
 
     def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
@@ -1610,22 +1615,40 @@ class KubernetesSandboxService(
     def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
         self._jwks_invalidator = invalidator
 
-    def _allowed_jwks_namespaces(self) -> set[str]:
-        allowed = {self.namespace or "default"}
-        if self._tenant_provider is not None:
-            try:
-                for entry in self._tenant_provider.list_tenants():
-                    if entry.namespace:
-                        allowed.add(entry.namespace)
-            except Exception:
-                logger.warning("jwks: failed to enumerate tenant namespaces", exc_info=True)
+    _RESERVED_JWKS_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
+
+    def _allowed_jwks_namespaces(self) -> Optional[set[str]]:
+        """Return allowed namespaces for sidecar JWKS lookup, or None when provider cannot enumerate."""
+        default_ns = self.namespace or "default"
+        if self._tenant_provider is None:
+            return {default_ns}
+        if not getattr(self._tenant_provider, "supports_enumeration", True):
+            # Non-enumerable providers (e.g. HTTPTenantProvider) only cache tenants
+            # seen by this replica; gating on list_tenants() would false-404 cold replicas.
+            return None
+        try:
+            tenants = self._tenant_provider.list_tenants()
+        except Exception as exc:
+            logger.warning(f"jwks: failed to enumerate tenant namespaces: {exc}")
+            raise JWKSBackendError(
+                f"failed to enumerate tenant namespaces: {exc}"
+            ) from exc
+        allowed = {default_ns}
+        for entry in tenants:
+            if entry.namespace:
+                allowed.add(entry.namespace)
         return allowed
 
     def get_egress_signing_jwk(
         self, scope: str, sandbox_id: str, kid: str
     ) -> Optional[dict]:
         """O(1) scoped sidecar JWK lookup via namespace (never cluster-wide list)."""
-        if scope not in self._allowed_jwks_namespaces():
+        default_ns = self.namespace or "default"
+        allowed = self._allowed_jwks_namespaces()
+        if allowed is not None:
+            if scope not in allowed:
+                return None
+        elif scope != default_ns and scope in self._RESERVED_JWKS_NAMESPACES:
             return None
         workload = self.workload_provider.get_workload(
             sandbox_id=sandbox_id,
@@ -1633,6 +1656,9 @@ class KubernetesSandboxService(
         )
         if not workload:
             return None
+        if allowed is None and scope != default_ns:
+            if not _workload_labels(workload).get(SANDBOX_TENANT_LABEL):
+                return None
         if isinstance(workload, dict):
             annotations = workload.get("metadata", {}).get("annotations") or {}
         else:

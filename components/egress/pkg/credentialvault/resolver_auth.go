@@ -159,6 +159,12 @@ func CanonicalResolverAudience(endpoint string) (string, error) {
 	if scheme != "https" && scheme != "http" {
 		return "", fmt.Errorf("canonical audience: unsupported scheme %q", raw.Scheme)
 	}
+	if raw.User != nil {
+		return "", fmt.Errorf("canonical audience: endpoint %q must not carry userinfo", endpoint)
+	}
+	if raw.RawQuery != "" || raw.ForceQuery || raw.Fragment != "" {
+		return "", fmt.Errorf("canonical audience: endpoint %q must not carry query or fragment", endpoint)
+	}
 	host := strings.ToLower(raw.Hostname())
 	if host == "" {
 		return "", fmt.Errorf("canonical audience: empty host in %q", endpoint)

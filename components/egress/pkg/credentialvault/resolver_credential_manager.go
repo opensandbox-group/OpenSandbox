@@ -16,9 +16,13 @@ package credentialvault
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/sync/singleflight"
 )
@@ -31,12 +35,13 @@ type resolverCredentialManager struct {
 	mint func(subject, audience string, now time.Time) (string, error)
 	now  func() time.Time
 
-	mu           sync.Mutex
-	lru          *simplelru.LRU[credentialCacheKey, *cachedCredentialEntry]
-	bySubject    map[string]map[credentialCacheKey]struct{}
-	evictEpoch   map[string]uint64
-	refreshGroup singleflight.Group
-	refreshDone  chan struct{} // optional test hook signaled when async refresh finishes
+	mu              sync.Mutex
+	lru             *simplelru.LRU[credentialCacheKey, *cachedCredentialEntry]
+	bySubject       map[string]map[credentialCacheKey]struct{}
+	evictEpoch      map[string]uint64
+	inflightSubject map[string]int
+	refreshGroup    singleflight.Group
+	refreshDone     chan struct{} // optional test hook signaled when async refresh finishes
 }
 
 const credentialCacheMaxEntries = 4096
@@ -66,10 +71,11 @@ func newResolverCredentialManagerWithCap(signer *ResolverCredentialSigner, maxEn
 		maxEntries = 1
 	}
 	m := &resolverCredentialManager{
-		mint:       signer.Mint,
-		now:        time.Now,
-		bySubject:  make(map[string]map[credentialCacheKey]struct{}),
-		evictEpoch: make(map[string]uint64),
+		mint:            signer.Mint,
+		now:             time.Now,
+		bySubject:       make(map[string]map[credentialCacheKey]struct{}),
+		evictEpoch:      make(map[string]uint64),
+		inflightSubject: make(map[string]int),
 	}
 	// Caller always holds m.mu when mutating m.lru, so onEvict runs under m.mu.
 	cache, err := simplelru.NewLRU[credentialCacheKey, *cachedCredentialEntry](maxEntries, func(key credentialCacheKey, _ *cachedCredentialEntry) {
@@ -102,6 +108,7 @@ func (m *resolverCredentialManager) Credential(subject, audience string) (string
 			jwt := entry.jwt
 			if age >= CredentialRefreshAge {
 				epoch := m.evictEpoch[subject]
+				m.inflightSubject[subject]++
 				go m.refreshAsync(key, epoch)
 			}
 			m.mu.Unlock()
@@ -109,23 +116,30 @@ func (m *resolverCredentialManager) Credential(subject, audience string) (string
 		}
 	}
 	epoch := m.evictEpoch[subject]
+	m.inflightSubject[subject]++
 	m.mu.Unlock()
 
 	// Mint outside the lock so concurrent callers for other subjects are never blocked.
 	jwt, err := m.mint(subject, audience, now)
-	if err != nil {
-		return "", err
-	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.evictEpoch[subject] == epoch {
+	if err == nil && m.evictEpoch[subject] == epoch {
 		m.upsertLocked(key, jwt, now)
+	}
+	m.decInflightLocked(subject)
+	if err != nil {
+		return "", err
 	}
 	return jwt, nil
 }
 
 func (m *resolverCredentialManager) refreshAsync(key credentialCacheKey, epoch uint64) {
+	defer func() {
+		m.mu.Lock()
+		m.decInflightLocked(key.subject)
+		m.mu.Unlock()
+	}()
 	sfKey := key.subject + "\x00" + key.audience
 	_, _, _ = m.refreshGroup.Do(sfKey, func() (any, error) {
 		defer func() {
@@ -150,6 +164,17 @@ func (m *resolverCredentialManager) refreshAsync(key credentialCacheKey, epoch u
 	})
 }
 
+func (m *resolverCredentialManager) decInflightLocked(subject string) {
+	if n := m.inflightSubject[subject]; n > 1 {
+		m.inflightSubject[subject] = n - 1
+		return
+	}
+	delete(m.inflightSubject, subject)
+	if len(m.bySubject[subject]) == 0 {
+		delete(m.evictEpoch, subject)
+	}
+}
+
 func (m *resolverCredentialManager) upsertLocked(key credentialCacheKey, jwt string, mintedAt time.Time) {
 	m.lru.Add(key, &cachedCredentialEntry{jwt: jwt, mintedAt: mintedAt})
 	subSet := m.bySubject[key.subject]
@@ -168,7 +193,11 @@ func (m *resolverCredentialManager) EvictSubject(subject string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.evictEpoch[subject]++
+	if m.inflightSubject[subject] > 0 {
+		m.evictEpoch[subject]++
+	} else {
+		delete(m.evictEpoch, subject)
+	}
 	subSet := m.bySubject[subject]
 	if len(subSet) == 0 {
 		return
@@ -190,9 +219,15 @@ func (m *resolverCredentialManager) Len() int {
 
 // lazyDefaultCredentialProvider loads the process signer lazily on first TCP
 // dial and swaps its memoized manager automatically if the mounted signing key
-// rotates on disk or in env.
+// rotates on disk or in env, using cheap stat/inode checks on the hot path.
 type lazyDefaultCredentialProvider struct {
 	mu          sync.Mutex
+	dir         string
+	kidEnv      string
+	sandboxID   string
+	keyFileInfo os.FileInfo
+	kidFileInfo os.FileInfo
+	hasKidFile  bool
 	fingerprint string
 	manager     *resolverCredentialManager
 }
@@ -203,7 +238,48 @@ func defaultResolverCredentialProvider() CredentialProvider {
 	return processDefaultCredentialProvider
 }
 
+func sameFileSnapshot(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
 func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (string, error) {
+	dir := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverSigningKeyDir))
+	if dir == "" {
+		return "", fmt.Errorf("resolver caller-auth signing key is not configured")
+	}
+	kidEnv := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverSigningKid))
+	sandboxID := strings.TrimSpace(os.Getenv(constants.EnvSandboxID))
+
+	keyPath := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
+	keyInfo, statErr := os.Stat(keyPath)
+	var kidInfo os.FileInfo
+	hasKidFile := false
+	if statErr == nil && kidEnv == "" {
+		if info, err := os.Stat(filepath.Join(dir, constants.CredentialResolverSigningKidFile)); err == nil {
+			kidInfo = info
+			hasKidFile = true
+		}
+	}
+
+	if statErr == nil {
+		p.mu.Lock()
+		if p.manager != nil &&
+			p.dir == dir &&
+			p.kidEnv == kidEnv &&
+			p.sandboxID == sandboxID &&
+			sameFileSnapshot(p.keyFileInfo, keyInfo) &&
+			p.hasKidFile == hasKidFile &&
+			sameFileSnapshot(p.kidFileInfo, kidInfo) {
+			mgr := p.manager
+			p.mu.Unlock()
+			return mgr.Credential(subject, audience)
+		}
+		p.mu.Unlock()
+	}
+
 	signer, err := LoadResolverCredentialSigner()
 	if err != nil {
 		return "", err
@@ -217,6 +293,12 @@ func (p *lazyDefaultCredentialProvider) Credential(subject, audience string) (st
 		p.manager = newResolverCredentialManager(signer)
 		p.fingerprint = fp
 	}
+	p.dir = dir
+	p.kidEnv = kidEnv
+	p.sandboxID = sandboxID
+	p.keyFileInfo = keyInfo
+	p.kidFileInfo = kidInfo
+	p.hasKidFile = hasKidFile
 	mgr := p.manager
 	p.mu.Unlock()
 	return mgr.Credential(subject, audience)
@@ -238,5 +320,11 @@ func resetDefaultResolverCredentialProvider() {
 	processDefaultCredentialProvider.mu.Lock()
 	processDefaultCredentialProvider.manager = nil
 	processDefaultCredentialProvider.fingerprint = ""
+	processDefaultCredentialProvider.dir = ""
+	processDefaultCredentialProvider.kidEnv = ""
+	processDefaultCredentialProvider.sandboxID = ""
+	processDefaultCredentialProvider.keyFileInfo = nil
+	processDefaultCredentialProvider.kidFileInfo = nil
+	processDefaultCredentialProvider.hasKidFile = false
 	processDefaultCredentialProvider.mu.Unlock()
 }

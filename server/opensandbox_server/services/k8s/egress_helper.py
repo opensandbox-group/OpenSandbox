@@ -170,6 +170,31 @@ def _normalize_cap(cap: str) -> str:
     return cap.strip().upper().removeprefix("CAP_")
 
 
+def validate_egress_signing_pod_spec(pod_spec: Dict[str, Any]) -> None:
+    """Reject any non-egress container mounting the egress ES512 signing key volume.
+
+    Enforced across all egress modes (dns+nft and forward) so user pod
+    templates cannot project ``opensandbox-egress-signing-key`` into workload,
+    init, or ephemeral containers.
+    """
+    for field in ("containers", "initContainers", "ephemeralContainers"):
+        for container in pod_spec.get(field) or []:
+            if not isinstance(container, dict):
+                continue
+            if field == "containers" and container.get("name") == "egress":
+                continue
+            name = container.get("name") or field
+            for mount in container.get("volumeMounts") or []:
+                if (
+                    isinstance(mount, dict)
+                    and mount.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME
+                ):
+                    raise ValueError(
+                        f"Container '{name}' cannot mount egress signing key volume "
+                        f"'{EGRESS_SIGNING_KEY_VOLUME_NAME}'"
+                    )
+
+
 def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any], *, allow_egress_sidecar: bool = True) -> None:
     """Enforce OSEP-0030 R8 invariants on the final merged Pod spec.
 

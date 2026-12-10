@@ -73,6 +73,7 @@ from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_egress_signing_rotation_patch,
     reject_quarantine_pause_resume,
+    validate_egress_signing_pod_spec,
     validate_forward_mode_pod_spec,
     validate_scan_quarantine_pod_spec,
     validate_scan_sidecar_spec,
@@ -651,6 +652,8 @@ class BatchSandboxProvider(WorkloadProvider):
                 )
             validate_forward_mode_pod_spec(merged_pod_spec)
         if egress_settings is not None:
+            if egress_settings.signing_key_secret_name:
+                validate_egress_signing_pod_spec(merged_pod_spec)
             validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
             if egress_settings.scan_env and (merged_spec.get("poolRef") or merged_spec.get("shardPatches")):
                 raise ValueError("scan detection cannot use poolRef or shardPatches")
@@ -1304,6 +1307,7 @@ class BatchSandboxProvider(WorkloadProvider):
             raise ValueError(f"Cannot resume sandbox in phase {phase}, expected Paused")
 
         reject_quarantine_pause_resume(batchsandbox, "template")
+        rotation_patch: Optional[Dict[str, Any]] = None
         if workload_has_egress_signing(batchsandbox, "template"):
             material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
             metadata = batchsandbox.get("metadata") or {}
@@ -1326,12 +1330,15 @@ class BatchSandboxProvider(WorkloadProvider):
                 new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
             )
-            self.patch_workload(sandbox_id, namespace, rotation_patch)
         if resume_failed:
+            if rotation_patch is not None:
+                self.patch_workload(sandbox_id, namespace, rotation_patch)
             self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
             logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
         else:
-            self.patch_workload(sandbox_id, namespace, {"spec": {"pause": False}})
+            patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
+            patch_body.setdefault("spec", {})["pause"] = False
+            self.patch_workload(sandbox_id, namespace, patch_body)
             logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
 
     def get_expiration(self, workload: Dict[str, Any]) -> Optional[datetime]:

@@ -231,6 +231,96 @@ def test_jwks_client_rfc7517_cache_15m_refresh_404_revocation_and_transient_503(
     assert auth.jwks_fetch_count == 4
 
 
+def test_jwks_client_prechecks_before_http_and_requires_jti_and_closes():
+    key = ec.generate_private_key(ec.SECP521R1())
+    aud = canonical_resolver_audience("https://resolver.internal")
+    now_ts = 1790000100
+    fetches: list[str] = []
+
+    def transport(url: str, *, timeout: float) -> tuple[int, bytes]:
+        fetches.append(url)
+        return 200, json.dumps({"keys": [_pub_jwk(key, "pool.pool-a.v1")]}).encode("utf-8")
+
+    with CredentialVaultCallerAuth(
+        jwks_base="https://server.internal/v1/credential-vault",
+        expected_aud=aud,
+        allowed_pools=["pool-a"],
+        transport=transport,
+        now=lambda: float(now_ts),
+    ) as auth:
+        base_claims = {
+            "iss": DEFAULT_ISSUER,
+            "aud": aud,
+            "sub": "sbx-1",
+            "iat": now_ts - 10,
+            "exp": now_ts + 890,
+            "jti": "nonce-1",
+        }
+        # Disallowed alg, bad typ, unexpected header param, disallowed pool, and
+        # mismatched sidecar subject MUST all fail locally with zero JWKS fetches.
+        bad_cases = [
+            (
+                jwt.encode(base_claims, "secret", algorithm="HS256", headers={"kid": "pool.pool-a.v1", "typ": "JWT"}),
+                "sbx-1",
+                "alg_pinned",
+            ),
+            (
+                _mint_es512(key, header={"alg": "ES512", "typ": "at+jwt", "kid": "pool.pool-a.v1"}, claims=base_claims),
+                "sbx-1",
+                "typ_invalid",
+            ),
+            (
+                _mint_es512(
+                    key,
+                    header={"alg": "ES512", "typ": "JWT", "kid": "pool.pool-a.v1", "jku": "https://evil.example/jwks"},
+                    claims=base_claims,
+                ),
+                "sbx-1",
+                "header_parameter",
+            ),
+            (
+                _mint_es512(key, header={"alg": "ES512", "typ": "JWT", "kid": "pool.pool-b.v1"}, claims=base_claims),
+                "sbx-1",
+                "pool_not_allowed",
+            ),
+            (
+                _mint_es512(
+                    key,
+                    header={"alg": "ES512", "typ": "JWT", "kid": "sbx.default.sbx-other.a1b2c3d4"},
+                    claims=base_claims,
+                ),
+                "sbx-1",
+                "kid_scope_mismatch",
+            ),
+        ]
+        for token, doc_sub, expected_code in bad_cases:
+            with pytest.raises(VerifyError) as exc_info:
+                auth.verify_caller(token, document_subject=doc_sub)
+            assert exc_info.value.code == expected_code
+        assert fetches == []
+        assert auth.jwks_fetch_count == 0
+        assert auth._client._misses == {}
+
+        # Missing or empty jti is rejected after signature verification.
+        no_jti = _mint_es512(
+            key,
+            header={"alg": "ES512", "typ": "JWT", "kid": "pool.pool-a.v1"},
+            claims={k: v for k, v in base_claims.items() if k != "jti"},
+        )
+        with pytest.raises(VerifyError) as exc_info:
+            auth.verify_caller(no_jti, document_subject="sbx-1")
+        assert exc_info.value.code == "jti_missing"
+
+    # Context manager also closes owned httpx.Client cleanly.
+    with CredentialVaultCallerAuth(
+        jwks_base="https://server.internal/v1/credential-vault",
+        expected_aud=aud,
+    ) as owned_auth:
+        assert owned_auth._client._owned_transport is not None
+        assert not owned_auth._client._owned_transport._client.is_closed
+    assert owned_auth._client._owned_transport._client.is_closed
+
+
 def test_tls_cannot_be_disabled_and_jwks_base_must_be_https():
     with pytest.raises(ValueError, match="https://"):
         CredentialVaultCallerAuth(

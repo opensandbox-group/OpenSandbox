@@ -32,7 +32,6 @@ from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     EGRESS_RULES_ENV,
     EGRESS_SIGNING_JWK_ANNOTATION,
-    EGRESS_SIGNING_KEY_FILE,
     EGRESS_SIGNING_KEY_MOUNT_PATH,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
@@ -49,9 +48,8 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.egress_signing import (
     DOCKER_SIGNING_SCOPE,
-    cleanup_docker_signing_key_file,
+    build_docker_signing_key_archive,
     generate_sidecar_signing_material,
-    write_docker_signing_key_file,
 )
 from opensandbox_server.services.docker.port_allocator import (
     normalize_container_port_spec,
@@ -552,7 +550,6 @@ class DockerNetworkingMixin:
         # The shared runtime volume can outlive a successfully removed app.
         # Removal is best effort and still checks the server-managed label.
         self._cleanup_managed_volumes(sandbox_id, [f"opensandbox-runtime-{sandbox_id}"])
-        cleanup_docker_signing_key_file(sandbox_id)
 
     def _start_egress_sidecar(
         self,
@@ -603,14 +600,11 @@ class DockerNetworkingMixin:
         if credential_proxy_enabled:
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
-        # OSEP-0025 ES512 caller auth: write 0400 host signing.key file and
-        # bind-mount read-only into egress only (never in env); record public
-        # JWK on the sidecar container label.
+        # OSEP-0025 ES512 caller auth: inject 0400 signing.key directly into
+        # the egress sidecar container via put_archive (never in env, never on
+        # host /tmp); record public JWK on the sidecar container label.
         signing_material = generate_sidecar_signing_material(
             sandbox_id, scope=DOCKER_SIGNING_SCOPE
-        )
-        signing_key_host_path = write_docker_signing_key_file(
-            sandbox_id, signing_material.private_pem
         )
         sidecar_env.append(
             f"{OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR}={EGRESS_SIGNING_KEY_MOUNT_PATH}"
@@ -646,9 +640,7 @@ class DockerNetworkingMixin:
             "cap_add": ["NET_ADMIN"],
             "port_bindings": normalize_port_bindings(sidecar_port_bindings),
         }
-        sidecar_binds: list[str] = [
-            f"{signing_key_host_path}:{EGRESS_SIGNING_KEY_MOUNT_PATH}/{EGRESS_SIGNING_KEY_FILE}:ro"
-        ]
+        sidecar_binds: list[str] = []
         if runtime_volume_name:
             sidecar_binds.append(
                 f"{runtime_volume_name}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
@@ -723,6 +715,11 @@ class DockerNetworkingMixin:
                     },
                 )
             sidecar_container = self.docker_client.containers.get(sidecar_container_id)
+            with self._docker_operation("inject egress signing key", sandbox_id):
+                sidecar_container.put_archive(
+                    path="/",
+                    data=build_docker_signing_key_archive(signing_material.private_pem),
+                )
             with self._docker_operation("start egress sidecar", sandbox_id):
                 sidecar_container.start()
             if egress_api_host_port is not None:
@@ -750,7 +747,6 @@ class DockerNetworkingMixin:
                     logger.warning(
                         f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
                     )
-            cleanup_docker_signing_key_file(sandbox_id)
             if isinstance(exc, HTTPException):
                 raise exc
             raise HTTPException(

@@ -15,8 +15,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
-import stat
+import tarfile
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,19 +41,19 @@ from opensandbox_server.services.egress_signing import (
     ES512_COORD_BYTES,
     ParsedPoolKid,
     ParsedSidecarKid,
+    build_docker_signing_key_archive,
     build_egress_signing_secret,
     build_egress_signing_secret_name,
-    cleanup_docker_signing_key_file,
     generate_sidecar_signing_material,
     is_valid_kid,
     parse_kid,
     parse_public_key_bytes_to_jwk,
     parse_recorded_jwk,
-    write_docker_signing_key_file,
 )
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_egress_signing_rotation_patch,
+    validate_egress_signing_pod_spec,
 )
 from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
 
@@ -234,18 +235,59 @@ def test_k8s_egress_mount_is_0400_egress_only_and_never_in_env():
     assert patched_env[OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID] == new_material.kid
 
 
-def test_docker_0400_signing_key_file_lifecycle(tmp_path):
+def test_docker_0400_signing_key_archive():
     material = generate_sidecar_signing_material("sbx-docker-1", scope="docker")
-    key_path = write_docker_signing_key_file(
-        "sbx-docker-1", material.private_pem, root=tmp_path
-    )
-    assert key_path.exists()
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o400
-    assert key_path.read_text(encoding="ascii") == material.private_pem
+    archive_bytes = build_docker_signing_key_archive(material.private_pem)
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
+        members = {m.name: m for m in tar.getmembers()}
+        assert "run/opensandbox" in members
+        assert members["run/opensandbox"].mode == 0o755
+        assert "run/opensandbox/egress-signing" in members
+        assert members["run/opensandbox/egress-signing"].mode == 0o700
+        key_member = members["run/opensandbox/egress-signing/signing.key"]
+        assert key_member.mode == 0o400
+        assert key_member.uid == 0
+        assert key_member.gid == 0
+        extracted = tar.extractfile(key_member)
+        assert extracted is not None
+        assert extracted.read().decode("ascii") == material.private_pem
 
-    cleanup_docker_signing_key_file("sbx-docker-1", root=tmp_path)
-    assert not key_path.exists()
-    assert not key_path.parent.exists()
+
+def test_validate_egress_signing_pod_spec_blocks_non_egress_mounts():
+    egress_only_spec = {
+        "containers": [
+            {"name": "sandbox", "volumeMounts": [{"name": "workspace", "mountPath": "/work"}]},
+            {
+                "name": "egress",
+                "volumeMounts": [
+                    {
+                        "name": EGRESS_SIGNING_KEY_VOLUME_NAME,
+                        "mountPath": EGRESS_SIGNING_KEY_MOUNT_PATH,
+                        "readOnly": True,
+                    }
+                ],
+            },
+        ]
+    }
+    validate_egress_signing_pod_spec(egress_only_spec)
+
+    for field, container_name in (
+        ("containers", "sandbox"),
+        ("initContainers", "user-init"),
+        ("ephemeralContainers", "debug"),
+    ):
+        bad_spec = {
+            field: [
+                {
+                    "name": container_name,
+                    "volumeMounts": [
+                        {"name": EGRESS_SIGNING_KEY_VOLUME_NAME, "mountPath": "/steal"}
+                    ],
+                }
+            ]
+        }
+        with pytest.raises(ValueError, match=EGRESS_SIGNING_KEY_VOLUME_NAME):
+            validate_egress_signing_pod_spec(bad_spec)
 
 
 def test_config_rejects_shared_mitm_and_signing_secret():
@@ -313,14 +355,14 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
     assert upsert_kwargs["namespace"] == "default"
     assert upsert_kwargs["name"] == "opensandbox-egress-signing-sbx-rot-1"
     assert EGRESS_SIGNING_KEY_FILE in upsert_kwargs["body"].data
-    assert bs_provider.patch_workload.call_count == 2
+    assert bs_provider.patch_workload.call_count == 1
     rot_patch = bs_provider.patch_workload.call_args_list[0].args[2]
     new_jwk = json.loads(rot_patch["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION])
     assert new_jwk["kid"] != initial.kid
     assert new_jwk["kid"].startswith("sbx.default.sbx-rot-1.")
-    assert bs_provider.patch_workload.call_args_list[1].args[2] == {"spec": {"pause": False}}
+    assert rot_patch["spec"]["pause"] is False
 
-    # 2. AgentSandbox resume rotates Secret + annotation + egress container kid env.
+    # 2. AgentSandbox resume rotates Secret + annotation + egress container kid env in one atomic patch.
     as_provider = AgentSandboxProvider.__new__(AgentSandboxProvider)
     as_provider.group = "agents.x-k8s.io"
     as_provider.version = "v1alpha1"
@@ -348,11 +390,42 @@ def test_k8s_batchsandbox_and_agentsandbox_resume_rotates_signing_key():
     as_upsert = as_provider.k8s_client.upsert_secret.call_args.kwargs
     assert as_upsert["name"] == "opensandbox-egress-signing-sbx-rot-2"
     assert as_upsert["body"].metadata.owner_references[0].name == "sandbox-sbx-rot-2"
-    assert as_provider.k8s_client.patch_custom_object.call_count == 2
+    assert as_provider.k8s_client.patch_custom_object.call_count == 1
     as_rot_patch = as_provider.k8s_client.patch_custom_object.call_args_list[0].kwargs["body"]
     as_new_jwk = json.loads(as_rot_patch["metadata"]["annotations"][EGRESS_SIGNING_JWK_ANNOTATION])
     assert as_new_jwk["kid"] != initial.kid
     assert as_new_jwk["kid"].startswith("sbx.default.sbx-rot-2.")
-    assert as_provider.k8s_client.patch_custom_object.call_args_list[1].kwargs["body"] == {
-        "spec": {"operatingMode": "Running"}
+    assert as_rot_patch["spec"]["operatingMode"] == "Running"
+
+    # 3. Quarantined AgentSandbox fails BEFORE mutating Secret or CR.
+    as_provider.k8s_client.upsert_secret.reset_mock()
+    as_provider.k8s_client.patch_custom_object.reset_mock()
+    quarantined_egress = {
+        "name": "egress",
+        "image": "egress:latest",
+        "env": [
+            {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR, "value": EGRESS_SIGNING_KEY_MOUNT_PATH},
+            {"name": OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID, "value": initial.kid},
+            {"name": "OPENSANDBOX_EGRESS_SCAN_DETECTION", "value": "quarantine"},
+        ],
     }
+    as_provider.get_workload = MagicMock(
+        return_value={
+            "metadata": {
+                "name": "sandbox-sbx-q",
+                "uid": "uid-q",
+                "annotations": {EGRESS_SIGNING_JWK_ANNOTATION: initial.jwk_json},
+            },
+            "spec": {
+                "podTemplate": {
+                    "metadata": {"annotations": {EGRESS_SIGNING_JWK_ANNOTATION: initial.jwk_json}},
+                    "spec": {"containers": [quarantined_egress]},
+                }
+            },
+            "status": {},
+        }
+    )
+    with pytest.raises(ValueError, match="quarantine"):
+        as_provider.resume_sandbox("sbx-q", "default")
+    as_provider.k8s_client.upsert_secret.assert_not_called()
+    as_provider.k8s_client.patch_custom_object.assert_not_called()

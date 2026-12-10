@@ -173,3 +173,125 @@ def test_k8s_sidecar_jwks_lookup_is_o1_scoped_never_cluster_wide():
     # Stale incarnation returns None (404).
     assert service.get_egress_signing_jwk("tenant-a", "sbx-1", "sbx.tenant-a.sbx-1.deadbeef") is None
 
+    # Enumerable tenant provider failure raises JWKSBackendError (HTTP 503, never false 404).
+    import pytest
+
+    tenant_provider.list_tenants.side_effect = RuntimeError("configmap read failed")
+    with pytest.raises(JWKSBackendError, match="enumerate tenant namespaces"):
+        service.get_egress_signing_jwk("tenant-a", "sbx-1", material.kid)
+
+
+def test_k8s_sidecar_jwks_lookup_supports_non_enumerable_http_tenant_provider():
+    from unittest.mock import MagicMock
+
+    from opensandbox_server.services.constants import (
+        EGRESS_SIGNING_JWK_ANNOTATION,
+        SANDBOX_TENANT_LABEL,
+    )
+    from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+
+    material = generate_sidecar_signing_material("sbx-http-1", scope="tenant-cold")
+    service = KubernetesSandboxService.__new__(KubernetesSandboxService)
+    service.namespace = "default"
+    http_provider = MagicMock()
+    http_provider.supports_enumeration = False
+    http_provider.list_tenants.return_value = []  # cold replica has not seen this tenant yet
+    service._tenant_provider = http_provider
+
+    provider = MagicMock()
+    provider.get_workload.return_value = {
+        "metadata": {
+            "labels": {SANDBOX_TENANT_LABEL: "team-cold"},
+            "annotations": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json},
+        }
+    }
+    service.workload_provider = provider
+
+    # Cold replica resolves tenant-cold directly via O(1) get_workload without false 404.
+    assert service.get_egress_signing_jwk("tenant-cold", "sbx-http-1", material.kid) == material.jwk
+    provider.get_workload.assert_called_once_with(sandbox_id="sbx-http-1", namespace="tenant-cold")
+    http_provider.list_tenants.assert_not_called()
+
+    # Reserved system namespace is still rejected without touching K8s.
+    provider.get_workload.reset_mock()
+    assert (
+        service.get_egress_signing_jwk("kube-system", "sbx-http-1", "sbx.kube-system.sbx-http-1.a1b2c3d4")
+        is None
+    )
+    provider.get_workload.assert_not_called()
+
+    # Non-default namespace workload without SANDBOX_TENANT_LABEL is rejected.
+    provider.get_workload.return_value = {
+        "metadata": {"annotations": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json}}
+    }
+    assert service.get_egress_signing_jwk("tenant-cold", "sbx-http-1", material.kid) is None
+
+
+def test_build_k8s_secret_reader_decodes_handles_404_bad_base64_and_5xx():
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pytest
+    from kubernetes.client import ApiException
+
+    from opensandbox_server.services.jwks import build_k8s_secret_reader
+
+    api = MagicMock()
+    reader = build_k8s_secret_reader(api, "opensandbox")
+
+    api.read_namespaced_secret.return_value = SimpleNamespace(
+        data={"kid": base64.b64encode(b"pool.a.v1").decode("ascii")}
+    )
+    assert reader("signing-v1") == {"kid": b"pool.a.v1"}
+    api.read_namespaced_secret.assert_called_once_with("signing-v1", "opensandbox")
+
+    api.read_namespaced_secret.side_effect = ApiException(status=404, reason="Not Found")
+    assert reader("missing") is None
+
+    api.read_namespaced_secret.side_effect = None
+    api.read_namespaced_secret.return_value = SimpleNamespace(data={"kid": "!!!not-base64!!!"})
+    assert reader("corrupt") == {}
+
+    api.read_namespaced_secret.side_effect = ApiException(status=500, reason="Internal Error")
+    with pytest.raises(ApiException):
+        reader("broken")
+
+
+def test_docker_jwks_lookup_and_delete_invalidation():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from docker.errors import NotFound as DockerNotFound
+
+    from opensandbox_server.services.constants import EGRESS_SIGNING_JWK_ANNOTATION
+    from opensandbox_server.services.docker.docker_service import DockerSandboxService
+    from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+
+    material = generate_sidecar_signing_material("sbx-d1", scope="docker")
+    docker_svc = DockerSandboxService.__new__(DockerSandboxService)
+    docker_svc.docker_client = MagicMock()
+    docker_svc.docker_client.containers.get.return_value = SimpleNamespace(
+        attrs={"Config": {"Labels": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json}}}
+    )
+
+    assert docker_svc.get_egress_signing_jwk("docker", "sbx-d1", material.kid) == material.jwk
+    docker_svc.docker_client.containers.get.assert_called_once_with("sandbox-egress-sbx-d1")
+    assert docker_svc.get_egress_signing_jwk("default", "sbx-d1", material.kid) is None
+    assert docker_svc.get_egress_signing_jwk("docker", "sbx-d1", "sbx.docker.sbx-d1.deadbeef") is None
+
+    docker_svc.docker_client.containers.get.side_effect = DockerNotFound("missing")
+    assert docker_svc.get_egress_signing_jwk("docker", "sbx-d1", material.kid) is None
+
+    # K8s delete_sandbox invalidates JWKS cache immediately.
+    k8s_svc = KubernetesSandboxService.__new__(KubernetesSandboxService)
+    k8s_svc.namespace = "default"
+    k8s_svc._tenant_provider = None
+    k8s_svc.workload_provider = MagicMock()
+    k8s_svc.k8s_client = MagicMock()
+    k8s_svc.k8s_client.list_pvcs.return_value = []
+    invalidated: list[str] = []
+    k8s_svc.set_jwks_invalidator(invalidated.append)
+    k8s_svc.delete_sandbox("sbx-k1")
+    assert invalidated == ["sbx-k1"]
+

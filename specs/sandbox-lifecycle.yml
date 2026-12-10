@@ -635,9 +635,10 @@ paths:
         `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
         handled by the trusted ingress/API gateway. `kid` follows either the
         Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
-        Sandbox pool format (`pool.<pool>.<version>`). Off-grammar kids are
-        rejected locally without any backend read; valid unknown kids resolve
-        via O(1) scoped/indexed lookup and answer 404.
+        Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+        paths do not qualify for the unauthenticated exemption (returning 401
+        when API-key auth is enabled, or 404 when auth is disabled); valid
+        unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
       parameters:
         - name: kid
           in: path
@@ -664,6 +665,8 @@ paths:
                     kid: pool.pool-a.v2
                     alg: ES512
                     use: sig
+        '401':
+          description: Unauthorized — off-grammar or malformed `kid` path is not exempt from API-key authentication
         '404':
           description: Unknown or off-grammar kid
         '501':
