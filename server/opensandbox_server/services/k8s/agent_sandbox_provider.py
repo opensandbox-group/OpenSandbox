@@ -446,7 +446,13 @@ class AgentSandboxProvider(WorkloadProvider):
             callback=callback,
         )
 
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Get Sandbox CRD by sandbox ID, trying all candidate resource names."""
         candidates = self._resource_name_candidates(sandbox_id)
 
@@ -457,6 +463,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 namespace=namespace,
                 plural=self.plural,
                 name=name,
+                allow_informer_start=allow_informer_start,
             )
             if workload:
                 return workload

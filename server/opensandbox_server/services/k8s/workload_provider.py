@@ -113,7 +113,13 @@ class WorkloadProvider(ABC):
         return None
 
     @abstractmethod
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
     

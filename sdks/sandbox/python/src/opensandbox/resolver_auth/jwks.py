@@ -51,6 +51,9 @@ DEFAULT_NEGATIVE_TTL_SECONDS = 300.0
 #: Hard cap on cached kids per map to bound memory under sandbox churn.
 DEFAULT_CACHE_CAP = 4096
 
+#: Global cap on concurrent outbound JWKS fetches across distinct kids.
+DEFAULT_MAX_CONCURRENT_FETCHES = 16
+
 
 class Transport(Protocol):
     """Fetches a URL; returns ``(status_code, body_bytes)``. Test seam."""
@@ -97,11 +100,14 @@ class JWKSClient:
         negative_ttl: float = DEFAULT_NEGATIVE_TTL_SECONDS,
         fetch_timeout: float = 5.0,
         cache_cap: int = DEFAULT_CACHE_CAP,
+        max_concurrent_fetches: int = DEFAULT_MAX_CONCURRENT_FETCHES,
     ) -> None:
         if not config.jwks_base.startswith("https://"):
             raise ValueError(
                 "jwks_base must be an https:// URL; TLS verification is never disabled"
             )
+        if max_concurrent_fetches < 1:
+            raise ValueError("max_concurrent_fetches must be >= 1")
         self._config = config
         self._owned_transport: _HTTPXTransport | None = (
             _HTTPXTransport(ca_cert=ca_cert) if transport is None else None
@@ -119,6 +125,7 @@ class JWKSClient:
         self._keys: dict[str, tuple[Mapping[str, Any], float]] = {}
         self._misses: dict[str, float] = {}
         self._inflight: dict[str, threading.Lock] = {}
+        self._fetch_semaphore = threading.BoundedSemaphore(max_concurrent_fetches)
         self._total_fetches = 0
 
     def close(self) -> None:
@@ -189,6 +196,8 @@ class JWKSClient:
                     missed_at = self._misses.get(kid)
                     if missed_at is not None and now - missed_at <= self._negative_ttl:
                         return None
+                if not self._fetch_semaphore.acquire(timeout=self._fetch_timeout):
+                    raise JWKSFetchError("JWKS fetch concurrency budget exhausted")
                 try:
                     status, body = self._transport(
                         f"{self._config.jwks_base.rstrip('/')}/jwks/{kid}",
@@ -198,6 +207,8 @@ class JWKSClient:
                     with self._lock:
                         self._total_fetches += 1
                     raise JWKSFetchError(f"JWKS fetch failed: {exc}") from exc
+                finally:
+                    self._fetch_semaphore.release()
                 with self._lock:
                     self._total_fetches += 1
                 if status == 200:
