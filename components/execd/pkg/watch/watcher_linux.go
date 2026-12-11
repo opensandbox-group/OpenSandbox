@@ -131,7 +131,7 @@ func (t *tree) watchRoot() error {
 		return err
 	}
 	t.rootWD = wd
-	return t.syncDir(t.root, make(map[int]bool))
+	return t.syncDir(t.root, make(map[int]bool), nil)
 }
 
 func (t *tree) run() {
@@ -375,14 +375,18 @@ func (t *tree) report(e Event) {
 // handleOverflow resynchronizes the watches with the tree after the kernel
 // dropped events, then reports the loss.
 func (t *tree) handleOverflow() {
-	found := make(map[int]bool)
-	if err := t.syncDir(t.root, found); err != nil {
-		t.end(nil, err)
-		return
-	}
-	if !found[t.rootWD] {
+	if wd, _, err := t.addDir(t.root); err != nil || wd != t.rootWD {
 		// Removed or replaced while its events were being dropped.
 		t.end(nil, ErrRootUnavailable)
+		return
+	}
+	// The watches the dropped events left behind still count against the
+	// limits, so the directories that do not fit yet are watched once those
+	// are pruned.
+	found := make(map[int]bool)
+	var overLimit []string
+	if err := t.syncDir(t.root, found, &overLimit); err != nil {
+		t.end(nil, err)
 		return
 	}
 	for wd := range t.dirs {
@@ -390,14 +394,25 @@ func (t *tree) handleOverflow() {
 			t.unwatch(wd)
 		}
 	}
+	for _, dir := range overLimit {
+		if err := t.syncDir(dir, found, nil); err != nil {
+			t.end(nil, err)
+			return
+		}
+	}
 	t.queue.markLost()
 }
 
 // syncDir watches dir and, in a recursive watch, the directories below it,
 // recording the current path of each, whether it was watched already or not.
-// found collects their watch descriptors.
-func (t *tree) syncDir(dir string, found map[int]bool) error {
+// found collects their watch descriptors. Given overLimit, a directory over
+// the limits is added to it, unwatched, instead of failing the sync.
+func (t *tree) syncDir(dir string, found map[int]bool, overLimit *[]string) error {
 	wd, _, err := t.addDir(dir)
+	if errors.Is(err, ErrLimit) && overLimit != nil {
+		*overLimit = append(*overLimit, dir)
+		return nil
+	}
 	if err != nil {
 		return limitOnly(err)
 	}
@@ -411,7 +426,7 @@ func (t *tree) syncDir(dir string, found map[int]bool) error {
 	}
 	for _, entry := range t.readDir(dir) {
 		if entry.IsDir() {
-			if err := t.syncDir(filepath.Join(dir, entry.Name()), found); err != nil {
+			if err := t.syncDir(filepath.Join(dir, entry.Name()), found, overLimit); err != nil {
 				return err
 			}
 		}
@@ -525,9 +540,16 @@ func (t *tree) queuedBytes() int {
 }
 
 // readDir lists the entries of dir that are reported, ignoring a directory
-// that is gone or unreadable: its watch, if any, reports what happens to it.
+// that is gone, unreadable or no longer a directory: its watch, if any,
+// reports what happens to it. A directory replaced by a symbolic link is not
+// listed through the link, which could lead out of the tree.
 func (t *tree) readDir(dir string) []fs.DirEntry {
-	entries, _ := os.ReadDir(dir)
+	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	entries, _ := f.ReadDir(-1)
 	return slices.DeleteFunc(entries, func(entry fs.DirEntry) bool {
 		return t.ignored(entry.Name())
 	})

@@ -399,6 +399,37 @@ func TestTreeOverflowEndsWhenRootWasReplaced(t *testing.T) {
 	require.ErrorIs(t, err, ErrRootUnavailable)
 }
 
+// Watches left behind by the dropped events are pruned before new directories
+// are charged, so a tree that still fits its limits keeps being watched.
+func TestTreeOverflowPrunesBeforeWatchingNewDirectories(t *testing.T) {
+	for name, opts := range map[string]Options{
+		"max dirs": {Recursive: true, MaxDirs: 2},
+		"budget":   {Recursive: true, Budget: NewBudget(2)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, outside := t.TempDir(), t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(root, "a"), 0o755))
+			tr := newTestTree(t, root, opts)
+
+			require.NoError(t, os.Rename(filepath.Join(root, "a"), filepath.Join(outside, "a")))
+			require.NoError(t, os.Mkdir(filepath.Join(root, "b"), 0o755))
+			tr.handle(rawEvent{wd: -1, mask: unix.IN_Q_OVERFLOW})
+
+			require.Equal(t, []string{root, filepath.Join(root, "b")}, slices.Sorted(maps.Values(tr.dirs)))
+			require.Equal(t, []Event{{Op: OpOverflow}}, drain(t, tr.queue))
+		})
+	}
+}
+
+func TestTreeDoesNotListThroughSymlink(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(outside, "secret"), 0o755))
+	link := filepath.Join(dir, "sub")
+	require.NoError(t, os.Symlink(outside, link))
+
+	require.Empty(t, (&tree{}).readDir(link))
+}
+
 func TestIsWithin(t *testing.T) {
 	require.True(t, isWithin("/a/b", "/a/b"))
 	require.True(t, isWithin("/a/b/c", "/a/b"))
