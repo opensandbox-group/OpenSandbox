@@ -52,11 +52,8 @@ func (c *FilesystemController) handleFileError(err error) {
 	} else if errors.Is(err, errDestinationExists) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
-		c.RespondError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error accessing file: %v", err),
-		)
+		status, code := fileErrorStatus(err)
+		c.RespondError(status, code, fmt.Sprintf("error accessing file: %v", err))
 	}
 }
 
@@ -84,11 +81,8 @@ func (c *FilesystemController) RemoveFiles() {
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
 		if err := DeleteFile(filePath); err != nil {
-			c.RespondError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error removing file %s. %v", filePath, err),
-			)
+			status, code := fileErrorStatus(err)
+			c.RespondError(status, code, fmt.Sprintf("error removing file %s. %v", filePath, err))
 			return
 		}
 	}
@@ -110,11 +104,8 @@ func (c *FilesystemController) ChmodFiles() {
 	for file, item := range request {
 		err := ChmodFile(file, item)
 		if err != nil {
-			c.RespondError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error changing permissions for %s. %v", file, err),
-			)
+			status, code := fileErrorStatus(err)
+			c.RespondError(status, code, fmt.Sprintf("error changing permissions for %s. %v", file, err))
 			return
 		}
 	}
@@ -186,11 +177,8 @@ func (c *FilesystemController) RemoveDirs() {
 			return
 		}
 		if err := os.RemoveAll(resolvedDir); err != nil {
-			c.RespondError(
-				http.StatusInternalServerError,
-				model.ErrorCodeRuntimeError,
-				fmt.Sprintf("error removing directory %s. %v", dir, err),
-			)
+			status, code := fileErrorStatus(err)
+			c.RespondError(status, code, fmt.Sprintf("error removing directory %s. %v", dir, err))
 			return
 		}
 	}
@@ -261,11 +249,8 @@ func (c *FilesystemController) ListDirectory() {
 
 	entries, err := listDirectoryEntries(path, depth)
 	if err != nil {
-		c.RespondError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error listing directory %s. %v", path, err),
-		)
+		status, code := fileErrorStatus(err)
+		c.RespondError(status, code, fmt.Sprintf("error listing directory %s. %v", path, err))
 		return
 	}
 
@@ -397,11 +382,8 @@ func (c *FilesystemController) SearchFiles() {
 	})
 
 	if err != nil {
-		c.RespondError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error searching files. %v", err),
-		)
+		status, code := fileErrorStatus(err)
+		c.RespondError(status, code, fmt.Sprintf("error searching files. %v", err))
 		return
 	}
 

@@ -643,6 +643,8 @@ paths:
                 type: object
                 additionalProperties:
                   $ref: "#/components/schemas/FileInfo"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -672,6 +674,8 @@ paths:
       responses:
         "200":
           description: Files deleted successfully
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -707,6 +711,8 @@ paths:
           description: Permissions changed successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -738,6 +744,8 @@ paths:
           description: Files renamed/moved successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -778,6 +786,8 @@ paths:
                   $ref: "#/components/schemas/FileInfo"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -837,6 +847,8 @@ paths:
                   replacedCount: 0
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -876,6 +888,8 @@ paths:
           description: Files uploaded successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -969,6 +983,8 @@ paths:
               description: Length of the returned range
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "416":
@@ -1048,6 +1064,8 @@ paths:
                   mode: 644
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1085,6 +1103,8 @@ paths:
           description: Directories created successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1111,6 +1131,8 @@ paths:
       responses:
         "200":
           description: Directories deleted successfully
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1167,6 +1189,8 @@ paths:
                   $ref: "#/components/schemas/FileInfo"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1212,6 +1236,8 @@ paths:
           description: Files deleted successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1261,6 +1287,8 @@ paths:
           description: Permissions changed successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1306,6 +1334,8 @@ paths:
           description: Files renamed/moved successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1360,6 +1390,8 @@ paths:
                   $ref: "#/components/schemas/FileInfo"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1433,6 +1465,8 @@ paths:
                   replacedCount: 0
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1486,6 +1520,8 @@ paths:
           description: Files uploaded successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1593,6 +1629,8 @@ paths:
               description: Length of the returned range
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "416":
@@ -1686,6 +1724,8 @@ paths:
                   mode: 644
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1737,6 +1777,8 @@ paths:
           description: Directories created successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1769,6 +1811,8 @@ paths:
           description: Directories deleted successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -3478,6 +3522,16 @@ components:
           example:
             code: FILE_NOT_FOUND
             message: "file not found"
+
+    Forbidden:
+      description: The file system refused the operation to the user it is done as (permission denied)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: PERMISSION_DENIED
+            message: "error accessing file: open /root/secret.txt: permission denied"
 
     InternalServerError:
       description: Runtime server error during operation
