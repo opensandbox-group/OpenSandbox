@@ -21,7 +21,7 @@ name = "opensandbox-mcp"
 dynamic = ["version"]
 description = "OpenSandbox MCP Sandbox Server (Python)"
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { file = "LICENSE" }
 readme = "README.md"

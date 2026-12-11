@@ -22,7 +22,7 @@ dynamic = ["version"]
 description = "FastAPI control plane for OpenSandbox that manages sandbox lifecycle on Docker (ready) and Kubernetes (planned) runtimes."
 readme = "README.md"
 authors = [
-    { name = "OpenSandbox Team", email = "pangjiping.pjp@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

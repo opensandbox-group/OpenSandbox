@@ -713,10 +713,12 @@ func buildClusterBenchHooks(
 	ops *collector.ClusterOps,
 	scraper *collector.PrometheusScraper,
 ) suite.BenchHooks {
+	resolver := &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace}
 	hooks := suite.BenchHooks{
 		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
 		NodeIsolator:   &collectorNodeIsolator{ops: ops},
-		NodeResolver:   &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace},
+		NodeResolver:   resolver,
+		PublishWaiter:  resolver,
 		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
@@ -921,6 +923,52 @@ func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []s
 		}
 	}
 	return nodes, nil
+}
+
+func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
+		return nil
+	}
+	if pollInterval < 200*time.Millisecond {
+		pollInterval = 200 * time.Millisecond
+	}
+	for {
+		var runtimeState string
+		var foundCR bool
+		for _, fetch := range []func() (*unstructured.Unstructured, error){
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+			func() (*unstructured.Unstructured, error) {
+				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
+			},
+		} {
+			u, err := fetch()
+			if err != nil {
+				continue
+			}
+			foundCR = true
+			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "state"); ok {
+				runtimeState = strings.TrimSpace(v)
+			}
+			break
+		}
+		if !foundCR || runtimeState == "" {
+			return nil
+		}
+		switch strings.ToLower(runtimeState) {
+		case "publishing", "pausing":
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+		case "failed", "stopped", "unavailable":
+			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+		default:
+			return nil
+		}
+	}
 }
 
 func extractNodeNameFromSandbox(u *unstructured.Unstructured) string {

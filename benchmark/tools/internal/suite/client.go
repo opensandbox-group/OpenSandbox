@@ -60,6 +60,13 @@ type NodeResolver interface {
 	SandboxNodes(ctx context.Context, sandboxIDs []string) (map[string]string, error)
 }
 
+// PublishWaiter waits for a paused sandbox's background checkpoint upload (FSEP-0007
+// runtime.state == "Publishing") to reach Published/Paused so destructive local actions
+// such as cache eviction or source-node isolation do not violate Publishing affinity.
+type PublishWaiter interface {
+	WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error
+}
+
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
 type RolloutTriggerOptions struct {
 	PoolName       string
@@ -145,6 +152,7 @@ type BenchHooks struct {
 	CacheEvictor           CacheEvictor
 	NodeIsolator           NodeIsolator
 	NodeResolver           NodeResolver
+	PublishWaiter          PublishWaiter
 	RolloutTrigger         RolloutTrigger
 	MetricsSnapshotter     MetricsSnapshotter
 	SoakLoadSampler        SoakLoadSampler
@@ -900,7 +908,7 @@ func (c *BenchClient) WaitSnapshotConsumable(ctx context.Context, snapshotID str
 
 // WaitSnapshotPublished polls GET /v1/snapshots/{id} until the snapshot is fully published
 // to remote storage, or enters a terminal error.
-// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439 / Aone control plane) expose locally
+// Note: FSEP-0007 servers (e.g. OpenSandbox PR #3439) expose locally
 // consumable snapshots as State == Ready with Reason == "snapshot_runtime_publishing" while
 // background OCI upload is still running; pre-FSEP-0007 servers only report State == Ready once
 // upload finishes, so the reason check is a safe no-op there.

@@ -182,13 +182,34 @@ func (c *IsolatedSessionController) DownloadFile() {
 		return
 	}
 
+	request := c.ctx.Request
 	var ranges []httpRange
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
 		if err != nil {
-			c.RespondError(http.StatusRequestedRangeNotSatisfiable, model.ErrorCodeUnknown,
-				fmt.Sprintf("invalid Range header: %s", rangeHeader))
-			return
+			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
+			case http.StatusNotModified:
+				if modtime := fileInfo.ModTime(); !modtime.IsZero() {
+					c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
+				}
+				c.ctx.Status(http.StatusNotModified)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusPreconditionFailed:
+				c.ctx.Status(http.StatusPreconditionFailed)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusOK:
+				request = request.Clone(request.Context())
+				request.Header.Del("Range")
+			default:
+				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
+				return
+			}
+		} else if len(ranges) == 0 {
+			// Let ServeContent serve the full body when the range is ignored.
+			request = request.Clone(request.Context())
+			request.Header.Del("Range")
 		}
 	}
 
@@ -207,7 +228,6 @@ func (c *IsolatedSessionController) DownloadFile() {
 		return
 	}
 
-	request := c.ctx.Request
 	if len(ranges) > 1 {
 		request = request.Clone(request.Context())
 		request.Header.Del("Range")

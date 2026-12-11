@@ -556,7 +556,7 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
     .build();
 ```
 
-OkHttp follows redirects automatically. A redirect that changes the origin (scheme, host, or effective port) drops the endpoint-issued execd access token `X-EXECD-ACCESS-TOKEN`, while same-origin redirects keep it.
+OkHttp follows redirects automatically. The SDK compares each redirect hop with the request that started the call by scheme, host, and effective port. Once a redirect crosses origins, the SDK strips protected headers from that hop and every later hop, including a return to the original origin. Protected header names start with `OPEN-SANDBOX-` or `OPENSANDBOX-` (for example `OPEN-SANDBOX-API-KEY` and `OpenSandbox-Secure-Access`) or match `X-EXECD-ACCESS-TOKEN`, ignoring case. Unrelated custom headers pass through, and OkHttp handles removal of `Authorization` on cross-origin redirects. The default lifecycle metrics reporting client uses the same filter.
 
 ::: tip SDK Telemetry
 `Sandbox.builder()...build()` reports create latency to `POST /v1/metrics/events` by default. Call `ConnectionConfig.builder().disableMetrics(true)` or export `OPENSANDBOX_DISABLE_METRICS=1` to opt out. See [SDK Telemetry](/sdks/observability#creation-metrics).

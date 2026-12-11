@@ -85,6 +85,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.

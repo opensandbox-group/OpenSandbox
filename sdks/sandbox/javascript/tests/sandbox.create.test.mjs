@@ -281,6 +281,58 @@ for (const [name, options] of [
   });
 }
 
+for (const [name, options, expectedLimits] of [
+  ["default-resources", {}, { cpu: "1", memory: "2Gi" }],
+  ["inherit-resources", { inheritSnapshotResources: true }, undefined],
+  [
+    "partial-override",
+    { inheritSnapshotResources: true, resource: { memory: "4Gi" } },
+    { memory: "4Gi" },
+  ],
+]) {
+  test(`Sandbox.create serializes snapshot resourceLimits (${name})`, async (t) => {
+    const config = new ConnectionConfig({
+      domain: "http://127.0.0.1:8080",
+      disableMetrics: true,
+    }).withTransportIfMissing();
+    t.after(() => config.closeTransport());
+    let body;
+    Object.defineProperty(config, "fetch", {
+      value: async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (request.method === "POST" && path === "/v1/sandboxes") {
+          body = await request.json();
+          return Response.json(
+            {
+              id: "sbx",
+              status: { state: "Running" },
+              createdAt: "2026-01-01T00:00:00Z",
+              entrypoint: [],
+            },
+            { status: 201 }
+          );
+        }
+        assert.match(path, /^\/v1\/sandboxes\/sbx\/endpoints\/\d+$/);
+        return Response.json({ endpoint: "127.0.0.1:44772" });
+      },
+    });
+    const sandbox = await Sandbox.create({
+      ...options,
+      snapshotId: "snap-123",
+      connectionConfig: config,
+      skipHealthCheck: true,
+    });
+    t.after(() => sandbox.close());
+    assert.equal(body.snapshotId, "snap-123");
+    if (expectedLimits === undefined) {
+      assert.equal(Object.hasOwn(body, "resourceLimits"), false);
+    } else {
+      assert.deepEqual(body.resourceLimits, expectedLimits);
+    }
+  });
+}
+
 test("Sandbox.create requires exactly one startup source", async () => {
   const { adapterFactory } = createAdapterFactory();
 

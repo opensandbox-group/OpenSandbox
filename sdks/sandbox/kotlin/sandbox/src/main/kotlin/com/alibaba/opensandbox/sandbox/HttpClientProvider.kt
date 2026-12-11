@@ -24,7 +24,6 @@ import io.opentelemetry.api.GlobalOpenTelemetry
 import io.opentelemetry.context.Context
 import io.opentelemetry.context.propagation.TextMapPropagator
 import io.opentelemetry.context.propagation.TextMapSetter
-import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Headers
 import okhttp3.Interceptor
@@ -33,8 +32,6 @@ import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import org.slf4j.LoggerFactory
 import java.time.Duration
-import java.util.Collections
-import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -62,7 +59,7 @@ class HttpClientProvider(
                     .addInterceptor(UserAgentInterceptor(config.userAgent))
                     .addInterceptor(ExtraHeadersInterceptor(config.headers))
                     .addInterceptor(ClientIpInterceptor { ClientIpDetector.clientIp() })
-                    .addNetworkInterceptor(ExecdAccessTokenRedirectInterceptor())
+                    .addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
             if (config.enableTracing) {
                 // Propagate the active trace context (W3C traceparent) so the
                 // lifecycle server can join the same trace. No-op when there
@@ -247,50 +244,6 @@ class HttpClientProvider(
                     .build(),
             )
         }
-    }
-
-    /**
-     * Keeps endpoint-scoped execd access tokens and server-proxy API keys off cross-origin
-     * redirect hops (including later hops that redirect back to the initial origin).
-     *
-     * OkHttp drops `Authorization` on a redirect that changes the origin but replays
-     * every other header, and it rebuilds each hop from the application-level request,
-     * so credentials must be stripped again on every hop. A network interceptor runs once
-     * per exchange, which is the only hook that also sees those redirect hops.
-     */
-    private class ExecdAccessTokenRedirectInterceptor : Interceptor {
-        private val crossOriginRedirectedCalls =
-            Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Call, Boolean>()))
-
-        override fun intercept(chain: Interceptor.Chain): Response {
-            val request = chain.request()
-            if (
-                request.header(EXECD_ACCESS_TOKEN_HEADER) == null &&
-                request.header(API_KEY_HEADER) == null
-            ) {
-                return chain.proceed(request)
-            }
-            val call = chain.call()
-            val origin = call.request().url
-            val sameOrigin =
-                origin.scheme == request.url.scheme &&
-                    origin.host == request.url.host &&
-                    origin.port == request.url.port
-            if (sameOrigin && !crossOriginRedirectedCalls.contains(call)) {
-                return chain.proceed(request)
-            }
-            crossOriginRedirectedCalls.add(call)
-            return chain.proceed(
-                request.newBuilder()
-                    .removeHeader(EXECD_ACCESS_TOKEN_HEADER)
-                    .removeHeader(API_KEY_HEADER)
-                    .build(),
-            )
-        }
-    }
-
-    companion object {
-        private const val API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
     }
 
     private class ExtraHeadersInterceptor(private val headers: Map<String, String>) : Interceptor {

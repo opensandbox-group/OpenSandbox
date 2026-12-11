@@ -375,9 +375,9 @@ class ConnectionConfig private constructor(
          * Set the API domain (host[:port]) or a full base URL.
          *
          * Examples:
-         * - `pre-agent-sandbox.alibaba-inc.com`
+         * - `api.opensandbox.io`
          * - `localhost:8080`
-         * - `https://pre-agent-sandbox.alibaba-inc.com` (scheme included; [protocol] will be ignored)
+         * - `https://api.opensandbox.io` (scheme included; [protocol] will be ignored)
          *
          * If not set, the SDK falls back to environment variable `OPEN_SANDBOX_DOMAIN`
          * and then `localhost:8080`.

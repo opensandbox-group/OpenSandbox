@@ -19,7 +19,7 @@
     "readiness_poll_ms": 10,
     "nodes": [
       {
-        "name": "ap-southeast-1.10.79.205.203",
+        "name": "ack-node-1",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -31,7 +31,7 @@
         "spill_dir_available": false
       },
       {
-        "name": "ap-southeast-1.10.79.205.204",
+        "name": "ack-node-2",
         "kernel_version": "5.10.134-19.6.1.lifsea8.x86_64",
         "os_image": "Alibaba Cloud Linux Lifsea (ContainerOS) 3",
         "container_runtime": "containerd://2.1.9",
@@ -1779,22 +1779,22 @@
           "proxy_rss_mib": 103.26953125,
           "load_1m": 9.08,
           "per_node_mem_available_mib": {
-            "ap-southeast-1.10.79.205.203": 755447.65625,
-            "ap-southeast-1.10.79.205.204": 757479.37109375
+            "ack-node-1": 755447.65625,
+            "ack-node-2": 757479.37109375
           },
           "per_node_slab_mib": {
-            "ap-southeast-1.10.79.205.203": 8426.91015625,
-            "ap-southeast-1.10.79.205.204": 6397.4453125
+            "ack-node-1": 8426.91015625,
+            "ack-node-2": 6397.4453125
           },
           "per_node_sunreclaim_mib": {
-            "ap-southeast-1.10.79.205.203": 3484.84375,
-            "ap-southeast-1.10.79.205.204": 2479.328125
+            "ack-node-1": 3484.84375,
+            "ack-node-2": 2479.328125
           }
         },
         "batch_create_concurrency": 32,
         "distinct_node_count": 1,
         "distinct_nodes": [
-          "ap-southeast-1.10.79.205.203"
+          "ack-node-1"
         ],
         "early_stopped": true,
         "max_batch_failure_rate": 0.05,
@@ -2415,7 +2415,7 @@
       "extra": {
         "aggressor_count": 1,
         "aggressor_nodes": [
-          "ap-southeast-1.10.79.205.204"
+          "ack-node-2"
         ],
         "aggressor_ratio": 0.1,
         "baseline_failure_rate": 0,
@@ -2442,7 +2442,7 @@
         ],
         "victim_count": 9,
         "victim_nodes": [
-          "ap-southeast-1.10.79.205.204"
+          "ack-node-2"
         ]
       }
     }
