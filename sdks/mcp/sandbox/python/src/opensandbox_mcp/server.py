@@ -60,6 +60,139 @@ class ServerState:
     connecting: dict[str, asyncio.Task[Sandbox | Exception]] = field(
         default_factory=dict
     )
+    killing: dict[str, int] = field(default_factory=dict)
+    killed_at: dict[str, int] = field(default_factory=dict)
+    _seq: int = 0
+    _active_id_seqs: dict[str, dict[int, int]] = field(default_factory=dict)
+    _active_create_seqs: dict[int, int] = field(default_factory=dict)
+
+    def _is_fenced_unlocked(self, sandbox_id: str, start_seq: int) -> bool:
+        return (
+            self.killing.get(sandbox_id, 0) > 0
+            or self.killed_at.get(sandbox_id, 0) > start_seq
+        )
+
+    def _cleanup_fence_unlocked(self) -> None:
+        min_create_seq = (
+            min(self._active_create_seqs) if self._active_create_seqs else None
+        )
+        stale_ids = [
+            sid
+            for sid, killed_seq in self.killed_at.items()
+            if sid not in self.killing
+            and (min_create_seq is None or killed_seq <= min_create_seq)
+            and (
+                sid not in self._active_id_seqs
+                or killed_seq <= min(self._active_id_seqs[sid])
+            )
+        ]
+        for sid in stale_ids:
+            self.killed_at.pop(sid, None)
+
+    def _begin_id_op_unlocked(self, sandbox_id: str) -> int:
+        seq = self._seq
+        bucket = self._active_id_seqs.setdefault(sandbox_id, {})
+        bucket[seq] = bucket.get(seq, 0) + 1
+        return seq
+
+    def _finish_id_op_unlocked(self, sandbox_id: str, start_seq: int) -> None:
+        bucket = self._active_id_seqs.get(sandbox_id)
+        if bucket is not None:
+            remaining = bucket.get(start_seq, 0) - 1
+            if remaining > 0:
+                bucket[start_seq] = remaining
+            else:
+                bucket.pop(start_seq, None)
+            if not bucket:
+                self._active_id_seqs.pop(sandbox_id, None)
+        self._cleanup_fence_unlocked()
+
+    async def finish_id_op(self, sandbox_id: str, start_seq: int) -> None:
+        async with self.lock:
+            self._finish_id_op_unlocked(sandbox_id, start_seq)
+
+    async def begin_create_op(self) -> int:
+        async with self.lock:
+            seq = self._seq
+            self._active_create_seqs[seq] = (
+                self._active_create_seqs.get(seq, 0) + 1
+            )
+            return seq
+
+    async def finish_create_op(self, start_seq: int) -> None:
+        async with self.lock:
+            remaining = self._active_create_seqs.get(start_seq, 0) - 1
+            if remaining > 0:
+                self._active_create_seqs[start_seq] = remaining
+            else:
+                self._active_create_seqs.pop(start_seq, None)
+            self._cleanup_fence_unlocked()
+
+    def _promote_create_op_unlocked(
+        self, start_seq: int, sandbox_id: str
+    ) -> None:
+        remaining = self._active_create_seqs.get(start_seq, 0) - 1
+        if remaining > 0:
+            self._active_create_seqs[start_seq] = remaining
+        else:
+            self._active_create_seqs.pop(start_seq, None)
+        bucket = self._active_id_seqs.setdefault(sandbox_id, {})
+        bucket[start_seq] = bucket.get(start_seq, 0) + 1
+        self._cleanup_fence_unlocked()
+
+    async def is_fenced(self, sandbox_id: str, start_seq: int) -> bool:
+        async with self.lock:
+            return self._is_fenced_unlocked(sandbox_id, start_seq)
+
+    async def check_fenced_and_evict(
+        self, sandbox_id: str, sandbox: Sandbox, start_seq: int
+    ) -> tuple[bool, Sandbox | None]:
+        async with self.lock:
+            if not self._is_fenced_unlocked(sandbox_id, start_seq):
+                return False, None
+            evicted = None
+            if self.sandboxes.get(sandbox_id) is sandbox:
+                evicted = self.sandboxes.pop(sandbox_id)
+            return True, evicted
+
+    def _try_register_unlocked(
+        self, sandbox_id: str, sandbox: Sandbox, start_seq: int
+    ) -> tuple[bool, Sandbox | None]:
+        if self._is_fenced_unlocked(sandbox_id, start_seq) or (
+            sandbox.id != sandbox_id
+            and self._is_fenced_unlocked(sandbox.id, start_seq)
+        ):
+            return False, sandbox
+        previous = self.sandboxes.get(sandbox.id)
+        self.sandboxes[sandbox.id] = sandbox
+        if previous is not None and previous is not sandbox:
+            return True, previous
+        return True, None
+
+    async def try_register(
+        self, sandbox_id: str, sandbox: Sandbox, start_seq: int
+    ) -> tuple[bool, Sandbox | None]:
+        async with self.lock:
+            return self._try_register_unlocked(sandbox_id, sandbox, start_seq)
+
+    async def begin_kill(self, sandbox_id: str) -> Sandbox | None:
+        async with self.lock:
+            self._seq += 1
+            self.killing[sandbox_id] = self.killing.get(sandbox_id, 0) + 1
+            self.killed_at[sandbox_id] = self._seq
+            self.connecting.pop(sandbox_id, None)
+            return self.sandboxes.pop(sandbox_id, None)
+
+    async def end_kill(self, sandbox_id: str) -> None:
+        async with self.lock:
+            self._seq += 1
+            self.killed_at[sandbox_id] = self._seq
+            remaining = self.killing.get(sandbox_id, 0) - 1
+            if remaining > 0:
+                self.killing[sandbox_id] = remaining
+            else:
+                self.killing.pop(sandbox_id, None)
+            self._cleanup_fence_unlocked()
 
     async def add(self, sandbox: Sandbox) -> None:
         async with self.lock:
@@ -83,6 +216,21 @@ def _discard_connecting(
         state.connecting.pop(sandbox_id)
 
 
+async def _report_progress_best_effort(
+    ctx: Context[None, None] | None,
+    *,
+    progress: float,
+    total: float,
+    message: str,
+) -> None:
+    if ctx is None:
+        return
+    try:
+        await ctx.report_progress(progress=progress, total=total, message=message)
+    except Exception:
+        return
+
+
 class StatusResponse(BaseModel):
     status: str = Field(description="Operation status string.")
 
@@ -94,7 +242,16 @@ class DirectoryEntryInput(BaseModel):
 
 class SandboxInfoResponse(BaseModel):
     sandbox_id: str = Field(description="Sandbox identifier.")
-    info: SandboxInfo = Field(description="Sandbox info payload.")
+    info: SandboxInfo | None = Field(
+        default=None, description="Sandbox info payload."
+    )
+    warning: str | None = Field(
+        default=None,
+        description=(
+            "Warning message when post-creation metadata retrieval failed after "
+            "the sandbox was already provisioned and registered locally."
+        ),
+    )
 
 class SandboxHealthResponse(BaseModel):
     sandbox_id: str = Field(description="Sandbox identifier.")
@@ -143,18 +300,76 @@ def register_tools(
 
         return decorator
 
-    async def _connect_and_register(sandbox_id: str) -> Sandbox | Exception:
+    async def _connect_and_register(
+        sandbox_id: str,
+        start_seq: int,
+        *,
+        connect_timeout: timedelta | None = None,
+        health_check_polling_interval: timedelta | None = None,
+        skip_health_check: bool | None = None,
+    ) -> Sandbox | Exception:
         # A failure is returned, not raised: once every caller is cancelled,
         # asyncio.shield (Python 3.14+) reports a failed task to the loop
         # exception handler, although nobody waits for it any more.
         try:
-            sandbox = await Sandbox.connect(
-                sandbox_id, connection_config=_borrowed_config(state)
-            )
+            if (
+                connect_timeout is None
+                and health_check_polling_interval is None
+                and skip_health_check is None
+            ):
+                sandbox = await Sandbox.connect(
+                    sandbox_id, connection_config=_borrowed_config(state)
+                )
+            else:
+                sandbox = await Sandbox.connect(
+                    sandbox_id,
+                    connection_config=_borrowed_config(state),
+                    connect_timeout=(
+                        connect_timeout
+                        if connect_timeout is not None
+                        else timedelta(seconds=30)
+                    ),
+                    health_check_polling_interval=(
+                        health_check_polling_interval
+                        if health_check_polling_interval is not None
+                        else timedelta(milliseconds=200)
+                    ),
+                    skip_health_check=bool(skip_health_check),
+                )
         except Exception as exc:
+            await state.finish_id_op(sandbox_id, start_seq)
             return exc
-        await state.add(sandbox)
+        except BaseException:
+            await state.finish_id_op(sandbox_id, start_seq)
+            raise
+
+        try:
+            accepted, stale_or_replaced = await state.try_register(
+                sandbox_id, sandbox, start_seq
+            )
+        finally:
+            await state.finish_id_op(sandbox_id, start_seq)
+
+        if stale_or_replaced is not None:
+            await stale_or_replaced.close()
+        if not accepted:
+            return ToolError(
+                f"Sandbox {sandbox_id} was terminated while connecting."
+            )
         return sandbox
+
+    def _spawn_default_connect_locked(
+        sandbox_id: str,
+    ) -> asyncio.Task[Sandbox | Exception]:
+        start_seq = state._begin_id_op_unlocked(sandbox_id)
+        task = asyncio.ensure_future(
+            _connect_and_register(sandbox_id, start_seq)
+        )
+        state.connecting[sandbox_id] = task
+        task.add_done_callback(
+            lambda t: _discard_connecting(state, sandbox_id, t)
+        )
+        return task
 
     async def _get_or_connect_sandbox(
         sandbox_id: str,
@@ -165,6 +380,8 @@ def register_tools(
         # runs outside the lock so a slow connect can't stall unrelated
         # tool calls. Same-id connects still coalesce onto one task.
         async with state.lock:
+            if state.killing.get(sandbox_id, 0) > 0:
+                raise ToolError(f"Sandbox {sandbox_id} is being terminated.")
             sandbox = state.sandboxes.get(sandbox_id)
             if sandbox is not None:
                 return sandbox
@@ -175,11 +392,7 @@ def register_tools(
                         "Sandbox not found in local registry. Call sandbox_connect or "
                         "set connect_if_missing=True with connection parameters."
                     )
-                task = asyncio.ensure_future(_connect_and_register(sandbox_id))
-                state.connecting[sandbox_id] = task
-                task.add_done_callback(
-                    lambda t: _discard_connecting(state, sandbox_id, t)
-                )
+                task = _spawn_default_connect_locked(sandbox_id)
         # Other tool calls may be waiting on the same task, so cancelling this
         # call (e.g. the client cancelled the request) must not cancel it.
         result = await asyncio.shield(task)
@@ -233,7 +446,10 @@ def register_tools(
         Returns:
             SandboxInfoResponse with:
                 sandbox_id: The new sandbox identifier.
-                info: Sandbox info payload from the SDK.
+                info: Sandbox info payload from the SDK (or None if post-create
+                    info retrieval failed; see warning).
+                warning: Present when the sandbox was created and registered
+                    locally, but fetching initial sandbox info failed.
 
         Raises:
             ValueError: If auth_username/auth_password are incomplete.
@@ -246,8 +462,9 @@ def register_tools(
                 resource={"cpu": "1", "memory": "2Gi"},
             )
         """
-        if ctx:
-            await ctx.report_progress(progress=0.1, total=1.0, message="Validating input")
+        await _report_progress_best_effort(
+            ctx, progress=0.1, total=1.0, message="Validating input"
+        )
         image_auth = None
         if auth_username or auth_password:
             if not auth_username or not auth_password:
@@ -258,36 +475,115 @@ def register_tools(
                 username=auth_username,
                 password=auth_password,
             )
-        image_spec = SandboxImageSpec(image=image, auth=image_auth)
-        if ctx:
-            await ctx.report_progress(
-                progress=0.3, total=1.0, message="Creating sandbox"
-            )
-        sandbox = await Sandbox.create(
-            image_spec,
-            timeout=timedelta(seconds=timeout_seconds),
-            ready_timeout=timedelta(seconds=ready_timeout_seconds),
-            env=env,
-            metadata=metadata,
-            resource=resource,
-            network_policy=network_policy,
-            extensions=extensions,
-            entrypoint=entrypoint,
-            health_check_polling_interval=timedelta(
+        try:
+            timeout_delta = timedelta(seconds=timeout_seconds)
+            ready_timeout_delta = timedelta(seconds=ready_timeout_seconds)
+            polling_interval_delta = timedelta(
                 milliseconds=health_check_polling_interval_ms
-            ),
-            skip_health_check=skip_health_check,
-            connection_config=_borrowed_config(state),
-        )
-        await state.add(sandbox)
-        if ctx:
-            await ctx.report_progress(
-                progress=0.8, total=1.0, message="Fetching sandbox info"
             )
-        info = await sandbox.get_info()
-        if ctx:
-            await ctx.report_progress(progress=1.0, total=1.0, message="Done")
-        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+        except (OverflowError, ValueError) as exc:
+            raise ToolError(f"Invalid sandbox duration parameter: {exc}") from exc
+        image_spec = SandboxImageSpec(image=image, auth=image_auth)
+        await _report_progress_best_effort(
+            ctx, progress=0.3, total=1.0, message="Creating sandbox"
+        )
+        create_seq = await state.begin_create_op()
+        tracked_sandbox_id: str | None = None
+        unregistered_sandbox: Sandbox | None = None
+        try:
+            sandbox = await Sandbox.create(
+                image_spec,
+                timeout=timeout_delta,
+                ready_timeout=ready_timeout_delta,
+                env=env,
+                metadata=metadata,
+                resource=resource,
+                network_policy=network_policy,
+                extensions=extensions,
+                entrypoint=entrypoint,
+                health_check_polling_interval=polling_interval_delta,
+                skip_health_check=skip_health_check,
+                connection_config=_borrowed_config(state),
+            )
+            unregistered_sandbox = sandbox
+            async with state.lock:
+                state._promote_create_op_unlocked(create_seq, sandbox.id)
+                tracked_sandbox_id = sandbox.id
+                accepted, stale_or_replaced = state._try_register_unlocked(
+                    sandbox.id, sandbox, create_seq
+                )
+                unregistered_sandbox = None
+            if stale_or_replaced is not None:
+                await stale_or_replaced.close()
+            if not accepted:
+                raise ToolError(
+                    f"Sandbox {sandbox.id} was terminated during creation."
+                )
+            await _report_progress_best_effort(
+                ctx, progress=0.8, total=1.0, message="Fetching sandbox info"
+            )
+            try:
+                info = await sandbox.get_info()
+            except Exception as exc:
+                fenced, evicted = await state.check_fenced_and_evict(
+                    sandbox.id, sandbox, create_seq
+                )
+                if evicted is not None:
+                    await evicted.close()
+                if fenced:
+                    raise ToolError(
+                        f"Sandbox {sandbox.id} was terminated during creation."
+                    ) from exc
+                warning = (
+                    f"Sandbox {sandbox.id} was created and registered locally, "
+                    f"but fetching sandbox info failed: {exc}"
+                )
+                await _report_progress_best_effort(
+                    ctx, progress=1.0, total=1.0, message="Done"
+                )
+                fenced, evicted = await state.check_fenced_and_evict(
+                    sandbox.id, sandbox, create_seq
+                )
+                if evicted is not None:
+                    await evicted.close()
+                if fenced:
+                    raise ToolError(
+                        f"Sandbox {sandbox.id} was terminated during creation."
+                    ) from exc
+                return SandboxInfoResponse(
+                    sandbox_id=sandbox.id,
+                    info=None,
+                    warning=warning,
+                )
+            fenced, evicted = await state.check_fenced_and_evict(
+                sandbox.id, sandbox, create_seq
+            )
+            if evicted is not None:
+                await evicted.close()
+            if fenced:
+                raise ToolError(
+                    f"Sandbox {sandbox.id} was terminated during creation."
+                )
+            await _report_progress_best_effort(
+                ctx, progress=1.0, total=1.0, message="Done"
+            )
+            fenced, evicted = await state.check_fenced_and_evict(
+                sandbox.id, sandbox, create_seq
+            )
+            if evicted is not None:
+                await evicted.close()
+            if fenced:
+                raise ToolError(
+                    f"Sandbox {sandbox.id} was terminated during creation."
+                )
+            return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+        finally:
+            if unregistered_sandbox is not None:
+                await unregistered_sandbox.close()
+            if tracked_sandbox_id is not None:
+                await state.finish_id_op(tracked_sandbox_id, create_seq)
+            else:
+                await state.finish_create_op(create_seq)
 
     @tool()
     async def sandbox_connect(
@@ -316,18 +612,62 @@ def register_tools(
         Example:
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
-        sandbox = await Sandbox.connect(
-            sandbox_id,
-            connection_config=_borrowed_config(state),
-            connect_timeout=timedelta(seconds=connect_timeout_seconds),
-            health_check_polling_interval=timedelta(
-                milliseconds=health_check_polling_interval_ms
-            ),
-            skip_health_check=skip_health_check,
+        uses_default_connect = (
+            connect_timeout_seconds == 30
+            and health_check_polling_interval_ms == 200
+            and not skip_health_check
         )
-        await state.add(sandbox)
-        info = await sandbox.get_info()
-        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+        connect_timeout: timedelta | None = None
+        health_check_polling_interval: timedelta | None = None
+        if not uses_default_connect:
+            try:
+                connect_timeout = timedelta(seconds=connect_timeout_seconds)
+                health_check_polling_interval = timedelta(
+                    milliseconds=health_check_polling_interval_ms
+                )
+            except (OverflowError, ValueError) as exc:
+                raise ToolError(
+                    f"Invalid connection duration parameter: {exc}"
+                ) from exc
+        task: asyncio.Task[Sandbox | Exception] | None = None
+        custom_connect_seq: int | None = None
+        custom_connect_unreleased = False
+        async with state.lock:
+            if state.killing.get(sandbox_id, 0) > 0:
+                raise ToolError(f"Sandbox {sandbox_id} is being terminated.")
+            call_seq = state._begin_id_op_unlocked(sandbox_id)
+            if uses_default_connect:
+                task = state.connecting.get(sandbox_id)
+                if task is None:
+                    task = _spawn_default_connect_locked(sandbox_id)
+            else:
+                custom_connect_seq = state._begin_id_op_unlocked(sandbox_id)
+                custom_connect_unreleased = True
+        try:
+            if task is not None:
+                result = await asyncio.shield(task)
+            else:
+                assert custom_connect_seq is not None
+                custom_connect_unreleased = False
+                result = await _connect_and_register(
+                    sandbox_id,
+                    custom_connect_seq,
+                    connect_timeout=connect_timeout,
+                    health_check_polling_interval=health_check_polling_interval,
+                    skip_health_check=skip_health_check,
+                )
+            if isinstance(result, Exception):
+                raise result
+            info = await result.get_info()
+            if await state.is_fenced(sandbox_id, call_seq):
+                raise ToolError(
+                    f"Sandbox {sandbox_id} was terminated while connecting."
+                )
+            return SandboxInfoResponse(sandbox_id=result.id, info=info)
+        finally:
+            if custom_connect_unreleased and custom_connect_seq is not None:
+                await state.finish_id_op(sandbox_id, custom_connect_seq)
+            await state.finish_id_op(sandbox_id, call_seq)
 
     @tool()
     async def sandbox_kill(
@@ -341,20 +681,23 @@ def register_tools(
         Returns:
             {"status": "killed"} when successful.
         """
-        sandbox = await state.remove(sandbox_id)
-        if sandbox is None:
-            manager = await SandboxManager.create(
-                connection_config=_borrowed_config(state)
-            )
-            try:
-                await manager.kill_sandbox(sandbox_id)
-            finally:
-                await manager.close()
-        else:
-            try:
-                await sandbox.kill()
-            finally:
-                await sandbox.close()
+        sandbox = await state.begin_kill(sandbox_id)
+        try:
+            if sandbox is None:
+                manager = await SandboxManager.create(
+                    connection_config=_borrowed_config(state)
+                )
+                try:
+                    await manager.kill_sandbox(sandbox_id)
+                finally:
+                    await manager.close()
+            else:
+                try:
+                    await sandbox.kill()
+                finally:
+                    await sandbox.close()
+        finally:
+            await state.end_kill(sandbox_id)
         return StatusResponse(status="killed")
 
     @tool()
