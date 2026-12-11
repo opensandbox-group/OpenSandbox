@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -356,6 +357,75 @@ async def test_run_in_session_rejects_negative_timeout(timeout: timedelta) -> No
     with pytest.raises(InvalidArgumentException):
         await adapter.run_in_session("sess-1", "pwd", timeout=timeout)
     assert transport.last_request is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "opts,stage,interrupt_status",
+    [
+        (RunCommandOpts(), "running", None),
+        (RunCommandOpts(interrupt_on_cancel=True), "running", 200),
+        (RunCommandOpts(interrupt_on_cancel=True), "running", 500),
+        (RunCommandOpts(interrupt_on_cancel=True), "running", "timeout"),
+        (RunCommandOpts(interrupt_on_cancel=True), "before_init", None),
+        (RunCommandOpts(interrupt_on_cancel=True), "complete", None),
+        (RunCommandOpts(interrupt_on_cancel=True), "error", None),
+        (RunCommandOpts(background=True, interrupt_on_cancel=True), "running", None),
+    ],
+)
+async def test_cancel_running_command(opts, stage, interrupt_status) -> None:
+    waiting = asyncio.Event()
+    stream_closed = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if stage != "before_init":
+                yield b'data: {"type":"init","text":"exec-1","timestamp":1}\n\n'
+            if stage == "complete":
+                yield b'data: {"type":"execution_complete","timestamp":2}\n\n'
+            if stage == "error":
+                yield b'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"1"},"timestamp":2}\n\n'
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            stream_closed.set()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE" and not stream_closed.is_set():
+            pytest.fail("Interrupt started before releasing the SSE connection")
+        requests.append(request)
+        if request.method == "DELETE":
+            if interrupt_status == "timeout":
+                await asyncio.sleep(2)
+                pytest.fail("Interrupt exceeded the configured request timeout")
+            return httpx.Response(interrupt_status or 500)
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, stream=Stream()
+        )
+
+    adapter = CommandsAdapter(
+        ConnectionConfig(
+            protocol="http",
+            transport=httpx.MockTransport(respond),
+            request_timeout=timedelta(milliseconds=100),
+        ),
+        SandboxEndpoint(endpoint="localhost:44772", port=44772),
+    )
+    task = asyncio.create_task(adapter.run("sleep 30", opts=opts))
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert "interrupt_on_cancel" not in json.loads(requests[0].content)
+    expected = [("POST", b"/command")]
+    if interrupt_status is not None:
+        expected.append(("DELETE", b"/command?id=exec-1"))
+    assert [(r.method, r.url.raw_path) for r in requests] == expected
 
 
 class _EarlyCloseAfterCompleteStream(httpx.AsyncByteStream):
