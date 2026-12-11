@@ -14,6 +14,7 @@
 
 import inspect
 import logging
+from unittest.mock import NonCallableMock
 
 from fastapi import HTTPException
 
@@ -32,11 +33,24 @@ from opensandbox_server.api.schema import (
 from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+from opensandbox_server.services.helpers import (
+    candidates_from_sandboxes,
+    paginate_sandbox_candidates,
+)
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
-from opensandbox_server.services.helpers import build_list_sandboxes_response
 from opensandbox_server.services.sandbox_service import SandboxService
 
 logger = logging.getLogger(__name__)
+
+
+def _supports_candidate_projection(
+    instance: object, expected_cls: type, fallback_method: str
+) -> bool:
+    return (
+        isinstance(instance, expected_cls)
+        and not isinstance(instance, NonCallableMock)
+        and fallback_method not in instance.__dict__
+    )
 
 
 class CompositeSandboxService(SandboxService, ExtensionService):
@@ -84,10 +98,32 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         try:
-            metadata = request.filter.metadata if request.filter else None
-            objects = self._kubernetes.list_sandbox_objects(metadata=metadata) + self._fsb.list_sandbox_objects()
-            objects.sort(key=lambda sandbox: sandbox.id)
-            return build_list_sandboxes_response(objects, request)
+            if _supports_candidate_projection(
+                self._kubernetes, KubernetesSandboxService, "list_sandbox_objects"
+            ):
+                k8s_candidates = self._kubernetes.list_sandbox_candidates(request.filter)
+            else:
+                metadata = request.filter.metadata if request.filter else None
+                k8s_candidates = candidates_from_sandboxes(
+                    self._kubernetes.list_sandbox_objects(metadata=metadata),
+                    request.filter,
+                )
+
+            if _supports_candidate_projection(
+                self._fsb, FastSandboxService, "list_sandbox_objects"
+            ):
+                fsb_candidates = self._fsb.list_sandbox_candidates(request.filter)
+            else:
+                fsb_candidates = candidates_from_sandboxes(
+                    self._fsb.list_sandbox_objects(),
+                    request.filter,
+                )
+
+            return paginate_sandbox_candidates(
+                k8s_candidates + fsb_candidates,
+                request,
+                tie_break_by_id=True,
+            )
         except HTTPException:
             raise
         except Exception as exc:

@@ -33,7 +33,23 @@ def _is_opensandbox_label(label_key: str) -> bool:
     return label_key.split("/", 1)[0] == "opensandbox.io"
 
 
-def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandbox:
+def _workload_matches_metadata(
+    labels: Any,
+    metadata_filter: dict[str, str],
+) -> bool:
+    if not isinstance(labels, dict):
+        return not metadata_filter
+    for key, value in metadata_filter.items():
+        if _is_opensandbox_label(key) or labels.get(key) != value:
+            return False
+    return True
+
+
+def _build_sandbox_from_workload(
+    workload: Any,
+    workload_provider: Any,
+    status_info: Optional[dict[str, Any]] = None,
+) -> Sandbox:
     if isinstance(workload, dict):
         metadata = workload.get("metadata", {})
         spec = workload.get("spec", {})
@@ -50,7 +66,11 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
     sandbox_id = labels.get(SANDBOX_ID_LABEL, "")
     snapshot_id = labels.get(SANDBOX_SNAPSHOT_ID_LABEL)
     expires_at = workload_provider.get_expiration(workload)
-    status_info = workload_provider.get_status(workload)
+    resolved_status: dict[str, Any] = (
+        workload_provider.get_status(workload)
+        if status_info is None
+        else status_info
+    )
 
     user_metadata = {
         k: v for k, v in labels.items() if not _is_opensandbox_label(k)
@@ -81,10 +101,10 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
     return Sandbox(
         id=sandbox_id,
         status=SandboxStatus(
-            state=status_info["state"],
-            reason=status_info["reason"],
-            message=status_info["message"],
-            last_transition_at=status_info["last_transition_at"],
+            state=resolved_status["state"],
+            reason=resolved_status["reason"],
+            message=resolved_status["message"],
+            last_transition_at=resolved_status["last_transition_at"],
         ),
         created_at=creation_timestamp,
         expires_at=expires_at,

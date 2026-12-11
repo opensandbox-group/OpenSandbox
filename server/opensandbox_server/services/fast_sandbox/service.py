@@ -29,6 +29,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from functools import partial
 from threading import Lock
 from typing import Optional
 
@@ -48,6 +49,7 @@ from opensandbox_server.api.schema import (
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
     Sandbox,
+    SandboxFilter,
     SandboxStatus,
 )
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig
@@ -96,7 +98,11 @@ from opensandbox_server.services.fast_sandbox.cr_reader import (
     SandboxCRReader,
     pool_not_found,
 )
-from opensandbox_server.services.fast_sandbox.cr_mapping import sandbox_from_cr
+from opensandbox_server.services.fast_sandbox.cr_mapping import (
+    cr_matches_metadata,
+    cr_state_from_cr,
+    sandbox_from_cr,
+)
 from opensandbox_server.services.fast_sandbox.network_policy import (
     normalized_policy,
 )
@@ -107,7 +113,12 @@ from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as p
 from opensandbox_server.services.fast_sandbox.status_mapping import map_reason, map_state
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.k8s.client import K8sClient
-from opensandbox_server.services.helpers import build_list_sandboxes_response
+from opensandbox_server.services.helpers import (
+    SandboxListCandidate,
+    normalize_desired_states,
+    paginate_sandbox_candidates,
+    parse_candidate_created_at,
+)
 from opensandbox_server.services.validators import (
     ensure_future_expiration,
     ensure_timeout_within_limit,
@@ -687,11 +698,39 @@ class FastSandboxService(SandboxService, ExtensionService):
                     raise
         raise self._fastpath_http_error(FastPathNotFound("NOT_FOUND", "Sandbox not found."))
 
+    def list_sandbox_candidates(
+        self, filter_: Optional[SandboxFilter] = None
+    ) -> list[SandboxListCandidate]:
+        metadata_filter = filter_.metadata if filter_ and filter_.metadata else None
+        desired_states = normalize_desired_states(filter_)
+        candidates: list[SandboxListCandidate] = []
+        for cr in self._cr_reader.list(self._resolve_namespace()):
+            if metadata_filter is not None and not cr_matches_metadata(
+                cr, metadata_filter
+            ):
+                continue
+            if (
+                desired_states is not None
+                and cr_state_from_cr(cr).lower() not in desired_states
+            ):
+                continue
+            metadata = cr["metadata"]
+            candidates.append(
+                SandboxListCandidate(
+                    sandbox_id=metadata["name"],
+                    created_at=parse_candidate_created_at(metadata["creationTimestamp"]),
+                    hydrate=partial(sandbox_from_cr, cr),
+                )
+            )
+        return candidates
+
     def list_sandbox_objects(self) -> list[Sandbox]:
         return [sandbox_from_cr(cr) for cr in self._cr_reader.list(self._resolve_namespace())]
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
-        return build_list_sandboxes_response(self.list_sandbox_objects(), request)
+        return paginate_sandbox_candidates(
+            self.list_sandbox_candidates(request.filter), request
+        )
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.
