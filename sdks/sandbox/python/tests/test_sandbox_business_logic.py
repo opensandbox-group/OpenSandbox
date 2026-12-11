@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -37,7 +39,7 @@ from opensandbox.models.sandboxes import (
     SandboxLifecycle,
     SandboxOrigin,
 )
-from opensandbox.sandbox import Sandbox
+from opensandbox.sandbox import Sandbox, _LazyEgressService
 
 
 class _SandboxServiceStub:
@@ -522,6 +524,48 @@ async def test_lazy_egress_singleflight_and_retry_after_failure(
     await sandbox.close()
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="requires asyncio.eager_task_factory"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lookup_error", "expected_error"),
+    [
+        (RuntimeError, SandboxInternalException),
+        (asyncio.CancelledError, asyncio.CancelledError),
+    ],
+)
+async def test_lazy_egress_retries_after_eager_lookup_failure(
+    lookup_error: type[BaseException], expected_error: type[BaseException]
+) -> None:
+    lookup = AsyncMock(
+        side_effect=[
+            lookup_error("transient lookup failure"),
+            SandboxEndpoint(endpoint="sbx.internal:18080"),
+        ]
+    )
+    sandbox_service = Mock(get_sandbox_endpoint=lookup)
+    factory = Mock()
+    factory.create_egress_service.return_value = _EgressServiceStub()
+    egress = _LazyEgressService(
+        "sbx-1", sandbox_service, factory, use_server_proxy=False
+    )
+
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        with pytest.raises(expected_error):
+            await egress.get_policy()
+        policy = await egress.get_policy()
+    finally:
+        loop.set_task_factory(previous_factory)
+
+    assert policy.default_action == "deny"
+    assert lookup.await_count == 2
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires asyncio.timeout")
 @pytest.mark.asyncio
 async def test_lazy_egress_immediate_retry_after_timeout_cancellation_launches_fresh_task(
     monkeypatch: pytest.MonkeyPatch,

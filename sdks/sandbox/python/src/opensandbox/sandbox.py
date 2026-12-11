@@ -118,7 +118,9 @@ class _LazyEgressService(Egress):
         task = self._inflight
         if task is None:
             task = asyncio.create_task(self._init_once())
-            self._inflight = task
+            # Eager tasks can finish before _init_once can clear this slot.
+            if not task.done():
+                self._inflight = task
         self._waiters += 1
         cancelled = False
         try:
