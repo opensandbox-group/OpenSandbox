@@ -521,7 +521,7 @@ class DockerNetworkingMixin:
             logger.warning(f"sandbox={sandbox_id} | failed to list egress sidecar: {exc}")
             return
         if not all(
-            self._is_own_container(container.attrs.get("Config", {}).get("Labels") or {})
+            self._is_own_resource(container.attrs.get("Config", {}).get("Labels") or {})
             for container in containers
         ):
             # A sandbox of another server on this Docker daemon (docker.instance_id): its
@@ -547,7 +547,9 @@ class DockerNetworkingMixin:
                 )
 
         # The shared runtime volume can outlive a successfully removed app.
-        # Removal is best effort and still checks the server-managed label.
+        # Removal is best effort and removes only a volume this server created
+        # (`_cleanup_managed_volumes`): with no sidecar left, its labels are the
+        # only record of which server it belongs to.
         self._cleanup_managed_volumes(sandbox_id, [f"opensandbox-runtime-{sandbox_id}"])
 
     def _start_egress_sidecar(

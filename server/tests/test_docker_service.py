@@ -6710,6 +6710,106 @@ def test_egress_sidecar_cleanup_leaves_other_instances_alone():
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
+def test_delete_of_another_instances_sandbox_leaves_its_runtime_volume(mock_docker):
+    """Deleting another server's sandbox id answers 404 here. Once that sandbox's sidecar is
+    gone, the cleanup that follows the 404 finds no container of either server, and only the
+    runtime volume's own label shows that the volume is the other server's."""
+    theirs = _labelled_container({SANDBOX_ID_LABEL: "sbx-b", SANDBOX_INSTANCE_ID_LABEL: "team-b"})
+    mock_client = MagicMock()
+    mock_client.containers.get.return_value = theirs
+    mock_client.containers.list.side_effect = lambda **kwargs: (
+        [theirs] if kwargs.get("filters", {}).get("label") == f"{SANDBOX_ID_LABEL}=sbx-b" else []
+    )
+    mock_client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_INSTANCE_ID_LABEL: "team-b"}
+    }
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config("team-a"))
+
+    with pytest.raises(HTTPException) as exc_info:
+        service.delete_sandbox("sbx-b")
+
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+    theirs.remove.assert_not_called()
+    mock_client.api.inspect_volume.assert_called_once_with("opensandbox-runtime-sbx-b")
+    mock_client.api.remove_volume.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "volume_labels", "removed"),
+    [
+        ("team-a", {SANDBOX_INSTANCE_ID_LABEL: "team-a"}, True),
+        ("team-a", {SANDBOX_INSTANCE_ID_LABEL: "team-b"}, False),
+        ("team-a", {}, False),
+        # Unset: the volumes created without an instance id, as before it existed.
+        (None, {}, True),
+        (None, {SANDBOX_INSTANCE_ID_LABEL: ""}, True),
+        (None, {SANDBOX_INSTANCE_ID_LABEL: "team-b"}, False),
+    ],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_cleanup_managed_volumes_removes_only_its_own_instances(
+    mock_docker, instance_id, volume_labels, removed
+):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", **volume_labels}
+    }
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+
+    service._cleanup_managed_volumes("sbx-1", ["opensandbox-runtime-sbx-1"])
+
+    expected = [call("opensandbox-runtime-sbx-1")] if removed else []
+    assert mock_client.api.remove_volume.call_args_list == expected
+
+
+@pytest.mark.parametrize("instance_id", ["team-a", None])
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_auto_created_pvc_volume_records_the_instance_id(mock_docker, instance_id):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.inspect_volume.side_effect = [
+        DockerNotFound("volume not found"),
+        {"Name": "my-volume", "Driver": "local"},
+    ]
+    mock_docker.from_env.return_value = mock_client
+    service = DockerSandboxService(config=_instance_app_config(instance_id))
+
+    service._validate_pvc_volume(
+        Volume(name="data", pvc=PVC(claim_name="my-volume"), mount_path="/mnt/data", read_only=False)
+    )
+
+    labels = mock_client.api.create_volume.call_args.kwargs["labels"]
+    assert labels[SANDBOX_MANAGED_VOLUMES_LABEL] == "server"
+    assert labels.get(SANDBOX_INSTANCE_ID_LABEL) == instance_id
+
+
+@pytest.mark.asyncio
+async def test_runtime_volume_records_the_instance_id_and_is_removed_as_its_own(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    service.app_config.docker.instance_id = "team-a"
+    own_labels = {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_INSTANCE_ID_LABEL: "team-a"}
+    client.api.inspect_volume.return_value = {"Labels": own_labels}
+    error = _egress_sidecar_start_error(APIError("permission denied while starting container"))
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", side_effect=egress_port_binding_sets[:1]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar", side_effect=[error]) as start,
+        pytest.raises(HTTPException),
+    ):
+        await service.create_sandbox(request)
+
+    runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
+    client.volumes.create.assert_called_once_with(name=runtime_volume, labels=own_labels)
+    client.api.remove_volume.assert_called_once_with(runtime_volume)
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
 def test_get_container_by_sandbox_id_maps_empty_fallback_to_404(
     mock_docker: MagicMock,
 ) -> None:

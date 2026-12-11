@@ -247,13 +247,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 f"sandbox={op_id} | action={action} | duration={elapsed_ms:.2f}"
             )
 
-    def _is_own_container(self, labels: dict[str, str]) -> bool:
-        """Whether a sandbox or egress sidecar container belongs to this server.
+    def _is_own_resource(self, labels: dict[str, str]) -> bool:
+        """Whether a sandbox or egress sidecar container, or a named volume the server created,
+        belongs to this server.
 
-        Servers that share one Docker daemon label their containers with their own
-        ``docker.instance_id`` and manage only the containers with the same value. An unset
-        instance id matches the containers created without one; an empty value is a label
-        inherited from a snapshot image and blanked at create.
+        Servers that share one Docker daemon label their containers and volumes with their own
+        ``docker.instance_id`` and manage only the ones with the same value. An unset instance
+        id matches the ones created without one; an empty value is a label inherited from a
+        snapshot image and blanked at create.
         """
         return (labels.get(SANDBOX_INSTANCE_ID_LABEL) or None) == self.app_config.docker.instance_id
 
@@ -267,7 +268,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             if container is not None:
                 labels = container.attrs.get("Config", {}).get("Labels") or {}
-                if labels.get(SANDBOX_ID_LABEL) == sandbox_id and self._is_own_container(labels):
+                if labels.get(SANDBOX_ID_LABEL) == sandbox_id and self._is_own_resource(labels):
                     return container
 
             # Preserve lookup for managed containers with a nonstandard name.
@@ -296,7 +297,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         containers = [
             candidate
             for candidate in containers
-            if self._is_own_container(candidate.attrs.get("Config", {}).get("Labels") or {})
+            if self._is_own_resource(candidate.attrs.get("Config", {}).get("Labels") or {})
         ]
         if not containers:
             raise HTTPException(
@@ -316,7 +317,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return [
             sidecar
             for sidecar in sidecars
-            if self._is_own_container(sidecar.attrs.get("Config", {}).get("Labels") or {})
+            if self._is_own_resource(sidecar.attrs.get("Config", {}).get("Labels") or {})
         ]
 
     def _schedule_expiration(
@@ -510,7 +511,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         # pass 2 so that ref counts are fully populated before any release.
         for container in containers:
             labels = container.attrs.get("Config", {}).get("Labels") or {}
-            if not self._is_own_container(labels):
+            if not self._is_own_resource(labels):
                 # Another server on this daemon tracks its own renewals: expiring or
                 # cleaning up its containers from here would end its live sandboxes.
                 continue
@@ -863,7 +864,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 ):
                     self.docker_client.volumes.create(
                         name=runtime_volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+                        labels=self._managed_volume_labels(),
                     )
                 auto_created_volumes = list(auto_created_volumes or [])
                 auto_created_volumes.append(runtime_volume_name)
@@ -1140,7 +1141,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container_id = summary.get("Id")
             summary_labels = summary.get("Labels") or {}
             sandbox_id = summary_labels.get(SANDBOX_ID_LABEL)
-            if not container_id or not sandbox_id or not self._is_own_container(summary_labels):
+            if not container_id or not sandbox_id or not self._is_own_resource(summary_labels):
                 continue
             try:
                 container = self.docker_client.containers.get(container_id)
