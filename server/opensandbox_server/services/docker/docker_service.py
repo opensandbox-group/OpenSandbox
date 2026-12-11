@@ -23,7 +23,7 @@ import time
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
@@ -125,6 +125,10 @@ from opensandbox_server.services.validators import (
     ensure_timeout_within_limit,
 )
 logger = logging.getLogger(__name__)
+
+
+class _ProvisionCancelledError(Exception):
+    """Internal sentinel raised when create_sandbox is cancelled in flight."""
 
 class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVolumesMixin, DockerNetworkingMixin, DockerContainerOpsMixin, OSSFSMixin, SandboxService, ExtensionService):
     def __init__(self, config: Optional[AppConfig] = None):
@@ -672,41 +676,127 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         sandbox_id, created_at, expires_at = self._prepare_creation_context(request)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[CreateSandboxResponse] = loop.create_future()
+        cancel_event = Event()
+        delivery_done = Event()
+        handoff_lock = Lock()
+        handoff_state = {"cancelled": False, "delivered": False}
+        provisioned_resources: dict[str, Any] = {}
+
+        def _rollback_after_provision() -> None:
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._rollback_provisioned_resources(
+                    sandbox_id,
+                    container=provisioned_resources.get("container"),
+                    sidecar_container=provisioned_resources.get("sidecar_container"),
+                    labels=provisioned_resources.get("labels"),
+                    ossfs_mount_keys=provisioned_resources.get("ossfs_mount_keys"),
+                    managed_volumes=provisioned_resources.get("managed_volumes"),
+                    remove_expiration=True,
+                    has_expiration=expires_at is not None,
+                )
+
+        def _deliver_result(res: CreateSandboxResponse) -> None:
+            try:
+                with handoff_lock:
+                    if (
+                        not handoff_state["cancelled"]
+                        and not future.cancelled()
+                        and not future.done()
+                    ):
+                        future.set_result(res)
+                        handoff_state["delivered"] = True
+            finally:
+                delivery_done.set()
+
+        def _deliver_exception(exc: BaseException) -> None:
+            with handoff_lock:
+                if (
+                    not handoff_state["cancelled"]
+                    and not future.cancelled()
+                    and not future.done()
+                ):
+                    future.set_exception(exc)
 
         def _run() -> None:
             auto_created_volumes: list[str] = []
             try:
+                if cancel_event.is_set():
+                    raise _ProvisionCancelledError()
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
-                # create removes them below.
+                # or cancelled create removes them below.
                 pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)
+                if cancel_event.is_set():
+                    raise _ProvisionCancelledError()
                 result = self._provision_sandbox(
                     sandbox_id, request, created_at, expires_at, resource_limits,
                     pvc_inspect_cache, auto_created_volumes,
                     sandbox_env=sandbox_env, egress_env=egress_env,
+                    cancel_event=cancel_event,
+                    provisioned_resources=provisioned_resources,
                 )
-                loop.call_soon_threadsafe(future.set_result, result)
+                try:
+                    loop.call_soon_threadsafe(_deliver_result, result)
+                except RuntimeError:
+                    pass
+                else:
+                    while not delivery_done.wait(timeout=0.05):
+                        if loop.is_closed():
+                            break
+                with handoff_lock:
+                    was_delivered = handoff_state["delivered"]
+                    if not was_delivered:
+                        handoff_state["cancelled"] = True
+                if not was_delivered:
+                    logger.info(
+                        f"sandbox={sandbox_id} | create_sandbox cancelled before result "
+                        "delivery; rolling back provisioned resources"
+                    )
+                    _rollback_after_provision()
             except BaseException as exc:
                 # _provision_sandbox only removes these when it fails inside its
                 # main try block. Earlier failures (the image pull, request
-                # checks) would leak them, and delete_sandbox never runs for a
-                # sandbox that was never created. Removal is idempotent, and a
-                # cleanup error must not keep exc from reaching the caller.
-                try:
-                    self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning(
-                        f"sandbox={sandbox_id} | failed to clean up volumes "
-                        f"after create failure: {cleanup_exc}"
+                # checks, cancellation) would leak them, and delete_sandbox
+                # never runs for a sandbox that was never created. Removal is
+                # idempotent, and a cleanup error must not keep exc from
+                # reaching the caller.
+                if auto_created_volumes and not provisioned_resources.get("volumes_cleaned"):
+                    try:
+                        self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning(
+                            f"sandbox={sandbox_id} | failed to clean up volumes "
+                            f"after create failure: {cleanup_exc}"
+                        )
+                if isinstance(exc, _ProvisionCancelledError):
+                    logger.info(
+                        f"sandbox={sandbox_id} | aborted Docker sandbox provisioning "
+                        "after cancellation"
                     )
+                    return
                 try:
-                    loop.call_soon_threadsafe(future.set_exception, exc)
+                    loop.call_soon_threadsafe(_deliver_exception, exc)
                 except RuntimeError:
                     pass
 
         Thread(target=_run, daemon=True).start()
         try:
             return await future
+        except asyncio.CancelledError:
+            cancel_event.set()
+            with handoff_lock:
+                handoff_state["cancelled"] = True
+                already_delivered = handoff_state["delivered"]
+            if already_delivered:
+                # Cancellation arrived after future.set_result() succeeded but
+                # before this coroutine resumed; roll back off the event loop so
+                # the just-created sandbox is not orphaned.
+                logger.info(
+                    f"sandbox={sandbox_id} | create_sandbox cancelled after result "
+                    "delivery; scheduling rollback of provisioned resources"
+                )
+                Thread(target=_rollback_after_provision, daemon=True).start()
+            raise
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -715,6 +805,90 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": str(e),
                 },
             ) from e
+
+    def _rollback_provisioned_resources(
+        self,
+        sandbox_id: str,
+        *,
+        container: Any = None,
+        sidecar_container: Any = None,
+        labels: Optional[Dict[str, str]] = None,
+        ossfs_mount_keys: Optional[list[str]] = None,
+        managed_volumes: Optional[list[str]] = None,
+        remove_expiration: bool = False,
+        has_expiration: bool = False,
+    ) -> None:
+        """Best-effort teardown for a sandbox whose creation failed or was cancelled."""
+        if remove_expiration:
+            try:
+                self._remove_expiration_tracking(sandbox_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to remove expiration tracking "
+                    f"during rollback: {exc}"
+                )
+
+        container_already_gone = False
+        if container is not None:
+            try:
+                with self._docker_operation("rollback sandbox container", sandbox_id):
+                    container.remove(force=True)
+            except DockerNotFound:
+                container_already_gone = True
+            except DockerException as exc:
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to remove container during rollback: {exc}"
+                )
+
+        if sidecar_container is not None:
+            try:
+                sidecar_container.remove(force=True)
+            except DockerNotFound:
+                pass
+            except DockerException as cleanup_exc:
+                logger.warning(
+                    f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
+                )
+
+        if labels is not None:
+            try:
+                self._cleanup_windows_oem_volume(sandbox_id, labels)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to clean up windows OEM volume "
+                    f"during rollback: {exc}"
+                )
+
+        # If a scheduled expiration reaper already removed the container before
+        # post-delivery cancellation acquired the lifecycle lock, it also
+        # released the OSSFS mount ref counts; skip releasing them a second time.
+        skip_ossfs_release = remove_expiration and has_expiration and container_already_gone
+        if ossfs_mount_keys and not skip_ossfs_release:
+            try:
+                self._release_ossfs_mounts(ossfs_mount_keys)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to release OSSFS mounts "
+                    f"during rollback: {exc}"
+                )
+
+        if managed_volumes:
+            try:
+                self._cleanup_managed_volumes(sandbox_id, managed_volumes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to clean up volumes "
+                    f"during rollback: {exc}"
+                )
+
+        if remove_expiration:
+            try:
+                self._metadata_store.delete(sandbox_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to delete metadata "
+                    f"during rollback: {exc}"
+                )
 
     def _prepare_resource_limits(
         self, request: CreateSandboxRequest
@@ -741,7 +915,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         auto_created_volumes: Optional[list[str]] = None,
         sandbox_env: Optional[Dict[str, Optional[str]]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
+        cancel_event: Optional[Event] = None,
+        provisioned_resources: Optional[dict[str, Any]] = None,
     ) -> CreateSandboxResponse:
+        def _raise_if_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _ProvisionCancelledError()
+
+        _raise_if_cancelled()
         if sandbox_env is None and egress_env is None:
             sandbox_env, egress_env = split_egress_env(request.env)
         patched_request = request.model_copy(update={"env": sandbox_env or None})
@@ -752,6 +933,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 auto_created_volumes, separators=(",", ":"),
             )
         image_uri, auth_config = self._resolve_image_auth(request, sandbox_id)
+        _raise_if_cancelled()
         mem_limit, nano_cpus, gpu_count, disk_quota = resource_limits
         egress_token: Optional[str] = None
         requested_windows_profile = is_windows_platform(request.platform)
@@ -796,6 +978,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         if requested_windows_profile:
             validate_windows_runtime_prerequisites()
 
+        _raise_if_cancelled()
         # Prepare OSSFS mounts first so binds can reference mounted host paths.
         ossfs_mount_keys = self._prepare_ossfs_mounts(request.volumes)
         if ossfs_mount_keys:
@@ -804,10 +987,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 separators=(",", ":"),
             )
 
+        created_container = None
         sidecar_container = None
         reserved_port_bindings: dict[str, tuple[str, int]] = {}
         runtime_volume_name: Optional[str] = None
         try:
+            _raise_if_cancelled()
             # For dockur/windows profile, resourceLimits are translated to
             # guest envs (RAM_SIZE/CPU_CORES/DISK_SIZE). Avoid applying
             # container cgroup memory/cpu limits to the outer Linux container,
@@ -846,6 +1031,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     auto_created_volumes,
                     separators=(",", ":"),
                 )
+                _raise_if_cancelled()
                 if credential_proxy_enabled:
                     environment = [
                         entry
@@ -858,6 +1044,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 labels[SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY] = egress_token
                 attempt = 1
                 while True:
+                    _raise_if_cancelled()
                     sidecar_port_bindings = allocate_port_bindings(
                         [*exposed_ports, "18080"],
                         min_port=self.app_config.docker.port_range_min,
@@ -900,6 +1087,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         release_port_bindings(reserved_port_bindings)
                         reserved_port_bindings = {}
                         attempt += 1
+                _raise_if_cancelled()
                 labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] = str(host_execd_port)
                 labels[SANDBOX_HTTP_PORT_LABEL] = str(host_http_port)
                 host_config_kwargs = self._base_host_config_kwargs(
@@ -994,6 +1182,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             if self.network_mode != HOST_NETWORK_MODE and not attach_egress:
                 for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS):
+                    _raise_if_cancelled()
                     try:
                         created_container = self._create_and_start_container(
                             sandbox_id,
@@ -1036,6 +1225,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                             continue
                         raise
             else:
+                _raise_if_cancelled()
                 created_container = self._create_and_start_container(
                     sandbox_id,
                     image_uri,
@@ -1047,42 +1237,54 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     request.platform,
                     unconfine_system_paths=isolation_requested,
                 )
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            response = CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expiresAt=expires_at,
+                createdAt=created_at,
+                entrypoint=request.entrypoint,
+            )
+            _raise_if_cancelled()
         except Exception:
-            if sidecar_container is not None:
-                try:
-                    sidecar_container.remove(force=True)
-                except DockerException as cleanup_exc:
-                    logger.warning(
-                        f"Failed to cleanup egress sidecar for sandbox {sandbox_id}: {cleanup_exc}"
-                    )
-            self._release_ossfs_mounts(ossfs_mount_keys)
-            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes or [])
+            if provisioned_resources is not None:
+                provisioned_resources["volumes_cleaned"] = True
+            self._rollback_provisioned_resources(
+                sandbox_id,
+                container=created_container,
+                sidecar_container=sidecar_container,
+                labels=labels,
+                ossfs_mount_keys=ossfs_mount_keys,
+                managed_volumes=auto_created_volumes or [],
+                remove_expiration=False,
+            )
             raise
         finally:
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
-
+        if provisioned_resources is not None:
+            provisioned_resources.update(
+                {
+                    "container": created_container,
+                    "sidecar_container": sidecar_container,
+                    "labels": labels,
+                    "ossfs_mount_keys": list(ossfs_mount_keys),
+                    "managed_volumes": list(auto_created_volumes or []),
+                }
+            )
         if expires_at is not None:
             self._schedule_expiration(sandbox_id, expires_at)
-
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expiresAt=expires_at,
-            createdAt=created_at,
-            entrypoint=request.entrypoint,
-        )
+        return response
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.
