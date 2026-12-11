@@ -173,6 +173,8 @@ Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground com
 
 `CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
 
+`Sandbox.ExecuteCode`, `CodeInterpreter.Execute`, and `CodeInterpreter.ExecuteInContext` return `ErrIncompleteCode` when the stream ends normally without an `execution_complete` or execution `error` event. The returned `Execution` retains the output and results collected so far. Check the error before treating those results as final. An execution `error` event populates `Execution.Error`. Both terminal event types retain output received through EOF.
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations
