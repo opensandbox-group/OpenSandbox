@@ -199,6 +199,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._expiration_timers: Dict[str, Timer] = {}
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
+        self._in_flight_ossfs_mounts: Dict[str, list[str]] = {}
         self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._restore_existing_sandboxes()
 
@@ -380,6 +381,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 self._remove_expiration_tracking(sandbox_id)
                 self._cleanup_windows_oem_volume(sandbox_id, None)
                 if fallback_mount_keys:
+                    self._clear_in_flight_ossfs_mounts(sandbox_id)
                     self._release_ossfs_mounts(fallback_mount_keys)
                 self._metadata_store.delete(sandbox_id)
             else:
@@ -450,6 +452,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
+        self._clear_in_flight_ossfs_mounts(sandbox_id)
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)
@@ -689,10 +692,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     container=provisioned_resources.get("container"),
                     sidecar_container=provisioned_resources.get("sidecar_container"),
                     labels=provisioned_resources.get("labels"),
-                    ossfs_mount_keys=provisioned_resources.get("ossfs_mount_keys"),
                     managed_volumes=provisioned_resources.get("managed_volumes"),
                     remove_expiration=True,
-                    has_expiration=expires_at is not None,
                 )
 
         def _deliver_result(res: CreateSandboxResponse) -> None:
@@ -781,7 +782,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         Thread(target=_run, daemon=True).start()
         try:
-            return await future
+            result = await future
         except asyncio.CancelledError:
             cancel_event.set()
             with handoff_lock:
@@ -805,6 +806,24 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": str(e),
                 },
             ) from e
+        self._clear_in_flight_ossfs_mounts(sandbox_id)
+        return result
+
+    def _track_in_flight_ossfs_mounts(
+        self, sandbox_id: str, mount_keys: list[str]
+    ) -> None:
+        if not mount_keys:
+            return
+        with self._ossfs_mount_lock:
+            self._in_flight_ossfs_mounts[sandbox_id] = list(mount_keys)
+
+    def _clear_in_flight_ossfs_mounts(self, sandbox_id: str) -> None:
+        with self._ossfs_mount_lock:
+            self._in_flight_ossfs_mounts.pop(sandbox_id, None)
+
+    def _claim_in_flight_ossfs_mounts(self, sandbox_id: str) -> list[str]:
+        with self._ossfs_mount_lock:
+            return self._in_flight_ossfs_mounts.pop(sandbox_id, [])
 
     def _rollback_provisioned_resources(
         self,
@@ -813,10 +832,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         container: Any = None,
         sidecar_container: Any = None,
         labels: Optional[Dict[str, str]] = None,
-        ossfs_mount_keys: Optional[list[str]] = None,
         managed_volumes: Optional[list[str]] = None,
         remove_expiration: bool = False,
-        has_expiration: bool = False,
     ) -> None:
         """Best-effort teardown for a sandbox whose creation failed or was cancelled."""
         if remove_expiration:
@@ -828,13 +845,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     f"during rollback: {exc}"
                 )
 
-        container_already_gone = False
         if container is not None:
             try:
                 with self._docker_operation("rollback sandbox container", sandbox_id):
                     container.remove(force=True)
             except DockerNotFound:
-                container_already_gone = True
+                pass
             except DockerException as exc:
                 logger.warning(
                     f"sandbox={sandbox_id} | failed to remove container during rollback: {exc}"
@@ -859,11 +875,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     f"during rollback: {exc}"
                 )
 
-        # If a scheduled expiration reaper already removed the container before
-        # post-delivery cancellation acquired the lifecycle lock, it also
-        # released the OSSFS mount ref counts; skip releasing them a second time.
-        skip_ossfs_release = remove_expiration and has_expiration and container_already_gone
-        if ossfs_mount_keys and not skip_ossfs_release:
+        # Only release OSSFS mount ref counts if teardown (delete_sandbox or
+        # _expire_sandbox_locked) has not already released them for this sandbox.
+        ossfs_mount_keys = self._claim_in_flight_ossfs_mounts(sandbox_id)
+        if ossfs_mount_keys:
             try:
                 self._release_ossfs_mounts(ossfs_mount_keys)
             except Exception as exc:  # noqa: BLE001
@@ -982,6 +997,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         # Prepare OSSFS mounts first so binds can reference mounted host paths.
         ossfs_mount_keys = self._prepare_ossfs_mounts(request.volumes)
         if ossfs_mount_keys:
+            self._track_in_flight_ossfs_mounts(sandbox_id, ossfs_mount_keys)
             labels[SANDBOX_OSSFS_MOUNTS_LABEL] = json.dumps(
                 ossfs_mount_keys,
                 separators=(",", ":"),
@@ -1258,15 +1274,25 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except Exception:
             if provisioned_resources is not None:
                 provisioned_resources["volumes_cleaned"] = True
-            self._rollback_provisioned_resources(
-                sandbox_id,
-                container=created_container,
-                sidecar_container=sidecar_container,
-                labels=labels,
-                ossfs_mount_keys=ossfs_mount_keys,
-                managed_volumes=auto_created_volumes or [],
-                remove_expiration=False,
-            )
+            if created_container is not None:
+                with self._sandbox_lifecycle_lock(sandbox_id):
+                    self._rollback_provisioned_resources(
+                        sandbox_id,
+                        container=created_container,
+                        sidecar_container=sidecar_container,
+                        labels=labels,
+                        managed_volumes=auto_created_volumes or [],
+                        remove_expiration=False,
+                    )
+            else:
+                self._rollback_provisioned_resources(
+                    sandbox_id,
+                    container=None,
+                    sidecar_container=sidecar_container,
+                    labels=labels,
+                    managed_volumes=auto_created_volumes or [],
+                    remove_expiration=False,
+                )
             raise
         finally:
             if reserved_port_bindings:
@@ -1278,10 +1304,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "container": created_container,
                     "sidecar_container": sidecar_container,
                     "labels": labels,
-                    "ossfs_mount_keys": list(ossfs_mount_keys),
                     "managed_volumes": list(auto_created_volumes or []),
                 }
             )
+        else:
+            self._clear_in_flight_ossfs_mounts(sandbox_id)
         if expires_at is not None:
             self._schedule_expiration(sandbox_id, expires_at)
         return response
@@ -1445,6 +1472,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._remove_expiration_tracking(sandbox_id)
         self._cleanup_egress_sidecar(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
+        self._clear_in_flight_ossfs_mounts(sandbox_id)
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)

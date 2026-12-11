@@ -7312,3 +7312,103 @@ class TestDockerCreateCancellationRollback:
             await asyncio.sleep(0.05)
 
         assert loop_exceptions == []
+
+    @pytest.mark.asyncio
+    async def test_post_delivery_cancellation_after_concurrent_delete_does_not_double_release_ossfs(
+        self, egress_port_retry_sandbox, egress_port_binding_sets
+    ):
+        """Concurrent delete_sandbox on a no-timeout sandbox must not double-decrement shared OSSFS refs."""
+        service, request, _client = egress_port_retry_sandbox
+        request = request.model_copy(update={"timeout": None})
+        loop = asyncio.get_running_loop()
+        loop_exceptions = self._record_loop_exceptions(loop)
+
+        shared_mount_key = "/mnt/ossfs/shared-bucket"
+        # Another active sandbox already holds a reference to this shared mount.
+        service._ossfs_mount_ref_counts[shared_mount_key] = 1
+
+        sidecar = MagicMock()
+        sidecar.id = "sidecar-concurrent-del"
+        main_container = MagicMock()
+        main_container.id = "main-concurrent-del"
+        main_container.attrs = {"Config": {"Labels": {}}}
+        created_labels: dict[str, str] = {}
+
+        rollback_finished = threading.Event()
+        original_rollback = service._rollback_provisioned_resources
+        original_release = service._release_ossfs_mounts
+        original_call_soon = loop.call_soon_threadsafe
+        released_calls: list[list[str]] = []
+
+        def fake_prepare_ossfs(_volumes):
+            with service._ossfs_mount_lock:
+                service._ossfs_mount_ref_counts[shared_mount_key] = (
+                    service._ossfs_mount_ref_counts.get(shared_mount_key, 0) + 1
+                )
+            return [shared_mount_key]
+
+        def spy_release_ossfs(mount_keys):
+            released_calls.append(list(mount_keys))
+            return original_release(mount_keys)
+
+        def fake_create_container(
+            sandbox_id,
+            image_uri,
+            entrypoint,
+            labels,
+            *_args,
+            **_kwargs,
+        ):
+            created_labels.update(labels)
+            main_container.attrs = {"Config": {"Labels": dict(labels)}}
+            return main_container
+
+        def tracked_rollback(*args, **kwargs):
+            try:
+                return original_rollback(*args, **kwargs)
+            finally:
+                rollback_finished.set()
+
+        def intercept_call_soon(callback, *args, **kwargs):
+            if getattr(callback, "__name__", "") == "_deliver_result":
+                def deliver_delete_and_cancel():
+                    callback(*args, **kwargs)
+                    sandbox_id = args[0].id
+                    # Concurrent DELETE runs before the cancelled create coroutine
+                    # resumes: it removes the container and releases OSSFS mounts.
+                    service.delete_sandbox(sandbox_id)
+                    main_container.remove.side_effect = DockerNotFound("already deleted")
+                    task.cancel()
+
+                return original_call_soon(deliver_delete_and_cancel)
+            return original_call_soon(callback, *args, **kwargs)
+
+        with (
+            patch.object(service, "_ensure_image_available"),
+            patch.object(service, "_validate_volumes", return_value=({}, [])),
+            patch.object(service, "_prepare_ossfs_mounts", side_effect=fake_prepare_ossfs),
+            patch.object(service, "_release_ossfs_mounts", side_effect=spy_release_ossfs),
+            patch.object(service, "_unmount_ossfs_path") as unmount_mock,
+            patch.object(service, "_get_container_by_sandbox_id", return_value=main_container),
+            patch.object(
+                docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]
+            ),
+            patch.object(docker_service, "release_port_bindings"),
+            patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+            patch.object(service, "_create_and_start_container", side_effect=fake_create_container),
+            patch.object(service, "_rollback_provisioned_resources", side_effect=tracked_rollback),
+            patch.object(loop, "call_soon_threadsafe", side_effect=intercept_call_soon),
+        ):
+            task = asyncio.create_task(service.create_sandbox(request))
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert await asyncio.to_thread(rollback_finished.wait, 5)
+            await asyncio.sleep(0.02)
+
+        # Shared mount must still be held by the other sandbox (ref count 1, not 0).
+        assert released_calls == [[shared_mount_key]]
+        assert service._ossfs_mount_ref_counts == {shared_mount_key: 1}
+        assert service._in_flight_ossfs_mounts == {}
+        unmount_mock.assert_not_called()
+        assert loop_exceptions == []
