@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ConnectionConfig, type ConnectionConfigOptions } from "./config/connection.js";
+import {
+  cloneConnectionConfig,
+  ConnectionConfig,
+  type ConnectionConfigOptions,
+} from "./config/connection.js";
 import {
   PoolDestroyIncompleteException,
   PoolDestroyedException,
@@ -43,23 +47,6 @@ export interface SandboxPoolManagerOptions {
 function makeOwnerId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2);
   return `pool-manager-${random}`;
-}
-
-function cloneConnectionConfig(config: ConnectionConfig): ConnectionConfig {
-  return new ConnectionConfig({
-    domain: config.domain,
-    protocol: config.protocol,
-    apiKey: config.apiKey,
-    headers: { ...config.headers },
-    requestTimeoutSeconds: config.requestTimeoutSeconds,
-    debug: config.debug,
-    useServerProxy: config.useServerProxy,
-    endpointCacheTtlMs: config.endpointCacheTtlMs,
-    endpointCacheSize: config.endpointCacheSize,
-    endpointCacheDisabled: config.endpointCacheDisabled,
-    disableMetrics: config.disableMetrics,
-    enableTracing: config.enableTracing,
-  });
 }
 
 /** Administrative operations for a shared sandbox-pool namespace. */

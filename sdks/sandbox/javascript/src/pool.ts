@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ConnectionConfig } from "./config/connection.js";
+import { cloneConnectionConfig, ConnectionConfig } from "./config/connection.js";
 import {
   PoolAcquireFailedException,
   PoolDestroyedException,
@@ -160,23 +160,6 @@ class AsyncSemaphore {
 function makeOwnerId(): string {
   const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(16).slice(2);
   return `pool-owner-${random}`;
-}
-
-function cloneConnectionConfig(config: ConnectionConfig): ConnectionConfig {
-  return new ConnectionConfig({
-    domain: config.domain,
-    protocol: config.protocol,
-    apiKey: config.apiKey,
-    headers: { ...config.headers },
-    requestTimeoutSeconds: config.requestTimeoutSeconds,
-    debug: config.debug,
-    useServerProxy: config.useServerProxy,
-    endpointCacheTtlMs: config.endpointCacheTtlMs,
-    endpointCacheSize: config.endpointCacheSize,
-    endpointCacheDisabled: config.endpointCacheDisabled,
-    disableMetrics: config.disableMetrics,
-    enableTracing: config.enableTracing,
-  });
 }
 
 function requireNonNegative(value: number, name: string): void {

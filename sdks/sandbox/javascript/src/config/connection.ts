@@ -581,24 +581,7 @@ export class ConnectionConfig {
   private cloneWithOptions(
     overrides: Partial<ConnectionConfigOptions> = {},
   ): ConnectionConfig {
-    return new ConnectionConfig({
-      domain: this.domain,
-      protocol: this.protocol,
-      apiKey: this.apiKey,
-      headers: { ...this.headers },
-      requestTimeoutSeconds: this.requestTimeoutSeconds,
-      debug: this.debug,
-      useServerProxy: this.useServerProxy,
-      endpointCacheTtlMs: this.endpointCacheTtlMs,
-      endpointCacheSize: this.endpointCacheSize,
-      endpointCacheDisabled: this.endpointCacheDisabled,
-      disableMetrics: this.disableMetrics,
-      enableTracing: this.enableTracing,
-      wakeRetryEnabled: this.wakeRetry.enabled,
-      wakeMaxAttempts: this.wakeRetry.maxAttempts,
-      wakeOverallDeadlineSeconds: this.wakeRetry.overallDeadlineSeconds,
-      ...overrides,
-    });
+    return cloneConnectionConfig(this, overrides);
   }
 
   /**
@@ -617,4 +600,28 @@ export class ConnectionConfig {
     this._closePromise ??= this._closeTransport();
     await this._closePromise;
   }
+}
+
+export function cloneConnectionConfig(
+  config: ConnectionConfig,
+  overrides: Partial<ConnectionConfigOptions> = {},
+): ConnectionConfig {
+  return new ConnectionConfig({
+    domain: config.domain,
+    protocol: config.protocol,
+    apiKey: config.apiKey,
+    headers: { ...config.headers },
+    requestTimeoutSeconds: config.requestTimeoutSeconds,
+    debug: config.debug,
+    useServerProxy: config.useServerProxy,
+    endpointCacheTtlMs: config.endpointCacheTtlMs,
+    endpointCacheSize: config.endpointCacheSize,
+    endpointCacheDisabled: config.endpointCacheDisabled,
+    disableMetrics: config.disableMetrics,
+    enableTracing: config.enableTracing,
+    wakeRetryEnabled: config.wakeRetry.enabled,
+    wakeMaxAttempts: config.wakeRetry.maxAttempts,
+    wakeOverallDeadlineSeconds: config.wakeRetry.overallDeadlineSeconds,
+    ...overrides,
+  });
 }
