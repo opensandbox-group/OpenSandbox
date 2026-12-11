@@ -25,6 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIsValidNameserverIP_InvalidAndIPv4Mapped(t *testing.T) {
+	require.False(t, isValidNameserverIP(netip.Addr{}))
+	require.False(t, isValidNameserverIP(netip.MustParseAddr("::ffff:127.0.0.1")))
+	require.False(t, isValidNameserverIP(netip.MustParseAddr("::ffff:0.0.0.0")))
+	require.True(t, isValidNameserverIP(netip.MustParseAddr("::ffff:8.8.8.8")))
+}
+
 func TestAllowIPsForNft_EmptyResolv(t *testing.T) {
 	dir := t.TempDir()
 	resolv := filepath.Join(dir, "resolv.conf")
