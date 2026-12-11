@@ -21,7 +21,7 @@ name = "opensandbox"
 dynamic = ["version"]
 description = "OpenSandbox Python SDK - Secure, isolated execution environments"
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { file = "LICENSE" }
 readme = "README.md"

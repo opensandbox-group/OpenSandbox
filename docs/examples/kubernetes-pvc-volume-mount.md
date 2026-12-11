@@ -103,7 +103,35 @@ export SANDBOX_PVC_NAME=my-pvc
 python examples/kubernetes-pvc-volume-mount/main.py
 ```
 
-![Kubernetes PVC Volume Mount demo](../public/images/kubernetes-pvc-volume-mount-demo.png)
+```text
+============================================================
+OpenSandbox Kubernetes PVC Volume Mount Example
+============================================================
+Server URL : http://localhost:8080
+PVC Name   : my-pvc
+Namespace  : default
+
+============================================================
+Step 1: Create sandbox and write data to PVC
+============================================================
+  PVC name  : my-pvc
+  Mount path: /mnt/data
+
+  Created sandbox: <sandbox-id-1>
+  Written test file to /mnt/data/sandbox-test.txt
+  Read back: Hello from OpenSandbox!
+  Sandbox killed.
+
+============================================================
+Step 2: Create new sandbox and verify data persistence
+============================================================
+  Created new sandbox: <sandbox-id-2>
+  Read back from new sandbox: Hello from OpenSandbox!
+  Data persistence verified!
+  Sandbox killed.
+
+All steps completed successfully!
+```
 
 The script creates a sandbox, writes a marker file under `/mnt/data`, kills it, then creates a second sandbox bound to the same PVC and confirms the marker is still there.
 
