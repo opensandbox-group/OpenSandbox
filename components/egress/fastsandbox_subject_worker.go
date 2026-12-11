@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
@@ -43,7 +44,7 @@ const subjectLifecycleRetryDelay = 100 * time.Millisecond
 // few milliseconds of IPC would otherwise cost a full retry interval.
 const subjectReadyACKWait = 50 * time.Millisecond
 
-// All fields except done and immutable configuration are guarded by s.mu.
+// All fields except done, httpOrigins and immutable configuration are guarded by s.mu.
 // Only run uses client methods, including Pending: handlers never wait on its
 // mutex. Neither registry callbacks nor the worker acquire an action gate.
 type fastSandboxSubjectDrain struct {
@@ -67,7 +68,7 @@ type fastSandboxSubjectDrain struct {
 	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
 	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
 	nextRegistration     uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
-	httpOrigins          map[subject.Subject]*dnsproxy.HTTPOrigins       // scopes minted only for current HTTP-capable installs
+	httpOrigins          sync.Map                                        // subject.Subject -> *dnsproxy.HTTPOrigins; writers hold s.mu
 	ackWaiters           map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
 	readyWait            time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
 
@@ -977,10 +978,7 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				}
 				d.revokeHTTPOriginsLocked(intent.subj)
 				if d.tlsAdmission && intent.snapshot.hasHTTPBinding && d.snapshots[intent.subj] == intent.snapshot {
-					if d.httpOrigins == nil {
-						d.httpOrigins = make(map[subject.Subject]*dnsproxy.HTTPOrigins)
-					}
-					d.httpOrigins[intent.subj] = dnsproxy.NewHTTPOrigins()
+					d.httpOrigins.Store(intent.subj, dnsproxy.NewHTTPOrigins())
 				}
 				d.acked[intent.subj] = ack
 				d.wakeACKWaitersLocked(intent.subj)

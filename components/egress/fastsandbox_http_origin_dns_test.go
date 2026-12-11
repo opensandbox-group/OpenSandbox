@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
 			checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
 			scope := s.httpOriginsForDNS(subj, source, reg.EffectivePolicy(subj))
 			require.NotNil(t, scope)
-			proxy := startOriginTestDNS(t, s, subj)
+			proxy, _ := startOriginTestDNS(t, s, subj)
 			host := "api.example.com"
 			dest := netip.MustParseAddrPort("192.0.2.19:80")
 			resp, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
@@ -118,7 +119,39 @@ func TestFastSandboxHTTPOriginsDuringVaultExport(t *testing.T) {
 	checkMutationInstalled(t, s, receiver, testUID, testFenceR, testFenceA)
 	scope := s.httpOriginsForDNS(subj, source, h.reg.EffectivePolicy(subj))
 	require.NotNil(t, scope)
-	proxy := startOriginTestDNS(t, s, subj)
+	proxy, setNXDOMAIN := startOriginTestDNS(t, s, subj)
+	host := "api.example.com"
+	dest := netip.MustParseAddrPort("192.0.2.19:80")
+	query := func(rcode int) {
+		t.Helper()
+		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
+		require.NoError(t, err)
+		require.Equal(t, rcode, reply.Rcode)
+		if rcode == dns.RcodeSuccess {
+			require.Len(t, reply.Answer, 1)
+		}
+	}
+	pinAddress := func() dnsproxy.HTTPDestination {
+		t.Helper()
+		query(dns.RcodeSuccess)
+		var pin dnsproxy.HTTPDestination
+		require.Eventually(t, func() bool {
+			pin = scope.Pin(dest)
+			return scope.Allows(pin, host)
+		}, time.Second, 5*time.Millisecond)
+		return pin
+	}
+	withdraw := func(pin dnsproxy.HTTPDestination) {
+		t.Helper()
+		setNXDOMAIN(true)
+		query(dns.RcodeNameError)
+		require.Eventually(t, func() bool { return !scope.Allows(pin, host) }, time.Second, 5*time.Millisecond)
+		require.False(t, scope.Allows(scope.Pin(dest), host))
+		setNXDOMAIN(false)
+		query(dns.RcodeSuccess)
+		require.False(t, scope.Allows(scope.Pin(dest), host))
+	}
+	pin := pinAddress()
 
 	entered, resume := make(chan struct{}), make(chan struct{})
 	h.fileFor(snapshotTestUID).onSnapshot = sync.OnceFunc(func() {
@@ -139,36 +172,38 @@ func TestFastSandboxHTTPOriginsDuringVaultExport(t *testing.T) {
 		t.Fatal("Vault export did not reach its source snapshot")
 	}
 
-	host := "api.example.com"
-	dest := netip.MustParseAddrPort("192.0.2.19:80")
-	query := func() {
-		t.Helper()
-		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
-		require.NoError(t, err)
-		require.Equal(t, dns.RcodeSuccess, reply.Rcode)
-		require.Len(t, reply.Answer, 1)
-	}
-	query()
-	require.Nil(t, s.httpOriginsForDNS(subj, source, h.reg.EffectivePolicy(subj)))
-	require.False(t, scope.Allows(scope.Pin(dest), host))
+	withdraw(pin)
 	finishExport()
-	// A read-only metadata lookup can overlap the DNS handler without
-	// making it skip the observation.
+
+	pin = pinAddress()
+	func() {
+		s.policyCommitMu.Lock()
+		defer s.policyCommitMu.Unlock()
+		withdraw(pin)
+	}()
+
+	// Fresh evidence can be granted while another metadata reader is active.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	query()
-	require.Eventually(t, func() bool { return scope.Allows(scope.Pin(dest), host) }, time.Second, 5*time.Millisecond)
+	fresh := pinAddress()
+	require.False(t, scope.Allows(pin, host))
+	require.True(t, scope.Allows(fresh, host))
 }
 
-func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.Subject) string {
+func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.Subject) (string, func(bool)) {
 	t.Helper()
 	up, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	answer := &dns.A{Hdr: dns.RR_Header{Name: "api.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.19")}
+	var nxdomain atomic.Bool
 	ready := make(chan struct{})
 	upstream := &dns.Server{PacketConn: up, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		reply := new(dns.Msg).SetReply(q)
-		reply.Answer = []dns.RR{answer}
+		if nxdomain.Load() {
+			reply.Rcode = dns.RcodeNameError
+		} else {
+			reply.Answer = []dns.RR{answer}
+		}
 		_ = w.WriteMsg(reply)
 	})}
 	go func() { _ = upstream.ActivateAndServe() }()
@@ -189,5 +224,5 @@ func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.S
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, proxy.Start(ctx))
 	t.Cleanup(func() { cancel(); _ = proxy.Shutdown() })
-	return addr
+	return addr, nxdomain.Store
 }

@@ -26,13 +26,20 @@ import (
 // and decision before it is sent upstream. A query that outlives a mutation
 // holds a revoked scope and cannot populate the successor.
 func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source netip.Addr, effective *policy.NetworkPolicy) *dnsproxy.HTTPOrigins {
-	// DNS must not wait behind filesystem or packet-policy mutations. If a
-	// transition is in progress this query can still receive its ordinary
-	// policy-approved DNS answer without acquiring destination evidence.
-	if !s.policyCommitMu.TryRLock() {
+	d := s.subjectDrain // attached before DNS starts
+	if d == nil {
 		return nil
 	}
-	defer s.policyCommitMu.RUnlock()
+	origins := d.originsForSubject(subj)
+	if origins == nil {
+		return nil
+	}
+	// A busy writer prevents a new grant, but a delivered DNS reply still
+	// needs to withdraw earlier addresses and mark shared addresses ambiguous.
+	policyStable := s.policyCommitMu.TryRLock()
+	if policyStable {
+		defer s.policyCommitMu.RUnlock()
+	}
 	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: source})
 	if !ok || live != subj || effective == nil || s.reg.EffectivePolicy(subj) != effective {
 		return nil
@@ -42,12 +49,11 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	if !registered {
 		return nil
 	}
-	if !s.mu.TryRLock() {
-		return nil
+	if !policyStable || !s.mu.TryRLock() {
+		return origins.WithdrawalsOnly()
 	}
 	defer s.mu.RUnlock()
-	d := s.subjectDrain
-	if d == nil || !d.tlsAdmission || d.httpOrigins[subj] == nil {
+	if d.originsForSubject(subj) != origins {
 		return nil
 	}
 	if s.subjectRebindingLocked(subj) || s.vaultRecoveryActive() || s.policyRecovery.Load() != nil {
@@ -59,14 +65,22 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 		return nil
 	}
-	return d.httpOrigins[subj]
+	return origins
+}
+
+func (d *fastSandboxSubjectDrain) originsForSubject(subj subject.Subject) *dnsproxy.HTTPOrigins {
+	value, ok := d.httpOrigins.Load(subj)
+	if !ok {
+		return nil
+	}
+	return value.(*dnsproxy.HTTPOrigins)
 }
 
 // Revoke held DNS query and connection handles before replacing an ACK.
 func (d *fastSandboxSubjectDrain) revokeHTTPOriginsLocked(subj subject.Subject) {
-	if origins := d.httpOrigins[subj]; origins != nil {
+	if origins := d.originsForSubject(subj); origins != nil {
 		origins.Revoke()
-		delete(d.httpOrigins, subj)
+		d.httpOrigins.Delete(subj)
 	}
 }
 
@@ -76,15 +90,16 @@ func (d *fastSandboxSubjectDrain) discardACKLocked(subj subject.Subject) {
 }
 
 func (d *fastSandboxSubjectDrain) revokeAllHTTPOriginsLocked() {
-	for subj := range d.httpOrigins {
-		d.revokeHTTPOriginsLocked(subj)
-	}
+	d.httpOrigins.Range(func(key, _ any) bool {
+		d.revokeHTTPOriginsLocked(key.(subject.Subject))
+		return true
+	})
 }
 
 func (d *fastSandboxSubjectDrain) replaceHTTPOriginsLocked(subj subject.Subject) {
-	if origins := d.httpOrigins[subj]; origins != nil {
+	if origins := d.originsForSubject(subj); origins != nil {
 		origins.Revoke()
-		d.httpOrigins[subj] = dnsproxy.NewHTTPOrigins()
+		d.httpOrigins.Store(subj, dnsproxy.NewHTTPOrigins())
 	}
 }
 
@@ -105,7 +120,8 @@ func (s *fastSandboxPolicyServer) replaceOverlayHTTPOrigins() {
 	if d == nil {
 		return
 	}
-	for subj := range d.httpOrigins {
-		d.replaceHTTPOriginsLocked(subj)
-	}
+	d.httpOrigins.Range(func(key, _ any) bool {
+		d.replaceHTTPOriginsLocked(key.(subject.Subject))
+		return true
+	})
 }
