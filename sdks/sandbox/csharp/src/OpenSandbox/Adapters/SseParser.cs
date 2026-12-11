@@ -15,7 +15,7 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
-using OpenSandbox.Core;
+using OpenSandbox.Internal;
 
 namespace OpenSandbox.Adapters;
 
@@ -47,44 +47,9 @@ internal static class SseParser
     {
         if (!response.IsSuccessStatusCode)
         {
-            var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
-                ? values.FirstOrDefault()
-                : null;
-
-            object? parsed = null;
-            string? errorMessage = null;
-            string? errorCode = null;
-
-            if (!string.IsNullOrEmpty(text))
-            {
-                try
-                {
-                    parsed = JsonSerializer.Deserialize<Dictionary<string, object>>(text, JsonOptions);
-                    if (parsed is Dictionary<string, object> dict)
-                    {
-                        if (dict.TryGetValue("message", out var msg))
-                            errorMessage = msg?.ToString();
-                        if (dict.TryGetValue("code", out var code))
-                            errorCode = code?.ToString();
-                    }
-                }
-                catch
-                {
-                    // Ignore JSON parse errors
-                }
-            }
-
-            var message = errorMessage ?? $"{fallbackErrorMessage ?? $"Stream request failed (status={(int)response.StatusCode})"}" +
-                (string.IsNullOrEmpty(text) ? string.Empty : $": {text}");
-            var sandboxErrorCode = errorCode ?? SandboxErrorCodes.UnexpectedResponse;
-
-            throw new SandboxApiException(
-                message: message,
-                statusCode: (int)response.StatusCode,
-                requestId: requestId,
-                rawBody: parsed ?? text,
-                error: new SandboxError(sandboxErrorCode, errorMessage ?? message));
+            var text = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            HttpClientWrapper.ThrowApiException(response, text,
+                fallbackErrorMessage ?? $"Stream request failed (status={(int)response.StatusCode})");
         }
 
         var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);

@@ -15,6 +15,8 @@
 import {DEFAULT_USER_AGENT} from "../core/constants.js";
 import {ensureClientIpReady, withClientIp} from "./clientIp.js";
 import {createWakeRetryFetch, type WakeRetryOptions} from "./wakeRetry.js";
+import {createRetryFetch, resolveRetryPolicy, type RetryPolicy} from "./retry.js";
+import {SandboxTimeoutException} from "../core/exceptions.js";
 
 export type ConnectionProtocol = "http" | "https";
 
@@ -60,6 +62,8 @@ export interface ConnectionConfigOptions {
    * {@link ConnectionConfig.uploadFetch}.
    */
   requestTimeoutSeconds?: number;
+  /** Retry options for transient HTTP failures on the request/response transport. */
+  retryPolicy?: RetryPolicy;
   /**
    * Enable basic debug logging for HTTP requests (best-effort).
    */
@@ -307,9 +311,7 @@ function createTimedFetch(opts: {
         ? setTimeout(
             () =>
               ac.abort(
-                new Error(
-                  `[${label}] Request timed out (timeoutSeconds=${timeoutSeconds})`
-                )
+                 new SandboxTimeoutException({ message: `[${label}] Request timed out (timeoutSeconds=${timeoutSeconds})` })
               ),
             timeoutMs
           )
@@ -396,6 +398,7 @@ export class ConnectionConfig {
   readonly disableMetrics: boolean;
   readonly enableTracing: boolean;
   readonly wakeRetry: WakeRetryOptions;
+  readonly retryPolicy: ReturnType<typeof resolveRetryPolicy>;
   private _closeTransport: () => Promise<void>;
   private _closePromise: Promise<void> | null = null;
   private _transportInitialized = false;
@@ -432,6 +435,7 @@ export class ConnectionConfig {
     this.endpointCacheDisabled = !!opts.endpointCacheDisabled;
     this.disableMetrics = !!opts.disableMetrics;
     this.enableTracing = !!opts.enableTracing;
+    this.retryPolicy = resolveRetryPolicy(opts.retryPolicy);
 
     const wakeEnabled = opts.wakeRetryEnabled ?? true;
     const wakeMaxAttempts = opts.wakeMaxAttempts ?? 5;
@@ -517,7 +521,7 @@ export class ConnectionConfig {
     });
     const timedFetch = createTimedFetch({
       baseFetch,
-      timeoutSeconds: this.requestTimeoutSeconds,
+      timeoutSeconds: this.retryPolicy.perAttemptTimeoutSeconds ?? this.requestTimeoutSeconds,
       debug: this.debug,
       defaultHeaders: this.headers,
       label: "http",
@@ -533,7 +537,7 @@ export class ConnectionConfig {
     // Upload streams are not replayable and remain unwrapped.
     const wrapWake = (f: typeof fetch): typeof fetch =>
       this.wakeRetry.enabled ? createWakeRetryFetch({ baseFetch: f, wakeRetry: this.wakeRetry }) : f;
-    this._fetch = wrapWake(timedFetch);
+    this._fetch = wrapWake(createRetryFetch(timedFetch, this.retryPolicy));
     this._sseFetch = wrapWake(timedSseFetch);
     this._uploadFetch = createTimedFetch({
       baseFetch: baseUploadFetch,
@@ -587,6 +591,7 @@ export class ConnectionConfig {
       apiKey: this.apiKey,
       headers: { ...this.headers },
       requestTimeoutSeconds: this.requestTimeoutSeconds,
+      retryPolicy: this.retryPolicy,
       debug: this.debug,
       useServerProxy: this.useServerProxy,
       endpointCacheTtlMs: this.endpointCacheTtlMs,

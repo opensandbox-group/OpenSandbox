@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { SandboxApiException, SandboxError } from "../core/exceptions.js";
+import { SandboxApiException, SandboxError, SandboxRateLimitException } from "../core/exceptions.js";
+import { parseRetryAfterMs, RETRY_AFTER_CAP_MS } from "../config/wakeRetry.js";
 
 export function throwOnOpenApiFetchError(
   result: { error?: unknown; response: Response },
@@ -65,13 +66,18 @@ export function throwOnOpenApiFetchError(
   const code = err?.code ?? err?.error?.code;
   const msg = err?.message ?? err?.error?.message ?? message;
 
-  throw new SandboxApiException({
+  const options = {
     message: msg,
     statusCode: status,
     requestId,
     error: code ? new SandboxError(String(code), String(msg ?? "")) : new SandboxError(SandboxError.UNEXPECTED_RESPONSE, String(msg ?? "")),
     rawBody: result.error,
-  });
+  };
+  if (status === 429) {
+    const wait = parseRetryAfterMs(result.response.headers.get("retry-after"));
+    throw new SandboxRateLimitException(options, wait === null ? undefined : Math.min(wait, RETRY_AFTER_CAP_MS) / 1000);
+  }
+  throw new SandboxApiException(options);
 }
 
 /**

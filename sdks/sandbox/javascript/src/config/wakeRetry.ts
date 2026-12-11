@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { requestBodies } from "./replayableRequest.js";
 import { SandboxWakeTimeoutException } from "../core/exceptions.js";
 
 /**
@@ -189,7 +190,7 @@ function collectHeaders(headers: Headers): [string, string][] {
   return entries;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error("Aborted"));
@@ -299,6 +300,10 @@ export function createWakeRetryFetch(opts: {
           retryInit.keepalive = input.keepalive;
         }
         const retryRequest = new Request(replay.requestInit.url, retryInit);
+        // Preserve general-retry eligibility for serialized SDK bodies only.
+        if (input instanceof Request && requestBodies.has(input) && replay.bufferedBody) {
+          requestBodies.set(retryRequest, replay.bufferedBody);
+        }
         const outerInit: RequestInit = { ...init, signal };
         delete outerInit.body;
         return baseFetch(retryRequest, outerInit);

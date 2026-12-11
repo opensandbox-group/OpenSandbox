@@ -103,6 +103,9 @@ public class SandboxException : Exception
     /// </summary>
     public string? RequestId { get; }
 
+    /// <summary>Whether the transport can still retry this failure within its policy.</summary>
+    public virtual bool IsRetryable => false;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="SandboxException"/> class.
     /// Kept for binary compatibility with previous SDK versions.
@@ -179,6 +182,32 @@ public class SandboxApiException : SandboxException
         StatusCode = statusCode;
         RawBody = rawBody;
     }
+}
+
+/// <summary>An HTTP 429 response returned after the transport finished retrying.</summary>
+public sealed class SandboxRateLimitException : SandboxApiException
+{
+    /// <summary>The effective server-requested delay, if supplied.</summary>
+    public TimeSpan? RetryAfter { get; }
+
+    internal SandboxRateLimitException(string message, string? requestId, object? rawBody, SandboxError error, TimeSpan? retryAfter)
+        : base(message, 429, requestId, rawBody, error: error) => RetryAfter = retryAfter;
+}
+
+/// <summary>A failed HTTP transport connection.</summary>
+public sealed class SandboxConnectionException : SandboxInternalException
+{
+    /// <summary>True only if the transport failure was classified as occurring before the send.</summary>
+    public bool IsPreSend { get; }
+
+    internal SandboxConnectionException(string message, bool isPreSend, Exception innerException)
+        : base(message, innerException) => IsPreSend = isPreSend;
+}
+
+/// <summary>A transport attempt or retry deadline expired.</summary>
+public sealed class SandboxTimeoutException : SandboxInternalException
+{
+    internal SandboxTimeoutException(string message, Exception innerException) : base(message, innerException) { }
 }
 
 /// <summary>

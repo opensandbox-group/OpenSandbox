@@ -74,6 +74,9 @@ export class SandboxException extends Error {
   readonly cause?: unknown;
   readonly requestId?: string;
 
+  /** Whether the transport can still retry this failure within its policy. */
+  readonly isRetryable: boolean = false;
+
   constructor(opts: SandboxExceptionOpts = {}) {
     super(opts.message);
     this.cause = opts.cause;
@@ -112,6 +115,28 @@ export class SandboxInternalException extends SandboxException {
       error: new SandboxError(SandboxError.INTERNAL_UNKNOWN_ERROR, opts.message),
     });
   }
+}
+
+export class SandboxRateLimitException extends SandboxApiException {
+  readonly name: string = "SandboxRateLimitException";
+
+  constructor(opts: ConstructorParameters<typeof SandboxApiException>[0], readonly retryAfterSeconds?: number) {
+    super({ ...opts, statusCode: 429 });
+  }
+}
+
+export class SandboxConnectionException extends SandboxInternalException {
+  readonly name: string = "SandboxConnectionException";
+  readonly isPreSend: boolean;
+
+  constructor(opts: { message?: string; cause?: unknown; isPreSend: boolean }) {
+    super(opts);
+    this.isPreSend = opts.isPreSend;
+  }
+}
+
+export class SandboxTimeoutException extends SandboxInternalException {
+  readonly name: string = "SandboxTimeoutException";
 }
 
 export class SandboxUnhealthyException extends SandboxException {

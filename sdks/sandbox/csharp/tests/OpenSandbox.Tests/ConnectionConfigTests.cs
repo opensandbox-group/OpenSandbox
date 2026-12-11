@@ -153,6 +153,20 @@ public class ConnectionConfigTests
         var client = config.CreateHttpClient();
 
         client.Should().NotBeNull();
+        client.Timeout.Should().Be(Timeout.InfiniteTimeSpan);
+    }
+
+    [Fact]
+    public void CreateHttpClient_DisabledRetryPreservesNativeRequestTimeout()
+    {
+        var config = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            RequestTimeoutSeconds = 45,
+            RetryOptions = RetryOptions.Disabled()
+        });
+
+        using var client = config.CreateHttpClient();
+
         client.Timeout.Should().Be(TimeSpan.FromSeconds(45));
     }
 

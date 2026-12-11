@@ -267,7 +267,7 @@ internal sealed class CommandsAdapter : IExecdCommands
         var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw CreateApiException(response, content);
+            HttpClientWrapper.ThrowApiException(response, content);
         }
 
         var cursorHeader = response.Headers.TryGetValues("EXECD-COMMANDS-TAIL-CURSOR", out var values)
@@ -457,48 +457,4 @@ internal sealed class CommandsAdapter : IExecdCommands
 
     private sealed record StreamingRequestSpec(string Url, object Body, string ErrorMessage);
 
-    private static SandboxApiException CreateApiException(HttpResponseMessage response, string content)
-    {
-        var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
-            ? values.FirstOrDefault()
-            : null;
-
-        string? errorMessage = null;
-        string? errorCode = null;
-        object? rawBody = content;
-
-        if (!string.IsNullOrEmpty(content))
-        {
-            try
-            {
-                var parsed = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(content, JsonOptions);
-                if (parsed != null)
-                {
-                    rawBody = parsed;
-                    if (parsed.TryGetValue("message", out var msg))
-                    {
-                        errorMessage = msg.GetString();
-                    }
-
-                    if (parsed.TryGetValue("code", out var code))
-                    {
-                        errorCode = code.GetString();
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore JSON parse errors and fallback to raw body.
-            }
-        }
-
-        var message = errorMessage ?? $"Request failed with status code {(int)response.StatusCode}" +
-            (string.IsNullOrEmpty(content) ? string.Empty : $": {content}");
-        return new SandboxApiException(
-            message: message,
-            statusCode: (int)response.StatusCode,
-            requestId: requestId,
-            rawBody: rawBody,
-            error: new SandboxError(errorCode ?? SandboxErrorCodes.UnexpectedResponse, errorMessage ?? message));
-    }
 }

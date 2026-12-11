@@ -31,9 +31,9 @@ public sealed class HttpClientProvider : IDisposable
     {
         _logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger("OpenSandbox.HttpClientProvider");
         _logger.LogDebug("Creating HTTP clients for SDK instance");
-        HttpClient = connectionConfig.CreateHttpClient();
+        HttpClient = connectionConfig.CreateHttpClient(_logger);
         SseHttpClient = connectionConfig.CreateSseHttpClient();
-        TransferHttpClient = connectionConfig.CreateTransferHttpClient();
+        TransferHttpClient = connectionConfig.CreateTransferHttpClient(_logger);
 
         // These clients are shared by lifecycle and data-plane adapters. Keep
         // tenant credentials request-scoped so direct execd/egress calls cannot

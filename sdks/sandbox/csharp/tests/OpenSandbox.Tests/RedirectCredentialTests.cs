@@ -24,6 +24,203 @@ namespace OpenSandbox.Tests;
 
 public class RedirectCredentialTests
 {
+    private const string Unavailable = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    private const string EmptyPage = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"items\":[] }";
+
+    [Fact]
+    public async Task TransportRetry_RecoversFromUnmarked503()
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1
+            ? Unavailable
+            : EmptyPage, 2);
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions { ConnectionConfig = Config(server.Url) });
+
+        var result = await manager.ListSandboxInfosAsync();
+
+        Assert.Empty(result.Items);
+        Assert.All(await server.Captured, request =>
+        {
+            Assert.Equal("GET", request.Method);
+            Assert.Equal("/v1/sandboxes", request.Path);
+            Assert.Equal("tenant-test", request.Headers[Constants.ApiKeyHeader]);
+        });
+    }
+
+    [Fact]
+    public async Task TransportRetry_RequestTimeoutIsPerAttempt()
+    {
+        var calls = 0;
+        RetryEvent? observed = null;
+        var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new LoopbackServer(async (_, stream, token) =>
+        {
+            if (++calls == 1)
+            {
+                // The initial attempt never gets headers; only the retry callback releases it.
+                await retrying.Task.WaitAsync(token);
+                return;
+            }
+
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(EmptyPage), token);
+        }, 2);
+        var config = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = server.Url,
+            RequestTimeoutSeconds = 1,
+            RetryOptions = new RetryOptions
+            {
+                MaxRetries = 1,
+                InitialBackoff = TimeSpan.Zero,
+                OnRetry = retry =>
+                {
+                    observed = retry;
+                    retrying.TrySetResult();
+                }
+            }
+        });
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions { ConnectionConfig = config });
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+        var result = await manager.ListSandboxInfosAsync(cancellationToken: watchdog.Token);
+
+        Assert.Empty(result.Items);
+        Assert.Equal(2, (await server.Captured).Count);
+        Assert.Equal("READ_TIMEOUT", observed?.Cause);
+        Assert.Equal(2, observed?.Attempt);
+        Assert.Equal(0, observed?.RetriesUsed);
+        Assert.IsType<SandboxTimeoutException>(observed!.Exception);
+    }
+
+    [Fact]
+    public async Task TransportRetry_RetryAfterMayOutlastTheAttemptTimeout()
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1
+            ? Unavailable.Replace("Retry-After: 0", "Retry-After: 2")
+            : Unavailable.Replace("Retry-After: 0", "X-Request-ID: after-backoff"), 2);
+        var config = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = server.Url,
+            RequestTimeoutSeconds = 1,
+            RetryOptions = new RetryOptions { MaxRetries = 1 }
+        });
+        using var client = config.CreateHttpClient();
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+        using var response = await client.GetAsync(server.Url, watchdog.Token);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal("after-backoff", Assert.Single(response.Headers.GetValues("X-Request-ID")));
+        Assert.Equal(2, (await server.Captured).Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransportRetry_OverallDeadlineAndCallerCancellationBoundBackoff(bool cancel)
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref calls);
+            return Unavailable.Replace("Retry-After: 0", "Retry-After: 10");
+        }, 2);
+        using var caller = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var config = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = server.Url,
+            RequestTimeoutSeconds = 5,
+            RetryOptions = new RetryOptions
+            {
+                OverallDeadline = cancel ? null : TimeSpan.FromSeconds(1),
+                OnRetry = cancel ? _ => caller.Cancel() : null
+            }
+        });
+        using var client = config.CreateHttpClient();
+
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetAsync(server.Url, caller.Token));
+        else
+            await Assert.ThrowsAsync<SandboxTimeoutException>(() => client.GetAsync(server.Url, caller.Token));
+
+        Assert.Equal(1, Volatile.Read(ref calls));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransportRetry_RequestTimeoutStillBoundsBufferedResponse(bool sync)
+    {
+        await using var server = new LoopbackServer(async (_, stream, token) =>
+        {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\na"), token);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+        var config = new ConnectionConfig(new ConnectionConfigOptions
+        {
+            Domain = server.Url,
+            RequestTimeoutSeconds = 1
+        });
+        using var client = config.CreateHttpClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, server.Url);
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+
+        if (sync)
+            Assert.Throws<SandboxTimeoutException>(() => client.Send(request, watchdog.Token));
+        else
+            await Assert.ThrowsAsync<SandboxTimeoutException>(() => client.SendAsync(request, watchdog.Token));
+    }
+
+    [Theory]
+    [InlineData("POST", false)]
+    [InlineData("GET", true)]
+    public async Task TransportRetry_DoesNotReplayPostStatusOrSse(string method, bool sse)
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1 ? Unavailable : Ok, 2);
+        var config = Config(server.Url);
+        using var client = sse ? config.CreateSseHttpClient() : config.CreateHttpClient();
+        using var request = new HttpRequestMessage(new HttpMethod(method), server.Url);
+        if (method == "POST") request.Content = new StringContent("same body");
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task TransportRetry_OnRedirectedHopDoesNotRestoreCredentials()
+    {
+        var calls = 0;
+        await using var target = new LoopbackServer(_ => ++calls == 1 ? Unavailable : Ok, 2);
+        await using var source = new LoopbackServer(_ => Redirect(target.Url));
+        using var client = Config(source.Url).CreateHttpClient();
+        using var request = Request(source.Url);
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        AssertProtectedHeaders(Assert.Single(await source.Captured), present: true);
+        Assert.All(await target.Captured, received => AssertProtectedHeaders(received, present: false));
+    }
+
+    [Fact]
+    public async Task TransportRetry_LeavesMarked503ToWakeBudget()
+    {
+        var calls = 0;
+        await using var server = new LoopbackServer(_ => ++calls == 1
+            ? Unavailable.Replace("Retry-After: 0", "OpenSandbox-Wake: expired\r\nRetry-After: 0")
+            : Ok, 2);
+        var config = new ConnectionConfig(new ConnectionConfigOptions { Domain = server.Url, WakeMaxAttempts = 1 });
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions { ConnectionConfig = config });
+
+        var failure = await Assert.ThrowsAsync<SandboxWakeTimeoutException>(() => manager.ListSandboxInfosAsync());
+
+        Assert.Equal(1, failure.Attempts);
+        Assert.Equal(1, calls);
+    }
+
     private static readonly string[] ProtectedHeaders =
     [
         Constants.ApiKeyHeader, "oPeN-sAnDbOx-DeFaUlT", "oPeNsAnDbOx-DeFaUlT",
@@ -61,7 +258,7 @@ public class RedirectCredentialTests
         Assert.False(received.Headers.ContainsKey("Authorization"));
         Assert.Equal("explicit=test", received.Headers["Cookie"]);
         Assert.Equal("tenant-test", Assert.Single(client.DefaultRequestHeaders.GetValues(Constants.ApiKeyHeader)));
-        Assert.Equal(sse ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(7), client.Timeout);
+        Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
     }
 
     [Theory]
@@ -208,13 +405,19 @@ public class RedirectCredentialTests
         public Task<IReadOnlyList<CapturedRequest>> Captured => _captured.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         public LoopbackServer(Func<CapturedRequest, string> response, int count = 1)
+            : this((request, stream, token) =>
+                stream.WriteAsync(Encoding.ASCII.GetBytes(response(request)), token).AsTask(), count)
+        {
+        }
+
+        public LoopbackServer(Func<CapturedRequest, Stream, CancellationToken, Task> respond, int count = 1)
         {
             _listener.Start();
             Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
-            _serving = ServeAsync(response, count);
+            _serving = ServeAsync(respond, count);
         }
 
-        private async Task ServeAsync(Func<CapturedRequest, string> response, int count)
+        private async Task ServeAsync(Func<CapturedRequest, Stream, CancellationToken, Task> respond, int count)
         {
             try
             {
@@ -246,7 +449,7 @@ public class RedirectCredentialTests
                     }
                     var request = new CapturedRequest(parts[0], parts[1], headers, new string(body));
                     requests.Add(request);
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes(response(request)), _stop.Token);
+                    await respond(request, stream, _stop.Token);
                 }
                 _captured.TrySetResult(requests);
             }

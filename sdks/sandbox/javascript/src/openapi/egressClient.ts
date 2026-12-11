@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import createClient from "openapi-fetch";
+import { ReplayableRequest } from "../config/retry.js";
 import type { Client } from "openapi-fetch";
 
 import type { paths as EgressPaths } from "../api/egress.js";
@@ -41,5 +42,6 @@ export function createEgressClient(opts: CreateEgressClientOptions): EgressClien
     baseUrl: opts.baseUrl,
     headers: opts.headers,
     fetch: opts.fetch,
+    Request: ReplayableRequest,
   });
 }

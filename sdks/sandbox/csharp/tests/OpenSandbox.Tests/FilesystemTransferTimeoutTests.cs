@@ -359,13 +359,13 @@ public class FilesystemTransferTimeoutTests
     }
 
     [Fact]
-    public async Task NonTransferCallKeepsTheRequestTimeout()
+    public async Task NonTransferCallKeepsTheRequestTimeoutWhenRetriesAreDisabled()
     {
         await using var server = new LoopbackHttpServer();
         server.OnRequest((stream, _, cancellationToken) => WaitForPeerCloseAsync(stream, cancellationToken));
         var serving = server.ServeIgnoringClientAbortsAsync();
 
-        var (files, provider) = CreateFiles(server.Port);
+        var (files, provider) = CreateFiles(server.Port, retryOptions: RetryOptions.Disabled());
         using var _ = provider;
 
         var elapsed = Stopwatch.StartNew();
@@ -440,7 +440,7 @@ public class FilesystemTransferTimeoutTests
         using var shared = config.CreateHttpClient();
         using var transfer = config.CreateTransferHttpClient();
 
-        shared.Timeout.Should().Be(TimeSpan.FromSeconds(RequestTimeoutSeconds));
+        shared.Timeout.Should().Be(Timeout.InfiniteTimeSpan);
         transfer.Timeout.Should().Be(Timeout.InfiniteTimeSpan);
     }
 
@@ -839,22 +839,25 @@ public class FilesystemTransferTimeoutTests
     private static (ISandboxFiles Files, HttpClientProvider Provider) CreateFiles(
         int port,
         int? wakeMaxAttempts = null,
-        int requestTimeoutSeconds = RequestTimeoutSeconds)
+        int requestTimeoutSeconds = RequestTimeoutSeconds,
+        RetryOptions? retryOptions = null)
     {
-        var (stack, provider) = CreateStack(port, wakeMaxAttempts, requestTimeoutSeconds);
+        var (stack, provider) = CreateStack(port, wakeMaxAttempts, requestTimeoutSeconds, retryOptions);
         return (stack.Files, provider);
     }
 
     private static (ExecdStack Stack, HttpClientProvider Provider) CreateStack(
         int port,
         int? wakeMaxAttempts = null,
-        int requestTimeoutSeconds = RequestTimeoutSeconds)
+        int requestTimeoutSeconds = RequestTimeoutSeconds,
+        RetryOptions? retryOptions = null)
     {
         var config = new ConnectionConfig(new ConnectionConfigOptions
         {
             Domain = FormattableString.Invariant($"127.0.0.1:{port}"),
             RequestTimeoutSeconds = requestTimeoutSeconds,
             WakeMaxAttempts = wakeMaxAttempts,
+            RetryOptions = retryOptions,
         });
 
         var provider = new HttpClientProvider(config, NullLoggerFactory.Instance);
