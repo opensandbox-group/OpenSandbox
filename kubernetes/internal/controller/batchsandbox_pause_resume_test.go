@@ -28,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -3903,4 +3904,12 @@ func TestBuildRuntimeView_ImagePullProgressOnlyMovesUp(t *testing.T) {
 			assert.Equal(t, view.status.Conditions, again.status.Conditions)
 		})
 	}
+}
+
+func TestInternalPauseSnapshotName_StaysWithinNameLimit(t *testing.T) {
+	assert.Equal(t, "test-bs-pause", internalPauseSnapshotName("test-bs"))
+
+	name := internalPauseSnapshotName(strings.Repeat("a", validation.DNS1123SubdomainMaxLength))
+	assert.Empty(t, validation.IsDNS1123Subdomain(name), name)
+	assert.True(t, strings.HasSuffix(name, internalPauseSnapshotSuffix), name)
 }

@@ -402,7 +402,7 @@ Native gVisor checkpoint/restore requires a dedicated snapshot backend and is no
 
 The controller creates a short-lived Kubernetes `Job` for each pause:
 
-- **Job name**: `<snapshotName>-commit`
+- **Job name**: `<snapshotName>-commit`; when that exceeds 63 characters, the snapshot name is truncated and a short hash of the full name is inserted before `-commit`
 - **Node affinity**: Runs on the **same node** as the source Pod (containerd socket access required)
 - **Timeout**: 10 minutes (`ActiveDeadlineSeconds`)
 - **TTL**: 5 minutes after completion (`TTLSecondsAfterFinished`)

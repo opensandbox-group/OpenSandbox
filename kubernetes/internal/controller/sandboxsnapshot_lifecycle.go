@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -455,7 +456,7 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 			Name:      jobName,
 			Namespace: snapshot.Namespace,
 			Labels: map[string]string{
-				labelSandboxSnapshotName:  snapshot.Name,
+				labelSandboxSnapshotName:  snapshotNameLabelValue(snapshot),
 				labelPrivilegedNodeAccess: "true",
 			},
 		},
@@ -743,7 +744,7 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 			Name:      r.getUnpauseJobName(snapshot),
 			Namespace: snapshot.Namespace,
 			Labels: map[string]string{
-				labelSandboxSnapshotName:  snapshot.Name,
+				labelSandboxSnapshotName:  snapshotNameLabelValue(snapshot),
 				labelPrivilegedNodeAccess: "true",
 			},
 		},
@@ -957,9 +958,29 @@ func imageCommitterEnvValue(job *batchv1.Job, name string) string {
 }
 
 func (r *SandboxSnapshotReconciler) getJobName(snapshot *sandboxv1alpha1.SandboxSnapshot) string {
-	return fmt.Sprintf("%s-commit", snapshot.Name)
+	return boundedName(snapshot.Name, "-commit", validation.DNS1123LabelMaxLength)
 }
 
 func (r *SandboxSnapshotReconciler) getUnpauseJobName(snapshot *sandboxv1alpha1.SandboxSnapshot) string {
-	return fmt.Sprintf("%s-unpause", snapshot.Name)
+	return boundedName(snapshot.Name, "-unpause", validation.DNS1123LabelMaxLength)
+}
+
+// snapshotNameLabelValue keeps the label within the 63-character value limit;
+// a longer SandboxSnapshot name would make the API server reject the Job.
+func snapshotNameLabelValue(snapshot *sandboxv1alpha1.SandboxSnapshot) string {
+	return boundedName(snapshot.Name, "", validation.LabelValueMaxLength)
+}
+
+// boundedName returns base+suffix when it fits in maxLen. Otherwise it
+// truncates base and inserts a hash of the full base, so distinct long names
+// stay distinct and names that already fit keep their existing value.
+func boundedName(base, suffix string, maxLen int) string {
+	if len(base)+len(suffix) <= maxLen {
+		return base + suffix
+	}
+	sum := sha256.Sum256([]byte(base))
+	hash := fmt.Sprintf("%x", sum[:4])
+	keep := max(maxLen-len(suffix)-len(hash)-1, 0)
+	// Truncation must not leave a separator next to the inserted hyphen.
+	return strings.TrimRight(base[:keep], "-.") + "-" + hash + suffix
 }
