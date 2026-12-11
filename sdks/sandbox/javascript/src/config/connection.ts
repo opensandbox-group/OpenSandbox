@@ -379,6 +379,8 @@ export class ConnectionConfig {
   private _fetch: typeof fetch | null;
   private _sseFetch: typeof fetch | null;
   private _uploadFetch: typeof fetch | null;
+  private _baseFetch: typeof fetch | null = null;
+  private _wrapWake: (f: typeof fetch) => typeof fetch = (f) => f;
   readonly requestTimeoutSeconds: number;
   readonly debug: boolean;
   readonly userAgent: string = DEFAULT_USER_AGENT;
@@ -492,6 +494,37 @@ export class ConnectionConfig {
     return this._uploadFetch ?? fetch;
   }
 
+  /**
+   * A fetch layered exactly like {@link fetch} — wake-retry wrapper outside a
+   * timed fetch — whose per-attempt request timeout is capped at `seconds`.
+   *
+   * Every HTTP attempt, including each wake retry attempt, gets its own
+   * timeout, so wake retries stay outside the cap the same way they stay
+   * outside `requestTimeoutSeconds`. A positive, finite
+   * `requestTimeoutSeconds` still applies when it is the shorter one; a
+   * disabled (`0`) or invalid value leaves the cap in charge on its own.
+   *
+   * Falls back to {@link fetch} when this config owns no transport (a
+   * caller-supplied or global fetch), since there is no timed layer to tune.
+   */
+  fetchWithPerAttemptTimeoutCap(seconds: number): typeof fetch {
+    if (!this._baseFetch) return this.fetch;
+    const configured = this.requestTimeoutSeconds;
+    const perAttempt =
+      Number.isFinite(configured) && configured > 0
+        ? Math.min(configured, seconds)
+        : seconds;
+    return this._wrapWake(
+      createTimedFetch({
+        baseFetch: this._baseFetch,
+        timeoutSeconds: perAttempt,
+        debug: this.debug,
+        defaultHeaders: this.headers,
+        label: "http",
+      }),
+    );
+  }
+
   getBaseUrl(): string {
     // If `domain` already contains a scheme, treat it as a full base URL prefix.
     if (
@@ -535,6 +568,8 @@ export class ConnectionConfig {
       this.wakeRetry.enabled ? createWakeRetryFetch({ baseFetch: f, wakeRetry: this.wakeRetry }) : f;
     this._fetch = wrapWake(timedFetch);
     this._sseFetch = wrapWake(timedSseFetch);
+    this._baseFetch = baseFetch;
+    this._wrapWake = wrapWake;
     this._uploadFetch = createTimedFetch({
       baseFetch: baseUploadFetch,
       timeoutSeconds: 0,

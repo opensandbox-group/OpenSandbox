@@ -21,7 +21,11 @@ import type { ConnectionConfig } from "../config/connection.js";
 import { CommandsAdapter } from "../adapters/commandsAdapter.js";
 import { EgressAdapter } from "../adapters/egressAdapter.js";
 import { FilesystemAdapter } from "../adapters/filesystemAdapter.js";
-import { HealthAdapter } from "../adapters/healthAdapter.js";
+import {
+  HEALTH_PING_TIMEOUT_SECONDS,
+  HealthAdapter,
+  healthPingPerAttemptSeconds,
+} from "../adapters/healthAdapter.js";
 import { IsolatedSessionsAdapter } from "../adapters/isolatedSessionsAdapter.js";
 import { MetricsAdapter } from "../adapters/metricsAdapter.js";
 import { NetworkPolicyAdapter } from "../adapters/networkPolicyAdapter.js";
@@ -166,10 +170,23 @@ export class DefaultAdapterFactory implements AdapterFactory {
       fetch: execdFetch,
     });
 
-    const health = new HealthAdapter(
-      execdClient,
+    // Health pings cap each attempt at HEALTH_PING_TIMEOUT_SECONDS so a stalled
+    // connection fails and readiness retries (#2945). The cap lives at the
+    // per-attempt layer, inside the wake-retry wrapper, so wake retries stay
+    // outside it exactly as they stay outside requestTimeoutSeconds.
+    const healthPerAttemptSeconds = healthPingPerAttemptSeconds(
       opts.connectionConfig.requestTimeoutSeconds,
     );
+    const healthClient = createExecdClient({
+      baseUrl: opts.execdBaseUrl,
+      headers,
+      fetch: withRedirectGuard(
+        opts.connectionConfig.fetchWithPerAttemptTimeoutCap(HEALTH_PING_TIMEOUT_SECONDS),
+        opts.execdBaseUrl,
+        healthPerAttemptSeconds,
+      ),
+    });
+    const health = new HealthAdapter(healthClient);
     const metrics = new MetricsAdapter(execdClient);
     const files = new FilesystemAdapter(execdClient, {
       baseUrl: opts.execdBaseUrl,

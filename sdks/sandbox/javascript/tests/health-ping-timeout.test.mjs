@@ -18,10 +18,17 @@
 // the whole readyTimeoutSeconds budget.
 
 import { strict as assert } from "node:assert";
+import { once } from "node:events";
 import { test } from "node:test";
 import net from "node:http";
-import { HealthAdapter, HEALTH_PING_TIMEOUT_SECONDS } from "../dist/internal.js";
-import { Sandbox } from "../dist/index.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  HealthAdapter,
+  HEALTH_PING_TIMEOUT_SECONDS,
+  _resetClientIpCacheForTest,
+  _setClientIpForTest,
+} from "../dist/internal.js";
+import { Sandbox, ConnectionConfig, DefaultAdapterFactory } from "../dist/index.js";
 
 
 function makeLifecycleApi(execdPort) {
@@ -76,4 +83,62 @@ test("a stalled first ping fails after the per-ping cap and readiness retries", 
     api.close();
     for (const s of seen) s.destroy();
   }
+});
+
+test("health ping keeps wake retries outside the per-ping cap", { timeout: 20000 }, async (t) => {
+  // The 5s cap applies to each HTTP attempt, not to the ping as a whole:
+  // three wake-retry attempts that each take under the cap must succeed even
+  // though together they outlast it. (An outer timer around the whole ping
+  // would abort this at 5s.)
+  _setClientIpForTest("127.0.0.1");
+  t.after(() => _resetClientIpCacheForTest());
+
+  const perAttemptMs = 1900;
+  const attemptsNeeded = 3; // 3 x 1.9s = 5.7s > 5s cap
+  let attempts = 0;
+  const server = net.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain the request body
+    }
+    attempts += 1;
+    await sleep(perAttemptMs);
+    if (attempts < attemptsNeeded) {
+      res.writeHead(503, { "OpenSandbox-Wake": "expired", "Retry-After": "0" });
+      res.end("{}");
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("ok");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const connectionConfig = new ConnectionConfig({
+    domain: url.replace(/^http:\/\//, ""),
+    apiKey: "tenant-secret",
+    requestTimeoutSeconds: 30,
+    wakeMaxAttempts: 5,
+    wakeOverallDeadlineSeconds: 10,
+  }).withTransportIfMissing();
+  t.after(() => connectionConfig.closeTransport());
+
+  const execd = new DefaultAdapterFactory().createExecdStack({
+    connectionConfig,
+    execdBaseUrl: url,
+    endpointHeaders: {},
+  });
+
+  const started = Date.now();
+  assert.equal(await execd.health.ping(), true);
+  const elapsedMs = Date.now() - started;
+  assert.equal(attempts, attemptsNeeded);
+  assert.ok(
+    elapsedMs > HEALTH_PING_TIMEOUT_SECONDS * 1000,
+    `expected the three attempts to outlast the ${HEALTH_PING_TIMEOUT_SECONDS}s cap in total, took ${elapsedMs}ms`,
+  );
 });
