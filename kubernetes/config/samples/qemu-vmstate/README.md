@@ -1,6 +1,6 @@
 # QEMU-in-runc VMState pause/resume sample
 
-This is an experimental, Alibaba-only sample for running QEMU inside a normal privileged runc Pod and preserving the Guest process state across `BatchSandbox` pause/resume. It does not use a Kubernetes `RuntimeClass`.
+This is an experimental sample for running QEMU inside a normal privileged runc Pod and preserving the Guest process state across `BatchSandbox` pause/resume. It does not use a Kubernetes `RuntimeClass`.
 
 ## State and Registry layout
 

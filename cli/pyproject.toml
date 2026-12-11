@@ -21,7 +21,7 @@ name = "opensandbox-cli"
 dynamic = ["version"]
 description = "OpenSandbox CLI - Command-line interface for managing sandboxes"
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 license = { file = "LICENSE" }
 readme = "README.md"

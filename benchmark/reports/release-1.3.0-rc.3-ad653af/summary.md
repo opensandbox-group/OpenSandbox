@@ -14,7 +14,7 @@ This report archives the full six-suite `release-1.3.0-rc.3` (`opensandbox` comm
 
 | Dimension | Configuration |
 |---|---|
-| Cluster | 2 ACK nodes (`ap-southeast-1.10.79.205.203`, `ap-southeast-1.10.79.205.204`), region/zone `ap-southeast-1` / `ap-southeast-1c`, `ecs.ebmg9ae.48xlarge` |
+| Cluster | 2 ACK nodes (`ack-node-1`, `ack-node-2`), region/zone `ap-southeast-1` / `ap-southeast-1c`, `ecs.ebmg9ae.48xlarge` |
 | Compute per node | 192 vCPU (`191450m` allocatable), 742.4 GiB allocatable RAM (`778450200Ki` / `778450144Ki`, ~755 GiB physical capacity), 1,113 pods |
 | OS / Kernel / Runtime | Alibaba Cloud Linux Lifsea (ContainerOS) 3, kernel `5.10.134-19.6.1.lifsea8.x86_64` (`amd64`), Kubernetes `v1.36.2-aliyun.1`, `containerd://2.1.9` |
 | Kernel limits & bridge | `ublks_max=65535`, Fastlet bridge `fsb0` `172.30.0.1/24` |
@@ -86,7 +86,7 @@ Note: In `report.json` collected by harness `f241dfe4e`, `host.cpu_cores` serial
 
 ## 3. Single-Fastlet `density-ramp` (0 → 230) & Native Three-Perspective Memory Overhead
 
-Executed on a single Fastlet (`poolMin=poolMax=1`, `maxSandboxesPerPod=240`, `batchCreateConcurrency=32`, verified `placement_scope: "single_fastlet"`, `distinct_node_count: 1` on `ap-southeast-1.10.79.205.203`). All per-step memory metrics were collected **natively by `opensandbox-bench`** with zero external sampling scripts.
+Executed on a single Fastlet (`poolMin=poolMax=1`, `maxSandboxesPerPod=240`, `batchCreateConcurrency=32`, verified `placement_scope: "single_fastlet"`, `distinct_node_count: 1` on `ack-node-1`). All per-step memory metrics were collected **natively by `opensandbox-bench`** with zero external sampling scripts.
 
 ### Suite summary
 
@@ -115,11 +115,11 @@ Overall result: **PASS — 12 / 12 operations succeeded** (`100.0%`, `0.98 RPS`,
 | **CPU (Single Sandbox)** | `python3-fallback` | **2,218.4 events/s** (`5,000.0 ms`) | 1 sandbox baseline (`2 vCPU`) |
 | **CPU (4 Concurrent Sandboxes)** | `python3-fallback` | **2,175.4 events/s** mean (min `2,059.9`, max `2,267.0`) | **`scaling_efficiency_ratio = 0.981x`** (4/4 succeeded) |
 | **Storage (64 MiB Upper R/W, Guest Page Cache)** | `python3-dd-fallback` | 4K rand read **`825,088 IOPS`**, 4K rand write **`411,907 IOPS`**, 1M seq cold read **`7,131.8 MiB/s`**, 1M seq hot read **`19,435.9 MiB/s`**, 1M seq write **`928.4 MiB/s`** | Buffered guest page-cache / upper-layer file I/O (`92.8 ms`, 256×4K ops without `O_DIRECT`; does not measure OverlayBD read-only OCI lazy pull; `O_DIRECT` + `io_path` added in PR #3176 `d5c945720`) |
-| **Network (Direct Pod IP Probe)** | `http-probe` | `0 / 20` succeeded (`20 / 20` failed against `http://10.79.209.76:8080/health`) | **Blocked by default egress/network isolation policy** preventing guest VMs from dialing cluster Pod IPs directly (harness `f241dfe4e` exited 0 on probe failure and counted it as passed; fixed to fail-closed in PR #3176 `d5c945720`) |
+| **Network (Direct Pod IP Probe)** | `http-probe` | `0 / 20` succeeded (`20 / 20` failed against `http://192.0.2.10:8080/health`) | **Blocked by default egress/network isolation policy** preventing guest VMs from dialing cluster Pod IPs directly (harness `f241dfe4e` exited 0 on probe failure and counted it as passed; fixed to fail-closed in PR #3176 `d5c945720`) |
 
 ## 5. `noisy-neighbor` (100% Same-Node Co-Located)
 
-Executed on a single-Fastlet pool on `ap-southeast-1.10.79.205.203` (`fleet_size = 10`: `1` aggressor [10%] saturating `cpu` + `disk` for `10 s`, `9` co-located victims [90%] running `10` probe rounds each; `aggressor_nodes = victim_nodes = ["ap-southeast-1.10.79.205.203"]`, `colocated_victim_count = 9`).
+Executed on a single-Fastlet pool on `ack-node-1` (`fleet_size = 10`: `1` aggressor [10%] saturating `cpu` + `disk` for `10 s`, `9` co-located victims [90%] running `10` probe rounds each; `aggressor_nodes = victim_nodes = ["ack-node-1"]`, `colocated_victim_count = 9`).
 
 | Suite / Phase | N (ok/fail) | Success % | Pending Fallback % | Victim Exec P50 / P95 / P99 (ms) | Degradation Ratio (P50 / P95 / P99) |
 |---|---:|---:|---:|---:|---:|
@@ -145,4 +145,4 @@ Under 10% co-located CPU+disk aggressor load on the same node and Fastlet, the 9
 ## Scope & Known Limitations
 
 - **Covered in this archive**: All 6 OverlayBD suites (`schedule-burst`, `steady-churn`, `high-density-soak`, single-Fastlet `density-ramp`, guest-absolute `dataplane-microbench`, and 100% same-node `noisy-neighbor`), native `StageAttribution`, structured `ErrorsByOperation`, deterministic host `ublk`/`conntrack` telemetry, native three-perspective per-sandbox memory overhead, and fine-grained `LeakAudit.Checks`.
-- **Known limitations**: (1) `dataplane-microbench` network probing against cluster Pod IP `10.79.209.76:8080` was blocked by default guest egress/network isolation policy (20/20 failed) and requires an explicitly permitted target endpoint to benchmark proxied network throughput; (2) `dataplane-microbench` ran without a paired bare-metal control run, so only guest-absolute figures are reported; (3) `pause-resume` (Full checkpoint / 24-layer squash), `rootfs-only-restore`, and `wake-storm` (OSEP-0024) were not part of this `rc.3` 6-suite run; (4) Bundle 1 triggered `fast-sandbox#289` (`cleanSlots` leak under high churn), which is tracked separately.
+- **Known limitations**: (1) `dataplane-microbench` network probing against cluster Pod IP `192.0.2.10:8080` was blocked by default guest egress/network isolation policy (20/20 failed) and requires an explicitly permitted target endpoint to benchmark proxied network throughput; (2) `dataplane-microbench` ran without a paired bare-metal control run, so only guest-absolute figures are reported; (3) `pause-resume` (Full checkpoint / 24-layer squash), `rootfs-only-restore`, and `wake-storm` (OSEP-0024) were not part of this `rc.3` 6-suite run; (4) Bundle 1 triggered `fast-sandbox#289` (`cleanSlots` leak under high churn), which is tracked separately.
