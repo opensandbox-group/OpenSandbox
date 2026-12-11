@@ -26,6 +26,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ExecdClient provides access to the OpenSandbox Execd API for code execution,
@@ -44,9 +45,14 @@ func NewExecdClient(baseURL, accessToken string, opts ...Option) *ExecdClient {
 	}
 }
 
+// healthPingTimeout caps each Ping attempt, so a health connection that is
+// accepted but never answered cannot use up the whole readiness budget. It is a
+// variable only so tests can shorten it.
+var healthPingTimeout = 5 * time.Second
+
 // Ping verifies that the Execd server is running and responsive.
 func (e *ExecdClient) Ping(ctx context.Context) error {
-	return e.client.doRequest(ctx, http.MethodGet, "/ping", nil, nil)
+	return e.client.withTimeoutCap(healthPingTimeout).doRequest(ctx, http.MethodGet, "/ping", nil, nil)
 }
 
 // ListContexts returns all active code execution contexts for the given language.
@@ -180,8 +186,10 @@ func (e *ExecdClient) GetCommandStatus(ctx context.Context, commandID string) (*
 }
 
 // GetCommandLogs returns stdout/stderr for a background command. Pass a nil
-// cursor or cursor=0 for the full log. The returned CommandLogsResponse includes
-// the tail cursor for incremental polling.
+// cursor or cursor=0 to read from the start of the log; a longer log spans
+// several pages. The cursor is a byte offset into the combined output; each
+// response returns at most 16 MiB and carries the cursor just past the
+// returned bytes in CommandLogsResponse.Cursor for incremental polling.
 func (e *ExecdClient) GetCommandLogs(ctx context.Context, commandID string, cursor *int64) (*CommandLogsResponse, error) {
 	if cursor != nil && *cursor < 0 {
 		return nil, &InvalidArgumentError{Field: "cursor", Message: "must not be negative"}
@@ -202,7 +210,9 @@ func (e *ExecdClient) GetCommandLogs(ctx context.Context, commandID string, curs
 		for k, v := range e.client.headers {
 			req.Header.Set(k, v)
 		}
-		if e.client.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured token.
+		if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
 			req.Header.Set(e.client.authHeader, e.client.apiKey)
 		}
 		req.Header.Set("Accept", "text/plain")
@@ -360,7 +370,9 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 			req.Header.Set(k, v)
 		}
 	}
-	if e.client.apiKey != "" {
+	// A caller-supplied auth header entry (any casing, including empty)
+	// takes precedence over the configured token.
+	if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
 		req.Header.Set(e.client.authHeader, e.client.apiKey)
 	}
 
@@ -584,7 +596,9 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 		for k, v := range e.client.headers {
 			req.Header.Set(k, v)
 		}
-		if e.client.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured token.
+		if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
 			req.Header.Set(e.client.authHeader, e.client.apiKey)
 		}
 		if rangeHeader != "" {
@@ -662,9 +676,19 @@ func (e *ExecdClient) GetMetrics(ctx context.Context) (*Metrics, error) {
 	return &result, nil
 }
 
+// GetMetricsWithThrottling retrieves resource usage and optional CPU throttling counters.
+func (e *ExecdClient) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThrottling, error) {
+	var result MetricsWithThrottling
+	if err := e.client.doRequest(ctx, http.MethodGet, "/metrics", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // WatchMetrics streams system metrics in real-time via SSE. The handler
 // receives a new event approximately every second until the context is
-// cancelled or an error occurs.
+// cancelled or an error occurs. Decode event data as MetricsWithThrottling
+// to read the optional CPU throttling counters.
 func (e *ExecdClient) WatchMetrics(ctx context.Context, handler EventHandler) error {
 	return e.client.doStreamRequest(ctx, http.MethodGet, "/metrics/watch", nil, handler)
 }

@@ -24,8 +24,9 @@
 package resources
 
 import (
+	"context"
+	"errors"
 	"runtime"
-	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/cpu"
@@ -34,56 +35,61 @@ import (
 
 // MemoryUsage is a sandbox memory snapshot.
 type MemoryUsage struct {
-	// UsedBytes is the memory currently charged to the sandbox.
+	// Cgroup readings subtract reclaimable file cache when available; the host fallback reports system used memory.
 	UsedBytes int64
 	// TotalBytes is the sandbox memory capacity: the cgroup limit when one
 	// is configured, otherwise the host (or VM) total.
 	TotalBytes int64
 }
 
-// backend is the active data source, selected once per process: Linux
+// CPUThrottling holds allocation-relative CPU throttling counters. A nil
+// field means the corresponding counter was unavailable for this sample.
+type CPUThrottling struct {
+	CPUNrThrottled           *int64
+	CPUThrottledUsec         *int64
+	WorkloadCPUNrThrottled   *int64
+	WorkloadCPUThrottledUsec *int64
+}
+
+type cpuStatThrottling struct {
+	nrThrottled   *uint64
+	throttledTime *uint64
+}
+
+type cpuThrottlingReadings struct {
+	base, workload cpuStatThrottling
+	baseV1         bool
+}
+
+// backend is the active data source, selected when the sampler starts: Linux
 // prefers the sandbox cgroup when it carries a real resource limit,
 // everything else reads /proc through gopsutil.
 type backend interface {
-	// cpuPercent reports utilization percent relative to cpuCount().
-	cpuPercent(interval time.Duration) (float64, error)
+	// sampleCPU reports utilization relative to cpuCount() and raw throttling counters.
+	sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error)
 	cpuCount() float64
 	memoryStats() (MemoryUsage, error)
-}
-
-var defaultBackend = sync.OnceValue(newBackend)
-
-// CPUPercent returns the sandbox CPU utilization in percent, relative to the
-// capacity reported by CPUCount. With interval > 0 the call blocks and
-// samples usage at both ends of the window; with interval <= 0 it returns
-// the usage accumulated since the previous call (the first call reports 0).
-func CPUPercent(interval time.Duration) (float64, error) {
-	return defaultBackend().cpuPercent(interval)
-}
-
-// CPUCount returns the sandbox's effective CPU capacity in cores: the cgroup
-// quota rounded up when a quota is configured, otherwise the number of cores
-// visible to the process.
-func CPUCount() float64 {
-	return defaultBackend().cpuCount()
-}
-
-// MemoryStats returns a sandbox memory snapshot.
-func MemoryStats() (MemoryUsage, error) {
-	return defaultBackend().memoryStats()
 }
 
 // hostBackend reads /proc through gopsutil. In a microVM guest /proc already
 // describes the whole machine, which is exactly the sandbox scope.
 type hostBackend struct{}
 
-func (hostBackend) cpuPercent(interval time.Duration) (float64, error) {
-	usage, err := cpu.Percent(interval, false)
+func (b hostBackend) sampleCPU(ctx context.Context, interval time.Duration) (float64, cpuThrottlingReadings, error) {
+	percent, err := b.cpuPercent(ctx, interval)
+	return percent, cpuThrottlingReadings{}, err
+}
+
+func (hostBackend) cpuPercent(ctx context.Context, interval time.Duration) (float64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	usage, err := cpu.PercentWithContext(ctx, interval, false)
 	if err != nil {
 		return 0, err
 	}
 	if len(usage) == 0 {
-		return 0, nil
+		return 0, errors.New("host CPU usage unavailable")
 	}
 	return usage[0], nil
 }

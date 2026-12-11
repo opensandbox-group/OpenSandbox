@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from app.config import get_settings
 from app.deps import get_session_payload, require_admin_session
 from app.lifecycle import LifecycleClient
+from app.query_params import forwarded_query_params
 from app.routes.proxy_utils import passthrough_json
 from app.tenants import load_tenants
 
@@ -63,7 +64,7 @@ async def list_pools(
     payload: dict = Depends(get_session_payload),
 ) -> Any:
     require_admin_session(payload)
-    return await _pool_proxy("GET", "/pools", params=dict(request.query_params))
+    return await _pool_proxy("GET", "/pools", params=forwarded_query_params(request))
 
 
 @router.post("")

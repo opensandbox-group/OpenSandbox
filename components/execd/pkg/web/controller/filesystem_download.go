@@ -17,6 +17,7 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,9 +33,6 @@ import (
 // DownloadFile serves a file for download with support for range requests
 // and line-based reading via offset/limit query parameters.
 func (c *FilesystemController) DownloadFile() {
-	rec := beginFilesystemMetric("download")
-	defer rec.Finish(c.basicController)
-
 	filePath := c.ctx.Query("path")
 	if filePath == "" {
 		c.RespondError(
@@ -101,21 +99,38 @@ func (c *FilesystemController) DownloadFile() {
 
 	if hasLineParams {
 		c.serveLineRange(file, rawOffset, rawLimit)
-		rec.MarkSuccess()
 		return
 	}
 
 	// Parse Range first: the 416 error body must not carry the file's headers.
+	request := c.ctx.Request
 	var ranges []httpRange
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
 		if err != nil {
-			c.RespondError(
-				http.StatusRequestedRangeNotSatisfiable,
-				model.ErrorCodeUnknown,
-				fmt.Sprintf("invalid Range header: %s", rangeHeader),
-			)
-			return
+			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
+			case http.StatusNotModified:
+				if modtime := fileInfo.ModTime(); !modtime.IsZero() {
+					c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
+				}
+				c.ctx.Status(http.StatusNotModified)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusPreconditionFailed:
+				c.ctx.Status(http.StatusPreconditionFailed)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusOK:
+				request = request.Clone(request.Context())
+				request.Header.Del("Range")
+			default:
+				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
+				return
+			}
+		} else if len(ranges) == 0 {
+			// Let ServeContent serve the full body when the range is ignored.
+			request = request.Clone(request.Context())
+			request.Header.Del("Range")
 		}
 	}
 
@@ -123,7 +138,7 @@ func (c *FilesystemController) DownloadFile() {
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
 	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
 
-	if len(ranges) > 0 {
+	if len(ranges) == 1 {
 		r := ranges[0]
 		c.ctx.Status(http.StatusPartialContent)
 		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
@@ -131,12 +146,16 @@ func (c *FilesystemController) DownloadFile() {
 
 		_, _ = file.Seek(r.start, io.SeekStart)
 		_, _ = io.CopyN(c.ctx.Writer, file, r.length)
-		rec.MarkSuccess()
 		return
 	}
 
-	rec.MarkSuccess()
-	http.ServeContent(c.ctx.Writer, c.ctx.Request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+	if len(ranges) > 1 {
+		// ServeContent would otherwise generate a multipart response.
+		request = request.Clone(request.Context())
+		request.Header.Del("Range")
+	}
+
+	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and
@@ -174,28 +193,43 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 	c.ctx.Status(http.StatusOK)
 
 	reader := bufio.NewReader(file)
-	var lineNum int64
+	if !skipDownloadLines(reader, offset-1) {
+		return
+	}
 	var written int64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			lineNum++
-			if lineNum >= offset {
-				if written > 0 {
-					_, _ = c.ctx.Writer.Write([]byte("\n"))
-				}
-				_, _ = c.ctx.Writer.Write(line)
-				written++
-				if limit >= 0 && written >= limit {
-					break
-				}
+			if written > 0 {
+				_, _ = c.ctx.Writer.Write([]byte("\n"))
+			}
+			_, _ = c.ctx.Writer.Write(line)
+			written++
+			if limit >= 0 && written >= limit {
+				break
 			}
 		}
 		if err != nil {
 			break
 		}
 	}
+}
+
+// skipDownloadLines discards complete lines without allocating in proportion to
+// their length. An unterminated last line has no following line to return.
+func skipDownloadLines(reader *bufio.Reader, count int64) bool {
+	for count > 0 {
+		_, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		count--
+	}
+	return true
 }
 
 // formatContentDisposition formats the Content-Disposition header value with proper

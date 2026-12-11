@@ -21,20 +21,28 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 )
 
+// TableName is the sidecar-owned nftables policy table.
+const TableName = "opensandbox"
+
 const (
-	tableName                        = "opensandbox"
+	tableName                        = TableName
 	chainName                        = "egress"
+	wholeDNSGuardChain               = "established_whole_dns"
 	allowV4Set                       = "allow_v4"
 	allowV6Set                       = "allow_v6"
 	denyV4Set                        = "deny_v4"
@@ -47,6 +55,13 @@ const (
 type runner func(ctx context.Context, script string) ([]byte, error)
 
 type Options struct {
+	ControlTraffic bool // Trusted sidecar scan notification and telemetry sockets.
+	// ContainmentIngressPorts admits only replies to inbound TCP connections
+	// on administrator-owned containment ports, before established teardown.
+	// It is effective only with ControlTraffic; callers enable it for quarantine.
+	ContainmentIngressPorts []uint16
+	DropTelemetry           *droptelemetry.Runtime
+
 	// QuiesceOnApplyFailure freezes runtime writes on an unknown static effect.
 	// Explicit Quiesce calls always take effect, regardless of this option.
 	QuiesceOnApplyFailure bool
@@ -60,26 +75,27 @@ type Options struct {
 	// default is half the minimum 60-second DNS lease.
 	ConnectionRefreshInterval time.Duration
 	// UpstreamProxy, when set, adds an infrastructure-only accept scoped to the
-	// mitmproxy UID and the configured proxy endpoint (IP + TCP port). The
-	// proxy dial must not depend on the sandbox allow sets: those sets are
-	// IP-only and unscoped by UID, so putting the proxy there would let
-	// sandbox workloads CONNECT it directly and bounce to denied destinations.
+	// mitmproxy UID (or forwarder mark) and the configured proxy endpoint.
 	UpstreamProxy *UpstreamProxyEndpoint
-	// MitmRedirectPort, when > 0, is the transparent-MITM listener port the
-	// nat OUTPUT REDIRECT rewrites intercepted dports to; the chain must
-	// exempt that rewritten tuple ahead of port-scoped rules or every
-	// intercepted flow is dropped (see the rule below). 0 emits nothing.
-	MitmRedirectPort int
+	// Telemetry, when set, adds a capability-gated (SO_MARK) and endpoint-scoped
+	// accept for the sidecar's own OTLP collector in forward mode (OSEP-0030).
+	Telemetry *UpstreamProxyEndpoint
 }
 
+var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a successful policy apply is required")
+var errStaticPlanExpired = errors.New("nftables replacement expired before submission")
+
 type Manager struct {
-	run          runner
+	run          runner // Raw nft runner; full table writes add telemetry at submission.
 	opts         Options
 	mu           sync.Mutex
 	quiesced     atomic.Bool
 	tracker      *connectionTracker
 	domainPolicy *policy.NetworkPolicy
 	domains      map[string]*resolvedDomain
+
+	staticStateUncertain bool // Protected by mu; cleared only by a successful apply.
+
 	// lastDrops is the teardown set currently installed. A plain ApplyStatic
 	// re-emits its still-relevant part, because every full apply starts with
 	// `delete table` and would otherwise reopen flows a dropEstablished commit
@@ -106,6 +122,7 @@ func NewManagerWithOptions(opts Options) *Manager {
 }
 
 func newManager(r runner, opts Options) *Manager {
+	opts.ContainmentIngressPorts = slices.Clone(opts.ContainmentIngressPorts)
 	if opts.ConnectionRefreshInterval <= 0 {
 		opts.ConnectionRefreshInterval = defaultConnectionRefreshInterval
 	}
@@ -124,26 +141,18 @@ func (m *Manager) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) erro
 	if p == nil {
 		p = policy.DefaultDenyPolicy()
 	}
-	var carry EstablishedDrops
+	var buildDrops staticDropBuilder
 	if !m.lastDrops.Empty() && m.now().Sub(m.lastDropsAt) < establishedCarryTTL() {
-		carry = m.lastDrops.stillRelevant(p, m.learnedAddrsLocked())
+		buildDrops = func(at time.Time) (EstablishedDrops, time.Time) {
+			expiry := m.lastDropsAt.Add(establishedCarryTTL())
+			if !expiry.After(at) {
+				return EstablishedDrops{}, time.Time{}
+			}
+			return m.lastDrops.stillRelevant(p), expiry
+		}
 	}
-	_, err := m.applyStaticDropEstablishedLocked(ctx, p, carry, 0, m.lastDropsAt)
+	_, err := m.applyStaticDropEstablishedLocked(ctx, p, buildDrops, nil, m.lastDropsAt, dropReason)
 	return err
-}
-
-// learnedAddrsLocked returns every DNS-learned address currently tracked.
-func (m *Manager) learnedAddrsLocked() []netip.Addr {
-	var out []netip.Addr
-	for _, entry := range m.domains {
-		if entry == nil {
-			continue
-		}
-		for addr := range entry.addresses {
-			out = append(out, addr)
-		}
-	}
-	return out
 }
 
 // applyStaticDropEstablished applies p like ApplyStatic, and when drops is
@@ -157,15 +166,15 @@ func (m *Manager) learnedAddrsLocked() []netip.Addr {
 // between. Production code must use ApplyStaticComputingEstablishedDrops,
 // which snapshots, computes and applies under one lock.
 func (m *Manager) applyStaticDropEstablished(ctx context.Context, p *policy.NetworkPolicy, drops EstablishedDrops) (int, error) {
-	matched, countErr := countMatchingConntrackFlows(drops)
-	if countErr != nil {
-		log.Warnf("nftables: counting conntrack flows for established drops failed: %v", countErr)
-		matched = 0
+	var flows []byte
+	if !drops.Empty() {
+		flows = snapshotTeardownFlows()
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.applyStaticDropEstablishedLocked(ctx, p, drops, matched, m.now())
+	fixedDrops := func(time.Time) (EstablishedDrops, time.Time) { return drops, time.Time{} }
+	return m.applyStaticDropEstablishedLocked(ctx, p, fixedDrops, flows, m.now(), dropReason)
 }
 
 // ApplyStaticComputingEstablishedDrops snapshots DNS leases, computes the
@@ -183,17 +192,34 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 	if newPol == nil {
 		newPol = policy.DefaultDenyPolicy()
 	}
-	prior := m.snapshotResolvedDomainsLocked()
-	drops := ComputeEstablishedDrops(oldPol, newPol, prior)
-	matched, countErr := countMatchingConntrackFlows(drops)
-	if countErr != nil {
-		log.Warnf("nftables: counting conntrack flows for established drops failed: %v", countErr)
-		matched = 0
+	flows := snapshotTeardownFlows()
+	buildDrops := func(at time.Time) (EstablishedDrops, time.Time) {
+		prior, live := m.snapshotResolvedDomainsLocked(at)
+		return computeEstablishedDrops(oldPol, newPol, prior, live), time.Time{}
 	}
-	return m.applyStaticDropEstablishedLocked(ctx, newPol, drops, matched, m.now())
+	return m.applyStaticDropEstablishedLocked(ctx, newPol, buildDrops, flows, m.now(), dropReason)
 }
 
-func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, drops EstablishedDrops, matched int, committedAt time.Time) (int, error) {
+func snapshotTeardownFlows() []byte {
+	flows, err := readConntrackFlows()
+	if err != nil {
+		log.Warnf("nftables: counting conntrack flows for established drops failed: %v", err)
+	}
+	return flows
+}
+
+type staticApplyPlan struct {
+	drops          EstablishedDrops
+	domains        map[string]*resolvedDomain
+	leases         map[netip.Addr]time.Time
+	active         map[netip.Addr]struct{}
+	expiredCredits []dnsRefreshCredit
+	nextExpiry     time.Time
+}
+
+type staticDropBuilder func(time.Time) (EstablishedDrops, time.Time)
+
+func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, flows []byte, committedAt time.Time, classify func(string) droptelemetry.Reason) (int, error) {
 	if m.quiesced.Load() {
 		return 0, &ApplyError{Effect: ApplyUnchanged, Err: ErrQuiesced}
 	}
@@ -203,50 +229,194 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	if p == nil {
 		p = policy.DefaultDenyPolicy()
 	}
-	allowV4, allowV6, denyV4, denyV6 := p.StaticIPSets()
-	log.Infof("nftables: applying static policy: default=%s, allow_v4=%d, allow_v6=%d, deny_v4=%d, deny_v6=%d, established_drops=%d catch_all=%v",
-		p.DefaultAction, len(allowV4), len(allowV6), len(denyV4), len(denyV6), len(drops.DenyAddrs)+len(drops.DenyPrefixes)+len(drops.DenyPortDrops)+len(drops.Addrs)+len(drops.Prefixes)+len(drops.PortDrops), drops.CatchAll)
-	script, err := buildRuleset(p, m.opts, drops)
-	if err != nil {
-		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
-	}
-	if _, err := m.run(ctx, script); err != nil {
-		if isMissingTableError(err) {
-			fallback := removeDeleteTableLine(script)
-			if fallback != script {
-				if _, retryErr := m.run(ctx, fallback); retryErr == nil {
-					m.tracker.clear()
-					m.domainPolicy = p
-					m.domains = make(map[string]*resolvedDomain)
-					m.setLastDropsLocked(drops, committedAt)
-					telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
-					telemetry.RecordNftablesUpdate()
-					return matched, nil
-				} else {
-					effect := ApplyUnknown
-					if ApplyEffectOf(err) == ApplyUnchanged && ApplyEffectOf(retryErr) == ApplyUnchanged {
-						effect = ApplyUnchanged
-					}
-					err = &ApplyError{Effect: effect, Err: fmt.Errorf("nft missing-table fallback failed: %w", errors.Join(err, retryErr))}
-				}
+	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
+	plan, err := m.runStaticApplyLocked(ctx, p, buildDrops, true, classify)
+	if IsMissingTableError(err, tableName) {
+		// The first batch may have spent part or all of a lease. Re-plan before
+		// retrying instead of reusing relative timeouts or stale keeps.
+		fallback, retryErr := m.runStaticApplyLocked(ctx, p, buildDrops, false, classify)
+		if retryErr == nil {
+			plan, err = fallback, nil
+		} else {
+			effect := ApplyUnknown
+			if ApplyEffectOf(err) == ApplyUnchanged && ApplyEffectOf(retryErr) == ApplyUnchanged {
+				effect = ApplyUnchanged
 			}
+			err = &ApplyError{Effect: effect, Err: fmt.Errorf("nft missing-table fallback failed: %w", errors.Join(err, retryErr))}
 		}
+	}
+	if err != nil {
 		// Keep the failure and freeze in the same critical section so queued
 		// writers cannot publish old permits before the owner receives it.
-		if m.opts.QuiesceOnApplyFailure && ApplyEffectOf(err) != ApplyUnchanged {
-			m.quiesced.Store(true)
+		if ApplyEffectOf(err) != ApplyUnchanged {
+			m.staticStateUncertain = true
+			if m.opts.QuiesceOnApplyFailure {
+				m.quiesced.Store(true)
+			}
 		}
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
 		return 0, err
 	}
-	m.tracker.clear()
+	for _, credit := range plan.expiredCredits {
+		lease := credit.domain.addresses[credit.addr]
+		lease.tcpUntil = time.Time{}
+		credit.domain.addresses[credit.addr] = lease
+	}
+	m.tracker.dynamicIPs = plan.leases
+	m.tracker.directIPs = nil
+	m.tracker.previousActiveIPs = plan.active
+	if len(plan.active) == 0 {
+		m.tracker.previousActiveGrace = time.Time{}
+	}
 	m.domainPolicy = p
-	m.domains = make(map[string]*resolvedDomain)
-	m.setLastDropsLocked(drops, committedAt)
+	m.domains = plan.domains
+	m.staticStateUncertain = false
+	m.setLastDropsLocked(plan.drops, committedAt)
 	telemetry.SetNftablesRuleCount(telemetry.NftRuleCountFromPolicy(p))
 	telemetry.RecordNftablesUpdate()
+	matched := countMatchingConntrackFlowsData(flows, plan.drops)
 	log.Infof("nftables: static policy applied successfully (established_drop_flows=%d)", matched)
 	return matched, nil
+}
+
+func (m *Manager) runStaticApplyLocked(ctx context.Context, p *policy.NetworkPolicy, buildDrops staticDropBuilder, replace bool, classify func(string) droptelemetry.Reason) (staticApplyPlan, error) {
+	// Reserve space for timeouts so address formatting and telemetry
+	// instrumentation both finish before the final expiry check.
+	const timeoutSlot = "          " // Enough digits for a time.Duration in seconds.
+	type timedElement struct {
+		offset int
+		expiry time.Time
+	}
+	at := m.tracker.now()
+	for {
+		if err := ctx.Err(); err != nil {
+			return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
+		}
+		plan := m.retainedDomainLeasesLocked(p, at, buildDrops != nil)
+		if buildDrops != nil {
+			var dropExpiry time.Time
+			plan.drops, dropExpiry = buildDrops(at)
+			if !dropExpiry.IsZero() && (plan.nextExpiry.IsZero() || dropExpiry.Before(plan.nextExpiry)) {
+				plan.nextExpiry = dropExpiry
+			}
+			if plan.drops.guardWholeDNS {
+				if err := m.keepOrdinaryWholeDNSLocked(&plan, p, at); err != nil {
+					at = m.tracker.now()
+					if !plan.nextExpiry.After(at) {
+						continue
+					}
+					return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
+				}
+			}
+		}
+		script, err := buildRuleset(p, m.opts, plan.drops)
+		if err != nil {
+			return staticApplyPlan{}, &ApplyError{Effect: ApplyUnchanged, Err: err}
+		}
+		renderedAt := m.tracker.now()
+		if !plan.nextExpiry.IsZero() && !plan.nextExpiry.After(renderedAt) {
+			at = renderedAt
+			continue
+		}
+		if !replace {
+			script = RemoveDeleteTableLine(script, tableName)
+		}
+		var b bytes.Buffer
+		elements := make([]timedElement, 0, len(plan.leases))
+		if len(plan.leases) != 0 {
+			if !strings.HasSuffix(script, "\n") {
+				b.WriteByte('\n')
+			}
+			for addr, expiry := range plan.leases {
+				fmt.Fprintf(&b, "add element inet %s %s { %s timeout ", tableName, resolvedIPSet(addr), addr)
+				elements = append(elements, timedElement{offset: b.Len(), expiry: expiry})
+				b.WriteString(timeoutSlot + "s }\n")
+			}
+		}
+		// Wrap renders telemetry first, then calls this submitter.
+		submit := m.opts.DropTelemetry.Wrap(func(ctx context.Context, rendered string) ([]byte, error) {
+			if !plan.nextExpiry.IsZero() {
+				at = m.tracker.now()
+				if !plan.nextExpiry.After(at) {
+					return nil, errStaticPlanExpired
+				}
+				raw := b.Bytes()
+				var digits [len(timeoutSlot)]byte
+				for _, elem := range elements {
+					remaining := elem.expiry.Sub(at)
+					seconds := remaining / time.Second
+					if remaining%time.Second != 0 {
+						seconds++
+					}
+					ttl := strconv.AppendInt(digits[:0], int64(seconds), 10)
+					end := elem.offset + len(timeoutSlot)
+					copy(raw[end-len(ttl):end], ttl)
+				}
+				if len(raw) != 0 {
+					rendered += string(raw)
+					at = m.tracker.now()
+					if !plan.nextExpiry.After(at) {
+						return nil, errStaticPlanExpired
+					}
+				}
+			}
+			return m.run(ctx, rendered)
+		}, classify)
+		if _, err := submit(ctx, script); err != errStaticPlanExpired {
+			return plan, err
+		}
+	}
+}
+
+func (m *Manager) retainedDomainLeasesLocked(p *policy.NetworkPolicy, now time.Time, trackTeardown bool) staticApplyPlan {
+	plan := staticApplyPlan{
+		domains: make(map[string]*resolvedDomain, len(m.domains)),
+		leases:  make(map[netip.Addr]time.Time),
+	}
+	keep := p.DefaultAction == policy.ActionDeny
+	if !keep && !trackTeardown {
+		return plan
+	}
+	for name, current := range m.domains {
+		// Only permitted DNS names contribute to lease replay and name-based
+		// teardown. Ordinary default-allow capture handles direct IP admission separately.
+		if p.Evaluate(name) != policy.ActionAllow {
+			continue
+		}
+		if keep {
+			// Fence lookups begun against the old rules after acknowledgement.
+			copy := *current
+			plan.domains[name] = &copy
+		}
+		for addr, lease := range current.addresses {
+			expiry := lease.deadline()
+			if !expiry.After(now) {
+				// Another source may keep this IP active. Do not let that
+				// keep the expired source's old poll credit alive as well.
+				if keep && m.tracker.previouslyCredited(addr, lease.tcpUntil) {
+					plan.expiredCredits = append(plan.expiredCredits, dnsRefreshCredit{domain: plan.domains[name], addr: addr})
+				}
+				continue
+			}
+			if plan.nextExpiry.IsZero() || expiry.Before(plan.nextExpiry) {
+				plan.nextExpiry = expiry
+			}
+			if !keep {
+				continue
+			}
+			if expiry.After(plan.leases[addr]) {
+				plan.leases[addr] = expiry
+			}
+			if m.tracker.previouslyCredited(addr, lease.tcpUntil) {
+				if plan.active == nil {
+					plan.active = make(map[netip.Addr]struct{})
+				}
+				plan.active[addr] = struct{}{}
+			}
+		}
+	}
+	return plan
 }
 
 func (m *Manager) setLastDropsLocked(drops EstablishedDrops, committedAt time.Time) {
@@ -264,6 +434,9 @@ func (m *Manager) AddResolvedIPs(ctx context.Context, ips []ResolvedIP) error {
 	if m.quiesced.Load() {
 		return ErrQuiesced
 	}
+	if m.staticStateUncertain {
+		return errStaticStateUncertain
+	}
 	return m.addResolvedIPsLocked(ctx, ips)
 }
 
@@ -271,11 +444,43 @@ func (m *Manager) AddResolvedIPs(ctx context.Context, ips []ResolvedIP) error {
 // m.mu and have checked admission before changing any associated state. Do not
 // recheck here: Quiesce may close admission while that operation is draining.
 func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) error {
-	script := buildAddResolvedIPsScript(tableName, ips)
-	if script == "" {
+	if len(ips) == 0 {
 		return nil
 	}
-	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(ips), script)
+	now := m.tracker.now()
+	deadlines := answerDeadlines(ips, now, len(ips))
+	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
+		return err
+	}
+	if len(deadlines) != 0 && m.domainPolicy != nil && m.domainPolicy.DefaultAction == policy.ActionDeny {
+		if m.tracker.directIPs == nil {
+			m.tracker.directIPs = make(map[netip.Addr]struct{})
+		}
+		for addr := range deadlines {
+			m.tracker.directIPs[addr] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// addResolvedDeadlinesLocked consumes the caller's batch. The kernel lease
+// must not shorten an independently learned lease or a TCP reconnect grace.
+func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[netip.Addr]time.Time, now time.Time) error {
+	if len(deadlines) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	for addr, expiry := range deadlines {
+		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
+			expiry = previous
+			deadlines[addr] = expiry
+		}
+		set := resolvedIPSet(addr)
+		// nft uses whole seconds; round up rather than shorten the deadline.
+		WriteTimedElement(&b, tableName, set, addr, expiry.Sub(now)+time.Second-time.Nanosecond)
+	}
+	script := b.String()
+	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
 	_, err := m.run(ctx, script)
 	if err != nil {
 		// The policy allows these destinations but the kernel does not know it yet, so
@@ -284,21 +489,29 @@ func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) er
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
 		return err
 	}
-	m.tracker.setDynamicIPs(ips)
+	for addr, expiry := range deadlines {
+		m.tracker.dynamicIPs[addr] = expiry
+	}
 	telemetry.RecordNftablesUpdate()
 	return nil
+}
+
+func resolvedIPSet(addr netip.Addr) string {
+	if addr.Is4() {
+		return dynAllowV4Set
+	}
+	return dynAllowV6Set
 }
 
 // StartConnectionRefresh keeps DNS-learned IPs authorized while a TCP
 // connection to them is active; the set timeout remains as the grace period
 // after the connection closes.
 //
-// Renewal is best-effort: a connection that starts and closes between polls
-// is never observed (needs a later DNS lookup), an entry expired before its
-// first observation is restored on the next poll, and nft failures extend the
-// gap. Only TCP is tracked; UDP and QUIC rely on DNS-driven refresh. Existing
-// connections survive these gaps through conntrack, and the final observation
-// after close provides the bounded reconnect grace period.
+// Renewal is best-effort. Default-deny DNS grants can be renewed only while
+// a source lease is live or has credit from the previous active poll. The
+// final poll after close extends existing credit; it does not admit new
+// sources. TCP connections that open and close between polls are not seen.
+// UDP and QUIC rely on DNS-driven refresh.
 func (m *Manager) StartConnectionRefresh(ctx context.Context) {
 	m.tracker.start(ctx, m.opts.ConnectionRefreshInterval, m)
 }
@@ -308,8 +521,10 @@ func (m *Manager) StartConnectionRefresh(ctx context.Context) {
 func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	script := fmt.Sprintf("delete table inet %s\n", tableName)
-	_, err := m.run(ctx, script)
+	_, err := m.opts.DropTelemetry.Wrap(droptelemetry.Runner(m.run), dropReason)(ctx, script)
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if !strings.Contains(msg, "no such file") && !strings.Contains(msg, "does not exist") {
@@ -389,40 +604,60 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	// catch them: DNS replies from the :15353 redirect (ct established, daddr
 	// the sandbox's own address), loopback TCP, marked proxy upstream flows,
 	// IPv6 ND and the upstream-proxy dial are all accepted before any drop.
+	if opts.ControlTraffic {
+		if len(opts.ContainmentIngressPorts) > 64 {
+			return "", errors.New("at most 64 containment ingress ports")
+		}
+		ports := slices.Clone(opts.ContainmentIngressPorts)
+		slices.Sort(ports)
+		for _, port := range slices.Compact(ports) {
+			if port == 0 {
+				return "", errors.New("invalid containment ingress port")
+			}
+			fmt.Fprintf(&b, "add rule inet %s %s meta l4proto tcp ct direction reply ct original proto-dst %d accept\n", tableName, chainName, port)
+		}
+		fmt.Fprintf(&b, "add rule inet %s %s meta mark 0x10 accept\n", tableName, chainName)
+		fmt.Fprintf(&b, "add rule inet %s %s meta mark 0x8 accept\n", tableName, chainName)
+	}
 	fmt.Fprintf(&b, "add rule inet %s %s meta mark %s accept\n", tableName, chainName, constants.MarkHex)
 	fmt.Fprintf(&b, "add rule inet %s %s oifname \"lo\" accept\n", tableName, chainName)
 	// IPv6 neighbor discovery is locally generated ICMPv6 that never matches an allow set: without
 	// this rule a host whose default route is IPv6 (a link-local gateway) loses its neighbor entry
 	// as soon as the cache goes stale and becomes unreachable in both directions.
 	fmt.Fprintf(&b, "add rule inet %s %s icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept\n", tableName, chainName)
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 udp dport 15353 accept\n", tableName, chainName)
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport 15353 accept\n", tableName, chainName)
-	// The ip6 OUTPUT REDIRECTs (DNS → :15353, MITM → :18081) land on ::1 with the original egress
-	// interface still selected, so oifname "lo" does not match them: ::1 is the v6 loopback rule.
+	// OUTPUT REDIRECTs (DNS → :15353, MITM → :18081, forwarder → :18082, or a
+	// workload-installed transparent proxy) land on loopback with the original
+	// egress interface still selected, so oifname "lo" does not match them.
+	// Accept loopback destinations explicitly ahead of teardown and port-scoped
+	// rules; direct workload dials already pass via oifname "lo", and re-originated
+	// upstream connections target external IPs and remain policed.
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.0/8 accept\n", tableName, chainName)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr ::1 accept\n", tableName, chainName)
-	// The v4 MITM redirect lands on 127.0.0.1 with the original egress interface
-	// still selected, so oifname "lo" does not match: exempt the rewritten dport
-	// ahead of port-scoped rules (mirrors the dnsproxy rules above). Enforcement
-	// is intact — mitmproxy's own re-originated connections are not exempt — and
-	// direct workload dials already pass via oifname "lo"; v6 is covered by ::1.
-	if opts.MitmRedirectPort > 0 {
-		fmt.Fprintf(&b, "add rule inet %s %s ip daddr 127.0.0.1 tcp dport %d accept\n", tableName, chainName, opts.MitmRedirectPort)
-	}
 	if ep := opts.UpstreamProxy; ep != nil {
 		b.WriteString(buildUpstreamProxyStatic(tableName, ep))
 	}
-	// Explicit denies come before the DNS-learned accepts, mirroring the
-	// new-connection path: an allowed domain that re-resolves to an explicitly
-	// denied IP (shared CDN) must not resurrect a flow the caller asked to kill.
+	if ep := opts.Telemetry; ep != nil {
+		b.WriteString(buildTelemetryStatic(tableName, ep))
+	}
+	portDeny, portAllow := p.PortScopedRules()
+	// Explicit withdrawals precede DNS accepts so a shared address
+	// cannot resurrect a flow the caller asked to kill.
 	writeEstablishedTargets(&b, drops.DenyAddrs, drops.DenyPrefixes, drops.DenyPortDrops, "drop")
-	// DNS-learned allows bypass the removed-allow teardown so a later resolve
-	// (shared CDN IP) is not pinned by a stale drop from a prior apply; the
-	// dyn sets are recreated empty on every full apply.
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, chainName, dynAllowV4Set)
-	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, dynAllowV6Set)
-	// Then still-allowed destinations (keeps and the static allow sets), then
-	// removed allows, then the blanket verdict.
+	wholeVerdict := "accept"
+	if drops.guardWholeDNS && (opts.BlockDoT || opts.BlockDoH443 || len(portDeny)+len(denyV4)+len(denyV6) != 0) {
+		// A timed grant can bypass late drops only for traffic it could admit.
+		// The inherited keeps still protect legitimate old flows.
+		fmt.Fprintf(&b, "add chain inet %s %s\n", tableName, wholeDNSGuardChain)
+		writeFreshDenies(&b, wholeDNSGuardChain, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "return")
+		fmt.Fprintf(&b, "add rule inet %s %s accept\n", tableName, wholeDNSGuardChain)
+		wholeVerdict = "jump " + wholeDNSGuardChain
+	}
+	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV4Set, wholeVerdict)
+	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related %s\n", tableName, chainName, dynAllowV6Set, wholeVerdict)
 	writeEstablishedTargets(&b, drops.KeepAddrs, drops.KeepPrefixes, drops.KeepPorts, "accept")
+	if len(drops.wholeDNSKeeps) != 0 {
+		writeWholeDNSEstablishedKeeps(&b, drops.wholeDNSKeeps, opts.BlockDoT)
+	}
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s ct state established,related accept\n", tableName, chainName, allowV4Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s ct state established,related accept\n", tableName, chainName, allowV6Set)
 	writeEstablishedTargets(&b, drops.Addrs, drops.Prefixes, drops.PortDrops, "drop")
@@ -431,30 +666,8 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	} else {
 		fmt.Fprintf(&b, "add rule inet %s %s ct state established,related accept\n", tableName, chainName)
 	}
-	if opts.BlockDoT {
-		fmt.Fprintf(&b, "add rule inet %s %s tcp dport 853 drop\n", tableName, chainName)
-		fmt.Fprintf(&b, "add rule inet %s %s udp dport 853 drop\n", tableName, chainName)
-	}
-	if opts.BlockDoH443 {
-		if len(dohBlockV4) == 0 && len(dohBlockV6) == 0 {
-			// strict: drop all 443 when enabled but no blocklist provided
-			fmt.Fprintf(&b, "add rule inet %s %s tcp dport 443 drop\n", tableName, chainName)
-		} else {
-			if len(dohBlockV4) > 0 {
-				fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s tcp dport 443 drop\n", tableName, chainName, dohBlockV4Set)
-			}
-			if len(dohBlockV6) > 0 {
-				fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s tcp dport 443 drop\n", tableName, chainName, dohBlockV6Set)
-			}
-		}
-	}
-	portDeny, portAllow := p.PortScopedRules()
-	// Port-scoped deny before every allow; port-scoped allow after the
-	// plain deny set, before the dynamic/plain allow sets.
-	writePortScopedRules(&b, portDeny, "drop")
-	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s drop\n", tableName, chainName, denyV4Set)
-	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s drop\n", tableName, chainName, denyV6Set)
-	writePortScopedRules(&b, portAllow, "accept")
+	writeFreshDenies(&b, chainName, opts, len(dohBlockV4) > 0, len(dohBlockV6) > 0, portDeny, "drop")
+	writePortScopedRules(&b, chainName, portAllow, "accept")
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s accept\n", tableName, chainName, dynAllowV4Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip6 daddr @%s accept\n", tableName, chainName, dynAllowV6Set)
 	fmt.Fprintf(&b, "add rule inet %s %s ip daddr @%s accept\n", tableName, chainName, allowV4Set)
@@ -464,6 +677,29 @@ func buildRuleset(p *policy.NetworkPolicy, opts Options, drops EstablishedDrops)
 	}
 
 	return b.String(), nil
+}
+
+// Use the same admission denies for fresh traffic and the ordinary DNS bypass.
+// The latter returns to inherited established keeps on a match.
+func writeFreshDenies(b *strings.Builder, chain string, opts Options, dohV4, dohV6 bool, portDeny []policy.PortScopedRule, verb string) {
+	if opts.BlockDoT {
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport 853 %s\n", tableName, chain, verb)
+		fmt.Fprintf(b, "add rule inet %s %s udp dport 853 %s\n", tableName, chain, verb)
+	}
+	if opts.BlockDoH443 {
+		if !dohV4 && !dohV6 {
+			fmt.Fprintf(b, "add rule inet %s %s tcp dport 443 %s\n", tableName, chain, verb)
+		}
+		if dohV4 {
+			fmt.Fprintf(b, "add rule inet %s %s ip daddr @%s tcp dport 443 %s\n", tableName, chain, dohBlockV4Set, verb)
+		}
+		if dohV6 {
+			fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s tcp dport 443 %s\n", tableName, chain, dohBlockV6Set, verb)
+		}
+	}
+	writePortScopedRules(b, chain, portDeny, verb)
+	fmt.Fprintf(b, "add rule inet %s %s ip daddr @%s %s\n", tableName, chain, denyV4Set, verb)
+	fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s %s\n", tableName, chain, denyV6Set, verb)
 }
 
 func writeEstablishedTargets(b *strings.Builder, addrs []netip.Addr, prefixes []netip.Prefix, ports []EstablishedPortDrop, verb string) {
@@ -548,7 +784,7 @@ func writeElements(b *strings.Builder, setName string, elems []string) {
 // declaration order. A rule with no Target applies to all destinations
 // (bare "tcp dport { ... }" covers both address families); the dport set
 // mixes ports and lo-hi intervals. TCP only.
-func writePortScopedRules(b *strings.Builder, rules []policy.PortScopedRule, verb string) {
+func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortScopedRule, verb string) {
 	for _, r := range rules {
 		members := make([]string, 0, len(r.Ports)+len(r.Ranges))
 		for _, port := range r.Ports {
@@ -559,14 +795,14 @@ func writePortScopedRules(b *strings.Builder, rules []policy.PortScopedRule, ver
 		}
 		portsClause := strings.Join(members, ", ")
 		if r.Target == "" {
-			fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n", tableName, chainName, portsClause, verb)
+			fmt.Fprintf(b, "add rule inet %s %s tcp dport { %s } %s\n", tableName, chain, portsClause, verb)
 			continue
 		}
 		daddr := "ip daddr"
 		if r.IsV6 {
 			daddr = "ip6 daddr"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chainName, daddr, r.Target, portsClause, verb)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
 	}
 }
 
@@ -593,19 +829,32 @@ func runNftCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-func isMissingTableError(err error) bool {
+// deleteTableStatement matches `delete table inet <table>` naming the whole
+// table, so the statement for "opensandbox" does not also match
+// "opensandbox-fast-sandbox".
+func deleteTableStatement(table string) *regexp.Regexp {
+	return regexp.MustCompile(`delete table inet ` + regexp.QuoteMeta(table) + `(?:[^A-Za-z0-9_./-]|$)`)
+}
+
+// IsMissingTableError reports whether a batch failed because its
+// `delete table inet <table>` line targets a table that does not exist yet
+// (first start, or a reset that already removed it).
+func IsMissingTableError(err error, table string) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file or directory") && strings.Contains(msg, "delete table inet "+tableName)
+	return strings.Contains(msg, "no such file or directory") && deleteTableStatement(strings.ToLower(table)).MatchString(msg)
 }
 
-func removeDeleteTableLine(script string) string {
+// RemoveDeleteTableLine drops the `delete table inet <table>` line, and blank
+// lines, so a batch that failed on a missing table can be retried.
+func RemoveDeleteTableLine(script, table string) string {
+	statement := deleteTableStatement(table)
 	lines := strings.Split(script, "\n")
 	var filtered []string
 	for _, l := range lines {
-		if strings.HasPrefix(l, "delete table inet "+tableName) {
+		if loc := statement.FindStringIndex(l); loc != nil && loc[0] == 0 {
 			continue
 		}
 		if strings.TrimSpace(l) == "" {

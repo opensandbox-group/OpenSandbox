@@ -9,13 +9,15 @@ The chart deploys:
 - **fast-sandbox-controller** (Deployment + `fast-sandbox-fastpath` Service): one process running the `sandbox.fast.io` reconcilers and the FastPath gRPC API (development topology, no leader election)
 - **firecracker-runtime** (DaemonSet + `dart` headless Service): the node-level firecracker agent (UDS management API used by fastlet Firecracker drivers, node-local DART child for P2P artifact delivery, janitor sidecar sweeping orphaned fastlet resources) running the node readiness loop — host checks, Firecracker asset install, the `sandbox.fast.io/kvm` + `fast-sandbox.io/firecracker-node` scheduling labels and the `FirecrackerReady` condition (the kata-deploy pattern; no manual node labeling)
 
+The controller topology is intentionally single-replica: the chart always passes `--role=all`, which does not use leader election, so `controller.replicaCount` must be `1`. The Deployment uses the `Recreate` strategy to stop the old Pod before starting its replacement, preventing overlapping reconcilers during upgrades at the cost of a brief FastPath interruption.
+
 boxlite, containerd-based runtimes and the upstream central sandbox-proxy are out of scope for this chart (the standalone containerd janitor DaemonSet is therefore not deployed): OpenSandbox deployments reach fastlets through the ingress gateway's direct route resolution (see `manifests/release/build-fast-sandbox.sh`).
 
 ## Prerequisites
 
-- Kubernetes 1.21.1+
+- Kubernetes 1.22+ (control authentication requires the TokenRequest API and OIDC discovery; 1.24+ is the practical floor)
 - Helm 3.0+
-- The `sandbox.fast.io` CRDs and component RBAC, installed by the [base chart](../base) (`helm install base manifests/charts/base` from the repository root). Keep the namespace values in sync: `fastSandbox.namespaces.*` in base vs `systemNamespace` / `resourceNamespace` here.
+- The `sandbox.fast.io` CRDs and shared namespaces, installed by the [base chart](../base) (`helm install base manifests/charts/base` from the repository root). Keep the namespace values in sync: `fastSandbox.namespaces.*` in base vs `systemNamespace` / `resourceNamespace` here. Control-plane ServiceAccounts and RBAC are installed by this chart (`rbac.create`, default `true`).
 - Install this chart **before the lifecycle server** when the server will serve sandboxes through this runtime: the server's `[runtime]`/fsb configuration points at the FastPath gRPC endpoint (`fast-sandbox-fastpath` Service) created here.
 - The companion images built from the source pinned in [`manifests/third-party/fast-sandbox.commit`](../third-party/fast-sandbox.commit):
 
@@ -24,8 +26,8 @@ boxlite, containerd-based runtimes and the upstream central sandbox-proxy are ou
   ```
 
 - Nodes that should serve Firecracker sandboxes need bare-metal KVM (`/dev/kvm`). There is NO manual labeling step: the firecracker-runtime readiness loop verifies each host, installs the Firecracker assets, and applies the `sandbox.fast.io/kvm` + `fast-sandbox.io/firecracker-node` labels plus the `FirecrackerReady` condition itself (rechecking every 5 minutes).
-- OverlayBD OCI on-demand loading (`runtime.oci.enabled=true`) additionally needs kernel ublk support on every runtime node (`CONFIG_BLK_DEV_UBLK`, `/dev/ublkc*`; `modprobe ublk_drv` when built as a module) and an OCI registry reachable from the cluster: SandboxTemplates publish `oci://` artifacts there and nodes read blocks on demand. The SandboxPool's fastlet containers must set `FAST_SANDBOX_OCI_ENABLED=true` separately — pools are not managed by this chart. See the fast-sandbox [OverlayBD OCI guide](https://github.com/opensandbox-group/fast-sandbox/blob/main/docs/guides/overlaybd-oci-sandboxes.md) for the credential (registry Secret + `fast-sandbox-registry` ConfigMap) and StateRoot-sharing requirements.
-- With `runtime.oci.enabled=true`, this chart enables the ublk warm pool at low/high watermarks of 4/8 with 2 GiB devices, matching the OpenSandbox template API's default disk capacity. Configure `runtime.oci.poolSizeGB` for templates built at another capacity; see the matching requirements below. Standalone fast-sandbox keeps pooling disabled by default.
+- OverlayBD on-demand block loading (`runtime.overlaybd.enabled=true`) additionally needs kernel ublk support on every runtime node (`CONFIG_BLK_DEV_UBLK`, `/dev/ublkc*`; `modprobe ublk_drv` when built as a module) and a container registry reachable from the cluster: SandboxTemplates publish OverlayBD artifacts there and nodes read blocks on demand. The SandboxPool's fastlet containers must set `FAST_SANDBOX_OCI_ENABLED=true` separately — pools are not managed by this chart. See the fast-sandbox [OverlayBD deployment guide](https://github.com/opensandbox-group/fast-sandbox/blob/main/docs/guides/overlaybd-oci-sandboxes.md) for the credential (registry Secret + `fast-sandbox-registry` ConfigMap) and StateRoot-sharing requirements.
+- With `runtime.overlaybd.enabled=true`, this chart enables the ublk warm pool at low/high watermarks of 4/8 with 2 GiB devices, matching the OpenSandbox template API's default disk capacity. Configure `runtime.overlaybd.poolSizeGB` for templates built at another capacity; see the matching requirements below. Standalone fast-sandbox keeps pooling disabled by default.
 
 - The agent registry Secret with artifact-store pull credentials (compiled `registry.json`):
 
@@ -47,11 +49,11 @@ helm install opensandbox manifests/charts/opensandbox \
   --set fast-sandbox.enabled=true
 ```
 
-## OCI warm pool and template capacity
+## OverlayBD warm pool and template capacity
 
-The warm pool holds idle writable ublk devices on each node. `poolLow=4` is the target idle reserve; `poolHigh=8` is the maximum retained on release, not a limit on running Sandboxes. Setting `runtime.oci.poolLow=0` disables pooling. The pool is separate from SandboxPool fastlet capacity, template prewarming, and the OverlayBD block cache.
+The warm pool holds idle writable ublk devices on each node. `poolLow=4` is the target idle reserve; `poolHigh=8` is the maximum retained on release, not a limit on running Sandboxes. Setting `runtime.overlaybd.poolLow=0` disables pooling. The pool is separate from SandboxPool fastlet capacity, template prewarming, and the OverlayBD block cache.
 
-**`runtime.oci.poolSizeGB` must exactly match the built template's rootfs virtual capacity.** Despite the parameter name, the unit is GiB (1 GiB = 2^30 bytes). It is not the compressed image size, used disk space, or `runtime.oci.cacheSizeGB`. A larger pool device cannot serve a smaller template; mismatches fall back to cold device creation. Writable mode and block size must also match.
+**`runtime.overlaybd.poolSizeGB` must exactly match the built template's rootfs virtual capacity.** Despite the parameter name, the unit is GiB (1 GiB = 2^30 bytes). It is not the compressed image size, used disk space, or `runtime.overlaybd.cacheSizeGB`. A larger pool device cannot serve a smaller template; mismatches fall back to cold device creation. Writable mode and block size must also match.
 
 For OpenSandbox template builds, `resourceLimits.disk` is projected to `SandboxTemplate.spec.output.rootfsSize` and passed to `fsb-vm build --disk-size-gb`. When disk is omitted, the OpenSandbox API explicitly chooses `2Gi`, so this chart defaults to `poolSizeGB: 2`. This differs from the standalone fast-sandbox CRD's `30Gi` default and the standalone `fsb-vm build` default of 20 GiB. The integration CI explicitly builds `disk=2Gi` templates and sets the pool to 2 GiB as well.
 
@@ -61,14 +63,14 @@ For a template built with `resourceLimits.disk: 60Gi`, use:
 
 ```yaml
 runtime:
-  oci:
+  overlaybd:
     enabled: true
     poolLow: 4
     poolHigh: 8
     poolSizeGB: 60
 ```
 
-For a `200Gi` template, set `poolSizeGB: 200`. These are values for the standalone fast-sandbox chart; under the OpenSandbox umbrella chart, nest them beneath `fast-sandbox` (for example, `fast-sandbox.runtime.oci.poolSizeGB`).
+For a `200Gi` template, set `poolSizeGB: 200`. These are values for the standalone fast-sandbox chart; under the OpenSandbox umbrella chart, nest them beneath `fast-sandbox` (for example, `fast-sandbox.runtime.overlaybd.poolSizeGB`).
 
 Each upstream daemon supports only one pool capacity. A single daemon cannot accelerate both 60 GiB and 200 GiB templates with one setting. To accelerate both, use separate node groups with matching daemon configurations, or implement separate daemons and capacity-based routing for the same node; the current chart/runtime does not provide that routing. After deployment, inspect `/v1/pool` through the node daemon's Unix socket and check `enabled`, `size_gb`, `idle`, and the changes in `hits`/`misses` during creates.
 
@@ -87,7 +89,18 @@ There are two distinct key systems in a fast-sandbox-on-OpenSandbox deployment; 
 helm delete fast-sandbox
 ```
 
-The CRDs and component RBAC are owned by the base release and are not affected (CRDs carry the `helm.sh/resource-policy: keep` annotation, so they must be deleted manually afterwards).
+The CRDs and shared namespaces are owned by the base release and are not affected (they carry the `helm.sh/resource-policy: keep` annotation, so they must be deleted manually afterwards). Control-plane RBAC created by this chart is removed with the release.
+
+## Upgrading from pre-1.3.0-rc.3 (RBAC Ownership Migration)
+
+Before `1.3.0-rc.3`, the `base` chart owned the fast-sandbox control-plane ServiceAccounts, ClusterRoles, ClusterRoleBindings, and token-minter Roles/RoleBindings (`fast-sandbox-controller`, `fast-sandbox-fastpath`, `fast-sandbox-fastlet-issuer-discovery`). Ownership now lives in this chart (`rbac.create`, default `true`).
+
+- **Single umbrella release (`base.enabled=true`, `fast-sandbox.enabled=true`)**: All objects stay within the same Helm release; run a normal `helm upgrade`.
+- **Per-component releases (standalone `base` + standalone `fast-sandbox`) or standalone `base` + umbrella (`base.enabled=false`, `fast-sandbox.enabled=true`)**: Upgrading `fast-sandbox` first fails Helm's ownership check because the existing objects are annotated as owned by `base`. Perform the upgrade in a short maintenance window:
+  1. Upgrade `base` first so it releases the old control-plane RBAC objects (`helm upgrade base manifests/charts/base ...`). Note that the live fast-sandbox control-plane ServiceAccounts and roles are temporarily removed until step 2 completes.
+  2. Immediately upgrade `fast-sandbox` (or the `base.enabled=false` umbrella release) so this chart recreates and owns the control-plane RBAC (`helm upgrade fast-sandbox manifests/charts/fast-sandbox ...`).
+  3. **Recovery**: If step 2 fails and cannot be completed immediately, roll back `base` (`helm rollback base`) to restore the previous RBAC objects before retrying.
+- **Previously opted-out RBAC (`fastSandbox.rbac.create=false`)**: The legacy `base` flag now fails fast so an upgrade cannot silently re-enable cluster-wide RBAC. Remove `fastSandbox.rbac.create=false` if `fast-sandbox` is not installed, or switch to `rbac.create=false` (`fast-sandbox.rbac.create=false` in the umbrella chart) when managing RBAC externally.
 
 ## License
 

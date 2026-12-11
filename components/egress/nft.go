@@ -25,6 +25,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
@@ -33,13 +34,17 @@ import (
 )
 
 // createNftManager is non-nil only when mode includes the nft token (e.g. dns+nft).
-func createNftManager(mode string, upstream *mitmproxy.UpstreamProxySpec) (nftApplier, error) {
+func createNftManager(mode string, upstream *mitmproxy.UpstreamProxySpec, drop *droptelemetry.Runtime, controlReplyPorts ...[]uint16) (nftApplier, error) {
 	if !constants.ModeUsesNft(mode) {
 		return nil, nil
 	}
 	opts, err := parseNftOptions(upstream)
 	if err != nil {
 		return nil, err
+	}
+	opts.DropTelemetry = drop
+	if len(controlReplyPorts) > 0 {
+		opts.ContainmentIngressPorts = controlReplyPorts[0]
 	}
 	return nftables.NewManagerWithOptions(opts), nil
 }
@@ -67,12 +72,14 @@ func setupNft(ctx context.Context, nftMgr nftApplier, initialPolicy *policy.Netw
 		log.Fatalf("nftables static apply failed: %v", err)
 	}
 	log.Infof("nftables static policy applied (table inet opensandbox); DNS-resolved IPs will be added to dynamic allow sets")
-	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) {
+	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
 		addCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := nftMgr.AddResolvedDomain(addCtx, domain, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
+		err := nftMgr.AddResolvedDomain(addCtx, domain, ips)
+		if err != nil && !errors.Is(err, nftables.ErrQuiesced) {
 			log.Warnf("[dns] record resolved domain %q failed: %v", domain, err)
 		}
+		return err
 	})
 	nftMgr.StartConnectionRefresh(ctx)
 	nftMgr.StartDomainRefresh(ctx, proxy.ResolveDomain)
@@ -112,12 +119,8 @@ func parseDoHBlocklist(raw string) (v4, v6 []string) {
 func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, error) {
 	opts := nftables.Options{
 		BlockDoT:              true,
+		ControlTraffic:        len(constants.ScanControlMarks()) > 0,
 		QuiesceOnApplyFailure: constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)),
-	}
-	// Transparent MITM: exempt the REDIRECT target dport ahead of port-scoped
-	// rules (issue #2423). Same port derivation as startMitmproxyTransparentIfEnabled.
-	if constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
-		opts.MitmRedirectPort = constants.EnvIntOrDefault(constants.EnvMitmproxyPort, constants.DefaultMitmproxyPort)
 	}
 	if constants.IsTruthy(os.Getenv(constants.EnvBlockDoH443)) {
 		opts.BlockDoH443 = true

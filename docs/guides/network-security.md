@@ -25,7 +25,7 @@ The result is that one malicious sandbox — or one compromised dependency insid
 
 Kubernetes NetworkPolicy selects pods by **label** and is a static declaration. That model fits long-lived, operator-labeled workloads — not sandboxes:
 
-- Sandbox pod labels are injected by the platform and are not user-controllable; sandboxes of different tenants and trust levels share the same label set, so a selector cannot express "this sandbox, only".
+- Metadata becomes labels on dedicated BatchSandbox Pods at creation. Operators can opt in to [runtime metadata label updates](/getting-started/configuration#updating-kubernetes-pod-labels-from-metadata), allowing preconfigured cluster policies to select those sandboxes. This requires operator-managed policies and does not cover pooled Pods.
 - Sandboxes are created and destroyed at high frequency; NetworkPolicy cannot track each sandbox's expected isolation relationships, and per-sandbox rules cannot cover future sandboxes.
 - Enforcing isolation requires **both** ingress and egress rules per sandbox (a sandbox must neither be reached nor reach others), which multiplies the rule explosion.
 - NetworkPolicy has no domain (FQDN) dimension, which is the natural way to express "allow `pypi.org`, deny everything else".
@@ -328,7 +328,7 @@ sandbox = await Sandbox.create(
 )
 ```
 
-Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `422`. Use it for user-level whitelist policies; use the operator files for the platform floor.
+Understand its limits before encouraging it: it is declared per sandbox, it exposes cluster CIDRs to users, and users can raise their own allow rules above their own deny rules. Rule actions are case/whitespace-normalized; unrecognized actions return HTTP `400` and unknown fields (for example `port` instead of `ports`) return HTTP `400` as well. Use it for user-level whitelist policies; use the operator files for the platform floor.
 
 ## Verifying the baseline
 
@@ -341,11 +341,14 @@ Understand its limits before encouraging it: it is declared per sandbox, it expo
 Deleting the mounted ConfigMap does **not** clear the pod volume — kubelet leaves the last content in place. To disable rules, patch the ConfigMap `data` to empty entries and wait for the reload to converge.
 :::
 
+Kernel-enforced IP drops can also be counted and sampled with the opt-in [kernel drop telemetry](/guides/egress-drop-telemetry).
+
 ## Runtime compatibility and caveats
 
 - **Runtimes.** Egress enforcement works with `runc` (default) and all Kata variants (`kata-qemu`, `kata-clh`, `kata-fc`). It does **not** work with gVisor — its netstack does not implement the `nat` table. For gVisor-level isolation plus FQDN egress control, use Kata, or enforce FQDN policy at the CNI layer (for example Cilium `toFQDNs`). See the [compatibility matrix](/guides/secure-container#compatibility-matrix).
 - **Service meshes.** Transparent mesh sidecars (Istio/Envoy and similar) rewrite outbound traffic in the same namespace and conflict with egress by construction. Exclude sandbox pods from mesh injection.
-- **Established flows.** Existing connections persist through a policy tighten until they close. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` (`dns+nft`) to drop keep-alive flows to newly forbidden destinations; fast-sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately.
+- **Established flows.** In Classic `dns+nft`, when an ordinary reload carries forward an earlier withdrawal, a later DNS answer does not by itself restore a withdrawn flow that current admission rules deny. The reload preserves previously recorded DNS exemptions within the remaining withdrawal. It can record a new exemption only for traffic admitted by the previous or replacement policy while the DNS grant is still valid. If the grant expires before an exemption is first recorded, the connection can still be cut. The sidecar API accepts `?dropEstablished=true` on policy `PATCH`/`DELETE` to drop keep-alive flows to newly forbidden destinations, and the lifecycle server forwards the same parameter on `PATCH`/`DELETE /sandboxes/{sandboxId}/networkpolicy` for sidecar-backed sandboxes. The initial `dropEstablished=true` operation is unchanged. Fast Sandbox reloads drop DNS leases, so revoked destinations lose their renewal path immediately.
+- **DNS history limit (Classic `dns+nft`).** If an ordinary update exceeds the [established-flow history limit](/architecture/network/egress#how-interception-works), the previous policy stays in effect. Retry after the withdrawal retention period. Use `dropEstablished=true` only if you intend to cut connections to newly forbidden destinations, not as a side-effect-free retry.
 - **UDP and QUIC.** Dynamic allow sets are DNS-lease based; UDP/QUIC flows rely on lease timing alone and are re-authorized on the next lookup.
 - **Encrypted DNS.** DoT (`853`) is always dropped; DoH over `443` is blockable globally.
 

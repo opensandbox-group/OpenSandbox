@@ -39,7 +39,7 @@ GIT_COMMIT=${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}
 BUILD_TIME=${BUILD_TIME:-$(default_build_time)}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/nodeagent-image-metadata.json}
 build_args=()
-for name in GOFLAGS LDFLAGS; do
+for name in GOFLAGS LDFLAGS APT_MIRROR; do
   build_arg_if_set "${name}"
 done
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || realpath "$(dirname "$0")/../..")

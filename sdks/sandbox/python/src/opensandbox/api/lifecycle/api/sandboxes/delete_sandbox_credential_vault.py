@@ -29,6 +29,7 @@ from ...types import Response
 def _get_kwargs(
     sandbox_id: str,
 ) -> dict[str, Any]:
+
     _kwargs: dict[str, Any] = {
         "method": "delete",
         "url": "/sandboxes/{sandbox_id}/credential-vault".format(
@@ -67,6 +68,14 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
             return None
 
         return response_404
+
+    if response.status_code == 409:
+        try:
+            response_409 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_409
 
     if response.status_code == 500:
         try:

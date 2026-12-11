@@ -7,6 +7,10 @@ description: Pause sandbox state to an OCI image and resume from snapshot on Kub
 
 This guide explains how to use the pause and resume features for Kubernetes-backed sandboxes in OpenSandbox. Pause commits the sandbox's root filesystem as an OCI image and releases cluster resources. Resume restores the sandbox from that image.
 
+::: tip Fast Sandbox Snapshots
+If you are running on the Fast Sandbox backend and want near-zero-downtime, CPU-portable disk snapshots (with an explicit filesystem-only consistency SLA), see the [Rootfs-Only Snapshots guide](/guides/rootfs-only-snapshots) and [Fast Sandbox Pause, Resume, and Snapshots architecture](/architecture/fast-sandbox/checkpoints).
+:::
+
 ## Table of Contents
 
 - [Overview](#overview)
@@ -82,6 +86,8 @@ For `rootfs-v1` snapshots, `Succeed` is published only after the commit Job repo
 | Credential Vault entries | No - stored only in egress sidecar memory; re-inject from a trusted control plane after resume |
 
 Pause/resume is currently single-replica only. The internal pause snapshot records one source Pod's container images and does not store per-replica state, so the Kubernetes controller rejects pause requests unless `BatchSandbox.spec.replicas=1`.
+
+The lifecycle API returns HTTP 409 for pause and resume of BatchSandbox and agent-sandbox instances created in [scan quarantine mode](/guides/scan-detection#quarantine-behavior-and-prerequisites). This applies even before a scan triggers isolation.
 
 See [Credential Vault](/guides/credential-vault#persistence-across-pause-and-resume) for the required post-resume credential re-injection procedure.
 
@@ -388,7 +394,7 @@ Templates must produce valid tagged OCI image references without a digest. Custo
 
 ### Runtime compatibility
 
-The built-in `rootfs-v1` image committer requires a container runtime that exposes compatible containerd task pause/resume and writable-snapshot APIs. gVisor RuntimeClasses whose handler is `runsc` do not currently satisfy that contract. The Lifecycle server rejects public snapshot creation for those workloads before it persists a snapshot record or creates a `SandboxSnapshot` resource, leaving the running sandbox untouched.
+The built-in `rootfs-v1` image committer requires a container runtime that exposes compatible containerd task pause/resume and writable-snapshot APIs. gVisor RuntimeClasses whose handler is `runsc` do not currently satisfy that contract. The Lifecycle server rejects public snapshot creation for those workloads before it persists a snapshot record or creates a `SandboxSnapshot` resource, leaving the running sandbox untouched. Pause commits the rootfs with the same committer, so the Lifecycle server also answers HTTP 409 to a pause of a BatchSandbox whose RuntimeClass handler is `runsc` or starts with `runsc-`, or whose runtime it cannot verify, and leaves the sandbox running.
 
 Native gVisor checkpoint/restore requires a dedicated snapshot backend and is not provided by the `rootfs-v1` committer.
 
@@ -469,6 +475,8 @@ curl http://localhost:8080/v1/sandboxes/{sandbox_id}
 
 ## SandboxSnapshot Reference
 
+When restoring with the Python, JavaScript/TypeScript, Go, or Kotlin SDK, omit the entrypoint to let the backend apply its snapshot restore semantics. These SDKs send an explicitly supplied command. Whether it runs depends on the backend and snapshot mode.
+
 ### Spec fields
 
 | Field | Type | Description |
@@ -514,7 +522,7 @@ The controller validates secret existence **before** creating the commit Job (fa
 **Check the commit Job and its Pod:**
 
 ```bash
-kubectl get job -n <namespace> -l sandbox.opensandbox.io/snapshot=<snapshotName>
+kubectl get job -n <namespace> -l sandbox.opensandbox.io/sandbox-snapshot-name=<snapshotName>
 kubectl describe pod <commit-pod-name> -n <namespace>
 ```
 
@@ -606,3 +614,9 @@ kubectl logs -n opensandbox-system deployment/opensandbox-controller-manager
 ## Measure resume latency
 
 See [Kubernetes Resume Benchmark](/guides/kubernetes-resume-benchmark) for an opt-in rootfs benchmark with raw samples, P50/P95, failure reporting, and explicit cache conditions.
+
+## Create a differently sized RootfsOnly Sandbox
+
+Upgrade FSB first, then OpenSandbox. On a ResourceAware Firecracker pool, send `POST /sandboxes` with a ready RootfsOnly snapshot, for example `{"snapshotId":"snap_example","timeout":600,"resourceLimits":{"memory":"4Gi"}}`. Only memory changes. Omitting both limits inherits the captured CPU and memory. Supply any dimensions missing from older snapshots. Full restores retain their recorded shape.
+
+The Python, Go, JavaScript, Kotlin and C# SDKs ordinarily send their default CPU and memory. Use the SDK's snapshot resource inheritance option (or Kotlin's `rootfsSnapshot`) to omit defaults. An older FastPath that lacks the RootfsOnly create RPC returns HTTP 503 through OpenSandbox. Upgrade fast-sandbox before retrying.

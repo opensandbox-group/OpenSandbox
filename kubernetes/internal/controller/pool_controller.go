@@ -100,7 +100,6 @@ func init() {
 	}
 }
 
-// PoolReconciler reconciles a Pool object
 type PoolReconciler struct {
 	client.Client
 	APIReader  client.Reader
@@ -117,7 +116,7 @@ type PoolReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	log := logf.FromContext(ctx)
@@ -363,6 +362,12 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 			return err
 		}
 
+		// The Pod list was selected using the original UID before this retry.
+		if latestPool.UID != pool.UID {
+			result = ctrl.Result{RequeueAfter: defaultRetryTime}
+			return nil
+		}
+
 		// 2. Handle pod eviction
 		schedulePods, evictionErr := r.handleEviction(ctx, latestPool, pods)
 		if schedulePods == nil {
@@ -374,9 +379,11 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 		if err != nil {
 			return err
 		}
-		// Requeue if there are pending sandboxes waiting for scheduling
-		if schedResult.SupplyCnt > 0 {
-			result = ctrl.Result{RequeueAfter: defaultRetryTime}
+		// Recheck deferred or in-progress recycling even if a finalizer,
+		// container restart, retryInterval transition, or pod deletion emits no watch event.
+		if (schedResult.SupplyCnt > 0 || schedResult.RecyclePending) &&
+			(result.RequeueAfter == 0 || result.RequeueAfter > defaultRetryTime) {
+			result.RequeueAfter = defaultRetryTime
 		}
 
 		// Best-effort compatibility migration for allocations written before PoolRef
@@ -399,11 +406,14 @@ func (r *PoolReconciler) reconcilePool(ctx context.Context, pool *sandboxv1alpha
 
 		// 5. Handle pool scale
 		toDeletePods := append(updateResult.ToDeletePods, schedResult.ToDelete...)
+		// Scheduling identifies idle pods from schedulePods before the rolling update.
+		// Its complement counts only allocations with a pod in that same population.
+		allocatedCnt := int32(len(schedulePods) - len(schedResult.IdlePods))
 		args := &scaleArgs{
 			updateRevision: updateResult.UpdateRevision,
 			pods:           schedulePods,
 			totalPodCnt:    totalPodCnt,
-			allocatedCnt:   int32(len(schedResult.LatestAllocation)),
+			allocatedCnt:   allocatedCnt,
 			idlePods:       updateResult.IdlePods,
 			toDeletePods:   toDeletePods,
 			supplyCnt:      schedResult.SupplyCnt + updateResult.SupplyUpdateRevision,
@@ -799,21 +809,133 @@ func (r *PoolReconciler) syncSandboxConcurrently(ctx context.Context, batchSandb
 	return gerrors.Join(errs...)
 }
 
-func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toRecycle map[string][]string) (map[string][]string, []string, error) {
+type recycleOutcome struct {
+	succeeded  map[string][]string
+	toDelete   []string
+	sandboxes  []*sandboxv1alpha1.BatchSandbox
+	orphans    map[string]sets.Set[string]
+	deferred   bool
+	inProgress bool
+}
+
+func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Pool, pods []*corev1.Pod, toRecycle map[string][]string) (recycleOutcome, error) {
+	var outcome recycleOutcome
 	if len(toRecycle) == 0 {
-		return nil, nil, nil
+		return outcome, nil
 	}
 	if r.APIReader == nil {
-		return nil, nil, fmt.Errorf("uncached API reader is not configured")
+		return outcome, fmt.Errorf("uncached API reader is not configured")
+	}
+
+	eligible := make(map[string][]string, len(toRecycle))
+	var errs []error
+	for sandboxName, podNames := range toRecycle {
+		key := client.ObjectKey{Namespace: pool.Namespace, Name: sandboxName}
+		latestSandbox := &sandboxv1alpha1.BatchSandbox{}
+		err := r.APIReader.Get(ctx, key, latestSandbox)
+		if errors.IsNotFound(err) {
+			eligible[sandboxName] = podNames
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("verify sandbox %s before recycling: %w", key, err))
+			continue
+		}
+
+		owned, orphans, err := partitionRecyclePodsByOwnership(pool.Name, latestSandbox, podNames)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read alloc-status for sandbox %s before recycling: %w", key, err))
+			continue
+		}
+
+		eligiblePods := make([]string, 0, len(podNames))
+		if len(orphans) > 0 {
+			if outcome.orphans == nil {
+				outcome.orphans = make(map[string]sets.Set[string])
+			}
+			outcome.orphans[sandboxName] = sets.New(orphans...)
+			eligiblePods = append(eligiblePods, orphans...)
+		}
+
+		var allowed []string
+		if len(owned) > 0 {
+			allowed, err = podsAllowedForRecycle(latestSandbox, owned)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("read alloc-release for sandbox %s before recycling: %w", key, err))
+			} else {
+				outcome.deferred = outcome.deferred || len(allowed) < len(owned)
+				eligiblePods = append(eligiblePods, allowed...)
+			}
+		}
+		if len(eligiblePods) == 0 {
+			continue
+		}
+		eligible[sandboxName] = eligiblePods
+		if len(allowed) > 0 {
+			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
+		}
+	}
+	if len(eligible) == 0 {
+		return outcome, gerrors.Join(errs...)
 	}
 
 	handler, err := recycle.NewHandler(r.Client, r.RestConfig, pool)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err)
+		return outcome, gerrors.Join(append(errs, fmt.Errorf("failed to get recycle handler for pool %s: %w", pool.Name, err))...)
 	}
 
-	results := r.runRecycleTasks(ctx, pool, pods, toRecycle, handler)
-	return collectRecycleResults(ctx, results)
+	results := r.runRecycleTasks(ctx, pool, pods, eligible, handler)
+	outcome.succeeded, outcome.toDelete, err = collectRecycleResults(ctx, results)
+	outcome.inProgress = hasInProgressRecycle(results)
+	return outcome, gerrors.Join(append(errs, err)...)
+}
+
+// partitionRecyclePodsByOwnership splits queued recycle pods between entries
+// owned by the live sandbox in this pool and confirmed orphans left behind by
+// an earlier sandbox of the same name.
+func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
+	if sandbox.Spec.PoolRef != poolName || sandbox.Spec.Template != nil {
+		return nil, podNames, nil
+	}
+	alloc, err := parseSandboxAllocation(sandbox)
+	if err != nil {
+		return nil, nil, err
+	}
+	if alloc.PoolRef != "" && alloc.PoolRef != poolName {
+		return nil, podNames, nil
+	}
+	allocated := sets.New(alloc.Pods...)
+	for _, podName := range podNames {
+		if allocated.Has(podName) {
+			owned = append(owned, podName)
+		} else {
+			orphans = append(orphans, podName)
+		}
+	}
+	return owned, orphans, nil
+}
+
+func podsAllowedForRecycle(sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) ([]string, error) {
+	if !controllerutil.ContainsFinalizer(sandbox, finalizerTaskCleanup) {
+		return podNames, nil
+	}
+	// During deletion the cleanup hooks can still need the task executor, even
+	// when alloc-release was written before deletion began.
+	if !sandbox.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
+	release, err := parseSandboxReleased(sandbox)
+	if err != nil {
+		return nil, err
+	}
+	explicitRelease := sets.New(release.Pods...)
+	var allowed []string
+	for _, podName := range podNames {
+		if explicitRelease.Has(podName) {
+			allowed = append(allowed, podName)
+		}
+	}
+	return allowed, nil
 }
 
 type recycleResult struct {
@@ -865,6 +987,9 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
 				} else if err != nil {
 					results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, err: err}
 					return
+				} else if !metav1.IsControlledBy(pod, pool) {
+					// This Pool has nothing to recycle for a foreign reservation.
+					pod = nil
 				}
 			}
 			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})
@@ -888,6 +1013,9 @@ func collectRecycleResults(ctx context.Context, results []recycleResult) (map[st
 			errs = append(errs, res.err)
 			continue
 		}
+		if res.status == nil {
+			continue
+		}
 		if res.status.State == recycle.StateSucceeded {
 			succeedMap[res.sandboxName] = append(succeedMap[res.sandboxName], res.podName)
 		}
@@ -898,13 +1026,22 @@ func collectRecycleResults(ctx context.Context, results []recycleResult) (map[st
 	return succeedMap, toDeletePods, gerrors.Join(errs...)
 }
 
+func hasInProgressRecycle(results []recycleResult) bool {
+	for _, res := range results {
+		if res.err == nil && res.status != nil && res.status.State != recycle.StateSucceeded {
+			return true
+		}
+	}
+	return false
+}
+
 // doRelease runs the recycle operation for pods to be returned to the pool,
 // then persists the released state to each sandbox's annotation.
-func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toRelease map[string][]string) ([]string, error) {
+func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Pool, batchSandboxes []*sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, toRelease map[string][]string) ([]string, bool, error) {
 	log := logf.FromContext(ctx)
 
 	// 1. Recycle pods.
-	succeedMap, toDeletePods, err := r.doRecycle(ctx, pool, batchSandboxes, pods, toRelease)
+	outcome, err := r.doRecycle(ctx, pool, pods, toRelease)
 	if err != nil {
 		log.Error(err, "Some errors occurred during recycle")
 		r.Recorder.Eventf(pool, corev1.EventTypeWarning, eventReasonFailedRecyclePod, "Failed to recycle some pods: %v", err)
@@ -912,7 +1049,7 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 
 	// Emit recycle success events.
 	var allRecycled []string
-	for _, recycledPods := range succeedMap {
+	for _, recycledPods := range outcome.succeeded {
 		allRecycled = append(allRecycled, recycledPods...)
 	}
 	if len(allRecycled) > 0 {
@@ -920,11 +1057,11 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 	}
 
 	// 2. Compute latest released pods per sandbox (merge current + recycle-succeeded).
-	// Also collect orphan pods whose sandboxes no longer exist.
-	toSyncMap, orphanPods := r.getLatestReleased(ctx, batchSandboxes, succeedMap)
+	// Also collect orphan pods that have no live sandbox in this pool.
+	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded, outcome.orphans)
 
 	// 3. Concurrently sync each sandbox's Released annotation.
-	syncErr := r.syncSandboxConcurrently(ctx, batchSandboxes, toSyncMap, r.Allocator.SyncSandboxReleased, "released")
+	syncErr := r.syncSandboxConcurrently(ctx, outcome.sandboxes, toSyncMap, r.Allocator.SyncSandboxReleased, "released")
 	if syncErr != nil {
 		log.Error(syncErr, "Failed to sync released")
 	}
@@ -944,7 +1081,7 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, orphanPods)
 	}
 
-	return toDeletePods, gerrors.Join(err, syncErr, finalizeErr)
+	return outcome.toDelete, outcome.deferred || outcome.inProgress, gerrors.Join(err, syncErr, finalizeErr)
 }
 
 // finalizeTerminatingSandboxes removes the Pool finalizer once every allocated
@@ -999,8 +1136,8 @@ func (r *PoolReconciler) pendingPoolPods(ctx context.Context, sandbox *sandboxv1
 }
 
 // getLatestReleased computes the latest released pods for each sandbox by merging current released with recycle-succeeded pods.
-// It also returns orphanPods: pods from succeedMap whose sandbox no longer exists and should be released directly by the caller.
-func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string) (map[string][]string, []string) {
+// It also returns pods with no live sandbox in this pool for direct release by the caller.
+func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string, orphansBySandbox map[string]sets.Set[string]) (map[string][]string, []string) {
 	log := logf.FromContext(ctx)
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
 	for _, bs := range batchSandboxes {
@@ -1015,9 +1152,20 @@ func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes [
 		}
 		sandbox, ok := sandboxByName[sandboxName]
 		if !ok {
-			// Orphan sandbox: deleted before recycle completed. Collect its pods for direct release.
-			log.Info("GC: sandbox not found for recycle result, collecting orphan pods", "sandbox", sandboxName, "pods", succeedPods)
+			log.Info("GC: no live sandbox in pool for recycle result, collecting orphan pods", "sandbox", sandboxName, "pods", succeedPods)
 			orphanPods = append(orphanPods, succeedPods...)
+			continue
+		}
+		confirmedOrphans := orphansBySandbox[sandboxName]
+		ownedSucceeded := make([]string, 0, len(succeedPods))
+		for _, podName := range succeedPods {
+			if confirmedOrphans.Has(podName) {
+				orphanPods = append(orphanPods, podName)
+			} else {
+				ownedSucceeded = append(ownedSucceeded, podName)
+			}
+		}
+		if len(ownedSucceeded) == 0 {
 			continue
 		}
 		currentReleased, err := r.Allocator.GetSandboxReleased(ctx, sandbox)
@@ -1025,7 +1173,7 @@ func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes [
 			log.Error(err, "Failed to get sandbox released", "sandbox", sandboxName)
 			continue
 		}
-		toSyncMap[sandboxName] = append(currentReleased, succeedPods...)
+		toSyncMap[sandboxName] = append(currentReleased, ownedSucceeded...)
 	}
 	return toSyncMap, orphanPods
 }
@@ -1072,7 +1220,7 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	}
 
 	// 2.2 Execute ToRelease / release in-memory store.
-	toDeletePods, err := r.doRelease(ctx, pool, batchSandboxes, pods, allocAction.ToRelease)
+	toDeletePods, recyclePending, err := r.doRelease(ctx, pool, batchSandboxes, pods, allocAction.ToRelease)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,16 +1231,40 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 		return nil, err
 	}
 	idlePods := make([]string, 0)
+	unlisted := sets.KeySet(latestAllocation)
 	for _, pod := range pods {
+		unlisted.Delete(pod.Name)
 		if _, ok := latestAllocation[pod.Name]; !ok {
 			idlePods = append(idlePods, pod.Name)
 		}
+	}
+	// A missed delete or recovery from sandbox annotations can leave old
+	// reservations under the same Pool name. Confirm ownership before pruning:
+	// terminating Pods of this generation can also be absent from the candidates.
+	var stale []string
+	for name := range unlisted {
+		pod := &corev1.Pod{}
+		err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: name}, pod)
+		if errors.IsNotFound(err) {
+			continue // Preserve the existing handback semantics for missing Pods.
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !metav1.IsControlledBy(pod, pool) {
+			stale = append(stale, name)
+			delete(latestAllocation, name)
+		}
+	}
+	if len(stale) > 0 {
+		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, stale)
 	}
 	result := &scheduleResult{
 		LatestAllocation: latestAllocation,
 		IdlePods:         idlePods,
 		ToDelete:         toDeletePods,
 		SupplyCnt:        allocAction.PodSupplement,
+		RecyclePending:   recyclePending,
 	}
 
 	log.Info("Schedule result", "pool", pool.Name, "toDeletePods", toDeletePods, "supplyCnt", allocAction.PodSupplement)
@@ -1119,7 +1291,7 @@ func (r *PoolReconciler) updatePool(ctx context.Context, pool *sandboxv1alpha1.P
 type scaleArgs struct {
 	updateRevision string
 	pods           []*corev1.Pod
-	totalPodCnt    int32 // all pods including evicting ones, for PoolMax enforcement
+	totalPodCnt    int32 // all pods including evicting ones; see scalePool for how PoolMax applies to it
 	allocatedCnt   int32
 	supplyCnt      int32 // to create
 	idlePods       []string
@@ -1136,6 +1308,10 @@ type scheduleResult struct {
 	ToDelete []string
 	// SupplyCnt is the number of additional pods the allocator needs but are not yet available.
 	SupplyCnt int32
+	// RecyclePending indicates that recycling is still deferred (e.g. awaiting
+	// task-cleanup) or in progress (e.g. awaiting container restart, retryInterval,
+	// or pod deletion) and the Pool must be requeued.
+	RecyclePending bool
 }
 
 type updateResult struct {
@@ -1160,33 +1336,53 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 			return true, nil
 		}
 	}
-	schedulableCnt := int32(len(args.pods))
+	// A pod that already finished - evicted, or run to completion - can never
+	// serve a sandbox again. Counting it as schedulable hides capacity the pool
+	// owes, and counting it as not ready spends the scale-up budget, so a pool
+	// whose buffer died never refills (#2650). Reap the finished idle pods and
+	// count only the rest. A finished pod that is still allocated keeps its
+	// allocation until the sandbox hands it back, and one the update already
+	// retired is replaced through its own supply, so both stay out of this loop.
+	idlePods := sets.New(args.idlePods...)
+	toDeletePods := args.toDeletePods
+	var finishedPods []*corev1.Pod
+	schedulablePods := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if isTerminalPhasePod(pod) && idlePods.Has(pod.Name) {
+			finishedPods = append(finishedPods, pod)
+			continue
+		}
+		schedulablePods = append(schedulablePods, pod)
+	}
+
+	schedulableCnt := int32(len(schedulablePods))
 	totalPodCnt := args.totalPodCnt
 	allocatedCnt := args.allocatedCnt
 	supplyCnt := args.supplyCnt
-	toDeletePods := args.toDeletePods
 	bufferCnt := r.countReadyIdlePods(pods, args.idlePods)
 
-	// Calculate desired buffer cnt.
 	desiredBufferCnt := desiredBufferCount(bufferCnt, pool.Spec.CapacitySpec.BufferMin, pool.Spec.CapacitySpec.BufferMax)
 
-	// Calculate desired schedulable cnt.
 	desiredSchedulableCnt := max(allocatedCnt+supplyCnt+desiredBufferCnt, pool.Spec.CapacitySpec.PoolMin)
 	// Enforce PoolMax: limit new pods based on total running pods (including evicting).
-	maxNewPods := max(pool.Spec.CapacitySpec.PoolMax-totalPodCnt, 0)
+	// A finished pod holds no node resources and no slot, so PoolMax counts the
+	// pods that can still hold one - PoolMax bounds the non-terminal pods, and the
+	// scale-down below deletes every finished pod in this same pass.
+	podCntForMax := totalPodCnt - int32(len(finishedPods))
+	maxNewPods := max(pool.Spec.CapacitySpec.PoolMax-podCntForMax, 0)
 
 	log.Info("Scale pool decision", "pool", pool.Name,
 		"totalPodCnt", totalPodCnt, "schedulableCnt", schedulableCnt,
 		"allocatedCnt", allocatedCnt, "bufferCnt", bufferCnt,
 		"desiredBufferCnt", desiredBufferCnt, "supplyCnt", supplyCnt,
 		"desiredSchedulableCnt", desiredSchedulableCnt, "maxNewPods", maxNewPods,
-		"toDeletePods", len(toDeletePods), "idlePods", len(args.idlePods))
+		"toDeletePods", len(toDeletePods), "idlePods", len(args.idlePods),
+		"finishedPods", len(finishedPods))
 
-	// Scale-up: create new pods if needed and allowed by PoolMax
 	if desiredSchedulableCnt > schedulableCnt && maxNewPods > 0 {
 		createCnt := min(desiredSchedulableCnt-schedulableCnt, maxNewPods)
 		scaleMaxUnavailable := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		notReadyCnt := r.countNotReadyPods(pods)
+		notReadyCnt := r.countNotReadyPods(schedulablePods)
 		limitedCreateCnt := scaleMaxUnavailable - notReadyCnt
 		createCnt = max(0, min(createCnt, limitedCreateCnt))
 		if createCnt > 0 {
@@ -1202,7 +1398,6 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 		}
 	}
 
-	// Scale-down: delete redundant or excess pods
 	scaleIn := int32(0)
 	if desiredSchedulableCnt < schedulableCnt {
 		scaleIn = schedulableCnt - desiredSchedulableCnt
@@ -1211,12 +1406,12 @@ func (r *PoolReconciler) scalePool(ctx context.Context, pool *sandboxv1alpha1.Po
 	// creating them. Pods already planned for deletion count toward it.
 	planned := int32(len(plannedDeletions(podsByName(pods), toDeletePods)))
 	scaleIn = max(scaleIn, schedulableCnt-planned-pool.Spec.CapacitySpec.PoolMax)
-	if scaleIn > 0 || len(toDeletePods) > 0 {
-		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, args.toDeletePods, scaleIn)
+	if scaleIn > 0 || len(toDeletePods) > 0 || len(finishedPods) > 0 {
+		podsToDelete := r.pickPodsToDelete(pods, args.idlePods, toDeletePods, scaleIn)
+		// maxUnavailable throttles available capacity going away, and a finished pod
+		// is not available, so finished pods are deleted on top of that budget.
 		maxDeleteCnt := r.getScaleMaxUnavailable(pool, desiredSchedulableCnt)
-		if int32(len(podsToDelete)) > maxDeleteCnt {
-			podsToDelete = podsToDelete[:maxDeleteCnt]
-		}
+		podsToDelete = withFinishedPods(limitDeleteBudget(podsToDelete, maxDeleteCnt), finishedPods)
 		log.Info("Scaling down pool", "pool", pool.Name, "scaleIn", scaleIn, "toDeletePods", len(toDeletePods), "podsToDelete", len(podsToDelete))
 		for _, pod := range podsToDelete {
 			log.Info("Deleting pool pod", "pool", pool.Name, "pod", pod.Name)
@@ -1245,19 +1440,48 @@ func (r *PoolReconciler) updatePoolStatus(ctx context.Context, updateRevision st
 		if _, ok := podAllocation[pod.Name]; ok {
 			continue
 		}
-		if !utils.IsPodReady(pod) {
+		if isTerminalPhasePod(pod) || !utils.IsPodReady(pod) {
 			continue
 		}
 		availableCnt++
 	}
 	updatedCnt := int32(0)
+	totalCnt := int32(0)
+	listedPods := make(map[string]struct{}, len(pods))
 	for _, pod := range pods {
+		listedPods[pod.Name] = struct{}{}
+		allocated := false
+		if _, ok := podAllocation[pod.Name]; ok {
+			allocated = true
+		}
+		// A terminal pod can never serve a sandbox again. An idle one holds no
+		// capacity at all, so it must not inflate the reported totals; an
+		// allocated one is still owed to its sandbox until handback, so it
+		// stays counted and the exported allocated/total utilization pair
+		// keeps covering one pod population.
+		if isTerminalPhasePod(pod) && !allocated {
+			continue
+		}
 		if pod.Labels[labelPoolRevision] == updateRevision {
 			updatedCnt++
 		}
+		totalCnt++
+	}
+	// The reconcile loop drops pods with a DeletionTimestamp before they reach
+	// this function, but the allocator keeps a terminating pod's reservation
+	// until handback, so Status.Allocated still counts it. Account each
+	// allocation entry without a listed pod in Total as well: until the
+	// reservation is released that unit is real, and this keeps
+	// Total >= Allocated so the rebalance scorer's Allocated/Total ratio
+	// cannot exceed 1 through the graceful-termination window. A terminating
+	// pod is on its way out, so it does not count toward Updated.
+	for name := range podAllocation {
+		if _, ok := listedPods[name]; !ok {
+			totalCnt++
+		}
 	}
 	pool.Status.ObservedGeneration = pool.Generation
-	pool.Status.Total = int32(len(pods))
+	pool.Status.Total = totalCnt
 	pool.Status.Allocated = int32(len(podAllocation))
 	pool.Status.Available = availableCnt
 	pool.Status.Revision = updateRevision
@@ -1272,6 +1496,12 @@ func (r *PoolReconciler) updatePoolStatus(ctx context.Context, updateRevision st
 		return err
 	}
 	return nil
+}
+
+// isTerminalPhasePod reports whether the pod has reached a terminal phase
+// (Failed or Succeeded) and can no longer serve a sandbox.
+func isTerminalPhasePod(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
 }
 
 func podsByName(pods []*corev1.Pod) map[string]*corev1.Pod {
@@ -1312,7 +1542,9 @@ func (r *PoolReconciler) pickPodsToDelete(pods []*corev1.Pod, idlePodNames []str
 	var idlePods []*corev1.Pod
 	for _, name := range idlePodNames {
 		pod, ok := podMap[name]
-		if !ok || !pod.DeletionTimestamp.IsZero() {
+		// A finished pod is deleted outside this budget, so spending scale-in on
+		// it would leave the pass one live deletion short.
+		if !ok || !pod.DeletionTimestamp.IsZero() || isTerminalPhasePod(pod) {
 			continue
 		}
 		idlePods = append(idlePods, pod)
@@ -1383,6 +1615,45 @@ func (r *PoolReconciler) getScaleMaxUnavailable(pool *sandboxv1alpha1.Pool, desi
 		result = 1
 	}
 	return int32(result)
+}
+
+// limitDeleteBudget drops the delete candidates a throttled pass would skip,
+// counting only the pods that still serve traffic: maxUnavailable bounds the
+// available capacity going away, and a finished pod holds none.
+func limitDeleteBudget(pods []*corev1.Pod, maxCnt int32) []*corev1.Pod {
+	kept := make([]*corev1.Pod, 0, len(pods))
+	live := int32(0)
+	for _, pod := range pods {
+		if !isTerminalPhasePod(pod) {
+			if live == maxCnt {
+				continue
+			}
+			live++
+		}
+		kept = append(kept, pod)
+	}
+	return kept
+}
+
+// withFinishedPods appends the finished pods a pass must still reap, skipping
+// the ones it already queued and the ones already terminating.
+func withFinishedPods(pods []*corev1.Pod, finished []*corev1.Pod) []*corev1.Pod {
+	queued := make(map[string]struct{}, len(pods))
+	for _, pod := range pods {
+		queued[pod.Name] = struct{}{}
+	}
+	merged := pods
+	for _, pod := range finished {
+		if !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if _, ok := queued[pod.Name]; ok {
+			continue
+		}
+		queued[pod.Name] = struct{}{}
+		merged = append(merged, pod)
+	}
+	return merged
 }
 
 // countNotReadyPods returns the count of pods that are not ready.

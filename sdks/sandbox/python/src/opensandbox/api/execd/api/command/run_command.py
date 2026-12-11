@@ -24,14 +24,17 @@ from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
 from ...models.run_command_request import RunCommandRequest
 from ...models.server_stream_event import ServerStreamEvent
-from ...types import Response
+from ...types import UNSET, Response, Unset
 
 
 def _get_kwargs(
     *,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
+    if not isinstance(x_request_id, Unset):
+        headers["X-Request-Id"] = x_request_id
 
     _kwargs: dict[str, Any] = {
         "method": "post",
@@ -91,6 +94,7 @@ def sync_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -101,6 +105,8 @@ def sync_detailed(
     In foreground mode, stdout and stderr event text preserves the original line endings
     (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
     the final event may contain an unterminated fragment.
+    A line longer than 16 MiB is split across several events, and only the last of them
+    ends with the line ending.
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
@@ -108,6 +114,7 @@ def sync_detailed(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -119,6 +126,7 @@ def sync_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        x_request_id=x_request_id,
     )
 
     response = client.get_httpx_client().request(
@@ -132,6 +140,7 @@ def sync(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -142,6 +151,8 @@ def sync(
     In foreground mode, stdout and stderr event text preserves the original line endings
     (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
     the final event may contain an unterminated fragment.
+    A line longer than 16 MiB is split across several events, and only the last of them
+    ends with the line ending.
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
@@ -149,6 +160,7 @@ def sync(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -161,6 +173,7 @@ def sync(
     return sync_detailed(
         client=client,
         body=body,
+        x_request_id=x_request_id,
     ).parsed
 
 
@@ -168,6 +181,7 @@ async def asyncio_detailed(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> Response[ErrorResponse | ServerStreamEvent]:
     r"""Execute shell command or native argv
 
@@ -178,6 +192,8 @@ async def asyncio_detailed(
     In foreground mode, stdout and stderr event text preserves the original line endings
     (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
     the final event may contain an unterminated fragment.
+    A line longer than 16 MiB is split across several events, and only the last of them
+    ends with the line ending.
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
@@ -185,6 +201,7 @@ async def asyncio_detailed(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -196,6 +213,7 @@ async def asyncio_detailed(
 
     kwargs = _get_kwargs(
         body=body,
+        x_request_id=x_request_id,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -207,6 +225,7 @@ async def asyncio(
     *,
     client: AuthenticatedClient | Client,
     body: RunCommandRequest,
+    x_request_id: str | Unset = UNSET,
 ) -> ErrorResponse | ServerStreamEvent | None:
     r"""Execute shell command or native argv
 
@@ -217,6 +236,8 @@ async def asyncio(
     In foreground mode, stdout and stderr event text preserves the original line endings
     (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
     the final event may contain an unterminated fragment.
+    A line longer than 16 MiB is split across several events, and only the last of them
+    ends with the line ending.
     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
     with specific user/group IDs, and `envs` to inject environment variables.
@@ -224,6 +245,7 @@ async def asyncio(
     Args:
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
+        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -237,5 +259,6 @@ async def asyncio(
         await asyncio_detailed(
             client=client,
             body=body,
+            x_request_id=x_request_id,
         )
     ).parsed

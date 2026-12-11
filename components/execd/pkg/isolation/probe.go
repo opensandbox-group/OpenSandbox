@@ -18,9 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,9 +51,7 @@ type ProbeResult struct {
 	// with an opaque gate EOF.
 	SetprivNetAvailable bool
 	UsernsNetAvailable  bool
-	CommitSupported     bool // Phase 2
-	DiffSupported       bool // Phase 2
-	PersistAvailable    bool // Phase 2 — requires emptyDir
+	PersistAvailable    bool
 }
 
 // ProbeConfig controls Probe behaviour.
@@ -64,17 +60,7 @@ type ProbeConfig struct {
 	UpperMaxBytes int64
 }
 
-// Probe runs startup detection. Returns a ProbeResult describing what
-// isolation capabilities are available in the current environment.
-//
-// On Linux with working bwrap:
-//
-//	Available=true, Isolator="bwrap", Version="0.10.0"
-//
-// Otherwise:
-//
-//	Available=false
-func Probe(cfg ProbeConfig) ProbeResult {
+func Probe(_ ProbeConfig) ProbeResult {
 	result := ProbeResult{}
 
 	version, err := probeBwrapVersion()
@@ -148,11 +134,6 @@ func Probe(cfg ProbeConfig) ProbeResult {
 		)
 		log.Warn("isolation probe: %s", result.Message)
 		return result
-	}
-
-	if probeOverlayMount(cfg.UpperRoot) {
-		result.CommitSupported = true
-		result.DiffSupported = true
 	}
 
 	return result
@@ -332,51 +313,4 @@ func bwrapSmokeArgs(mode UidMode, setuidBwrap, privateNet bool, uid, gid uint32)
 		)
 	}
 	return append(args, "true")
-}
-
-// probeOverlayMount tests whether bwrap can create an overlay mount.
-func probeOverlayMount(upperRoot string) bool {
-	p := findBwrap()
-	if p == "" {
-		return false
-	}
-
-	// Probe on the upper root filesystem (typically tmpfs/emptyDir) rather
-	// than /tmp, because overlayfs cannot nest on Docker's overlay2 layer
-	// but works fine on tmpfs.
-	base := upperRoot
-	if base == "" {
-		base = os.TempDir()
-	}
-	tmpDir, err := os.MkdirTemp(base, "execd-probe-overlay-*")
-	if err != nil {
-		log.Warn("isolation probe: overlay: MkdirTemp(%s): %v", base, err)
-		return false
-	}
-	defer os.RemoveAll(tmpDir)
-
-	lowerDir := filepath.Join(tmpDir, "lower")
-	upperDir := filepath.Join(tmpDir, "upper")
-	workDir := filepath.Join(tmpDir, "work")
-	for _, d := range []string{lowerDir, upperDir, workDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			log.Warn("isolation probe: overlay: MkdirAll(%s): %v", d, err)
-			return false
-		}
-	}
-
-	cmd := exec.Command(p,
-		"--ro-bind", "/", "/",
-		"--proc", "/proc",
-		"--overlay-src", lowerDir,
-		"--overlay", upperDir, workDir, "/mnt",
-		"--", "true",
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		log.Warn("isolation probe: overlay mount failed: %v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
-		return false
-	}
-	return true
 }

@@ -20,11 +20,21 @@ import (
 	"testing"
 )
 
-// Ensure wrapping ErrSandboxNotReady keeps errors.Is behavior.
 func TestErrSandboxNotReadyWrapping(t *testing.T) {
 	wrapped := fmt.Errorf("%w: custom detail", ErrSandboxNotReady)
 
 	if !errors.Is(wrapped, ErrSandboxNotReady) {
 		t.Fatalf("expected errors.Is to match ErrSandboxNotReady, got false; err=%v", wrapped)
+	}
+}
+
+func TestEndpointInfo_AccessVerificationRequiredTrimsWhitespace(t *testing.T) {
+	for _, tok := range []string{"", " ", "\t\n "} {
+		if (EndpointInfo{SecureAccessToken: tok}).AccessVerificationRequired() {
+			t.Fatalf("expected AccessVerificationRequired()=false for blank token %q", tok)
+		}
+	}
+	if !(EndpointInfo{SecureAccessToken: " tok "}).AccessVerificationRequired() {
+		t.Fatalf("expected AccessVerificationRequired()=true for non-blank token")
 	}
 }

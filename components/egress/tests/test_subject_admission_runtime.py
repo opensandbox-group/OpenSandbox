@@ -5,6 +5,10 @@
 
 import base64
 import hashlib
+import http.server
+import json
+import socketserver
+from urllib.parse import parse_qs, urlsplit
 import os
 import socket
 import ssl
@@ -70,10 +74,14 @@ class SubjectHarness(h.LiveRuntimeHarness):
             raise AssertionError((status, result))
 
     def install_subject(self, subject="a", epoch=1, bound=True, secret=h.SECRET_ONE,
-                        vault=None, policy=0):
+                        vault=None, policy=0, exchange=False, body_digest=False):
         vault = epoch if vault is None else vault
-        payload = h.decision_payload([h.binding(secret)] if bound else [],
-                                     [secret] if bound else [], vault, policy)
+        bindings = [h.binding(secret)] if bound else []
+        if exchange:
+            bindings[0].update(headers=[], substitutions=[], exchange={"credential": "spi-signer"})
+            if body_digest:
+                bindings[0]["exchange"]["bodyDigest"] = "sha256"
+        payload = h.decision_payload(bindings, [secret] if bound and not exchange else [], vault, policy)
         revision = dict(controlGeneration=h.CONTROL, subjectGeneration=subject,
                         decisionEpoch=epoch, vaultRevision=vault, policyEpoch=policy,
                         digest=hashlib.sha256(payload).hexdigest())
@@ -100,11 +108,17 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         self.h.untracked = untracked
         self.h.start()
         self.requests = []
+        self.bodies = []
         requests = self.requests
+        bodies = self.bodies
         class RecordingOrigin(h.EchoHandler):
             def do_GET(self):
                 requests.append(tuple(self.headers.items()))
                 self._serve()
+
+            def do_POST(self):
+                bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.do_GET()
 
             def send_header(self, name, value):
                 if name.lower() == "content-type":
@@ -116,6 +130,91 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         with self.assertRaises((ssl.SSLError, h.ClientError, OSError, ConnectionError)):
             connection = self.h.connect(sni=h.BOUND, trust="mitm")
             connection.close()
+
+    def test_exchange_resolves_each_request_and_outage_never_reaches_origin(self):
+        self._verify_exchange()
+
+    def test_exchange_body_digest_matches_real_upstream_bytes(self):
+        directory = tempfile.TemporaryDirectory(prefix="digest-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(directory.cleanup)
+        try:
+            self.h = SubjectHarness(Path(directory.name), origin_port=443)
+        except PermissionError:
+            self.skipTest("binding the canonical loopback port requires permission")
+        self.addCleanup(self.h.stop)
+        self._verify_exchange(body_digest=True)
+
+    def _verify_exchange(self, *, body_digest=False):
+        calls = []
+        class ResolveHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                admission = json.loads(parse_qs(urlsplit(self.path).query)["admission"][0])
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((admission, request))
+                secret = "fresh-exchange-" + str(len(calls))
+                raw = json.dumps(dict(revision=1, binding="api",
+                    headers=[dict(name="Private-Token", value=secret)],
+                    redactions=[secret], suppressHeaders=["private-token"])).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        socket_path = str(self.h.root / "resolve.sock")
+        server = socketserver.UnixStreamServer(socket_path, ResolveHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with patch.dict(os.environ, {"OPENSANDBOX_CREDENTIAL_PROXY_SOCKET": socket_path}):
+            self.start_harness()
+        self.h.lifecycle("register")
+        self.h.install_subject(exchange=True, body_digest=body_digest)
+        connection = self.h.connect(sni=h.BOUND, trust="mitm")
+        self.addCleanup(connection.close)
+        for index in (1, 2):
+            if body_digest:
+                body = bytes([index, 0x00, 0xFF]) * 64
+                connection.tls.sendall(
+                    (f"POST /v1/exchange HTTP/1.1\r\nHost: {h.BOUND}\r\n"
+                     f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+                )
+                status, _ = connection.read_response()
+                self.assertEqual(body, self.bodies[-1])
+                self.assertEqual(
+                    hashlib.sha256(body).hexdigest(), calls[-1][1]["request"]["bodySha256"]
+                )
+            else:
+                status, _ = connection.request("GET", "/v1/exchange", h.BOUND)
+                self.assertNotIn("bodySha256", calls[-1][1]["request"])
+            self.assertEqual(status, 200)
+            self.assertIn(("Private-Token", "fresh-exchange-" + str(index)), self.requests[-1])
+            admission, request = calls[-1]
+            self.assertEqual(admission["subjectKey"], "subject-a")
+            self.assertEqual(admission["revision"]["subjectGeneration"], "a")
+            self.assertEqual(admission["revision"]["vaultRevision"], 1)
+            self.assertEqual(request["request"]["host"], h.BOUND)
+        if body_digest:
+            connection.tls.sendall(
+                (f"POST /v1/exchange HTTP/1.1\r\nHost: {h.BOUND}\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n").encode()
+            )
+            with self.assertRaises((h.ClientError, OSError, ConnectionError)):
+                connection.read_response()
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(len(calls), 2)
+            connection.close()
+            connection = self.h.connect(sni=h.BOUND, trust="mitm")
+            self.addCleanup(connection.close)
+        server.shutdown()
+        server.server_close()
+        with self.assertRaises((h.ClientError, OSError, ConnectionError)):
+            connection.request("GET", "/v1/exchange", h.BOUND)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(calls), 2)
 
     def test_unknown_uninstalled_suspend_and_same_sni_subject_isolation(self):
         self.start_harness()
@@ -273,16 +372,23 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         client.initiate_connection()
         client.send_headers(1, [(":method", "GET"), (":scheme", "https"),
                                 (":authority", h.BOUND), (":path", "/v1/check")], end_stream=True)
-        tls.sendall(client.data_to_send())
+        # Unload tears the old connection down before this write, so the
+        # kernel may report the closed peer as EPIPE/ECONNRESET on either the
+        # write or the read instead of a clean EOF. Timeouts and other TLS
+        # errors are not termination evidence and still fail the test.
         terminal = False
-        while not terminal:
-            data = tls.recv(65535)
-            if not data:
-                break
-            for event in client.receive_data(data):
-                self.assertNotIsInstance(event, h2.events.ResponseReceived)
-                self.assertNotIsInstance(event, h2.events.DataReceived)
-                terminal |= isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated))
+        try:
+            tls.sendall(client.data_to_send())
+            while not terminal:
+                data = tls.recv(65535)
+                if not data:
+                    break
+                for event in client.receive_data(data):
+                    self.assertNotIsInstance(event, h2.events.ResponseReceived)
+                    self.assertNotIsInstance(event, h2.events.DataReceived)
+                    terminal |= isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         self.assertEqual(self.requests, [])
 
 

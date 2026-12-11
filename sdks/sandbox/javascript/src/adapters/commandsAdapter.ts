@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { SandboxError, SandboxException } from "../core/exceptions.js";
 import type { ExecdClient } from "../openapi/execdClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import { parseJsonEventStream } from "./sse.js";
@@ -105,6 +106,15 @@ function toRunInSessionRequest(
 function assertNonBlank(value: string, field: string): void {
   if (!value.trim()) {
     throw new Error(`${field} cannot be empty`);
+  }
+}
+
+function requireTerminalEvent(execution: CommandExecution): void {
+  if (execution.complete == null && execution.error == null) {
+    throw new SandboxException({
+      message: "Foreground command stream ended without a terminal event",
+      error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+    });
   }
 }
 
@@ -275,7 +285,7 @@ export class CommandsAdapter implements ExecdCommands {
 
   async setEnv(key: string, value: string): Promise<void> {
     const command = buildSetEnvCommand(key, value);
-    const execution = await this.run(command);
+    const execution = await this.consumeExecutionStream(this.runStream(command), undefined, true);
     if (execution.error != null || execution.exitCode !== 0) {
       const stderr = execution.logs.stderr.map((m) => m.text).join("").trim();
       const detail = stderr.length > 0 ? stderr : (execution.error?.value?.trim() ?? "");
@@ -357,12 +367,17 @@ export class CommandsAdapter implements ExecdCommands {
     handlers?: ExecutionHandlers,
     signal?: AbortSignal,
   ): Promise<CommandExecution> {
-    return this.consumeExecutionStream(
+    const background = !!opts?.background;
+    const execution = await this.consumeExecutionStream(
       this.runStream(command, opts, signal),
       handlers,
-      !opts?.background,
-      !!opts?.background,
+      !background,
+      background,
     );
+    if (!background) {
+      requireTerminalEvent(execution);
+    }
+    return execution;
   }
 
   async createSession(options?: { workingDirectory?: string }): Promise<string> {
@@ -400,11 +415,13 @@ export class CommandsAdapter implements ExecdCommands {
     handlers?: ExecutionHandlers,
     signal?: AbortSignal,
   ): Promise<CommandExecution> {
-    return this.consumeExecutionStream(
+    const execution = await this.consumeExecutionStream(
       this.runInSessionStream(sessionId, command, options, signal),
       handlers,
       true,
     );
+    requireTerminalEvent(execution);
+    return execution;
   }
 
   async deleteSession(sessionId: string): Promise<void> {

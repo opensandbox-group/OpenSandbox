@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Unit tests for RetryPolicy and related retry configuration types."""
-
 from __future__ import annotations
 
 from datetime import timedelta
@@ -74,6 +72,19 @@ class TestRetryPolicyValidation:
     def test_multiplier_below_one_rejected(self) -> None:
         with pytest.raises(ValueError):
             RetryPolicy(backoff_multiplier=0.5)
+
+    @pytest.mark.parametrize(
+        "multiplier",
+        [float("nan"), float("inf"), float("-inf")],
+    )
+    def test_non_finite_multiplier_rejected(self, multiplier: float) -> None:
+        with pytest.raises(ValueError, match="backoff_multiplier"):
+            RetryPolicy(backoff_multiplier=multiplier)
+
+    @pytest.mark.parametrize("multiplier", [1.0, 2.5])
+    def test_finite_multiplier_at_least_one_accepted(self, multiplier: float) -> None:
+        policy = RetryPolicy(backoff_multiplier=multiplier)
+        assert policy.backoff_multiplier == multiplier
 
     def test_non_positive_per_attempt_timeout_rejected(self) -> None:
         with pytest.raises(ValueError):

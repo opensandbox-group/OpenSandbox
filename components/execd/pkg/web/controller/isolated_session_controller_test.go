@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
@@ -148,6 +149,11 @@ func TestCapabilities_ReportsModeSpecificProbeResults(t *testing.T) {
 	for _, key := range []string{"setpriv_available", "userns_available"} {
 		if value, ok := raw[key]; !ok || value != false {
 			t.Errorf("%s = %#v, present=%v; want false and present", key, value, ok)
+		}
+	}
+	for _, removed := range []string{"commit_supported", "diff_supported"} {
+		if value, ok := raw[removed]; ok {
+			t.Errorf("%s = %#v, want absent from capabilities response", removed, value)
 		}
 	}
 }
@@ -444,6 +450,87 @@ func TestBackgroundRun_Endpoints404(t *testing.T) {
 	}
 }
 
+func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	tests := []struct {
+		name  string
+		field string
+		omit  bool
+	}{
+		{name: "missing_src", field: "src", omit: true},
+		{name: "empty_src", field: "src"},
+		{name: "missing_dest", field: "dest", omit: true},
+		{name: "empty_dest", field: "dest"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			firstSrc := filepath.Join(workspace, "first.txt")
+			badSrc := filepath.Join(workspace, "invalid.txt")
+			for _, src := range []string{firstSrc, badSrc} {
+				require.NoError(t, os.WriteFile(src, []byte(src), 0o644))
+			}
+			sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+				WorkspacePath: workspace,
+				WorkspaceMode: "rw",
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+			outputDir := filepath.Join(workspace, "renamed")
+			firstDest := filepath.Join(outputDir, "first.txt")
+			badDest := filepath.Join(workspace, "invalid-dest.txt")
+			invalid := map[string]string{"src": badSrc, "dest": badDest}
+			if tt.omit {
+				delete(invalid, tt.field)
+			} else {
+				invalid[tt.field] = ""
+			}
+			payload, err := json.Marshal([]map[string]string{
+				{"src": firstSrc, "dest": firstDest},
+				invalid,
+			})
+			require.NoError(t, err)
+			ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/mv", payload)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+			NewIsolatedSessionController(ctx).RenameFiles()
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400; body: %s", rec.Code, rec.Body.String())
+			}
+			for _, src := range []string{firstSrc, badSrc} {
+				content, err := os.ReadFile(src)
+				require.NoError(t, err, "source changed: %s", src)
+				require.Equal(t, src, string(content))
+			}
+			for _, dest := range []string{firstDest, badDest, outputDir} {
+				_, err := os.Stat(dest)
+				require.ErrorIs(t, err, os.ErrNotExist, "destination created: %s", dest)
+			}
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+		})
+	}
+}
+
 func TestIsolatedDownloadFile(t *testing.T) {
 	previousRunner := isolatedRunner
 	runner, err := runtime.NewIsolatedRunner(
@@ -470,6 +557,13 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "data.bin"), []byte("0123456789"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	modtime := time.Unix(1_700_000_000, 500_000_000)
+	if err := os.Chtimes(filepath.Join(workspace, "data.bin"), modtime, modtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "empty.bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(workspace, "docs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -483,12 +577,48 @@ func TestIsolatedDownloadFile(t *testing.T) {
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 
 	tests := []struct {
-		rangeHeader string
-		wantStatus  int
-		wantLength  string
-		wantType    string
+		name              string
+		path              string
+		rangeHeader       string
+		ifMatch           string
+		ifRange           string
+		ifModifiedSince   string
+		ifNoneMatch       string
+		ifUnmodifiedSince string
+		wantStatus        int
+		wantLength        string
+		wantType          string
+		wantBody          string
+		wantRange         string
 	}{
-		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=0-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=1-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=99-", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=2-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-5", wantStatus: http.StatusOK, wantLength: "0", wantType: "application/octet-stream"},
+		{path: "empty.bin", rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */0"},
+		{name: "201 ranges ignored", rangeHeader: "bytes=" + strings.Repeat("99-,", 200) + "99-", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream", wantBody: "2345", wantRange: "bytes 2-5/10"},
+		{rangeHeader: "bytes=0-1,5-6", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{rangeHeader: "bytes=99-", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-Match etag", rangeHeader: "bytes=99-", ifMatch: `"etag"`, wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match before If-None-Match", rangeHeader: "bytes=99-", ifMatch: `"e"`, ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Match wildcard before old If-Unmodified-Since", rangeHeader: "bytes=99-", ifMatch: "*", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end If-None-Match wildcard", rangeHeader: "bytes=99-", ifNoneMatch: " * ", wantStatus: http.StatusNotModified},
+		{name: "past end old If-Unmodified-Since", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-Unmodified-Since before If-None-Match", rangeHeader: "bytes=99-", ifUnmodifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), ifNoneMatch: "*", wantStatus: http.StatusPreconditionFailed},
+		{name: "past end If-None-Match before stale If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: "*", ifModifiedSince: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end If-None-Match suppresses If-Modified-Since", rangeHeader: "bytes=99-", ifNoneMatch: `"etag"`, ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end stale If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end If-Modified-Since", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end matching If-Range", rangeHeader: "bytes=99-", ifRange: modtime.UTC().Format(http.TimeFormat), wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{name: "past end future If-Range", rangeHeader: "bytes=99-", ifRange: modtime.Add(time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end If-Modified-Since before If-Range", rangeHeader: "bytes=99-", ifModifiedSince: modtime.UTC().Format(http.TimeFormat), ifRange: modtime.Add(-time.Hour).UTC().Format(http.TimeFormat), wantStatus: http.StatusNotModified},
+		{name: "past end strong If-Range", rangeHeader: "bytes=99-", ifRange: `"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end weak If-Range", rangeHeader: "bytes=99-", ifRange: `W/"etag"`, wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{name: "past end invalid If-Range", rangeHeader: "bytes=99-", ifRange: "invalid", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
+		{rangeHeader: "bytes=-0", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantType: "application/json; charset=utf-8", wantRange: "bytes */10"},
+		{rangeHeader: "bytes=99-,0-1", wantStatus: http.StatusPartialContent, wantLength: "2", wantType: "application/octet-stream", wantBody: "01", wantRange: "bytes 0-1/10"},
 		// A malformed Range gets a JSON 416 without the file's Content-Length.
 		{rangeHeader: "bytes=abc", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
 		{rangeHeader: "2-5", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
@@ -496,10 +626,33 @@ func TestIsolatedDownloadFile(t *testing.T) {
 		{rangeHeader: "bytes=a-b", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
 	}
 	for _, tt := range tests {
-		t.Run(tt.rangeHeader, func(t *testing.T) {
-			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
+		name := tt.name
+		if name == "" {
+			name = tt.rangeHeader
+		}
+		t.Run(name, func(t *testing.T) {
+			path := tt.path
+			if path == "" {
+				path = "data.bin"
+			}
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path="+path, nil)
 			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
 			ctx.Request.Header.Set("Range", tt.rangeHeader)
+			if tt.ifMatch != "" {
+				ctx.Request.Header.Set("If-Match", tt.ifMatch)
+			}
+			if tt.ifRange != "" {
+				ctx.Request.Header.Set("If-Range", tt.ifRange)
+			}
+			if tt.ifModifiedSince != "" {
+				ctx.Request.Header.Set("If-Modified-Since", tt.ifModifiedSince)
+			}
+			if tt.ifNoneMatch != "" {
+				ctx.Request.Header.Set("If-None-Match", tt.ifNoneMatch)
+			}
+			if tt.ifUnmodifiedSince != "" {
+				ctx.Request.Header.Set("If-Unmodified-Since", tt.ifUnmodifiedSince)
+			}
 			NewIsolatedSessionController(ctx).DownloadFile()
 
 			if rec.Code != tt.wantStatus {
@@ -511,19 +664,37 @@ func TestIsolatedDownloadFile(t *testing.T) {
 			if got := rec.Header().Get("Content-Type"); got != tt.wantType {
 				t.Errorf("Range %q: Content-Type = %q, want %q", tt.rangeHeader, got, tt.wantType)
 			}
+			if got := rec.Header().Get("Content-Range"); got != tt.wantRange {
+				t.Errorf("Content-Range = %q, want %q", got, tt.wantRange)
+			}
+			if got := ctx.Request.Header.Get("Range"); got != tt.rangeHeader {
+				t.Errorf("request Range = %q, want %q", got, tt.rangeHeader)
+			}
+			if tt.wantStatus == http.StatusNotModified {
+				require.Equal(t, modtime.UTC().Format(http.TimeFormat), rec.Header().Get("Last-Modified"))
+				if got := rec.Header().Get("Content-Disposition"); got != "" {
+					t.Errorf("Content-Disposition = %q, want empty", got)
+				}
+			}
 			if tt.wantStatus == http.StatusRequestedRangeNotSatisfiable {
 				var resp model.ErrorResponse
 				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 					t.Fatal(err)
 				}
-				if resp.Code != model.ErrorCodeUnknown || resp.Message != "invalid Range header: "+tt.rangeHeader {
+				message := "invalid Range header: " + tt.rangeHeader
+				if tt.wantRange != "" {
+					message = "requested range not satisfiable: " + tt.rangeHeader
+				}
+				if resp.Code != model.ErrorCodeUnknown || resp.Message != message {
 					t.Errorf("Range %q: error = %+v", tt.rangeHeader, resp)
 				}
 				if got := rec.Header().Get("Content-Disposition"); got != "" {
 					t.Errorf("Content-Disposition = %q, want empty", got)
 				}
-			} else if got := rec.Body.String(); got != "2345" {
-				t.Errorf("body = %q, want 2345", got)
+			} else {
+				if got := rec.Body.String(); got != tt.wantBody {
+					t.Errorf("body = %q, want %q", got, tt.wantBody)
+				}
 			}
 		})
 	}
@@ -707,5 +878,93 @@ func TestIsolatedRun_UnknownSessionReturnsJSON(t *testing.T) {
 	}
 	if !strings.Contains(runRecorder.Body.String(), "session not found") {
 		t.Fatalf("body = %s, want session-not-found error", runRecorder.Body.String())
+	}
+}
+
+func TestIsolatedSearchRejectsBadGlob(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: filepath.Join(t.TempDir(), "ws"),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	ctx, rec := newTestContext(
+		http.MethodGet,
+		"/v1/isolated/session/"+sessionID+"/files/search?path=.&pattern=%5B",
+		nil,
+	)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).SearchFiles()
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "invalid pattern") {
+		t.Fatalf("body = %s, want invalid pattern", rec.Body.String())
+	}
+}
+
+// TestIsolatedRun_NonZeroExitIsAnExitError pins the terminal event for a run
+// whose code exits non-zero: an ExitError carrying just the exit status.
+func TestIsolatedRun_NonZeroExitIsAnExitError(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: filepath.Join(t.TempDir(), "ws"),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	runCtx, runRecorder := newTestContext(
+		http.MethodPost,
+		"/v1/isolated/session/"+sessionID+"/run",
+		[]byte(`{"code":"(exit 13)","timeout_seconds":10}`),
+	)
+	runCtx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(runCtx).Run()
+
+	body := runRecorder.Body.String()
+	if !strings.Contains(body, `"error":{"ename":"ExitError","evalue":"13"`) {
+		t.Fatalf("expected an ExitError with evalue 13, body:\n%s", body)
 	}
 }

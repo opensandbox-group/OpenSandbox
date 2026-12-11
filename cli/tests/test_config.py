@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for opensandbox_cli.config — config loading and priority merging."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -151,9 +149,7 @@ class TestInitConfigFile:
         assert cfg_path.exists()
 
 
-# ---------------------------------------------------------------------------
 # config set — key and value validation
-# ---------------------------------------------------------------------------
 
 
 class TestConfigSet:
@@ -162,12 +158,21 @@ class TestConfigSet:
             cli_main.cli, ["--config", str(cfg), "config", "set", key, value]
         )
 
-    def test_string_key_value_is_stored_verbatim(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_api_key_is_stored_verbatim_and_masked_in_output(
+        self, tmp_path: Path, output_format: str
+    ) -> None:
         cfg = tmp_path / "config.toml"
         init_config_file(cfg)
-        result = self._invoke_set(cfg, "connection.api_key", "007123")
+        result = CliRunner().invoke(
+            cli_main.cli,
+            ["--config", str(cfg), "config", "set", "connection.api_key", "007123",
+             "-o", output_format],
+        )
         assert result.exit_code == 0
         assert load_config_file(cfg)["connection"]["api_key"] == "007123"
+        assert "007123" not in result.output
+        assert "Set connection.api_key = 00**23" in result.output
 
     def test_protocol_is_normalized_to_lowercase(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"

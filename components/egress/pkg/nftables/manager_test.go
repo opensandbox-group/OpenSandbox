@@ -16,15 +16,20 @@ package nftables
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 )
 
 func TestApplyStatic_BuildsRuleset_DefaultDeny(t *testing.T) {
@@ -98,8 +103,7 @@ func TestApplyStatic_AllowsRedirectedDNSBeforeAlwaysDeny(t *testing.T) {
 	require.NotEqual(t, -1, denyRuleIndex, "expected rendered ruleset to contain %q", denyRule)
 	for _, dnsRule := range []string{
 		"add rule inet opensandbox egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept",
-		"add rule inet opensandbox egress ip daddr 127.0.0.1 udp dport 15353 accept",
-		"add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 15353 accept",
+		"add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept",
 		"add rule inet opensandbox egress ip6 daddr ::1 accept",
 	} {
 		dnsRuleIndex := strings.Index(rendered, dnsRule)
@@ -205,6 +209,19 @@ func TestAddResolvedIPs_ClampsTTL(t *testing.T) {
 	expectContains(t, rendered, "10.0.0.2 timeout 360s")
 }
 
+func TestAddResolvedIPs_KeepsLongestDeadlineForMappedAddress(t *testing.T) {
+	now := time.Unix(1_000, 0)
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	manager.tracker.now = func() time.Time { return now }
+	require.NoError(t, manager.AddResolvedIPs(context.Background(), []ResolvedIP{
+		{Addr: netip.MustParseAddr("192.0.2.1"), TTL: 120 * time.Second},
+		{Addr: netip.MustParseAddr("::ffff:192.0.2.1"), TTL: 10 * time.Second},
+	}))
+	require.Equal(t, map[netip.Addr]time.Time{
+		netip.MustParseAddr("192.0.2.1"): now.Add(180 * time.Second),
+	}, manager.tracker.dynamicIPs)
+}
+
 func TestAddResolvedIPs_EmptyNoOp(t *testing.T) {
 	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
 		require.FailNow(t, "runner should not be called for empty ips")
@@ -259,7 +276,74 @@ func TestDomainRefresh_OnlyRenewsObservedAndConfirmedIPs(t *testing.T) {
 	now = now.Add(domainRefreshLead)
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return nil, nil })
 	require.Len(t, scripts, 5, "negative answers must not extend a lease")
-	require.Empty(t, manager.domains)
+	require.Empty(t, manager.SnapshotResolvedDomains(), "negative DNS stops renewal")
+}
+
+func TestDomainRefresh_StalledWarningDoesNotBlockAnotherDNSGrant(t *testing.T) {
+	const domain = "old.example.com"
+	old := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}
+	fresh := ResolvedIP{Addr: netip.MustParseAddr("192.0.2.2"), TTL: time.Minute}
+	renewalErr := errors.New("injected renewal failure")
+	var rejectRenewal bool
+	var lastInstalled string
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		if rejectRenewal && strings.Contains(script, old.Addr.String()) {
+			return nil, renewalErr
+		}
+		lastInstalled = script
+		return nil, nil
+	})
+	ctx := t.Context()
+	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, m.ApplyStatic(ctx, p))
+	now := time.Unix(1000, 0)
+	m.tracker.now = func() time.Time { return now }
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, []ResolvedIP{old}))
+	expiry := m.tracker.dynamicIPs[old.Addr]
+	now = expiry.Add(-domainRefreshLead)
+	rejectRenewal = true
+
+	r, w := io.Pipe()
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zapcore.EncoderConfig{MessageKey: "msg"}), zapcore.AddSync(w), zapcore.WarnLevel)
+	l, err := slogger.NewWithExtraCores(slogger.Config{Level: "info", OutputPaths: []string{"stdout"}}, core)
+	require.NoError(t, err)
+	previous := log.Logger
+	log.Logger = l
+	defer func() { log.Logger = previous }()
+	batchDone := make(chan struct{})
+	go func() {
+		defer close(batchDone)
+		defer w.Close()
+		m.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return []ResolvedIP{old}, nil })
+	}()
+	defer func() { _ = r.Close(); <-batchDone }()
+
+	// io.Pipe is synchronous: reading one byte proves the warning write
+	// started and holds it there until the rest of the record is consumed.
+	var first [1]byte
+	_, err = io.ReadFull(r, first[:])
+	require.NoError(t, err)
+	granted := make(chan error, 1)
+	go func() { granted <- m.AddResolvedDomain(ctx, "new.example.com", []ResolvedIP{fresh}) }()
+	var waitedForLog bool
+	select {
+	case err = <-granted:
+	case <-time.After(2 * time.Second):
+		waitedForLog = true
+	}
+	rest, readErr := io.ReadAll(r)
+	if waitedForLog {
+		err = <-granted
+	}
+	require.NoError(t, readErr)
+	require.Contains(t, string(rest), domain)
+	require.Contains(t, string(rest), renewalErr.Error())
+	require.NoError(t, err)
+	require.Contains(t, lastInstalled, fresh.Addr.String())
+	require.Equal(t, expiry, m.tracker.dynamicIPs[old.Addr], "a failed renewal must not extend the installed lease")
+	require.Equal(t, expiry, m.domains[domain].addresses[old.Addr].dnsUntil)
+	require.False(t, waitedForLog, "unrelated DNS grant did not finish until the warning was drained")
 }
 
 func TestDomainRefresh_PreservesLongerTCPGracePeriod(t *testing.T) {
@@ -291,7 +375,8 @@ func TestDomainRefresh_PreservesLongerTCPGracePeriod(t *testing.T) {
 	now = now.Add(dynSetTimeoutS*time.Second - domainRefreshLead)
 	manager.refreshDomains(ctx, lookup)
 	require.Equal(t, 1, lookups)
-	require.Empty(t, manager.domains)
+	manager.refreshDomains(ctx, lookup)
+	require.Equal(t, 1, lookups, "retired addresses must not schedule another lookup")
 	require.Len(t, scripts, 4, "negative DNS stops domain refresh without revoking TCP grace")
 }
 
@@ -334,22 +419,30 @@ func TestDomainRefresh_PolicyReplacementDiscardsInflightResult(t *testing.T) {
 			close(release)
 			<-done
 			require.Len(t, scripts, 3, "old lookup must not repopulate the new ruleset")
-			require.Empty(t, manager.domains)
 			if revoke {
+				require.Empty(t, manager.SnapshotResolvedDomains())
 				require.Error(t, manager.AddResolvedDomain(ctx, "example.com", ips))
 				require.Len(t, scripts, 3, "late foreground callback must respect revocation")
+			} else {
+				require.Equal(t, map[string][]netip.Addr{"example.com": {ips[0].Addr}}, manager.SnapshotResolvedDomains())
 			}
 		})
 	}
 }
 
 func TestAddResolvedDomain_BoundsTrackingAndRequiresSuccessfulWrite(t *testing.T) {
+	var writes int
 	var writeErr error
-	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, writeErr })
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) {
+		writes++
+		return nil, writeErr
+	})
 	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
 	require.NoError(t, err)
 	ctx := context.Background()
 	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
 	ips := []ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}}
 	writeErr = fmt.Errorf("nft unavailable")
 	require.Error(t, manager.AddResolvedDomain(ctx, "failed.example.com", ips))
@@ -359,15 +452,26 @@ func TestAddResolvedDomain_BoundsTrackingAndRequiresSuccessfulWrite(t *testing.T
 		require.NoError(t, manager.AddResolvedDomain(ctx, fmt.Sprintf("%d.example.com", index), ips))
 	}
 	require.NoError(t, manager.AddResolvedDomain(ctx, "0.example.com", ips))
+	before := writes
+	require.Error(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
+	require.Equal(t, before, writes, "do not install a grant before reserving tracking capacity")
+	require.Contains(t, manager.domains, "1.example.com", "a still-live observation must not be evicted")
+
+	now = now.Add(ClampTTL(ips[0].TTL) + time.Second)
+	writeErr = fmt.Errorf("nft unavailable")
+	require.Error(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
+	require.Len(t, manager.domains, maxResolvedDomains, "failed kernel write must put no observation at risk")
+	require.NotContains(t, manager.domains, "new.example.com")
+	writeErr = nil
 	require.NoError(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
 	require.Len(t, manager.domains, maxResolvedDomains)
-	require.Contains(t, manager.domains, "0.example.com")
-	require.NotContains(t, manager.domains, "1.example.com")
 	for index := 0; index < maxDomainAddresses+1; index++ {
 		ips = append(ips, ResolvedIP{Addr: netip.AddrFrom4([4]byte{198, 51, 100, byte(index)}), TTL: time.Minute})
 	}
-	require.NoError(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
-	require.Len(t, manager.domains["new.example.com"].addresses, maxDomainAddresses)
+	before = writes
+	require.Error(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
+	require.Equal(t, before, writes)
+	require.Len(t, manager.domains["new.example.com"].addresses, 1)
 	writeErr = fmt.Errorf("table does not exist")
 	require.NoError(t, manager.RemoveEnforcement(ctx))
 	require.Empty(t, manager.domains)
@@ -380,6 +484,34 @@ func TestAddResolvedDomain_BoundsTrackingAndRequiresSuccessfulWrite(t *testing.T
 	require.NoError(t, manager.ApplyStatic(ctx, allowAll))
 	require.NoError(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
 	require.Empty(t, manager.domains, "default-allow needs no background authorization")
+}
+
+func TestAddResolvedDomain_RejectsOverflowAcrossAnswersBeforeWrite(t *testing.T) {
+	var writes int
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) {
+		writes++
+		return nil, nil
+	})
+	ctx := context.Background()
+	p, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, manager.ApplyStatic(ctx, p))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+	previous := make([]ResolvedIP, maxDomainAddresses)
+	for i := range previous {
+		previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), TTL: time.Minute}
+	}
+	require.NoError(t, manager.AddResolvedDomain(ctx, "example.com", previous))
+	written := writes
+	newIP := []ResolvedIP{{Addr: netip.MustParseAddr("198.51.100.1"), TTL: time.Minute}}
+	require.Error(t, manager.AddResolvedDomain(ctx, "example.com", newIP))
+	require.Equal(t, written, writes)
+	require.Contains(t, manager.domains["example.com"].addresses, previous[0].Addr)
+	now = now.Add(ClampTTL(previous[0].TTL) + time.Second)
+	require.NoError(t, manager.AddResolvedDomain(ctx, "example.com", newIP))
+	require.Equal(t, written+1, writes)
+	require.Contains(t, manager.domains["example.com"].addresses, newIP[0].Addr)
 }
 
 func TestDomainRefresh_BoundsWorkersAndStopsOnCancellation(t *testing.T) {
@@ -440,7 +572,7 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 	})
 	require.Zero(t, lookups, "a domain whose lease is not near expiry must not be queried")
 
-	now = now.Add(clampTTL(ips[0].TTL) - domainRefreshLead)
+	now = now.Add(ClampTTL(ips[0].TTL) - domainRefreshLead)
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
 		lookups++
 		return nil, fmt.Errorf("upstream unavailable")
@@ -470,7 +602,7 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 
 	// Little lease left: the retry delay must be clamped so one retry stays
 	// possible before the earliest lease expires (less one lookup timeout).
-	now = now.Add(clampTTL(ips[0].TTL) - 30*time.Second)
+	now = now.Add(ClampTTL(ips[0].TTL) - 30*time.Second)
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
 		lookups++
 		return nil, fmt.Errorf("upstream unavailable")
@@ -823,17 +955,18 @@ func TestApplyStatic_PortFloorRangesDenyBeforeAllows(t *testing.T) {
 		"the platform floor must be evaluated before any user port allow")
 }
 
-// Issue #2423: the MITM REDIRECT rewrites the intercepted dport to the
-// listener port before this chain runs, so the exemption must precede the
-// floor drop, user port rules, and the final default-deny drop.
-func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
+// Issues #2423 and #3473: nat OUTPUT REDIRECTs (sidecar DNS/MITM/forwarder or
+// a workload-installed transparent proxy) rewrite daddr to loopback while
+// leaving oif on the original egress interface, so loopback accepts must
+// precede the port floor drop, user port rules, and the final default-deny drop.
+func TestApplyStatic_LoopbackRedirectExemptedBeforePortRules(t *testing.T) {
 	var rendered string
-	m := NewManagerWithRunnerAndOptions(func(_ context.Context, script string) ([]byte, error) {
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
 		rendered = script
 		return nil, nil
-	}, Options{MitmRedirectPort: 18081})
+	})
 	// Default-deny policy allowing only 443, plus the port floor: neither
-	// covers the rewritten dport 18081.
+	// covers rewritten loopback listener ports (e.g. 18081 or 8922).
 	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","ports":[443]}]}`)
 	require.NoError(t, err)
 	p = policy.MergeAlwaysOverlay(p, []policy.EgressRule{
@@ -841,26 +974,39 @@ func TestApplyStatic_MitmRedirectExemptedBeforePortRules(t *testing.T) {
 	}, nil)
 	require.NoError(t, m.ApplyStatic(context.Background(), p))
 
-	exempt := "add rule inet opensandbox egress ip daddr 127.0.0.1 tcp dport 18081 accept"
-	expectContains(t, rendered, exempt)
-	for _, later := range []string{
-		"add rule inet opensandbox egress tcp dport { 1-79, 81-442, 444-65535 } drop",
-		"add rule inet opensandbox egress tcp dport { 443 } accept",
-		"add rule inet opensandbox egress drop",
+	for _, exempt := range []string{
+		"add rule inet opensandbox egress ip daddr 127.0.0.0/8 accept",
+		"add rule inet opensandbox egress ip6 daddr ::1 accept",
 	} {
-		idx := strings.Index(rendered, later)
-		require.NotEqual(t, -1, idx, "expected rendered ruleset to contain %q", later)
-		require.Less(t, strings.Index(rendered, exempt), idx,
-			"the mitm redirect exemption must precede %q", later)
+		expectContains(t, rendered, exempt)
+		for _, later := range []string{
+			"add rule inet opensandbox egress tcp dport { 1-79, 81-442, 444-65535 } drop",
+			"add rule inet opensandbox egress tcp dport { 443 } accept",
+			"add rule inet opensandbox egress drop",
+		} {
+			idx := strings.Index(rendered, later)
+			require.NotEqual(t, -1, idx, "expected rendered ruleset to contain %q", later)
+			require.Less(t, strings.Index(rendered, exempt), idx,
+				"loopback exemption %q must precede %q", exempt, later)
+		}
 	}
 }
 
-func TestApplyStatic_NoMitmRedirectExemptionWhenDisabled(t *testing.T) {
-	var rendered string
-	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
-		rendered = script
-		return nil, nil
-	})
-	require.NoError(t, m.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
-	require.NotContains(t, rendered, "dport 18081", "no exemption without transparent MITM")
+func TestIsMissingTableErrorMatchesOnlyThatTablesDelete(t *testing.T) {
+	missing := func(line string) error {
+		return errors.New("nft apply failed: exit status 1 (output: Error: Could not process rule: No such file or directory\n" + line + ")")
+	}
+	require.True(t, IsMissingTableError(missing("delete table inet other"), "other"))
+	require.True(t, IsMissingTableError(missing("delete table inet Other"), "Other"), "the message is compared case-insensitively")
+	require.False(t, IsMissingTableError(missing("delete table inet other"), tableName), "another table's delete")
+	require.False(t, IsMissingTableError(missing("add rule inet other forward jump gone"), "other"), "a different missing object")
+	require.False(t, IsMissingTableError(errors.New("delete table inet other: permission denied"), "other"), "a different failure")
+	require.False(t, IsMissingTableError(nil, "other"))
+	require.False(t, IsMissingTableError(missing("delete table inet other-longer"), "other"), "a table whose name only starts with it")
+}
+
+func TestRemoveDeleteTableLineDropsOnlyThatTablesDelete(t *testing.T) {
+	script := "delete table inet other\ndelete table inet other-longer\ndelete table inet keep\n\nadd table inet other\n"
+
+	require.Equal(t, "delete table inet other-longer\ndelete table inet keep\nadd table inet other", RemoveDeleteTableLine(script, "other"))
 }

@@ -25,7 +25,8 @@
 # The two template lanes are split by cost: verify-native keeps the
 # native-rootfs boot path (sandbox create via the opensandbox CLI, execd
 # /ping through the signed gateway route, delete, the DART peer pull, warm
-# creates) plus the egress network-security-rules baseline, while
+# creates), the egress network-security-rules baseline, and the native-lane
+# rootfs-only snapshot verify, while
 # verify-overlaybd builds the OCI-published template and runs the full
 # scenario matrix on it: the same boot path over ublk on-demand devices, a
 # pause/resume round trip, a snapshot -> restore-from-snapshotId boot, the
@@ -51,16 +52,17 @@
 # All Kubernetes resources come from the charts via `helm template` + plain
 # `kubectl apply` (no helm release state); the only env-owned manifests are
 # the kind cluster config and the SandboxPool. The verify stages drive the
-# server through the published opensandbox CLI ("osb", installed fresh from
-# PyPI; OSB_BIN overrides); raw curl remains only for the calls the CLI
+# server through the published opensandbox CLI ("osb", built from the
+# checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
 # cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
 # Usage:
 #   ./scripts/fast-sandbox-env/integration-env.sh up             # environment: stack + pool + server/ingress + native template
-#   ./scripts/fast-sandbox-env/integration-env.sh verify-native  # native boot-path + egress-rules verify (needs up)
+#   ./scripts/fast-sandbox-env/integration-env.sh verify-native  # native boot-path + egress-rules + rootfs-only snapshot verify (needs up)
 #   ./scripts/fast-sandbox-env/integration-env.sh verify-overlaybd  # overlaybd template build + full scenario matrix (needs up)
 #   ./scripts/fast-sandbox-env/integration-env.sh pool           # re-apply the pool only
+#   ./scripts/fast-sandbox-env/integration-env.sh bench-credential-bound  # OSEP-0023 cost measurements (needs up; either leg)
 #   ./scripts/fast-sandbox-env/integration-env.sh status         # component/pool/DART/OpenSandbox health
 #   ./scripts/fast-sandbox-env/integration-env.sh down           # teardown, host left clean
 #   ./scripts/fast-sandbox-env/integration-env.sh up --auto-clean   # down on failure
@@ -87,8 +89,16 @@
 #                    firecracker-egress-resource-aware-pool); POOL_NAME and
 #                    the server's fastpath_resource_pool follow the profile
 #   MAX_SANDBOXES_PER_POD per-fastlet sandbox capacity (default 8)
+#   EGRESS_INTERCEPTION_MODE  OSEP-0023 Fast Sandbox interception switch
+#                    empty (default credential-bound — the Pool renders
+#                    unchanged, no switch is passed), all, or
+#                    credential-bound; non-empty renders
+#                    OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE into the
+#                    pool's egress container only. default/credential-bound also
+#                    registers the credential-bound verify stage on both
+#                    lanes; overlaybd runs the real exchange verification
 #   XFS_STATEROOT / XFS_SIZE  reflink StateRoot on/off and virtual size
-#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (latest from PyPI / preinstalled binary)
+#   OSB_PACKAGE / OSB_BIN  opensandbox CLI for the verify stages (current checkout / preinstalled binary)
 #   SKIP_TOOL_INSTALL / SKIP_LEFTOVER_CLEAN / INOTIFY_VALUE
 #   IDLE_PAUSE=1     OSEP-0024 idle-pause/wake profile: Redis, server
 #                    [automation.idle_pause], gateway activity+wake flags,
@@ -97,18 +107,21 @@
 #   IDLE_PAUSE_PARK_BUDGET  gateway wake park budget (default 5s; set e.g. 100ms to
 #                    force every wake through the marked-503 + client-retry path)
 #   REDIS_IMAGE      Redis image for the idle-pause profile (default redis:7-alpine)
-#   OCI_STACK        OverlayBD OCI profile, default 1: in-cluster TLS
+#   OCI_STACK        OverlayBD profile, default 1: in-cluster TLS
 #                    registry (CA baked into the fsb images), the chart's
-#                    runtime.oci node stack, and a full overlaybd verify
+#                    runtime.overlaybd node stack, and a full overlaybd verify
 #                    pass beside native. Nodes need ublk support. 0 = native-only.
-#   ROOTFS_ONLY      0 = skip the FSEP-0001 rootfs-only snapshot verify
-#                    (overlaybd lane). On by default: the fastlet-side
-#                    prerequisites are provisioned automatically whenever
-#                    OCI_STACK=1, the capture qualification is
-#                    deployment-derived upstream (fast-sandbox#185), and
-#                    capture runs on the managed Firecracker 1.17.0 the
-#                    pinned stack installs (the v1.16.1 thaw failure,
-#                    fast-sandbox#187, is a legacy capture version).
+#   ROOTFS_ONLY      0 = skip the FSEP-0001 rootfs-only snapshot verify on
+#                    both template lanes (native and overlaybd). On by
+#                    default whenever OCI_STACK=1: qualification derives
+#                    from the standard deployment (fast-sandbox#185 plus
+#                    #224), capture runs on the managed Firecracker 1.17.0
+#                    the pinned stack installs (the v1.16.1 thaw failure,
+#                    fast-sandbox#187, is a legacy capture version), and
+#                    fast-sandbox#223/#225 admit the mode on both artifact
+#                    paths. Native-only stacks (OCI_STACK=0) skip the stage
+#                    regardless: the FSEP-0001 restore kernel is staged on
+#                    the OCI lane only.
 #
 # Every stage logs to $WORK/logs/; failures dump component logs to
 # logs/failure-<task>-<ts>.txt before exiting (never silently).
@@ -129,6 +142,8 @@ else
 fi
 LOGS_DIR="$WORK/logs"
 GEN_DIR="$WORK/gen"
+ACTIVE_RUN_FILE="$WORK/active-run.pid"
+REAP_GRACE_SECONDS="${REAP_GRACE_SECONDS:-5}"
 
 # Env-owned fast-sandbox clone; the source is exactly the commit pinned in
 # manifests/third-party/fast-sandbox.commit (no ref override — bump the pin).
@@ -186,6 +201,18 @@ case "$POOL_MODE" in
 		exit 1 ;;
 esac
 POOL_NAME="${POOL_NAME:-$POOL_PROFILE}"
+# OSEP-0023 interception switch: validated here, before any action runs.
+EGRESS_INTERCEPTION_MODE="${EGRESS_INTERCEPTION_MODE:-}"
+case "$EGRESS_INTERCEPTION_MODE" in
+	""|all|credential-bound) ;;
+	*)
+		printf '[fast-sandbox-env] ERROR: EGRESS_INTERCEPTION_MODE must be empty, all or credential-bound (got: %s)\n' "$EGRESS_INTERCEPTION_MODE" >&2
+		exit 1 ;;
+esac
+# Keep raw empty for rendering; the runtime default still needs bound checks.
+effective_egress_interception_mode() {
+	printf '%s' "${EGRESS_INTERCEPTION_MODE:-credential-bound}"
+}
 MAX_SANDBOXES_PER_POD="${MAX_SANDBOXES_PER_POD:-8}"
 if [[ -n "${POOL_MIN:-}" && -n "${POOL_MAX:-}" ]]; then
 	:
@@ -210,9 +237,9 @@ IMG_OCI_TOOLS="${IMAGE_OCI_TOOLS:-opensandbox/oci-tools:dev}"
 IMG_RUNTIME="${IMAGE_RUNTIME:-opensandbox/fsb-firecracker-runtime:dev}"
 IMG_EGRESS="${EGRESS_IMAGE:-docker.io/opensandbox/egress:latest}"
 
-# OverlayBD OCI stack, default on: one cluster serves both template paths.
+# OverlayBD stack, default on: one cluster serves both template paths.
 # Requires node ublk support (CONFIG_BLK_DEV_UBLK). Enables the in-cluster
-# TLS registry (CA baked into the fsb images), the chart's runtime.oci node
+# TLS registry (CA baked into the fsb images), the chart's runtime.overlaybd node
 # stack, the registry credentials/server setting, and the overlaybd verify
 # pass. OCI_STACK=0 is the native-only escape hatch.
 OCI_STACK="${OCI_STACK:-1}"
@@ -260,6 +287,9 @@ IMG_NODEAGENT="${NODEAGENT_IMAGE:-opensandbox/nodeagent:env}"
 # the vm-console verify assertions derive the sink tree from it.
 NODEAGENT_CLUSTER_ID="${NODEAGENT_CLUSTER_ID:-fsb-integration}"
 FASTPATH_ENDPOINT="fast-sandbox-fastpath.opensandbox-system.svc:9090"
+FASTPATH_TLS_SECRET="fast-sandbox-fastpath-tls"
+FASTPATH_CA_CONFIGMAP="fastpath-serving-ca"
+FASTPATH_TLS_DIR="$WORK/fastpath-tls"
 SERVER_API_KEY="fast-sandbox-env"
 
 # OSEP-0024 profile: Redis + server [automation.idle_pause] + gateway activity/wake flags.
@@ -293,13 +323,42 @@ KUBECTL_VERSION="${KUBECTL_VERSION:-v1.31.0}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 
 # opensandbox CLI for the verify stages; installed by ensure_osb.
-OSB_PACKAGE="${OSB_PACKAGE:-opensandbox-cli}"
+OSB_PACKAGE="${OSB_PACKAGE:-$OSB_ROOT/cli}"
 OSB_BIN="${OSB_BIN:-}"
 OSB_VENV="$WORK/tools/osb-venv"
 
-# Internal goproxy mirrors can 500 on shared hosts; direct VCS just works there.
-FSB_GOPROXY="${FSB_GOPROXY:-direct}"
+# Default to the canonical Go module proxy with direct fallback: pure
+# GOPROXY=direct fails on dead vanity domains in fast-sandbox's dependency
+# tree (e.g. nhooyr.io/websocket), while internal mirrors can return 500 or
+# stale bytes. The value also flows into the Go-based image builds via
+# --build-arg GOPROXY; empty build args keep the Dockerfile defaults
+# (proxy.golang.org).
+FSB_GOPROXY="${FSB_GOPROXY:-https://proxy.golang.org,direct}"
 export GOPROXY="$FSB_GOPROXY"
+
+# FSB_GOSUMDB=off (set by the KVM integration lane): the runner's network
+# cannot reach sum.golang.org and the mirror /sumdb relays serve stale data,
+# so checksum-database verification fails every Go build. Export GOSUMDB=off
+# for host-level go commands and inject ENV GOSUMDB=off into the OpenSandbox
+# component Dockerfiles that carry a GOPROXY line (the CI workspace checkout
+# is reset by actions/checkout every run; build-fast-sandbox.sh patches the
+# pinned fast-sandbox checkout the same way and restores it on exit). Each
+# repo's own go.sum still verifies every downloaded module.
+if [[ "${FSB_GOSUMDB:-}" == "off" ]]; then
+	export GOSUMDB=off
+	for df in \
+		"$OSB_ROOT/components/egress/Dockerfile" \
+		"$OSB_ROOT/components/ingress/Dockerfile" \
+		"$OSB_ROOT/components/nodeagent/Dockerfile"; do
+		[[ -f "$df" ]] || continue
+		grep -q '^ENV GOSUMDB=' "$df" && continue
+		if grep -q '^ENV GOPROXY=' "$df"; then
+			sed -i '/^ENV GOPROXY=/a ENV GOSUMDB=off' "$df"
+		elif grep -q '^ARG GOPROXY=' "$df"; then
+			sed -i '0,/^ARG GOPROXY=/s//ARG GOPROXY=\nENV GOSUMDB=off/' "$df"
+		fi
+	done
+fi
 
 AUTO_CLEAN=0
 ACTION=""
@@ -318,6 +377,9 @@ ms2s() { awk -v ms="$1" 'BEGIN { printf "%.1f", ms / 1000 }'; }
 
 declare -a STAGE_ORDER=()
 declare -a STAGE_MS_LIST=()
+# Items reported but not verified ("BLOCKED: ..." / "NOT_RUN: ...");
+# listed by stage_summary only when non-empty, never counted as OK.
+declare -a STAGE_UNVERIFIED=()
 STAGE_CUR=""
 STAGE_CUR_LABEL=""
 STAGE_START_NS=0
@@ -347,6 +409,11 @@ run_stage() {
 	stage_done
 }
 
+stage_unverified() { # <BLOCKED|NOT_RUN> <reason>
+	STAGE_UNVERIFIED+=("$1: $2")
+	printf '\033[1;33m[fast-sandbox-env] %s: %s\033[0m\n' "$1" "$2" | tee -a "$WORK/run.log" >&2
+}
+
 stage_summary() {
 	local index name ms total=0
 	highlight "== stage timings =="
@@ -358,6 +425,12 @@ stage_summary() {
 		printf '  %-46s %9ss\n' "$name" "$(ms2s "$ms")"
 	done
 	printf '  \033[1m%-46s %9ss\033[0m\n' "TOTAL" "$(ms2s "$total")"
+	if [[ ${#STAGE_UNVERIFIED[@]} -gt 0 ]]; then
+		highlight "== not verified (excluded from the stages above) =="
+		for name in "${STAGE_UNVERIFIED[@]}"; do
+			printf '  %s\n' "$name"
+		done
+	fi
 }
 
 wait_for() { # description attempts command [args...]
@@ -376,6 +449,156 @@ wait_for() { # description attempts command [args...]
 kubectl_get() { kubectl -n "$RESOURCE_NS" get "$1" -o jsonpath="$2"; }
 
 sudo_() { if [[ "$(id -u)" == 0 ]]; then "$@"; else sudo "$@"; fi; }
+
+# --- active-run tracking & orphan reaping
+# GitHub Actions runners are non-root and cannot signal a `sudo`-elevated
+# integration-env.sh tree on cancel-in-progress. Track the active run's PID
+# and PGID under $WORK so teardown (down) and subsequent invocations reap any
+# surviving root process tree before mutating the shared host or cluster.
+
+_is_ancestor_pid() {
+	local target="$1" cur="$$" ppid depth=0
+	while [[ -n "$cur" && "$cur" =~ ^[0-9]+$ && "$cur" -gt 1 && "$depth" -lt 64 ]]; do
+		[[ "$cur" == "$target" ]] && return 0
+		ppid="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ' || true)"
+		[[ -n "$ppid" && "$ppid" != "$cur" ]] || break
+		cur="$ppid"
+		depth=$((depth + 1))
+	done
+	return 1
+}
+
+_is_ancestor_pgid() {
+	local target="$1" cur="$$" pgid ppid depth=0
+	while [[ -n "$cur" && "$cur" =~ ^[0-9]+$ && "$cur" -gt 1 && "$depth" -lt 64 ]]; do
+		pgid="$(ps -o pgid= -p "$cur" 2>/dev/null | tr -d ' ' || true)"
+		[[ "$pgid" == "$target" ]] && return 0
+		ppid="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d ' ' || true)"
+		[[ -n "$ppid" && "$ppid" != "$cur" ]] || break
+		cur="$ppid"
+		depth=$((depth + 1))
+	done
+	return 1
+}
+
+_descendant_pids() {
+	local root="$1"
+	ps -eo pid=,ppid= 2>/dev/null | awk -v root="$root" '
+		{ children[$2] = children[$2] " " $1 }
+		END {
+			n = split(children[root], queue, " ")
+			for (i = 1; i <= n; i++) {
+				p = queue[i]
+				if (p == "" || seen[p]++) continue
+				print p
+				m = split(children[p], more, " ")
+				for (j = 1; j <= m; j++) {
+					if (more[j] != "") queue[++n] = more[j]
+				}
+			}
+		}
+	'
+}
+
+_signal_target() {
+	local sig="$1" target="$2"
+	kill "-$sig" "$target" 2>/dev/null \
+		|| { [[ "$(id -u)" == 0 ]] || sudo -n kill "-$sig" "$target" 2>/dev/null || true; }
+}
+
+_pid_alive() {
+	local pid="$1"
+	kill -0 "$pid" 2>/dev/null && return 0
+	[[ "$(id -u)" == 0 ]] && return 1
+	sudo -n kill -0 "$pid" 2>/dev/null
+}
+
+register_active_run() {
+	local action="$1" pgid
+	mkdir -p "$WORK"
+	pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ' || true)"
+	printf '%s %s %s\n' "$$" "${pgid:-0}" "$action" > "$ACTIVE_RUN_FILE"
+}
+
+clear_active_run() {
+	[[ -f "$ACTIVE_RUN_FILE" ]] || return 0
+	local pid="" _pgid="" _action=""
+	read -r pid _pgid _action < "$ACTIVE_RUN_FILE" 2>/dev/null || return 0
+	if [[ "$pid" == "$$" ]]; then
+		rm -f "$ACTIVE_RUN_FILE"
+	fi
+}
+
+reap_active_run() {
+	[[ -f "$ACTIVE_RUN_FILE" ]] || return 0
+	local old_pid="" old_pgid="" old_action="" old_args=""
+	read -r old_pid old_pgid old_action < "$ACTIVE_RUN_FILE" 2>/dev/null || true
+	if [[ ! "$old_pid" =~ ^[0-9]+$ ]]; then
+		rm -f "$ACTIVE_RUN_FILE"
+		return 0
+	fi
+	if _is_ancestor_pid "$old_pid"; then
+		return 0
+	fi
+	if ! _pid_alive "$old_pid"; then
+		rm -f "$ACTIVE_RUN_FILE"
+		return 0
+	fi
+	old_args="$(ps -o args= -p "$old_pid" 2>/dev/null || true)"
+	if [[ "$old_args" != *integration-env.sh* ]]; then
+		log "active-run pid=$old_pid no longer belongs to integration-env.sh; clearing stale pidfile"
+		rm -f "$ACTIVE_RUN_FILE"
+		return 0
+	fi
+	log "reaping orphaned integration-env.sh run (pid=$old_pid pgid=${old_pgid:-0} action=${old_action:-unknown})"
+	local safe_pgid=0
+	if [[ "$old_pgid" =~ ^[0-9]+$ && "$old_pgid" -gt 1 ]] && ! _is_ancestor_pgid "$old_pgid"; then
+		safe_pgid=1
+	fi
+	local -a pids=("$old_pid")
+	local desc
+	while IFS= read -r desc; do
+		[[ -n "$desc" ]] || continue
+		_is_ancestor_pid "$desc" && continue
+		pids+=("$desc")
+	done < <(_descendant_pids "$old_pid")
+
+	if [[ "$safe_pgid" == 1 ]]; then
+		_signal_target TERM "-$old_pgid"
+	fi
+	local p
+	for p in "${pids[@]}"; do
+		_signal_target TERM "$p"
+	done
+
+	local ticks=$((REAP_GRACE_SECONDS * 5)) alive=1 i
+	for ((i = 0; i <= ticks; i++)); do
+		alive=0
+		for p in "${pids[@]}"; do
+			if _pid_alive "$p"; then
+				alive=1
+				break
+			fi
+		done
+		[[ "$alive" == 0 ]] && break
+		[[ "$i" -lt "$ticks" ]] && sleep 0.2
+	done
+
+	if [[ "$alive" == 1 ]]; then
+		log "escalating to SIGKILL for orphaned integration-env.sh run (pid=$old_pid)"
+		if [[ "$safe_pgid" == 1 ]]; then
+			_signal_target KILL "-$old_pgid"
+		fi
+		for p in "${pids[@]}"; do
+			_pid_alive "$p" && _signal_target KILL "$p"
+		done
+		for ((i = 0; i < 10; i++)); do
+			_pid_alive "$old_pid" || break
+			sleep 0.2
+		done
+	fi
+	rm -f "$ACTIVE_RUN_FILE"
+}
 
 # --- helpers
 
@@ -422,9 +645,13 @@ failure_dump() {
 	local task="$1"
 	local dump="$LOGS_DIR/failure-$task-$(date +%s).txt"
 	mkdir -p "$LOGS_DIR"
+	# Bash dynamic scope exposes these locals only during rootfs-only verification.
+	if [[ -n "${rootfs_log_id:-}" ]]; then
+		dump_latency_evidence "$rootfs_log_id" "$rootfs_log_label (failure)" || true
+	fi
 	{
 		echo "=== fast-sandbox-env failure: $task ($(date -u +%FT%TZ)) ==="
-		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_IMAGE=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
+		env | grep -E '^(KIND_(CLUSTER|SINGLE|RETAIN|NODE_IMAGE)=|FSB_DIR=|SBX_IMAGE=|IMG_[A-Z_]+=|EGRESS_(IMAGE|INTERCEPTION_MODE)=|EXECD=|WORK=|POOL_(NAME|MODE|MIN|MAX)=|INGRESS_IMAGE=|WARM_IMAGES=|XFS_(STATEROOT|SIZE)=|RUSTFS_(IMAGE|PORT|CONSOLE_PORT|BUCKET|CONTAINER|DATA|ENDPOINT)=|RC_IMAGE=|OCI_STACK=|MITM_(CA_SECRET|CA_DIR|ECHO_CONTAINER|ECHO_DOMAIN)=)' || true
 		echo "--- fast-sandbox checkout ---"
 		git -C "$FSB_DIR" rev-parse HEAD 2>&1 || true
 		echo "--- kind-create.log (tail) ---"
@@ -435,6 +662,15 @@ failure_dump() {
 		kubectl get pods -n "$NS" -o wide 2>&1 || true
 		echo "--- controller logs (tail) ---"
 		kubectl logs -n "$NS" deploy/fast-sandbox-controller --tail=80 2>&1 || true
+		echo "--- controller + fastlet component logs (klog writes to /var/log/fast-sandbox files, NOT stdout: a crash-looping fastlet shows an empty `kubectl logs`) ---"
+		kubectl exec -n "$NS" deploy/fast-sandbox-controller -c manager -- sh -c 'tail -n 120 /var/log/fast-sandbox/* 2>/dev/null' 2>&1 || true
+		for pod in $(kubectl -n "$RESOURCE_NS" get pods -l app=sandbox-fastlet -o name 2>/dev/null); do
+			echo "### $pod component logs (/var/log/fast-sandbox)"
+			# Exec through the always-running fastlet-proxy container (it mounts
+			# the same component-log volume): a crash-looping fastlet container
+			# cannot be exec'd into ("container not found").
+			kubectl exec -n "$RESOURCE_NS" "$pod" -c fastlet-proxy -- sh -c 'tail -n 120 /var/log/fast-sandbox/* 2>/dev/null' 2>&1 || true
+		done
 		echo "--- firecracker-runtime logs (every pod + container, tail) ---"
 		# `kubectl logs daemonset/...` resolves to ONE pod only, so a wedged
 		# ublkd on the other node stays invisible. Loop the pods instead,
@@ -665,7 +901,7 @@ ensure_osb() {
 		fi
 		command -v uv >/dev/null 2>&1 \
 			|| die "uv is required to install the opensandbox CLI (or set OSB_BIN)"
-		log "installing the latest $OSB_PACKAGE into $OSB_VENV (uv)"
+		log "installing $OSB_PACKAGE into $OSB_VENV (uv)"
 		: > "$LOGS_DIR/osb-install.log"
 		rm -rf "$OSB_VENV"
 		# Fresh venv at its final path: venv console-script shebangs embed the
@@ -800,6 +1036,7 @@ build_images() {
 	# Context is the repo root (COPYs components/egress + components/internal).
 	# shellcheck disable=SC2086
 	docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
+		--build-arg GOPROXY="${GOPROXY:-}" \
 		-f "$OSB_ROOT/components/egress/Dockerfile" -t "$IMG_EGRESS" "$OSB_ROOT" >/dev/null \
 		|| die "egress image build failed"
 	log "building the OpenSandbox server image ($IMG_SERVER)"
@@ -811,6 +1048,7 @@ build_images() {
 	log "building the OpenSandbox ingress image ($IMG_INGRESS)"
 	# shellcheck disable=SC2086
 	docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
+		--build-arg GOPROXY="${GOPROXY:-}" \
 		-f "$OSB_ROOT/components/ingress/Dockerfile" -t "$IMG_INGRESS" "$OSB_ROOT" >/dev/null \
 		|| die "ingress image build failed"
 	log "building the OpenSandbox node-agent image from source ($IMG_NODEAGENT)"
@@ -818,6 +1056,7 @@ build_images() {
 	# components/nodeagent + components/internal with its pinned Go toolchain.
 	# shellcheck disable=SC2086
 	docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
+		--build-arg GOPROXY="${GOPROXY:-}" \
 		-f "$OSB_ROOT/components/nodeagent/Dockerfile" -t "$IMG_NODEAGENT" "$OSB_ROOT" >/dev/null \
 		|| die "node-agent image build failed"
 	pass "images built (fast-sandbox + OpenSandbox)"
@@ -1141,6 +1380,14 @@ credentials_up() {
 	# Namespaces exist even after a partial up (resume support).
 	kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 	kubectl create namespace "$RESOURCE_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	# Component logs (fastlet, fastlet-proxy) go to files under
+	# /var/log/fast-sandbox by default, so a crash-looping fastlet shows an
+	# EMPTY `kubectl logs` — the crash reason only exists inside the pod's
+	# log volume. Tee klog to stderr as well in this environment: the
+	# existing dump/kubectl-logs capture then carries the startup error.
+	kubectl -n "$RESOURCE_NS" create configmap fast-sandbox-logging \
+		--from-literal=logging.yaml='alsoStderr: true' \
+		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
 	local host
 	host="${RUSTFS_ENDPOINT#http://}"
 	host="${host#https://}"
@@ -1442,15 +1689,72 @@ apply_ns() { # ns -> ensure the namespace exists (idempotent)
 		kubectl apply -f - >/dev/null
 }
 
+# OSEP-0032 FastPath caller authentication: provision a self-signed CA, a
+# serving certificate for the fast-sandbox-fastpath Service (stored in the
+# fast-sandbox-fastpath-tls Secret), and the public CA bundle ConfigMap
+# (fastpath-serving-ca) consumed by opensandbox-server and ingress-gateway.
+fastpath_tls_up() {
+	command -v openssl >/dev/null 2>&1 || die "openssl is required for FastPath TLS certificates"
+	mkdir -p "$FASTPATH_TLS_DIR"
+	rm -f "$FASTPATH_TLS_DIR"/ca.crt "$FASTPATH_TLS_DIR"/ca.key "$FASTPATH_TLS_DIR"/ca.srl \
+		"$FASTPATH_TLS_DIR"/tls.crt "$FASTPATH_TLS_DIR"/tls.key "$FASTPATH_TLS_DIR"/tls.csr \
+		"$FASTPATH_TLS_DIR"/fastpath.cnf
+	cat > "$FASTPATH_TLS_DIR/fastpath.cnf" <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+
+[dn]
+CN = fast-sandbox-fastpath-ca
+
+[v3_ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+
+[v3_server]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName = DNS:fast-sandbox-fastpath,DNS:fast-sandbox-fastpath.$NS,DNS:fast-sandbox-fastpath.$NS.svc,DNS:fast-sandbox-fastpath.$NS.svc.cluster.local
+CNF
+	openssl req -x509 -new -newkey rsa:2048 -sha256 -nodes -days 30 \
+		-keyout "$FASTPATH_TLS_DIR/ca.key" -out "$FASTPATH_TLS_DIR/ca.crt" \
+		-config "$FASTPATH_TLS_DIR/fastpath.cnf" -extensions v3_ca >/dev/null 2>&1 \
+		|| die "FastPath CA generation failed"
+	openssl req -new -newkey rsa:2048 -sha256 -nodes \
+		-keyout "$FASTPATH_TLS_DIR/tls.key" -out "$FASTPATH_TLS_DIR/tls.csr" \
+		-subj "/CN=fast-sandbox-fastpath.$NS.svc" >/dev/null 2>&1 \
+		|| die "FastPath server CSR generation failed"
+	openssl x509 -req -sha256 -days 30 \
+		-in "$FASTPATH_TLS_DIR/tls.csr" -CA "$FASTPATH_TLS_DIR/ca.crt" -CAkey "$FASTPATH_TLS_DIR/ca.key" \
+		-CAcreateserial -out "$FASTPATH_TLS_DIR/tls.crt" \
+		-extfile "$FASTPATH_TLS_DIR/fastpath.cnf" -extensions v3_server >/dev/null 2>&1 \
+		|| die "FastPath server certificate signing failed"
+	kubectl -n "$NS" create secret tls "$FASTPATH_TLS_SECRET" \
+		--cert="$FASTPATH_TLS_DIR/tls.crt" --key="$FASTPATH_TLS_DIR/tls.key" \
+		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl -n "$NS" create configmap "$FASTPATH_CA_CONFIGMAP" \
+		--from-file=ca.crt="$FASTPATH_TLS_DIR/ca.crt" \
+		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
+}
+
 control_plane_up() {
 	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
 	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
 	apply_ns "$NS"
-	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml"
+	fastpath_tls_up
+	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
+		--set fastSandbox.callerAuth.enabled=true
 	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
 	# Keep poolSizeGB=2 in sync with the disk=2Gi template builds below.
 	helm_render fast-sandbox "$OSB_ROOT/manifests/charts/fast-sandbox" "$NS" \
 		"$GEN_DIR/fast-sandbox.yaml" \
+		--set fastpath.callerAuth.enabled=true \
+		--set fastpath.tls.existingSecret="$FASTPATH_TLS_SECRET" \
 		--set controller.image.repository="$(image_repo "$IMG_CONTROLLER")" \
 		--set controller.image.tag="$(image_tag "$IMG_CONTROLLER")" \
 		--set controller.sandboxtemplateBuilderImage="$IMG_BUILDER" \
@@ -1461,10 +1765,16 @@ control_plane_up() {
 		--set runtime.image.tag="$(image_tag "$IMG_RUNTIME")" \
 		--set artifactStore.store="s3://$RUSTFS_BUCKET/publish" \
 		--set artifactStore.endpoint="$RUSTFS_ENDPOINT" \
-		--set runtime.oci.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
-		--set runtime.oci.poolLow=4 \
-		--set runtime.oci.poolHigh=8 \
-		--set runtime.oci.poolSizeGB=2
+		--set runtime.overlaybd.enabled="$([[ "$OCI_STACK" == 1 ]] && echo true || echo false)" \
+		--set runtime.overlaybd.poolLow=4 \
+		--set runtime.overlaybd.poolHigh=8 \
+		--set runtime.overlaybd.poolSizeGB=2 \
+		--set runtime.resources.agent.requests.cpu=250m \
+		--set runtime.resources.agent.requests.memory=256Mi \
+		--set runtime.resources.janitor.requests.cpu=50m \
+		--set runtime.resources.janitor.requests.memory=64Mi \
+		--set runtime.resources.ublkd.requests.cpu=100m \
+		--set runtime.resources.ublkd.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
@@ -1593,21 +1903,25 @@ template_up() {
 	if ! docker image inspect "$IMG_OCI_TOOLS" >/dev/null 2>&1; then
 		log "building shared oci build base ($IMG_OCI_TOOLS)"
 		# shellcheck disable=SC2086
-		docker build ${DOCKER_BUILD_FLAGS:-} --quiet -t "$IMG_OCI_TOOLS" \
+		docker build ${DOCKER_BUILD_FLAGS:-} --quiet --build-arg GOPROXY="${GOPROXY:-}" \
+			-t "$IMG_OCI_TOOLS" \
 			-f "$FSB_DIR/build/Dockerfile.oci-tools" "$FSB_DIR" >/dev/null \
 			|| die "oci-tools image build failed"
 	fi
 	# shellcheck disable=SC2086
 	docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
+		--build-arg GOPROXY="${GOPROXY:-}" \
 		--build-arg OCI_TOOLS_IMAGE="$IMG_OCI_TOOLS" -t "$IMG_BUILDER" \
 		-f "$FSB_DIR/build/Dockerfile.sandboxtemplate-builder" "$FSB_DIR" >/dev/null \
 		|| die "sandboxtemplate-builder image build failed"
 	if [[ "$OCI_STACK" == 1 ]]; then
 		bake_registry_ca "$IMG_BUILDER"
 		verify_image_ca_bake "$IMG_BUILDER"
-		probe_registry_tls
 	fi
 	kind load docker-image "$IMG_BUILDER" --name "$KIND_CLUSTER" >/dev/null
+	if [[ "$OCI_STACK" == 1 ]]; then
+		probe_registry_tls
+	fi
 	local created
 	local -a tmpl_args=(
 		template create
@@ -1747,12 +2061,14 @@ hardened_sbx_inputs_fingerprint() {
 	# differently and would force a needless hardened template rebuild.
 	if [[ "$HARDENED_SBX_PUSH" != 1 ]]; then
 		# The published image is an opaque input; hash its reference.
-		openssl dgst -sha256 <(printf '%s' "$SBX_IMAGE") | awk '{print $NF}'
+		openssl dgst -sha256 <(printf '%s\n%s' "$SBX_IMAGE" "$EXECD") | awk '{print $NF}'
 		return 0
 	fi
+	local execd_id=""
+	execd_id="$(docker image inspect --format '{{.Id}}' "$EXECD" 2>/dev/null || true)"
 	openssl dgst -sha256 \
-		< <(cat "$OSB_ROOT/scripts/fast-sandbox-env/Dockerfile.sandbox-test-image" \
-			"$OSB_ROOT/components/execd/native/launcher.c" \
+		< <(printf '%s\n%s\n' "$EXECD" "$execd_id"
+			cat "$OSB_ROOT/scripts/fast-sandbox-env/Dockerfile.sandbox-test-image" \
 			"$OSB_ROOT/components/execd/configs/isolation.hardened.toml" \
 			"$OSB_ROOT"/scripts/fast-sandbox-env/sandbox-test-image/* 2>/dev/null) \
 		| awk '{print $NF}'
@@ -1798,11 +2114,13 @@ template_up_overlaybd_hardening() {
 		# push name (the port-forward endpoint; docker treats host:port/repo
 		# as a distinct image name, so the push needs its own tag).
 		local push_ref="127.0.0.1:$HARDENED_SBX_PUSH_PORT/${HARDENED_SBX_REF#*/}"
-		log "building the hardened golden image from this checkout ($HARDENED_SBX_REF)"
+		log "building the hardened golden image from this checkout ($HARDENED_SBX_REF, execd=$EXECD)"
 		docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
+			--build-arg "EXECD_IMAGE=$EXECD" \
 			-f "$OSB_ROOT/scripts/fast-sandbox-env/Dockerfile.sandbox-test-image" \
 			-t "$HARDENED_SBX_REF" -t "$push_ref" "$OSB_ROOT" >/dev/null \
 			|| die "hardened golden image build failed"
+		inputs_fp="$(hardened_sbx_inputs_fingerprint)"
 		log "pushing through the in-cluster registry (port-forward 127.0.0.1:$HARDENED_SBX_PUSH_PORT)"
 		# The serving cert carries IP:127.0.0.1 (registry_ca_up), so the
 		# runner-side docker trusts the env CA for this endpoint — dockerd
@@ -2056,9 +2374,9 @@ YAML
 probe_registry_tls() {
 	local out
 	out="$(kubectl run registry-tls-probe -n "$RESOURCE_NS" \
-		--image="$(docker image inspect --format '{{.ID}}' "$IMG_BUILDER")" \
+		--image="$IMG_BUILDER" \
 		--restart=Never --rm -i -q \
-		--overrides="{\"spec\":{\"containers\":[{\"name\":\"probe\",\"image\":\"$(docker image inspect --format '{{.ID}}' "$IMG_BUILDER")\",\"command\":[\"/bin/sh\",\"-ec\",\"openssl s_client -connect $OCI_REGISTRY_HOST:443 -servername $OCI_REGISTRY_HOST </dev/null 2>/dev/null > /tmp/served.pem; openssl x509 -in /tmp/served.pem -noout -issuer -subject -dates -fingerprint -sha256; echo verify: \$(openssl verify -CAfile /usr/local/share/ca-certificates/fast-sandbox-env-registry.crt /tmp/served.pem 2>&1); echo curl: \$(curl -sS -o /dev/null -w '%{http_code}' https://$OCI_REGISTRY_HOST/v2/ -u $OCI_REGISTRY_USER:$OCI_REGISTRY_PASSWORD 2>&1 | tail -c 300); wc -c < /etc/ssl/certs/ca-certificates.crt\"],\"securityContext\":{\"privileged\":true}}],\"restartPolicy\":\"Never\"}}" 2>&1 | tail -10)" \
+		--overrides="{\"spec\":{\"containers\":[{\"name\":\"probe\",\"image\":\"$IMG_BUILDER\",\"imagePullPolicy\":\"Never\",\"command\":[\"/bin/sh\",\"-ec\",\"openssl s_client -connect $OCI_REGISTRY_HOST:443 -servername $OCI_REGISTRY_HOST </dev/null 2>/dev/null > /tmp/served.pem; openssl x509 -in /tmp/served.pem -noout -issuer -subject -dates -fingerprint -sha256; echo verify: \$(openssl verify -CAfile /usr/local/share/ca-certificates/fast-sandbox-env-registry.crt /tmp/served.pem 2>&1); echo curl: \$(curl -sS -o /dev/null -w '%{http_code}' https://$OCI_REGISTRY_HOST/v2/ -u $OCI_REGISTRY_USER:$OCI_REGISTRY_PASSWORD 2>&1 | tail -c 300); wc -c < /etc/ssl/certs/ca-certificates.crt\"],\"securityContext\":{\"privileged\":true}}],\"restartPolicy\":\"Never\"}}" 2>&1 | tail -10)" \
 		|| log "registry TLS probe pod failed: $out"
 	log "registry TLS probe (in-pod view):"
 	printf '%s\n' "$out" | sed 's/^/  | /'
@@ -2399,7 +2717,7 @@ render_pool() { # > $GEN_DIR/$POOL_PROFILE.yaml
 		-v pool_min="$POOL_MIN" -v pool_max="$POOL_MAX" \
 		-v max_per_pod="$MAX_SANDBOXES_PER_POD" \
 		-v warm="$WARM_IMAGES" -v image="$TEMPLATE_ID" \
-		-v mitm_ca="$MITM_CA_SECRET" '
+		-v mitm_ca="$MITM_CA_SECRET" -v interception="$EGRESS_INTERCEPTION_MODE" '
 		{ gsub(/"@FASTLET_IMAGE@"/, fastlet)
 		  gsub(/"@EGRESS_IMAGE@"/, egress)
 		  gsub(/"@POOL_MIN@"/, pool_min)
@@ -2408,6 +2726,11 @@ render_pool() { # > $GEN_DIR/$POOL_PROFILE.yaml
 		  gsub(/maxSandboxesPerPod: 5/, "maxSandboxesPerPod: " max_per_pod) }
 		/^# @WARM_IMAGES@$/ {
 			if (warm == "1") printf "  warmImages:\n  - %s\n", image
+			next }
+		# OSEP-0023 switch (egress container only): an empty mode drops the
+		# marker, so the render is byte-identical to a template without it.
+		/^# @EGRESS_INTERCEPTION_ENV@$/ {
+			if (interception != "") printf "        - name: OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE\n          value: \"%s\"\n", interception
 			next }
 		{ print }
 	' "$src" > "$out"
@@ -2464,8 +2787,9 @@ VOLUMES
 	# Guest-kernel fragment (FSEP-0001): cold-boot restore resolves the
 	# kernel on the node under /usr/local/share/firecracker, so the fastlet
 	# mounts the staged node copy (rootfs_only_kernel_up). Inert for Full
-	# snapshots — the restore path is the only consumer. Requires the OCI
-	# lane: rootfs-only capture is OverlayBD-only.
+	# snapshots — the restore path is the only consumer. Staged on the OCI
+	# lane only in this environment; native-only stacks (OCI_STACK=0) skip
+	# it together with the native rootfs-only snapshot verify.
 	if [[ "$OCI_STACK" == 1 ]]; then
 		local gk_mounts gk_volumes
 		gk_mounts="$(cat <<'MOUNTS'
@@ -2512,6 +2836,7 @@ pool_up() {
 		fi
 	fi
 	log "applying SandboxPool $POOL_NAME (runtime=firecracker, mode=$POOL_MODE, egress attached, MITM CA pinned, poolMin=$POOL_MIN)"
+	log "egress interception raw=${EGRESS_INTERCEPTION_MODE:-unset} effective=$(effective_egress_interception_mode) (OSEP-0023)"
 	kubectl apply -f "$GEN_DIR/$POOL_PROFILE.yaml" >/dev/null
 	wait_for "fastlet pods Ready (poolMin=$POOL_MIN)" 300 fastlet_pods_ready
 	wait_for "egress container ready in every fastlet pod" 180 egress_containers_ready
@@ -2669,6 +2994,8 @@ execd_run_as_init = @EXECD_RUN_AS_INIT@
 # namespace (poolRef resolves) and get the execd image injected by the server.
 namespace = "@FSB_NAMESPACE@"
 fastpath_endpoint = "@FASTPATH_ENDPOINT@"
+fastpath_auth_enabled = true
+fastpath_tls_ca_file = "/etc/opensandbox/fastpath-ca/ca.crt"
 fastpath_resource_pool = "@POOL_NAME@"
 fastpath_wait_ready_seconds = 30.0
 template_s3_publish_secret = "sandbox-oss-credentials"
@@ -2713,6 +3040,7 @@ opensandbox_up() {
 		--set server.resources.requests.memory=512Mi \
 		--set server.resources.limits.cpu=1 \
 		--set server.resources.limits.memory=2Gi \
+		--set server.fastpath.caConfigMap="$FASTPATH_CA_CONFIGMAP" \
 		--set-file configToml="$GEN_DIR/osb-server-config.toml" \
 		--set server.gateway.enabled=true \
 		--set server.gateway.host="$GATEWAY_ADDRESS" \
@@ -2741,6 +3069,8 @@ opensandbox_up() {
 		--set gateway.providerType=fast-sandbox \
 		--set gateway.dataplaneNamespace="$NS" \
 		--set gateway.fastpathEndpoint="$FASTPATH_ENDPOINT" \
+		--set gateway.fastpathAuth.enabled=true \
+		--set gateway.fastpathAuth.caConfigMap="$FASTPATH_CA_CONFIGMAP" \
 		--set "gateway.secureAccess.keys[0].key_id=a" \
 		--set "gateway.secureAccess.keys[0].key=$(osb_signing_key)" \
 		--set gateway.service.type=NodePort \
@@ -2796,10 +3126,10 @@ node_agent_up() {
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 			-H "Content-Type: application/json" -d "$body" "$SERVER_URL$path"
 	else
-		curl -fsS -m 60 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
+		curl -fsS -m 120 -X "$method" -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" "$SERVER_URL$path"
 	fi
 }
 
@@ -2807,7 +3137,7 @@ server_api() { # method path [json-body]
 # -o json parseable.
 osb_api() {
 	"$OSB_BIN" --no-color --domain "127.0.0.1:$SERVER_HOST_PORT" --protocol http \
-		--api-key "$SERVER_API_KEY" --request-timeout 60 "$@"
+		--api-key "$SERVER_API_KEY" --request-timeout 120 "$@"
 }
 
 # The server assigns the sandbox id (CreateSandboxRequest carries none);
@@ -2996,32 +3326,52 @@ verify_lifecycle_ops() { # <sandbox-id>
 # invocations (fastlet action invoke:), egress sidecar SET_BINDING / hook
 # steps (timing fields on its subject lines), and fastpath create totals.
 # Append-only evidence for create-latency analysis (issue #2323 style).
-dump_latency_evidence() {
-	local out="$LOGS_DIR/latency-evidence-$(date +%s).txt"
+dump_latency_evidence() (
+	# Keep diagnostic failures from re-entering the caller's ERR trap.
+	trap - ERR
+	local sandbox_id="${1:-}" label="${2:-create}" sandbox_uid="" log_tail=3000 out timings
+	out="$(mktemp "$LOGS_DIR/latency-evidence-XXXXXX")" || return 0
 	{
-		echo "=== latency evidence $(date -u +%FT%TZ) ==="
-		echo
-		echo "--- fastlet: create phase + action-invoke timing ---"
-		kubectl -n "$RESOURCE_NS" logs -l app=sandbox-fastlet --tail=3000 2>/dev/null \
-			| grep -E "fastlet create timing|fastlet action invoke" || true
-		echo
-		echo "--- egress sidecar: SET_BINDING / hook timing ---"
-		kubectl -n "$RESOURCE_NS" logs -l app=sandbox-fastlet -c egress --tail=3000 2>/dev/null \
-			| grep -E "deny-first enforced|SET_BINDING applied|data-plane-ready" || true
-		echo
-		echo "--- server: fsb create served (authoritative control-plane timing) ---"
-		kubectl -n "$OSB_NS" logs deploy/opensandbox-server --tail=3000 2>/dev/null \
-			| grep "fsb create served" | tail -30 || true
-		echo
-		echo "--- fastpath create totals (controller) ---"
-		kubectl -n "$NS" logs deploy/fast-sandbox-controller --tail=3000 2>/dev/null \
-			| grep "fastpath sandbox created" | tail -30 || true
+		echo "=== latency evidence: $label ($(date -u +%FT%TZ)) ==="
+		if [[ -n "$sandbox_id" ]]; then
+			# Runtime sandboxID fields carry the CR UID, not the API sandbox ID.
+			sandbox_uid="$(kubectl -n "$RESOURCE_NS" get sandbox "$sandbox_id" \
+				--request-timeout=15s -o jsonpath='{.metadata.uid}' 2>/dev/null)" || true
+			echo "sandbox=$sandbox_id uid=${sandbox_uid:-<unavailable>}"
+			log_tail=-1
+		fi
+		if [[ -z "$sandbox_id" || -n "$sandbox_uid" ]]; then
+			echo "--- fastlet: create phase + Firecracker + action-invoke timing ---"
+			if ! timings="$(kubectl -n "$RESOURCE_NS" logs -l app=sandbox-fastlet -c fastlet \
+				--request-timeout=15s --timestamps --prefix --tail="$log_tail" 2>/dev/null \
+				| grep -E 'fastlet create timing|fastlet action invoke|firecracker oci (cli|prepare) timing|firecracker sandbox created|fsb-vm create timing:' \
+				| grep -F -- "$sandbox_uid")"; then
+				echo "WARNING: fastlet timing logs unavailable or no matching entries"
+			fi
+			printf '%s\n' "$timings"
+		else
+			echo "WARNING: cannot resolve Sandbox CR UID; skipping scoped fastlet logs"
+		fi
+		if [[ -z "$sandbox_id" ]]; then
+			echo
+			echo "--- egress sidecar: SET_BINDING / hook timing ---"
+			kubectl -n "$RESOURCE_NS" logs -l app=sandbox-fastlet -c egress --tail=3000 2>/dev/null \
+				| grep -E "deny-first enforced|SET_BINDING applied|data-plane-ready" || true
+			echo
+			echo "--- server: fsb create served (authoritative control-plane timing) ---"
+			kubectl -n "$OSB_NS" logs deploy/opensandbox-server --tail=3000 2>/dev/null \
+				| grep "fsb create served" | tail -30 || true
+			echo
+			echo "--- fastpath create totals (controller) ---"
+			kubectl -n "$NS" logs deploy/fast-sandbox-controller --tail=3000 2>/dev/null \
+				| grep "fastpath sandbox created" | tail -30 || true
+		fi
 	} > "$out" 2>&1 || true
 	log "latency evidence: $out"
-	# CI runners discard $WORK between runs, so the content must also land
-	# in the job log to be analyzable.
-	cat "$out"
-}
+	printf '::group::Latency evidence: %s\n' "$label"
+	cat "$out" || true
+	printf '::endgroup::\n'
+)
 
 # --- vm-console collection assertions (ride the e2e matrix's own sandboxes)
 #
@@ -3165,6 +3515,36 @@ opensandbox_verify() {
 
 # --- stage: pause / resume (opensandbox CLI -> FastPath checkpoint)
 
+# Fast /ping readiness probe over the signed gateway route (100ms cadence).
+# Used where 2s-sleep `wait_for execd_ping_ok` (plus ~0.7s per osb CLI call)
+# would quantize cold-boot latency measurements into ~2.7s buckets.
+wait_for_execd_ping_fast() { # <sandbox-id> <description> [timeout-seconds]
+	local id="$1" description="$2" timeout_s="${3:-360}"
+	local deadline_ms route code
+	deadline_ms=$(( $(now_ms) / 1000000 + timeout_s * 1000 ))
+	route=""
+	while :; do
+		route="$( { server_api GET "/sandboxes/$id/endpoints/44772" 2>/dev/null || true; } \
+			| jq -r '.headers["OpenSandbox-Ingress-To"] // empty')"
+		[[ -n "$route" ]] && break
+		if (( $(now_ms) / 1000000 >= deadline_ms )); then
+			fail "$description (gateway route did not publish within ${timeout_s}s)"
+		fi
+		sleep 0.1
+	done
+	code=""
+	while :; do
+		code="$(curl -sS --connect-timeout 1 -m 2 -o /dev/null -w '%{http_code}' \
+			-H "OpenSandbox-Ingress-To: $route" "$GATEWAY_URL/ping" 2>/dev/null || true)"
+		[[ "$code" == "200" ]] && break
+		if (( $(now_ms) / 1000000 >= deadline_ms )); then
+			fail "$description (timed out after ${timeout_s}s; last HTTP ${code:-none})"
+		fi
+		sleep 0.1
+	done
+	pass "$description"
+}
+
 # Fresh signed route + one GET: doubles as the "runtime actually serving" probe.
 execd_ping_ok() {
 	local route code
@@ -3294,7 +3674,6 @@ init_mode_verify() { # [template-id]
 		| tee "$LOGS_DIR/init-mode-processes.txt" >&2 \
 		|| log "verify (init-mode): process table dump failed (continuing; the probes below carry the diagnostics)"
 
-	# 1. PID 1 is the guest init.
 	probe="$(guest_value PID1 sh -c 'echo "PID1=$(tr "\0" " " < /proc/1/cmdline)"')" \
 		|| fail "init-mode: /proc/1/cmdline probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	case "$probe" in
@@ -3302,7 +3681,6 @@ init_mode_verify() { # [template-id]
 		*) fail "guest PID 1 is not the guest init: /proc/1/cmdline = $probe" ;;
 	esac
 
-	# 2. execd armed with --init.
 	execd_pid="$(guest_value EXECD_PID sh -c 'echo "EXECD_PID=$(pgrep -x execd | head -1)"')" \
 		|| fail "init-mode: execd pgrep probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	case "$execd_pid" in
@@ -3314,23 +3692,19 @@ init_mode_verify() { # [template-id]
 		|| fail "execd (pid $execd_pid) does not carry --init (cmdline probe output: $probe)"
 	pass "execd runs with --init (pid $execd_pid)"
 
-	# 3. execd is PID 1's child (bootstrap exec'd away).
 	probe="$(guest_value EXECD_PPID sh -c "echo \"EXECD_PPID=\$(grep '^PPid:' /proc/$execd_pid/status | grep -o '[0-9]*')\"")" \
 		|| fail "init-mode: execd PPid probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	[[ "$probe" == "1" ]] \
 		|| fail "execd (pid $execd_pid) is not a child of PID 1: PPid=$probe"
 	pass "execd is a direct child of the guest init (PPid=1)"
 
-	# 4. The entrypoint is execd's child. Exact name + argv selection: a
-	# fuzzy pgrep -f would match the probe's own sh -c shell (the search
-	# text sits in its cmdline) and pass vacuously on its execd PPid.
+	# Exact argv matching avoids counting the probe's own shell as the entrypoint.
 	probe="$(guest_value TAIL_PPID sh -c "$init_mode_entrypoint_probe")" \
 		|| fail "init-mode: entrypoint probe failed (no tail -f /dev/null workload in the guest?): $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	[[ "$probe" == "$execd_pid" ]] \
 		|| fail "the entrypoint is not a child of execd (pid $execd_pid): entrypoint PPid=$probe"
 	pass "the baked entrypoint is supervised by execd (entrypoint PPid=$execd_pid)"
 
-	# 5. The orphan reparents to execd (subreaper); left to exit for #6.
 	guest_out sh -c 'sleep 6 >/dev/null 2>&1 & echo $! > /tmp/osb-init-mode-orphan.pid' >/dev/null \
 		|| fail "init-mode: orphan spawn failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	probe="$(guest_value ORPHAN_PPID sh -c 'p=$(cat /tmp/osb-init-mode-orphan.pid); echo "ORPHAN_PPID=$(grep "^PPid:" /proc/$p/status | grep -o "[0-9]*")"')" \
@@ -3339,22 +3713,19 @@ init_mode_verify() { # [template-id]
 		|| fail "the orphan did not reparent to execd (pid $execd_pid): orphan PPid=$probe"
 	pass "orphaned processes reparent to execd (subreaper; orphan PPid=$execd_pid)"
 
-	# 6. execd reaps the exited orphan (else it stays a Z child forever).
 	init_mode_orphan_reaped() {
 		[[ "$(guest_value REAPED sh -c 'p=$(cat /tmp/osb-init-mode-orphan.pid 2>/dev/null); if [ -n "$p" ] && [ ! -e "/proc/$p" ]; then echo "REAPED=1"; else echo "REAPED=0"; fi')" == "1" ]]
 	}
 	wait_for "execd reaps the exited orphan (pid gone from /proc)" 20 init_mode_orphan_reaped
 	guest_out sh -c 'rm -f /tmp/osb-init-mode-orphan.pid' >/dev/null 2>&1 || true
 
-	# 7. No zombies left.
 	probe="$(guest_value ZOMBIES sh -c 'echo "ZOMBIES=$(ps -eo stat | grep -c "^Z" || true)"')" \
 		|| fail "init-mode: zombie count probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	[[ "$probe" == "0" ]] \
 		|| fail "the guest process table carries zombies: $probe in Z state"
 	pass "guest process table is zombie-free after the orphan round trip"
 
-	# 8. Report: subreaper tier, no signal shield. Capture the full response
-	# and check the producer status before scanning for .hardening.
+	# Check the command result before parsing the capabilities payload.
 	local hardening_line capabilities_out
 	capabilities_out="$(guest_out curl -fsS http://127.0.0.1:44772/v1/isolated/capabilities 2>/dev/null)" \
 		|| fail "init-mode: capabilities probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
@@ -3713,7 +4084,24 @@ exchange_guest_status() { # <path>
 		"https://$MITM_ECHO_DOMAIN:$MITM_ECHO_PORT$1"
 }
 
-exchange_vault_status_is_407() {
+exchange_vault_fails_closed() {
+	if [[ "$(effective_egress_interception_mode)" == "credential-bound" ]]; then
+		# In subject mode the addon kills the transport instead of returning 407.
+		# A timeout or an unreachable origin is not evidence of a denied resolve.
+		local out
+		out="$(osb_api command run "$VERIFY_ID" -- sh -c '
+			code=$(curl -s --http1.1 -o /dev/null -w "%{http_code}" -m 20 --resolve "$1" "$2")
+			rc=$?
+			if [ "$code" = 000 ] && { [ "$rc" = 52 ] || [ "$rc" = 56 ]; }; then
+				echo EXCHANGE_DENIED
+			else
+				printf "EXCHANGE_PROBE http_code=%s curl_rc=%s\n" "$code" "$rc"
+			fi
+		' sh "$MITM_ECHO_DOMAIN:$MITM_ECHO_PORT:$MITM_ECHO_IP" "https://$MITM_ECHO_DOMAIN:$MITM_ECHO_PORT/vault/echo?x=1" 2>>"$LOGS_DIR/exchange-guest-curl.err")" || return 1
+		case "$out" in EXCHANGE_PROBE\ *) printf '%s\n' "$out" >>"$LOGS_DIR/exchange-guest-curl.err" ;; esac
+		[[ "$out" == "EXCHANGE_DENIED" ]]
+		return
+	fi
 	[[ "$(exchange_guest_status "/vault/echo?x=1")" == "407" ]]
 }
 
@@ -3782,13 +4170,13 @@ exchange_resolver_verify() {
 	fi
 	pass "off-scope path stays static (resolver engaged only on /vault/*)"
 
-	# 4) fail-closed: resolver down in every pod -> 407 on the exchange
-	#    path while the static binding keeps flowing.
+	# 4) fail-closed: resolver down in every pod -> 407 in all-mode or a
+	#    closed subject transport in credential-bound mode; static keeps flowing.
 	exchange_resolver_stop_all
-	wait_for "resolver outage fails closed with 407 on the exchange path" 60 exchange_vault_status_is_407
+	wait_for "resolver outage fails closed on the exchange path" 60 exchange_vault_fails_closed
 	wait_for "static binding unaffected by the resolver outage" 120 \
 		exchange_guest_header_is "x-api-key" "$static_secret" "/static/echo"
-	pass "resolver outage fails closed (407) while the static binding flows"
+	pass "resolver outage fails closed while the static binding flows"
 
 	# 5) recovery: the next resolve is fresh (a failure never poisons the
 	#    following request).
@@ -3888,10 +4276,31 @@ idle_pause_verify() {
 	log "verify (idle-pause): $VERIFY_ID create->Running $(( ($(now_ms) - t0) / 1000000 ))ms"
 
 	wait_for "pre-idle execd /ping 200 through the gateway (records activity)" 100 execd_ping_ok
+	local round1_start
+	round1_start="$(now_ms)"
+
+	# Start the wakeOnAccess=false sandbox now so its 30s idle window ticks in
+	# parallel with the wakeOnAccess=true auto-pause round below.
+	local main_id="$VERIFY_ID" created2 id2
+	created2="$(server_api POST /sandboxes "$(jq -n \
+		--arg template "$template_id" --argjson timeout 3600 --argjson x "$x" \
+		'{templateId: $template, timeout: $timeout,
+		  lifecycle: {idlePolicy: {idleTimeoutSeconds: $x, onIdle: "pause", wakeOnAccess: false}},
+		  metadata: {origin: "fast-sandbox-env-idle-pause"}}')" 2>/dev/null)" \
+		|| fail "wakeOnAccess=false create failed"
+	id2="$(printf '%s' "$created2" | jq -r '.id')"
+	[[ -n "$id2" && "$id2" != "null" ]] || fail "wakeOnAccess=false create carried no id"
+	VERIFY_ID="$id2"
+	wait_for "wakeOnAccess=false target Running" 300 sandbox_running
+	VERIFY_ID="$main_id"
 
 	local -a pause_ms=() wake_ms=() attempts=()
 	for ((i = 1; i <= rounds; i++)); do
-		t0="$(now_ms)"
+		if (( i == 1 )); then
+			t0="$round1_start"
+		else
+			t0="$(now_ms)"
+		fi
 		wait_for "round $i/$rounds auto-paused within X + sweep + checkpoint" 240 sandbox_paused
 		pause_ms+=("$(( ($(now_ms) - t0) / 1000000 ))")
 		pass "round $i/$rounds: auto-paused in ${pause_ms[-1]}ms"
@@ -3910,18 +4319,8 @@ idle_pause_verify() {
 	printf -v joined_att '%s/' "${attempts[@]}"
 	pass "idle-pause ${rounds} rounds: pause=${joined_pause%?} wake=${joined_wake%?} placement.attempt=${joined_att%?}"
 
-	local main_id="$VERIFY_ID" created2 id2 payload
 	log "verify (idle-pause): scenario wakeOnAccess=false"
-	created2="$(server_api POST /sandboxes "$(jq -n \
-		--arg template "$template_id" --argjson timeout 3600 --argjson x "$x" \
-		'{templateId: $template, timeout: $timeout,
-		  lifecycle: {idlePolicy: {idleTimeoutSeconds: $x, onIdle: "pause", wakeOnAccess: false}},
-		  metadata: {origin: "fast-sandbox-env-idle-pause"}}')" 2>/dev/null)" \
-		|| fail "wakeOnAccess=false create failed"
-	id2="$(printf '%s' "$created2" | jq -r '.id')"
-	[[ -n "$id2" && "$id2" != "null" ]] || fail "wakeOnAccess=false create carried no id"
 	VERIFY_ID="$id2"
-	wait_for "wakeOnAccess=false target Running" 300 sandbox_running
 	wait_for "wakeOnAccess=false auto-paused" 240 sandbox_paused
 	code="$(idle_ping_code "$id2")"
 	[[ "$code" == "200" || "$code" == "wake-503" ]] \
@@ -3989,13 +4388,22 @@ snapshot_terminal() { # <snapshot-id>
 	[[ "$state" == "Ready" || "$state" == "Failed" ]]
 }
 
+# Converged past background remote publication (FastPath re-entry fence clears).
+snapshot_published() { # <snapshot-id>
+	local out state reason
+	out="$(server_api GET "/snapshots/$1" 2>/dev/null)" || return 1
+	state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	reason="$(printf '%s' "$out" | jq -r '.status.reason // empty')"
+	[[ "$state" == "Failed" || ( "$state" == "Ready" && "$reason" != "snapshot_runtime_publishing" ) ]]
+}
+
 snapshot_verify() {
 	# Full round trip on the live stack: snapshot a Running sandbox, watch it
 	# to Ready, restore a NEW sandbox from the snapshotId and boot it. Also
 	# covers re-entry fencing, source-sandbox survival, and a repeat snapshot.
 	# Optional template override (the overlaybd second pass); default native.
 	local template_id="${1:-$TEMPLATE_ID}"
-	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code
+	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	local t0 t1 t2 t3 t4
 	t0="$(now_ms)"
 	log "verify (snapshot): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
@@ -4018,13 +4426,14 @@ snapshot_verify() {
 		|| fail "snapshot create failed for $source_id"
 	SNAPSHOT_ID="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$SNAPSHOT_ID" && "$SNAPSHOT_ID" != "null" ]] || fail "snapshot create carried no id"
-	[[ "$(printf '%s' "$out" | jq -r '.status')" == "Creating" ]] \
-		|| fail "snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	create_state="$(printf '%s' "$out" | jq -r '.status')"
+	[[ "$create_state" == "Creating" || "$create_state" == "Ready" ]] \
+		|| fail "snapshot create returned unexpected state '$create_state': $(printf '%s' "$out" | head -c 300)"
 
-	# 2. Re-entry during the dump window: FastPath fences with 409 once the
-	# CR is cache-visible; with cache lag it is accepted (202) and the
-	# pause window resolves it to a terminal phase later.
-	reentry_out="$(curl -sS -m 60 -w '\n%{http_code}' -X POST \
+	# 2. Re-entry during capture/publishing: FastPath fences with 409 while the
+	# first snapshot is non-terminal; if already Succeeded (or cache lag), 202
+	# is accepted and tracked to completion below.
+	reentry_out="$(curl -sS -m 120 -w '\n%{http_code}' -X POST \
 		-H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" -H "Content-Type: application/json" \
 		-d '{"name":"env-verify-reentry"}' "$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null || true)"
 	reentry_code="$(printf '%s' "$reentry_out" | tail -n1)"
@@ -4037,17 +4446,19 @@ snapshot_verify() {
 			SNAPSHOT_EXTRA="$(printf '%s' "$reentry_out" | jq -r '.id' 2>/dev/null || true)"
 			[[ -n "$SNAPSHOT_EXTRA" && "$SNAPSHOT_EXTRA" != "null" ]] \
 				|| fail "re-entry snapshot POST returned 202 without an id: $(printf '%s' "$reentry_out" | head -c 300)"
-			log "verify (snapshot): re-entry accepted during fence cache lag ($SNAPSHOT_EXTRA); terminal outcome asserted below"
+			log "verify (snapshot): re-entry accepted ($SNAPSHOT_EXTRA); terminal outcome asserted below"
 			;;
 		*)
 			fail "re-entry snapshot POST returned unexpected HTTP ${reentry_code:-none}: $(printf '%s' "$reentry_out" | head -c 300)"
 			;;
 	esac
 
-	wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	if [[ "$create_state" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $SNAPSHOT_ID until Ready (watcher -> SandboxSnapshot CR -> store index)" 300 snapshot_ready "$SNAPSHOT_ID"
+	fi
 	t2="$(now_ms)"
-	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms"
-	pass "snapshot: create -> Creating -> watcher -> Ready"
+	log "verify (snapshot): $SNAPSHOT_ID snapshot create->Ready $(( (t2 - t1) / 1000000 ))ms (initial=$create_state)"
+	pass "snapshot: create ($create_state) -> Ready"
 
 	# The artifact class rides the response (raw curl: the released osb CLI
 	# re-serializes through its own models and would drop the field). Full
@@ -4062,10 +4473,10 @@ snapshot_verify() {
 	wait_for "source sandbox execd /ping 200 after the snapshot" 100 execd_ping_ok
 	pass "snapshot: source sandbox survived (Running + /ping 200)"
 
-	# 3b. An accepted re-entry snapshot must reach a terminal phase; a stuck
-	# one would block all future snapshots via the re-entry fence.
+	# Wait for remote publication to clear the re-entry fence before the second snapshot.
+	wait_for "snapshot $SNAPSHOT_ID remote publication terminal" 300 snapshot_published "$SNAPSHOT_ID"
 	if [[ -n "$SNAPSHOT_EXTRA" ]]; then
-		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 150 snapshot_terminal "$SNAPSHOT_EXTRA"
+		wait_for "re-entry snapshot $SNAPSHOT_EXTRA reaches a terminal phase" 300 snapshot_published "$SNAPSHOT_EXTRA"
 		log "verify (snapshot): re-entry snapshot $SNAPSHOT_EXTRA terminal: $(osb_api snapshot get "$SNAPSHOT_EXTRA" -o json 2>/dev/null | jq -r '.status.state')"
 		pass "snapshot: accepted re-entry snapshot resolved to a terminal phase"
 	fi
@@ -4078,7 +4489,9 @@ snapshot_verify() {
 	[[ -n "$snapshot_id2" && "$snapshot_id2" != "null" && "$snapshot_id2" != "$SNAPSHOT_ID" ]] \
 		|| fail "second snapshot did not produce a distinct id: $snapshot_id2"
 	SNAPSHOT_ID2="$snapshot_id2"
-	wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	if [[ "$(printf '%s' "$out" | jq -r '.status')" != "Ready" ]]; then
+		wait_for "poll osb snapshot get $snapshot_id2 until Ready" 300 snapshot_ready "$snapshot_id2"
+	fi
 	t4="$(now_ms)"
 	log "verify (snapshot): $snapshot_id2 second snapshot create->Ready $(( (t4 - t3) / 1000000 ))ms"
 	pass "snapshot: repeated snapshot of the same sandbox -> Ready (distinct id)"
@@ -4169,18 +4582,53 @@ rootfs_only_wait_ready() { # <snapshot-id> <max-attempts>
 	done
 }
 
+rootfs_only_lane() { # <template-id> -> "<lane> <artifact-scheme>"
+	# The durable artifact reference differs per lane: the overlaybd lane
+	# publishes an OCI manifest pair (oci://), the native lane an S3
+	# manifest URI (s3://).
+	if [[ -n "$OCI_TEMPLATE_ID" && "$1" == "$OCI_TEMPLATE_ID" ]]; then
+		printf 'overlaybd oci://\n'
+	else
+		printf 'native s3://\n'
+	fi
+}
+
 rootfs_only_verify() {
-	# One experiment on the overlaybd (OCI) template: create a sandbox ->
+	# One experiment on the given template lane: create a sandbox ->
 	# rootfs-only snapshot -> verify the snapshot metadata (server row mode,
-	# SandboxSnapshot CR spec/status mode, oci:// manifest pair) -> prove the
-	# source survived the capture (Running + execd /ping) -> cold-boot a new
-	# sandbox from the snapshot -> one pause/resume round on the restored
+	# SandboxSnapshot CR spec/status mode, published artifact reference) ->
+	# prove the source survived the capture (Running + execd /ping) -> cold-boot
+	# a new sandbox from the snapshot -> one pause/resume round on the restored
 	# sandbox (pause is full-only upstream, so a cold-booted descendant must
 	# still produce a durable full checkpoint).
-	# Optional template override (the overlaybd second pass); default native
-	# — rootfs-only capture requires an OCI-backed source, so the stage is
-	# chained from verify-overlaybd only.
+	# Optional template override (the overlaybd lane passes its OCI template);
+	# default native. Both lanes run the stage since fast-sandbox#223 admitted
+	# native RootfsOnly at the FastPath gRPC gate; the durable artifact
+	# reference differs per lane (oci:// pair vs s3:// manifest URI).
 	local template_id="${1:-$TEMPLATE_ID}"
+	local lane artifact_scheme
+	read -r lane artifact_scheme <<< "$(rootfs_only_lane "$template_id")"
+	local restore_profile=original
+	if [[ "$lane" == native && "$POOL_MODE" == resource-aware ]]; then
+		# Use a non-default CPU shape so defaulting cannot pass as inheritance.
+		ra_template_up 2 1Gi
+		template_id="$RA_TEMPLATE_ID"
+		restore_profile=memory-only
+	fi
+	log "verify (rootfs-only): lane=$lane templateId=$template_id"
+	local rootfs_log_id="" rootfs_log_label="rootfs-only $lane"
+	if [[ "$lane" == "native" ]]; then
+		# The pinned Firecracker driver cuts native captures with XFS reflink
+		# and has no full-copy fallback. Fail fast on a non-XFS StateRoot
+		# with the prerequisite named, instead of stalling in capture
+		# qualification; a deliberately XFS-less setup (XFS_STATEROOT=0)
+		# never registers this stage.
+		local fs_type
+		fs_type="$(findmnt -n -o FSTYPE --target "${XFS_MOUNT_POINT}" 2>/dev/null)" \
+			|| fail "native rootfs-only capture requires the XFS reflink StateRoot mounted at ${XFS_MOUNT_POINT} (findmnt failed; is the pool up?)"
+		[[ "$fs_type" == "xfs" ]] \
+			|| fail "the StateRoot filesystem mounted at ${XFS_MOUNT_POINT} is '$fs_type'; native capture requires XFS reflink (keep XFS_STATEROOT=1, or skip this stage with ROOTFS_ONLY=0)"
+	fi
 	local created out source_id snapshot_id restore_id cr t0 t1 t2 t3
 	t0="$(now_ms)"
 
@@ -4191,13 +4639,18 @@ rootfs_only_verify() {
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
 	VERIFY_ID="$source_id"
+	rootfs_log_id="$source_id"
 	wait_for "rootfs-only source sandbox Running" 300 sandbox_running
 	wait_for "pre-snapshot execd /ping 200 through the gateway" 100 execd_ping_ok
+	if [[ "$restore_profile" == memory-only ]]; then
+		[[ "$(ra_leaf_read "$source_id" cpu.max)" == "200000 100000" ]] || fail "expected a 2 CPU source"
+		guest_out sh -c 'printf "%s\n" "$1" > /var/tmp/rootfs-override-marker' sh "$source_id" >/dev/null || fail "write source marker"
+	fi
 	t1="$(now_ms)"
 	log "verify (rootfs-only): source $source_id create->Running $(( (t1 - t0) / 1000000 ))ms"
 
 	log "verify (rootfs-only): POST /sandboxes/$source_id/snapshots {mode: rootfsOnly}"
-	out="$(curl -sS -m 60 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
+	out="$(curl -sS -m 120 -X POST -H "OPEN-SANDBOX-API-KEY: $SERVER_API_KEY" \
 		-H "Content-Type: application/json" \
 		-d '{"name":"env-verify-rootfs-only","mode":"rootfsOnly"}' \
 		"$SERVER_URL/sandboxes/$source_id/snapshots" 2>/dev/null)" \
@@ -4205,29 +4658,32 @@ rootfs_only_verify() {
 	snapshot_id="$(printf '%s' "$out" | jq -r '.id')"
 	[[ -n "$snapshot_id" && "$snapshot_id" != "null" ]] \
 		|| fail "rootfs-only snapshot create carried no id: $(printf '%s' "$out" | head -c 300)"
-	[[ "$(printf '%s' "$out" | jq -r '.status.state // empty')" == "Creating" ]] \
-		|| fail "rootfs-only snapshot create did not return Creating: $(printf '%s' "$out" | head -c 300)"
+	local rootfs_state
+	rootfs_state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	[[ "$rootfs_state" == "Creating" || "$rootfs_state" == "Ready" ]] \
+		|| fail "rootfs-only snapshot create returned unexpected state '$rootfs_state': $(printf '%s' "$out" | head -c 300)"
 	[[ "$(printf '%s' "$out" | jq -r '.mode // empty')" == "rootfsOnly" ]] \
 		|| fail "rootfs-only snapshot create did not echo mode=rootfsOnly: $(printf '%s' "$out" | head -c 300)"
-	pass "rootfs-only snapshot: accepted (Creating + mode=rootfsOnly echo)"
+	pass "rootfs-only snapshot: accepted ($rootfs_state + mode=rootfsOnly echo)"
 
-	# Rootfs-only capture has no memory dump: Ready should be quick. The
-	# poll fails fast on Failed and prints every state change.
-	rootfs_only_wait_ready "$snapshot_id" 180
+	if [[ "$rootfs_state" != "Ready" ]]; then
+		rootfs_only_wait_ready "$snapshot_id" 180
+	fi
 	t2="$(now_ms)"
 	log "verify (rootfs-only): $snapshot_id create->Ready $(( (t2 - t1) / 1000000 ))ms"
 
 	# Metadata: the SandboxSnapshot CR carries the requested mode on spec,
-	# the fastlet-confirmed produced mode on status, and publishes the OCI
-	# pair (rootfs-only is OverlayBD-path-only).
+	# the fastlet-confirmed produced mode on status, and a lane-specific
+	# durable artifact reference (OCI manifest pair on the overlaybd lane,
+	# S3 manifest URI on the native lane).
 	cr="osb-snap-$(printf '%s' "$snapshot_id" | tr -d '-')"
 	[[ "$(kubectl_get "sandboxsnapshot/$cr" '{.spec.mode}' 2>/dev/null)" == "RootfsOnly" ]] \
 		|| fail "SandboxSnapshot $cr spec.mode is not RootfsOnly"
 	[[ "$(kubectl_get "sandboxsnapshot/$cr" '{.status.mode}' 2>/dev/null)" == "RootfsOnly" ]] \
 		|| fail "SandboxSnapshot $cr status.mode is not RootfsOnly (fastlet-confirmed artifact class)"
-	[[ "$(kubectl_get "sandboxsnapshot/$cr" '{.status.manifestRef}' 2>/dev/null)" == oci://* ]] \
-		|| fail "SandboxSnapshot $cr manifestRef is not an oci:// pair reference"
-	pass "rootfs-only snapshot: CR spec.mode=status.mode=RootfsOnly, oci:// pair published"
+	[[ "$(kubectl_get "sandboxsnapshot/$cr" '{.status.manifestRef}' 2>/dev/null)" == "$artifact_scheme"* ]] \
+		|| fail "SandboxSnapshot $cr manifestRef is not a $artifact_scheme reference"
+	pass "rootfs-only snapshot ($lane): CR spec.mode=status.mode=RootfsOnly, $artifact_scheme artifact published"
 
 	# Source survival: the guest freeze -> pause -> cut -> resume -> thaw
 	# capture cycle must leave the source sandbox serving.
@@ -4238,20 +4694,57 @@ rootfs_only_verify() {
 	# Cold-boot restore: a fresh sandbox boots the artifact from disk
 	# (seconds-scale readiness, not the millisecond in-place restore).
 	log "verify (rootfs-only): osb sandbox create --snapshot-id $snapshot_id (cold boot)"
-	restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
-		--resource cpu=1 --resource memory=512Mi --resource pids=128 \
-		--skip-health-check -o json 2>/dev/null)" \
-		|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
+	local t_boot0 t_create t_ping
+	t_boot0="$(now_ms)"
+	local restored
+	if [[ "$restore_profile" == memory-only ]]; then
+		local body
+		body="$(jq -nc --arg snapshot "$snapshot_id" '{snapshotId:$snapshot,timeout:3600,resourceLimits:{memory:"768Mi"}}')"
+		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
+	else
+		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
+			--inherit-snapshot-resources \
+			--skip-health-check -o json 2>/dev/null)" \
+			|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
+	fi
+	t_create="$(now_ms)"
 	restore_id="$(printf '%s' "$restored" | jq -r '.id')"
 	[[ -n "$restore_id" && "$restore_id" != "null" ]] || fail "restore create carried no id"
 	VERIFY_ID="$restore_id"
+	rootfs_log_id="$restore_id"
+	# Poll execd /ping directly over the signed gateway route before checking
+	# the coarse 2s-sleep Running state, so create->execd /ping 200 is not
+	# quantized by `wait_for sandbox_running`.
+	wait_for_execd_ping_fast "$restore_id" "cold-booted sandbox execd /ping 200 (guest-init restarted execd)" 360
+	t_ping="$(now_ms)"
+	log "verify (rootfs-only): cold boot create $(( (t_create - t_boot0) / 1000000 ))ms, create->execd /ping 200 $(( (t_ping - t_boot0) / 1000000 ))ms"
 	# Cold boot is seconds-scale; the generous ceiling only covers a slow
 	# registry pull of the artifact pair.
 	wait_for "cold-booted sandbox Running" 300 sandbox_running
-	t3="$(now_ms)"
-	log "verify (rootfs-only): cold boot create->Running $(( (t3 - t2) / 1000000 ))ms"
-	wait_for "cold-booted sandbox execd /ping 200 (guest-init restarted execd)" 180 execd_ping_ok
+	if [[ "$restore_profile" == memory-only ]]; then
+		local quota memory guest_kib marker
+		quota="$(ra_leaf_read "$restore_id" cpu.max)"
+		memory="$(kubectl_get "sandbox/$restore_id" '{.spec.resources.limits.memory}')"
+		[[ "$quota" == "200000 100000" && "$memory" == 768Mi ]] || fail "restored cpu.max='$quota', memory='$memory' (want 2 CPU / 768Mi)"
+		marker="$(guest_value MARKER sh -c 'echo "MARKER=$(cat /var/tmp/rootfs-override-marker)"')"
+		[[ "$marker" == "$source_id" ]] || fail "restored guest is missing the source marker"
+		guest_kib="$(guest_value KIB awk '/^MemTotal:/ {print "KIB=" $2}' /proc/meminfo)"
+		# Linux excludes reserved memory from MemTotal; this interval excludes
+		# both the source's 1 GiB and the pool's 512 MiB default.
+		[[ "$guest_kib" =~ ^[0-9]+$ ]] && (( guest_kib > 640 * 1024 && guest_kib <= 768 * 1024 )) \
+			|| fail "unexpected guest MemTotal: '$guest_kib' KiB for a 768Mi restore"
+		pass "memory-only restore retained source marker and 2 CPU quota; guest MemTotal=${guest_kib} KiB"
+	elif [[ "$POOL_MODE" == resource-aware ]]; then
+		local dimension source_limit restored_limit
+		for dimension in cpu memory; do
+			source_limit="$(kubectl_get "sandbox/$source_id" "{.spec.resources.limits.$dimension}")"
+			restored_limit="$(kubectl_get "sandbox/$restore_id" "{.spec.resources.limits.$dimension}")"
+			[[ -n "$source_limit" && "$restored_limit" == "$source_limit" ]] \
+				|| fail "restored $dimension limit '$restored_limit' differs from source '$source_limit'"
+		done
+	fi
 	pass "rootfs-only restore: sandbox cold-booted from the artifact (Running + /ping)"
+	dump_latency_evidence "$restore_id" "$rootfs_log_label cold boot" || true
 
 	# One pause/resume round on the cold-booted descendant: PauseSandbox is
 	# full-only upstream, so a sandbox booted from a rootfs-only artifact
@@ -4414,6 +4907,57 @@ require_live_stack() {
 	[[ -x "$OSB_BIN" ]] || die "osb not found at $OSB_BIN (run up first, or set OSB_BIN)"
 }
 
+# OSEP-0023: exchange runs in both modes; default and explicit credential-bound
+# also register the single credential-bound verifier implementation.
+exchange_stage() { # <description> <template-id>
+	run_stage "$1" exchange_resolver_verify "$2"
+}
+
+# Read the declared mode and every live Pod before any measurement creates a
+# sandbox: a delta step can switch the Pool without changing the matrix env.
+bench_require_egress_mode() {
+	local expected pool pods matches
+	expected="$EGRESS_INTERCEPTION_MODE"
+	matches='
+		def matches:
+			[.containers[]? | select(.name == "egress")] as $c |
+			($c | length) == 1 and
+			([$c[0].env[]? | select(.name == "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE")] as $v |
+			 if $expected == "" then ($v | length) == 0
+			 else ($v | length) == 1 and ($v[0] | has("valueFrom") | not) and
+			      $v[0].value == $expected end);'
+	pool="$(kubectl -n "$RESOURCE_NS" get sandboxpool "$POOL_NAME" -o json)" \
+		|| fail "bench: live SandboxPool mode could not be read"
+	printf '%s' "$pool" | jq -e --arg expected "$expected" \
+		"$matches .spec.fastletTemplate.spec | matches" >/dev/null \
+		|| fail "bench: live SandboxPool mode differs from expected $expected"
+	pods="$(kubectl -n "$RESOURCE_NS" get pods \
+		-l "app=sandbox-fastlet,fast-sandbox.io/pool=$POOL_NAME" -o json)" \
+		|| fail "bench: live Pod modes could not be read"
+	printf '%s' "$pods" | jq -e --arg expected "$expected" \
+		"$matches (.items | length) > 0 and (.items | all(.spec | matches))" >/dev/null \
+		|| fail "bench: live Pod modes differ from expected $expected (or no Pods found)"
+}
+
+# OSEP-0023 cost measurements (credential-bound-bench.sh): M1-M4 reports
+# under $WORK/bench/<leg>; runs in either leg, M3 only in credential-bound.
+bench_credential_bound() {
+	# Failed preflights must never leave reports from a previous invocation.
+	rm -rf "${BENCH_REPORT_DIR:-$WORK/bench/${EGRESS_INTERCEPTION_MODE:-default}}"
+	require_live_stack
+	bench_require_egress_mode
+	# shellcheck source=credential-bound-bench.sh
+	source "$SCRIPT_DIR/credential-bound-bench.sh"
+	credential_bound_bench
+}
+
+credential_bound_stage() { # <description> <template-id>
+	[[ "$(effective_egress_interception_mode)" == "credential-bound" ]] || return 0
+	# shellcheck source=verify/credential-bound.sh
+	source "$SCRIPT_DIR/verify/credential-bound.sh"
+	run_stage "$1" credential_bound_verify "$2"
+}
+
 # The native lane is deliberately thin: the native-rootfs boot path plus the
 # egress network-security-rules baseline (the only native-exclusive stage).
 # The scenario matrix — execd-as-init, pause/resume, vault, MITM CA, exchange
@@ -4427,6 +4971,29 @@ verify_native() {
 	run_stage "end-to-end verify (API create -> gateway -> execd /ping)" opensandbox_verify "$TEMPLATE_ID" 3
 	# Lives in verify/network-security-rules.sh (the split copy this stage executes).
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
+	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	# Rootfs-only verify (FSEP-0001) on the native lane, default-on: the
+	# pinned fast-sandbox derives qualification from the deployment (managed
+	# VMM directory + the standard StateRoot this env renders), the fastlet
+	# advertises nativeRootfsOnlySnapshots, and fast-sandbox#223 admitted
+	# native RootfsOnly at the FastPath gRPC gate. The artifact set publishes
+	# an s3:// manifest. Registration gates:
+	#   ROOTFS_ONLY=0  -> not registered (both lanes)
+	#   OCI_STACK=0    -> not registered (the restore kernel is staged on
+	#                     the OCI lane only)
+	if [[ "${ROOTFS_ONLY:-1}" == "1" ]]; then
+		if [[ "$OCI_STACK" == "1" ]]; then
+			if [[ "${XFS_STATEROOT:-1}" == "1" ]]; then
+				run_stage "rootfs-only snapshot verify (native template, FSEP-0001)" rootfs_only_verify "$TEMPLATE_ID"
+			else
+				log "XFS_STATEROOT=0: skipping the native rootfs-only snapshot verify (native capture requires the XFS reflink StateRoot; the pool renders ${XFS_MOUNT_POINT}/firecracker on the host root filesystem)"
+			fi
+		else
+			log "OCI_STACK=0: skipping the native rootfs-only snapshot verify (the FSEP-0001 restore kernel is staged on the OCI lane only)"
+		fi
+	else
+		log "ROOTFS_ONLY=0: skipping the rootfs-only snapshot verify"
+	fi
 	# Last on purpose: the e2e kill loop started the source's 30s disappearance
 	# grace; the network-security-rules stage consumed it, so this is a
 	# near-free confirmation.
@@ -4490,7 +5057,8 @@ verify_overlaybd() {
 	run_stage "pause/resume verify (overlaybd template)" pause_resume_verify "$OCI_TEMPLATE_ID"
 	run_stage "vault lifecycle verify (overlaybd template)" vault_lifecycle_verify "$OCI_TEMPLATE_ID"
 	run_stage "MITM CA chain verify (overlaybd template)" mitm_ca_chain_verify "$OCI_TEMPLATE_ID"
-	run_stage "exchange resolver verify (overlaybd template, OSEP-0025)" exchange_resolver_verify "$OCI_TEMPLATE_ID"
+	exchange_stage "exchange resolver verify (overlaybd template, OSEP-0025)" "$OCI_TEMPLATE_ID"
+	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
 	run_stage "idle-pause / wake-on-access verify (overlaybd template)" idle_pause_verify "$OCI_TEMPLATE_ID"
 	run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
 	# Rootfs-only verify (FSEP-0001), default-on: the fastlet-side kernel is
@@ -4617,15 +5185,20 @@ ra_debug_cgroup() { # <sandbox-id> — dump everything needed to diagnose a read
 	done
 }
 
-_ra_template_phase() { osb_api template get "$RA_TEMPLATE_ID" -o json 2>/dev/null | jq -r '.status.phase // empty'; }
+_ra_template_phase() {
+	local out
+	out="$(osb_api template get "$RA_TEMPLATE_ID" -o json 2>/dev/null)" || return 0
+	printf '%s' "$out" | jq -r '.status.phase // empty'
+}
 
-ra_template_up() { # <cpu> <memory> -> RA_TEMPLATE_ID (cached per shape under $WORK)
-	local cpu="$1" memory="$2" created phase attempts=0
+ra_template_start() { # <cpu> <memory> -> starts build if not already active/succeeded, records id in $WORK
+	local cpu="$1" memory="$2" created phase id
 	local cache="$WORK/ra-template-$cpu-$memory.id"
 	if [[ -s "$cache" ]]; then
-		RA_TEMPLATE_ID="$(<"$cache")"
-		if [[ "$(_ra_template_phase)" == "Succeeded" ]]; then
-			log "reusing Succeeded template ($cpu/$memory): $RA_TEMPLATE_ID"
+		id="$(<"$cache")"
+		RA_TEMPLATE_ID="$id"
+		phase="$(_ra_template_phase)"
+		if [[ -n "$phase" && "$phase" != "Failed" ]]; then
 			return 0
 		fi
 	fi
@@ -4638,9 +5211,23 @@ ra_template_up() { # <cpu> <memory> -> RA_TEMPLATE_ID (cached per shape under $W
 		--metadata "origin=osep-0026-resourceaware" \
 		-o json 2>/dev/null)" \
 		|| fail "template create ($cpu/$memory) failed: $(osb_api template get 2>&1 | head -c 200)"
-	RA_TEMPLATE_ID="$(printf '%s' "$created" | jq -r '.template_id')"
-	[[ -n "$RA_TEMPLATE_ID" && "$RA_TEMPLATE_ID" != "null" ]] || fail "template create ($cpu/$memory) response carried no templateId"
-	printf '%s' "$RA_TEMPLATE_ID" > "$cache"
+	id="$(printf '%s' "$created" | jq -r '.template_id')"
+	[[ -n "$id" && "$id" != "null" ]] || fail "template create ($cpu/$memory) response carried no templateId"
+	printf '%s' "$id" > "$cache"
+	RA_TEMPLATE_ID="$id"
+}
+
+ra_template_up() { # <cpu> <memory> -> RA_TEMPLATE_ID (cached per shape under $WORK)
+	local cpu="$1" memory="$2" phase attempts=0
+	local cache="$WORK/ra-template-$cpu-$memory.id"
+	if [[ -s "$cache" ]]; then
+		RA_TEMPLATE_ID="$(<"$cache")"
+		if [[ "$(_ra_template_phase)" == "Succeeded" ]]; then
+			log "reusing Succeeded template ($cpu/$memory): $RA_TEMPLATE_ID"
+			return 0
+		fi
+	fi
+	ra_template_start "$cpu" "$memory"
 	while (( attempts++ < 300 )); do
 		phase="$(_ra_template_phase)"
 		[[ "$phase" == "Succeeded" ]] && { pass "SandboxTemplate build ($cpu/$memory): $RA_TEMPLATE_ID"; return 0; }
@@ -4783,11 +5370,87 @@ verify_resourceaware() {
 	require_live_stack
 	[[ "$POOL_MODE" == "resource-aware" ]] \
 		|| die "verify-resourceaware requires POOL_MODE=resource-aware (stack was brought up with: $POOL_MODE)"
+	# Kick off the oversized (8/1Gi) native template build concurrently so it
+	# converges while the 2/1Gi template build and forward-verify stage run.
+	run_stage "SandboxTemplate kickoff (8 vCPU / 1Gi, oversized)" ra_template_start 8 1Gi
 	run_stage "SandboxTemplate build (2 vCPU / 1Gi, distinctly shaped)" ra_template_up 2 1Gi
 	run_stage "per-sandbox limit forwarding + cgroup enforcement" ra_forward_verify
 	run_stage "oversized template -> 400" ra_oversized_verify
 	run_stage "template -> snapshot -> restore round-trip" ra_snapshot_verify
 	run_stage "capacity saturation -> 429" ra_capacity_verify
+}
+
+# --- OSEP-0023: in-place SandboxPool switch + credential-bound verify delta
+
+no_active_sandboxes() {
+	local live
+	live="$(kubectl -n "$RESOURCE_NS" get sandboxes -o name 2>/dev/null)" || return 1
+	[[ -z "$live" ]]
+}
+
+pool_fastlet_pods_gone() {
+	local pods
+	pods="$(kubectl -n "$RESOURCE_NS" get pods \
+		-l "app=sandbox-fastlet,fast-sandbox.io/pool=$POOL_NAME" -o name 2>/dev/null)" || return 1
+	[[ -z "$pods" ]]
+}
+
+egress_interception_mode_applied() {
+	local pods
+	pods="$(kubectl -n "$RESOURCE_NS" get pods \
+		-l "app=sandbox-fastlet,fast-sandbox.io/pool=$POOL_NAME" -o json)" || return 1
+	printf '%s' "$pods" | jq -e --arg raw "$EGRESS_INTERCEPTION_MODE" '
+		(.items | length) > 0 and (.items | all(
+			[.spec.containers[]? | select(.name == "egress")] as $c |
+			($c | length) == 1 and
+			([$c[0].env[]? | select(.name == "OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE")] as $v |
+			 if $raw == "" then ($v | length) == 0
+			 else ($v | length) == 1 and ($v[0] | has("valueFrom") | not) and $v[0].value == $raw end)))' >/dev/null
+}
+
+switch_pool_egress_mode() {
+	require_live_stack
+	# Never switch the pool under live sandboxes: drain any terminating CRs first.
+	wait_for "no active sandboxes before switching SandboxPool egress mode" 120 no_active_sandboxes
+	if kubectl -n "$RESOURCE_NS" get sandboxpool "$POOL_NAME" >/dev/null 2>&1; then
+		log "recreating SandboxPool $POOL_NAME for EGRESS_INTERCEPTION_MODE=${EGRESS_INTERCEPTION_MODE:-default}"
+		kubectl -n "$RESOURCE_NS" delete sandboxpool "$POOL_NAME" --wait --timeout=300s >/dev/null
+		wait_for "old fastlet pods terminated" 180 pool_fastlet_pods_gone
+	fi
+	pool_up
+	wait_for "egress container mode converged (${EGRESS_INTERCEPTION_MODE:-default})" 60 egress_interception_mode_applied
+	pass "SandboxPool $POOL_NAME switched to EGRESS_INTERCEPTION_MODE=${EGRESS_INTERCEPTION_MODE:-default}"
+}
+
+# Reuses the live cluster and already-built native + overlaybd templates to
+# exercise egress-mode-sensitive stages (plus snapshot restore into a new
+# sandbox) under either mode without duplicating cluster setup.
+verify_egress_mode() {
+	require_live_stack
+	TEMPLATE_ID="$(cat "$WORK/template-id" 2>/dev/null || true)"
+	[[ -n "$TEMPLATE_ID" ]] || die "no template id at $WORK/template-id (run up first; template_up stores it there)"
+	run_stage "SandboxPool $POOL_NAME switch (egress interception=${EGRESS_INTERCEPTION_MODE:-default})" switch_pool_egress_mode
+	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
+	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	if [[ "$OCI_STACK" == 1 ]]; then
+		OCI_TEMPLATE_ID="$(cat "$WORK/overlaybd-template-id" 2>/dev/null || true)"
+		if [[ -z "$OCI_TEMPLATE_ID" ]]; then
+			run_stage "ublk add/del probe (node daemon -> kernel path)" ublk_probe_or_heal
+			run_stage "SandboxTemplate build (overlaybd, oci:// publication)" template_up_overlaybd
+		fi
+		run_stage "vault lifecycle verify (overlaybd template)" vault_lifecycle_verify "$OCI_TEMPLATE_ID"
+		run_stage "MITM CA chain verify (overlaybd template)" mitm_ca_chain_verify "$OCI_TEMPLATE_ID"
+		exchange_stage "exchange resolver verify (overlaybd template, OSEP-0025)" "$OCI_TEMPLATE_ID"
+		run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
+		credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
+	fi
+}
+
+# Retain the existing command for callers explicitly verifying bound mode.
+verify_credential_bound() {
+	[[ "$(effective_egress_interception_mode)" == "credential-bound" ]] \
+		|| die "verify-credential-bound requires default or EGRESS_INTERCEPTION_MODE=credential-bound"
+	verify_egress_mode
 }
 
 # --- status / summary
@@ -4836,7 +5499,7 @@ status() {
 	echo
 	log "status: fastlet pods (egress sidecar)"
 	kubectl -n "$RESOURCE_NS" get pods -l app=sandbox-fastlet \
-		-o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,CONTAINERS:.status.containerStatuses[*].name,READY:.status.containerStatuses[*].ready' 2>/dev/null || true
+		-o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,CONTAINERS:.status.containerStatuses[*].name,READY:.status.containerStatuses[*].ready,EGRESS_MODE:.spec.containers[?(@.name=="egress")].env[?(@.name=="OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE")].value' 2>/dev/null || true
 	echo
 	log "status: DART P2P (block_source cache/peer/origin per node)"
 	dart_metrics_summary || true
@@ -4873,7 +5536,7 @@ env_summary() {
 	printf '  %-22s %s\n' "kind cluster" "$KIND_CLUSTER ($(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ') nodes)"
 	printf '  %-22s %s\n' "fast-sandbox" "pinned $(git -C "$FSB_DIR" rev-parse --short HEAD 2>/dev/null || echo "$FSB_COMMIT") ($FSB_DIR)"
 	printf '  %-22s %s\n' "RustFS endpoint" "$RUSTFS_ENDPOINT"
-	printf '  %-22s %s\n' "pool" "$POOL_NAME (runtime=firecracker, mode=$POOL_MODE, poolMin=$POOL_MIN, egress=$IMG_EGRESS)"
+	printf '  %-22s %s\n' "pool" "$POOL_NAME (runtime=firecracker, mode=$POOL_MODE, interception=${EGRESS_INTERCEPTION_MODE:-default}, effective=$(effective_egress_interception_mode), poolMin=$POOL_MIN, egress=$IMG_EGRESS)"
 	# The echo endpoint line is conditional: the standalone pool action
 	# loads the fingerprint pin but never re-derives the echo container IP.
 	local mitm_echo_at=""
@@ -4891,6 +5554,7 @@ env_summary() {
 # --- down
 
 down() {
+	reap_active_run
 	log "down: teardown"
 	if kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null; then
 		kind delete cluster --name "$KIND_CLUSTER" > "$LOGS_DIR/kind-delete.log" 2>&1 || true
@@ -4905,17 +5569,24 @@ down() {
 	docker rm -f "$MITM_ECHO_CONTAINER" >/dev/null 2>&1 || true
 	[[ -z "$(docker ps -a --filter "name=$MITM_ECHO_CONTAINER" --format '{{.Names}}' || true)" ]] \
 		|| fail "MITM echo container still present"
-	rm -rf "$MITM_CA_DIR"
+	rm -rf "$MITM_CA_DIR" "$FASTPATH_TLS_DIR"
+	# credential-bound origin fixtures (verify/credential-bound.sh) left by an
+	# interrupted run: require both fixture type and this cluster's ownership.
+	docker ps -aq --filter "label=opensandbox.io/fast-sandbox-env-fixture=credential-bound-origin" \
+		--filter "label=opensandbox.io/fast-sandbox-env-cluster=$KIND_CLUSTER" \
+		| xargs -r docker rm -f >/dev/null 2>&1 || true
 	# Server/gateway die with the cluster; only the signing key outlives it.
 	rm -f "$WORK/agent-registry.json" "$SIGNING_KEY_FILE"
 	rm -rf "$GEN_DIR" "$FSB_GEN_DIR"
 	# A stale profile marker would let idle-e2e run against a stack whose
 	# Redis/sweeper are gone.
 	rm -f "$WORK/idle-pause"
-	# Same stale-marker risk: sdk-e2e and idle-e2e read
-	# $WORK/overlaybd-template-id, and their producer (template_up_overlaybd)
-	# only runs in verify-overlaybd.
-	rm -f "$WORK/overlaybd-template-id"
+	# Same stale-marker risk: sdk-e2e, idle-e2e, hardening, and
+	# verify-resourceaware read template ID caches under $WORK that only stay
+	# valid for the cluster that built them.
+	rm -f "$WORK/template-id" "$WORK/overlaybd-template-id" \
+		"$WORK/hardening-template-id" "$WORK/hardening-template-fp" \
+		"$WORK"/ra-template-*.id
 	# RustFS data is owned by UID/GID 10001; leftovers pollute the host and
 	# later docker build contexts.
 	sudo_ rm -rf "$RUSTFS_DATA"
@@ -4957,7 +5628,7 @@ down() {
 
 usage() {
 	cat <<'EOF'
-usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|verify-resourceaware|down|status|pool|sdk-e2e|idle-e2e}
+usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|verify-resourceaware|verify-credential-bound|bench-credential-bound|down|status|pool|sdk-e2e|idle-e2e}
 
   up       initialize the environment: fast-sandbox@pinned-commit images,
            two-node kind cluster (KVM), RustFS, control plane, firecracker
@@ -4982,6 +5653,21 @@ usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|veri
                    -> 400, snapshot round-trip with recorded-limit replay,
                    capacity saturation -> 429; requires `up` with
                    POOL_MODE=resource-aware
+  verify-egress-mode
+                   Recreates the live Pool in EGRESS_INTERCEPTION_MODE (empty
+                   means default credential-bound, or explicit all), then runs
+                   egress-sensitive control, exchange and snapshot stages using
+                   existing templates. Bound modes also run TLS admission checks.
+  verify-credential-bound
+                   Compatibility alias for verify-egress-mode, restricted to
+                   default or explicit credential-bound.
+  bench-credential-bound
+                   OSEP-0023 cost measurements in the current leg
+                   (EGRESS_INTERCEPTION_MODE): M1 create latency, M2 guest
+                   TLS connect latency per path, M3 egress memory per held
+                   bound connection (credential-bound only, bench-only Pool
+                   render, default Pool re-applied after), M4 egress CPU;
+                   JSON reports under $WORK/bench/<leg>; requires `up`
   pool     re-apply only the SandboxPool (after editing manifests/pool/)
   status   nodes / pods / pool / DART P2P counters / RustFS / OpenSandbox health
   sdk-e2e  run the Python SDK e2e suite (tests/python/tests/test_fsb_e2e.py)
@@ -5000,8 +5686,9 @@ usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|veri
 
 Notable env overrides: WORK, FSB_DIR, KIND_CLUSTER, KIND_SINGLE,
 DOCKER_MIRROR, RUSTFS_*, RC_IMAGE, EGRESS_IMAGE, SERVER_IMAGE, INGRESS_IMAGE,
-FSB_GOPROXY (default direct; set e.g. https://mirrors.aliyun.com/goproxy/,direct
-when the host cannot reach module VCS hosts directly),
+FSB_GOPROXY (default https://proxy.golang.org,direct; set e.g.
+https://mirrors.aliyun.com/goproxy/,direct when proxy.golang.org is
+unreachable; also passed into the Go-based image builds as --build-arg GOPROXY),
 IMAGE_<COMPONENT>, POOL_MIN/POOL_MAX, POOL_MODE=resource-aware (OSEP-0026
 ResourceAware pool fixture), WARM_IMAGES=1, SBX_IMAGE, EXECD,
 XFS_STATEROOT=0, OSB_PACKAGE/OSB_BIN, SKIP_TOOL_INSTALL=1, SKIP_LEFTOVER_CLEAN=1,
@@ -5019,7 +5706,7 @@ EOF
 for arg in "$@"; do
 	case "$arg" in
 		--auto-clean) AUTO_CLEAN=1 ;;
-		up|down|status|pool|sdk-e2e|idle-e2e|verify-native|verify-overlaybd|verify-resourceaware) ACTION="$arg" ;;
+		up|down|status|pool|sdk-e2e|idle-e2e|verify-native|verify-overlaybd|verify-resourceaware|bench-credential-bound|verify-egress-mode|verify-credential-bound) ACTION="$arg" ;;
 		*) usage ;;
 	esac
 done
@@ -5029,6 +5716,9 @@ mkdir -p "$WORK" "$LOGS_DIR"
 
 case "$ACTION" in
 	up)
+		reap_active_run
+		register_active_run up
+		trap 'clear_active_run' EXIT
 		exec > >(tee -a "$WORK/run.log") 2>&1
 		log "=== fast-sandbox-env up ($(date -u +%FT%TZ)) ==="
 		{
@@ -5054,7 +5744,7 @@ case "$ACTION" in
 		fi
 		trap 'on_error up' ERR
 		run_stage "preflight + tooling" preflight
-		run_stage "opensandbox CLI (osb, latest from PyPI)" ensure_osb
+		run_stage "opensandbox CLI (osb, ${OSB_BIN:-$OSB_PACKAGE})" ensure_osb
 		run_stage "sysctl (fs.inotify)" sysctl_set
 		run_stage "fast-sandbox checkout @ pinned commit" ensure_fsb
 		run_stage "OCI registry CA + serving certificate" registry_ca_up
@@ -5084,6 +5774,9 @@ case "$ACTION" in
 		highlight "== next: verify-native, verify-overlaybd, sdk-e2e, idle-e2e =="
 		;;
 	pool)
+		reap_active_run
+		register_active_run pool
+		trap 'clear_active_run' EXIT
 		exec > >(tee -a "$WORK/run.log") 2>&1
 		kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null \
 			|| die "cluster $KIND_CLUSTER is not up (run up first)"
@@ -5096,6 +5789,9 @@ case "$ACTION" in
 		status
 		;;
 	sdk-e2e)
+		reap_active_run
+		register_active_run sdk-e2e
+		trap 'clear_active_run' EXIT
 		kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null \
 			|| die "cluster $KIND_CLUSTER is not up (run up first)"
 		trap 'on_error sdk-e2e' ERR
@@ -5103,6 +5799,9 @@ case "$ACTION" in
 		trap - ERR
 		;;
 	idle-e2e)
+		reap_active_run
+		register_active_run idle-e2e
+		trap 'clear_active_run' EXIT
 		kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null \
 			|| die "cluster $KIND_CLUSTER is not up (run up first)"
 		trap 'on_error idle-e2e' ERR
@@ -5110,6 +5809,9 @@ case "$ACTION" in
 		trap - ERR
 		;;
 	verify-native)
+		reap_active_run
+		register_active_run verify-native
+		trap 'clear_active_run' EXIT
 		exec > >(tee -a "$WORK/run.log") 2>&1
 		log "=== fast-sandbox-env verify-native ($(date -u +%FT%TZ)) ==="
 		trap 'on_error verify-native' ERR
@@ -5118,6 +5820,9 @@ case "$ACTION" in
 		stage_summary
 		;;
 	verify-resourceaware)
+		reap_active_run
+		register_active_run verify-resourceaware
+		trap 'clear_active_run' EXIT
 		exec > >(tee -a "$WORK/run.log") 2>&1
 		log "=== fast-sandbox-env verify-resourceaware ($(date -u +%FT%TZ)) ==="
 		trap 'on_error verify-resourceaware' ERR
@@ -5126,10 +5831,32 @@ case "$ACTION" in
 		stage_summary
 		;;
 	verify-overlaybd)
+		reap_active_run
+		register_active_run verify-overlaybd
+		trap 'clear_active_run' EXIT
 		exec > >(tee -a "$WORK/run.log") 2>&1
 		log "=== fast-sandbox-env verify-overlaybd ($(date -u +%FT%TZ)) ==="
 		trap 'on_error verify-overlaybd' ERR
 		verify_overlaybd
+		trap - ERR
+		stage_summary
+		;;
+	verify-egress-mode|verify-credential-bound)
+		reap_active_run
+		register_active_run "$ACTION"
+		trap 'clear_active_run' EXIT
+		exec > >(tee -a "$WORK/run.log") 2>&1
+		log "=== fast-sandbox-env $ACTION ($(date -u +%FT%TZ)) ==="
+		trap 'on_error "$ACTION"' ERR
+		if [[ "$ACTION" == verify-credential-bound ]]; then verify_credential_bound; else verify_egress_mode; fi
+		trap - ERR
+		stage_summary
+		;;
+	bench-credential-bound)
+		exec > >(tee -a "$WORK/run.log") 2>&1
+		log "=== fast-sandbox-env bench-credential-bound ($(date -u +%FT%TZ)) ==="
+		trap 'on_error bench-credential-bound' ERR
+		bench_credential_bound
 		trap - ERR
 		stage_summary
 		;;

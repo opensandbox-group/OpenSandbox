@@ -39,11 +39,21 @@ gateway:
     # -- Gateway image pull policy.
     pullPolicy: IfNotPresent
     # -- Gateway image tag. Empty uses the release-<appVersion> image tag
-    # published for this chart version.
+    # published for this chart version. Nondefault httpConnectionPool values
+    # require an ingress image that supports the connection-pool flags.
     tag: ""
 
   # -- Number of gateway replicas.
   replicaCount: 2
+
+  # -- Deployment update strategy. Empty keeps the Kubernetes default.
+  strategy: {}
+  # -- Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored.
+  terminationGracePeriodSeconds: null
+  # -- Container lifecycle hooks. Hook commands must exist in the gateway image.
+  lifecycle: {}
+  # -- Optional startup probe to allow informer-cache sync before liveness/readiness probes run.
+  startupProbe: {}
 
   # -- Gateway container port.
   port: 28888
@@ -54,13 +64,39 @@ gateway:
   # -- Gateway provider type (e.g. batchsandbox).
   providerType: "batchsandbox"
 
-  # -- Gateway route mode: header or uri. Must match server.gateway.gatewayRouteMode.
+  # -- Routing mode: header (including wildcard hosts) or uri.
   gatewayRouteMode: "header"
 
-  # -- FastPath gRPC endpoint for the fast-sandbox provider
-  # (--fastpath-endpoint). Required when providerType is "fast-sandbox";
-  # ignored otherwise. Example: fast-sandbox-fastpath.opensandbox-system.svc:9090
+  # -- Accept cleartext HTTP/2 (h2c) on the gateway port so native gRPC clients can reach sandboxes. Requires an ingress image that supports the h2c-enabled flag.
+  h2cEnabled: false
+
+  # -- FastPath gRPC endpoint; required for fast-sandbox, enables mixed routing otherwise.
   fastpathEndpoint: ""
+  fastpathAuth:
+    # -- Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS).
+    enabled: false
+    # -- Public serving CA ConfigMap (ca.crt). Empty uses system trust roots.
+    caConfigMap: ""
+    # -- Expected FastPath certificate DNS name. Empty uses the endpoint hostname.
+    serverName: ""
+
+  # -- Restricts Fast Sandbox to one namespace and enables unsigned wildcard routing. Empty requires signed scopes; unsigned access needs external protection.
+  fastSandboxNamespace: ""
+
+  # OSEP-0009 renew-on-access: publish renew intents to a Redis list consumed
+  # by the server's [renew_intent.redis] workers. Only sandboxes declaring
+  # lifecycle.renewalPolicy are renewed.
+  renewIntent:
+    # -- Enable renew-intent publishing.
+    enabled: false
+    # -- Redis DSN; must match the server's [renew_intent] redis.dsn.
+    redisDsn: "redis://127.0.0.1:6379/0"
+    # -- Redis list key; must match the server's [renew_intent] redis.queue_key.
+    queueKey: "opensandbox:renew:intent"
+    # -- Max queue length (0 = no cap).
+    queueMaxLen: 0
+    # -- Min seconds between intents for the same sandbox (integer seconds, not a duration).
+    minIntervalSeconds: 60
 
   # OSEP-0024 activity tracking (per-sandbox last-activity in Redis).
   activity:
@@ -103,8 +139,21 @@ gateway:
   # -- Gateway log level.
   logLevel: "info"
 
+  # Upstream HTTP idle connection pool, per gateway replica. Applies to
+  # HTTP/SSE; WebSocket connections use their existing separate transport.
+  # Default-valued flags are omitted to preserve compatibility with released images.
+  httpConnectionPool:
+    # -- Maximum idle HTTP connections across all upstream hosts. Zero means no total limit; must be nonnegative.
+    maxIdleConns: 100
+    # -- Maximum idle HTTP connections per upstream host. Zero uses Go's default of 2; must be nonnegative.
+    maxIdleConnsPerHost: 2
+    # -- Maximum HTTP connection idle time (Go duration). Zero disables idle expiration; must be nonnegative.
+    idleConnTimeout: "90s"
+
   # -- Additional environment variables for the gateway container
-  # (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics).
+  # (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics and traces;
+  # set OTEL_TRACES_EXPORTER=none for metrics-only, OTEL_TRACES_SAMPLER for ratio sampling,
+  # and OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative when exporting to Prometheus / OTel Collector prometheusexporter).
   env: []
 
   # -- Resource requests and limits for the gateway.

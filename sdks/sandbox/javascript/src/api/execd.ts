@@ -238,6 +238,8 @@ export interface paths {
          *     In foreground mode, stdout and stderr event text preserves the original line endings
          *     (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
          *     the final event may contain an unterminated fragment.
+         *     A line longer than 16 MiB is split across several events, and only the last of them
+         *     ends with the line ending.
          *     Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
          *     terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
          *     with specific user/group IDs, and `envs` to inject environment variables.
@@ -289,10 +291,11 @@ export interface paths {
          * @description Returns stdout and stderr for a background (detached) command by command ID.
          *     Foreground commands should be consumed via SSE; this endpoint is intended for
          *     polling logs of background commands. Supports incremental reads similar to a file seek:
-         *     pass a starting line via query to fetch output after that line and receive the latest
-         *     tail cursor for the next poll. When no starting line is provided, the full logs are returned.
-         *     Response body is plain text so it can be rendered directly in browsers; the latest line index
-         *     is provided via response header `EXECD-COMMANDS-TAIL-CURSOR` for subsequent incremental requests.
+         *     pass a byte offset via the `cursor` query parameter to fetch output after that position
+         *     and receive the offset after the returned bytes via the `EXECD-COMMANDS-TAIL-CURSOR`
+         *     response header for the next poll. When no cursor is provided, the log is returned from the start.
+         *     At most 16 MiB are returned per request; use the returned cursor to fetch the remainder.
+         *     Response body is plain text so it can be rendered directly in browsers.
          *     Completed background command output is retained for at least 24 hours and then
          *     removed by an hourly cleanup. Running command output is never removed by retention cleanup.
          */
@@ -361,7 +364,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["chmodFiles"];
         delete?: never;
@@ -620,7 +623,7 @@ export interface paths {
          * Change file permissions
          * @description Changes permissions (mode), owner, and group for one or multiple files.
          *     Accepts a map of file paths to permission settings including octal mode,
-         *     owner username, and group name.
+         *     owner and group names, or decimal UID/GID strings on Unix.
          */
         post: operations["identityChmodFiles"];
         delete?: never;
@@ -852,9 +855,9 @@ export interface paths {
         };
         /**
          * Get system metrics
-         * @description Retrieves current system resource metrics including CPU usage percentage,
-         *     CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-         *     of system resource utilization at the time of request.
+         * @description Returns the latest collected snapshot of system resource metrics, including
+         *     CPU usage percentage, CPU core count, total memory, and used memory. The
+         *     timestamp records when the snapshot was collected.
          */
         get: operations["getMetrics"];
         put?: never;
@@ -1016,7 +1019,7 @@ export interface paths {
          * @description Returns the combined stdout/stderr of a background run as plain text.
          *     Supports incremental reads similar to a file seek: pass a byte offset
          *     via the `cursor` query parameter to fetch output after that position
-         *     and receive the latest tail cursor via the
+         *     and receive the offset after the returned bytes via the
          *     `EXECD-ISOLATED-TAIL-CURSOR` response header for the next poll.
          *     When no cursor is provided, the log is returned from the start. At
          *     most 16 MiB are returned per request; use the returned cursor to
@@ -1029,40 +1032,6 @@ export interface paths {
         get: operations["getIsolatedRunLogs"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/diff": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download upper directory diff (stub) */
-        get: operations["isolatedSessionDiff"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/isolated/session/{sessionId}/commit": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Commit upper changes to workspace (stub) */
-        post: operations["isolatedSessionCommit"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1455,12 +1424,12 @@ export interface components {
             /** @description Execution error details if an error occurred */
             error?: {
                 /**
-                 * @description Error name/type
+                 * @description Error name/type. Foreground commands that fail after their execution deadline use `CommandTimeout`; other command failures use `CommandExecError`.
                  * @example NameError
                  */
                 ename?: string;
                 /**
-                 * @description Error value/message. For `CommandExecError` this is the stringified exit status when the command ran and exited non-zero, and a free-form message when the process could not be started; use `exit_code` to tell the two apart.
+                 * @description Error value/message. For `CommandExecError` and `CommandTimeout` this is the stringified exit status when the command ran and exited non-zero, and a free-form message when no exit status is available; use `exit_code` to tell the two apart.
                  * @example name 'undefined_var' is not defined
                  */
                 evalue?: string;
@@ -1474,7 +1443,7 @@ export interface components {
                  */
                 traceback?: string[];
                 /**
-                 * @description Exit status of a command that ran and finished with a non-zero status (-1 when it was terminated by a signal). Present only on `CommandExecError` events emitted after the process ran; omitted when the process failed to start and for non-command errors.
+                 * @description Exit status of a command that ran and finished with a non-zero status (-1 when it was terminated by a signal). Present only on `CommandExecError` and `CommandTimeout` events emitted after the process ran; omitted when the process failed to start, no exit status was observed, or the error is not from a command.
                  * @example 3
                  */
                 exit_code?: number;
@@ -1512,12 +1481,12 @@ export interface components {
              */
             created_at: string;
             /**
-             * @description File owner username
+             * @description File owner name, or a decimal UID string if unmapped on Unix
              * @example admin
              */
             owner: string;
             /**
-             * @description File group name
+             * @description File group name, or a decimal GID string if unmapped on Unix
              * @example admin
              */
             group: string;
@@ -1530,12 +1499,12 @@ export interface components {
         /** @description File ownership and mode settings */
         Permission: {
             /**
-             * @description Owner username
+             * @description Owner name or decimal UID string on ordinary Unix filesystem routes
              * @example root
              */
             owner?: string;
             /**
-             * @description Group name
+             * @description Group name or decimal GID string on ordinary Unix filesystem routes
              * @example root
              */
             group?: string;
@@ -1554,12 +1523,12 @@ export interface components {
              */
             path?: string;
             /**
-             * @description File owner
+             * @description File owner name or decimal UID string on ordinary Unix filesystem routes
              * @example admin
              */
             owner?: string;
             /**
-             * @description File group
+             * @description File group name or decimal GID string on ordinary Unix filesystem routes
              * @example admin
              */
             group?: string;
@@ -1569,7 +1538,7 @@ export interface components {
              */
             mode?: number;
         };
-        /** @description File rename/move operation */
+        /** @description File rename/move operation. Both src and dest must be non-empty. On ordinary filesystem routes, including execution-identity routes, paths must also remain non-empty after environment-variable and home-directory expansion; isolated-session paths are literal. Missing or empty paths, or empty expansions on ordinary routes, return 400 INVALID_REQUEST_BODY before any rename in the batch. Other path-expansion and filesystem errors retain their existing handling and can leave earlier renames applied. */
         RenameFileItem: {
             /**
              * @description Source file path
@@ -1603,7 +1572,11 @@ export interface components {
              */
             replacedCount: number;
         };
-        /** @description System resource usage metrics */
+        /**
+         * @description System resource usage metrics. Optional CPU throttling counters are relative to
+         *     the first valid reading for the current sandbox allocation. Unavailable counters
+         *     are omitted. Workload counters require a configured and active workload CPU quota.
+         */
         Metrics: {
             /**
              * Format: float
@@ -1617,6 +1590,26 @@ export interface components {
              * @example 45.5
              */
             cpu_used_pct: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the sandbox base CPU quota.
+             */
+            cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the sandbox base CPU quota, in microseconds.
+             */
+            cpu_throttled_usec?: number;
+            /**
+             * Format: int64
+             * @description Number of periods throttled by the workload CPU quota (cgroup v2 only).
+             */
+            workload_cpu_nr_throttled?: number;
+            /**
+             * Format: int64
+             * @description Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+             */
+            workload_cpu_throttled_usec?: number;
             /**
              * Format: float
              * @description Total memory in MiB
@@ -1680,7 +1673,7 @@ export interface components {
             /** @enum {string} */
             mode?: "rw" | "overlay" | "ro";
         };
-        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (the substrate for the diff/commit endpoints); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
+        /** @description One overlay mount inside the isolated namespace. `mode=overlay` mounts a copy-on-write view: with `persist=true` (default) writes land in a host upper directory tracked and usage-accounted by execd (observable through the session files API and able to host background-run logs); with `persist=false` the upper is an ephemeral tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path directly; `persist` applies to overlay mode only and must be omitted for them (execd rejects the request otherwise). Overlay mode is one-directional for the session files API: while the session runs, files-API writes land in the host upper directory and are not visible to runs inside the namespace (the kernel caches overlayfs directory entries at mount time), while the run-to-files direction works; use `rw` or `binds` for bidirectional file exchange. */
         IsolatedOverlaySpec: {
             /**
              * @description Mount destination inside the namespace (absolute).
@@ -1866,8 +1859,6 @@ export interface components {
             setpriv_net_available?: boolean;
             /** @description Whether sessions using uid_mode userns can also create the private network namespace required by share_net=false. */
             userns_net_available?: boolean;
-            commit_supported?: boolean;
-            diff_supported?: boolean;
             /** @description execd init-mode and workload-hardening state (OSEP-0018): whether execd is the sandbox init and which of its controls are in effect. Not an isolation capability; reported here so operators see enforcement state in one place. */
             hardening?: {
                 /**
@@ -1885,6 +1876,8 @@ export interface components {
                 landlock?: components["schemas"]["HardeningLayerState"];
                 /** @description eBPF exec/connect/privilege observation. */
                 ebpf?: components["schemas"]["HardeningLayerState"];
+                /** @description Cgroup v2 system/workload QoS isolation (OSEP-0031 Phase 2). */
+                cgroup_qos?: components["schemas"]["HardeningLayerState"];
             };
         };
         /** @description Whether one hardening layer is actually enforced. state is "active" | "disabled" (not configured) | "degraded" (configured but a prerequisite is missing) | "unsupported" (kernel/build cannot provide it). message gives the concrete reason whenever state is not active. */
@@ -2225,6 +2218,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -2258,7 +2252,19 @@ export interface operations {
     runCommand: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /**
+                 * @description Optional end-to-end request id. When present, execd exports it as the
+                 *     `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+                 *     processes; on POSIX shells (shell-mode commands) it is also included in the
+                 *     launched shell's argv so process-level audit can correlate executions to the
+                 *     calling request, while on Windows it propagates via the environment only.
+                 *     Ids longer than 128 characters or containing characters outside
+                 *     `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+                 *     the command byte-for-byte unchanged.
+                 */
+                "X-Request-Id"?: string;
+            };
             path?: never;
             cookie?: never;
         };
@@ -2340,10 +2346,12 @@ export interface operations {
         parameters: {
             query?: {
                 /**
-                 * @description Optional 0-based line cursor (behaves like a file seek). When provided, only
-                 *     stdout/stderr lines after this line are returned. The response includes the
-                 *     latest line index (`cursor`) so the client can request incremental output
-                 *     on subsequent calls. If omitted, the full log is returned.
+                 * @description Optional byte offset into the combined stdout/stderr output (behaves like a
+                 *     file seek). When provided, only bytes after this offset are returned. The
+                 *     response includes the offset after the returned bytes
+                 *     (`EXECD-COMMANDS-TAIL-CURSOR`) so the client can request incremental output
+                 *     on subsequent calls. At most 16 MiB are returned per request. If omitted,
+                 *     the log is returned from the start.
                  * @example 120
                  */
                 cursor?: number;
@@ -2363,7 +2371,7 @@ export interface operations {
             /** @description Command output (plain text) and status metadata via headers */
             200: {
                 headers: {
-                    /** @description Highest available 0-based line index after applying the request cursor (use as the next cursor for incremental reads) */
+                    /** @description Byte offset immediately after the bytes returned in this response; pass it as the next request's cursor to continue reading from there */
                     "EXECD-COMMANDS-TAIL-CURSOR"?: number;
                     [name: string]: unknown;
                 };
@@ -3722,8 +3730,9 @@ export interface operations {
                 /**
                  * @description Optional byte offset (behaves like a file seek). When provided,
                  *     only log bytes after this offset are returned. The response
-                 *     includes the latest offset (`EXECD-ISOLATED-TAIL-CURSOR`) so the
-                 *     client can request incremental output on subsequent calls.
+                 *     includes the offset after the returned bytes
+                 *     (`EXECD-ISOLATED-TAIL-CURSOR`) so the client can request
+                 *     incremental output on subsequent calls.
                  *     At most 16 MiB are returned per request.
                  *     If omitted, the log is returned from the start.
                  * @example 120
@@ -3743,7 +3752,7 @@ export interface operations {
             /** @description Background run log (plain text) and tail cursor via header */
             200: {
                 headers: {
-                    /** @description Highest available byte offset after applying the request cursor (use as the next cursor for incremental reads) */
+                    /** @description Byte offset immediately after the bytes returned in this response; pass it as the next request's cursor to continue reading from there */
                     "EXECD-ISOLATED-TAIL-CURSOR"?: number;
                     [name: string]: unknown;
                 };
@@ -3758,34 +3767,6 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionDiff: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            503: components["responses"]["ServiceUnavailable"];
-        };
-    };
-    isolatedSessionCommit: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                sessionId: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3858,6 +3839,15 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            /** @description Requested range not satisfiable */
+            416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             503: components["responses"]["ServiceUnavailable"];
         };
     };

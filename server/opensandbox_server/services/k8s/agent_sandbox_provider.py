@@ -19,20 +19,30 @@ Agent-sandbox workload provider implementation.
 import hashlib
 import logging
 import re
+from copy import deepcopy
 from datetime import datetime
 from typing import Callable, Dict, List, Any, Optional
 
 from kubernetes.client import ApiException
 
-from opensandbox_server.config import AppConfig
+from opensandbox_server.config import AppConfig, EGRESS_MODE_FORWARD
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
-from opensandbox_server.services.constants import OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT
+from opensandbox_server.services.constants import (
+    EXECD_ACCESS_TOKEN_ENV,
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+)
 from opensandbox_server.services.helpers import format_ingress_endpoint
 from opensandbox_server.api.schema import Endpoint, ImageSpec, PlatformSpec, Volume
 from opensandbox_server.services.k8s.agent_sandbox_template import AgentSandboxTemplateManager
 from opensandbox_server.services.validators import ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.client import K8sClient
-from opensandbox_server.services.k8s.egress_helper import apply_egress_to_spec
+from opensandbox_server.services.k8s.egress_helper import (
+    apply_egress_to_spec,
+    reject_quarantine_pause_resume,
+    validate_forward_mode_pod_spec,
+    validate_scan_quarantine_pod_spec,
+    validate_scan_sidecar_spec,
+)
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
     build_image_pull_secret_name,
@@ -114,11 +124,15 @@ class AgentSandboxProvider(WorkloadProvider):
         self.ingress_config = app_config.ingress if app_config else None
         self.execd_init_resources = k8s_config.execd_init_resources if k8s_config else None
         self.execd_run_as_init = bool(app_config and app_config.runtime.execd_run_as_init)
+        self._execd_token_manager: Optional[Any] = None
 
         self.resolver = SecureRuntimeResolver(app_config) if app_config else None
         self.runtime_class = (
             self.resolver.get_k8s_runtime_class() if self.resolver else None
         )
+
+    def set_execd_token_manager(self, manager: Optional[Any]) -> None:
+        self._execd_token_manager = manager
 
     def _resource_name(self, sandbox_id: str) -> str:
         return _to_dns1035_label(sandbox_id, prefix="sandbox")
@@ -138,8 +152,8 @@ class AgentSandboxProvider(WorkloadProvider):
         self,
         sandbox_id: str,
         namespace: str,
-        image_spec: ImageSpec,
-        entrypoint: List[str],
+        image_spec: Optional[ImageSpec],
+        entrypoint: Optional[List[str]],
         env: Dict[str, str],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
@@ -153,6 +167,12 @@ class AgentSandboxProvider(WorkloadProvider):
         resource_requests: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Create an agent-sandbox Sandbox CRD workload."""
+        if (extensions or {}).get("poolRef", "").strip():
+            raise ValueError("poolRef is not supported by agent-sandbox.")
+        if image_spec is None:
+            raise ValueError("image is required for agent-sandbox workloads.")
+        entrypoint = entrypoint or []
+
         if is_windows_profile(platform):
             raise ValueError("agent-sandbox does not support platform.os=windows.")
 
@@ -201,6 +221,7 @@ class AgentSandboxProvider(WorkloadProvider):
         if annotations:
             runtime_manifest["metadata"]["annotations"] = annotations
 
+        trusted_scan_init = deepcopy(pod_spec.get("initContainers") or [])
         sandbox = self.template_manager.merge_with_runtime_values(runtime_manifest)
         if expires_at is None:
             sandbox["spec"].pop("shutdownTime", None)
@@ -217,7 +238,14 @@ class AgentSandboxProvider(WorkloadProvider):
         ensure_egress_runtime_compatible(
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
+            egress_required=egress_settings is not None,
         )
+        if egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD:
+            validate_forward_mode_pod_spec(merged_pod_spec)
+        if egress_settings is not None:
+            validate_scan_sidecar_spec(merged_pod_spec, egress_settings)
+        if egress_settings is not None and egress_settings.scan_quarantine:
+            validate_scan_quarantine_pod_spec(merged_pod_spec, trusted_scan_init)
         if platform is not None:
             WorkloadProvider.ensure_platform_compatible_with_affinity(merged_pod_spec, platform)
 
@@ -304,6 +332,7 @@ class AgentSandboxProvider(WorkloadProvider):
         sandbox_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         has_egress = egress_settings is not None
+        is_forward = egress_settings is not None and egress_settings.mode == EGRESS_MODE_FORWARD
         disable_ipv6_for_egress = (
             egress_settings.disable_ipv6 if egress_settings is not None else False
         )
@@ -314,6 +343,8 @@ class AgentSandboxProvider(WorkloadProvider):
         )
         main_env = dict(env)
         main_env["OPENSANDBOX_ID"] = sandbox_id
+        if self._execd_token_manager is not None:
+            main_env[EXECD_ACCESS_TOKEN_ENV] = self._execd_token_manager.mint_env_value()
         if self.execd_run_as_init:
             main_env["EXECD_INIT"] = "1"
         if egress_settings is not None and egress_settings.credential_proxy_enabled:
@@ -325,6 +356,7 @@ class AgentSandboxProvider(WorkloadProvider):
             env=main_env,
             resource_limits=resource_limits,
             has_network_policy=has_egress,
+            drop_net_raw=is_forward or (egress_settings is not None and egress_settings.scan_quarantine),
             isolation_enabled=(extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable",
             resource_requests=resource_requests,
         )
@@ -356,6 +388,7 @@ class AgentSandboxProvider(WorkloadProvider):
             egress_settings=egress_settings,
             sandbox_id=sandbox_id,
             pod_volumes=pod_spec["volumes"],
+            init_containers=pod_spec["initContainers"],
         )
 
         return pod_spec
@@ -517,6 +550,7 @@ class AgentSandboxProvider(WorkloadProvider):
         A patch-time 404 (CR deleted between the read and the patch) maps
         to the public not-found error.
         """
+        reject_quarantine_pause_resume(sandbox, "podTemplate")
         try:
             self.k8s_client.patch_custom_object(
                 group=self.group,

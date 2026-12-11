@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from opensandbox_server.api.schema import PlatformSpec
@@ -33,7 +34,8 @@ WINDOWS_TUN_VOLUME_NAME = "opensandbox-win-tun"
 WINDOWS_STORAGE_VOLUME_NAME = "opensandbox-win-storage"
 WINDOWS_PROFILE_DEFAULT_USER_PORTS = ["44772", "8080", "3389/tcp", "3389/udp", "8006/tcp"]
 WINDOWS_QEMU_MEMORY_OVERHEAD_GI = 2
-_SIZE_PATTERN = re.compile(r"^\s*(\d+)\s*([a-zA-Z]*)\s*$")
+# Same amount grammar as windows_common (decimal amounts such as ``4.5Gi``).
+_SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z]*)\s*$")
 
 
 def is_windows_profile(platform: Optional[PlatformSpec]) -> bool:
@@ -244,14 +246,16 @@ def _memory_with_qemu_overhead(memory_value: str) -> str:
     match = _SIZE_PATTERN.match(memory_value)
     if not match:
         return memory_value
-    amount = int(match.group(1))
+    amount = Decimal(match.group(1))
     unit = (match.group(2) or "").lower()
+    # Round up like the guest RAM_SIZE env (windows_common) so the pod limit
+    # always covers the guest memory plus the QEMU overhead.
     if unit in {"g", "gi", "gb"}:
-        total_gi = amount + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
+        total_gi = math.ceil(amount) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     elif unit in {"m", "mi", "mb"}:
         total_gi = math.ceil(amount / 1024) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     elif unit in {"t", "ti", "tb"}:
-        total_gi = amount * 1024 + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
+        total_gi = math.ceil(amount * 1024) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     else:
         return memory_value
     return f"{total_gi}Gi"

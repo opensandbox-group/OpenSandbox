@@ -206,7 +206,10 @@ class TestAgentSandboxProvider:
         assert selector["kubernetes.io/os"] == "linux"
         assert selector["kubernetes.io/arch"] == "arm64"
 
-    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client):
+    @pytest.mark.parametrize(
+        "limits", [{"cpu": "2", "memory": "2Gi"}, {}], ids=["with-limits", "without-limits"]
+    )
+    def test_create_workload_uses_separate_resource_requests(self, mock_k8s_client, limits):
         provider = AgentSandboxProvider(mock_k8s_client, _app_config())
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "test-uid"}
@@ -218,7 +221,7 @@ class TestAgentSandboxProvider:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={"cpu": "2", "memory": "2Gi"},
+            resource_limits=limits,
             resource_requests={"cpu": "500m", "memory": "512Mi"},
             labels={"opensandbox.io/id": "test-id"},
             expires_at=None,
@@ -228,7 +231,7 @@ class TestAgentSandboxProvider:
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
         resources = body["spec"]["podTemplate"]["spec"]["containers"][0]["resources"]
 
-        assert resources["limits"] == {"cpu": "2", "memory": "2Gi"}
+        assert resources.get("limits") == (limits or None)
         assert resources["requests"] == {"cpu": "500m", "memory": "512Mi"}
 
     def test_create_workload_translates_gpu_to_nvidia_extended_resource(self, mock_k8s_client):
@@ -1869,3 +1872,35 @@ class TestAgentSandboxProviderEgress:
 
         main_container = containers[0]
         assert "securityContext" not in main_container
+
+    def test_pool_spi_rejects_pool_ref_and_exposes_no_pool_service(self, mock_k8s_client):
+        from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.constants import SandboxErrorCodes
+
+        provider = AgentSandboxProvider(mock_k8s_client)
+
+        with pytest.raises(HTTPException) as exc_info:
+            provider.validate_create_request(
+                CreateSandboxRequest(extensions={"poolRef": "warm-pool-1"}),
+                "test-ns",
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.UNSUPPORTED_POOL_REF
+
+        with pytest.raises(ValueError, match="poolRef is not supported"):
+            provider.create_workload(
+                sandbox_id="test-id",
+                namespace="test-ns",
+                image_spec=None,
+                entrypoint=None,
+                env={},
+                resource_limits={},
+                labels={},
+                expires_at=None,
+                execd_image="execd:latest",
+                extensions={"poolRef": "warm-pool-1"},
+            )
+
+        assert provider.create_pool_service("test-ns") is None
+        assert provider.get_allocation({}) is None
+        assert provider.get_allocated_pod_names({}) == []

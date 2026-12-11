@@ -15,8 +15,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for fsb create/status mapping."""
-
 from datetime import datetime, timezone
 import json
 
@@ -39,6 +37,7 @@ from opensandbox_server.services.fast_sandbox.create_mapping import (
     UnsupportedFieldError,
     map_create_request,
     map_template_create_request,
+    resolve_pool_ref,
 )
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 from opensandbox_server.services.fast_sandbox.status_mapping import map_reason, map_state
@@ -138,6 +137,23 @@ def test_map_create_request_strips_pool_ref():
         _base_request(extensions={"poolRef": " ml-pool "}), "sbx-1", "ns-1", now=NOW
     )
     assert padded.pool_ref == "ml-pool"
+
+
+@pytest.mark.parametrize(
+    "extensions,expected",
+    [
+        (None, "default-pool"),
+        ({"poolRef": "   "}, "default-pool"),
+        ({"poolRef": " ml-pool "}, "ml-pool"),
+    ],
+)
+def test_resolve_pool_ref_selects_the_pool_the_create_targets(extensions, expected):
+    """The pool snapshot is read for exactly the pool either mapping forwards."""
+    request = _base_request(extensions=extensions)
+
+    assert resolve_pool_ref(request, "default-pool") == expected
+    assert map_create_request(request, "sbx-1", "ns-1", now=NOW).pool_ref == expected
+    assert _map_template(_template_request(extensions=extensions)).pool_ref == expected
 
 
 @pytest.mark.parametrize(
@@ -362,6 +378,9 @@ def _info(
         (pb2.RUNTIME_STATE_UNAVAILABLE, pb2.DATA_PLANE_STATE_UNSPECIFIED, False, "Failed"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_FAILED, False, "Failed"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "Failed"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "Paused"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_FAILED, False, "Paused"),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNSPECIFIED, False, "Paused"),
         (
             pb2.RUNTIME_STATE_UNSPECIFIED,
             pb2.DATA_PLANE_STATE_UNSPECIFIED,
@@ -425,6 +444,7 @@ def test_map_state_transient_binding_failure_with_live_runtime():
     "runtime,data_plane,ready,expected",
     [
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_READY, True, None),
+        (pb2.RUNTIME_STATE_PUBLISHING, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, None),
         (pb2.RUNTIME_STATE_UNAVAILABLE, pb2.DATA_PLANE_STATE_READY, False, "RuntimeUnavailable"),
         (pb2.RUNTIME_STATE_READY, pb2.DATA_PLANE_STATE_UNAVAILABLE, False, "DataPlaneUnavailable"),
         (pb2.RUNTIME_STATE_FAILED, pb2.DATA_PLANE_STATE_READY, False, "Failed"),

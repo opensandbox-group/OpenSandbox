@@ -445,10 +445,6 @@ class NetworkPolicy private constructor(
     }
 }
 
-// ============================================================================
-// Volume Models
-// ============================================================================
-
 /**
  * Host path bind mount backend.
  *
@@ -921,7 +917,8 @@ object SnapshotState {
  * snapshots capture the filesystem only and do not restore running processes.
  * [ROOTFS_ONLY] preserves only the writable filesystem, so restoring boots a
  * fresh sandbox and re-runs the entrypoint. It requires the fast-sandbox
- * backend with OCI-backed sandboxes and is rejected by other backends.
+ * backend and is rejected by other backends; an unqualified fast-sandbox node
+ * fails the snapshot instead of silently producing a full artifact.
  *
  * Note: snapshots created before the mode field existed report [FULL].
  */
@@ -1086,11 +1083,21 @@ class PaginationInfo(
  * @property memoryTotalInMiB Total memory available in Mebibytes
  * @property memoryUsedInMiB Memory currently used in Mebibytes
  * @property timestamp Timestamp of the metric collection (Unix epoch milliseconds)
+ * @property cpuNrThrottled Sandbox base throttled periods since the allocation baseline, if available
+ * @property cpuThrottledUsec Sandbox base throttled time in microseconds since the allocation baseline, if available
+ * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
+ * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
  */
-class SandboxMetrics(
-    val cpuCount: Float,
-    val cpuUsedPercentage: Float,
-    val memoryTotalInMiB: Float,
-    val memoryUsedInMiB: Float,
-    val timestamp: Long,
-)
+class SandboxMetrics
+    @JvmOverloads
+    constructor(
+        val cpuCount: Float,
+        val cpuUsedPercentage: Float,
+        val memoryTotalInMiB: Float,
+        val memoryUsedInMiB: Float,
+        val timestamp: Long,
+        val cpuNrThrottled: Long? = null,
+        val cpuThrottledUsec: Long? = null,
+        val workloadCpuNrThrottled: Long? = null,
+        val workloadCpuThrottledUsec: Long? = null,
+    )

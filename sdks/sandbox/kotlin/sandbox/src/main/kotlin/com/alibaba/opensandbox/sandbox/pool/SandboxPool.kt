@@ -186,6 +186,8 @@ class SandboxPool internal constructor(
     /** Exposed for tests: the resolved upper bound of the elastic create executor. */
     internal fun createExecutorMaxSizeForTests(): Int = createExecutorMaxSize()
 
+    internal fun delayQueueSizeForTests(): Int = currentRun?.delayQueue?.size ?: 0
+
     /** Forces the current leader's periodic summary deadline for deterministic log assertions. */
     internal fun logPoolSummaryForTests() {
         currentRun?.let { run ->

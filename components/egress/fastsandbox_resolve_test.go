@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -31,6 +32,8 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -62,12 +65,12 @@ func bindNamedAndReady(t *testing.T, srv *fastSandboxPolicyServer, uid, name, ip
 
 // fakeResolverServer serves the egress→resolver contract over a real unix
 // socket: deterministic headers keyed on the request parts (mirroring the
-// tests/resolver stub) plus optional per-request delay.
+// tests/resolver stub).
 type fakeResolverServer struct {
 	listener net.Listener
 	server   *httptest.Server
 	requests chan resolveServerRequest
-	delay    time.Duration
+	release  <-chan struct{} // optional test barrier after request receipt
 }
 
 type resolveServerRequest struct {
@@ -80,6 +83,11 @@ type resolveServerRequest struct {
 
 func startFakeResolverServer(t *testing.T, delay time.Duration) *fakeResolverServer {
 	t.Helper()
+	return startFakeResolverServerWithWait(t, func(context.Context, string) { time.Sleep(delay) })
+}
+
+func startFakeResolverServerWithWait(t *testing.T, wait func(context.Context, string)) *fakeResolverServer {
+	t.Helper()
 	// Short temp dir: AF_UNIX sun_path is capped near 104 bytes and the
 	// default testing temp dirs exceed that on macOS.
 	dir, err := os.MkdirTemp("", "osbr-resolver-*")
@@ -87,7 +95,7 @@ func startFakeResolverServer(t *testing.T, delay time.Duration) *fakeResolverSer
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	listener, err := net.Listen("unix", dir+"/resolver.sock")
 	require.NoError(t, err)
-	fake := &fakeResolverServer{listener: listener, requests: make(chan resolveServerRequest, 64), delay: delay}
+	fake := &fakeResolverServer{listener: listener, requests: make(chan resolveServerRequest, 64)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/resolve", func(w http.ResponseWriter, r *http.Request) {
 		var document struct {
@@ -113,8 +121,10 @@ func startFakeResolverServer(t *testing.T, delay time.Duration) *fakeResolverSer
 			Authority:  document.Destination.Authority,
 			Path:       document.Request.Path,
 		}
-		if fake.delay > 0 {
-			time.Sleep(fake.delay)
+		if fake.release != nil {
+			<-fake.release
+		} else {
+			wait(r.Context(), document.Subject)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(fmt.Sprintf(
@@ -161,7 +171,7 @@ func fastSandboxResolveRequest(ip string) *http.Request {
 
 // resolveHandlerFor builds the production resolve endpoint around the server.
 func resolveHandlerFor(srv *fastSandboxPolicyServer) http.Handler {
-	return credentialvault.NewResolveHandler(srv.resolveVaultAccess)
+	return credentialvault.NewFastSandboxResolveHandler(srv.resolveVaultAccess)
 }
 
 func TestFastSandboxResolveSubjectDerivation(t *testing.T) {
@@ -362,6 +372,70 @@ func TestFastSandboxResolveSemaphoreSaturationDoesNotBlockActive(t *testing.T) {
 	require.Less(t, time.Since(started), 500*time.Millisecond, "active snapshot must not wait on the resolver semaphore")
 }
 
+func TestFastSandboxResolvePerSandboxLimit(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "4")
+	t.Setenv(constants.EnvFSBCredentialResolverMaxConcurrencyPerSandbox, "2")
+	t.Setenv(constants.EnvCredentialResolverTimeout, "10")
+	const sandboxA, sandboxB = "fsb-a", "fsb-b"
+	const ipB = "10.0.0.9"
+	blocked, unblock := context.WithCancel(context.Background())
+	defer unblock()
+	fake := startFakeResolverServerWithWait(t, func(ctx context.Context, sandboxID string) {
+		if sandboxID == sandboxA {
+			select {
+			case <-blocked.Done():
+			case <-ctx.Done():
+			}
+		}
+	})
+	srv, reg, _ := fastSandboxTestServer(t)
+	a := bindNamedAndReady(t, srv, "uid-1", sandboxA, testIP, testFenceR, testFenceA, 1)
+	b := bindNamedAndReady(t, srv, "uid-2", sandboxB, ipB, "r-2", "a-2", 1)
+	seedExchangeVault(t, srv, a, reg, fake.endpoint())
+	seedExchangeVault(t, srv, b, reg, fake.endpoint())
+	handler := resolveHandlerFor(srv)
+
+	serve := func(r *http.Request) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec
+	}
+	holders := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < cap(holders); i++ {
+		go func() { holders <- serve(fastSandboxResolveRequest(testIP)) }()
+	}
+	for i := 0; i < cap(holders); i++ {
+		select {
+		case request := <-fake.requests:
+			require.Equal(t, sandboxA, request.Subject)
+		case <-time.After(5 * time.Second):
+			t.Fatal("both initial sandbox A requests must reach the resolver")
+		}
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancelWait()
+	waiter := make(chan *httptest.ResponseRecorder, 1)
+	go func() { waiter <- serve(fastSandboxResolveRequest(testIP).WithContext(waitCtx)) }()
+
+	rec := serve(fastSandboxResolveRequest(ipB))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, sandboxB, (<-fake.requests).Subject)
+	rec = <-waiter
+	require.Equal(t, http.StatusGatewayTimeout, rec.Code, rec.Body.String())
+	require.Empty(t, fake.requests, "the queued sandbox A request must time out before reaching its resolver")
+	require.Empty(t, holders, "sandbox B completed while both sandbox A calls were still blocked")
+
+	unblock()
+	for i := 0; i < cap(holders); i++ {
+		rec = <-holders
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	rec = serve(fastSandboxResolveRequest(testIP))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, sandboxA, (<-fake.requests).Subject)
+}
+
 func TestFastSandboxResolveWireSubjectRefreshesWithFence(t *testing.T) {
 	srv, reg, _ := fastSandboxTestServer(t)
 	fake := startFakeResolverServer(t, 0)
@@ -380,9 +454,86 @@ func TestFastSandboxResolveWireSubjectRefreshesWithFence(t *testing.T) {
 	require.Equal(t, "fsb-second", served.Subject)
 }
 
-// ---------------------------------------------------------------------------
+func TestFastSandboxResolveCredentialBoundFailsClosedAcrossLifecycle(t *testing.T) {
+	srv, reg, _ := fastSandboxTestServer(t)
+	fake := startFakeResolverServer(t, 0)
+	s := bindNamedAndReady(t, srv, "uid-1", "fsb-cb", testIP, testFenceR, testFenceA, 1)
+	seedExchangeVault(t, srv, s, reg, fake.endpoint())
+
+	owner := &fastSandboxSubjectLaunchOwner{
+		cfg:      fastSandboxSubjectSessionConfig{tlsAdmission: true},
+		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
+	}
+	// Attach before any child is published (current == nil): must fail closed.
+	owner.attach(srv, nil)
+	t.Cleanup(owner.stopDrain)
+
+	handler := resolveHandlerFor(srv)
+	assertAdmissionRequired := func(phase string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, fastSandboxResolveRequest(testIP))
+		require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", phase, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "resolve admission required", phase)
+		require.Empty(t, fake.requests, "%s must not reach resolver via clientIp fallback", phase)
+	}
+
+	assertAdmissionRequired("before initial child publication")
+
+	token, err := revision.NewSessionToken()
+	require.NoError(t, err)
+	firstClient, err := revision.NewSubjectLifecycleClient("/nonexistent/first.sock", token, "ctrl-1")
+	require.NoError(t, err)
+	srv.publishSubjectClient(firstClient, mitmproxy.SubjectRevisionIPCConfig{TLSAdmission: true, ControlGeneration: "ctrl-1"})
+	assertAdmissionRequired("while first child is live")
+
+	// Detach during child restart (current becomes nil again): must stay fail-closed.
+	srv.detachSubjectClient(firstClient)
+	assertAdmissionRequired("after child detach during restart")
+
+	secondClient, err := revision.NewSubjectLifecycleClient("/nonexistent/second.sock", token, "ctrl-2")
+	require.NoError(t, err)
+	srv.publishSubjectClient(secondClient, mitmproxy.SubjectRevisionIPCConfig{TLSAdmission: true, ControlGeneration: "ctrl-2"})
+	assertAdmissionRequired("after replacement child publication")
+}
+
+func TestFastSandboxResolveDefaultModeAllowsClientIPAcrossDrainLifecycle(t *testing.T) {
+	srv, reg, _ := fastSandboxTestServer(t)
+	fake := startFakeResolverServer(t, 0)
+	s := bindNamedAndReady(t, srv, "uid-1", "fsb-all", testIP, testFenceR, testFenceA, 1)
+	seedExchangeVault(t, srv, s, reg, fake.endpoint())
+
+	owner := &fastSandboxSubjectLaunchOwner{
+		cfg:      fastSandboxSubjectSessionConfig{tlsAdmission: false},
+		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
+	}
+	owner.attach(srv, nil)
+	t.Cleanup(owner.stopDrain)
+
+	handler := resolveHandlerFor(srv)
+	assertClientIPAllowed := func(phase string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, fastSandboxResolveRequest(testIP))
+		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", phase, rec.Body.String())
+		served := <-fake.requests
+		require.Equal(t, "fsb-all", served.Subject, phase)
+	}
+
+	assertClientIPAllowed("before child publication in default mode")
+
+	token, err := revision.NewSessionToken()
+	require.NoError(t, err)
+	client, err := revision.NewSubjectLifecycleClient("/nonexistent/default.sock", token, "ctrl-default")
+	require.NoError(t, err)
+	srv.publishSubjectClient(client, mitmproxy.SubjectRevisionIPCConfig{TLSAdmission: false, ControlGeneration: "ctrl-default"})
+	assertClientIPAllowed("with non-admission child published")
+
+	srv.detachSubjectClient(client)
+	assertClientIPAllowed("after child detach in default mode")
+}
+
 // Sidecar profile
-// ---------------------------------------------------------------------------
 
 func TestSidecarResolveVaultAccessEnvSubject(t *testing.T) {
 	s := &policyServer{credentialVault: credentialvault.NewStore(nil, nil)}

@@ -20,6 +20,7 @@ type fastSandboxInterceptionMode struct {
 	installReceiver bool
 	credentialBound bool
 	deprecatedAlias bool
+	explicit        bool
 }
 
 // Published once by main, before profile dispatch. A nil value retains the
@@ -32,10 +33,15 @@ var startupFSBInterceptionMode *fastSandboxInterceptionMode
 func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterceptionMode, error) {
 	var mode fastSandboxInterceptionMode
 	raw, explicit := os.LookupEnv(constants.EnvFSBInterceptionMode)
+	mode.explicit = explicit
 	revision, revisionSet := os.LookupEnv(constants.EnvExperimentalRevisionRuntime)
 	admission, admissionSet := os.LookupEnv(constants.EnvExperimentalFSBTLSAdmission)
 	revisionOn, admissionOn := constants.IsTruthy(revision), constants.IsTruthy(admission)
-	if explicit {
+	if !explicit && profile == constants.ProfileFastSandbox {
+		raw = "credential-bound"
+		mode.deprecatedAlias = revisionOn && admissionOn
+	}
+	if explicit || profile == constants.ProfileFastSandbox {
 		if profile != constants.ProfileFastSandbox {
 			return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvFSBInterceptionMode)
 		}
@@ -77,9 +83,6 @@ func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterception
 		if profile != constants.ProfileFastSandbox {
 			return mode, fmt.Errorf("%s requires fast-sandbox profile", constants.EnvExperimentalFSBTLSAdmission)
 		}
-	}
-	if profile == constants.ProfileFastSandbox {
-		mode.installReceiver, mode.credentialBound, mode.deprecatedAlias = revisionOn, admissionOn, revisionOn && admissionOn
 	}
 	return mode, nil
 }
@@ -170,4 +173,25 @@ func validateFastSandboxMitmproxyOptions(home string) error {
 		return fmt.Errorf("mitmproxy ssl_insecure is not supported with Fast Sandbox credential-bound")
 	}
 	return nil
+}
+
+// Emit only resolved vocabulary; operator values and selectors never enter this log.
+func logFastSandboxInterception(profile string, mode fastSandboxInterceptionMode, actionsVersion string, infof func(string, ...any)) {
+	if profile != constants.ProfileFastSandbox {
+		return
+	}
+	// Only credential-bound restricts decrypted connections to HTTP/1.1.
+	interception, protocols, source, actions := "all", "unrestricted", "default", "v1"
+	if mode.credentialBound {
+		interception, protocols = "credential-bound", "http/1.1"
+	}
+	if mode.explicit {
+		source = "explicit"
+	} else if mode.deprecatedAlias {
+		source = "legacy-alias"
+	}
+	if actionsVersion == constants.ActionsAPIVersionV2 {
+		actions = "v2"
+	}
+	infof("fast-sandbox interception resolved: mode=%s source=%s actions=%s bound-host-protocols=%s", interception, source, actions, protocols)
 }

@@ -33,7 +33,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import java.time.Duration
-import java.util.concurrent.atomic.AtomicInteger
 
 class PoolWarmupLoggingTest {
     @Test
@@ -88,7 +87,6 @@ class PoolWarmupLoggingTest {
     @Test
     fun `periodic summary reports delayed readiness without scanning tasks`() {
         withPoolAppender { events ->
-            val created = AtomicInteger(0)
             val store = InMemoryPoolStateStore()
             val pool =
                 SandboxPool.builder()
@@ -103,19 +101,15 @@ class PoolWarmupLoggingTest {
                             .build(),
                     )
                     .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
-                    .sandboxCreator(
-                        PooledSandboxCreator {
-                            created.incrementAndGet()
-                            mockSandbox("log-delayed-1")
-                        },
-                    ).warmupHealthCheck { true }
+                    .sandboxCreator(PooledSandboxCreator { mockSandbox("log-delayed-1") })
+                    .warmupHealthCheck { true }
                     .warmupHealthCheckInitialDelay(Duration.ofSeconds(30))
                     .drainTimeout(Duration.ofMillis(200))
                     .build()
 
             pool.start()
             try {
-                awaitCondition { created.get() == 1 }
+                awaitCondition { pool.delayQueueSizeForTests() == 1 }
                 pool.logPoolSummaryForTests()
                 val summary =
                     events.single {

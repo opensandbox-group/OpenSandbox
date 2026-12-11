@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 
 
 @dataclass(frozen=True)
@@ -43,6 +43,7 @@ class SnapshotRuntimeStatus:
     # ("full" | "rootfsOnly"); None when the runtime cannot report one and
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
+    create_source: SnapshotCreateSource | None = None
 
 
 # Public snapshot mode values (wire names; see CreateSnapshotRequest).
@@ -75,6 +76,12 @@ def reject_rootfs_only_mode(backend_description: str, mode: Optional[str]) -> No
 # because the source sandbox is already held by another snapshot (re-entry
 # fence). Surfaced as 409 instead of 500 by the synchronous create path.
 SNAPSHOT_CREATE_CONFLICT_REASON = "snapshot_runtime_create_conflict"
+
+# FastPath rejected the source reference before writing a snapshot intent.
+SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON = "snapshot_runtime_create_source_uid_mismatch"
+
+# Marks READY rows still publishing remotely so sync/recovery keeps converging them.
+SNAPSHOT_PUBLISHING_REASON = "snapshot_runtime_publishing"
 
 
 class SnapshotRuntimePreflightError(RuntimeError):
@@ -118,10 +125,9 @@ class SnapshotRuntime(Protocol):
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
-        """
-        Create a snapshot for a sandbox and return the final runtime status.
-        """
+        """Return a runtime observation; asynchronous backends may still be creating."""
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
         """
@@ -207,6 +213,7 @@ class NoopSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         raise NotImplementedError(self.create_snapshot_unsupported_message())
 
@@ -240,6 +247,7 @@ class NoopSnapshotRuntime:
 
 __all__ = [
     "SNAPSHOT_CREATE_CONFLICT_REASON",
+    "SNAPSHOT_PUBLISHING_REASON",
     "SnapshotRuntime",
     "SnapshotRuntimePreflightError",
     "SnapshotRuntimeStatus",

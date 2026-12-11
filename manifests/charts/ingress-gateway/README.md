@@ -1,6 +1,6 @@
 # ingress-gateway
 
-![Version: 1.2.1](https://img.shields.io/badge/Version-1.2.1-informational?style=flat-square) ![AppVersion: 1.2.1](https://img.shields.io/badge/AppVersion-1.2.1-informational?style=flat-square)
+![Version: 1.3.1-rc.4](https://img.shields.io/badge/Version-1.3.1--rc.4-informational?style=flat-square) ![AppVersion: 1.3.1-rc.4](https://img.shields.io/badge/AppVersion-1.3.1--rc.4-informational?style=flat-square)
 
 Helm chart for deploying the OpenSandbox ingress gateway (components/ingress)
 
@@ -19,7 +19,7 @@ Helm chart for deploying the OpenSandbox ingress gateway (components/ingress)
 
 ## Requirements
 
-Kubernetes: `>=1.21.1-0`
+Kubernetes: `>=1.22.0-0`
 
 ## Values
 
@@ -33,13 +33,22 @@ Kubernetes: `>=1.21.1-0`
 | gateway.affinity | object | `{}` | Affinity for the gateway pod. |
 | gateway.containerSecurityContext | object | `{}` | Container-level security context for the gateway container. |
 | gateway.dataplaneNamespace | string | `"opensandbox"` | Namespace where the gateway dataplane workloads run. |
-| gateway.env | list | `[]` | Additional environment variables for the gateway container (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics). |
-| gateway.fastpathEndpoint | string | `""` | FastPath gRPC endpoint for the fast-sandbox provider (--fastpath-endpoint). Required when providerType is "fast-sandbox"; ignored otherwise. Example: fast-sandbox-fastpath.opensandbox-system.svc:9090 |
-| gateway.gatewayRouteMode | string | `"header"` | Gateway route mode: header or uri. Must match server.gateway.gatewayRouteMode. |
+| gateway.env | list | `[]` | Additional environment variables for the gateway container (e.g. OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_SERVICE_NAME for OTLP metrics and traces; set OTEL_TRACES_EXPORTER=none for metrics-only, OTEL_TRACES_SAMPLER for ratio sampling, and OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative when exporting to Prometheus / OTel Collector prometheusexporter). |
+| gateway.fastSandboxNamespace | string | `""` | Restricts Fast Sandbox to one namespace and enables unsigned wildcard routing. Empty requires signed scopes; unsigned access needs external protection. |
+| gateway.fastpathAuth.caConfigMap | string | `""` | Public serving CA ConfigMap (ca.crt). Empty uses system trust roots. |
+| gateway.fastpathAuth.enabled | bool | `false` | Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS). |
+| gateway.fastpathAuth.serverName | string | `""` | Expected FastPath certificate DNS name. Empty uses the endpoint hostname. |
+| gateway.fastpathEndpoint | string | `""` | FastPath gRPC endpoint; required for fast-sandbox, enables mixed routing otherwise. |
+| gateway.gatewayRouteMode | string | `"header"` | Routing mode: header (including wildcard hosts) or uri. |
+| gateway.h2cEnabled | bool | `false` | Accept cleartext HTTP/2 (h2c) on the gateway port so native gRPC clients can reach sandboxes. Requires an ingress image that supports the h2c-enabled flag. |
+| gateway.httpConnectionPool.idleConnTimeout | string | `"90s"` | Maximum HTTP connection idle time (Go duration). Zero disables idle expiration; must be nonnegative. |
+| gateway.httpConnectionPool.maxIdleConns | int | `100` | Maximum idle HTTP connections across all upstream hosts. Zero means no total limit; must be nonnegative. |
+| gateway.httpConnectionPool.maxIdleConnsPerHost | int | `2` | Maximum idle HTTP connections per upstream host. Zero uses Go's default of 2; must be nonnegative. |
 | gateway.image | object | `{"pullPolicy":"IfNotPresent","repository":"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/ingress","tag":""}` | Gateway image configuration. |
 | gateway.image.pullPolicy | string | `"IfNotPresent"` | Gateway image pull policy. |
 | gateway.image.repository | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/ingress"` | Gateway image repository. |
-| gateway.image.tag | string | `""` | Gateway image tag. Empty uses the release-<appVersion> image tag published for this chart version. |
+| gateway.image.tag | string | `""` | Gateway image tag. Empty uses the release-<appVersion> image tag published for this chart version. Nondefault httpConnectionPool values require an ingress image that supports the connection-pool flags. |
+| gateway.lifecycle | object | `{}` | Container lifecycle hooks. Hook commands must exist in the gateway image. |
 | gateway.logLevel | string | `"info"` | Gateway log level. |
 | gateway.nodeSelector | object | `{}` | Node selector for the gateway pod. |
 | gateway.podAnnotations | object | `{}` | Extra annotations for the gateway pod. |
@@ -48,6 +57,11 @@ Kubernetes: `>=1.21.1-0`
 | gateway.port | int | `28888` | Gateway container port. |
 | gateway.priorityClassName | string | `""` | Priority class name for the gateway pod. |
 | gateway.providerType | string | `"batchsandbox"` | Gateway provider type (e.g. batchsandbox). |
+| gateway.renewIntent.enabled | bool | `false` | Enable renew-intent publishing. |
+| gateway.renewIntent.minIntervalSeconds | int | `60` | Min seconds between intents for the same sandbox (integer seconds, not a duration). |
+| gateway.renewIntent.queueKey | string | `"opensandbox:renew:intent"` | Redis list key; must match the server's [renew_intent] redis.queue_key. |
+| gateway.renewIntent.queueMaxLen | int | `0` | Max queue length (0 = no cap). |
+| gateway.renewIntent.redisDsn | string | `"redis://127.0.0.1:6379/0"` | Redis DSN; must match the server's [renew_intent] redis.dsn. |
 | gateway.replicaCount | int | `2` | Number of gateway replicas. |
 | gateway.resources | object | `{"limits":{"cpu":"2","memory":"8Gi"},"requests":{"cpu":"1","memory":"4Gi"}}` | Resource requests and limits for the gateway. |
 | gateway.secureAccess.existingSecret | string | `""` | Name of an existing Secret holding the signing key ring. Mutually exclusive with keys. The Secret must carry a `keys` entry containing the ring, "a=<base64-secret>[,b=<base64-secret>...]". The chart wires it into the `--secure-access-keys` arg via $(...) env expansion, so key material never appears in values or pod args. |
@@ -56,6 +70,9 @@ Kubernetes: `>=1.21.1-0`
 | gateway.service.nodePort | string | `""` | Static nodePort (used when the service type is NodePort or LoadBalancer). |
 | gateway.service.port | int | `80` | Service port. The targetPort always points to gateway.port. |
 | gateway.service.type | string | `"ClusterIP"` | Service type for the gateway. |
+| gateway.startupProbe | object | `{}` | Optional startup probe to allow informer-cache sync before liveness/readiness probes run. |
+| gateway.strategy | object | `{}` | Deployment update strategy. Empty keeps the Kubernetes default. |
+| gateway.terminationGracePeriodSeconds | string | `nil` | Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored. |
 | gateway.tolerations | list | `[]` | Tolerations for the gateway pod. |
 | gateway.topologySpreadConstraints | list | `[]` | Topology spread constraints for the gateway pod. |
 | gateway.wake.enabled | bool | `false` | Enable wake-on-access. |

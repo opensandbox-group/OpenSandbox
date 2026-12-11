@@ -111,8 +111,12 @@ class EntryInfo(BaseModel):
     path: str = Field(description="Absolute path of the file or directory")
     entry_type: str | None = Field(default=None, description="Entry type", alias="type")
     mode: int = Field(description="Unix file mode/permissions as integer (e.g., 644)")
-    owner: str = Field(description="Owner username of the file or directory")
-    group: str = Field(description="Group name of the file or directory")
+    owner: str = Field(
+        description="Owner name or decimal UID string if unmapped on ordinary Unix routes"
+    )
+    group: str = Field(
+        description="Group name or decimal GID string if unmapped on ordinary Unix routes"
+    )
     size: int = Field(description="Size of the file in bytes (0 for directories)")
     modified_at: datetime = Field(
         description="Timestamp when entry was last modified", alias="modified_at"
@@ -130,6 +134,7 @@ class WriteEntry(BaseModel):
 
     Creates or overwrites a file with the specified content, permissions, and ownership.
     Supports both text and binary data through flexible data parameter.
+    Isolated-session writes use session ownership.
     """
 
     path: str = Field(description="Destination file path where content will be written")
@@ -137,8 +142,12 @@ class WriteEntry(BaseModel):
         default=None, description="Content to write - can be str or bytes"
     )
     mode: int = Field(default=755, description="Unix file permissions as integer")
-    owner: str | None = Field(default=None, description="Owner username to set")
-    group: str | None = Field(default=None, description="Group name to set")
+    owner: str | None = Field(
+        default=None, description="Owner name or decimal UID string on ordinary Unix routes"
+    )
+    group: str | None = Field(
+        default=None, description="Group name or decimal GID string on ordinary Unix routes"
+    )
     encoding: str = Field(
         default="utf-8", description="Character encoding for string data"
     )
@@ -228,11 +237,16 @@ class SetPermissionEntry(BaseModel):
 
     Updates the permissions and/or ownership of an existing file or directory
     without modifying its content. Only specified properties will be changed.
+    Isolated-session permission updates ignore ownership fields.
     """
 
     path: str = Field(description="Target path of the file or directory to modify")
-    owner: str | None = Field(default=None, description="New owner username")
-    group: str | None = Field(default=None, description="New group name")
+    owner: str | None = Field(
+        default=None, description="New owner name or decimal UID string on ordinary Unix routes"
+    )
+    group: str | None = Field(
+        default=None, description="New group name or decimal GID string on ordinary Unix routes"
+    )
     mode: int = Field(default=755, description="New Unix file permissions as integer")
 
     @field_validator("path")

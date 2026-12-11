@@ -13,15 +13,21 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+import threading
 from types import SimpleNamespace
 import time
+from unittest.mock import Mock
 
 import pytest
+from docker.errors import APIError
 from fastapi import HTTPException
+from requests.exceptions import ReadTimeout
 
 from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
     SnapshotRecord,
     SnapshotRestoreConfig,
     SnapshotState,
@@ -137,6 +143,7 @@ class StubSnapshotRuntime:
         *,
         namespace: str | None = None,
         mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ):
         self.calls.append((snapshot_id, sandbox_id))
         self.create_modes.append(mode)
@@ -939,6 +946,152 @@ def test_recover_unfinished_snapshot_reschedules_creating_runtime_status_without
     assert len(executor.submitted) == 1
 
 
+def test_recovery_resubmits_unfinished_snapshots_beyond_first_page(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(snapshot_service_module, "SNAPSHOT_RECOVERY_PAGE_SIZE", 2)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    snapshot_ids = [f"snap-{index}" for index in range(5)]
+    for snapshot_id in snapshot_ids:
+        repo.create(_snapshot_record(snapshot_id, SnapshotState.CREATING))
+        runtime.inspect_status_by_snapshot_id[snapshot_id] = SnapshotRuntimeStatus(
+            state=SnapshotState.CREATING,
+            reason="snapshot_runtime_in_progress",
+            message="Snapshot is still being committed.",
+        )
+    executor = CapturingExecutor()
+
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=executor,
+    )
+
+    assert service._inflight_snapshot_ids == set(snapshot_ids)
+    assert len(executor.submitted) == len(snapshot_ids)
+
+
+def test_recovery_converges_later_pages_when_first_page_is_stuck(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(snapshot_service_module, "SNAPSHOT_RECOVERY_PAGE_SIZE", 2)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    for index in range(6):
+        snapshot_id = f"snap-{index}"
+        repo.create(_snapshot_record(snapshot_id, SnapshotState.CREATING))
+        if index % 2:
+            runtime.inspect_status_by_snapshot_id[snapshot_id] = SnapshotRuntimeStatus(
+                state=SnapshotState.READY,
+                image=f"opensandbox-snapshots:{snapshot_id}",
+                reason="snapshot_recovery_ready",
+                message="Recovered snapshot image after server restart.",
+            )
+        else:
+            runtime.inspect_status_by_snapshot_id[snapshot_id] = SnapshotRuntimeStatus(
+                state=SnapshotState.CREATING,
+                reason="snapshot_runtime_in_progress",
+                message="Snapshot is still being committed.",
+            )
+    executor = CapturingExecutor()
+
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=executor,
+    )
+
+    states = {f"snap-{index}": repo.get(f"snap-{index}").status.state for index in range(6)}
+    assert states == {
+        "snap-0": SnapshotState.CREATING,
+        "snap-1": SnapshotState.READY,
+        "snap-2": SnapshotState.CREATING,
+        "snap-3": SnapshotState.READY,
+        "snap-4": SnapshotState.CREATING,
+        "snap-5": SnapshotState.READY,
+    }
+    assert service._inflight_snapshot_ids == {"snap-0", "snap-2", "snap-4"}
+    assert len(executor.submitted) == 3
+
+
+def test_recovery_visits_rows_shifted_by_inline_completion(tmp_path, monkeypatch) -> None:
+    # Synchronous runtimes retry creation inline, so a row can leave the
+    # Creating/Deleting filter mid-scan. Offset paging then shifts later rows
+    # onto pages that were already read; every row must still be visited.
+    monkeypatch.setattr(snapshot_service_module, "SNAPSHOT_RECOVERY_PAGE_SIZE", 2)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    runtime.supports_synchronous_create = lambda: True
+    runtime.create_result = SnapshotRuntimeStatus(
+        state=SnapshotState.READY,
+        image="opensandbox-snapshots:recovered",
+        reason="snapshot_ready",
+        message="Snapshot committed on retry.",
+    )
+    snapshot_ids = [f"snap-{index}" for index in range(5)]
+    for snapshot_id in snapshot_ids:
+        repo.create(_snapshot_record(snapshot_id, SnapshotState.CREATING))
+        runtime.inspect_status_by_snapshot_id[snapshot_id] = SnapshotRuntimeStatus(
+            state=SnapshotState.CREATING,
+            reason="snapshot_runtime_in_progress",
+            message="Snapshot is still being committed.",
+        )
+
+    PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=runtime,
+        snapshot_executor=CapturingExecutor(),
+    )
+
+    assert sorted(snapshot_id for snapshot_id, _ in runtime.calls) == snapshot_ids
+    assert {repo.get(snapshot_id).status.state for snapshot_id in snapshot_ids} == {
+        SnapshotState.READY
+    }
+
+
+def test_recovery_visits_rows_shifted_by_concurrent_completion(tmp_path, monkeypatch) -> None:
+    # A worker from another thread or replica can finish an already-visited
+    # row while recovery is still scanning; that must not skip unvisited rows.
+    monkeypatch.setattr(snapshot_service_module, "SNAPSHOT_RECOVERY_PAGE_SIZE", 2)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    snapshot_ids = [f"snap-{index}" for index in range(5)]
+    for snapshot_id in snapshot_ids:
+        repo.create(_snapshot_record(snapshot_id, SnapshotState.CREATING))
+    inspected: list[str] = []
+
+    class ConcurrentlyCompletingRuntime(StubSnapshotRuntime):
+        def inspect_snapshot(
+            self, snapshot_id, image=None, *, namespace=None, source_sandbox_id=None
+        ):
+            inspected.append(snapshot_id)
+            if snapshot_id == "snap-3":
+                done = repo.get("snap-4")
+                done.status = SnapshotStatusRecord(state=SnapshotState.READY)
+                done.restore_config = SnapshotRestoreConfig(image="opensandbox-snapshots:snap-4")
+                repo.update(done)
+            return SnapshotRuntimeStatus(
+                state=SnapshotState.CREATING,
+                reason="snapshot_runtime_in_progress",
+                message="Snapshot is still being committed.",
+            )
+
+    executor = CapturingExecutor()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=ConcurrentlyCompletingRuntime(),
+        snapshot_executor=executor,
+    )
+
+    assert sorted(inspected) == snapshot_ids
+    assert service._inflight_snapshot_ids == set(snapshot_ids)
+    assert len(executor.submitted) == len(snapshot_ids)
+
+
 def test_snapshot_service_lists_and_deletes_records(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = StubSnapshotRuntime()
@@ -1074,7 +1227,161 @@ def test_snapshot_service_propagates_snapshot_delete_conflict(tmp_path) -> None:
     stored = repo.get("snap-in-use")
     assert exc_info.value.status_code == 409
     assert stored is not None
+    # The delete was rejected: the snapshot stays restorable.
+    assert stored.status.state == SnapshotState.READY
+    assert stored.status.reason == record.status.reason
+
+
+def test_snapshot_service_rejected_delete_is_not_replayed_by_recovery(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    service = PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=runtime)
+    repo.create(
+        _snapshot_record("snap-in-use", SnapshotState.READY, image="opensandbox-snapshots:snap-in-use")
+    )
+
+    def conflict(snapshot_id: str, image: str | None = None, **kwargs) -> None:
+        runtime.delete_calls.append((snapshot_id, image))
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "SNAPSHOT::DELETE_CONFLICT", "message": "in use"},
+        )
+
+    runtime.delete_snapshot = conflict
+    with pytest.raises(HTTPException):
+        service.delete_snapshot("snap-in-use")
+
+    # A later startup must not finish the delete the client was told failed.
+    recovery_runtime = StubSnapshotRuntime()
+    PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=recovery_runtime)
+
+    assert recovery_runtime.delete_calls == []
+    stored = repo.get("snap-in-use")
+    assert stored is not None
+    assert stored.status.state == SnapshotState.READY
+
+
+def test_snapshot_service_rejected_delete_keeps_row_found_deleting(tmp_path) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    service = PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=runtime)
+    repo.create(
+        _snapshot_record("snap-deleting", SnapshotState.DELETING, image="opensandbox-snapshots:snap-deleting")
+    )
+
+    def conflict(snapshot_id: str, image: str | None = None, **kwargs) -> None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "SNAPSHOT::DELETE_CONFLICT", "message": "in use"},
+        )
+
+    runtime.delete_snapshot = conflict
+    with pytest.raises(HTTPException):
+        service.delete_snapshot("snap-deleting")
+
+    # This request did not mark the row, so the pending delete stays for recovery.
+    stored = repo.get("snap-deleting")
+    assert stored is not None
     assert stored.status.state == SnapshotState.DELETING
+
+
+class _InterleavedDeleteRepository(SQLiteSnapshotRepository):
+    """Holds two DELETE threads, "winner" and "loser", in a fixed interleaving."""
+
+    def __init__(self, db_path) -> None:
+        super().__init__(db_path)
+        self.both_read = threading.Barrier(2, timeout=10)
+        self.winner_marked = threading.Event()
+        self.cas_results: list[tuple[str, bool]] = []
+        self._read_once: set[str] = set()
+
+    def get(self, snapshot_id: str):
+        record = super().get(snapshot_id)
+        name = threading.current_thread().name
+        if name in ("winner", "loser") and name not in self._read_once:
+            self._read_once.add(name)
+            self.both_read.wait()
+        return record
+
+    def update_if_state(
+        self,
+        record,
+        expected_state,
+        *,
+        expected_reason: str | None = None,
+    ) -> bool:
+        name = threading.current_thread().name
+        if name == "loser":
+            assert self.winner_marked.wait(timeout=10)
+        updated = super().update_if_state(
+            record, expected_state, expected_reason=expected_reason
+        )
+        if name in ("winner", "loser") and record.status.state == SnapshotState.DELETING:
+            self.cas_results.append((name, updated))
+        if name == "winner":
+            self.winner_marked.set()
+        return updated
+
+
+def test_snapshot_service_losing_delete_does_not_roll_back_concurrent_delete(tmp_path) -> None:
+    # Two overlapping DELETEs both read the snapshot as Ready. "winner" moves it
+    # to Deleting; "loser" loses that compare-and-set and goes on with the
+    # winner's Deleting row. The runtime rejects the loser's delete with 409 and
+    # then fails the winner's for another reason. The row must stay Deleting so
+    # recovery finishes the winner's delete.
+    repo = _InterleavedDeleteRepository(tmp_path / "snapshots.db")
+    image = "opensandbox-snapshots:snap-race"
+    repo.create(_snapshot_record("snap-race", SnapshotState.READY, image=image))
+    runtime = StubSnapshotRuntime()
+    service = PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=runtime)
+    loser_done = threading.Event()
+
+    def delete_snapshot(snapshot_id: str, image: str | None = None, **kwargs) -> None:
+        if threading.current_thread().name == "loser":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "SNAPSHOT::DELETE_CONFLICT",
+                    "message": "snapshot image cannot be deleted due to a conflict",
+                },
+            )
+        assert loser_done.wait(timeout=10)
+        raise RuntimeError("IMAGE_REMOVE_ERROR: Docker daemon unavailable")
+
+    runtime.delete_snapshot = delete_snapshot
+    results: dict[str, BaseException | None] = {}
+
+    def run(name: str) -> None:
+        try:
+            service.delete_snapshot("snap-race")
+            results[name] = None
+        except Exception as exc:  # noqa: BLE001 - the outcome is asserted below
+            results[name] = exc
+        finally:
+            if name == "loser":
+                loser_done.set()
+
+    threads = [threading.Thread(target=run, args=(name,), name=name) for name in ("winner", "loser")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert repo.cas_results == [("winner", True), ("loser", False)]
+    loser_error = results["loser"]
+    assert isinstance(loser_error, HTTPException)
+    assert loser_error.status_code == 409
+    assert isinstance(results["winner"], RuntimeError)
+    stored = repo.get("snap-race")
+    assert stored is not None
+    assert stored.status.state == SnapshotState.DELETING
+
+    recovery_runtime = StubSnapshotRuntime()
+    PersistedSnapshotService(repo, StubSandboxService(), snapshot_runtime=recovery_runtime)
+
+    assert recovery_runtime.delete_calls == [("snap-race", image)]
+    assert repo.get("snap-race") is None
 
 
 def test_snapshot_service_recovers_delete_after_runtime_cleanup_succeeds(tmp_path) -> None:
@@ -1522,6 +1829,39 @@ def test_snapshot_service_recovers_creating_snapshot_with_existing_artifact(tmp_
     assert recovered is not None
     assert recovered.status.state == SnapshotState.READY
     assert recovered.restore_config.image == "opensandbox-snapshots:snap-ready"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        APIError("Service unavailable", response=Mock(status_code=503)),
+        ReadTimeout("Docker read timed out"),
+    ],
+    ids=["503", "read-timeout"],
+)
+def test_docker_recovery_rechecks_image_after_inspect_error(tmp_path, error) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    record = _snapshot_record("snap-retry", SnapshotState.CREATING)
+    repo.create(record)
+    client = Mock()
+    client.images.get.side_effect = [error, object()]
+    executor = CapturingExecutor()
+    service = PersistedSnapshotService(
+        repo,
+        StubSandboxService(),
+        snapshot_runtime=DockerSnapshotRuntime(client),
+        snapshot_executor=executor,
+    )
+
+    assert repo.get(record.id) == record
+    assert executor.submitted == []
+
+    service.recover_unfinished_snapshots()
+
+    recovered = repo.get(record.id)
+    assert recovered is not None
+    assert recovered.status.state == SnapshotState.READY
+    assert recovered.restore_config.image == "opensandbox-snapshots:snap-retry"
 
 
 def test_snapshot_service_recovers_creating_snapshot_without_artifact(tmp_path) -> None:

@@ -16,23 +16,33 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/resources"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
+var errMetricsUnavailable = errors.New("resource snapshot unavailable")
+
 type MetricController struct {
 	*basicController
+	revision     *binding.Snapshot
+	readSnapshot func() (resources.Snapshot, bool)
 }
 
-func NewMetricController(ctx *gin.Context) *MetricController {
-	return &MetricController{basicController: newBasicController(ctx)}
+func NewMetricController(ctx *gin.Context, revision *binding.Snapshot) *MetricController {
+	return &MetricController{
+		basicController: newBasicController(ctx),
+		revision:        revision,
+		readSnapshot:    resources.Latest,
+	}
 }
 
 func (c *MetricController) GetMetrics() {
@@ -52,52 +62,72 @@ func (c *MetricController) GetMetrics() {
 func (c *MetricController) WatchMetrics() {
 	c.setupSSEResponse()
 
+	ctx := c.ctx.Request.Context()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-c.ctx.Request.Context().Done():
+		case <-ctx.Done():
 			return
-		case <-time.After(time.Second * 1):
-			func() {
-				if flusher, ok := c.ctx.Writer.(http.Flusher); ok {
-					defer flusher.Flush()
-				}
-				metrics, err := c.readMetrics()
-				if err != nil {
-					msg, _ := json.Marshal(map[string]string{ //nolint:errchkjson
-						"error": err.Error(),
-					})
-					_, err = c.ctx.Writer.Write(append(msg, '\n'))
-					if err != nil {
-						log.Error("metrics: write %s: %v", string(msg), err)
-					}
-				} else {
-					msg, _ := json.Marshal(metrics) //nolint:errchkjson
-					_, err = c.ctx.Writer.Write(append(msg, '\n'))
-					if err != nil {
-						log.Error("metrics: write %s: %v", string(msg), err)
-					}
-				}
-			}()
+		case <-ticker.C:
+			metrics, err := c.readMetrics()
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errMetricsUnavailable) {
+				continue
+			}
+			var frame any = metrics
+			if err != nil {
+				frame = map[string]string{"error": err.Error()}
+			}
+			msg, _ := json.Marshal(frame) //nolint:errchkjson
+			if _, err := c.ctx.Writer.Write(append(msg, '\n')); err != nil {
+				log.Error("metrics: write %s: %v", string(msg), err)
+				return
+			}
+			if flusher, ok := c.ctx.Writer.(http.Flusher); ok {
+				flusher.Flush()
+			}
 		}
 	}
 }
 
+func (c *MetricController) canReadBinding(revision *binding.Snapshot) bool {
+	if c.revision == revision {
+		return true
+	}
+	if !c.revision.SameAllocation(revision) {
+		return false
+	}
+	// An already authorized request can continue across a renewal with the
+	// same credentials.
+	initial, current := c.revision.Binding(), revision.Binding()
+	return initial != nil && current != nil &&
+		initial.HasAccessToken == current.HasAccessToken && initial.AccessTokenHash == current.AccessTokenHash
+}
+
 func (c *MetricController) readMetrics() (*model.Metrics, error) {
-	metric := model.NewMetrics()
-
-	metric.CpuCount = resources.CPUCount()
-	cpuPercent, err := resources.CPUPercent(time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get CPU percent: %w", err)
+	sample, ok := c.readSnapshot()
+	revision := binding.CurrentSnapshot()
+	if !ok || !sample.Revision.SameAllocation(revision) || !c.canReadBinding(revision) {
+		return nil, errMetricsUnavailable
 	}
-	metric.CpuUsedPct = cpuPercent
-
-	memStats, err := resources.MemoryStats()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get memory info: %w", err)
+	if sample.CPUErr != nil {
+		return nil, fmt.Errorf("failed to get CPU percent: %w", sample.CPUErr)
 	}
-	metric.MemTotalMiB = float64(memStats.TotalBytes) / 1024 / 1024
-	metric.MemUsedMiB = float64(memStats.UsedBytes) / 1024 / 1024
-
-	return metric, nil
+	if sample.MemoryErr != nil {
+		return nil, fmt.Errorf("failed to get memory info: %w", sample.MemoryErr)
+	}
+	return &model.Metrics{
+		CpuCount:                 sample.CPUCount,
+		CpuUsedPct:               sample.CPUPercent,
+		MemTotalMiB:              float64(sample.Memory.TotalBytes) / 1024 / 1024,
+		MemUsedMiB:               float64(sample.Memory.UsedBytes) / 1024 / 1024,
+		Timestamp:                sample.Timestamp.UnixMilli(),
+		CPUNrThrottled:           sample.CPUThrottling.CPUNrThrottled,
+		CPUThrottledUsec:         sample.CPUThrottling.CPUThrottledUsec,
+		WorkloadCPUNrThrottled:   sample.CPUThrottling.WorkloadCPUNrThrottled,
+		WorkloadCPUThrottledUsec: sample.CPUThrottling.WorkloadCPUThrottledUsec,
+	}, nil
 }

@@ -33,8 +33,8 @@ class Permission:
 
     Attributes:
         mode (int): Permission mode in octal format (e.g., 644, 755) Default: 755. Example: 755.
-        owner (str | Unset): Owner username Example: root.
-        group (str | Unset): Group name Example: root.
+        owner (str | Unset): Owner name or decimal UID string on ordinary Unix filesystem routes Example: root.
+        group (str | Unset): Group name or decimal GID string on ordinary Unix filesystem routes Example: root.
     """
 
     mode: int = 755

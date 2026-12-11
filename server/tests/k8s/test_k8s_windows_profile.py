@@ -71,6 +71,20 @@ class TestMemoryWithQemuOverhead:
     def test_whitespace_tolerance(self):
         assert _memory_with_qemu_overhead(" 8 G ") == "10Gi"
 
+    @pytest.mark.parametrize(
+        ("input_value", "expected"),
+        [
+            ("4.5Gi", "7Gi"),      # guest RAM_SIZE=5G (rounded up), + 2 = 7
+            ("6.1G", "9Gi"),
+            ("4608.5Mi", "7Gi"),   # ceil(4608.5/1024) = 5, + 2 = 7
+            ("0.5Ti", "514Gi"),    # 512 + 2
+        ],
+    )
+    def test_decimal_amounts(self, input_value, expected):
+        # windows_common accepts decimal quantities and sizes the guest with the
+        # rounded-up value, so the pod limit must add the overhead on top of it.
+        assert _memory_with_qemu_overhead(input_value) == expected
+
 
 class TestBuildWindowsProfileEnv:
     def test_does_not_inject_kvm_n_by_default(self):

@@ -44,7 +44,7 @@ When multi-tenancy is active:
 
 ## Configuration
 
-Multi-tenancy is enabled by adding a `[tenants]` section to `server.toml`. Two provider backends are available: **file** (local TOML) and **http** (remote endpoint).
+Multi-tenancy is enabled by adding a `[tenants]` section to `server.toml`. Three provider backends are available: **file** (local TOML), **http** (remote endpoint), and **configmap** (labeled ConfigMaps in tenant namespaces).
 
 ### File Provider (default)
 
@@ -103,7 +103,7 @@ auth_token = "bearer-token-here"
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `provider` | `"file"` | `"file"` or `"http"` |
+| `provider` | `"file"` | `"file"`, `"http"`, or `"configmap"` |
 | `endpoint` | — | Required for HTTP. URL the server GETs to resolve a key. |
 | `max_stale_seconds` | `300.0` | Max seconds to serve stale cache when endpoint is unreachable. |
 | `timeout_seconds` | `5.0` | HTTP request timeout. |
@@ -134,10 +134,66 @@ Response (401):
 }
 ```
 
-The HTTP provider caches results per key using the server-suggested `ttl`. On TTL expiry it re-fetches synchronously. If the endpoint is unreachable, stale entries are served up to `max_stale_seconds`, after which requests fail with 503.
+The HTTP provider caches results per key using the server-suggested `ttl` (seconds; when it is omitted, `null`, non-numeric, negative, or non-finite, 30 seconds is used). On TTL expiry it re-fetches synchronously. If the endpoint is unreachable, stale entries are served up to `max_stale_seconds`, after which requests fail with 503.
 
 ::: warning HTTP provider skips startup namespace validation
 The HTTP provider resolves tenants per API key and cannot enumerate all tenants at startup, so the fail-fast namespace check is skipped for it (a warning is logged instead). The file provider, which loads the full `tenants.toml` at startup, still fails fast when any tenant namespace is missing or inaccessible. With the HTTP provider, ensure namespaces exist and are accessible before issuing tenant API keys.
+:::
+
+### ConfigMap Provider
+
+For platforms that already provision each tenant namespace through a deploy pipeline. A cluster administrator labels the tenant namespace, and the pipeline drops a labeled ConfigMap holding API key digests into it; no shared file or resolver service is needed.
+
+```toml
+[tenants]
+provider = "configmap"
+max_stale_seconds = 300.0
+```
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-alpha
+  labels:
+    opensandbox.io/tenant-keys: "true"   # opts the namespace in; set by a cluster administrator
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opensandbox-tenant
+  namespace: sandbox-alpha
+  labels:
+    opensandbox.io/tenant-keys: "true"
+data:
+  key-2026-12: "<sha256 hex digest of the API key>"
+```
+
+API keys take the form `<namespace>.<secret>`, for example `sandbox-alpha.Q3vX9k...`. Generate the secret from at least 128 random bits and hash the whole key:
+
+```bash
+API_KEY="sandbox-alpha.$(openssl rand -base64 32 | tr -d '/+=')"
+printf %s "$API_KEY" | sha256sum | cut -d' ' -f1
+```
+
+Rules:
+- The ConfigMap's namespace is the tenant namespace and the tenant name.
+- Only namespaces labeled `opensandbox.io/tenant-keys=true` are tenants. ConfigMaps in other namespaces are ignored. Removing the namespace label revokes its keys at the next watch stream (within `min(60, max_stale_seconds / 2)` seconds).
+- One tenant per namespace. Every labeled ConfigMap in a namespace belongs to the same tenant, so the shared-namespace mode (several tenants in one namespace, separated by the `opensandbox.io/tenant` label) is not available with this provider. Use the file or HTTP provider for that layout.
+- The namespace prefix selects the tenant: a key is checked only against digests in the namespace named before the first `.`. A key without a prefix is rejected.
+- Values must be lowercase SHA-256 hex digests; other values are skipped with a warning. Only digests are stored, so ConfigMap read access never reveals a usable key.
+- Digests are unsalted. Use high-entropy secrets as above; a short or guessable secret can be recovered from its digest by anyone who can read ConfigMaps.
+- A namespace may hold several values (or several labeled ConfigMaps) for key rotation.
+- The server lists labeled ConfigMaps across all namespaces once, then watches them; changes apply as soon as the API server reports them. It re-lists every 300 seconds as a safety resync and after a watch error (retrying with backoff up to 10 seconds). If the API server has not confirmed the view for longer than `max_stale_seconds`, requests fail with 503 instead of using outdated keys. `max_stale_seconds` must be at least 2 for this provider (startup error otherwise). If the first list at startup fails, the server exits.
+- Startup namespace validation runs as with the file provider.
+- RBAC: the default Helm ClusterRole already grants `list`/`watch` on `configmaps` and `list` on `namespaces` cluster-wide; Secrets access is not required.
+
+::: warning Sandbox placement
+Sandboxes are created in the namespace that holds the ConfigMap. If that namespace also runs application workloads, harden it before registering keys: by default, sandboxes can reach same-namespace pods by IP and can mount same-namespace PVCs by name. Disable token automount on the namespace's default ServiceAccount and grant it no RoleBindings, add NetworkPolicies between sandbox and application pods, and see [Network Security](/guides/network-security) for cluster-network isolation.
+:::
+
+::: warning Trust model
+A tenant key authenticates more than the tenant's own namespace: some routes, such as `/pools`, act on shared resources. Only a principal that can label Namespaces (a cluster-scoped permission) can make a namespace a tenant, so write access inside a namespace is not enough to obtain a key. Once namespace X is labeled, anyone who can create a labeled ConfigMap in X can register keys for tenant X; restrict that with an admission policy if only your provisioning pipeline should register keys. Copying another tenant's digest into namespace X has no effect, because that key's prefix names the other namespace.
 :::
 
 ## Namespace Setup
@@ -205,7 +261,7 @@ Add Kubernetes resource settings to the server's `[egress]` configuration:
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 requests = { cpu = "25m", memory = "64Mi" }
 limits = { cpu = "250m", memory = "256Mi" }
 ```
@@ -233,12 +289,16 @@ The watcher monitors the parent directory to handle Kubernetes ConfigMap atomic 
 
 No explicit reload needed — cache entries expire per their `ttl` and are re-fetched on next lookup.
 
+### ConfigMap provider
+
+Labeled ConfigMaps are watched. Added and removed digests take effect as soon as the watch event arrives; while the watch is failing, the previous state is kept up to `max_stale_seconds`.
+
 ## Key Rotation
 
 Multi-tenancy supports multiple API keys per tenant specifically for zero-downtime key rotation:
 
-1. Add the new key to `tenants.toml` (or issue it via HTTP provider).
-2. Wait for hot-reload (file) or TTL expiry (HTTP).
+1. Add the new key to `tenants.toml`, issue it via the HTTP provider, or add its digest to the tenant's labeled ConfigMap.
+2. Wait for hot-reload (file), TTL expiry (HTTP), or the watch event (ConfigMap, usually within a second).
 3. Update clients to use the new key.
 4. Remove the old key from config.
 

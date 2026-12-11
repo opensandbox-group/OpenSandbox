@@ -139,6 +139,7 @@ export interface HardeningStatus {
   seccomp?: HardeningLayerState;
   landlock?: HardeningLayerState;
   ebpf?: HardeningLayerState;
+  cgroup_qos?: HardeningLayerState;
 }
 
 export interface IsolatedCapabilities {
@@ -148,8 +149,6 @@ export interface IsolatedCapabilities {
   message?: string;
   setpriv_available?: boolean;
   userns_available?: boolean;
-  commit_supported: boolean;
-  diff_supported: boolean;
   hardening?: HardeningStatus;
 }
 

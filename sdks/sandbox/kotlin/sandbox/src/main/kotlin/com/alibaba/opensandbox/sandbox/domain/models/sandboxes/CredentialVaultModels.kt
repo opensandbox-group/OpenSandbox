@@ -372,7 +372,7 @@ class CredentialSubstitution private constructor(
 /**
  * Credential Vault auth rule. [type] selects one of the five static kinds;
  * leaving it null selects the typeless exchange form (OSEP-0025), which
- * carries only a [credential] reference to an exchange-sourced credential.
+ * carries a [credential] reference and an optional [bodyDigest].
  * The egress rejects shapes mixing the two.
  */
 class CredentialAuth private constructor(
@@ -381,6 +381,7 @@ class CredentialAuth private constructor(
     val name: String?,
     val headers: List<CustomHeaderEntry>?,
     val substitutions: List<CredentialSubstitution>?,
+    val bodyDigest: String?,
 ) {
     enum class Type {
         BEARER,
@@ -424,6 +425,7 @@ class CredentialAuth private constructor(
         private var name: String? = null
         private var headers: List<CustomHeaderEntry>? = null
         private var substitutions: List<CredentialSubstitution>? = null
+        private var bodyDigest: String? = null
 
         fun type(type: Type): Builder {
             this.type = type
@@ -433,6 +435,13 @@ class CredentialAuth private constructor(
         fun credential(credential: String): Builder {
             require(credential.isNotBlank()) { "Credential auth credential cannot be blank" }
             this.credential = credential
+            return this
+        }
+
+        /** Resolves exchange credentials against the buffered SHA-256 body digest. */
+        fun bodyDigest(bodyDigest: String): Builder {
+            require(bodyDigest == "sha256") { "Credential body digest must be sha256" }
+            this.bodyDigest = bodyDigest
             return this
         }
 
@@ -467,11 +476,19 @@ class CredentialAuth private constructor(
                 }
                 if (name != null || headers != null || substitutions != null) {
                     throw IllegalArgumentException(
-                        "The typeless exchange auth form carries only credential; name, headers, and substitutions require a static type",
+                        "Credential auth name, headers, and substitutions require a static type",
                     )
                 }
-                return CredentialAuth(type = null, credential = credential, name = null, headers = null, substitutions = null)
+                return CredentialAuth(
+                    type = null,
+                    credential = credential,
+                    name = null,
+                    headers = null,
+                    substitutions = null,
+                    bodyDigest = bodyDigest,
+                )
             }
+            require(bodyDigest == null) { "Body digest requires typeless exchange auth" }
             when (typeValue) {
                 Type.BEARER, Type.BASIC -> {
                     if (credential == null) {
@@ -496,6 +513,7 @@ class CredentialAuth private constructor(
                 name = name,
                 headers = headers,
                 substitutions = substitutions,
+                bodyDigest = null,
             )
         }
     }
@@ -715,8 +733,11 @@ class CredentialMetadata(
 class CredentialAuthMetadata(
     val type: String?,
     val name: String?,
-    val credential: String? = null,
-)
+    val credential: String?,
+    val bodyDigest: String?,
+) {
+    constructor(type: String?, name: String?, credential: String? = null) : this(type, name, credential, null)
+}
 
 /**
  * Sanitized binding metadata returned by Credential Vault.

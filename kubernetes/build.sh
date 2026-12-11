@@ -22,14 +22,13 @@ build_arg_if_set() {
     fi
 }
 
-# Default values
 TAG=${TAG:-latest}
 COMPONENT=${COMPONENT:-controller}
 PUSH=${PUSH:-true}
 GHCR_REPO=${GHCR_REPO:-}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/${COMPONENT}-image-metadata.json}
 BUILD_ARGS=()
-for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS; do
+for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS APT_MIRROR; do
     build_arg_if_set "${name}"
 done
 BUILD_ARGS+=(--build-arg "COMMIT_ID=$(git rev-parse --short HEAD)")
@@ -39,7 +38,6 @@ mkdir -p "$(dirname "${BUILD_METADATA_FILE}")"
 DOCKERHUB_REPO="opensandbox"
 ACR_REPO="sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox"
 
-# Component specific settings
 DOCKERFILE="Dockerfile"
 if [ "$COMPONENT" == "controller" ]; then
     IMAGE_NAME="controller"
@@ -51,6 +49,9 @@ elif [ "$COMPONENT" == "image-committer" ]; then
     IMAGE_NAME="image-committer"
     BUILD_ARG=""
     DOCKERFILE="Dockerfile.image-committer"
+    for name in NERDCTL_VERSION NERDCTL_DOWNLOAD_BASE NERDCTL_SHA256_AMD64 NERDCTL_SHA256_ARM64; do
+        build_arg_if_set "${name}"
+    done
 else
     echo "Error: Unknown component: $COMPONENT"
     echo "Available components: controller, task-executor, image-committer"
@@ -64,7 +65,6 @@ echo "Tag: $TAG"
 echo "Push: $PUSH"
 echo "========================================="
 
-# Build for multiple platforms
 PLATFORMS="linux/amd64,linux/arm64"
 
 if [ "$PUSH" == "true" ]; then
@@ -73,7 +73,6 @@ if [ "$PUSH" == "true" ]; then
         IMAGE_TAGS+=(-t "${GHCR_REPO}/${IMAGE_NAME}:${TAG}")
     fi
 
-    # Build and push to registry
     docker buildx build \
         --platform $PLATFORMS \
         $BUILD_ARG \
@@ -93,7 +92,6 @@ if [ "$PUSH" == "true" ]; then
     fi
     echo "========================================="
 else
-    # Build only (for local testing)
     docker buildx build \
         --platform linux/amd64 \
         $BUILD_ARG \

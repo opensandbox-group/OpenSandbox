@@ -12,45 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package fastsandboxnft builds and applies the per-subject nftables ruleset for the
-// fast-sandbox egress profile. It is a new layer on top of the egress
-// engines: pkg/nftables, pkg/dnsproxy, and pkg/credentialvault are untouched.
-//
-// Enforcement model (Pod netns):
-//
-//	table inet opensandbox-fast-sandbox
-//	  chain mark { hook prerouting, priority 0 }      <- per-subject allow marks
-//	    ip saddr <ip> jump mark_<id>                  <- one rule per subject
-//	  chain mark_<id> (regular chain)                 <- what to mark
-//	    ip daddr @subj_<id>_allow_v4 meta mark set 0x2
-//	    ip daddr @subj_<id>_dyn_v4    meta mark set 0x2
-//	    (default-allow subjects: unconditional mark)
-//	  chain dispatch { hook forward, policy ACCEPT }  <- master chain
-//	    ct state established,related accept           <- return traffic
-//	    tcp/udp dport 853 drop                        <- DoT bypass blocked
-//	    ip saddr <ip> jump subj_<id>                  <- one rule per subject
-//	    meta mark & 0x2 != 0x2 drop                   <- fail-closed tail
-//	  chain subj_<id> (regular chain)                 <- deny sets and port rules
-//	    ip daddr @subj_<id>_deny_v4/v6 drop
-//
-// Dispatch matches the sandbox source IP only — never iifname: with
-// net.bridge.bridge-nf-call-iptables=1 (the fast-sandbox Firecracker bridge
-// topology), frames entering the bridge destined to the bridge itself are
-// pulled into the IP stack with skb->dev = the BRIDGE, so an iifname match on
-// the pod-side veth would never fire. Source-IP unforgeability rests on IPAM
-// (per-sandbox unique IP) and the sandbox lacking NET_ADMIN/NET_RAW.
-//
-// NO explicit accept verdicts exist in the forward path: with
-// net.bridge.bridge-nf-call-iptables=1 (the fast-sandbox Firecracker bridge
-// topology), an accept verdict from the forward hook returns the frame to the
-// bridge L2 path — a frame whose destination is the bridge itself is then
-// treated as local delivery and dropped, so postrouting (SNAT) is never
-// reached. Only "not hitting a drop rule" lets the frame continue IP routing.
-// The master chain therefore defaults to ACCEPT and drops everything that was
-// not explicitly marked as allowed in prerouting; per-subject allow/dyn set
-// members are marked there. Unregistered sources and deny-first subjects are
-// unmarked and dropped by the tail, so fail-closed is preserved. Mark 0x2 is
-// distinct from the DNS proxy's SO_MARK 0x1 bypass (pkg/constants MarkValue).
+// Package fastsandboxnft applies source-IP-scoped enforcement in the Fast Sandbox Pod namespace.
+// Bridge netfilter reports the bridge as ingress device, so dispatch cannot match the sandbox veth.
+// Source-IP integrity relies on IPAM and withholding NET_ADMIN/NET_RAW from sandboxes.
+// Explicit forward accepts can bypass IP postrouting in this topology; mark allowed traffic in prerouting and drop unmarked traffic.
+// Mark 0x2 is distinct from DNS proxy SO_MARK 0x1; DNATed MITM traffic is enforced through INPUT.
 package fastsandboxnft
 
 import (
@@ -63,7 +29,10 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
@@ -95,11 +64,19 @@ const (
 	inputChain     = "input"
 	inputPriority  = 0
 	dynSetTimeoutS = 360
-	// nftTTLSlackSec is added to the DNS TTL before clamping (mirrors
-	// pkg/nftables so both profiles behave identically).
-	nftTTLSlackSec = 60
-	minTTLSec      = 60
-	maxTTLSec      = 360
+
+	// Master verdict maps and MITM direct-gateway drop sets give O(1) packet
+	// dispatch and O(1) per-subject removal (delete element + delete chain +
+	// delete set in one plain `nft -f -` transaction, without rebuilding the
+	// whole table or invoking `nft -a -e` handle dumps).
+	dispatchV4Map   = "dispatch_v4"
+	dispatchV6Map   = "dispatch_v6"
+	markingV4Map    = "marking_v4"
+	markingV6Map    = "marking_v6"
+	mitmInputV4Map  = "mitm_input_v4"
+	mitmInputV6Map  = "mitm_input_v6"
+	mitmGwDropV4Set = "mitm_gw_drop_v4"
+	mitmGwDropV6Set = "mitm_gw_drop_v6"
 
 	dohBlockV4Set = "doh_block_v4"
 	dohBlockV6Set = "doh_block_v6"
@@ -108,11 +85,12 @@ const (
 	upstreamProxyV6Set = "upstream_proxy_v6"
 )
 
-// Runner executes an nft script; the default invokes `nft -f -`.
+// Runner executes an nft script; nil selects DefaultRunner.
 type Runner func(ctx context.Context, script string) ([]byte, error)
 
-// DefaultRunner runs the script through `nft -f -`.
-func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+var defaultNetlinkRunner = nftnetlink.NewRunner(cliRunner)
+
+func cliRunner(ctx context.Context, script string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
 	output, err := cmd.CombinedOutput()
@@ -120,6 +98,11 @@ func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
 		return output, fmt.Errorf("nft apply failed: %w (output: %s)", err, strings.TrimSpace(string(output)))
 	}
 	return output, nil
+}
+
+// DefaultRunner runs hot-path scripts via direct netlink with `nft -f -` fallback.
+func DefaultRunner(ctx context.Context, script string) ([]byte, error) {
+	return defaultNetlinkRunner(ctx, script)
 }
 
 // ErrUnknownSubject is returned when an operation targets a subject whose
@@ -135,6 +118,8 @@ var ErrLeaseRejected = fmt.Errorf("fastsandboxnft: DNS lease rejected by the ins
 // every table (re)build; ApplyAlwaysRulesReload also re-swaps
 // PortFloorDenyRanges at runtime.
 type Options struct {
+	DropTelemetry *droptelemetry.Runtime
+
 	// BlockDoH443 drops TCP 443 to the DoH blocklist (or all TCP 443 when
 	// no blocklist is provided — strict mode). Same semantics as the sidecar
 	// profile's OPENSANDBOX_EGRESS_BLOCK_DOH_443: the rules are global, in
@@ -223,6 +208,11 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 	if len(opts) > 0 {
 		a.opts = opts[0]
 	}
+	if a.opts.DropTelemetry != nil {
+		a.run = func(ctx context.Context, script string) ([]byte, error) {
+			return a.opts.DropTelemetry.Wrap(droptelemetry.Runner(r), dropReasons(script))(ctx, script)
+		}
+	}
 	return a
 }
 
@@ -238,6 +228,8 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 func (a *Applier) ApplyReset(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	var b strings.Builder
 	if err := a.writeTableHeader(&b); err != nil {
 		return err
@@ -270,13 +262,18 @@ func (a *Applier) recordRuleCountLocked() {
 
 // applyWithMissingTableFallback runs the script; if the batch fails because
 // `delete table` targets a missing table (e.g. first boot, or a prior reset
-// already removed it), retry without the delete line. Mirrors the sidecar
-// manager's fallback.
+// already removed it), retry without the delete line, with the same helpers
+// as the sidecar manager's fallback.
 func (a *Applier) applyWithMissingTableFallback(ctx context.Context, script string) error {
 	if _, err := a.run(ctx, script); err == nil {
 		return nil
-	} else if missingTable(err) {
-		if fallback := removeDeleteTableLine(script); fallback != script {
+	} else if nftables.IsMissingTableError(err, TableName) {
+		if ctx.Err() != nil {
+			return err
+		}
+		ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+		defer finish()
+		if fallback := nftables.RemoveDeleteTableLine(script, TableName); fallback != script {
 			if _, retryErr := a.run(ctx, fallback); retryErr == nil {
 				return nil
 			}
@@ -299,17 +296,27 @@ func (a *Applier) applyWithMissingTableFallback(ctx context.Context, script stri
 // closed on rebind; this closes the nft layer, which keeps the old allow sets
 // otherwise.)
 func (a *Applier) ApplyDenyFirst(ctx context.Context, s subject.Subject, att actionhandler.NetworkAttachment) error {
+	return a.ApplyDenyFirstWithExtra(ctx, s, att, "")
+}
+
+// ApplyDenyFirstWithExtra installs deny-first rules for s and, when extraScript
+// is non-empty, appends it to the same atomic nft -f - transaction (used to
+// fold O(1) MITM set/map element updates into the deny-first batch).
+func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject, att actionhandler.NetworkAttachment, extraScript string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	att = normalizeAttachment(att)
 	var b strings.Builder
 	if !a.tableReady {
+		var finish func()
+		ctx, finish = a.opts.DropTelemetry.BeginReplacement(ctx)
+		defer finish()
 		if err := a.writeTableHeader(&b); err != nil {
 			return err
 		}
-		a.tableReady = true
 	}
-	if _, ok := a.subjects[s]; ok {
-		if err := writeSubjectResetFragment(&b, s, att, a.opts.MitmRedirectPort); err != nil {
+	if prev, ok := a.subjects[s]; ok {
+		if err := writeSubjectResetFragment(&b, s, prev.att, att, a.opts.MitmRedirectPort); err != nil {
 			return err
 		}
 	} else {
@@ -317,12 +324,16 @@ func (a *Applier) ApplyDenyFirst(ctx context.Context, s subject.Subject, att act
 			return err
 		}
 	}
+	if extraScript != "" {
+		b.WriteString(extraScript)
+	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
 		// The batch is atomic: on failure nothing was installed, so keep the
 		// flag consistent (the controller retries).
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDenyFirst)
 		return err
 	}
+	a.tableReady = true
 	a.subjects[s] = installedSubject{att: att}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
 	a.recordRuleCountLocked()
@@ -413,36 +424,63 @@ func (a *Applier) trackDynamicIPs(s subject.Subject, ips []nftables.ResolvedIP) 
 		if st.dyn == nil {
 			st.dyn = make(map[netip.Addr]time.Time)
 		}
-		st.dyn[addr] = now.Add(clampTTL(r.TTL))
+		st.dyn[addr] = now.Add(nftables.ClampTTL(r.TTL))
 	}
 }
 
-// Remove deletes a subject's enforcement. nftables deletes rules only by
-// handle (no handle-less match), and verdict maps cannot jump to chains
-// (EOPNOTSUPP on add element), so the master-chain dispatch rule cannot be
-// removed per subject. Instead the whole table is rebuilt from the remaining
-// in-memory state in one atomic transaction — deterministic and O(n), which
-// is fine at the target density (removals are rare). Removing the last
-// subject swaps in the empty master drop chain (fail-closed, never a bare
-// table).
+// Remove deletes a subject's enforcement in one O(1) atomic `nft -f -`
+// transaction: remove its master verdict-map/set elements (dropping all
+// references to its chains), flush and delete its per-subject chains, then
+// delete its per-subject sets. Removing the last subject leaves the fail-closed
+// master chains and empty maps intact. If the incremental transaction fails for
+// a non-canceled error (e.g. ENOENT/EBUSY after external table desync), Remove
+// falls back to a deterministic full table rebuild of the remaining subjects.
 //
 // The in-memory state mutates only AFTER the transaction commits: a failed
 // removal must stay retryable, since a subject forgotten from the map while
-// its kernel rules survive would turn the retry into a no-op that leaves the
-// stale same-IP dispatch rule first-match ahead of any successor.
+// its kernel entries survive would turn the retry into a no-op that blocks
+// reuse of the same IP by a successor.
 func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, ok := a.subjects[s]; !ok {
+	inst, ok := a.subjects[s]
+	if !ok {
 		return nil
 	}
+	var b strings.Builder
+	writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
+	if _, err := a.run(ctx, b.String()); err != nil {
+		if ctx.Err() != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
+			return err
+		}
+		log.Warnf("fastsandboxnft: incremental remove for %s failed (%v); falling back to full table rebuild", s, err)
+		if rebuildErr := a.rebuildWithoutSubjectLocked(ctx, s); rebuildErr != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
+			return rebuildErr
+		}
+	}
+	delete(a.subjects, s)
+	delete(a.states, s)
+	a.tableReady = true
+	a.recordRuleCountLocked()
+	telemetry.RecordNftablesUpdate()
+	return nil
+}
+
+// rebuildWithoutSubjectLocked atomically replaces the entire table from
+// in-memory state excluding s, preserving remaining subjects' policies and
+// unexpired DNS leases. Callers must hold a.mu.
+func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subject.Subject) error {
+	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	var b strings.Builder
 	if err := a.writeTableHeader(&b); err != nil {
 		return err
 	}
 	now := a.now()
 	for subj, inst := range a.subjects {
-		if subj == s {
+		if subj == exclude {
 			continue
 		}
 		var err error
@@ -456,16 +494,7 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 		}
 		writeRemainingLeasesFragment(&b, subj, a.states[subj], now)
 	}
-	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
-		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
-		return err
-	}
-	delete(a.subjects, s)
-	delete(a.states, s)
-	a.tableReady = true
-	a.recordRuleCountLocked()
-	telemetry.RecordNftablesUpdate()
-	return nil
+	return a.applyWithMissingTableFallback(ctx, b.String())
 }
 
 // ApplyAlwaysRulesReload rebuilds the whole table (as Remove does) after an
@@ -484,6 +513,8 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy.PortRange, pols map[subject.Subject]*policy.NetworkPolicy) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
+	defer finish()
 	// Stage the floor into opts so the script builders emit it; revert on
 	// failure so the applier state matches what the kernel still enforces.
 	previousFloor := a.opts.PortFloorDenyRanges
@@ -531,47 +562,27 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	return nil
 }
 
-// missingTable reports whether an nft error means the table does not exist.
-func missingTable(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file") || strings.Contains(msg, "does not exist")
-}
-
-// removeDeleteTableLine strips the table-reset line from a failed script so
-// it can be retried on a fresh table (mirrors the sidecar manager).
-func removeDeleteTableLine(script string) string {
-	lines := strings.Split(script, "\n")
-	var filtered []string
-	for _, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), "delete table inet "+TableName) {
-			continue
-		}
-		filtered = append(filtered, l)
-	}
-	return strings.Join(filtered, "\n")
-}
-
-// ---------------------------------------------------------------------------
-// Script builders (pure string generation, unit-testable).
-// ---------------------------------------------------------------------------
-
-// writeTableHeader writes the idempotent table, the mark hook chain, the
-// master dispatch chain, and (with MITM) the input chain. The dispatch chain
-// policy is ACCEPT with an unmarked-drop tail: the forward path never issues
-// an explicit accept (bridge-netfilter semantics, see the package comment),
-// so allowed traffic is marked in prerouting and simply not dropped, while
-// unregistered/deny-first/unmarked traffic is dropped by the tail — fail
-// closed. The DoH-443 blocking rules (when enabled) are global — they live in
-// the master chain ahead of the dispatch jumps, so they apply to every
-// subject regardless of policy, matching the sidecar profile's semantics.
+// writeTableHeader writes the idempotent table, its master verdict maps/sets,
+// the mark hook chain, the master dispatch chain, and (with MITM) the input
+// chain. The dispatch chain policy is ACCEPT with an unmarked-drop tail: the
+// forward path never issues an explicit accept (bridge-netfilter semantics,
+// see the package comment), so allowed traffic is marked in prerouting and
+// simply not dropped, while unregistered/deny-first/unmarked traffic is dropped
+// by the tail — fail closed. The DoH-443 blocking rules (when enabled) are
+// global — they live in the master chain ahead of the dispatch vmaps, so they
+// apply to every subject regardless of policy, matching the sidecar profile's
+// semantics.
 func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
+	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
+	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, dispatchV6Map)
+	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, markingV4Map)
+	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, markingV6Map)
 	fmt.Fprintf(b, "add chain inet %s %s { type filter hook prerouting priority %d; }\n",
 		TableName, markChain, markPriority)
+	fmt.Fprintf(b, "add rule inet %s %s ip saddr vmap @%s\n", TableName, markChain, markingV4Map)
+	fmt.Fprintf(b, "add rule inet %s %s ip6 saddr vmap @%s\n", TableName, markChain, markingV6Map)
 	fmt.Fprintf(b, "add chain inet %s %s { type filter hook forward priority %d; policy accept; }\n",
 		TableName, dispatchChain, dispatchPriority)
 	if a.opts.UpstreamProxy != nil {
@@ -584,6 +595,10 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	// ct-status-DNAT packets (the intercepted HTTP(S) delivered locally) are
 	// dispatched. Pod's own traffic is never DNATed, so it never matches.
 	if a.opts.MitmRedirectPort > 0 {
+		fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, mitmInputV4Map)
+		fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, mitmInputV6Map)
+		fmt.Fprintf(b, "add set inet %s %s { type ipv4_addr . ipv4_addr; }\n", TableName, mitmGwDropV4Set)
+		fmt.Fprintf(b, "add set inet %s %s { type ipv6_addr . ipv6_addr; }\n", TableName, mitmGwDropV6Set)
 		fmt.Fprintf(b, "add chain inet %s %s { type filter hook input priority %d; policy accept; }\n",
 			TableName, inputChain, inputPriority)
 		if a.opts.UpstreamProxy != nil {
@@ -591,16 +606,29 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 		}
 		fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, inputChain)
 	}
-	if !a.opts.BlockDoH443 {
-		a.writePortFloorFragment(b)
-		writeFailClosedTail(b)
-		return nil
-	}
-	if err := a.writeDoHBlockFragment(b); err != nil {
-		return err
+	if a.opts.BlockDoH443 {
+		if err := a.writeDoHBlockFragment(b); err != nil {
+			return err
+		}
 	}
 	a.writePortFloorFragment(b)
+	fmt.Fprintf(b, "add rule inet %s %s ip saddr vmap @%s\n", TableName, dispatchChain, dispatchV4Map)
+	fmt.Fprintf(b, "add rule inet %s %s ip6 saddr vmap @%s\n", TableName, dispatchChain, dispatchV6Map)
 	writeFailClosedTail(b)
+	if a.opts.MitmRedirectPort > 0 {
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport %d ct status dnat ip saddr vmap @%s\n",
+			TableName, inputChain, a.opts.MitmRedirectPort, mitmInputV4Map)
+		fmt.Fprintf(b, "add rule inet %s %s tcp dport %d ct status dnat ip6 saddr vmap @%s\n",
+			TableName, inputChain, a.opts.MitmRedirectPort, mitmInputV6Map)
+		// Direct (non-DNATed) connections to the gateway MITM port must be
+		// dropped so default-allow sandboxes cannot bypass interception. Every
+		// subject input chain terminates with accept or drop, so DNATed traffic
+		// never falls through to these rules.
+		fmt.Fprintf(b, "add rule inet %s %s ip saddr . ip daddr @%s tcp dport %d drop\n",
+			TableName, inputChain, mitmGwDropV4Set, a.opts.MitmRedirectPort)
+		fmt.Fprintf(b, "add rule inet %s %s ip6 saddr . ip6 daddr @%s tcp dport %d drop\n",
+			TableName, inputChain, mitmGwDropV6Set, a.opts.MitmRedirectPort)
+	}
 	return nil
 }
 
@@ -648,7 +676,7 @@ func (a *Applier) writeDoHBlockFragment(b *strings.Builder) error {
 		// strict: drop all 443 when enabled but no blocklist provided
 		fmt.Fprintf(b, "add rule inet %s %s tcp dport 443 drop\n", TableName, dispatchChain)
 		if a.opts.MitmRedirectPort > 0 {
-			fmt.Fprintf(b, "add rule inet %s %s ct status dnat ct original proto-dst 443 drop\n", TableName, inputChain)
+			fmt.Fprintf(b, "add rule inet %s %s ct status dnat meta l4proto tcp ct original proto-dst 443 drop\n", TableName, inputChain)
 		}
 		return nil
 	}
@@ -659,7 +687,7 @@ func (a *Applier) writeDoHBlockFragment(b *strings.Builder) error {
 		}
 		fmt.Fprintf(b, "add rule inet %s %s ip daddr @%s tcp dport 443 drop\n", TableName, dispatchChain, dohBlockV4Set)
 		if a.opts.MitmRedirectPort > 0 {
-			fmt.Fprintf(b, "add rule inet %s %s ct status dnat ct original ip daddr @%s ct original proto-dst 443 drop\n",
+			fmt.Fprintf(b, "add rule inet %s %s ct status dnat meta l4proto tcp ct original ip daddr @%s ct original proto-dst 443 drop\n",
 				TableName, inputChain, dohBlockV4Set)
 		}
 	}
@@ -670,7 +698,7 @@ func (a *Applier) writeDoHBlockFragment(b *strings.Builder) error {
 		}
 		fmt.Fprintf(b, "add rule inet %s %s ip6 daddr @%s tcp dport 443 drop\n", TableName, dispatchChain, dohBlockV6Set)
 		if a.opts.MitmRedirectPort > 0 {
-			fmt.Fprintf(b, "add rule inet %s %s ct status dnat ct original ip6 daddr @%s ct original proto-dst 443 drop\n",
+			fmt.Fprintf(b, "add rule inet %s %s ct status dnat meta l4proto tcp ct original ip6 daddr @%s ct original proto-dst 443 drop\n",
 				TableName, inputChain, dohBlockV6Set)
 		}
 	}
@@ -679,28 +707,28 @@ func (a *Applier) writeDoHBlockFragment(b *strings.Builder) error {
 
 // writeSubjectDenyFirstFragment installs a subject in deny-first state:
 // empty static sets, a drop-only forward chain, NO prerouting marks (the
-// master-chain fail-closed tail drops all unmarked outbound), and the
-// dispatch rules keyed on the sandbox source IP. Applies against an existing
-// table (or right after the header).
+// master-chain fail-closed tail drops all unmarked outbound), and O(1)
+// verdict-map/set elements keyed on the sandbox source IP. Applies against an
+// existing table (or right after the header).
 func writeSubjectDenyFirstFragment(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, mitmPort int) error {
 	if err := writeSubjectSets(b, s, nil); err != nil {
 		return err
 	}
 	writeSubjectChain(b, s, mitmPort)
-	writeDispatchRule(b, s, att, mitmPort)
+	writeDispatchElements(b, s, att, mitmPort)
 	writeSubjectForwardDenyRules(b, s, nil, true)
 	writeSubjectInputVerdictRules(b, s, nil, mitmPort)
 	return nil
 }
 
 // writeSubjectInitialPolicyFragment installs a subject with full policy
-// content on a fresh table (used by rebuilds after Remove).
+// content on a fresh table (used by rebuilds).
 func writeSubjectInitialPolicyFragment(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, pol *policy.NetworkPolicy, mitmPort int) error {
 	if err := writeSubjectSets(b, s, pol); err != nil {
 		return err
 	}
 	writeSubjectChain(b, s, mitmPort)
-	writeDispatchRule(b, s, att, mitmPort)
+	writeDispatchElements(b, s, att, mitmPort)
 	writeSubjectForwardDenyRules(b, s, pol, false)
 	writeSubjectMarkRules(b, s, pol)
 	writeSubjectInputVerdictRules(b, s, pol, mitmPort)
@@ -709,14 +737,12 @@ func writeSubjectInitialPolicyFragment(b *strings.Builder, s subject.Subject, at
 
 // writeSubjectResetFragment force-resets an already-installed subject back to
 // deny-first: chain and all sets (static + dynamic) are FLUSHED (not deleted —
-// the master-chain dispatch rule references the chain, and deleting a
-// referenced chain/set fails with EBUSY) and the deny-first content is
-// re-added, with the dispatch rule for the (possibly changed) attachment.
-// Used on re-registration so a previous sandbox's policy, DNS leases, and
-// prerouting marks never survive. A dispatch rule from a previous attachment
-// key is harmless (a stale source key never matches; the same key yields an
-// identical duplicate rule with the same verdict).
-func writeSubjectResetFragment(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, mitmPort int) error {
+// the master verdict maps reference the chains, and deleting a referenced
+// chain/set fails with EBUSY) and the deny-first content is re-added. If the
+// subject moved to a different source IP or gateway, its stale master map/set
+// elements are deleted before installing the new attachment's entries so no
+// stale key leaks or blocks future O(1) Remove.
+func writeSubjectResetFragment(b *strings.Builder, s subject.Subject, prevAtt, att actionhandler.NetworkAttachment, mitmPort int) error {
 	fmt.Fprintf(b, "flush chain inet %s %s\n", TableName, subjectChain(s))
 	fmt.Fprintf(b, "flush chain inet %s %s\n", TableName, markChainName(s))
 	if mitmPort > 0 {
@@ -725,10 +751,41 @@ func writeSubjectResetFragment(b *strings.Builder, s subject.Subject, att action
 	for _, name := range allSetNames(s) {
 		fmt.Fprintf(b, "flush set inet %s %s\n", TableName, name)
 	}
-	writeDispatchRule(b, s, att, mitmPort)
+	prevIP, newIP := prevAtt.IP.Unmap(), att.IP.Unmap()
+	prevGW, newGW := prevAtt.Gateway.Unmap(), att.Gateway.Unmap()
+	if prevIP != newIP {
+		writeDeleteDispatchElements(b, prevAtt, mitmPort)
+	} else if mitmPort > 0 && prevGW != newGW && prevGW.IsValid() && prevGW.Is4() == prevIP.Is4() {
+		gwSet := mitmGwDropV6Set
+		if prevIP.Is4() {
+			gwSet = mitmGwDropV4Set
+		}
+		fmt.Fprintf(b, "delete element inet %s %s { %s . %s }\n", TableName, gwSet, prevIP, prevGW)
+	}
+	writeDispatchElements(b, s, att, mitmPort)
 	writeSubjectForwardDenyRules(b, s, nil, true)
 	writeSubjectInputVerdictRules(b, s, nil, mitmPort)
 	return nil
+}
+
+// writeSubjectRemoveFragment deletes a single subject in one atomic O(1)
+// transaction:
+//  1. delete master vmap/set elements referencing the subject's chains,
+//  2. flush and delete the subject's chains (releasing references to its sets),
+//  3. delete the subject's static and dynamic sets.
+func writeSubjectRemoveFragment(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, mitmPort int) {
+	writeDeleteDispatchElements(b, att, mitmPort)
+	fmt.Fprintf(b, "flush chain inet %s %s\n", TableName, subjectChain(s))
+	fmt.Fprintf(b, "delete chain inet %s %s\n", TableName, subjectChain(s))
+	fmt.Fprintf(b, "flush chain inet %s %s\n", TableName, markChainName(s))
+	fmt.Fprintf(b, "delete chain inet %s %s\n", TableName, markChainName(s))
+	if mitmPort > 0 {
+		fmt.Fprintf(b, "flush chain inet %s %s\n", TableName, subjectChainIn(s))
+		fmt.Fprintf(b, "delete chain inet %s %s\n", TableName, subjectChainIn(s))
+	}
+	for _, name := range allSetNames(s) {
+		fmt.Fprintf(b, "delete set inet %s %s\n", TableName, name)
+	}
 }
 
 // writeSubjectPolicySwapFragment atomically replaces a subject's chain rules
@@ -920,49 +977,72 @@ func writeSubjectPortRules(b *strings.Builder, chain string, rules []policy.Port
 	}
 }
 
-// writeDispatchRule adds the dispatch jumps for a subject: the forward-path
-// jump (master dispatch -> subject chain), the prerouting jump (mark chain ->
-// subject mark chain, where allow/dyn marks are set), and — with MITM — the
-// input dispatch. All match the sandbox source IP ONLY: with
-// net.bridge.bridge-nf-call-iptables=1 (the fast-sandbox Firecracker bridge
-// topology), frames entering the bridge destined to the bridge itself are
-// pulled into the IP stack with skb->dev = the BRIDGE, so any iifname match
-// on the pod-side veth would never fire and every rule would be inert. The
-// source IP is the dispatch key; unforgeability rests on IPAM (per-sandbox
-// unique IP) plus the sandbox lacking NET_ADMIN/NET_RAW, not on iifname. The
-// input dispatch additionally requires ct status dnat on the mitmproxy port,
-// so only intercepted traffic enters the input enforcement chain; a DIRECT
-// connection to the mitm port (no DNAT — a default-allow sandbox talking
-// proxy protocol to the gateway) falls through to a drop, closing the
-// transparent-interception bypass. Verdict maps cannot jump to chains
-// (EOPNOTSUPP on add element), so dispatch is a plain rule per subject;
-// removal rebuilds the table (see Remove).
-func writeDispatchRule(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, mitmPort int) {
-	if att.IP.Is4() {
-		fmt.Fprintf(b, "add rule inet %s %s ip saddr %s jump %s\n",
-			TableName, dispatchChain, att.IP, subjectChain(s))
-		fmt.Fprintf(b, "add rule inet %s %s ip saddr %s jump %s\n",
-			TableName, markChain, att.IP, markChainName(s))
+func normalizeAttachment(att actionhandler.NetworkAttachment) actionhandler.NetworkAttachment {
+	if att.IP.IsValid() {
+		att.IP = att.IP.Unmap()
+	}
+	if att.Gateway.IsValid() {
+		att.Gateway = att.Gateway.Unmap()
+	}
+	return att
+}
+
+// writeDispatchElements inserts the subject's O(1) master verdict-map and
+// MITM direct-gateway drop-set entries.
+func writeDispatchElements(b *strings.Builder, s subject.Subject, att actionhandler.NetworkAttachment, mitmPort int) {
+	ip := att.IP.Unmap()
+	gw := att.Gateway.Unmap()
+	if ip.Is4() {
+		fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+			TableName, dispatchV4Map, ip, subjectChain(s))
+		fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+			TableName, markingV4Map, ip, markChainName(s))
 		if mitmPort > 0 {
-			fmt.Fprintf(b, "add rule inet %s %s ip saddr %s tcp dport %d ct status dnat jump %s\n",
-				TableName, inputChain, att.IP, mitmPort, subjectChainIn(s))
-			if att.Gateway.IsValid() {
-				fmt.Fprintf(b, "add rule inet %s %s ip saddr %s ip daddr %s tcp dport %d drop\n",
-					TableName, inputChain, att.IP, att.Gateway, mitmPort)
+			fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+				TableName, mitmInputV4Map, ip, subjectChainIn(s))
+			if gw.IsValid() && gw.Is4() {
+				fmt.Fprintf(b, "add element inet %s %s { %s . %s }\n",
+					TableName, mitmGwDropV4Set, ip, gw)
 			}
 		}
 		return
 	}
-	fmt.Fprintf(b, "add rule inet %s %s ip6 saddr %s jump %s\n",
-		TableName, dispatchChain, att.IP, subjectChain(s))
-	fmt.Fprintf(b, "add rule inet %s %s ip6 saddr %s jump %s\n",
-		TableName, markChain, att.IP, markChainName(s))
+	fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+		TableName, dispatchV6Map, ip, subjectChain(s))
+	fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+		TableName, markingV6Map, ip, markChainName(s))
 	if mitmPort > 0 {
-		fmt.Fprintf(b, "add rule inet %s %s ip6 saddr %s tcp dport %d ct status dnat jump %s\n",
-			TableName, inputChain, att.IP, mitmPort, subjectChainIn(s))
-		if att.Gateway.IsValid() {
-			fmt.Fprintf(b, "add rule inet %s %s ip6 saddr %s ip6 daddr %s tcp dport %d drop\n",
-				TableName, inputChain, att.IP, att.Gateway, mitmPort)
+		fmt.Fprintf(b, "add element inet %s %s { %s : jump %s }\n",
+			TableName, mitmInputV6Map, ip, subjectChainIn(s))
+		if gw.IsValid() && gw.Is6() {
+			fmt.Fprintf(b, "add element inet %s %s { %s . %s }\n",
+				TableName, mitmGwDropV6Set, ip, gw)
+		}
+	}
+}
+
+// writeDeleteDispatchElements removes a subject's O(1) master verdict-map and
+// MITM direct-gateway drop-set entries.
+func writeDeleteDispatchElements(b *strings.Builder, att actionhandler.NetworkAttachment, mitmPort int) {
+	ip := att.IP.Unmap()
+	gw := att.Gateway.Unmap()
+	if ip.Is4() {
+		fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, dispatchV4Map, ip)
+		fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, markingV4Map, ip)
+		if mitmPort > 0 {
+			fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, mitmInputV4Map, ip)
+			if gw.IsValid() && gw.Is4() {
+				fmt.Fprintf(b, "delete element inet %s %s { %s . %s }\n", TableName, mitmGwDropV4Set, ip, gw)
+			}
+		}
+		return
+	}
+	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, dispatchV6Map, ip)
+	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, markingV6Map, ip)
+	if mitmPort > 0 {
+		fmt.Fprintf(b, "delete element inet %s %s { %s }\n", TableName, mitmInputV6Map, ip)
+		if gw.IsValid() && gw.Is6() {
+			fmt.Fprintf(b, "delete element inet %s %s { %s . %s }\n", TableName, mitmGwDropV6Set, ip, gw)
 		}
 	}
 }
@@ -980,7 +1060,7 @@ func writeResolvedIPsFragment(b *strings.Builder, s subject.Subject, ips []nftab
 		} else {
 			continue
 		}
-		nftables.WriteTimedElement(b, TableName, set, addr, clampTTL(r.TTL))
+		nftables.WriteTimedElement(b, TableName, set, addr, nftables.ClampTTL(r.TTL))
 	}
 }
 
@@ -1007,12 +1087,6 @@ func writeRemainingLeasesFragment(b *strings.Builder, s subject.Subject, st *ref
 		seconds := int((left + time.Second - 1) / time.Second)
 		fmt.Fprintf(b, "add element inet %s %s { %s timeout %ds }\n", TableName, set, addr, seconds)
 	}
-}
-
-func clampTTL(d time.Duration) time.Duration {
-	sec := int(d.Seconds()) + nftTTLSlackSec
-	sec = min(max(sec, minTTLSec), maxTTLSec)
-	return time.Duration(sec) * time.Second
 }
 
 // Subject names appear in nft identifiers: sanitize to [a-z0-9_].

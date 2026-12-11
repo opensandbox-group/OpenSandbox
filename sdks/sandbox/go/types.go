@@ -25,7 +25,6 @@ import (
 	"unicode/utf8"
 )
 
-// SandboxState represents the high-level lifecycle state of a sandbox.
 type SandboxState string
 
 const (
@@ -38,8 +37,6 @@ const (
 	StateFailed     SandboxState = "Failed"
 )
 
-// SandboxStatus provides detailed status information with lifecycle state
-// and transition details.
 type SandboxStatus struct {
 	State            SandboxState `json:"state"`
 	Reason           string       `json:"reason,omitempty"`
@@ -47,21 +44,16 @@ type SandboxStatus struct {
 	LastTransitionAt *time.Time   `json:"lastTransitionAt,omitempty"`
 }
 
-// ImageSpec describes the container image used to provision a sandbox.
 type ImageSpec struct {
 	URI  string     `json:"uri"`
 	Auth *ImageAuth `json:"auth,omitempty"`
 }
 
-// ImageAuth holds registry authentication credentials for private images.
 type ImageAuth struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
 
-// PlatformOS is the target operating system of a sandbox platform constraint.
-// The wire-level enum is enforced server-side; the constants below mirror the
-// spec so Go callers can avoid stringly-typed typos.
 type PlatformOS string
 
 const (
@@ -69,8 +61,6 @@ const (
 	OSWindows PlatformOS = "windows"
 )
 
-// PlatformArch is the target CPU architecture of a sandbox platform
-// constraint.
 type PlatformArch string
 
 const (
@@ -96,7 +86,6 @@ type PlatformSpec struct {
 // Common keys: "cpu" (e.g. "500m"), "memory" (e.g. "512Mi"), "gpu" (e.g. "1").
 type ResourceLimits map[string]string
 
-// Volume defines a storage mount for a sandbox.
 type Volume struct {
 	Name      string `json:"name"`
 	Host      *Host  `json:"host,omitempty"`
@@ -107,7 +96,6 @@ type Volume struct {
 	SubPath   string `json:"subPath,omitempty"`
 }
 
-// Host represents a host path bind mount backend.
 type Host struct {
 	Path string `json:"path"`
 }
@@ -132,7 +120,6 @@ type OSSFS struct {
 	AccessKeySecret string   `json:"accessKeySecret"`
 }
 
-// NetworkPolicy defines the egress network policy for a sandbox.
 type NetworkPolicy struct {
 	DefaultAction string        `json:"defaultAction,omitempty"`
 	Egress        []NetworkRule `json:"egress,omitempty"`
@@ -354,7 +341,7 @@ type CreateSandboxRequest struct {
 	// is required.
 	TemplateID       string                 `json:"templateId,omitempty"`
 	Timeout          *int                   `json:"timeout,omitempty"`
-	ResourceLimits   ResourceLimits         `json:"resourceLimits"`
+	ResourceLimits   ResourceLimits         `json:"resourceLimits,omitempty"`
 	ResourceRequests ResourceLimits         `json:"resourceRequests,omitempty"`
 	Env              map[string]string      `json:"env,omitempty"`
 	SecureAccess     bool                   `json:"secureAccess,omitempty"`
@@ -368,33 +355,43 @@ type CreateSandboxRequest struct {
 	Platform         *PlatformSpec          `json:"platform,omitempty"`
 }
 
-// AllocationMode identifies how the runtime allocated a sandbox.
+// MarshalJSON preserves explicitly empty limits and snapshot entrypoints while omitting nil.
+func (r CreateSandboxRequest) MarshalJSON() ([]byte, error) {
+	type wire CreateSandboxRequest
+	var limits *ResourceLimits
+	if r.ResourceLimits != nil {
+		limits = &r.ResourceLimits
+	}
+	var entrypoint *[]string
+	if len(r.Entrypoint) > 0 || (r.SnapshotID != "" && r.Entrypoint != nil) {
+		entrypoint = &r.Entrypoint
+	}
+	return json.Marshal(struct {
+		wire
+		ResourceLimits *ResourceLimits `json:"resourceLimits,omitempty"`
+		Entrypoint     *[]string       `json:"entrypoint,omitempty"`
+	}{wire(r), limits, entrypoint})
+}
+
 type AllocationMode string
 
 const (
-	// AllocationModePool indicates that the sandbox was allocated from a pool.
 	AllocationModePool AllocationMode = "pool"
 )
 
-// AllocationState describes the confirmed allocation state of a sandbox.
 type AllocationState string
 
 const (
-	// AllocationStateAllocated indicates that the pool allocation is active.
 	AllocationStateAllocated AllocationState = "allocated"
 )
 
-// AllocationSummary is the public summary of a confirmed active pool
-// allocation. It is present only when the runtime confirms an active pool
-// allocation.
+// AllocationSummary is present only for runtime-confirmed active pool allocations.
 type AllocationSummary struct {
 	Mode    AllocationMode  `json:"mode"`
 	PoolRef string          `json:"poolRef"`
 	State   AllocationState `json:"state"`
 }
 
-// SandboxInfo represents a runtime execution environment provisioned from a
-// container image, as returned by the lifecycle API.
 type SandboxInfo struct {
 	ID         string             `json:"id"`
 	Image      *ImageSpec         `json:"image,omitempty"`
@@ -432,7 +429,8 @@ const (
 	// SnapshotModeRootfsOnly preserves only the writable filesystem:
 	// restoring boots a fresh sandbox from the disk, the entrypoint re-runs,
 	// and resume moves from milliseconds to seconds. Requires the fast-sandbox
-	// backend with OCI-backed sandboxes; other backends reject the mode.
+	// backend; other backends reject the mode, and an unqualified fast-sandbox
+	// node fails the snapshot instead of silently producing a full artifact.
 	SnapshotModeRootfsOnly SnapshotMode = "rootfsOnly"
 )
 
@@ -462,7 +460,6 @@ type CreateSnapshotRequest struct {
 	Mode SnapshotMode `json:"mode,omitempty"`
 }
 
-// PaginationInfo contains pagination metadata for list responses.
 type PaginationInfo struct {
 	Page        int  `json:"page"`
 	PageSize    int  `json:"pageSize"`
@@ -471,7 +468,6 @@ type PaginationInfo struct {
 	HasNextPage bool `json:"hasNextPage"`
 }
 
-// ListSandboxesResponse is the paginated response from listing sandboxes.
 type ListSandboxesResponse struct {
 	Items      []SandboxInfo  `json:"items"`
 	Pagination PaginationInfo `json:"pagination"`
@@ -490,12 +486,12 @@ type ListSnapshotsOptions struct {
 	SandboxID string
 	Name      string
 	States    []SnapshotState
-	Page      int
-	PageSize  int
+	// Page number (1-based). Zero uses the server default.
+	Page int
+	// PageSize is the number of items per page. Zero uses the server default.
+	PageSize int
 }
 
-// Endpoint describes a public access endpoint for a service running inside
-// a sandbox.
 type Endpoint struct {
 	Endpoint string            `json:"endpoint"`
 	Headers  map[string]string `json:"headers,omitempty"`
@@ -542,16 +538,12 @@ const SandboxOriginHeader = "Open-Sandbox-Origin"
 type TemplatePhase string
 
 const (
-	// TemplatePhasePending indicates the build was accepted but not started.
-	TemplatePhasePending TemplatePhase = "Pending"
-	// TemplatePhaseBuilding indicates the golden-image build is in progress.
+	TemplatePhasePending  TemplatePhase = "Pending"
 	TemplatePhaseBuilding TemplatePhase = "Building"
 	// TemplatePhaseSucceeded indicates the build finished; the template can
 	// back sandbox creation.
 	TemplatePhaseSucceeded TemplatePhase = "Succeeded"
-	// TemplatePhaseFailed indicates the build failed; see
-	// TemplateStatus.Message.
-	TemplatePhaseFailed TemplatePhase = "Failed"
+	TemplatePhaseFailed    TemplatePhase = "Failed"
 )
 
 // TemplateFormat is the storage encoding of a template's produced snapshot
@@ -574,7 +566,6 @@ type TemplateReadiness struct {
 	WarmupSeconds *int `json:"warmupSeconds,omitempty"`
 }
 
-// TemplateStatus is the build status of a fsb template.
 type TemplateStatus struct {
 	Phase TemplatePhase `json:"phase"`
 	// ManifestRef is the published S3 manifest reference or immutable OCI reference;
@@ -608,11 +599,8 @@ type CreateTemplateRequest struct {
 	// as /etc/sandbox-init.env in the guest; literal values only). The source
 	// image's own OCI Config.Env is inherited; an env with the same name
 	// overrides the inherited value. Names must be valid shell variable names.
-	Env map[string]string `json:"env,omitempty"`
-	// Metadata is custom key-value metadata for management, filtering, and
-	// tagging.
-	Metadata map[string]string `json:"metadata,omitempty"`
-	// Readiness is the build-side readiness gate.
+	Env       map[string]string  `json:"env,omitempty"`
+	Metadata  map[string]string  `json:"metadata,omitempty"`
 	Readiness *TemplateReadiness `json:"readiness,omitempty"`
 	// Format is the storage encoding of the produced snapshot set. Defaults
 	// to overlaybd.
@@ -637,33 +625,28 @@ type TemplateInfo struct {
 	Readiness      *TemplateReadiness `json:"readiness,omitempty"`
 }
 
-// ListTemplatesOptions configures filtering and pagination for ListTemplates.
 type ListTemplatesOptions struct {
 	// Metadata filters by key-value metadata (AND logic).
 	Metadata map[string]string
-	// Page number (1-based). Defaults to 1.
+	// Page number (1-based). Zero uses the server default.
 	Page int
-	// PageSize is the number of items per page (1-200). Defaults to 20.
+	// PageSize is the number of items per page (1-200). Zero uses the server default.
 	PageSize int
 }
 
-// ListTemplatesResponse is the paginated response from listing templates.
 type ListTemplatesResponse struct {
 	Items      []TemplateInfo `json:"items"`
 	Pagination PaginationInfo `json:"pagination"`
 }
 
-// RenewExpirationRequest is the request body for renewing sandbox expiration.
 type RenewExpirationRequest struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
-// RenewExpirationResponse is the response from renewing sandbox expiration.
 type RenewExpirationResponse struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
-// PolicyStatusResponse is the response from the egress policy endpoints.
 type PolicyStatusResponse struct {
 	Status          string         `json:"status,omitempty"`
 	Mode            string         `json:"mode,omitempty"`
@@ -672,7 +655,6 @@ type PolicyStatusResponse struct {
 	Policy          *NetworkPolicy `json:"policy,omitempty"`
 }
 
-// CredentialSourceType is the credential source discriminator.
 type CredentialSourceType string
 
 const (
@@ -708,8 +690,6 @@ func (s CredentialSource) MarshalJSON() ([]byte, error) {
 	return json.Marshal(source)
 }
 
-// Credential is a sandbox-local Credential Vault credential create/update
-// model.
 type Credential struct {
 	Name   string           `json:"name"`
 	Source CredentialSource `json:"source"`
@@ -734,7 +714,6 @@ type CredentialMatch struct {
 	Paths   []string `json:"paths,omitempty"`
 }
 
-// CustomHeaderEntry describes one custom header injection rule.
 type CustomHeaderEntry struct {
 	Name       string `json:"name"`
 	Credential string `json:"credential"`
@@ -758,7 +737,6 @@ type CredentialSubstitution struct {
 	In          []CredentialSubstitutionSurface `json:"in"`
 }
 
-// CredentialAuthType is the Credential Vault auth discriminator.
 type CredentialAuthType string
 
 const (
@@ -770,17 +748,16 @@ const (
 )
 
 // CredentialAuth configures how a binding injects credential material.
-// Static kinds set Type; the typeless exchange form sets only Credential.
+// Static kinds set Type. Typeless exchange auth sets Credential and optionally BodyDigest.
 type CredentialAuth struct {
 	Type          CredentialAuthType       `json:"type,omitempty"`
 	Credential    string                   `json:"credential,omitempty"`
+	BodyDigest    string                   `json:"bodyDigest,omitempty"`
 	Name          string                   `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry      `json:"headers,omitempty"`
 	Substitutions []CredentialSubstitution `json:"substitutions,omitempty"`
 }
 
-// CredentialBinding is a sandbox-local Credential Vault binding create/update
-// model.
 type CredentialBinding struct {
 	Name  string          `json:"name"`
 	Match CredentialMatch `json:"match"`
@@ -828,20 +805,22 @@ type CredentialMetadata struct {
 }
 
 // CredentialAuthMetadata is sanitized auth metadata. Static kinds carry
-// Type (Name for apiKey); the typeless form carries only Credential.
+// Type (Name for apiKey). Typeless exchange auth can carry Credential and BodyDigest.
 type CredentialAuthMetadata struct {
 	Type       string `json:"type,omitempty"`
 	Name       string `json:"name,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	BodyDigest string `json:"bodyDigest,omitempty"`
 }
 
-// MarshalJSON enforces the sanitized shape symmetrically: credential only
-// when typeless, name only when typed.
+// MarshalJSON keeps credential and digest fields exclusive to typeless auth
+// and the name field exclusive to typed auth.
 func (m CredentialAuthMetadata) MarshalJSON() ([]byte, error) {
 	type credentialAuthMetadata CredentialAuthMetadata
 	out := credentialAuthMetadata(m)
 	if out.Type != "" {
 		out.Credential = ""
+		out.BodyDigest = ""
 	} else {
 		out.Name = ""
 	}
@@ -984,6 +963,8 @@ type CommandStatusResponse struct {
 // incremental log polling.
 type CommandLogsResponse struct {
 	Output string
+	// Cursor is a byte offset into the combined output, pointing past the
+	// bytes returned in Output.
 	Cursor int64
 }
 
@@ -1050,4 +1031,14 @@ type Metrics struct {
 	MemTotalMB float64 `json:"mem_total_mib"`
 	MemUsedMB  float64 `json:"mem_used_mib"`
 	Timestamp  int64   `json:"timestamp"`
+}
+
+// MetricsWithThrottling extends a resource snapshot with allocation-relative
+// CPU throttling counters. A nil field indicates an unavailable counter.
+type MetricsWithThrottling struct {
+	Metrics
+	CPUNrThrottled           *int64 `json:"cpu_nr_throttled,omitempty"`
+	CPUThrottledUsec         *int64 `json:"cpu_throttled_usec,omitempty"`
+	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
+	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
 }

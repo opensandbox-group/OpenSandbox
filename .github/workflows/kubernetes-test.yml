@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.25'
+  GO_VERSION: '1.26.11'
 
 jobs:
   changes:
@@ -46,7 +46,7 @@ jobs:
       - name: Run core e2e tests
         working-directory: kubernetes
         run: |
-          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }}
+          make test-e2e-core KIND_K8S_VERSION=v${{ matrix.version }} KEEP_KIND_CLUSTER=1
 
   controller-e2e-pause-resume:
     name: Controller E2E PauseResume (Kubernetes v${{ matrix.version }})
@@ -70,7 +70,7 @@ jobs:
       - name: Run pause-resume e2e tests
         working-directory: kubernetes
         run: |
-          make test-e2e-pause-resume KIND_K8S_VERSION=v${{ matrix.version }}
+          make test-e2e-pause-resume KIND_K8S_VERSION=v${{ matrix.version }} KEEP_KIND_CLUSTER=1
 
   test:
     needs: changes
@@ -83,7 +83,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.25.0'
+          go-version: '1.26.11'
           cache-dependency-path: kubernetes/go.sum
 
       - name: Check gofmt

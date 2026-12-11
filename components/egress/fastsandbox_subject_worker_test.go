@@ -73,7 +73,7 @@ func waitLifecycleIdle(t *testing.T, s *fastSandboxPolicyServer, h *mitmproxy.Su
 		}
 		require.NoError(t, json.Unmarshal(body, &response))
 		s.mu.Lock()
-		queued := len(s.subjectDrain.queue)
+		queued := s.subjectDrain.queue.fifo.Len()
 		s.mu.Unlock()
 		return response.LastSequence == sequence && queued == 0
 	}, 5*time.Second, 10*time.Millisecond)
@@ -168,13 +168,13 @@ func TestFastSandboxSubjectDrainAbsentRemoveUsesMirror(t *testing.T) {
 			require.NotContains(t, s.subjectDrain.fences, subj, "REMOVE clears the residual drain mirror")
 			require.NotContains(t, s.rebinds, subj)
 			if mirrored {
-				require.Len(t, s.subjectDrain.queue, 1)
-				intent := s.subjectDrain.queue[0]
+				require.Len(t, s.subjectDrain.queue.contents(), 1)
+				intent := s.subjectDrain.queue.contents()[0]
 				require.True(t, intent.unload)
 				require.Equal(t, old, intent.fence)
 				require.Equal(t, lifecycleTarget(t, testUID, testFenceR, testFenceA), intent.target)
 			} else {
-				require.Empty(t, s.subjectDrain.queue, "never unload an unregistered expectedNew generation")
+				require.Empty(t, s.subjectDrain.queue.contents(), "never unload an unregistered expectedNew generation")
 			}
 		})
 	}
@@ -236,7 +236,7 @@ func TestFastSandboxSubjectDrainPurgeFailureDefersUnload(t *testing.T) {
 				waitLifecycleIdle(t, s, h, sequence)
 				s.mu.Lock()
 				mirrored, exists := s.subjectDrain.fences[subj]
-				queued := len(s.subjectDrain.queue)
+				queued := s.subjectDrain.queue.fifo.Len()
 				s.mu.Unlock()
 				require.Equal(t, !reset, exists)
 				if !reset {
@@ -417,7 +417,7 @@ func testSubjectDrainSlowIPC(t *testing.T, beforeConsume bool) {
 		t.Fatal("actions or relays blocked on lifecycle IPC")
 	}
 	s.mu.Lock()
-	queued := len(s.subjectDrain.queue)
+	queued := s.subjectDrain.queue.fifo.Len()
 	s.mu.Unlock()
 	require.Equal(t, 4, queued, "duplicate SET, Unload, Register and latest install must remain queued during Reconcile")
 	fault.mu.Lock()
@@ -507,7 +507,7 @@ func TestFastSandboxSubjectDrainIgnoresZeroFence(t *testing.T) {
 	// zero old fence; it must not fabricate an Unload or touch the mirror.
 	s.recordSubjectIntentLocked(subj, subject.Fencing{}, true)
 	s.recordSubjectIntentLocked(subj, subject.Fencing{}, false)
-	require.Empty(t, s.subjectDrain.queue)
+	require.Empty(t, s.subjectDrain.queue.contents())
 	require.Equal(t, real, s.subjectDrain.fences[subj])
 }
 
@@ -597,7 +597,8 @@ func TestFastSandboxSubjectDrainDisabledAndStaleIntents(t *testing.T) {
 	s.mu.Lock()
 	stale := fastSandboxSubjectIntent{subj: subject.FromSandboxUID(testUID), fence: subject.Fencing{RuntimeInstanceID: "old", AttachmentID: "old"}, target: lifecycleTarget(t, testUID, "old", "old")}
 	unload := fastSandboxSubjectIntent{subj: subject.FromSandboxUID(testUID), fence: subject.Fencing{RuntimeInstanceID: testFenceR, AttachmentID: testFenceA}, target: lifecycleTarget(t, testUID, testFenceR, testFenceA), unload: true}
-	s.subjectDrain.queue = append(s.subjectDrain.queue, stale, unload)
+	s.subjectDrain.queue.push(stale)
+	s.subjectDrain.queue.push(unload)
 	s.subjectDrain.signal()
 	s.mu.Unlock()
 	waitLifecycleIdle(t, s, h, 1)
@@ -811,7 +812,7 @@ func TestFastSandboxSubjectSnapshotBindingAndReplay(t *testing.T) {
 	waitSubjectKnown(t, next, newTarget, false)
 	s.mu.Lock()
 	require.Nil(t, s.subjectDrain.snapshots[subject.FromSandboxUID(testUID)])
-	for _, intent := range s.subjectDrain.queue {
+	for _, intent := range s.subjectDrain.queue.contents() {
 		require.NotEqual(t, newTarget, intent.target)
 	}
 	s.mu.Unlock()
@@ -839,6 +840,11 @@ type snapshotFault struct {
 
 func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, outcome, failOperation string) (*snapshotFault, mitmproxy.SubjectRevisionIPCConfig) {
 	t.Helper()
+	return startSnapshotFaultForUID(t, h, testUID, outcome, failOperation)
+}
+
+func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, uid, outcome, failOperation string) (*snapshotFault, mitmproxy.SubjectRevisionIPCConfig) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "si-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
@@ -863,12 +869,13 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 		fault.mu.Lock()
 		fault.events = append(fault.events, event)
 		firstPrepare := false
-		if event.Target.SubjectKey == "s-"+testUID && strings.HasSuffix(event.Path, "/prepare") {
+		isTarget := event.Target.SubjectKey == "s-"+uid
+		if isTarget && strings.HasSuffix(event.Path, "/prepare") {
 			fault.prepareCount++
 			firstPrepare = fault.prepareCount == 1
 		}
 		duplicateCommit := false
-		if event.Target.SubjectKey == "s-"+testUID && event.Path == "/v2/revisions/commit" {
+		if isTarget && event.Path == "/v2/revisions/commit" {
 			fault.commitCount++
 			duplicateCommit = fault.commitCount == 2
 		}
@@ -880,7 +887,6 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			fault.once.Do(func() { close(fault.reached) })
 			return
 		}
-		isTarget := event.Target.SubjectKey == "s-"+testUID
 		if failOperation == "prepare-disconnect" && isTarget {
 			if firstPrepare {
 				connection, _, err := w.(http.Hijacker).Hijack()
@@ -922,15 +928,21 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 				}
 			}
 		}
-		if isTarget && failOperation == "readiness" && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		if isTarget && (failOperation == "readiness" || failOperation == "vault-write") && event.Path == "/v2/revisions/prepare" && !firstPrepare {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
 			case <-r.Context().Done():
 				return
 			}
+			if failOperation == "vault-write" && outcome != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": outcome})
+				return
+			}
 		}
-		if isTarget && failOperation == "suspend-ack" && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		if (isTarget && failOperation == "suspend-ack" && !firstPrepare || failOperation == "reuse-ack" && event.Target.SubjectKey == "s-successor") && event.Path == "/v2/revisions/prepare" {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
@@ -945,7 +957,8 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			fault.once.Do(func() { close(fault.reached) })
 			return
 		}
-		if ((outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect") || failOperation == "commit-after") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
+		loseCommit := outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect" && failOperation != "vault-write"
+		if (loseCommit || failOperation == "commit-after") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
 			select {
 			case <-fault.release:
 			case <-r.Context().Done():
@@ -966,7 +979,7 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 		if err != nil {
 			return
 		}
-		if failOperation == "suspend-ack" && isTarget && event.Path == "/v2/revisions/commit" && !duplicateCommit {
+		if (failOperation == "suspend-ack" || failOperation == "reuse-ack") && isTarget && event.Path == "/v2/revisions/commit" && !duplicateCommit {
 			fault.once.Do(func() { close(fault.reached) })
 			select {
 			case <-fault.release:
@@ -985,7 +998,7 @@ func startSnapshotFault(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfig, out
 			}
 		}
 		lose := false
-		if ((outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect") || failOperation == "active") && isTarget && strings.HasSuffix(r.URL.Path, "/commit") {
+		if (loseCommit || failOperation == "active") && isTarget && strings.HasSuffix(r.URL.Path, "/commit") {
 			fault.once.Do(func() { lose = true; close(fault.reached) })
 		}
 		if lose {
@@ -1072,7 +1085,7 @@ func TestFastSandboxSubjectSnapshotReconcileCoalesceAndSlowIPC(t *testing.T) {
 	require.NotEqual(t, string(first.payload), string(latest.payload))
 	s.mu.Lock()
 	var installs []fastSandboxSubjectIntent
-	for _, intent := range s.subjectDrain.queue {
+	for _, intent := range s.subjectDrain.queue.contents() {
 		if intent.snapshot != nil {
 			installs = append(installs, intent)
 		}
@@ -1166,24 +1179,25 @@ func TestFastSandboxSubjectSnapshotCoalesceKeysAndDiscard(t *testing.T) {
 	defer s.mu.Unlock()
 	d := s.subjectDrain
 	marker := fastSandboxSubjectIntent{subj: "s-other"}
-	d.queue = []fastSandboxSubjectIntent{old, marker}
+	d.queue.push(old)
+	d.queue.push(marker)
 	same := old
 	same.snapshot = &fastSandboxSubjectSnapshot{payload: []byte("latest")}
-	d.enqueueInstallLocked(same)
-	require.Equal(t, []fastSandboxSubjectIntent{same, marker}, d.queue)
+	same = d.enqueueInstallLocked(same)
+	require.Equal(t, []fastSandboxSubjectIntent{same, marker}, d.queue.contents())
 	changedEpoch := same
 	changedEpoch.epoch = newEpoch
-	d.enqueueInstallLocked(changedEpoch)
-	require.Equal(t, []fastSandboxSubjectIntent{marker, changedEpoch}, d.queue, "epoch change appends, never substitutes in place")
+	changedEpoch = d.enqueueInstallLocked(changedEpoch)
+	require.Equal(t, []fastSandboxSubjectIntent{marker, changedEpoch}, d.queue.contents(), "epoch change appends, never substitutes in place")
 	d.fences[subj] = oldFence
 	d.snapshots[subj] = same.snapshot
 	s.recordSubjectIntentLocked(subj, newFence, false)
 	next := old
 	next.fence, next.target, next.epoch = newFence, mustSubjectTarget(subj, newFence), newEpoch
-	d.enqueueInstallLocked(next)
-	require.Len(t, d.queue, 3)
-	require.Equal(t, []fastSandboxSubjectIntent{marker, next}, []fastSandboxSubjectIntent{d.queue[0], d.queue[2]})
-	registered := d.queue[1]
+	next = d.enqueueInstallLocked(next)
+	require.Len(t, d.queue.contents(), 3)
+	require.Equal(t, []fastSandboxSubjectIntent{marker, next}, []fastSandboxSubjectIntent{d.queue.contents()[0], d.queue.contents()[2]})
+	registered := d.queue.contents()[1]
 	require.Equal(t, subj, registered.subj)
 	require.Equal(t, newFence, registered.fence)
 	require.Equal(t, next.target, registered.target)
@@ -1191,7 +1205,7 @@ func TestFastSandboxSubjectSnapshotCoalesceKeysAndDiscard(t *testing.T) {
 	require.Nil(t, registered.epoch)
 	require.Nil(t, registered.snapshot)
 	s.recordSubjectIntentLocked(subj, newFence, true)
-	for _, intent := range d.queue {
+	for _, intent := range d.queue.contents() {
 		require.Nil(t, intent.snapshot, "Unload drops all generation installs")
 	}
 	require.Nil(t, d.snapshots[subj])
@@ -1656,4 +1670,12 @@ func TestFastSandboxSubjectSnapshotConfirmedRejectionRetiresInstaller(t *testing
 		}
 	}
 	require.Equal(t, []string{"/v2/subjects/register", "/v2/revisions/prepare"}, paths, "no retry, Abort, Readback or later install without a new Register")
+}
+
+func (q *subjectIntentQueue) contents() []fastSandboxSubjectIntent {
+	var entries []fastSandboxSubjectIntent
+	for entry := q.fifo.Front(); entry != nil; entry = entry.Next() {
+		entries = append(entries, *entry.Value.(*fastSandboxSubjectIntent))
+	}
+	return entries
 }

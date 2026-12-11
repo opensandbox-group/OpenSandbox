@@ -166,8 +166,6 @@ private data class IsolatedCapabilitiesResponse(
     val message: String? = null,
     val setpriv_available: Boolean = false,
     val userns_available: Boolean = false,
-    val commit_supported: Boolean = false,
-    val diff_supported: Boolean = false,
     val hardening: HardeningStatusResponse? = null,
 )
 
@@ -179,6 +177,7 @@ private data class HardeningStatusResponse(
     val seccomp: HardeningLayerStateResponse? = null,
     val landlock: HardeningLayerStateResponse? = null,
     val ebpf: HardeningLayerStateResponse? = null,
+    val cgroup_qos: HardeningLayerStateResponse? = null,
 )
 
 @Serializable
@@ -423,13 +422,7 @@ internal class IsolatedSessionsAdapter(
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, null)
                     ExecdEventSupport.eventLines(reader).forEach { line ->
-                        decodeEventLine(line)?.let { eventNode ->
-                            try {
-                                dispatcher.dispatch(eventNode)
-                            } catch (e: Exception) {
-                                logger.error("Failed to dispatch SSE event: {}", eventNode, e)
-                            }
-                        }
+                        decodeEventLine(line)?.let(dispatcher::dispatch)
                     }
                 }
             }
@@ -605,8 +598,6 @@ internal class IsolatedSessionsAdapter(
                     message = resp.message,
                     setprivAvailable = resp.setpriv_available,
                     usernsAvailable = resp.userns_available,
-                    commitSupported = resp.commit_supported,
-                    diffSupported = resp.diff_supported,
                     hardening =
                         resp.hardening?.let {
                             HardeningStatus(
@@ -616,6 +607,7 @@ internal class IsolatedSessionsAdapter(
                                 seccomp = it.seccomp?.toDomain(),
                                 landlock = it.landlock?.toDomain(),
                                 ebpf = it.ebpf?.toDomain(),
+                                cgroupQos = it.cgroup_qos?.toDomain(),
                             )
                         },
                 )

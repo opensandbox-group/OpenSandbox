@@ -205,6 +205,22 @@ func TestCheckIngressSecureAccess(t *testing.T) {
 	}), ErrSignatureRequired)
 }
 
+func TestCheckIngressSecureAccess_EmptyExpectedTokenNeverMatchesEmptyHeader(t *testing.T) {
+	for _, expected := range []string{"", "   "} {
+		for _, requested := range []string{"", "   "} {
+			err := CheckIngressSecureAccess(IngressAccessInput{
+				Secure:                    true,
+				ExpectedAccessToken:       expected,
+				SecureAccessHeaderPresent: true,
+				RequestedAccessToken:      requested,
+				SandboxID:                 "sb",
+				Port:                      8080,
+			})
+			assert.ErrorIs(t, err, ErrSecureHeaderMismatch, "expected=%q requested=%q", expected, requested)
+		}
+	}
+}
+
 func TestParseKeys(t *testing.T) {
 	raw := []byte{0xab, 0xcd}
 	keys, err := ParseKeys("k=" + base64.StdEncoding.EncodeToString(raw))
@@ -216,4 +232,16 @@ func TestParseKeys(t *testing.T) {
 
 	_, err = ParseKeys("K=" + base64.StdEncoding.EncodeToString(raw))
 	assert.Error(t, err)
+}
+
+func TestParsePortSegment_RejectsSign(t *testing.T) {
+	// OSEP-0011: port is decimal 1..65535 with no leading zeros. strconv.Atoi
+	// also takes a sign, which would let "+08080" slip past the zero check.
+	for _, s := range []string{"+8080", "+08080", "-1", "+0"} {
+		_, err := ParsePortSegment(s)
+		assert.Errorf(t, err, "port %q", s)
+	}
+	p, err := ParsePortSegment("8080")
+	assert.NoError(t, err)
+	assert.Equal(t, 8080, p)
 }

@@ -61,12 +61,15 @@ except ImportError:
 VOLUME_NAME = "opensandbox-pvc-demo"
 
 
-async def print_exec(sandbox: Sandbox, command: str) -> str | None:
-    """Run a command in the sandbox and print/return stdout."""
+async def print_exec(sandbox: Sandbox, command: str) -> str:
+    """Run a required sandbox command and print/return stdout on success."""
     result = await sandbox.commands.run(command)
-    if result.error:
-        print(f"  [error] {result.error.name}: {result.error.value}")
-        return None
+    if result.error or result.exit_code not in (0, None):
+        stderr = "\n".join(msg.text for msg in result.logs.stderr)
+        raise RuntimeError(
+            f"Required sandbox command failed: {command!r} "
+            f"(exit code {result.exit_code}, error {result.error}). {stderr}"
+        )
     text = "\n".join(msg.text for msg in result.logs.stdout)
     if text:
         print(f"  {text}")
@@ -105,12 +108,6 @@ def ensure_named_volume() -> None:
 
 
 async def demo_readwrite_mount(config: ConnectionConfig, image: str) -> None:
-    """
-    Scenario 1: Read-write named volume mount.
-
-    Mount a Docker named volume into the sandbox at /mnt/data.
-    Write a file inside the sandbox, then read it back to verify.
-    """
     print("\n" + "=" * 60)
     print("Scenario 1: Read-Write PVC (Named Volume) Mount")
     print("=" * 60)
@@ -133,11 +130,9 @@ async def demo_readwrite_mount(config: ConnectionConfig, image: str) -> None:
 
     async with sandbox:
         try:
-            # Read the seeded marker file
             print("\n  [1] Reading marker file from named volume:")
             await print_exec(sandbox, "cat /mnt/data/marker.txt")
 
-            # Write a new file
             print("\n  [2] Writing a file from inside the sandbox:")
             await print_exec(
                 sandbox,
@@ -145,11 +140,9 @@ async def demo_readwrite_mount(config: ConnectionConfig, image: str) -> None:
             )
             print("  -> Written: /mnt/data/sandbox-output.txt")
 
-            # Read it back
             print("\n  [3] Reading back the written file:")
             await print_exec(sandbox, "cat /mnt/data/sandbox-output.txt")
 
-            # List all files
             print("\n  [4] Listing volume contents:")
             await print_exec(sandbox, "ls -la /mnt/data/")
 
@@ -188,19 +181,22 @@ async def demo_readonly_mount(config: ConnectionConfig, image: str) -> None:
 
     async with sandbox:
         try:
-            # Read the marker file
             print("\n  [1] Reading marker.txt from read-only mount:")
             await print_exec(sandbox, "cat /mnt/readonly/marker.txt")
 
-            # Attempt to write (should fail)
             print("\n  [2] Attempting to write (should fail):")
             result = await sandbox.commands.run(
-                "touch /mnt/readonly/should-fail.txt 2>&1 || echo 'Write denied (expected)'"
+                "LC_ALL=C touch /mnt/readonly/should-fail.txt"
             )
-            for msg in result.logs.stdout:
-                print(f"  {msg.text}")
-            for msg in result.logs.stderr:
-                print(f"  {msg.text}")
+            output = "\n".join(msg.text for msg in [*result.logs.stdout, *result.logs.stderr])
+            write_failed = result.error is not None or result.exit_code not in (0, None)
+            if not write_failed or "Read-only file system" not in output:
+                raise RuntimeError(
+                    f"Read-only write did not fail as expected "
+                    f"(exit code {result.exit_code}, error {result.error}). {output}"
+                )
+            print(f"  {output}")
+            print("  Write denied (expected)")
 
         finally:
             await sandbox.kill()
@@ -228,7 +224,6 @@ async def demo_cross_sandbox_sharing(config: ConnectionConfig, image: str) -> No
         readOnly=False,
     )
 
-    # --- Sandbox A: write ---
     print("\n  [Sandbox A] Creating sandbox and writing data...")
     sandbox_a = await Sandbox.create(
         image=image,
@@ -246,7 +241,6 @@ async def demo_cross_sandbox_sharing(config: ConnectionConfig, image: str) -> No
         finally:
             await sandbox_a.kill()
 
-    # --- Sandbox B: read ---
     print("\n  [Sandbox B] Creating sandbox and reading data...")
     sandbox_b = await Sandbox.create(
         image=image,
@@ -258,8 +252,9 @@ async def demo_cross_sandbox_sharing(config: ConnectionConfig, image: str) -> No
         try:
             print("  [Sandbox B] Reading file written by Sandbox A:")
             text = await print_exec(sandbox_b, "cat /mnt/shared/cross-sandbox.txt")
-            if text and "message-from-sandbox-a" in text:
-                print("\n  Cross-sandbox data sharing verified!")
+            if text.strip() != "message-from-sandbox-a":
+                raise RuntimeError(f"Unexpected cross-sandbox content: {text!r}")
+            print("\n  Cross-sandbox data sharing verified!")
         finally:
             await sandbox_b.kill()
 
@@ -299,21 +294,19 @@ async def demo_subpath_mount(config: ConnectionConfig, image: str) -> None:
 
     async with sandbox:
         try:
-            # List contents -- should only show the subpath
             print("\n  [1] Listing mounted subpath content:")
             await print_exec(sandbox, "ls -la /mnt/training-data/")
 
-            # Read the CSV data
             print("\n  [2] Reading data.csv:")
             await print_exec(sandbox, "cat /mnt/training-data/data.csv")
 
-            # Verify the root marker.txt is NOT visible (we're inside datasets/train)
             print("\n  [3] Verifying volume root is NOT visible:")
-            result = await sandbox.commands.run("test -f /mnt/training-data/marker.txt && echo FOUND || echo NOT-FOUND")
-            text = "\n".join(msg.text for msg in result.logs.stdout)
-            print(f"  marker.txt at mount root: {text}")
-            if "NOT-FOUND" in text:
-                print("  -> Confirmed: subPath isolation is working correctly")
+            text = await print_exec(
+                sandbox, "test -f /mnt/training-data/marker.txt && echo FOUND || echo NOT-FOUND"
+            )
+            if text.strip() != "NOT-FOUND":
+                raise RuntimeError(f"Unexpected subPath check output: {text!r}")
+            print("  -> Confirmed: subPath isolation is working correctly")
 
         finally:
             await sandbox.kill()
@@ -336,7 +329,6 @@ async def main() -> None:
     print(f"Sandbox image      : {image}")
     print(f"Docker volume      : {VOLUME_NAME}")
 
-    # Ensure the named volume exists with seed data
     ensure_named_volume()
 
     await demo_readwrite_mount(config, image)

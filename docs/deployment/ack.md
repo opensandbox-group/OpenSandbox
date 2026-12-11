@@ -10,7 +10,7 @@ OpenSandbox 可部署在任何标准 Kubernetes 集群上，ACK 完全兼容标�
 ## 前提条件
 
 - 阿里云账号，已开通容器服务 ACK 并完成默认角色授权
-- Kubernetes 1.21.1+
+- Kubernetes 1.22+
 - Helm 3.x（仅用作模板渲染器）、`kubectl`
 - 集群 KubeConfig 凭证（见[第二步](#第二步-连接集群)）
 
@@ -20,7 +20,7 @@ OpenSandbox 可部署在任何标准 Kubernetes 集群上，ACK 完全兼容标�
 
 | 配置项 | 建议 |
 |--------|------|
-| 集群版本 | ≥ 1.21 |
+| 集群版本 | ≥ 1.22 |
 | 网络插件 | Terway（沙箱 Pod 拥有 VPC 内可直接路由的 Pod IP） |
 | 初始节点池 | 2–3 台通用型实例，承载控制面组件 |
 | 安全组 | 放行 Worker 节点间 VPC 内互通 |
@@ -121,8 +121,8 @@ kubectl rollout status deployment/opensandbox-controller-manager \
 ```text
 deployment "opensandbox-controller-manager" successfully rolled out
 
-opensandbox-controller-manager-865887c57-mvbr9   1/1   Running   0   6m25s   10.79.205.208   ap-southeast-1.10.79.205.204
-opensandbox-controller-manager-865887c57-rhgxn   1/1   Running   0   37s     10.79.205.209   ap-southeast-1.10.79.205.203
+opensandbox-controller-manager-865887c57-mvbr9   1/1   Running   0   6m25s   192.0.2.208   ack-node-2
+opensandbox-controller-manager-865887c57-rhgxn   1/1   Running   0   37s     192.0.2.209   ack-node-1
 ```
 
 ### 3. 部署 fast-sandbox
@@ -181,8 +181,8 @@ firecracker-runtime-hkg9d                  2/2   Running
 firecracker-runtime-z8mq9                  2/2   Running
 
 NAME                           STATUS   KVM    FIRECRACKER-NODE
-ap-southeast-1.10.79.205.203   Ready    true   true
-ap-southeast-1.10.79.205.204   Ready    true   true
+ack-node-1   Ready    true   true
+ack-node-2   Ready    true   true
 ```
 
 runtime 就绪后会为节点自动打 4 个标签（`kvm`、`firecracker-node`、`cpu-identity`、`cpu-template`）。其中 `cpu-identity` 标识 CPU 型号（厂商-家族-型号），同一节点池内必须一致，否则微虚拟机快照无法跨节点恢复：

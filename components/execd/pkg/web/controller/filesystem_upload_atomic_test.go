@@ -28,6 +28,7 @@ import (
 	"testing/iotest"
 
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,6 +190,9 @@ func TestWriteUploadStreamRejectsNonRegularDestination(t *testing.T) {
 	uerr := writeUploadStream(subdir, bytes.NewReader([]byte("new")))
 
 	require.NotNil(t, uerr)
+	// The metadata path is wrong, not the server: a client error.
+	require.Equal(t, http.StatusBadRequest, uerr.status)
+	require.Equal(t, model.ErrorCodeInvalidFileMetadata, uerr.code)
 	info, err := os.Stat(subdir)
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "the destination itself must be untouched")

@@ -175,6 +175,7 @@ def _build_main_container(
     resource_limits: Dict[str, str],
     *,
     has_network_policy: bool = False,
+    drop_net_raw: bool = False,
     isolation_enabled: bool = False,
     image_pull_policy: Optional[str] = None,
     resource_requests: Optional[Dict[str, str]] = None,
@@ -183,15 +184,15 @@ def _build_main_container(
     env_vars.append(V1EnvVar(name="EXECD", value="/opt/opensandbox/execd"))
 
     translated_limits = _translate_resource_limits_for_k8s(resource_limits)
+    translated_requests = (
+        _translate_resource_limits_for_k8s(resource_requests)
+        if resource_requests
+        else translated_limits
+    )
     resources = None
-    if translated_limits:
-        translated_requests = (
-            _translate_resource_limits_for_k8s(resource_requests)
-            if resource_requests
-            else translated_limits
-        )
+    if translated_limits or translated_requests:
         resources = V1ResourceRequirements(
-            limits=translated_limits,
+            limits=translated_limits or None,
             requests=translated_requests,
         )
 
@@ -204,7 +205,9 @@ def _build_main_container(
 
     security_context = None
     if has_network_policy:
-        security_context_dict = build_security_context_for_sandbox_container(True)
+        security_context_dict = build_security_context_for_sandbox_container(
+            True, drop_net_raw=drop_net_raw
+        )
         security_context = build_security_context_from_dict(security_context_dict)
 
     if isolation_enabled:

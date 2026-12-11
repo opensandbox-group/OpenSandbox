@@ -85,6 +85,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -168,6 +170,12 @@ Create from a snapshot:
 
 ```bash
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+To inherit the snapshot's resource limits on a backend that supports it:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
@@ -429,6 +437,42 @@ osb command --help
 osb file --help
 osb skills --help
 ```
+
+## Plugin Commands
+
+Third-party packages can extend `osb` with their own command groups. Plugins are discovered through the `opensandbox.cli.plugins` Python entry-point group, declared in the plugin package's `pyproject.toml`:
+
+```toml
+[project.entry-points."opensandbox.cli.plugins"]
+workflow = "my_pkg.cli:workflow"
+```
+
+The entry-point name is the command name, so this example adds `osb workflow` to the root command. The entry point must resolve to a `click.Command` or `click.Group`:
+
+```python
+import click
+
+from opensandbox_cli.client import ClientContext
+
+
+@click.group()
+@click.pass_context
+def workflow(ctx: click.Context) -> None:
+    """Run team workflows against OpenSandbox."""
+    client: ClientContext = ctx.obj
+    click.echo(f"connected to {client.resolved_config['domain']}")
+
+
+@workflow.command()
+@click.argument("name")
+def run(name: str) -> None:
+    """Run a named workflow."""
+    click.echo(f"running {name}")
+```
+
+Plugins are loaded once at startup, after the built-in commands, as installed code. They share the root `ctx.obj` (`ClientContext`), so plugin commands can use the same resolved configuration, SDK manager, and output formatting as built-in commands.
+
+Built-in names win: if a plugin uses the name of an existing command, it is skipped and a one-line warning is printed to stderr. A plugin that fails to load, or whose entry point does not resolve to a Click command or group, is skipped the same way, and the rest of the CLI keeps working. With no plugins installed, `osb` behaves exactly as before.
 
 ## Agent Skills
 

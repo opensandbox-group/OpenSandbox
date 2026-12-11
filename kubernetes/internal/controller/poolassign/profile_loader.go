@@ -113,6 +113,12 @@ func (s *ProfileStore) buildEventHandler() cache.ResourceEventHandlerFuncs {
 				log.Error(err, "failed to load assign profiles from ConfigMap", "namespace", cm.Namespace, "name", cm.Name)
 			}
 		},
+		// Without the ConfigMap the store falls back to the built-in profile,
+		// the same state a fresh start would load.
+		DeleteFunc: func(_ interface{}) {
+			log.Info("assign profiles ConfigMap deleted, reverting to the default profile", "namespace", s.namespace, "name", profileConfigMapName)
+			_ = s.LoadDefault()
+		},
 	}
 }
 

@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for CLI commands with mocked SDK calls."""
-
 from __future__ import annotations
 
 import asyncio
@@ -24,14 +22,24 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from click.testing import CliRunner
+from opensandbox.adapters.converter.event_node import EventNode
+from opensandbox.exceptions import SandboxError, SandboxInternalException
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
-from opensandbox.models.execd import CommandLogs, Execution, ExecutionComplete
+from opensandbox.models.execd import (
+    CommandLogs,
+    CommandStatus,
+    Execution,
+    ExecutionComplete,
+    ExecutionError,
+)
 from opensandbox.models.sandboxes import (
     PagedSnapshotInfos,
     PaginationInfo,
     SandboxEndpoint,
     SandboxImageSpec,
+    SandboxMetrics,
     SnapshotInfo,
     SnapshotStatus,
 )
@@ -40,6 +48,9 @@ from opensandbox.models.templates import (
     PagedTemplateInfos,
     TemplateInfo,
     TemplateStatus,
+)
+from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcherSync,
 )
 
 from opensandbox_cli.commands.terminal import stream_pty
@@ -156,6 +167,7 @@ class TestConfigSet:
 
         assert result.exit_code == 0
         assert 'domain = "team.host"' in cfg_path.read_text()
+        assert "Set connection.domain = team.host" in result.output
 
     def test_set_creates_missing_section(self, runner: CliRunner, tmp_path: Path) -> None:
         cfg_path = tmp_path / "config.toml"
@@ -375,6 +387,42 @@ class TestSandboxCreate:
         assert volumes[0].name == "workdir"
         assert volumes[0].mount_path == "/workspace"
 
+    @pytest.mark.parametrize(
+        ("flag", "content", "message"),
+        [
+            ("--network-policy-file", "{not json", "Invalid JSON in network policy file"),
+            ("--network-policy-file", "[]", "Network policy file"),
+            (
+                "--network-policy-file",
+                json.dumps({"defaultAction": "deny", "egress": [{"action": "maybe", "target": "x"}]}),
+                "Invalid network policy file",
+            ),
+            ("--volumes-file", "[oops", "Invalid JSON in volumes file"),
+            ("--volumes-file", json.dumps(["workdir"]), "Invalid volume at index 0 in volumes file"),
+            ("--volumes-file", json.dumps([{"name": "workdir"}]), "mountPath: Field required"),
+        ],
+    )
+    def test_create_reports_invalid_policy_and_volume_files(
+        self, runner: CliRunner, tmp_path: Path, flag: str, content: str, message: str
+    ) -> None:
+        path = tmp_path / "input.json"
+        path.write_text(content)
+
+        mock_ctx = _build_mock_client_context(sandbox=MagicMock())
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create") as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--image", "python:3.12", flag, str(path)],
+            )
+
+        assert result.exit_code == 1
+        assert message in result.output
+        assert str(path) in result.output
+        mock_create.assert_not_called()
+
     def test_create_builds_entrypoint_argv_from_repeated_flags(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -533,7 +581,17 @@ class TestSandboxCreate:
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
 
-    def test_create_from_snapshot_calls_sdk(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("flags", "expected_resource_kwargs"),
+        [
+            ([], {}),
+            (["--resource", "cpu=2"], {"resource": {"cpu": "2"}}),
+            (["--inherit-snapshot-resources"], {"inherit_snapshot_resources": True}),
+        ],
+    )
+    def test_create_from_snapshot_calls_sdk(
+        self, runner: CliRunner, flags: list[str], expected_resource_kwargs: dict
+    ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-snap"
 
@@ -544,15 +602,33 @@ class TestSandboxCreate:
             mock_resolve.return_value = mock_ctx.resolved_config
             result = runner.invoke(
                 cli,
-                ["sandbox", "create", "-o", "json", "--snapshot-id", "snap-1", "--timeout", "10m"],
+                ["sandbox", "create", "-o", "json", "--snapshot-id", "snap-1", "--timeout", "10m", *flags],
                 catch_exceptions=False,
             )
 
         assert result.exit_code == 0
-        assert mock_create.call_args.args[0] is None
-        assert mock_create.call_args.kwargs["snapshot_id"] == "snap-1"
+        mock_create.assert_called_once_with(
+            None, snapshot_id="snap-1", timeout=timedelta(minutes=10),
+            connection_config=mock_ctx.connection_config, skip_health_check=False,
+            **expected_resource_kwargs,
+        )
         data = json.loads(result.output)
         assert data["snapshot_id"] == "snap-1"
+
+    @pytest.mark.parametrize(
+        ("flags", "message"),
+        [
+            (["--image", "alpine"], "requires --snapshot-id"),
+            (["--template", "tpl_abc"], "requires --snapshot-id"),
+            (["--snapshot-id", "snap-1", "--resource", "cpu=2"], "and --resource are mutually exclusive"),
+        ],
+    )
+    def test_inherit_snapshot_resources_rejects_conflicts(
+        self, runner: CliRunner, flags: list[str], message: str
+    ) -> None:
+        result = _invoke(runner, ["sandbox", "create", "--inherit-snapshot-resources", *flags])
+        assert result.exit_code != 0
+        assert message in result.output
 
     def test_create_from_file_maps_wire_request(
         self, runner: CliRunner, tmp_path: Path
@@ -689,18 +765,19 @@ class TestSandboxCreate:
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
 
+    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
     def test_create_from_file_rejects_payload_flags(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
         result = _invoke(
             runner,
-            ["sandbox", "create", "-f", str(request_path), "--image", "python:3.11"],
+            ["sandbox", "create", "-f", str(request_path), *flags],
         )
         assert result.exit_code != 0
-        assert "--file cannot be combined with: --image" in result.output
+        assert f"--file cannot be combined with: {flags[0]}" in result.output
 
     def test_create_from_file_applies_default_timeout(
         self, runner: CliRunner, tmp_path: Path
@@ -1005,30 +1082,37 @@ class TestSandboxResume:
 
 
 class TestSandboxMetrics:
-    def test_metrics_fetches_snapshot(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_fetches_snapshot(self, runner: CliRunner, fmt: str) -> None:
         mock_sb = MagicMock()
-        mock_metrics = MagicMock()
-        mock_metrics.model_dump.return_value = {
-            "cpu_count": 2,
-            "cpu_used_percentage": 12.5,
-            "memory_total_in_mib": 1024,
-            "memory_used_in_mib": 256,
-            "timestamp": 1710000000000,
-        }
-        mock_sb.get_metrics.return_value = mock_metrics
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2,
+            cpu_used_percentage=12.5,
+            memory_total_in_mib=1024,
+            memory_used_in_mib=256,
+            timestamp=1710000000000,
+            cpu_nr_throttled=0,
+            workload_cpu_nr_throttled=5,
+            workload_cpu_throttled_usec=100,
+        )
 
-        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", "json"], sandbox=mock_sb)
+        result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
         assert result.exit_code == 0
-        data = json.loads(result.output)
+        data = json.loads(result.output) if fmt == "json" else yaml.safe_load(result.output)
         assert data["cpu_used_percentage"] == 12.5
+        assert data["cpu_nr_throttled"] == 0
+        assert data["workload_cpu_nr_throttled"] == 5
+        assert data["workload_cpu_throttled_usec"] == 100
+        assert "cpu_throttled_usec" not in data
 
-    def test_metrics_watch_streams_json_samples(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
+    def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
         class _FakeResponse:
             def __init__(self) -> None:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1048,14 +1132,37 @@ class TestSandboxMetrics:
 
         result = _invoke(
             runner,
-            ["sandbox", "metrics", "sb-1", "--watch", "-o", "json"],
+            ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
+        if fmt in ("raw", "table"):
+            assert result.output.splitlines() == [
+                "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
+                "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+            ]
+            return
+        if fmt == "yaml":
+            samples = list(yaml.safe_load_all(result.output))
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert samples[1]["cpu_nr_throttled"] == 0
+            assert samples[1]["workload_cpu_throttled_usec"] == 100
+            return
+
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
         assert len(lines) == 2
         assert lines[0]["cpu_used_percentage"] == 12.5
+        assert lines[0].keys().isdisjoint({
+            "cpu_nr_throttled",
+            "cpu_throttled_usec",
+            "workload_cpu_nr_throttled",
+            "workload_cpu_throttled_usec",
+        })
         assert lines[1]["memory_used_in_mib"] == 300
+        assert lines[1]["cpu_nr_throttled"] == 0
+        assert lines[1]["cpu_throttled_usec"] == 0
+        assert lines[1]["workload_cpu_nr_throttled"] == 5
+        assert lines[1]["workload_cpu_throttled_usec"] == 100
 
 
 class TestSandboxEndpoint:
@@ -1073,6 +1180,44 @@ class TestSandboxEndpoint:
 
         assert result.exit_code == 0
         mock_sb.get_endpoint.assert_called_once_with(8080)
+
+
+class TestSandboxHealth:
+    @pytest.mark.parametrize("output_format", ["table", "json", "yaml"])
+    def test_unhealthy_sandbox_exits_nonzero(
+        self, runner: CliRunner, output_format: str
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = False
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", output_format],
+            sandbox=mock_sb,
+            output_format=output_format,
+        )
+
+        assert result.exit_code == 1
+        mock_sb.close.assert_called_once()
+        if output_format == "json":
+            assert json.loads(result.output)["healthy"] is False
+        elif output_format == "yaml":
+            assert "healthy: false" in result.output
+        else:
+            assert "is unhealthy" in result.output
+
+    def test_healthy_sandbox_exits_zero(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.is_healthy.return_value = True
+
+        result = _invoke(
+            runner,
+            ["sandbox", "health", "sb-1", "-o", "json"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["healthy"] is True
 
 
 # File commands
@@ -1428,6 +1573,25 @@ bindings: []
         data = json.loads(result.output)
         assert data["revision"] == 1
 
+    def test_create_reports_the_yaml_parser_error(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        payload_path = tmp_path / "vault.yaml"
+        payload_path.write_text("credentials: [\n")
+
+        result = _invoke(
+            runner,
+            ["credential-vault", "create", "sb-1", "--file", str(payload_path)],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code != 0
+        assert "line" in result.output
+        assert str(payload_path) in result.output
+        mock_sb.connect_sandbox.assert_not_called()
+        mock_sb.credential_vault.create.assert_not_called()
+
     def test_get_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_state = MagicMock()
@@ -1614,10 +1778,163 @@ class TestCommandRun:
         assert result.exit_code != 0
         assert "Allowed values: raw" in result.output
 
+    def test_foreground_run_passes_skip_accumulation_and_streams_without_buffering(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        captured_execution: list[Execution] = []
+
+        def fake_run(payload, *, opts, handlers):
+            assert handlers is not None
+            assert handlers.skip_accumulation is True
+            execution = Execution(id=None, execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="init", text="exec-stream", timestamp=1))
+            for idx in range(2500):
+                dispatcher.dispatch(
+                    EventNode(
+                        type="stdout",
+                        text=f"chunk-{idx:04d}\n",
+                        timestamp=idx + 2,
+                    )
+                )
+            dispatcher.dispatch(
+                EventNode(type="stderr", text="warn-tail", timestamp=3000)
+            )
+            dispatcher.dispatch(
+                EventNode(
+                    type="execution_complete",
+                    timestamp=3001,
+                    execution_time=15,
+                )
+            )
+            captured_execution.append(execution)
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+
+        result = _invoke(
+            runner,
+            ["command", "run", "sb-1", "-o", "raw", "--", "seq", "2500"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == "".join(f"chunk-{idx:04d}\n" for idx in range(2500))
+        assert result.stderr == "warn-tail\n"
+        assert len(captured_execution) == 1
+        assert captured_execution[0].logs.stdout == []
+        assert captured_execution[0].logs.stderr == []
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("session", [False, True])
+    @pytest.mark.parametrize("text", ["warning", "warning\n"])
+    def test_stderr_only_run_keeps_stdout_empty(
+        self, runner: CliRunner, session: bool, text: str
+    ) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run(*args, handlers, **kwargs):
+            execution = Execution(id="exec-stderr", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="stderr", text=text, timestamp=1))
+            dispatcher.dispatch(
+                EventNode(type="execution_complete", timestamp=2, execution_time=1)
+            )
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+        mock_sb.commands.run_in_session.side_effect = fake_run
+        args = (
+            ["command", "session", "run", "sb-1", "sess-1"]
+            if session else ["command", "run", "sb-1"]
+        )
+        result = _invoke(
+            runner,
+            [*args, "-o", "raw", "--", "sh", "-c", "printf warning >&2"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+        assert result.stderr == "warning\n"
+        mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected_exit_code", "expected_stdout", "expected_panel"),
+        [
+            ("complete_with_newline", 0, "ok\n", None),
+            ("complete_without_newline", 0, "ok\n", None),
+            ("execution_error", 1, "partial\n", "CommandExecError: exit status 7"),
+            ("stream_incomplete_exception", 1, "partial\n", "The output stream ended before the command finished"),
+            ("missing_complete_event", 1, "partial\n", "The output stream ended before the command finished"),
+        ],
+    )
+    def test_foreground_run_outcome_matrix_with_skip_accumulation(
+        self,
+        runner: CliRunner,
+        outcome: str,
+        expected_exit_code: int,
+        expected_stdout: str,
+        expected_panel: str | None,
+    ) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run(_payload, *, opts, handlers):
+            assert opts.background is False
+            assert handlers.skip_accumulation is True
+            execution = Execution(id="exec-m", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="init", text="exec-m", timestamp=1))
+            if outcome == "complete_with_newline":
+                dispatcher.dispatch(EventNode(type="stdout", text="ok\n", timestamp=2))
+                dispatcher.dispatch(
+                    EventNode(type="execution_complete", timestamp=3, execution_time=1)
+                )
+                return execution
+            if outcome == "complete_without_newline":
+                dispatcher.dispatch(EventNode(type="stdout", text="ok", timestamp=2))
+                dispatcher.dispatch(
+                    EventNode(type="execution_complete", timestamp=3, execution_time=1)
+                )
+                return execution
+            dispatcher.dispatch(EventNode(type="stdout", text="partial", timestamp=2))
+            if outcome == "execution_error":
+                execution.error = ExecutionError(
+                    name="CommandExecError",
+                    value="exit status 7",
+                    timestamp=3,
+                    exit_code=7,
+                )
+                return execution
+            if outcome == "stream_incomplete_exception":
+                raise SandboxInternalException(
+                    "Foreground command stream ended without a terminal event",
+                    error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+                )
+            return execution
+
+        mock_sb.commands.run.side_effect = fake_run
+
+        result = _invoke(
+            runner,
+            ["command", "run", "sb-1", "--", "echo", "test"],
+            sandbox=mock_sb,
+            output_format="raw",
+        )
+
+        assert result.exit_code == expected_exit_code
+        assert result.stdout.startswith(expected_stdout)
+        if expected_panel is not None:
+            combined = result.stdout + result.stderr
+            assert expected_panel in combined
+        mock_sb.close.assert_called_once()
+
 
 class TestCommandLogs:
     def test_table_includes_next_cursor(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
         mock_sb.commands.get_background_command_logs.return_value = CommandLogs(
             content="hello-from-exec",
             cursor=424242,
@@ -1633,6 +1950,7 @@ class TestCommandLogs:
 
     def test_raw_logs_stay_the_payload(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
         mock_sb.commands.get_background_command_logs.return_value = CommandLogs(
             content="hello-from-exec",
             cursor=424242,
@@ -1647,6 +1965,94 @@ class TestCommandLogs:
         assert result.exit_code == 0
         assert "hello-from-exec" in result.output
         assert "424242" not in result.output
+
+    def test_raw_drains_pages_until_cursor_stops(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="page-one", cursor=10),
+            CommandLogs(content="page-two", cursor=18),
+            CommandLogs(content="", cursor=18),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "-o", "raw"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert "page-onepage-two" in result.output
+        assert "page-one\npage-two" not in result.output
+        calls = mock_sb.commands.get_background_command_logs.call_args_list
+        assert [call.kwargs["cursor"] for call in calls] == [None, 10, 18]
+
+    def test_table_drains_pages_and_shows_last_cursor(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="page-one", cursor=10),
+            CommandLogs(content="page-two", cursor=18),
+            CommandLogs(content="", cursor=18),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", "0"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert "page-onepage-two" in result.output
+        assert "18" in result.output.split()
+        calls = mock_sb.commands.get_background_command_logs.call_args_list
+        assert [call.kwargs["cursor"] for call in calls] == [0, 10, 18]
+
+    def test_running_command_returns_single_page(self, runner: CliRunner) -> None:
+        """A running command is not drained, so its log cannot be followed forever."""
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=True)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="page-one", cursor=8),
+            CommandLogs(content="page-two", cursor=16),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "-o", "raw"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert result.output == "page-one\n"
+        mock_sb.commands.get_command_status.assert_called_once_with("exec-1")
+        mock_sb.commands.get_background_command_logs.assert_called_once_with(
+            "exec-1", cursor=None
+        )
+
+    def test_running_command_table_shows_single_page_cursor(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=True)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="tick", cursor=4),
+            CommandLogs(content="tock", cursor=8),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1"],
+            sandbox=mock_sb,
+        )
+
+        assert result.exit_code == 0
+        assert "tick" in result.output
+        assert "tock" not in result.output
+        assert "4" in result.output.split()
+        mock_sb.commands.get_background_command_logs.assert_called_once_with(
+            "exec-1", cursor=None
+        )
 
 
 class TestCommandInterrupt:
@@ -1690,6 +2096,40 @@ class TestCommandSession:
         mock_sb.commands.run_in_session.assert_called_once()
         assert mock_sb.commands.run_in_session.call_args.args[:2] == ("sess-123", "pwd")
         assert mock_sb.commands.run_in_session.call_args.kwargs["timeout"] == timedelta(seconds=30)
+        assert mock_sb.commands.run_in_session.call_args.kwargs["handlers"].skip_accumulation is True
+
+    def test_session_run_streams_without_accumulating_logs(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        captured: list[Execution] = []
+
+        def fake_run_in_session(session_id, command, *, working_directory, timeout, handlers):
+            assert session_id == "sess-123"
+            assert handlers.skip_accumulation is True
+            execution = Execution(id="sess-exec", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            for idx in range(500):
+                dispatcher.dispatch(
+                    EventNode(type="stdout", text=f"line-{idx}\n", timestamp=idx + 1)
+                )
+            dispatcher.dispatch(
+                EventNode(type="execution_complete", timestamp=501, execution_time=5)
+            )
+            captured.append(execution)
+            return execution
+
+        mock_sb.commands.run_in_session.side_effect = fake_run_in_session
+        result = _invoke(
+            runner,
+            ["command", "session", "run", "sb-1", "sess-123", "--", "seq", "500"],
+            sandbox=mock_sb,
+        )
+        assert result.exit_code == 0
+        assert "line-0\n" in result.stdout
+        assert "line-499\n" in result.stdout
+        assert captured[0].logs.stdout == []
+        assert captured[0].logs.stderr == []
 
     def test_session_delete(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1828,21 +2268,21 @@ def _invoke_terminal(
     incoming: list,
     stdin_chunks: list[bytes] | None = None,
     connect_error: Exception | None = None,
+    endpoint: str = "execd.example:44772",
+    protocol: str = "http",
 ):
     """Run `osb terminal` with the execd PTY boundary fully mocked.
 
     Returns (result, fake_ws, create_mock, delete_mock, connect_calls, stdout).
     """
     sandbox = MagicMock()
-    sandbox.get_endpoint.return_value = SandboxEndpoint(
-        endpoint="execd.example:44772"
-    )
+    sandbox.get_endpoint.return_value = SandboxEndpoint(endpoint=endpoint)
     mock_ctx = _build_mock_client_context(sandbox=sandbox)
     connection = mock_ctx.connection_config
     connection.user_agent = "osb-test"
     connection.headers = {}
     connection.use_server_proxy = False
-    connection.protocol = "http"
+    connection.protocol = protocol
     connection.get_api_key.return_value = ""
 
     ws = _FakePTYWebSocket(incoming)
@@ -1929,6 +2369,62 @@ class TestTerminal:
 
         assert result.exit_code == 0
         assert create.call_args.kwargs["workdir"] == "/tmp"
+
+    @pytest.mark.parametrize(
+        ("endpoint", "protocol", "http_base", "ws_base"),
+        [
+            (
+                "https://sandbox.example.com",
+                "https",
+                "https://sandbox.example.com",
+                "wss://sandbox.example.com",
+            ),
+            (
+                "http://sandbox.example.com:8080/",
+                "http",
+                "http://sandbox.example.com:8080",
+                "ws://sandbox.example.com:8080",
+            ),
+            (
+                "sandbox.example.com/sandboxes/sbx-1/port/44772",
+                "https",
+                "https://sandbox.example.com/sandboxes/sbx-1/port/44772",
+                "wss://sandbox.example.com/sandboxes/sbx-1/port/44772",
+            ),
+            (
+                "https://gw.example.com:8443/sandboxes/sbx-1/port/44772/",
+                "http",
+                "https://gw.example.com:8443/sandboxes/sbx-1/port/44772",
+                "wss://gw.example.com:8443/sandboxes/sbx-1/port/44772",
+            ),
+            (
+                "HTTP://sandbox.example.com",
+                "https",
+                "http://sandbox.example.com",
+                "ws://sandbox.example.com",
+            ),
+        ],
+    )
+    def test_endpoint_scheme_is_preserved_or_defaulted(
+        self,
+        runner: CliRunner,
+        endpoint: str,
+        protocol: str,
+        http_base: str,
+        ws_base: str,
+    ) -> None:
+        result, _, create, delete, connect_calls, _ = _invoke_terminal(
+            runner,
+            ["terminal", "sbx-1"],
+            incoming=['{"type":"exit","exit_code":0}'],
+            endpoint=endpoint,
+            protocol=protocol,
+        )
+
+        assert result.exit_code == 0
+        assert create.call_args.args[0] == http_base
+        assert connect_calls[0][0] == f"{ws_base}/pty/sess-1/ws"
+        assert delete.call_args.args[0] == http_base
 
 
 class TestStreamPTY:

@@ -29,22 +29,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// transitionRuleModel interprets cumulative add-rule, flush-chain, and
-// delete-table effects from the real production Applier. This is a narrow
-// script-order model, not a kernel/netns or live packet-isolation test.
+// transitionRuleModel interprets cumulative add-rule, flush-chain,
+// delete-chain, add/delete-element, and delete-table effects from the real
+// production Applier. This is a narrow script-order model, not a kernel/netns
+// or live packet-isolation test.
 type transitionRuleModel struct {
 	scripts []string
 	rules   []string
+	maps    map[string]map[string]string
 }
 
 func (m *transitionRuleModel) run(_ context.Context, script string) ([]byte, error) {
 	m.scripts = append(m.scripts, script)
+	if m.maps == nil {
+		m.maps = make(map[string]map[string]string)
+	}
+	tablePrefix := "inet " + fastsandboxnft.TableName + " "
 	for _, line := range strings.Split(script, "\n") {
 		fields := strings.Fields(line)
 		switch {
 		case line == "delete table inet "+fastsandboxnft.TableName:
 			m.rules = nil
-		case len(fields) == 5 && fields[0] == "flush" && fields[1] == "chain":
+			m.maps = make(map[string]map[string]string)
+		case len(fields) == 5 && (fields[0] == "flush" || fields[0] == "delete") && fields[1] == "chain":
 			prefix := "add rule " + strings.Join(fields[2:], " ") + " "
 			retained := m.rules[:0]
 			for _, r := range m.rules {
@@ -53,8 +60,28 @@ func (m *transitionRuleModel) run(_ context.Context, script string) ([]byte, err
 				}
 			}
 			m.rules = retained
-		case strings.HasPrefix(line, "add rule inet "+fastsandboxnft.TableName+" "):
+		case strings.HasPrefix(line, "add rule "+tablePrefix):
 			m.rules = append(m.rules, line)
+		case strings.HasPrefix(line, "add element "+tablePrefix):
+			rest := strings.TrimPrefix(line, "add element "+tablePrefix)
+			name, body, ok := strings.Cut(rest, " { ")
+			if ok {
+				body = strings.TrimSuffix(strings.TrimSpace(body), "}")
+				key, val, isMap := strings.Cut(strings.TrimSpace(body), " : ")
+				if isMap {
+					if m.maps[name] == nil {
+						m.maps[name] = make(map[string]string)
+					}
+					m.maps[name][strings.TrimSpace(key)] = strings.TrimSpace(val)
+				}
+			}
+		case strings.HasPrefix(line, "delete element "+tablePrefix):
+			rest := strings.TrimPrefix(line, "delete element "+tablePrefix)
+			name, body, ok := strings.Cut(rest, " { ")
+			if ok && m.maps[name] != nil {
+				key := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(body), "}"))
+				delete(m.maps[name], key)
+			}
 		}
 	}
 	return nil, nil
@@ -103,19 +130,24 @@ func TestTransitionChangedIPRebuildRemovesCumulativeOldDispatch(t *testing.T) {
 			}
 			beforeUnrelated := unrelatedRules()
 			require.Contains(t, strings.Join(beforeUnrelated, "\n"), "meta mark set 0x2")
-			oldRules := strings.Join(model.rules, "\n")
-			for _, chain := range []string{"dispatch", "marking", "input"} {
-				require.Contains(t, oldRules, chain+" ip saddr "+testIP)
+			for _, mapName := range []string{"dispatch_v4", "marking_v4", "mitm_input_v4"} {
+				require.Contains(t, model.maps[mapName][testIP], "s_u_1")
+				require.Contains(t, model.maps[mapName]["10.0.0.9"], "s_unrelated")
 			}
 			before := len(model.scripts)
 			require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, testUID, "10.0.0.6", "B", "B-att", 2, vaultAllowPolicy())).Code)
-			assert.GreaterOrEqual(t, len(model.scripts)-before, 2, "Remove rebuild must precede the new deny-first install")
-			assert.Contains(t, model.scripts[before], "delete table inet "+fastsandboxnft.TableName)
-			assert.NotContains(t, model.scripts[before], "ip saddr "+testIP)
+			assert.GreaterOrEqual(t, len(model.scripts)-before, 2, "Remove must precede the new deny-first install")
+			assert.NotContains(t, model.scripts[before], "delete table inet "+fastsandboxnft.TableName)
+			assert.Contains(t, model.scripts[before], "delete element inet "+fastsandboxnft.TableName+" dispatch_v4 { "+testIP+" }")
 			if len(model.scripts) > before+1 {
-				assert.Contains(t, model.scripts[before+1], "ip saddr 10.0.0.6")
+				assert.Contains(t, model.scripts[before+1], "add element inet "+fastsandboxnft.TableName+" dispatch_v4 { 10.0.0.6 : jump subj_s_u_1 }")
 			}
-			require.ElementsMatch(t, beforeUnrelated, unrelatedRules(), "full rebuild must preserve unrelated active policy and dispatch")
+			require.ElementsMatch(t, beforeUnrelated, unrelatedRules(), "incremental remove must preserve unrelated active policy")
+			for _, mapName := range []string{"dispatch_v4", "marking_v4", "mitm_input_v4"} {
+				require.NotContains(t, model.maps[mapName], testIP)
+				require.Contains(t, model.maps[mapName]["10.0.0.6"], "s_u_1")
+				require.Contains(t, model.maps[mapName]["10.0.0.9"], "s_unrelated")
+			}
 			require.Equal(t, subject.StateActive, mustState(reg.Get(unrelated)))
 			require.Equal(t, http.StatusOK, doAction(t, srv, bindBody(t, "successor", testIP, "C", "C-att", 1, vaultAllowPolicy())).Code)
 			owner, ok := reg.Resolve(subject.SubjectKey{SourceIP: netip.MustParseAddr(testIP)})
@@ -123,16 +155,11 @@ func TestTransitionChangedIPRebuildRemovesCumulativeOldDispatch(t *testing.T) {
 			require.Equal(t, subject.FromSandboxUID("successor"), owner)
 			require.Equal(t, subject.StateDenying, mustState(reg.Get(owner)))
 			require.ElementsMatch(t, beforeUnrelated, unrelatedRules())
-			for _, chain := range []string{"dispatch", "marking", "input"} {
-				var matches []string
-				for _, rule := range model.rules {
-					if strings.Contains(rule, chain+" ip saddr "+testIP+" ") && strings.Contains(rule, " jump ") {
-						matches = append(matches, rule)
-					}
-				}
-				require.Len(t, matches, 1, "cumulative %s rules must not retain old owner at reused IP", chain)
-				require.Contains(t, matches[0], "s_successor")
-				require.NotContains(t, matches[0], "s_u_1")
+			for _, mapName := range []string{"dispatch_v4", "marking_v4", "mitm_input_v4"} {
+				verdict, exists := model.maps[mapName][testIP]
+				require.True(t, exists, "reused IP must be mapped in %s", mapName)
+				require.Contains(t, verdict, "s_successor")
+				require.NotContains(t, verdict, "s_u_1")
 			}
 		})
 	}

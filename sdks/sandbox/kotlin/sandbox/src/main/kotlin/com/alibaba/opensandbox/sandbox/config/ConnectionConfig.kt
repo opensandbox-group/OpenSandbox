@@ -211,7 +211,7 @@ class ConnectionConfig private constructor(
         private const val ENV_DOMAIN = "OPEN_SANDBOX_DOMAIN"
         internal const val ENV_DISABLE_METRICS = "OPENSANDBOX_DISABLE_METRICS"
 
-        private const val DEFAULT_USER_AGENT = "OpenSandbox-Kotlin-SDK/1.2.1"
+        private const val DEFAULT_USER_AGENT = "OpenSandbox-Kotlin-SDK/1.3.0"
         private const val API_VERSION = "v1"
 
         @JvmStatic
@@ -375,9 +375,9 @@ class ConnectionConfig private constructor(
          * Set the API domain (host[:port]) or a full base URL.
          *
          * Examples:
-         * - `pre-agent-sandbox.alibaba-inc.com`
+         * - `api.opensandbox.io`
          * - `localhost:8080`
-         * - `https://pre-agent-sandbox.alibaba-inc.com` (scheme included; [protocol] will be ignored)
+         * - `https://api.opensandbox.io` (scheme included; [protocol] will be ignored)
          *
          * If not set, the SDK falls back to environment variable `OPEN_SANDBOX_DOMAIN`
          * and then `localhost:8080`.

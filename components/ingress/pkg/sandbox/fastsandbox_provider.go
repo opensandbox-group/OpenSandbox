@@ -78,19 +78,31 @@ func (e *fastPathResolutionError) Error() string        { return e.public.Error(
 func (e *fastPathResolutionError) Unwrap() error        { return e.public }
 func (e *fastPathResolutionError) InternalCause() error { return e.cause }
 
+type resolveFlight struct {
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	doneClosed  bool
+	invalidated bool
+	info        *EndpointInfo
+	err         error
+}
+
 type FastSandboxProvider struct {
 	resolver     FastPathResolver
 	lifecycleRPC FastPathLifecycle
 	connection   *grpc.ClientConn
+	tokens       *fastPathTokenSource
 	waitTimeout  time.Duration
 	accessMode   fastpathv2.EndpointAccessMode
 	now          func() time.Time
 
-	mu    sync.RWMutex
-	cache map[EndpointTarget]EndpointInfo
+	mu       sync.RWMutex
+	cache    map[EndpointTarget]EndpointInfo
+	inflight map[EndpointTarget]*resolveFlight
 }
 
-func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMode string) (*FastSandboxProvider, error) {
+func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMode string, auth FastPathAuthConfig) (*FastSandboxProvider, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
 		return nil, errors.New("FastPath endpoint is required")
@@ -102,14 +114,36 @@ func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMo
 	if err != nil {
 		return nil, err
 	}
-	// Phase 1a uses plaintext gRPC inside a NetworkPolicy-isolated cluster.
-	// TLS requires matching server support and is intentionally not implied here.
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var conn *grpc.ClientConn
+	var tokens *fastPathTokenSource
+	if auth.Disabled {
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
+	} else {
+		tokens, err = newFastPathTokenSource(auth)
+		if err != nil {
+			return nil, err
+		}
+		transport, tlsErr := newFastPathTLS(auth.CAFile, auth.ServerName)
+		if tlsErr != nil {
+			return nil, tlsErr
+		}
+		conn, err = grpc.NewClient(
+			endpoint,
+			grpc.WithTransportCredentials(transport),
+			grpc.WithPerRPCCredentials(tokens),
+			grpc.WithUnaryInterceptor(fastPathTracingUnaryInterceptor),
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create FastPath client: %w", err)
 	}
 	provider := NewFastSandboxProviderWithResolver(fastpathv2.NewFastPathServiceClient(conn), waitTimeout, parsedAccessMode)
 	provider.connection = conn
+	provider.tokens = tokens
 	return provider, nil
 }
 
@@ -146,6 +180,7 @@ func newFastSandboxProvider(resolver FastPathResolver, lifecycle FastPathLifecyc
 		accessMode:   accessMode,
 		now:          time.Now,
 		cache:        make(map[EndpointTarget]EndpointInfo),
+		inflight:     make(map[EndpointTarget]*resolveFlight),
 	}
 }
 
@@ -170,6 +205,14 @@ func (p *FastSandboxProvider) Start(ctx context.Context) error {
 		if err := waitForFastPathReady(connectCtx, p.connection); err != nil {
 			_ = p.connection.Close()
 			return fmt.Errorf("connect to FastPath: %w", err)
+		}
+		if p.tokens != nil {
+			preflightCtx, preflightCancel := context.WithTimeout(ctx, fastPathConnectTimeout)
+			defer preflightCancel()
+			if _, err := p.tokens.GetRequestMetadata(preflightCtx); err != nil {
+				_ = p.connection.Close()
+				return fmt.Errorf("FastPath caller credential preflight: %w", err)
+			}
 		}
 		go func() {
 			<-ctx.Done()
@@ -236,6 +279,65 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 	if cached, ok := p.cached(target); ok {
 		return &cached, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	now := p.now()
+	p.mu.Lock()
+	if info, ok := p.cache[target]; ok {
+		if p.fresh(info, now) {
+			p.mu.Unlock()
+			return &info, nil
+		}
+		delete(p.cache, target)
+	}
+	f := p.inflight[target]
+	if f != nil {
+		f.waiters++
+		p.mu.Unlock()
+	} else {
+		// Detach caller cancellation so one short-timeout client does not abort
+		// a shared RPC while co-waiters are still waiting; cancel explicitly
+		// when the last waiter leaves.
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.waitTimeout)
+		f = &resolveFlight{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+		}
+		p.inflight[target] = f
+		p.mu.Unlock()
+		go p.runResolveFlight(rpcCtx, target, f)
+	}
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		info := *f.info
+		return &info, nil
+	case <-ctx.Done():
+		var cancelFlight bool
+		p.mu.Lock()
+		f.waiters--
+		if f.waiters == 0 && !f.doneClosed {
+			cancelFlight = true
+			if p.inflight[target] == f {
+				delete(p.inflight, target)
+			}
+		}
+		p.mu.Unlock()
+		if cancelFlight {
+			f.cancel()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (p *FastSandboxProvider) runResolveFlight(rpcCtx context.Context, target EndpointTarget, f *resolveFlight) {
+	defer f.cancel()
 
 	request := &fastpathv2.ResolveEndpointRequest{
 		Sandbox: &fastpathv2.SandboxReference{
@@ -246,26 +348,52 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 	// Execd is part of the workload image/template, not a runtime Infra Component.
 	request.Target = &fastpathv2.EndpointTarget{Target: &fastpathv2.EndpointTarget_Port{Port: uint32(target.Port)}}
 
-	rpcCtx, cancel := context.WithTimeout(ctx, p.waitTimeout)
-	defer cancel()
 	response, err := p.resolver.ResolveEndpoint(rpcCtx, request)
+	var info *EndpointInfo
 	if err != nil {
-		return nil, mapFastPathError(err)
+		err = mapFastPathError(err)
+	} else {
+		info, err = p.endpointInfo(response)
 	}
-	info, err := p.endpointInfo(response)
-	if err != nil {
-		return nil, err
-	}
+
 	p.mu.Lock()
-	p.cache[target] = *info
+	if err == nil && f.waiters > 0 && !f.invalidated {
+		p.cache[target] = *info
+	}
+	if p.inflight[target] == f {
+		delete(p.inflight, target)
+	}
+	f.info = info
+	f.err = err
+	f.doneClosed = true
+	close(f.done)
 	p.mu.Unlock()
-	return info, nil
 }
 
 func (p *FastSandboxProvider) Invalidate(target EndpointTarget) {
 	p.mu.Lock()
 	delete(p.cache, target)
+	if f := p.inflight[target]; f != nil {
+		f.invalidated = true
+		delete(p.inflight, target)
+	}
 	p.mu.Unlock()
+}
+
+// InvalidateIfCurrent retires the cached route only when it still matches the
+// endpoint observed by the failed request.
+func (p *FastSandboxProvider) InvalidateIfCurrent(target EndpointTarget, expected EndpointInfo) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current, ok := p.cache[target]
+	if ok && sameEndpointRoute(current, expected) {
+		delete(p.cache, target)
+	}
+}
+
+func sameEndpointRoute(current, expected EndpointInfo) bool {
+	return current.UpstreamURL == expected.UpstreamURL &&
+		current.UpstreamHeaders.Get(FastSandboxCredential) == expected.UpstreamHeaders.Get(FastSandboxCredential)
 }
 
 func (p *FastSandboxProvider) cached(target EndpointTarget) (EndpointInfo, bool) {
@@ -277,8 +405,13 @@ func (p *FastSandboxProvider) cached(target EndpointTarget) (EndpointInfo, bool)
 	}
 	// Refresh before the credential's final five seconds so a stream is not
 	// started with a route that is about to expire.
-	if !p.fresh(info, p.now()) {
-		p.Invalidate(target)
+	now := p.now()
+	if !p.fresh(info, now) {
+		p.mu.Lock()
+		if current, exists := p.cache[target]; exists && !p.fresh(current, now) {
+			delete(p.cache, target)
+		}
+		p.mu.Unlock()
 		return EndpointInfo{}, false
 	}
 	return info, true

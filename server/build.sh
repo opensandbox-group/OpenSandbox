@@ -48,6 +48,9 @@ BUILD_ARGS=()
 if [[ -n "${SETUPTOOLS_SCM_PRETEND_VERSION:-}" ]]; then
   BUILD_ARGS+=(--build-arg "SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION}")
 fi
+if [[ -n "${APT_MIRROR:-}" ]]; then
+  BUILD_ARGS+=(--build-arg "APT_MIRROR=${APT_MIRROR}")
+fi
 
 PUSH=${PUSH:-true}
 if [ "$PUSH" == "true" ]; then

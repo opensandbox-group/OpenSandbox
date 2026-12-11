@@ -47,7 +47,7 @@ class CreateSandboxRequest:
     or a pre-configured pool (via `extensions.poolRef`).
 
     **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-    and `resourceLimits` is required.
+    and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
     When `image` is provided, `entrypoint` is required. When `snapshotId` is
     provided, `entrypoint` is optional. If omitted, the server defaults the
@@ -179,10 +179,10 @@ class CreateSandboxRequest:
             secure_access (bool | Unset): Opts the sandbox into secured access for endpoint access.
                 This is currently supported only for Kubernetes sandboxes exposed
                 through ingress gateway mode. When enabled, the server provisions
-                access credentials and returns the required request headers with
+                the required request headers and returns them with
                 endpoint responses. Clients must include those endpoint headers when
                 calling the sandbox. When omitted or false, endpoints remain
-                accessible without the additional access token for backward
+                accessible without the additional header for backward
                 compatibility.
                  Default: False.
             volumes (list[Volume] | Unset): Storage mounts for the sandbox. Each volume entry specifies a named backend-
@@ -200,6 +200,8 @@ class CreateSandboxRequest:
                 - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
                 **Well-known keys**:
+                - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod
+                names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
                 - `access.renew.extend.seconds` (**deprecated**): Decimal integer
                   string from **300** to **86400** (5 minutes to 24 hours
                   inclusive). Opts the sandbox into OSEP-0009 renew-on-access and

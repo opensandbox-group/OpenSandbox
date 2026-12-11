@@ -229,6 +229,9 @@ docs/.vitepress/dist/
 docs/.vitepress/cache/
 apidocs/
 
+# Benchmark charts are rendered from archived reports during the Pages build.
+/benchmark/reports/*/*.html
+
 # Test results
 test-results/
 coverage/

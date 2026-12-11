@@ -267,7 +267,7 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
-Poll status and incremental logs. Command timeout is separate from sandbox TTL.
+Poll status and incremental logs. Command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```csharp
 var execution = await sandbox.Commands.RunAsync(
@@ -286,9 +286,14 @@ try
     while (true)
     {
         var status = await sandbox.Commands.GetCommandStatusAsync(commandId, budget.Token);
-        var logs = await sandbox.Commands.GetBackgroundCommandLogsAsync(commandId, cursor, budget.Token);
-        Console.Write(logs.Content);
-        cursor = logs.Cursor ?? cursor;
+        while (true)
+        {
+            var page = await sandbox.Commands.GetBackgroundCommandLogsAsync(commandId, cursor, budget.Token);
+            Console.Write(page.Content);
+            var next = page.Cursor ?? cursor;
+            if (page.Content.Length == 0 || next == cursor) break;
+            cursor = next;
+        }
         if (status.Running == false)
         {
             if (status.ExitCode != 0)
@@ -401,7 +406,7 @@ Forward `endpoint.Headers` on requests to the sandbox service, including any sec
 
 ### 6. Sandbox Management (Admin)
 
-Use `SandboxManager` for administrative tasks and finding existing sandboxes.
+Use `SandboxManager` for administrative tasks and finding existing sandboxes. When listing sandboxes, snapshots, or templates, `Page` and `PageSize` must be positive if set; leave them unset to use the server defaults. Non-positive values throw `InvalidArgumentException` before any request is sent.
 
 ```csharp
 await using var manager = SandboxManager.Create(new SandboxManagerOptions
@@ -442,7 +447,7 @@ Poll snapshot status before restoring. Template builds are asynchronous; wait fo
 Snapshot `mode` selects what the snapshot persists:
 
 - `SnapshotModes.Full` (default): the most complete capture the runtime supports. On the fast-sandbox backend that includes memory and process state, and restoring resumes the sandbox in place. Docker and Kubernetes snapshots capture the filesystem only — running processes are not restored there.
-- `SnapshotModes.RootfsOnly`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend with OCI-backed sandboxes; other backends reject the mode before any capture starts.
+- `SnapshotModes.RootfsOnly`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend; other backends reject the mode before any capture starts, and an unqualified fast-sandbox node fails the snapshot instead of silently producing a full artifact.
 
 `SnapshotInfo.Mode` reports the artifact class of an existing snapshot; snapshots created before the field existed report `SnapshotModes.Full`.
 
@@ -515,7 +520,7 @@ The `ConnectionConfig` class manages API server connection settings.
 An explicit `OPEN-SANDBOX-API-KEY` entry in `Headers` takes precedence over `ApiKey` and its environment fallback, regardless of header-name casing. A present-but-empty entry is preserved rather than replaced with the configured key. This also applies to SDK telemetry requests.
 
 ::: info Transfer timeouts
-`RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (so the connect phase is bounded too), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. All non-transfer calls keep the whole-call request timeout.
+`RequestTimeoutSeconds` bounds the wait for response headers, not the whole transfer. The deadline starts with the request (so the connect phase is bounded too), is cleared while the request body is written, and is re-armed once the body of the current hop has been sent: a healthy upload or download that keeps making progress is never cut off by it. A download that gets no response headers, or an upload that gets none within the timeout after its body has been sent, fails with a `TaskCanceledException` carrying a `TimeoutException` instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract); a caller cancellation still surfaces as an `OperationCanceledException` with the caller's token. Streaming (SSE) calls are not capped as a whole either: they fail when the response headers or the next stream bytes take longer than `max(RequestTimeoutSeconds, 30s)`. All other calls keep the whole-call request timeout. The built-in health check (`IsHealthyAsync` and readiness checks without a custom `HealthCheck`) gives each ping at most 5 seconds, or `RequestTimeoutSeconds` if that is shorter, so a health connection that is accepted but never answered cannot use up the whole readiness budget.
 
 A request body that never finishes being sent, and a response body that stops making progress after the headers have arrived, are bounded only by the `CancellationToken` you pass to the call, so pass one when a transfer needs an end-to-end cap. The upload guarantee assumes the HTTP handler streams the request body (for example `SocketsHttpHandler` on .NET 5+): the default `HttpClientHandler` on .NET Framework buffers the request body before sending it, so a slow but progressing upload can still count against the header timeout there.
 
@@ -527,7 +532,7 @@ A 307/308 redirect resends the request body once per hop. A seekable upload sour
 | `ApiKey` | API key for authentication | Optional | `OPEN_SANDBOX_API_KEY` |
 | `Domain` | Sandbox service domain (`host[:port]`) | `localhost:8080` | `OPEN_SANDBOX_DOMAIN` |
 | `Protocol` | HTTP protocol (`Http`/`Https`) | `Http` | - |
-| `RequestTimeoutSeconds` | Request timeout applied to SDK HTTP calls | `30` | - |
+| `RequestTimeoutSeconds` | Request timeout applied to SDK HTTP calls; command, code and isolated-session streams (SSE) wait at most `max(RequestTimeoutSeconds, 30s)` for the response and between stream bytes | `30` | - |
 | `Headers` | Extra headers applied to every request | `{}` | - |
 | `DisableMetrics` | Disable SDK create-latency telemetry (see [SDK Telemetry](/sdks/observability#creation-metrics)) | `false` | `OPENSANDBOX_DISABLE_METRICS` |
 
@@ -597,10 +602,10 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 
 | Parameter | Description | Default |
 | --- | --- | --- |
-| `Image` | Docker image to use | One of image or snapshot ID |
+| `Image` | Docker image to use | Optional for snapshot restore or pool-only allocation |
 | `TimeoutSeconds` | Automatic termination timeout (server-side TTL) | 10 minutes |
-| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]` |
-| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}` |
+| `Entrypoint` | Container entrypoint command | `["tail","-f","/dev/null"]`, provider-defined for pool-only allocation |
+| `Resource` | CPU and memory limits (string map) | `{"cpu":"1","memory":"2Gi"}`, provider-defined for pool-only allocation |
 | `Env` | Environment variables | `{}` |
 | `Metadata` | Custom metadata tags | `{}` |
 | `NetworkPolicy` | Optional outbound network policy (egress) | - |
@@ -617,6 +622,21 @@ var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
 | `Platform` | OS/architecture constraint | - |
 | `SecureAccess` | Require endpoint access credentials | `false` |
 | `ManualCleanup` | Disable TTL expiration for image/snapshot creation | `false` |
+
+With a provider that supports pool-only allocation, pass `Extensions` with `"poolRef"` to `Sandbox.CreateAsync()`.
+
+```csharp
+await using var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
+{
+    ConnectionConfig = config,
+    Extensions = new Dictionary<string, string>
+    {
+        ["poolRef"] = "python-pool"
+    }
+});
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -670,7 +690,7 @@ await sandbox.PatchEgressRulesAsync(new[]
 
 ### 5. Credential Vault
 
-Credential Vault requires a sandbox-side egress service and is unavailable for template-backed sandboxes. It injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
+Credential Vault injects outbound credentials at the egress layer while keeping real secrets out of sandbox environment variables, commands, files, and logs. Sidecar-backed sandboxes write directly to the egress sidecar; template-backed sandboxes route `sandbox.CredentialVault` and the sandbox helper methods through the lifecycle `/sandboxes/{sandboxId}/credential-vault` API. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through `sandbox.CredentialVault` or the sandbox helper methods.
 
 ```csharp
 var sandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
@@ -722,7 +742,7 @@ See [Credential Vault](/guides/credential-vault) for auth types, binding guidanc
 
 ### 6. Timeout and Retry Behavior
 
-- `ConnectionConfig.RequestTimeoutSeconds` controls timeout for SDK HTTP calls. File uploads and downloads are exempt while they keep making progress; the timeout still bounds the connect phase and how long a transfer waits for response headers before failing.
+- `ConnectionConfig.RequestTimeoutSeconds` controls timeout for SDK HTTP calls. File uploads and downloads are exempt while they keep making progress; the timeout still bounds the connect phase and how long a transfer waits for response headers before failing. Streaming (SSE) calls run for as long as the command does, but fail after `max(RequestTimeoutSeconds, 30s)` without response headers or stream bytes.
 - `RunCommandOptions.TimeoutSeconds` controls command execution timeout for command runs.
 - `RunInSessionOptions.TimeoutSeconds` controls command execution timeout for session runs.
 - `SandboxCreateOptions.TimeoutSeconds` controls sandbox server-side TTL.

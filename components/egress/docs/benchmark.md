@@ -82,3 +82,37 @@ Run profile (sample): `10 rounds × 40 URLs × 1 inflight = 400 requests`.
 **Takeaway**: this sample shows clear request-side overhead from transparent MITM, about **+289.88 ms/request** on average with throughput dropping to about half. `P50` is close to baseline while `P99` grows sharply, indicating tail-latency amplification. With only **40 requests**, tail metrics are timing-sensitive; use more rounds or more domains for stable P99.
 
 CPU/memory trend remains consistent: peak CPU sample **~1.8×** (**232/132**), and RSS is much higher with mitmdump. For denser host/container telemetry, use longer runs or **`BENCH_DOCKER_STATS_INTERVAL=0.5`**.
+
+## 4. Subject revision publication and worker baseline
+
+These opt-in benchmarks measure the Python publication owner and the Go subject drain. Run them serially in Linux with the egress CI versions (Go 1.26.11 and Python 3.10) and the locked Python dependencies. Use the same CPU quota, memory limit, architecture, versions, and workload when comparing changes.
+
+```bash
+cd components/egress
+egress_bench_venv="$(mktemp -d)"
+python3.10 -m venv "$egress_bench_venv"
+. "$egress_bench_venv/bin/activate"
+python3 -m pip install -r requirements-mitmproxy.txt
+
+python3 tests/bench_subject_revision.py --repeats 5 > subject-python.jsonl
+SUBJECT_BENCH_SIZES=2,4096 go test -tags subjectbench . \
+  -run '^TestSubjectBaselineQueueShape$' -bench '^BenchmarkSubjectEnqueue$' \
+  -benchmem -benchtime=200ms -count=3
+go test -tags subjectbench -run '^$' -bench '^BenchmarkSubjectRecordSnapshot$' -benchtime=100ms -count=5 .
+go test -tags subjectbench -run '^$' -bench 'BenchmarkSubjectWorkerIPC$' -benchtime=1x -count=5 -timeout=60m .
+SUBJECT_BENCH_SIZES=2 go test -tags subjectbench . -run '^$' \
+  -bench '^BenchmarkSubjectReconcileBlocking$/^N=2$/^B=16$' \
+  -benchtime=100x -count=3 -timeout=10m
+```
+
+Use `--gil-switch-seconds .001` or `.05` for a GIL switch-interval sensitivity run with the same reader workload. The default keeps the interpreter setting unchanged.
+
+The default matrix is 1, 256, 1024, 2048, and 4096 subjects and 1, 16, and 256 bindings. `SUBJECT_BENCH_SIZES=1,256` narrows Go runs; `--subjects 1,256 --bindings 1,16` narrows Python runs. Worker benchmarks use a real Unix socket, the production Python receiver with TLS registries, and the production Go drain. Registration/setup and producer enqueue time are excluded from install throughput. Every subject receives a B-binding snapshot in the measured worker batch. The N=1 reconciliation case uses two subjects to measure interference.
+
+Python setup uses real lifecycle registration and active-empty snapshots, with publication batched outside timing. Each subject has one source address and an empty connection registry; only the changed subject has B bindings. Commit timing excludes prepare/validation; the concurrent-reader workload includes both prepare and commit. `lookup` measures wall time inside a call. `reader_start_gap` also exposes scheduling/GIL pauses between calls; it includes the reader's measurement bookkeeping. Raw JSONL contains each repetition's p50, p99, max, writer CPU time, and operation counts. A background reader's throughput is affected by its timestamp/list bookkeeping. These results do not measure live TLS traffic, nft, persistence, or production request latency.
+
+Count instrumentation is separate from latency timing. `--counts-only --assert-max-visits 0 --assert-max-publishes 1` checks incremental publication: no full entry-table traversal and at most one registry publication per operation. Default unit tests additionally count entry/source point accesses and teardown selection with unrelated live clients. These bounds are independent of total subject count; snapshot compilation and closing the selected subject’s own connections still depend on that subject’s bindings and connections. The tagged Go queue-shape test checks that coalescing preserves other subjects and FIFO position. Compare `BenchmarkSubjectEnqueue` results in `ns/op`, `B/op`, and `allocs/op` to measure append and coalescing costs at each queue size.
+
+`BenchmarkSubjectReconcileBlocking` uses pre-registered subjects A and B. It drops one successful commit reply for A, then holds A's next readback for 250 ms outside the receiver's shared lock. The benchmark checks that B cannot complete before release and that B acknowledges the current iteration's snapshot after release. `other-wait-ns/op` averages the time from confirmed readback blocking to B's ACK and excludes the preceding retry delay. `b-ack-p50-ns` and `b-ack-p99-ns` are nearest-rank percentiles from B's enqueue time to the wake of its own ACK waiter, including time held behind A and B's own installation. Each run reports its independent sample count as `b-ack-samples` (100 with the command above).
+
+Record host/container load, CPU throttling, and RSS alongside measurements. Go `ns/op` for worker batches is per batch; use `install-ns/op` and `installs/s` for per-subject comparisons.

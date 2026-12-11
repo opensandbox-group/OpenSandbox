@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.25.9 AS builder
+FROM golang:1.26.11 AS builder
 
 WORKDIR /build
 
@@ -29,6 +29,10 @@ ARG CXXFLAGS=
 ARG CGO_CFLAGS=
 ARG CGO_CXXFLAGS=
 ARG CGO_LDFLAGS=
+# Optional module proxy for restricted build networks; empty keeps Go's
+# environment (proxy.golang.org) untouched.
+ARG GOPROXY=
+ENV GOPROXY=${GOPROXY}
 
 COPY kubernetes ./kubernetes
 # Prepare local modules to satisfy replace directives.
@@ -59,7 +63,23 @@ RUN if [ -n "${CC}" ]; then export CC; fi; \
               -X 'github.com/alibaba/opensandbox/internal/version.GitCommit=${GIT_COMMIT}'" \
     -o /build/ingress ./main.go
 
-FROM alpine:latest
+FROM debian:bookworm-slim
+
+ARG APT_MIRROR=
+
+# debian-slim ships no CA bundle; the static Go binary needs it for https upstreams.
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        procps \
+        iproute2 \
+        strace \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/ingress .
 

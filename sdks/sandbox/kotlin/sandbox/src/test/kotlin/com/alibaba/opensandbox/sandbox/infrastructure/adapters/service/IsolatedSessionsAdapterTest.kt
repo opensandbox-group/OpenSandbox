@@ -20,9 +20,9 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
-import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunOpts
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedWorkspaceSpec
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import kotlinx.serialization.json.Json
@@ -148,9 +148,7 @@ class IsolatedSessionsAdapterTest {
                       "available": true,
                       "isolator": "bwrap",
                       "setpriv_available": false,
-                      "userns_available": true,
-                      "commit_supported": false,
-                      "diff_supported": false
+                      "userns_available": true
                     }
                     """.trimIndent(),
                 ),
@@ -164,12 +162,28 @@ class IsolatedSessionsAdapterTest {
     }
 
     @Test
-    fun `capabilities preserves existing positional constructor order`() {
-        val capabilities = IsolatedCapabilities(true, null, null, null, true, true)
+    fun `capabilities ignores legacy commit and diff fields`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody(
+                    """
+                    {
+                      "available": true,
+                      "isolator": "bwrap",
+                      "setpriv_available": true,
+                      "userns_available": false,
+                      "commit_supported": false,
+                      "diff_supported": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
 
-        assertEquals(true, capabilities.commitSupported)
-        assertEquals(true, capabilities.diffSupported)
-        assertEquals(false, capabilities.setprivAvailable)
+        val capabilities = adapter.capabilities()
+
+        assertEquals(true, capabilities.available)
+        assertEquals("bwrap", capabilities.isolator)
+        assertEquals(true, capabilities.setprivAvailable)
         assertEquals(false, capabilities.usernsAvailable)
     }
 
@@ -628,6 +642,34 @@ class IsolatedSessionsAdapterTest {
         val request = mockWebServer.takeRequest()
         assertEquals("GET", request.method)
         assertEquals("/v1/isolated/session/missing-sess", request.path)
+    }
+
+    @Test
+    fun `run should skip malformed events and keep valid results`() {
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        mockWebServer.enqueue(
+            MockResponse().setBody(
+                """
+                : keepalive
+                data: not-json
+                data: {"type":"error","timestamp":1}
+                data: {"type":"result","results":{"text":{"invalid":true}},"timestamp":2}
+                data: {"type":"result","results":{"text":"  value  "},"timestamp":3}
+                data: {"type":"result","results":{"text":null},"timestamp":4}
+                data: {"type":"execution_complete","execution_time":10,"timestamp":5}
+                """.trimIndent(),
+            ),
+        )
+
+        val session = adapter.attach("sess-1")
+        val execution = session.run(IsolatedRunRequest(code = "echo value"))
+
+        assertNull(execution.error)
+        assertEquals(listOf("  value  ", ""), execution.result.map { it.text })
+        assertEquals(10L, execution.complete?.executionTimeInMillis)
+        assertEquals(0, execution.exitCode)
+        assertEquals("/v1/isolated/session/sess-1", mockWebServer.takeRequest().path)
+        assertEquals("/v1/isolated/session/sess-1/run", mockWebServer.takeRequest().path)
     }
 
     @Test

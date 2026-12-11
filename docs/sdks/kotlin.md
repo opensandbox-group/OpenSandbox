@@ -288,6 +288,8 @@ RunCommandRequest request = RunCommandRequest.builder()
 sandbox.commands().run(request);
 ```
 
+If an execution handler throws an exception during command, command-session, or code execution, the SDK stops processing the stream and reports a `SandboxException` to the caller. A handler that throws a `SandboxException` passes that instance through. For other exceptions, the original exception is available as the cause. Catch recoverable errors inside the handler if execution events should continue to be processed.
+
 To execute a native program without shell parsing, pass an argument list. On Linux, this example prints literal `$HOME` and keeps `hello world` as one argument:
 
 ```java
@@ -300,7 +302,7 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
-Poll incremental logs and status. Command timeout is separate from sandbox TTL.
+Poll incremental logs and status. Command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```java
 Execution execution = sandbox.commands().run(RunCommandRequest.builder()
@@ -315,9 +317,13 @@ while (true) {
         throw new IllegalStateException("Command did not finish");
     }
     CommandStatus status = sandbox.commands().getCommandStatus(commandId);
-    CommandLogs logs = sandbox.commands().getBackgroundCommandLogs(commandId, cursor);
-    System.out.print(logs.getContent());
-    if (logs.getCursor() != null) cursor = logs.getCursor();
+    while (true) {
+        CommandLogs page = sandbox.commands().getBackgroundCommandLogs(commandId, cursor);
+        System.out.print(page.getContent());
+        Long next = page.getCursor() != null ? page.getCursor() : cursor;
+        if (page.getContent().isEmpty() || next.equals(cursor)) break;
+        cursor = next;
+    }
     if (Boolean.FALSE.equals(status.getRunning())) {
         if (!Integer.valueOf(0).equals(status.getExitCode())) {
             throw new IllegalStateException("Command failed: " + status.getExitCode() + ", " + status.getError());
@@ -443,7 +449,7 @@ Create a snapshot with `sandbox.createSnapshot(name, mode)` or `manager.createSn
 Snapshot `mode` selects what the snapshot persists:
 
 - `SnapshotMode.FULL` (default): the most complete capture the runtime supports. On the fast-sandbox backend that includes memory and process state, and restoring resumes the sandbox in place. Docker and Kubernetes snapshots capture the filesystem only — running processes are not restored there.
-- `SnapshotMode.ROOTFS_ONLY`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend with OCI-backed sandboxes; other backends reject the mode before any capture starts.
+- `SnapshotMode.ROOTFS_ONLY`: only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint re-runs, and resume moves from milliseconds (fast-sandbox in-place restore) to seconds (cold boot). The artifact is smaller and CPU-portable. Requires the fast-sandbox backend; other backends reject the mode before any capture starts, and an unqualified fast-sandbox node fails the snapshot instead of silently producing a full artifact.
 
 `SnapshotInfo.getMode()` reports the artifact class of an existing snapshot; snapshots created before the field existed report `SnapshotMode.FULL`.
 
@@ -497,7 +503,7 @@ The `ConnectionConfig` class manages API server connection settings.
 An explicit `OPEN-SANDBOX-API-KEY` entry in `headers` takes precedence over `apiKey` and its environment fallback, regardless of header-name casing. The header is attached only when a key is configured. This also applies to SDK telemetry requests.
 
 ::: info Transfer timeouts
-`requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer.
+`requestTimeout` bounds each transport phase - connecting, waiting for response headers, and waiting for more of a response body - but it never caps a healthy file upload or download that keeps making progress. A transfer that stalls for longer than the timeout, or an upload that gets no response headers within it after the body has been sent, fails instead of hanging (the Go SDK's `ResponseHeaderTimeout` contract). An explicit `RetryPolicy.overallDeadline` still caps the whole transfer. The built-in health check (`isHealthy()` and readiness checks without a custom `healthCheck`) caps the connect, read and write timeouts of each attempt at 5 seconds, even when `RetryPolicy.perAttemptTimeout` is longer, so a health connection that is accepted but never answered cannot use up the whole readiness budget. A shorter `requestTimeout` still applies.
 :::
 
 | Parameter        | Description                                | Default                      | Environment Variable   |
@@ -505,7 +511,7 @@ An explicit `OPEN-SANDBOX-API-KEY` entry in `headers` takes precedence over `api
 | `apiKey`         | API Key for authentication                 | Optional; needed when server auth is enabled | `OPEN_SANDBOX_API_KEY` |
 | `domain`         | The endpoint domain of the sandbox service | `localhost:8080` | `OPEN_SANDBOX_DOMAIN`  |
 | `protocol`       | HTTP protocol (http/https)                 | `http`                       | -                      |
-| `requestTimeout` | Timeout for API requests                   | 30 seconds                   | -                      |
+| `requestTimeout` | Timeout for API requests; command, code and isolated-session streams (SSE) wait at most `max(requestTimeout, 30s)` for the response and between stream bytes, with no cap on the whole stream | 30 seconds                   | -                      |
 | `debug`          | Enable debug logging for HTTP requests     | `false`                      | -                      |
 | `headers`        | Custom HTTP headers                        | Empty                        | -                      |
 | `connectionPool` | Shared OKHttp ConnectionPool               | SDK-created per instance     | -                      |
@@ -540,6 +546,8 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
     .build();
 ```
 
+OkHttp follows redirects automatically. The SDK compares each redirect hop with the request that started the call by scheme, host, and effective port. Same-origin hops keep all headers. On a different origin, every hop strips, case-insensitively, headers whose name starts with `OPEN-SANDBOX-` or `OPENSANDBOX-` (for example `OPEN-SANDBOX-API-KEY` and `OpenSandbox-Secure-Access`) and `X-EXECD-ACCESS-TOKEN`; unrelated custom headers pass through, except `Authorization`, which OkHttp drops on its own for cross-origin redirects. The same filter is installed on the default lifecycle metrics reporting client.
+
 ::: tip SDK Telemetry
 `Sandbox.builder()...build()` reports create latency to `POST /v1/metrics/events` by default. Call `ConnectionConfig.builder().disableMetrics(true)` or export `OPENSANDBOX_DISABLE_METRICS=1` to opt out. See [SDK Telemetry](/sdks/observability#creation-metrics).
 :::
@@ -547,6 +555,8 @@ ConnectionConfig sharedConfig = ConnectionConfig.builder()
 ### 2. Automatic retries
 
 The SDK retries transient failures automatically. `ConnectionConfig` installs a `RetryInterceptor` (`com.alibaba.opensandbox.sandbox.transport.RetryPolicy`) on the SDK's non-streaming HTTP clients.
+
+`RetryPolicy.backoffMultiplier` must be finite and at least `1.0` (default: `2.0`). Policy construction rejects `NaN` and positive or negative infinity with `IllegalArgumentException`; replace these values with a finite multiplier before upgrading.
 
 Default behavior:
 
@@ -597,10 +607,10 @@ The `Sandbox.builder()` allows configuring the sandbox environment.
 
 | Parameter      | Description                              | Default                         |
 | -------------- | ---------------------------------------- | ------------------------------- |
-| `image`        | Docker image to use                      | One of image or snapshot ID |
+| `image`        | Docker image to use                      | Optional for snapshot restore or pool-only allocation |
 | `timeout`      | Automatic termination timeout            | 10 minutes                      |
-| `entrypoint`   | Container entrypoint command             | `["tail", "-f", "/dev/null"]`   |
-| `resource`     | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
+| `entrypoint`   | Container entrypoint command             | `["tail", "-f", "/dev/null"]`, provider-defined for pool-only allocation |
+| `resource`     | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}`, provider-defined for pool-only allocation |
 | `env`          | Environment variables                    | Empty                           |
 | `metadata`     | Custom metadata tags                     | Empty                           |
 | `extensions`   | Opaque server-side extension parameters  | Empty                           |
@@ -613,6 +623,17 @@ The `Sandbox.builder()` allows configuring the sandbox environment.
 | `platform` | OS/architecture constraint | - |
 | `volumes` | Host, PVC, or OSSFS mounts | - |
 | `secureAccess` | Require endpoint access credentials | `false` |
+
+With a provider that supports pool-only allocation, pass `poolRef` via `.extension("poolRef", "...")` to `Sandbox.builder()`.
+
+```java
+Sandbox sandbox = Sandbox.builder()
+    .connectionConfig(config)
+    .extension("poolRef", "python-pool")
+    .build();
+```
+
+BatchSandbox also accepts `"*"` for controller selection. On Fast Sandbox, `poolRef` selects the resource pool and image-based creates still require an image.
 
 ::: warning
 Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
@@ -729,8 +750,8 @@ sandbox.credentialVault().create(
 
 See [Credential Vault](/guides/credential-vault) for auth types, binding guidance, and Git/curl examples.
 
-::: warning
-Credential Vault is unavailable for template-backed sandboxes: they have no sandbox-side egress sidecar. `sandbox.credentialVault()` throws for them.
+::: tip
+For template-backed sandboxes, `sandbox.credentialVault()` routes operations through the lifecycle control plane (`/sandboxes/{sandboxId}/credential-vault`) automatically instead of a sandbox-side egress sidecar.
 :::
 
 ## Fsb Template Management

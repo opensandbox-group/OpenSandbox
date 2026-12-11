@@ -40,12 +40,45 @@ spec:
             properties:
               actionHandlers:
                 description: |-
-                  ActionHandlers are Pod-local HTTP receivers used by ordered per-Sandbox
+                  ActionHandlers are Pod-local HTTP receivers (targetHTTPPort) or
+                  Fastlet-local execve command handlers (exec) used by ordered per-Sandbox
                   Action Bindings.
                 items:
-                  description: ActionHandler declares one Pod-local HTTP receiver
-                    served on loopback.
+                  description: |-
+                    ActionHandler declares either one Pod-local HTTP receiver served on loopback
+                    (targetHTTPPort) or one Fastlet-local execve command handler (exec).
                   properties:
+                    exec:
+                      description: |-
+                        Exec selects a Fastlet-local command template executed via execve.
+                        Mutually exclusive with TargetHTTPPort.
+                      properties:
+                        command:
+                          description: Command is the argv template executed directly
+                            via execve.
+                          items:
+                            type: string
+                          maxItems: 64
+                          minItems: 1
+                          type: array
+                        maxRetries:
+                          description: MaxRetries limits retries after the initial
+                            attempt.
+                          format: int32
+                          maximum: 100
+                          minimum: 0
+                          type: integer
+                        timeoutSeconds:
+                          default: 15
+                          description: TimeoutSeconds bounds a single command invocation.
+                            Defaults to 15.
+                          format: int32
+                          maximum: 300
+                          minimum: 1
+                          type: integer
+                      required:
+                      - command
+                      type: object
                     hooks:
                       description: |-
                         Hooks selects the lifecycle checkpoints delivered to this Handler. An
@@ -66,13 +99,15 @@ spec:
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     targetHTTPPort:
+                      description: |-
+                        TargetHTTPPort selects a Pod-local HTTP loopback receiver. Mutually
+                        exclusive with Exec.
                       format: int32
                       maximum: 65535
                       minimum: 1
                       type: integer
                   required:
                   - name
-                  - targetHTTPPort
                   type: object
                 maxItems: 16
                 type: array
@@ -341,10 +376,24 @@ spec:
                 required:
                 - pids
                 type: object
+              upgradeStrategy:
+                description: PoolUpgradeStrategy bounds temporary Pods during a ResourceAware
+                  rollout.
+                properties:
+                  maxSurge:
+                    default: 1
+                    description: MaxSurge defaults to one when the strategy is omitted.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               warmImages:
                 description: |-
-                  WarmImages are asynchronously pulled and protected from ordinary cache GC.
-                  Fastlet readiness does not wait for this list to finish warming.
+                  WarmImages are prepared asynchronously without delaying Fastlet readiness.
+                  Warm images pulled into the runtime image cache are protected from ordinary
+                  cache GC. For Firecracker OCI templates, prewarming is optional for
+                  Create and prepares only template metadata. The node's metadata LRU can
+                  evict this metadata.
                 items:
                   type: string
                 maxItems: 128
@@ -557,6 +606,52 @@ spec:
               summaryObservedAt:
                 format: date-time
                 type: string
+              upgrade:
+                description: PoolUpgradeStatus describes observed rollout progress
+                  toward TargetRevision.
+                properties:
+                  desired:
+                    format: int32
+                    type: integer
+                  lastTransitionTime:
+                    format: date-time
+                    type: string
+                  message:
+                    type: string
+                  outdated:
+                    format: int32
+                    type: integer
+                  phase:
+                    description: PoolUpgradePhase describes the lifecycle phase of
+                      a Fastlet template rollout.
+                    enum:
+                    - RollingOut
+                    - Draining
+                    - Blocked
+                    - Completed
+                    type: string
+                  ready:
+                    format: int32
+                    type: integer
+                  startedAt:
+                    format: date-time
+                    type: string
+                  surge:
+                    format: int32
+                    type: integer
+                  targetRevision:
+                    type: string
+                  updated:
+                    format: int32
+                    type: integer
+                required:
+                - desired
+                - outdated
+                - phase
+                - ready
+                - targetRevision
+                - updated
+                type: object
               warmImages:
                 items:
                   description: WarmImageStatus aggregates cache state for one configured
@@ -1075,10 +1170,10 @@ spec:
                     type: string
                   checkpoint:
                     description: |-
-                      Checkpoint is the artifact-store checkpoint a Paused Sandbox resumes
-                      from. It is authoritative only while State is Pausing, Paused, or
-                      Resuming (see CheckpointActive); in any other state it must be read
-                      as "no checkpoint" and is cleared by the controller. A Paused
+                      Checkpoint is the artifact-store checkpoint a paused Sandbox resumes
+                      from. It is authoritative only while State is Pausing, Publishing,
+                      Paused, or Resuming (see CheckpointActive); in any other state it must
+                      be read as "no checkpoint" and is cleared by the controller. A Paused
                       Sandbox without a checkpoint cannot be resumed and must be reset.
                     properties:
                       artifactDigest:
@@ -1086,6 +1181,9 @@ spec:
                           ArtifactDigest is the sha256 of the manifest document. It addresses
                           the artifact set independently of ManifestRef.
                         type: string
+                      assignmentAttempt:
+                        format: int64
+                        type: integer
                       checkpointID:
                         description: |-
                           CheckpointID is the Fastlet-side task identity that produced the
@@ -1095,8 +1193,9 @@ spec:
                       fastletName:
                         description: |-
                           FastletName/FastletPodUID locate the Fastlet that captured the
-                          checkpoint. Diagnostics only: the Fastlet may already be gone and is
-                          never the resume target contract.
+                          checkpoint. While PublishState is Publishing they pin hard affinity and
+                          detached task observation; once Published they serve as soft affinity
+                          hints and diagnostics.
                         type: string
                       fastletPodUID:
                         description: |-
@@ -1104,15 +1203,34 @@ spec:
                           don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                           intent and helps make sure that UIDs and names do not get conflated.
                         type: string
+                      instanceGeneration:
+                        format: int64
+                        type: integer
                       manifestRef:
                         description: |-
-                          ManifestRef is the s3:// URI of the checkpoint manifest, published in
-                          the standard artifact-set layout (rootfs/vmstate/memory/SHA256SUMS).
+                          ManifestRef is the s3:// URI or immutable oci:// reference of the
+                          checkpoint manifest.
                         type: string
                       pausedAt:
                         description: PausedAt is when the checkpoint became durable
                           in the store.
                         format: date-time
+                        type: string
+                      publishState:
+                        description: |-
+                          PublishState distinguishes a checkpoint still uploading locally on the
+                          producing Fastlet (Publishing) from a remote-durable checkpoint
+                          (Published). Empty normalizes to Published.
+                        enum:
+                        - Publishing
+                        - Published
+                        type: string
+                      runtimeInstanceID:
+                        description: |-
+                          RuntimeInstanceID, InstanceGeneration, and AssignmentAttempt pin the
+                          source Sandbox identity fence captured at pause time so the controller
+                          can observe or clean up the checkpoint task after RuntimePublishing
+                          clears the live assignment.
                         type: string
                       sizeBytes:
                         description: SizeBytes is the total logical size of the published
@@ -1150,6 +1268,7 @@ spec:
                     - Creating
                     - Ready
                     - Pausing
+                    - Publishing
                     - Paused
                     - Resuming
                     - Stopping
@@ -1223,8 +1342,9 @@ spec:
                 description: |-
                   Mode selects what the snapshot persists. RootfsOnly persists only the
                   writable rootfs layer (consumers boot from disk) and requires the
-                  OverlayBD artifact path; Full (default) also captures memory and
-                  device state. Immutable per the one-shot spec convention.
+                  assigned fastlet to advertise the matching rootfs-only capability;
+                  Full (default) also captures memory and device state. Immutable per
+                  the one-shot spec convention.
                 enum:
                 - Full
                 - RootfsOnly
@@ -1357,12 +1477,19 @@ spec:
                   don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                   intent and helps make sure that UIDs and names do not get conflated.
                 type: string
+              localConsumable:
+                description: |-
+                  LocalConsumable reports whether the producing Fastlet holds a pinned
+                  local copy of the snapshot artifacts during Publishing so consumers
+                  pinned to that Fastlet can use ManifestRef before remote upload ends.
+                type: boolean
               manifestRef:
                 description: |-
                   ManifestRef is the published s3:// manifest.json or immutable oci://
-                  snapfiles manifest reference. Set on Succeeded, and also on a Failed
-                  snapshot whose publication already completed (e.g. a mode-drift
-                  rejection) so deletion retains ownership of remote cleanup.
+                  snapfiles manifest reference. Set on Succeeded, on Publishing when
+                  LocalConsumable is true, and also on a Failed snapshot whose
+                  publication already completed (e.g. a mode-drift rejection) so deletion
+                  retains ownership of remote cleanup.
                 type: string
               message:
                 description: Message is the latest progress or failure reason.
@@ -1389,6 +1516,15 @@ spec:
                 - Succeeded
                 - Failed
                 type: string
+              resourceLimits:
+                description: ResourceLimits records the admitted limits bundled with
+                  the published artifact.
+                properties:
+                  cpu:
+                    type: string
+                  memory:
+                    type: string
+                type: object
               sandboxUID:
                 description: SandboxUID is the UID of the snapshotted Sandbox incarnation.
                 type: string
@@ -1724,9 +1860,11 @@ spec:
                 type: string
               kernel:
                 description: |-
-                  Kernel is the guest kernel to embed; it must be present in the builder
-                  image under this name (the builder image embeds one kernel at build
-                  time via the KERNEL_NAME build arg).
+                  Kernel is the guest kernel name or version (e.g. "vmlinux.bin" or
+                  "6.18.36") resolved from the shared node kernel path configured by
+                  firecracker.kernelPath (distributed by firecracker-runtime into
+                  /opt/fast-sandbox/firecracker/kernels; legacy /usr/local/share/firecracker
+                  remains supported as a fallback).
                 type: string
               machine:
                 description: Machine describes the reference machine of the golden
@@ -1754,6 +1892,13 @@ spec:
                     enum:
                     - native
                     - overlaybd
+                    type: string
+                  mode:
+                    description: Mode selects the published boot artifact. RootfsOnly
+                      requires native storage.
+                    enum:
+                    - Full
+                    - RootfsOnly
                     type: string
                   prime:
                     description: |-
@@ -1892,6 +2037,13 @@ spec:
               manifestRef:
                 description: ManifestRef points at the published manifest in the object
                   store.
+                type: string
+              mode:
+                description: Mode is the artifact class confirmed by the builder.
+                  Empty means unknown.
+                enum:
+                - Full
+                - RootfsOnly
                 type: string
               observedGeneration:
                 description: ObservedGeneration is the generation of the last applied

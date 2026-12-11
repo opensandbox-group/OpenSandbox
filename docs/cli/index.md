@@ -91,6 +91,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox health <sandbox-id> -o json
 ```
 
+The health command exits with status 0 when the sandbox is healthy and status 1 when it is unhealthy. JSON and YAML output include the `healthy` boolean, so scripts can inspect the result while also relying on the process status.
+
 ### 4. Run a command inside the sandbox
 
 Use `--` before the sandbox command payload.
@@ -178,6 +180,14 @@ Create from a snapshot:
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
 
+For backends that support restoring the recorded CPU and memory, add `--inherit-snapshot-resources` to omit `resourceLimits` from the request. For example:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
+```
+
+Without this flag or an explicit `--resource`, the SDK sends its usual defaults (1 CPU and 2 GiB). Use explicit limits for backends that require them, including FastSandbox full snapshots.
+
 `--image`, `--template`, and `--snapshot-id` are mutually exclusive.
 
 ### Manage templates
@@ -217,6 +227,8 @@ osb sandbox get <sandbox-id> -o json
 osb sandbox metrics <sandbox-id>
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
+
+With `--watch -o yaml`, each metrics sample is a separate YAML document starting with `---`.
 
 ### Pause, resume, and renew
 
@@ -269,6 +281,8 @@ osb command interrupt <sandbox-id> <execution-id> -o json
 ```
 
 Foreground `command run` accepts `-o raw`; background execution accepts `table`, `json`, or `yaml`.
+
+Foreground `command run` and `command session run` keep stdout and stderr separate. If the final output chunk lacks a newline, the CLI appends one to that same stream, so a command that writes only to stderr leaves redirected stdout empty.
 
 Background execution metadata is returned only after execd confirms startup. An execution error or a stream that ends before this confirmation makes the CLI exit non-zero without printing success metadata. A successful background start does not mean the process has finished; use `command status` and `command logs` to check its eventual result.
 
@@ -427,6 +441,17 @@ osb file --help
 osb skills --help
 ```
 
+## Plugin Commands
+
+Third-party packages can add their own command groups to `osb` through the `opensandbox.cli.plugins` Python entry-point group:
+
+```toml
+[project.entry-points."opensandbox.cli.plugins"]
+workflow = "my_pkg.cli:workflow"
+```
+
+The entry-point name is the command name, and the target must be a `click.Command` or `click.Group`. Plugins are loaded after the built-in commands, so a built-in name always wins; a colliding name, a failing import, or a non-Click target is skipped with a one-line warning and the rest of the CLI keeps working. Plugin commands share the root `ctx.obj` (`ClientContext`) with built-in commands.
+
 ## Agent Skills
 
 The CLI ships with built-in OpenSandbox skills for coding agents and agent-oriented tools.
@@ -488,6 +513,8 @@ osb config set defaults.timeout 30m
 ```
 
 `osb config set` validates the key and the value (for example, `connection.protocol` must be `http` or `https`), so a typo fails immediately instead of breaking every later command. Setting an unknown key prints the full list of supported keys.
+
+`config set connection.api_key` stores the supplied value in the config file and masks it in the success message, using the same redaction as `config show` for all output formats.
 
 The optional `connection`, `output`, and `defaults` sections must be TOML tables (for example, `[connection]`), not scalar values or arrays. Invalid section types produce a configuration error naming the section. Omitted sections use defaults.
 

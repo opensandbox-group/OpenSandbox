@@ -15,7 +15,11 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -27,9 +31,11 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-// Paths that must be reachable before the RuntimeBinding is applied (and
-// without the API access token): liveness, readiness, and the internal
-// runtime-init call.
+const internalInitPath = "/internal/init"
+const metricsRevisionKey = "metricsBindingRevision"
+
+// preInitPaths must pass the runtime-init gate before the RuntimeBinding is
+// applied: liveness, readiness, and the internal runtime-init call.
 //
 // /internal/init is an internal control-plane protocol: it is not part of
 // the public execd API surface and carries no external compatibility
@@ -37,7 +43,16 @@ import (
 var preInitPaths = map[string]struct{}{
 	"/ping":          {},
 	"/ready":         {},
-	"/internal/init": {},
+	internalInitPath: {},
+}
+
+// unauthenticatedPaths are always reachable without an API access token.
+// /internal/init skips auth when --init-auth / EXECD_INIT_AUTH is false
+// (the backward-compatible default), and requires the active token when
+// enabled (remaining open only while no token is configured).
+var unauthenticatedPaths = map[string]struct{}{
+	"/ping":  {},
+	"/ready": {},
 }
 
 func NewRouter(accessToken string) *gin.Engine {
@@ -50,7 +65,7 @@ func NewRouter(accessToken string) *gin.Engine {
 	r.Use(logMiddleware(), otelHTTPMetricsMiddleware(), runtimeInitGate(), accessTokenMiddleware(accessToken), ProxyMiddleware())
 
 	r.GET("/ping", controller.PingHandler)
-	r.POST("/internal/init", withInit(func(c *controller.InitController) { c.Init() }))
+	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))
 	r.GET("/ready", withInit(func(c *controller.InitController) { c.Ready() }))
 
 	registerFilesystemRoutes(r.Group(""))
@@ -134,8 +149,6 @@ func registerExecutionRoutes(r *gin.Engine) {
 		isolated.GET("/session/:sessionId/runs/:runId", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunStatus() }))
 		isolated.GET("/session/:sessionId/runs/:runId/logs", withIsolated(func(c *controller.IsolatedSessionController) { c.GetRunLogs() }))
 		isolated.DELETE("/session/:sessionId", withIsolated(func(c *controller.IsolatedSessionController) { c.Delete() }))
-		isolated.GET("/session/:sessionId/diff", withIsolated(func(c *controller.IsolatedSessionController) { c.Diff() }))
-		isolated.POST("/session/:sessionId/commit", withIsolated(func(c *controller.IsolatedSessionController) { c.Commit() }))
 		isolated.GET("/session/:sessionId/files/info", withIsolated(func(c *controller.IsolatedSessionController) { c.GetFilesInfo() }))
 		isolated.GET("/session/:sessionId/files/download", withIsolated(func(c *controller.IsolatedSessionController) { c.DownloadFile() }))
 		isolated.POST("/session/:sessionId/files/upload", withIsolated(func(c *controller.IsolatedSessionController) { c.UploadFile() }))
@@ -166,7 +179,9 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		fn(controller.NewMetricController(ctx))
+		value, _ := ctx.Get(metricsRevisionKey)
+		revision, _ := value.(*binding.Snapshot)
+		fn(controller.NewMetricController(ctx, revision))
 	}
 }
 
@@ -188,14 +203,50 @@ func withInit(fn func(*controller.InitController)) gin.HandlerFunc {
 	}
 }
 
-// accessTokenMiddleware guards API entrypoints. Once a RuntimeBinding with
-// a token hash is applied (/internal/init is authoritative), request tokens
-// are verified against the hash; before that, the legacy container-env
-// token applies. /internal/init, /ready, and /ping are always reachable
-// without the token.
+// parseEnvAccessTokenVerifier parses EXECD_ACCESS_TOKEN when it uses the
+// hashed verifier format "sha256:<kid>:<nonce>:<hex>" or "sha256:<hex>".
+// Returns (digest, isHashed, valid). Malformed sha256: values fail closed
+// (isHashed=true, valid=false) so requests are never silently allowed.
+func parseEnvAccessTokenVerifier(raw string) ([32]byte, bool, bool) {
+	var zero [32]byte
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, binding.AccessTokenHashPrefix) {
+		return zero, false, true
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 2 && (len(parts) != 4 || parts[1] == "" || parts[2] == "") {
+		log.Error("execd auth: malformed sha256 EXECD_ACCESS_TOKEN format; failing closed")
+		return zero, true, false
+	}
+	digest, err := binding.ParseAccessTokenHash(binding.AccessTokenHashPrefix + parts[len(parts)-1])
+	if err != nil {
+		log.Error("execd auth: invalid sha256 EXECD_ACCESS_TOKEN digest (%v); failing closed", err)
+		return zero, true, false
+	}
+	return digest, true, true
+}
+
+// accessTokenMiddleware guards API entrypoints, and also guards
+// POST /internal/init when --init-auth / EXECD_INIT_AUTH is enabled.
+// Verification priority:
+//  1. RuntimeBinding token hash (/internal/init is authoritative)
+//  2. Hashed verifier in EXECD_ACCESS_TOKEN ("sha256:<kid>:<nonce>:<hex>" or "sha256:<hex>")
+//  3. Deprecated plaintext EXECD_ACCESS_TOKEN (constant-time compare)
+//
+// When none of the above is set (cold-start bootstrap or legacy unauthenticated
+// mode), requests pass without credentials so the initial /internal/init can
+// bind a token hash (or stay unauthenticated for legacy compatibility).
+// Only /ping and /ready are unconditionally reachable without credentials.
 func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
+	expectedHash, isHashed, hashValid := parseEnvAccessTokenVerifier(legacyToken)
+
 	return func(ctx *gin.Context) {
-		if _, preInit := preInitPaths[ctx.FullPath()]; preInit {
+		fullPath := ctx.FullPath()
+		if _, public := unauthenticatedPaths[fullPath]; public {
+			ctx.Next()
+			return
+		}
+		if fullPath == internalInitPath && !flag.InitAuth {
 			ctx.Next()
 			return
 		}
@@ -206,33 +257,37 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 			return
 		}
 
-		if b := binding.Current(); b != nil && b.HasAccessToken {
-			if presented == "" || !b.VerifyAccessToken(presented) {
-				abortUnauthorized(ctx)
-				return
-			}
-			ctx.Next()
-			return
-		}
-
-		// TODO(runtime-init): dynamic authentication is undecided. When the
-		// binding carries no token hash (/internal/init omitted
-		// accessTokenHash), auth falls back to the legacy container-env
-		// token below. This is an internal-protocol compatibility fallback:
-		// it must not be relied on long-term, and the control plane should
-		// always deliver a token hash until a credential scheme replaces it.
-		if legacyToken == "" {
-			ctx.Next()
-			return
-		}
-
-		if presented == "" || presented != legacyToken {
+		revision := binding.CurrentSnapshot()
+		currentBinding := revision.Binding()
+		if !verifyAccessToken(currentBinding, presented, legacyToken, expectedHash, isHashed, hashValid) {
 			abortUnauthorized(ctx)
 			return
 		}
-
+		switch fullPath {
+		case internalInitPath:
+			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
+		case "/metrics", "/metrics/watch":
+			ctx.Set(metricsRevisionKey, revision)
+		}
 		ctx.Next()
 	}
+}
+
+func verifyAccessToken(currentBinding *binding.RuntimeBinding, presented, legacyToken string, expectedHash [32]byte, isHashed, hashValid bool) bool {
+	if currentBinding != nil && currentBinding.HasAccessToken {
+		return presented != "" && currentBinding.VerifyAccessToken(presented)
+	}
+	if isHashed {
+		if !hashValid || presented == "" {
+			return false
+		}
+		digest := sha256.Sum256([]byte(presented))
+		return hmac.Equal(digest[:], expectedHash[:])
+	}
+	if legacyToken == "" {
+		return true
+	}
+	return presented != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(legacyToken)) == 1
 }
 
 // requestAccessToken selects the existing API-token header or, for PTY

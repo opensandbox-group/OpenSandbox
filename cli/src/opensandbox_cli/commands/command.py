@@ -20,10 +20,13 @@ import shlex
 import sys
 from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
 
 import click
+from opensandbox.exceptions import SandboxInternalException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
+from opensandbox.sync.sandbox import SandboxSync
 
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import (
@@ -45,25 +48,35 @@ def command_group(ctx: click.Context) -> None:
 def _stream_handlers() -> tuple[ExecutionHandlersSync, Callable[[], None]]:
     """Create stdout/stderr streaming handlers and a trailing-newline flusher."""
     last_text = ""
+    last_stream = sys.stdout
 
     def on_stdout(msg: OutputMessage) -> None:
-        nonlocal last_text
+        nonlocal last_text, last_stream
         last_text = msg.text
+        last_stream = sys.stdout
         sys.stdout.write(msg.text)
         sys.stdout.flush()
 
     def on_stderr(msg: OutputMessage) -> None:
-        nonlocal last_text
+        nonlocal last_text, last_stream
         last_text = msg.text
+        last_stream = sys.stderr
         sys.stderr.write(msg.text)
         sys.stderr.flush()
 
     def flush_newline() -> None:
         if last_text and not last_text.endswith("\n"):
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            last_stream.write("\n")
+            last_stream.flush()
 
-    return ExecutionHandlersSync(on_stdout=on_stdout, on_stderr=on_stderr), flush_newline
+    return (
+        ExecutionHandlersSync(
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            skip_accumulation=True,
+        ),
+        flush_newline,
+    )
 
 
 def _run_command(
@@ -113,7 +126,12 @@ def _run_command(
             return
 
         handlers, flush_newline = _stream_handlers()
-        execution = sandbox.commands.run(payload, opts=opts, handlers=handlers)
+        try:
+            execution = sandbox.commands.run(payload, opts=opts, handlers=handlers)
+        except SandboxInternalException as exc:
+            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+                raise
+            execution = None
         flush_newline()
         _handle_execution_error(obj, execution)
     finally:
@@ -121,16 +139,16 @@ def _run_command(
 
 
 def _handle_execution_error(
-    obj: ClientContext, execution: Execution, *, background: bool = False
+    obj: ClientContext, execution: Execution | None, *, background: bool = False
 ) -> None:
     """Exit non-zero on execution errors or missing completion/startup confirmation."""
-    if execution.error:
+    if execution is not None and execution.error:
         obj.output.error_panel(
             f"{execution.error.name}: {execution.error.value}",
             title="Execution Error",
         )
         sys.exit(1)
-    if execution.complete is None:
+    if execution is None or execution.complete is None:
         confirmation = (
             "background command startup was confirmed" if background else "the command finished"
         )
@@ -219,6 +237,48 @@ def command_status(
         sandbox.close()
 
 
+def _drain_background_logs(
+    sandbox: SandboxSync,
+    execution_id: str,
+    cursor: int | None,
+    emit: Callable[[str], None] | None = None,
+) -> tuple[str, int | None]:
+    """Read log pages, following the cursor only once the command finished.
+
+    Each response carries at most 16 MiB, so a finished command with a
+    longer log needs several reads; follow the cursor so no tail page is
+    left behind. A command that is still running can produce output at or
+    above the read rate, which would make the drain loop follow it forever,
+    so a running command returns a single page and the caller polls with
+    the cursor instead.
+
+    When ``emit`` is given, every page is passed to it as it arrives and
+    the returned content is empty, so raw output never has to be buffered.
+    """
+    drain = sandbox.commands.get_command_status(execution_id).running is False
+    pages: list[str] = []
+    requested = cursor
+    next_cursor = cursor
+    while True:
+        logs = sandbox.commands.get_background_command_logs(
+            execution_id, cursor=requested
+        )
+        next_cursor = logs.cursor if logs.cursor is not None else requested
+        if requested is not None and next_cursor == requested:
+            # No page beyond what was already returned; stop without
+            # duplicating the content of the last read.
+            break
+        if logs.content:
+            if emit is not None:
+                emit(logs.content)
+            else:
+                pages.append(logs.content)
+        if not logs.content or logs.cursor is None or not drain:
+            break
+        requested = next_cursor
+    return "".join(pages), next_cursor
+
+
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
@@ -239,15 +299,28 @@ def command_logs(
     )
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        logs = sandbox.commands.get_background_command_logs(execution_id, cursor=cursor)
         if obj.output.fmt in ("json", "yaml"):
+            # Keep the single-page model; machines follow logs.cursor.
+            logs = sandbox.commands.get_background_command_logs(
+                execution_id, cursor=cursor
+            )
             obj.output.print_model(logs, title="Command Logs")
-        elif obj.output.fmt == "raw":
-            click.echo(logs.content)
+            return
+        if obj.output.fmt == "raw":
+            # Echo each page as it arrives so a long log is never buffered
+            # twice (page list plus joined copy).
+            _drain_background_logs(
+                sandbox,
+                execution_id,
+                cursor,
+                emit=partial(click.echo, nl=False),
+            )
+            click.echo()
         else:
+            content, next_cursor = _drain_background_logs(sandbox, execution_id, cursor)
             # The next cursor is the only way to continue an incremental read.
-            obj.output.print_dict({"cursor": logs.cursor}, title="Command Logs")
-            obj.output.panel(logs.content, title="Content")
+            obj.output.print_dict({"cursor": next_cursor}, title="Command Logs")
+            obj.output.panel(content, title="Content")
     finally:
         sandbox.close()
 

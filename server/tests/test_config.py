@@ -183,6 +183,47 @@ def test_runtime_execd_run_as_init_parses_from_toml(tmp_path):
     assert loaded_disabled.runtime.execd_run_as_init is False
 
 
+def test_runtime_execd_isolation_config_parses_from_toml(tmp_path, monkeypatch):
+    _reset_config(monkeypatch)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        """
+        [runtime]
+        type = "docker"
+        execd_image = "opensandbox/execd:test"
+        execd_isolation_config = "/etc/opensandbox/operator.toml"
+        """
+    )
+
+    loaded = config_module.load_config(config_path)
+    assert loaded.runtime.execd_isolation_config == "/etc/opensandbox/operator.toml"
+
+
+def test_docker_pids_limit_zero_in_toml_disables_limit(tmp_path):
+    """TOML has no null literal, so 0 is the documented way to disable the
+    per-container PID limit."""
+    toml = """
+        [runtime]
+        type = "docker"
+        execd_image = "opensandbox/execd:test"
+
+        [docker]
+        pids_limit = 0
+        """
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(toml)
+
+    loaded = config_module.load_config(config_path)
+    assert loaded.docker.pids_limit is None
+
+
+def test_docker_pids_limit_keeps_positive_and_rejects_negative():
+    assert config_module.DockerConfig().pids_limit == 4096
+    assert config_module.DockerConfig(pids_limit=512).pids_limit == 512
+    with pytest.raises(ValidationError):
+        config_module.DockerConfig(pids_limit=-1)
+
+
 def test_docker_runtime_disallows_kubernetes_block():
     server_cfg = ServerConfig()
     runtime_cfg = RuntimeConfig(type="docker", execd_image="busybox:latest")
@@ -344,9 +385,19 @@ def test_idle_pause_defaults():
     ip = cfg.automation.idle_pause
     assert ip.enabled is False
     assert ip.sweep_interval_seconds == 15
+    assert ip.sweep_concurrency == 16
     assert ip.activity_ttl_seconds == 1800
     assert ip.redis.dsn is None
     assert ip.redis.lock_ttl_seconds == 30
+
+
+def test_idle_pause_sweep_concurrency_validation():
+    from opensandbox_server.config import IdlePauseConfig
+
+    for invalid in (0, -3, True, False):
+        with pytest.raises(ValidationError):
+            IdlePauseConfig(sweep_concurrency=invalid)  # type: ignore[arg-type]
+    assert IdlePauseConfig(sweep_concurrency=1).sweep_concurrency == 1
 
 
 def test_idle_pause_redis_requires_dsn_when_enabled():
@@ -371,6 +422,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
         [automation.idle_pause]
         enabled = true
         sweep_interval_seconds = 10
+        sweep_concurrency = 6
         activity_ttl_seconds = 3600
         redis.dsn = "redis://example:6379/2"
         redis.lock_ttl_seconds = 45
@@ -387,6 +439,7 @@ def test_load_config_idle_pause_dotted_redis_keys(tmp_path, monkeypatch):
     ip = loaded.automation.idle_pause
     assert ip.enabled is True
     assert ip.sweep_interval_seconds == 10
+    assert ip.sweep_concurrency == 6
     assert ip.activity_ttl_seconds == 3600
     assert ip.redis.dsn == "redis://example:6379/2"
     assert ip.redis.lock_ttl_seconds == 45
@@ -2090,6 +2143,12 @@ class TestSecureAccessKey:
         with pytest.raises(ValidationError, match="not valid base64"):
             SecureAccessKey(key_id="a", key="!!!invalid-base64!!!")
 
+    def test_invalid_key_error_does_not_echo_key_material(self) -> None:
+        secret = "c3VwZXItc2VjcmV0LXNpZ25pbmcta2V5!"
+        with pytest.raises(ValidationError, match="not valid base64") as exc_info:
+            SecureAccessKey(key_id="a", key=secret)
+        assert secret not in str(exc_info.value)
+
     def test_key_must_decode_to_at_least_one_byte(self) -> None:
         with pytest.raises(ValidationError):
             SecureAccessKey(key_id="a", key="")
@@ -2458,6 +2517,21 @@ class TestSecureAccessEnvOverride:
 
         with pytest.raises(ValidationError, match="not valid base64"):
             config_module.load_config(config_path)
+
+    def test_env_secure_access_errors_do_not_echo_key_material(
+        self, tmp_path, monkeypatch, caplog
+    ) -> None:
+        secret = "c3VwZXItc2VjcmV0LXNpZ25pbmcta2V5"
+        config_path = self._write_config(tmp_path, self._GATEWAY_TOML)
+        for keys_env in (f"a={secret}!", f"a:{secret}"):
+            _reset_config(monkeypatch)
+            monkeypatch.setenv("OPENSANDBOX_SECURE_ACCESS_KEYS", keys_env)
+            monkeypatch.setenv("OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY", "a")
+            with caplog.at_level("DEBUG"):
+                with pytest.raises(ValueError) as exc_info:
+                    config_module.load_config(config_path)
+            assert secret not in str(exc_info.value)
+            assert secret not in caplog.text
 
     def test_env_secure_access_active_key_must_exist(self, tmp_path, monkeypatch) -> None:
         import base64

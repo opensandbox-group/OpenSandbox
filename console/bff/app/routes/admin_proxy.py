@@ -20,6 +20,7 @@ from fastapi import Request
 
 from app.config import get_settings
 from app.lifecycle import LifecycleClient
+from app.query_params import forwarded_query_params
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import api_key_for_tenant_name
 from app.runtime import attach_runtime_summary
@@ -34,9 +35,7 @@ async def admin_lifecycle_request(
     json_body: dict[str, Any] | None = None,
 ):
     api_key = api_key_for_tenant_name(tenant)
-    params = dict(request.query_params) if request else None
-    if params and "tenant" in params:
-        params = {k: v for k, v in params.items() if k != "tenant"}
+    params = forwarded_query_params(request, exclude={"tenant"}) if request else None
     client = LifecycleClient(get_settings())
     resp = await client.request(
         api_key,

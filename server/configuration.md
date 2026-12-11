@@ -49,7 +49,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `[secure_runtime]` | No | gVisor / Kata / Firecracker |
 | `[renew_intent]` | No | Auto-renew on access |
 | `[automation]` | No | Lifecycle automation umbrella (idle auto-pause today) |
-| `[otel]` | No | OTLP export for Server HTTP and ingested SDK metrics |
+| `[otel]` | No | OTLP export for Server metrics and distributed traces |
 
 ---
 
@@ -75,7 +75,7 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 ## `[proxy]`
 
 ::: warning Deprecated — maintenance mode
-The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no new features, security and bug fixes only. Route data-plane traffic through the ingress gateway instead.
+The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no new features, security and bug fixes only. Route data-plane traffic through the ingress gateway instead. With `runtime.type = "docker"` the server accepts only `mode = "direct"` in [`[ingress]`](#ingress), so on Docker the data path off the server proxy is the direct endpoint the server returns for each sandbox; see [Single-Host Network (Docker)](../docs/architecture/network/single-host-network.md).
 :::
 
 | Key | Type | Default | Description |
@@ -104,6 +104,7 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 | `type` | string | — | **`docker`** or **`kubernetes`**. |
 | `execd_image` | string | — | OCI image containing the **execd** binary (in-sandbox bootstrap). |
 | `execd_run_as_init` | boolean | `true` | Run execd as sandbox init (OSEP-0018): execd becomes PID 1 owning child reaping, signal forwarding, and the container lifecycle. This switch only injects `EXECD_INIT=1`; the hardening floor (cap-drop/seccomp/no-new-privileges) is **not** included by default — it stays off unless an execd isolation config enables it (`[hardening] enabled = true`, staged via `EXECD_ISOLATION_CONFIG`). Set `false` for the classic background-and-wait topology. fsb template builds bake `EXECD_INIT=1` into the golden image instead: execd runs as a subreaper under the fsb guest init, so reaping and signal forwarding still apply but the PID 1 signal shield does not. |
+| `execd_isolation_config` | string | unset | Path to the operator's isolation TOML inside Docker and Kubernetes pod-based sandboxes (not `templateId`/fsb fast-sandbox sandboxes). When set for supported sandbox types, the server injects this path as `EXECD_ISOLATION_CONFIG` and ignores request values for that key. The file must be provisioned at that path. Omit this setting to allow creator-managed paths. |
 
 ---
 
@@ -118,11 +119,11 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 | `apparmor_profile` | string \| omitted | `null` | AppArmor profile name; empty uses Docker default. Also applied to the execd cache container. |
 | `no_new_privileges` | boolean | `true` | Block privilege escalation. |
 | `seccomp_profile` | string \| omitted | `null` | Seccomp profile name or absolute path; empty uses Docker default. Also applied to the execd cache container (e.g. set `unconfined` on hosts whose default profile blocks execd). |
-| `pids_limit` | integer \| null | `4096` | Max PIDs per sandbox container; `null` disables. |
-| `sandbox_env` | table | `{}` | Env vars injected into every sandbox; create-request keys override same-named ones. |
+| `pids_limit` | integer | `4096` | Max PIDs per sandbox container; `0` disables. |
+| `sandbox_env` | table | `{}` | Env vars injected into every sandbox. Create-request keys override these defaults. When configured, `runtime.execd_isolation_config` supplies `EXECD_ISOLATION_CONFIG` regardless of either value. |
 | `sandbox_binds` | string[] | `[]` | Bind mounts for every sandbox (`host:container[:mode]`); prepended to request-derived binds. |
 | `port_range_min` / `port_range_max` | integer | `40000` / `60000` | Host port range for bridge-mode allocation. Range must span ≥ 100 ports; each sandbox needs 2–3 ports (3 with egress). |
-| `publish_host` | string | `"0.0.0.0"` | Address Docker publishes sandbox ports on. Use `127.0.0.1` (server on host) or the bridge gateway IP (server in container) to keep ports off public interfaces. Must be an IPv4 address. |
+| `publish_host` | string | `"0.0.0.0"` | Address Docker publishes sandbox ports on. Use `127.0.0.1` (server on host) or the bridge gateway IP (server in container) to keep ports off public interfaces; the server then reaches sandbox ports at that address. Must be an IPv4 address. |
 
 ---
 
@@ -136,6 +137,7 @@ Missing table → defaults from `KubernetesRuntimeConfig`.
 | `insecure_skip_tls_verify` | boolean | `false` | Skip apiserver TLS verification (temporary workaround only). |
 | `namespace` | string \| omitted | `null` | Namespace for sandbox workloads. |
 | `workload_provider` | string \| omitted | `null` | **`batchsandbox`** (default) or **`agent-sandbox`**. |
+| `metadata_sync_pods` | boolean | `false` | When enabled, synchronize all accepted metadata label changes to dedicated BatchSandbox Pods and persist recreation overrides. Pooled Pods and other providers are excluded. See [Pod label updates](../docs/getting-started/configuration.md#updating-kubernetes-pod-labels-from-metadata). |
 | `batchsandbox_template_file` | string \| omitted | `null` | BatchSandbox CR YAML template path (batchsandbox only). |
 | `image_pull_policy` | string \| omitted | `"IfNotPresent"` | BatchSandbox main container pull policy (`Always`/`IfNotPresent`/`Never`). |
 | `sandbox_create_timeout_seconds` | integer | `60` | Max wait for a new sandbox to become ready. |
@@ -167,8 +169,12 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `fastpath_endpoint` | string | `"fast-sandbox-fastpath.opensandbox.svc:9090"` | Fast-Path Server gRPC endpoint. |
+| `fastpath_auth_enabled` | boolean | `false` | Enable FastPath caller authentication and TLS; defaults to `false` (plaintext gRPC) for zero-prerequisite compatibility. |
+| `fastpath_tls_ca_file` | string \| omitted | `null` | Trusted FastPath serving CA PEM file, reloaded when changed; omitted uses system roots. |
+| `fastpath_tls_server_name` | string \| omitted | `null` | Explicit expected TLS DNS identity when different from the connection address. Certificate verification remains mandatory. |
 | `fastpath_timeout_seconds` | number | `30.0` | Per-RPC gRPC deadline. |
 | `fastpath_wait_ready_seconds` | number | `30.0` | Bounded readiness wait for DataPlaneReady after Create. |
+| `fastpath_checkpoint_timeout_seconds` | number | `120.0` | Per-RPC gRPC deadline for synchronous snapshot and pause operations. |
 | `fastpath_resource_pool` | string | `"default-pool"` | SandboxPool when `extensions.poolRef` is unset. |
 | `template_s3_publish_secret` | string | `"sandbox-oss-credentials"` | Object-store credentials secret for server-created SandboxTemplates (`format: native`). |
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
@@ -198,25 +204,34 @@ Ingress exposure for sandbox endpoints. With `runtime.type = "docker"`, only `mo
 | `gateway.route.mode` | string | — | **`wildcard`** (host-based) / **`uri`** (path-prefix) / **`header`** routing. |
 | `secure_access` | table \| omitted | `null` | OSEP-0011 signing config: signed route tokens + static SecureAccessTokens. Also injectable via `OPENSANDBOX_SECURE_ACCESS_KEYS` / `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY`. |
 
+### Fast Sandbox unsigned wildcard endpoints
+
+For a single namespace, configure `[ingress.gateway]` with `address = "*.sandbox.example.com"` and `[ingress.gateway.route]` with `mode = "wildcard"`. Start ingress with `--mode header --fastpath-endpoint <host:port> --fast-sandbox-namespace <namespace>` (and `--provider-type fast-sandbox` for a standalone Fast Sandbox gateway). The namespace must match the namespace the server uses for these sandboxes; the option accepts exactly one Kubernetes namespace, not a list or wildcard. `getEndpoint` then returns `<sandbox-id>-<port>.sandbox.example.com` without routing headers. Configure wildcard DNS and TLS at the front proxy, preserving the Host header.
+
+For the ingress-gateway Helm chart, set `gateway.fastSandboxNamespace` to the same namespace and `gateway.fastpathEndpoint` to the FastPath address; keep `gateway.gatewayRouteMode = "header"` for Host routing.
+
+Signing keys are not required for this wildcard mode. It provides no client authentication: protect the gateway with network isolation or an authenticating front proxy, especially for execd access. The namespace restriction also rejects signed `f1.` routes for other namespaces. Header and URI endpoint generation still requires shared signing keys; `expires` remains unsupported for Fast Sandbox endpoints. See [Fast Sandbox networking](../docs/architecture/fast-sandbox/networking.md).
+
 ---
 
 ## `[egress]`
 
-Egress sidecar image and enforcement mode. The sidecar is only attached to sandboxes created **with** a `networkPolicy`.
+Egress sidecar image and enforcement mode. The sidecar is only attached to sandboxes created **with** a `networkPolicy`, except in `mode = "forward"`, where it is attached to every sandbox.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `image` | string \| omitted | `null` | Egress sidecar OCI image. **Required** when clients send `networkPolicy`. |
-| `mode` | string | `"dns"` | **`dns`** — DNS-proxy enforcement (CIDR/IP rules not enforced); **`dns+nft`** — adds nftables for CIDR/IP enforcement where available. |
+| `mode` | string | `"dns"` | **`dns`** — DNS-proxy enforcement (CIDR/IP rules not enforced); **`dns+nft`** — adds nftables for CIDR/IP enforcement where available; **`forward`** — relay every sandbox TCP connection to `upstream_proxy` via `CONNECT` (Docker bridge & Kubernetes non-pooled, see below). |
+| `dns_upstreams` | list \| omitted | `null` | `forward` only: policy DNS resolver(s), literal IP with optional `:port`. `REFUSED` is final and there is no fallback resolver. |
 | `disable_ipv6` | bool | `true` | IPv6 egress is incomplete (esp. Kubernetes); set `false` only deliberately. |
 | `otlp_endpoint` | string \| omitted | `null` | OTLP/**HTTP** endpoint for sidecar metrics (both runtimes). Infrastructure config — not settable per request. |
 | `readiness_timeout_seconds` | float | `30.0` | Docker only: max wait for sidecar health endpoint (> 0). |
 | `requests` / `limits` | map \| omitted | `null` | Kubernetes only: sidecar resources. Omit independently; invalid quantities fail config load. |
-| `upstream_proxy` | table \| omitted | `null` | Chain mitmproxy egress through an upstream HTTP(S) CONNECT proxy. Requires `mode = "dns+nft"`. See below. |
+| `upstream_proxy` | table \| omitted | `null` | Chain mitmproxy egress through an upstream HTTP(S) CONNECT proxy. Requires `mode = "dns+nft"`, or `mode = "forward"` (then `authorization` is required). See below. |
 
 ```toml
 [egress]
-image = "opensandbox/egress:v1.1.7"
+image = "opensandbox/egress:release-1.3.0"
 mode = "dns+nft"
 
 [egress.upstream_proxy]
@@ -237,6 +252,15 @@ url = "http://proxy.example.com:3128"
 - CA fields are runtime-specific and validated at load (`ca_cert_path`: absolute path on the Docker daemon host; `ca_secret_name`: Secret key `ca.crt`, mounted read-only into the sidecar only). They **augment** the system trust store and apply to all mitmproxy upstream TLS verification. Missing/invalid CA fails closed — traffic is never chained with reduced verification.
 - Config changes affect newly created sandboxes only.
 - Data-plane details: [`components/egress/docs/mitmproxy-transparent.md`](../components/egress/docs/mitmproxy-transparent.md#6-chain-through-an-upstream-proxy-corporateforward-egress); operations: [`docs/guides/egress-upstream-proxy.md`](../docs/guides/egress-upstream-proxy.md).
+
+**`forward` notes (OSEP-0030):**
+
+- Every sandbox gets the egress sidecar; all outbound TCP is tunneled byte-for-byte to `upstream_proxy.url` via `CONNECT <original-ip>:<port>` with `Proxy-Authorization`, `OpenSandbox-Sandbox-Id`, `OpenSandbox-Sandbox-Namespace` (Kubernetes, single- and multi-tenant), and `OpenSandbox-Tenant-Name` (Kubernetes multi-tenant only). No local TLS interception, no direct-dial fallback; UDP, ICMP, link-local and IPv6 TCP are dropped.
+- Supported runtimes: Docker (`docker.network_mode = "bridge"`, `docker.drop_capabilities` dropping `NET_ADMIN` and `NET_RAW`) and Kubernetes non-pooled (`BatchSandbox` template mode and `AgentSandbox`). Requires `egress.image`, `upstream_proxy.url` and `upstream_proxy.authorization`; gVisor, Kubernetes pool mode (`extensions.poolRef`), Windows profile, pod templates enabling `shareProcessNamespace`/`hostPID`/`hostNetwork`/`privileged`/`NET_ADMIN`/`NET_RAW`, and Fast Sandbox are rejected.
+- Pre-workload enforcement: Docker waits for `/healthz` before starting the sandbox container; Kubernetes installs a bootstrap default-deny nftables fence in an `egress-init` initContainer before workload containers start, which the egress sidecar atomically replaces once initialized.
+- The sidecar reports ready only while the gateway is reachable, so creation fails if the gateway is not reachable within `readiness_timeout_seconds` (Docker) or `sandbox_create_timeout_seconds` (Kubernetes).
+- Creates with `networkPolicy`, `credentialProxy`, or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` / `_SSL_INSECURE` return `400`, as do `PUT`/`PATCH /sandboxes/{id}/networkpolicy`.
+- Guide: [`docs/guides/egress-forward-mode.md`](../docs/guides/egress-forward-mode.md).
 
 **Runtime notes:** Docker — `networkPolicy` requires `docker.network_mode = "bridge"`; raise `readiness_timeout_seconds` if the sidecar starts slowly. Kubernetes — set `requests`/`limits` when namespace `LimitRange` defaults are too large. Sidecar behavior: [`components/egress/README.md`](../components/egress/README.md).
 
@@ -330,6 +354,7 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 |-----|------|---------|-------------|
 | `enabled` | boolean | `false` | Master switch: enables the idle sweeper. |
 | `sweep_interval_seconds` | integer | `15` | Period between sweeps per replica (≥ 1). |
+| `sweep_concurrency` | integer | `16` | Concurrent candidate evaluations across namespaces within a sweep (≥ 1); also bounds the dedicated pause RPC thread pool. |
 | `activity_ttl_seconds` | integer | `1800` | TTL of per-sandbox activity keys (≥ 30). Must stay >= the largest accepted `idlePolicy.idleTimeoutSeconds` (30–86400). Keep the ingress `--activity-ttl-seconds` equal. |
 | `redis.dsn` | string \| omitted | `null` | Redis for activity keys and pause locks. **Required** when `enabled = true` (the sweeper cannot run without it). Must match the ingress `--activity-redis-dsn`. |
 | `redis.lock_ttl_seconds` | integer | `30` | TTL of the per-sandbox pause admission lock (SET NX EX, ≥ 1). |
@@ -338,19 +363,53 @@ Umbrella for lifecycle automation of fast sandboxes (kubernetes runtime only). O
 
 ## `[otel]`
 
-Optional OTLP metrics export for Server HTTP requests and SDK-reported create latency. Off by default; middleware and ingestion stay active but record as noops.
+Optional OTLP export for Server HTTP/SDK metrics and distributed traces. Off by default (`enabled = false`); when `[otel].enabled = true`, both metrics and traces export to the same OTLP HTTP collector (`endpoint` + `/v1/metrics` and `/v1/traces`). Standard `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` can still disable traces individually.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable OTLP metrics export. |
-| `endpoint` | string \| omitted | `null` | OTLP HTTP metrics endpoint; when omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. |
-| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute. |
-| `export_interval_millis` | integer | `60000` | Export interval (≥ 1000). |
+| `enabled` | boolean | `false` | Master switch for OTLP metrics and traces export. |
+| `endpoint` | string \| omitted | `null` | Shared OTLP HTTP collector endpoint (e.g. `http://otel-collector:4318`; `/v1/metrics` and `/v1/traces` are appended automatically, and a `/v1/metrics` URL also derives `/v1/traces`). When omitted, uses `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`. |
+| `service_name` | string | `"opensandbox-server"` | `service.name` resource attribute for exported metrics and traces (`OTEL_SERVICE_NAME` takes precedence for traces when set). |
+| `export_interval_millis` | integer | `60000` | Periodic metrics export interval (≥ 1000). |
 
 | Metric | Type | Attributes | Description |
 |--------|------|------------|-------------|
 | `server.http.request.duration` | Histogram (`ms`) | `http_method`, `http_route`, `http_status_code` | HTTP latency. Matched route template; unmatched/auth-failed requests use `http_route=unknown`; extension methods use `http_method=OTHER`. Never includes IDs, keys, bodies, or other unbounded data. |
 | `opensandbox.sandbox.create.duration` | Histogram (`ms`) | `sdk.language`, `sdk.version`, `success` | SDK-reported create latency until ready/failure. |
+
+Distributed tracing uses **W3C Trace Context** (`traceparent` / `tracestate`) only, with OpenTelemetry's default `ParentBased(AlwaysOn)` sampler:
+
+- Incoming HTTP requests inherit `traceparent`/`tracestate` when supplied by the caller, or start a new root SERVER span otherwise (`/health` and `/version` are skipped). `X-Request-ID` stays independent and is attached as the `opensandbox.request_id` span attribute.
+- High-frequency single-resource status polling endpoints (`GET /sandboxes/{sandbox_id}`, `GET /v1/sandboxes/{sandbox_id}`, `GET /snapshots/{snapshot_id}`, `GET /v1/snapshots/{snapshot_id}`) use conditional sampling: fast 2xx polls without an explicit sampled `traceparent` emit no spans (and propagate an unsampled parent context downstream), while slow (`>= 500ms`), non-2xx, failing, or caller-sampled polls still export spans.
+- Outgoing FastPath gRPC calls (both sync and `grpc.aio` async channels) record CLIENT spans (`rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code`, and `fast_sandbox.*` identity attributes) and inject lowercase `traceparent`/`tracestate` into gRPC metadata. Even when trace export is disabled, incoming `traceparent`/`tracestate` headers are transparently forwarded to FastPath.
+- Background FastPath callers (`idle_pause.pause` and `renew_intent.renew`) start fresh root spans and propagate `traceparent` into FastPath.
+- Sampling and opt-out: existing deployments with `[otel].enabled = true` export traces alongside metrics at 100% sampling by default. Control ratio sampling with `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1`, or export metrics only with `OTEL_TRACES_EXPORTER=none`.
+
+---
+
+## `[execd]`
+
+Server-side configuration for the in-sandbox `execd` daemon.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `auth_signing_key_file` | string \| null | `null` | Path to a JSON key ring file (typically mounted read-only from a Kubernetes Secret via `server.execdAuth.existingSecret`) containing versioned HMAC-SHA256 master keys. Supported only when `runtime.type = "kubernetes"`. When set, the server injects a one-way verifier (`sha256:<kid>:<nonce>:<verifier>`) into `EXECD_ACCESS_TOKEN` on workload creation, rejects create requests that explicitly set `env["EXECD_ACCESS_TOKEN"]` with `400 INVALID_PARAMETER`, and derives the raw `X-EXECD-ACCESS-TOKEN` header on `GetEndpoint(44772)`. Incompatible with `use_server_proxy=true` on port `44772` and with the Windows sandbox profile. |
+
+Key ring JSON format:
+
+```json
+{
+  "active": "v1",
+  "keys": {
+    "v1": "<base64-encoded-key-at-least-32-bytes>"
+  }
+}
+```
+
+- Key IDs (`active` and keys in `keys`) must match `^[0-9a-zA-Z_-]{1,16}$`, and `active` must exist in `keys`.
+- Each key must decode from standard Base64 to at least 32 bytes (e.g. `openssl rand -base64 32`).
+- **Hot reload & rotation**: the server detects file `mtime`/`inode` updates automatically (retaining the previous valid key ring if a reload fails). To rotate without breaking running sandboxes, add the new key ID and switch `active` while **retaining old key IDs in `keys` until every sandbox minted under them has terminated**.
+- **Rollout order**: upgrade `runtime.execd_image` to a release that verifies `sha256:<kid>:<nonce>:<verifier>` and replace existing prewarmed pool pods **before** enabling `[execd].auth_signing_key_file`. Older `execd` releases compare `X-EXECD-ACCESS-TOKEN` literally against the environment variable and will reject derived tokens with `401`.
 
 ---
 
@@ -364,7 +423,8 @@ Optional OTLP metrics export for Server HTTP requests and SDK-reported create la
 | `OPENSANDBOX_STORE_POSTGRESQL_DSN` | `config.py` | Overrides `store.postgresql.dsn`. |
 | `OPENSANDBOX_SECURE_ACCESS_KEYS` / `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` | `config.py` | Inject `ingress.secure_access`. |
 | `DOCKER_HOST` | Docker service | Docker daemon address. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTEL exporter | Default endpoint when `[otel].endpoint` is omitted. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | OTEL exporter | Default OTLP endpoints when `[otel].endpoint` is omitted (active when `[otel].enabled = true`; `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` also overrides `[otel].endpoint` for traces). |
+| `OTEL_SDK_DISABLED` / `OTEL_TRACES_EXPORTER` / `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` / `OTEL_SERVICE_NAME` | OTEL tracing | Standard OpenTelemetry switches to disable trace export (`true` / `none`), configure sampling (e.g. `parentbased_traceidratio` + `0.1`), or override `service.name`. |
 
 ---
 
@@ -376,6 +436,7 @@ Enforced when `AppConfig` is parsed (`AppConfig.validate_runtime_blocks` in `con
 2. **`runtime.type = "kubernetes"`** — `[kubernetes]` defaulted if missing; `[agent_sandbox]` only when `workload_provider = "agent-sandbox"` (case-insensitive).
 3. **`ingress.mode = "gateway"`** — `[ingress.gateway]` required; `address`/`route.mode` validated (wildcard domain for `wildcard`, no scheme, etc.); `secure_access` requires this mode.
 4. **`[automation.idle_pause]`** — `redis.dsn` required (non-empty) when `enabled = true`.
+5. **`[execd].auth_signing_key_file`** — requires `runtime.type = "kubernetes"`.
 
 ---
 
@@ -388,3 +449,7 @@ If this document and the running server disagree, prefer:
 3. **Release notes** — experimental flags and breaking changes.
 
 For API request fields (`networkPolicy`, volumes, etc.), see the OpenAPI specs under [`specs/`](../specs/) and the [Server README](README.md).
+
+### Administrator scan detection
+
+`[egress.scan_detection]` defaults to `mode = "off"`. Supported enabled modes are `detect` and `quarantine` with ordinary `dns+nft` or `forward` sidecars. This configuration requires a matching egress image; enabled deployments use a feature-specific readiness path. See [scan detection and quarantine](../docs/guides/scan-detection.md) for parameters, fixed sampling precedence, workload capability restrictions, supported creation paths, notification semantics, and rollback boundaries. None of these security settings are forwarded from request environment variables. Quarantine is incompatible with workloads requiring NET_RAW or SYS_ADMIN; detect mode adds no workload capability restriction.
