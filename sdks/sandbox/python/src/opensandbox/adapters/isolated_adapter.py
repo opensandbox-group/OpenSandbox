@@ -223,10 +223,8 @@ class IsolationSessionHandle(IsolationSession):
             await self._files.aclose()
 
     async def delete(self) -> None:
-        try:
-            await self._adapter._delete(self._info.session_id)
-        finally:
-            await self.aclose()
+        await self._adapter._delete(self._info.session_id)
+        await self.aclose()
 
 
 class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):

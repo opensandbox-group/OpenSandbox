@@ -718,10 +718,45 @@ class Sandbox:
             origin=SandboxOrigin.TEMPLATE,
         )
 
+    @classmethod
+    def _assemble(
+        cls,
+        *,
+        sandbox_id: str,
+        factory: AdapterFactory,
+        sandbox_service: Sandboxes,
+        execd_endpoint: SandboxEndpoint,
+        egress_service: Egress,
+        connection_config: ConnectionConfig,
+        custom_health_check: Callable[["Sandbox"], Awaitable[bool]] | None,
+        origin: str,
+        created_services: list[object],
+    ) -> "Sandbox":
+        def track(service: Any) -> Any:
+            created_services.append(service)
+            return service
+
+        return cls(
+            sandbox_id=sandbox_id,
+            sandbox_service=sandbox_service,
+            filesystem_service=track(factory.create_filesystem_service(execd_endpoint)),
+            command_service=track(factory.create_command_service(execd_endpoint)),
+            health_service=track(factory.create_health_service(execd_endpoint)),
+            metrics_service=track(factory.create_metrics_service(execd_endpoint)),
+            egress_service=egress_service,
+            diagnostics_service=track(factory.create_diagnostics_service()),
+            isolated_service=track(
+                factory.create_isolated_session_service(execd_endpoint)
+            ),
+            connection_config=connection_config,
+            custom_health_check=custom_health_check,
+            origin=origin,
+        )
+
     @staticmethod
     async def _cleanup_failed_init(
         sandbox: "Sandbox | None",
-        services: tuple[object, ...],
+        services: list[object],
         config: ConnectionConfig,
         context: str,
     ) -> None:
@@ -749,12 +784,13 @@ class Sandbox:
         factory = AdapterFactory(config)
         sandbox_id: str | None = None
         sandbox_service: Sandboxes | None = None
-        egress_service: Egress | None = None
         sandbox: Sandbox | None = None
+        created_services: list[object] = []
         create_started = time.monotonic()
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             response = await create_call(sandbox_service)
             sandbox_id = response.id
 
@@ -769,6 +805,7 @@ class Sandbox:
                     )
                 )
                 egress_service = factory.create_network_policy_service(response.id)
+                created_services.append(egress_service)
             else:
                 execd_endpoint, egress_endpoint = await _gather_fail_fast(
                     budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
@@ -796,22 +833,18 @@ class Sandbox:
                     )
                 else:
                     egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=response.id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -853,7 +886,7 @@ class Sandbox:
 
             await cls._cleanup_failed_init(
                 sandbox,
-                (sandbox_service, egress_service),
+                created_services,
                 config,
                 f"sandbox {sandbox_id or 'uninitialized'}",
             )
@@ -904,12 +937,12 @@ class Sandbox:
 
         logger.info(f"Connecting to sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
-        sandbox_service: Sandboxes | None = None
-        egress_service: Egress | None = None
         sandbox: Sandbox | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             budget = ReadinessBudget(connect_timeout, health_check_polling_interval)
             execd_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
                 sandbox_id, DEFAULT_EXECD_PORT, config.use_server_proxy
@@ -925,22 +958,18 @@ class Sandbox:
                     sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                 ))
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -954,7 +983,7 @@ class Sandbox:
             return sandbox
         except BaseException as e:
             await cls._cleanup_failed_init(
-                sandbox, (sandbox_service, egress_service), config, f"sandbox {sandbox_id}"
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
             )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
@@ -995,12 +1024,12 @@ class Sandbox:
 
         logger.info(f"Resuming sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
-        sandbox_service: Sandboxes | None = None
-        egress_service: Egress | None = None
         sandbox: Sandbox | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             await sandbox_service.resume_sandbox(sandbox_id)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
@@ -1018,22 +1047,18 @@ class Sandbox:
                     sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                 ))
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -1046,7 +1071,7 @@ class Sandbox:
             return sandbox
         except BaseException as e:
             await cls._cleanup_failed_init(
-                sandbox, (sandbox_service, egress_service), config, f"sandbox {sandbox_id}"
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
             )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise

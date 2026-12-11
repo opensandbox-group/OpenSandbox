@@ -163,10 +163,8 @@ class IsolationSessionHandleSync(IsolationSessionSync):
             self._files.close()
 
     def delete(self) -> None:
-        try:
-            self._adapter._delete(self._info.session_id)
-        finally:
-            self.close()
+        self._adapter._delete(self._info.session_id)
+        self.close()
 
 
 class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSync):

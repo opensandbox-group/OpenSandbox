@@ -34,6 +34,7 @@ from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
     InvalidArgumentException,
     SandboxApiException,
+    SandboxInternalException,
     SandboxReadyTimeoutException,
 )
 from opensandbox.manager import SandboxManager
@@ -91,18 +92,32 @@ class _CountingSyncTransport(httpx.BaseTransport):
 
 
 def _handler(
-    *, fail_create: bool = False, fail_endpoint: bool = False, fail_resume: bool = False, fail_ping: bool = False
+    *,
+    fail_create: bool = False,
+    fail_endpoint: bool = False,
+    fail_resume: bool = False,
+    fail_ping: bool = False,
+    fail_session_delete_once: bool = False,
 ) -> Any:
     err = {"code": "INVALID", "message": "failed"}
+    session_delete_failures = 1 if fail_session_delete_once else 0
 
     def handle(req: httpx.Request) -> httpx.Response:
+        nonlocal session_delete_failures
         path, method = req.url.path, req.method
         if method == "POST" and path.endswith("/sandboxes"):
             return httpx.Response(400, json=err) if fail_create else httpx.Response(202, json=CREATE_BODY)
         if method == "POST" and path.endswith("/resume"):
             return httpx.Response(400, json=err) if fail_resume else httpx.Response(202)
-        if method == "DELETE" and (f"/sandboxes/{SANDBOX_ID}" in path or path == f"/v1/isolated/session/{SESSION_ID}"):
+        if method == "DELETE" and path == f"/v1/isolated/session/{SESSION_ID}":
+            if session_delete_failures > 0:
+                session_delete_failures -= 1
+                return httpx.Response(503, json={"code": "UNAVAILABLE", "message": "try again"})
             return httpx.Response(204)
+        if method == "DELETE" and f"/sandboxes/{SANDBOX_ID}" in path:
+            return httpx.Response(204)
+        if method == "GET" and path == f"/v1/isolated/session/{SESSION_ID}/files/download":
+            return httpx.Response(200, content=b"still-alive")
         if method == "GET" and path.endswith(f"/sandboxes/{SANDBOX_ID}"):
             return httpx.Response(200, json=INFO_BODY)
         if method == "GET" and "/endpoints/" in path:
@@ -237,6 +252,70 @@ async def test_sandbox_template_connect_resume_and_derived_adapters_closed(
     assert all(c.is_closed for c in created)
     assert id_fs._httpx_client.is_closed and kept_fs._httpx_client.is_closed
     assert shared.close_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_isolated_session_failed_delete_preserves_cached_files_client(
+    monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    sb_cls, _, cfg_cls, _, transport_cls, _ = _env(sync)
+    shared = transport_cls(_handler(fail_session_delete_once=True))
+    cfg = cfg_cls(
+        protocol="http",
+        transport=shared,
+        retry_policy=RetryPolicy.disabled(),
+        disable_metrics=True,
+    )
+    sb = await _run(sb_cls.connect(SANDBOX_ID, connection_config=cfg))
+    session = await _run(
+        sb.isolation.create(CreateIsolatedSessionRequest(workspace=IsolatedWorkspaceSpec(path="/tmp")))
+    )
+    files = session.files
+
+    with pytest.raises(SandboxApiException):
+        await _run(session.delete())
+
+    # Remote session is still alive, so cached files adapter must stay open and usable.
+    assert session.files is files
+    assert not files._httpx_client.is_closed
+    assert await _run(session.files.read_bytes("/tmp/a.txt")) == b"still-alive"
+
+    # Subsequent successful delete closes the cached filesystem client without closing transport.
+    await _run(session.delete())
+    assert files._httpx_client.is_closed
+    assert shared.close_count == 0
+    await _run(sb.close())
+    assert shared.close_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("method", ["create", "connect", "resume"])
+async def test_sandbox_late_factory_failure_closes_previously_created_clients(
+    monkeypatch: pytest.MonkeyPatch, sync: bool, method: str
+) -> None:
+    sb_cls, _, cfg_cls, factory_cls, _, _ = _env(sync)
+    created = _track_clients(monkeypatch, sync)
+    inner = _patch_owned(monkeypatch, sync)
+    monkeypatch.setattr(
+        factory_cls,
+        "create_diagnostics_service",
+        lambda self: (_ for _ in ()).throw(RuntimeError("diag boom")),
+    )
+    cfg = cfg_cls(protocol="http", retry_policy=RetryPolicy.disabled(), disable_metrics=True)
+
+    with pytest.raises(SandboxInternalException, match="diag boom"):
+        if method == "create":
+            await _run(sb_cls.create(image="python:3.11", connection_config=cfg))
+        else:
+            await _run(getattr(sb_cls, method)(SANDBOX_ID, connection_config=cfg))
+
+    # sandbox (1) + egress (1) + filesystem (1) + command (2) + health (1) + metrics (1) = 7
+    assert len(created) == 7
+    assert all(c.is_closed for c in created)
+    assert inner.close_count == 1
+    assert any(m == "DELETE" for m, _ in inner.requests) is (method == "create")
 
 
 @pytest.mark.asyncio
