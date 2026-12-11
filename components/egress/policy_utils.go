@@ -131,15 +131,18 @@ func removeRulesByTarget(rules []policy.EgressRule, targets []string) (kept, rem
 // mergeKey: (lowercased target, sorted ports) — differently-scoped rules
 // must not evict each other.
 func mergeKey(r policy.EgressRule) string {
-	key := strings.ToLower(r.Target)
+	key := strings.ToLower(strings.TrimSpace(r.Target))
 	if len(r.Ports) == 0 {
 		return key
 	}
 	ports := append([]int(nil), r.Ports...)
 	sort.Ints(ports)
-	portStrs := make([]string, len(ports))
+	portStrs := make([]string, 0, len(ports))
 	for i, port := range ports {
-		portStrs[i] = strconv.Itoa(port)
+		if i > 0 && port == ports[i-1] {
+			continue
+		}
+		portStrs = append(portStrs, strconv.Itoa(port))
 	}
 	return key + "|ports=" + strings.Join(portStrs, ",")
 }

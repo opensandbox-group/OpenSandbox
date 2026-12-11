@@ -40,6 +40,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMergeKeyDeduplicatesPortsAndTrimsTarget(t *testing.T) {
+	base := []policy.EgressRule{{Action: policy.ActionDeny, Target: "example.com", Ports: []int{443}}}
+	patch := []policy.EgressRule{{Action: policy.ActionAllow, Target: " example.com ", Ports: []int{443, 443}}}
+	merged := mergeEgressRules(base, patch)
+	require.Len(t, merged, 1)
+	require.Equal(t, policy.ActionAllow, merged[0].Action)
+}
+
 type stubProxy struct {
 	updated *policy.NetworkPolicy
 	deny    []policy.EgressRule
