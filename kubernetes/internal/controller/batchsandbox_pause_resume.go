@@ -840,6 +840,7 @@ func ensureVMStateVolume(spec *corev1.PodSpec, sizeLimit resource.Quantity) erro
 		if spec.Volumes[i].EmptyDir == nil {
 			return fmt.Errorf("reserved VM state restore volume %q is not an emptyDir", vmStateRestoreVolumeName)
 		}
+		spec.Volumes[i].EmptyDir.SizeLimit = ptr.To(sizeLimit.DeepCopy())
 		return nil
 	}
 	spec.Volumes = append(spec.Volumes, corev1.Volume{

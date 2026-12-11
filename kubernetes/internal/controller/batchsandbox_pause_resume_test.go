@@ -3633,6 +3633,267 @@ func TestInjectQEMURestorePreservesUserInitContainersAndIsIdempotent(t *testing.
 	assert.Equal(t, expectedStorage, restore.Resources.Limits[corev1.ResourceEphemeralStorage])
 }
 
+func newTestQEMUSnapshot(name string, cycleDigit string, sizeBytes int64) *sandboxv1alpha1.SandboxSnapshot {
+	mainDigest := "sha256:" + strings.Repeat(cycleDigit, 64)
+	vmImageDigest := "sha256:" + strings.Repeat("a", 63) + cycleDigit
+	payloadDigest := "sha256:" + strings.Repeat("b", 63) + cycleDigit
+	manifestDigest := "sha256:" + strings.Repeat("c", 63) + cycleDigit
+
+	return &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:  sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+			Format: sandboxv1alpha1.SandboxSnapshotFormatQEMUV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{
+					ContainerName: "main",
+					ImageURI:      "registry.example/sandbox-main:snap-" + cycleDigit,
+					ImageDigest:   mainDigest,
+				},
+			},
+			VirtualMachine: &sandboxv1alpha1.VirtualMachineSnapshot{
+				ImageURI:       "registry.example/sandbox-vmstate:snap-" + cycleDigit,
+				ImageDigest:    vmImageDigest,
+				PayloadDigest:  payloadDigest,
+				SizeBytes:      sizeBytes,
+				Compression:    "zstd",
+				ManifestDigest: manifestDigest,
+				Compatibility: sandboxv1alpha1.QEMUCompatibility{
+					Architecture:      "amd64",
+					QEMUVersion:       "9.1.0",
+					MachineType:       "pc-q35-9.1",
+					CPUModel:          "host",
+					VCPUs:             2,
+					MemoryBytes:       8 << 30,
+					QEMUConfigDigest:  "sha256:config",
+					RequiredNodeClass: "shenlong-v1",
+				},
+			},
+		},
+	}
+}
+
+func TestContinueResume_QEMUMultiCycleRefreshesEmptyDirSizeLimitAndInitResources(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "qemu-multi-cycle",
+			Namespace:  "default",
+			Generation: 1,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			Pause:    ptr.To(false),
+			Template: &corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"sandbox.opensandbox.io/qemu-container": "main",
+					},
+				},
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{Name: "seed-disk", Image: "seed:v1"},
+					},
+					Containers: []corev1.Container{
+						{
+							Name:  "main",
+							Image: "qemu:initial",
+							VolumeMounts: []corev1.VolumeMount{
+								{Name: "scratch", MountPath: "/scratch"},
+							},
+							Env: []corev1.EnvVar{
+								{Name: "USER_KEY", Value: "keep-me"},
+							},
+						},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name:         "scratch",
+							VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+						},
+					},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase: sandboxv1alpha1.BatchSandboxPhaseResuming,
+		},
+	}
+
+	r := newTestReconciler(bs)
+	r.ResumePullSecret = "resume-pull-secret"
+
+	cycles := []struct {
+		name      string
+		digit     string
+		sizeBytes int64
+	}{
+		{name: "cycle-1 initial 1GiB VMState", digit: "1", sizeBytes: 1 << 30},
+		{name: "cycle-2 grown 4GiB VMState", digit: "2", sizeBytes: 4 << 30},
+		{name: "cycle-3 shrunk 512MiB VMState", digit: "3", sizeBytes: 512 << 20},
+		{name: "cycle-4 minimal 0B VMState", digit: "4", sizeBytes: 0},
+	}
+
+	snapshotName := internalPauseSnapshotName(bs.Name)
+	for _, cycle := range cycles {
+		t.Run(cycle.name, func(t *testing.T) {
+			existingSnap := &sandboxv1alpha1.SandboxSnapshot{}
+			if err := r.Get(ctx, types.NamespacedName{Namespace: "default", Name: snapshotName}, existingSnap); err == nil {
+				require.NoError(t, r.Delete(ctx, existingSnap))
+			} else {
+				require.True(t, apierrors.IsNotFound(err))
+			}
+
+			snap := newTestQEMUSnapshot(snapshotName, cycle.digit, cycle.sizeBytes)
+			require.NoError(t, r.Create(ctx, snap))
+			snap.Status = newTestQEMUSnapshot(snapshotName, cycle.digit, cycle.sizeBytes).Status
+			require.NoError(t, r.Status().Update(ctx, snap))
+
+			current := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "default", Name: bs.Name}, current))
+			current.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseResuming
+			require.NoError(t, r.Status().Update(ctx, current))
+
+			res, err := r.continueResume(ctx, current)
+			require.NoError(t, err)
+			assert.Equal(t, time.Second, res.RequeueAfter)
+
+			persisted := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "default", Name: bs.Name}, persisted))
+			require.NotNil(t, persisted.Spec.Template)
+
+			expectedStorage := vmStateRestoreStorageSize(cycle.sizeBytes)
+
+			// Volumes: user "scratch" + single controller-managed "opensandbox-vmstate-restore"
+			require.Len(t, persisted.Spec.Template.Spec.Volumes, 2, "must not duplicate volumes across pause/resume cycles")
+			assert.Equal(t, "scratch", persisted.Spec.Template.Spec.Volumes[0].Name)
+			restoreVol := persisted.Spec.Template.Spec.Volumes[1]
+			assert.Equal(t, vmStateRestoreVolumeName, restoreVol.Name)
+			require.NotNil(t, restoreVol.EmptyDir)
+			require.NotNil(t, restoreVol.EmptyDir.SizeLimit)
+			assert.Equal(t, expectedStorage.Value(), restoreVol.EmptyDir.SizeLimit.Value(),
+				"reserved emptyDir SizeLimit must track current snapshot payload size across cycles")
+
+			// InitContainers: user "seed-disk" + single controller-managed "opensandbox-vmstate-restore"
+			require.Len(t, persisted.Spec.Template.Spec.InitContainers, 2, "must not duplicate init containers across pause/resume cycles")
+			assert.Equal(t, "seed-disk", persisted.Spec.Template.Spec.InitContainers[0].Name)
+			restoreInit := persisted.Spec.Template.Spec.InitContainers[1]
+			assert.Equal(t, vmStateRestoreInitName, restoreInit.Name)
+			assert.Equal(t, "registry.example/sandbox-vmstate@sha256:"+strings.Repeat("a", 63)+cycle.digit, restoreInit.Image)
+			assert.Contains(t, restoreInit.Args, "sha256:"+strings.Repeat("c", 63)+cycle.digit)
+			assert.Equal(t, expectedStorage, restoreInit.Resources.Requests[corev1.ResourceEphemeralStorage])
+			assert.Equal(t, expectedStorage, restoreInit.Resources.Limits[corev1.ResourceEphemeralStorage])
+
+			// Main container: image, mounts, env, pull secret remain non-duplicated and fresh
+			require.Len(t, persisted.Spec.Template.Spec.Containers, 1)
+			mainContainer := persisted.Spec.Template.Spec.Containers[0]
+			assert.Equal(t, "registry.example/sandbox-main@sha256:"+strings.Repeat(cycle.digit, 64), mainContainer.Image)
+			require.Len(t, mainContainer.VolumeMounts, 2, "must not duplicate volume mounts across cycles")
+			require.Len(t, mainContainer.Env, 3, "must not duplicate env vars across cycles")
+			assert.Contains(t, mainContainer.Env, corev1.EnvVar{Name: "USER_KEY", Value: "keep-me"})
+			assert.Contains(t, mainContainer.Env, corev1.EnvVar{Name: "OPENSANDBOX_RESTORE_MODE", Value: "qemu-v1"})
+			assert.Contains(t, mainContainer.Env, corev1.EnvVar{Name: "OPENSANDBOX_VMSTATE_DIR", Value: vmStateRestoreMountPath})
+			require.Len(t, persisted.Spec.Template.Spec.ImagePullSecrets, 1)
+		})
+	}
+}
+
+func TestInjectQEMURestore_PreservesEmptyDirMediumAcrossSizeTransitions(t *testing.T) {
+	template := &corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			"sandbox.opensandbox.io/qemu-container": "main",
+		}},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "qemu:test"}},
+			Volumes: []corev1.Volume{
+				{
+					Name: vmStateRestoreVolumeName,
+					VolumeSource: corev1.VolumeSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{
+							Medium: corev1.StorageMediumMemory,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for idx, sizeBytes := range []int64{1 << 30, 2 << 30, 256 << 20} {
+		snap := newTestQEMUSnapshot("snap", fmt.Sprintf("%d", idx+1), sizeBytes)
+		require.NoError(t, injectQEMURestore(template, snap))
+
+		require.Len(t, template.Spec.Volumes, 1)
+		require.NotNil(t, template.Spec.Volumes[0].EmptyDir)
+		assert.Equal(t, corev1.StorageMediumMemory, template.Spec.Volumes[0].EmptyDir.Medium,
+			"refreshing SizeLimit must not clobber existing EmptyDir.Medium")
+		require.NotNil(t, template.Spec.Volumes[0].EmptyDir.SizeLimit)
+		expected := vmStateRestoreStorageSize(sizeBytes)
+		assert.Equal(t, expected.Value(), template.Spec.Volumes[0].EmptyDir.SizeLimit.Value())
+	}
+}
+
+func TestInjectQEMURestore_RejectsNonEmptyDirReservedVolume(t *testing.T) {
+	ctx := context.Background()
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "qemu-conflict-vol",
+			Namespace:  "default",
+			Generation: 2,
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			Pause:    ptr.To(false),
+			Template: &corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					"sandbox.opensandbox.io/qemu-container": "main",
+				}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "main", Image: "qemu:test"}},
+					Volumes: []corev1.Volume{
+						{
+							Name: vmStateRestoreVolumeName,
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/conflicting"},
+							},
+						},
+					},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase: sandboxv1alpha1.BatchSandboxPhaseResuming,
+		},
+	}
+	snap := newTestQEMUSnapshot(internalPauseSnapshotName(bs.Name), "1", 1<<30)
+
+	err := injectQEMURestore(bs.Spec.Template.DeepCopy(), snap)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not an emptyDir")
+
+	r := newTestReconciler(bs, snap)
+	res, err := r.continueResume(ctx, bs)
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, res)
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "default", Name: bs.Name}, updated))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePaused, updated.Status.Phase)
+	var cond *sandboxv1alpha1.BatchSandboxCondition
+	for i := range updated.Status.Conditions {
+		if updated.Status.Conditions[i].Type == sandboxv1alpha1.BatchSandboxConditionResumeFailed {
+			cond = &updated.Status.Conditions[i]
+			break
+		}
+	}
+	require.NotNil(t, cond)
+	assert.Equal(t, sandboxv1alpha1.ConditionTrue, cond.Status)
+	assert.Equal(t, "InvalidQEMURestore", cond.Reason)
+	assert.Contains(t, cond.Message, "is not an emptyDir")
+}
+
 // Ensure ctrl.Result type is used
 var _ = ctrl.Result{}
 
