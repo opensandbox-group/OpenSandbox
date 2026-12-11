@@ -291,7 +291,7 @@ class BatchSandboxProvider(WorkloadProvider):
 
     def validate_create_request(
         self, request: CreateSandboxRequest, namespace: str
-    ) -> None:
+    ) -> dict[str, Any] | None:
         extensions = request.extensions or {}
         pool_ref = extensions.get("poolRef", "").strip()
         prefix = extensions.get(POD_NAME_PREFIX_KEY)
@@ -305,7 +305,7 @@ class BatchSandboxProvider(WorkloadProvider):
             if extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
                 _, _, security_context = self._extract_template_pod_extras()
                 self._validate_execd_isolation_template(security_context)
-            return
+            return None
         if is_egress_forward_mode(self.egress_config) or (self.egress_config is not None and self.egress_config.scan_detection.mode != "off"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -371,9 +371,10 @@ class BatchSandboxProvider(WorkloadProvider):
                 "Pool-level platform modeling is not available in this iteration."
             )
         if pool_ref != POOL_AUTO_ASSIGN_REF:
-            self._ensure_pool_ref_exists(pool_ref, namespace)
+            return self._ensure_pool_ref_exists(pool_ref, namespace)
+        return None
 
-    def _ensure_pool_ref_exists(self, pool_ref: str, namespace: str) -> None:
+    def _ensure_pool_ref_exists(self, pool_ref: str, namespace: str) -> dict[str, Any]:
         """Validate that the referenced Pool exists before creating a BatchSandbox."""
         try:
             pool = self.k8s_client.get_custom_object(
@@ -401,6 +402,7 @@ class BatchSandboxProvider(WorkloadProvider):
                     "message": f"Pool '{pool_ref}' not found.",
                 },
             )
+        return pool
 
     def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
         return extract_confirmed_pool_allocation_from_workload(workload)
