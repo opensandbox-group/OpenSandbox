@@ -69,9 +69,16 @@ class _HTTPXTransport:
     ) -> None:
         if isinstance(ca_cert, bool):
             raise ValueError("TLS verification cannot be disabled; pass a CA path/SSLContext or None")
-        verify: bool | str | ssl.SSLContext = True
+        verify: bool | ssl.SSLContext = True
         if ca_cert is not None:
-            verify = ca_cert if isinstance(ca_cert, ssl.SSLContext) else os.fspath(ca_cert)
+            if isinstance(ca_cert, ssl.SSLContext):
+                verify = ca_cert
+            else:
+                ca_path = os.fspath(ca_cert)
+                if os.path.isdir(ca_path):
+                    verify = ssl.create_default_context(capath=ca_path)
+                else:
+                    verify = ssl.create_default_context(cafile=ca_path)
         self._client = httpx.Client(follow_redirects=False, verify=verify)
 
     def __call__(self, url: str, *, timeout: float) -> tuple[int, bytes]:

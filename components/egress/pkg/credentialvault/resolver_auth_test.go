@@ -578,3 +578,51 @@ func TestLazyDefaultCredentialProviderRotationEvictionAndEpochPruning(t *testing
 	require.NoError(t, err)
 	require.Contains(t, string(headerBytes), kid2)
 }
+
+// TestLiveExternalResolverLoop exercises the real Go egress signing + resolve
+// path against an external Python CredentialVaultCallerAuth resolver and live
+// HTTPS JWKS server when OPENSANDBOX_LIVE_RESOLVER_URL is set.
+func TestLiveExternalResolverLoop(t *testing.T) {
+	liveURL := strings.TrimSpace(os.Getenv("OPENSANDBOX_LIVE_RESOLVER_URL"))
+	if liveURL == "" {
+		t.Skip("set OPENSANDBOX_LIVE_RESOLVER_URL to run live 3-party resolver integration")
+	}
+	resetDefaultResolverCredentialProvider()
+	t.Cleanup(resetDefaultResolverCredentialProvider)
+
+	signer, err := LoadResolverCredentialSigner()
+	require.NoError(t, err)
+	require.NotNil(t, signer, "signing key directory must be provisioned for live TCP resolve")
+
+	subject := strings.TrimSpace(os.Getenv(constants.EnvSandboxID))
+	if subject == "" {
+		subject = "sbx-live-e2e"
+	}
+	expect := strings.TrimSpace(os.Getenv("OPENSANDBOX_LIVE_EXPECT"))
+	if expect == "" {
+		expect = "ok"
+	}
+
+	// Leave CredentialProvider nil so NewResolverClient exercises the real
+	// process default lazyDefaultCredentialProvider on TCP dials.
+	client, err := NewResolverClient(ResolverClientOptions{
+		Endpoint:       liveURL,
+		Timeout:        5 * time.Second,
+		MaxConcurrency: 2,
+	})
+	require.NoError(t, err)
+
+	input := resolverTestInput()
+	input.Subject = subject
+	decision, err := client.Resolve(context.Background(), input)
+	if expect == "caller_auth_rejected" {
+		requireKind(t, err, ResolverCallerAuthRejected)
+		status, _, outcome := resolveFailureResponse(err)
+		require.Equal(t, http.StatusServiceUnavailable, status)
+		require.Equal(t, telemetry.ResolutionOutcomeCallerAuthRejected, outcome)
+		return
+	}
+	require.NoError(t, err)
+	require.Equal(t, subject, decision.Headers["x-verified-subject"])
+	require.Equal(t, signer.Kid(), decision.Headers["x-verified-kid"])
+}
