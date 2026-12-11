@@ -74,6 +74,50 @@ def config_checksum(rendered: list[dict[str, Any]]) -> str:
 
 
 class HelmOptionsTests(unittest.TestCase):
+    def test_fast_sandbox_background_download(self) -> None:
+        for download, expected in [
+            ({}, ("false", "300", "100")),
+            (None, ("false", "300", "100")),
+            ({"enabled": True, "delay": 7, "maxMBps": 23}, ("true", "7", "23")),
+            ({"enabled": True, "delay": 0, "maxMBps": 0}, ("true", "0", "0")),
+        ]:
+            with self.subTest(download=download):
+                rendered = objects(CHARTS / "fast-sandbox", {
+                    "runtime": {"enabled": True, "overlaybd": {
+                        "enabled": True, "download": download,
+                    }},
+                })
+                daemon = next(obj for obj in rendered if obj["kind"] == "DaemonSet")
+                sidecar = next(c for c in daemon["spec"]["template"]["spec"]["containers"]
+                               if c["name"] == "overlaybd-ublkd")
+                env = {e["name"]: e.get("value") for e in sidecar["env"]}
+                self.assertEqual(tuple(env[name] for name in (
+                    "OVERLAYBD_DOWNLOAD_ENABLE", "OVERLAYBD_DOWNLOAD_DELAY",
+                    "OVERLAYBD_DOWNLOAD_MAX_MBPS",
+                )), expected)
+
+    def test_fast_sandbox_download_defaults_keep_overlaybd_disabled(self) -> None:
+        rendered = objects(CHARTS / "fast-sandbox")
+        daemon = next(obj for obj in rendered if obj["kind"] == "DaemonSet")
+        self.assertNotIn("overlaybd-ublkd", [
+            c["name"] for c in daemon["spec"]["template"]["spec"]["containers"]
+        ])
+
+    def test_fast_sandbox_rejects_invalid_background_download(self) -> None:
+        invalid = [("enabled", value) for value in ("true", "false", 1, "")]
+        invalid += [(key, value) for key in ("delay", "maxMBps")
+                    for value in (-1, 1.5, "01", "+1", "", "1e3", True,
+                                  2147483648, "99999999999999999999999")]
+        for key, value in invalid:
+            with self.subTest(key=key, value=value):
+                result = render(CHARTS / "fast-sandbox", {
+                    "runtime": {"enabled": True, "overlaybd": {
+                        "enabled": True, "download": {key: value},
+                    }},
+                })
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"runtime.overlaybd.download.{key} must be", result.stderr)
+
     def test_defaults(self) -> None:
         server = deployment(objects(CHARTS / "server"), "opensandbox-server")
         gateway = deployment(

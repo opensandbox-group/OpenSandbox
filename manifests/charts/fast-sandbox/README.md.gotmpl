@@ -74,6 +74,14 @@ For a `200Gi` template, set `poolSizeGB: 200`. These are values for the standalo
 
 Each upstream daemon supports only one pool capacity. A single daemon cannot accelerate both 60 GiB and 200 GiB templates with one setting. To accelerate both, use separate node groups with matching daemon configurations, or implement separate daemons and capacity-based routing for the same node; the current chart/runtime does not provide that routing. After deployment, inspect `/v1/pool` through the node daemon's Unix socket and check `enabled`, `size_gb`, `idle`, and the changes in `hits`/`misses` during creates.
 
+## OverlayBD background download
+
+`runtime.overlaybd.download.enabled` opts into background downloads in the node `overlaybd-ublkd` sidecar; it defaults to `false`. `delay` is the base delay in seconds (default 300, plus 0–29 seconds of OverlayBD jitter). `maxMBps` is the per-layer MiB/s limit (default 100; 0 means unlimited), not a node-wide bandwidth budget. Both numbers must be integers from 0 through 2147483647 without leading zeros.
+
+Use runtime and OCI toolkit images containing the [Fast Sandbox background download support](https://github.com/opensandbox-group/fast-sandbox/issues/391). Older runtime images ignore these environment variables, and older device configs lack the required download directory; recreate those Sandboxes after upgrading. Downloads live beside each device config, consume space outside `cacheSizeGB`, and are removed with the owning device directory. Separate Sandbox rootfs devices can hold duplicate downloads. Provision and monitor StateRoot disk space before enabling this option; it adds no quota or eviction policy. Disabling it on a subsequent daemon restart leaves existing downloaded files available until normal cleanup.
+
+Idle warm-pool devices have no remote layers to download. This does not prefetch templates or enable OverlayBD P2P. The independent `runtime.p2p` DART settings do not configure OverlayBD's accelerator protocol. See the [Fast Sandbox OCI guide](https://github.com/opensandbox-group/fast-sandbox/blob/main/docs/guides/overlaybd-oci-sandboxes.md#optional-background-layer-download) for storage lifecycle and limitations.
+
 {{ template "chart.valuesSection" . }}
 
 ## Signing keys: two independent systems
