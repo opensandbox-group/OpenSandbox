@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -173,10 +174,20 @@ func CanonicalResolverAudience(endpoint string) (string, error) {
 		return "", fmt.Errorf("canonical audience: http endpoint %q must target loopback", endpoint)
 	}
 	port := raw.Port()
-	omitPort := (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+	var canonicalPort string
+	if port != "" {
+		portNum, convErr := strconv.Atoi(port)
+		if convErr != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("canonical audience: invalid port %q in %q", port, endpoint)
+		}
+		omitPort := (scheme == "https" && portNum == 443) || (scheme == "http" && portNum == 80)
+		if !omitPort {
+			canonicalPort = strconv.Itoa(portNum)
+		}
+	}
 	var authority string
-	if port != "" && !omitPort {
-		authority = net.JoinHostPort(host, port)
+	if canonicalPort != "" {
+		authority = net.JoinHostPort(host, canonicalPort)
 	} else if strings.Contains(host, ":") {
 		authority = "[" + host + "]"
 	} else {

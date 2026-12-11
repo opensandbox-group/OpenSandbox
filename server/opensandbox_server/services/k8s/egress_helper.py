@@ -502,14 +502,31 @@ def workload_has_egress_signing(workload: Dict[str, Any], template_key: str) -> 
     return False
 
 
+def current_egress_signing_secret_name(
+    workload: Dict[str, Any], template_key: str
+) -> Optional[str]:
+    """Return the Secret name currently mounted by the egress signing volume, if any."""
+    template = (workload.get("spec") or {}).get(template_key) or {}
+    pod_spec = template.get("spec") or {}
+    for vol in pod_spec.get("volumes") or []:
+        if isinstance(vol, dict) and vol.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME:
+            secret_src = vol.get("secret")
+            if isinstance(secret_src, dict):
+                name = secret_src.get("secretName")
+                if isinstance(name, str) and name:
+                    return name
+    return None
+
+
 def build_egress_signing_rotation_patch(
     workload: Dict[str, Any],
     template_key: str,
     *,
     new_kid: str,
     new_jwk_json: str,
+    new_secret_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build a merge-patch body updating CR annotations and the egress container's kid env."""
+    """Build a resourceVersion-guarded merge patch rotating kid, JWK, and Secret reference."""
     from copy import deepcopy
 
     template = deepcopy((workload.get("spec") or {}).get(template_key) or {})
@@ -532,17 +549,51 @@ def build_egress_signing_rotation_patch(
         container["env"] = env_list
         break
 
+    template_spec_patch: Dict[str, Any] = {"containers": containers}
+    if new_secret_name:
+        volumes = list(pod_spec.get("volumes") or [])
+        replaced_vol = False
+        for vol in volumes:
+            if isinstance(vol, dict) and vol.get("name") == EGRESS_SIGNING_KEY_VOLUME_NAME:
+                secret_src = dict(vol.get("secret") or {})
+                secret_src["secretName"] = new_secret_name
+                secret_src.setdefault("defaultMode", 0o400)
+                secret_src.setdefault(
+                    "items",
+                    [{"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}],
+                )
+                vol["secret"] = secret_src
+                replaced_vol = True
+                break
+        if not replaced_vol:
+            volumes.append(
+                {
+                    "name": EGRESS_SIGNING_KEY_VOLUME_NAME,
+                    "secret": {
+                        "secretName": new_secret_name,
+                        "defaultMode": 0o400,
+                        "items": [
+                            {"key": EGRESS_SIGNING_KEY_FILE, "path": EGRESS_SIGNING_KEY_FILE}
+                        ],
+                    },
+                }
+            )
+        template_spec_patch["volumes"] = volumes
+
+    metadata_patch: Dict[str, Any] = {
+        "annotations": {
+            "opensandbox.io/egress-signing-jwk": new_jwk_json,
+        }
+    }
+    resource_version = (workload.get("metadata") or {}).get("resourceVersion")
+    if isinstance(resource_version, str) and resource_version:
+        metadata_patch["resourceVersion"] = resource_version
+
     patch: Dict[str, Any] = {
-        "metadata": {
-            "annotations": {
-                "opensandbox.io/egress-signing-jwk": new_jwk_json,
-            }
-        },
+        "metadata": metadata_patch,
         "spec": {
             template_key: {
-                "spec": {
-                    "containers": containers,
-                }
+                "spec": template_spec_patch,
             }
         },
     }

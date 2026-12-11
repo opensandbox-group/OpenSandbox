@@ -327,9 +327,16 @@ def test_build_k8s_secret_reader_decodes_handles_404_bad_base64_and_5xx():
     reader = build_k8s_secret_reader(api, "opensandbox")
 
     api.read_namespaced_secret.return_value = SimpleNamespace(
-        data={"kid": base64.b64encode(b"pool.a.v1").decode("ascii")}
+        data={
+            "kid": base64.b64encode(b"pool.a.v1").decode("ascii"),
+            "signing.pub": base64.b64encode(b"PUBLIC-KEY").decode("ascii"),
+            # Co-located private keys must never be decoded or returned by the JWKS reader.
+            "signing.key": base64.b64encode(b"PRIVATE-KEY-MUST-NOT-DECODE").decode("ascii"),
+        }
     )
-    assert reader("signing-v1") == {"kid": b"pool.a.v1"}
+    decoded = reader("signing-v1")
+    assert decoded == {"kid": b"pool.a.v1", "signing.pub": b"PUBLIC-KEY"}
+    assert "signing.key" not in decoded
     api.read_namespaced_secret.assert_called_once_with("signing-v1", "opensandbox")
 
     api.read_namespaced_secret.side_effect = ApiException(status=404, reason="Not Found")
@@ -380,4 +387,47 @@ def test_docker_jwks_lookup_and_delete_invalidation():
     k8s_svc.set_jwks_invalidator(invalidated.append)
     k8s_svc.delete_sandbox("sbx-k1")
     assert invalidated == ["sbx-k1"]
+
+
+def test_pool_refresh_failure_serves_cached_v1_returns_503_for_v2_and_recovers():
+    now_box = [100.0]
+    v1_secret = _pool_secret_data("pool.pool-a.v1")
+    v2_secret = _pool_secret_data("pool.pool-a.v2")
+    backend_state = {"mode": "v1_only"}
+
+    def reader(name: str):
+        mode = backend_state["mode"]
+        if mode == "fail":
+            raise RuntimeError("transient apiserver error")
+        if name == "secret-v1":
+            return v1_secret
+        if name == "secret-v2" and mode == "v1_and_v2":
+            return v2_secret
+        return None
+
+    svc = JWKSService(
+        secret_names=["secret-v2", "secret-v1"],
+        reader=reader,
+        cache_ttl=45.0,
+        clock=lambda: now_box[0],
+    )
+    client = TestClient(_make_app(svc))
+
+    # Populate cache with v1; unknown v2 is authoritatively 404 while fresh.
+    assert client.get("/v1/credential-vault/jwks/pool.pool-a.v1").status_code == 200
+    assert client.get("/v1/credential-vault/jwks/pool.pool-a.v2").status_code == 404
+
+    # Cache expires and backend has a transient outage while v2 is being rolled out.
+    now_box[0] += 50.0
+    backend_state["mode"] = "fail"
+    # Cached v1 still succeeds (stale-while-error), while unconfirmed miss v2 MUST return 503 (never 404).
+    assert client.get("/v1/credential-vault/jwks/pool.pool-a.v1").status_code == 200
+    assert client.get("/v1/credential-vault/jwks/pool.pool-a.v2").status_code == 503
+
+    # Backend recovers 1 second later -> _refreshed_at was not advanced, so v2 resolves immediately.
+    now_box[0] += 1.0
+    backend_state["mode"] = "v1_and_v2"
+    resp_v2 = client.get("/v1/credential-vault/jwks/pool.pool-a.v2")
+    assert resp_v2.status_code == 200
+    assert resp_v2.json()["keys"][0]["kid"] == "pool.pool-a.v2"
 

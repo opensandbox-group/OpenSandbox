@@ -25,7 +25,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -140,7 +140,7 @@ def canonical_resolver_audience(endpoint: str) -> str:
     authority = (
         f"{host_display}:{port}" if port is not None and not omit_port else host_display
     )
-    path_prefix = parsed.path.rstrip("/")
+    path_prefix = quote(parsed.path, safe="/:@!$&'()*+,;=-._~%").rstrip("/")
     return f"credential-resolver@{scheme}://{authority}{path_prefix}"
 
 

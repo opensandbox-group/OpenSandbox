@@ -205,10 +205,14 @@ func main() {
 		AudienceCases: []audienceCase{
 			{Endpoint: "https://resolver.internal", Expected: "credential-resolver@https://resolver.internal"},
 			{Endpoint: "https://resolver.internal:443/", Expected: "credential-resolver@https://resolver.internal"},
+			{Endpoint: "https://resolver.internal:0443/egress/", Expected: "credential-resolver@https://resolver.internal/egress"},
 			{Endpoint: "https://Resolver.Internal:443/egress/", Expected: "credential-resolver@https://resolver.internal/egress"},
 			{Endpoint: "https://resolver.internal:8443/egress", Expected: "credential-resolver@https://resolver.internal:8443/egress"},
+			{Endpoint: "https://resolver.internal:08443/egress", Expected: "credential-resolver@https://resolver.internal:8443/egress"},
+			{Endpoint: "https://resolver.internal/café/v1/", Expected: "credential-resolver@https://resolver.internal/caf%C3%A9/v1"},
 			{Endpoint: "http://127.0.0.1:9000", Expected: "credential-resolver@http://127.0.0.1:9000"},
 			{Endpoint: "http://localhost:80/", Expected: "credential-resolver@http://localhost"},
+			{Endpoint: "http://localhost:0080/", Expected: "credential-resolver@http://localhost"},
 			{Endpoint: "http://[::1]:80/api", Expected: "credential-resolver@http://[::1]/api"},
 		},
 		Keys: map[string]jwkItem{

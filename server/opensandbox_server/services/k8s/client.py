@@ -520,6 +520,20 @@ class K8sClient:
             body=body,
         )
 
+    def delete_secret(self, namespace: str, name: str) -> None:
+        """Delete a namespaced Secret, ignoring 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        try:
+            self.get_core_v1_api().delete_namespaced_secret(
+                name=name,
+                namespace=namespace,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+
     def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
         """Replace an existing namespaced Secret, or create it on 404."""
         if self._write_limiter:

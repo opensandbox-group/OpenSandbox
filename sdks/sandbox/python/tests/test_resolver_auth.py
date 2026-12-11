@@ -388,6 +388,8 @@ def test_jwks_client_caps_cross_kid_concurrent_fetches():
 
 
 def test_tls_cannot_be_disabled_and_jwks_base_must_be_https():
+    import ssl
+
     with pytest.raises(ValueError, match="https://"):
         CredentialVaultCallerAuth(
             jwks_base="http://server.internal/v1/credential-vault",
@@ -399,3 +401,30 @@ def test_tls_cannot_be_disabled_and_jwks_base_must_be_https():
             expected_aud="credential-resolver@https://resolver.internal",
             ca_cert=False,  # type: ignore[arg-type]
         )
+
+    no_verify_ctx = ssl.create_default_context()
+    no_verify_ctx.check_hostname = False
+    no_verify_ctx.verify_mode = ssl.CERT_NONE
+    with pytest.raises(ValueError, match="CERT_REQUIRED"):
+        CredentialVaultCallerAuth(
+            jwks_base="https://server.internal/v1/credential-vault",
+            expected_aud="credential-resolver@https://resolver.internal",
+            ca_cert=no_verify_ctx,
+        )
+
+    no_hostname_ctx = ssl.create_default_context()
+    no_hostname_ctx.check_hostname = False
+    with pytest.raises(ValueError, match="check_hostname"):
+        CredentialVaultCallerAuth(
+            jwks_base="https://server.internal/v1/credential-vault",
+            expected_aud="credential-resolver@https://resolver.internal",
+            ca_cert=no_hostname_ctx,
+        )
+
+    valid_ctx = ssl.create_default_context()
+    with CredentialVaultCallerAuth(
+        jwks_base="https://server.internal/v1/credential-vault",
+        expected_aud="credential-resolver@https://resolver.internal",
+        ca_cert=valid_ctx,
+    ) as auth:
+        assert auth.config.jwks_base == "https://server.internal/v1/credential-vault"
