@@ -629,9 +629,21 @@ await sandbox.CreateCredentialVaultAsync(
     });
 ```
 
+A typeless exchange binding can also opt in to request-body signing (1.3.1): set `BodyDigest` to `"sha256"` on the typeless auth form — only `CredentialAuth` with just a credential reference accepts it.
+
+```csharp
+Auth = new CredentialAuth
+{
+    Credential = "spi-signer",
+    BodyDigest = "sha256"
+}
+```
+
+The resolver then receives `request.bodySha256` — the lowercase hexadecimal SHA-256 of the exact buffered body bytes (including the digest of an empty body). Only the digest reaches the resolver, never the body. Bodies over 1 MiB (or beyond the proxy buffering threshold), chunked or streamed bodies without `Content-Length` (HTTP/1 non-empty and all HTTP/2 digest requests need it), request trailers, and static bindings with body substitutions are denied before forwarding. Hashing counts against the resolver deadline after buffering, and digest bindings require an upgraded egress image.
+
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.
 
-### 6. Timeout and Retry Behavior
+### 6. Timeout and Retry Behavior.
 
 - `ConnectionConfig.RequestTimeoutSeconds` controls timeout for SDK HTTP calls. File uploads and downloads are exempt while they keep making progress; the timeout still bounds the connect phase and how long a transfer waits for response headers before failing. Streaming (SSE) calls run for as long as the command does, but fail after `max(RequestTimeoutSeconds, 30s)` without response headers or stream bytes.
 - `RunCommandOptions.TimeoutSeconds` controls command execution timeout for command runs.
