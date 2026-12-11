@@ -152,6 +152,10 @@ func TestFastSandboxHTTPOriginsDuringVaultExport(t *testing.T) {
 	require.Nil(t, s.httpOriginsForDNS(subj, source, h.reg.EffectivePolicy(subj)))
 	require.False(t, scope.Allows(scope.Pin(dest), host))
 	finishExport()
+	// A read-only metadata lookup can overlap the DNS handler without
+	// making it skip the observation.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	query()
 	require.Eventually(t, func() bool { return scope.Allows(scope.Pin(dest), host) }, time.Second, 5*time.Millisecond)
 }

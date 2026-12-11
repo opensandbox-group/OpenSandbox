@@ -79,7 +79,7 @@ type fastSandboxPolicyServer struct {
 	// Never acquire mu while holding a registry lock (including callbacks).
 	// Registry lookups also stay outside mu so kernel I/O cannot pin mu.
 	// Pre-read identities are validated against subjFence under mu.
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	rebinds map[subject.Subject]*subjectRebind
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
@@ -516,9 +516,9 @@ func (s *fastSandboxPolicyServer) resolveVaultAccess(r *http.Request) (credentia
 	if admission != nil {
 		return s.resolveAdmittedVaultAccess(*admission)
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	credentialBound := s.subjectDrain != nil && s.subjectDrain.tlsAdmission
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if credentialBound {
 		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "resolve admission required"}
 	}
@@ -558,8 +558,8 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 	subj := subject.Subject(admission.SubjectKey)
 	fence, registered := s.reg.Fence(subj)
 	denied := &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	d := s.subjectDrain
 	if !registered || d == nil || !s.fenceMatchesLocked(subj, fence) || s.subjectRebindingLocked(subj) ||
 		s.vaultSealedLocked(subj) || !s.subjectSnapshotAcknowledgedLocked(subj, fence) ||
