@@ -19,7 +19,7 @@ import logging
 import math
 import time
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Literal, Optional, overload
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
@@ -394,14 +394,40 @@ class KubernetesSandboxService(
             return found
         return self.namespace
 
+    @overload
     async def _wait_for_sandbox_ready(
         self,
         sandbox_id: str,
-        timeout_seconds: int = 60,
+        timeout_seconds: float = 60,
         poll_interval_seconds: float = 1.0,
         pool_acquisition_timeout_seconds: float | None = None,
         workload_created: bool = False,
-    ) -> Dict[str, Any]:
+        *,
+        include_status: Literal[False] = False,
+    ) -> Dict[str, Any]: ...
+
+    @overload
+    async def _wait_for_sandbox_ready(
+        self,
+        sandbox_id: str,
+        timeout_seconds: float = 60,
+        poll_interval_seconds: float = 1.0,
+        pool_acquisition_timeout_seconds: float | None = None,
+        workload_created: bool = False,
+        *,
+        include_status: Literal[True],
+    ) -> Dict[str, Any] | tuple[Dict[str, Any], Dict[str, Any]]: ...
+
+    async def _wait_for_sandbox_ready(
+        self,
+        sandbox_id: str,
+        timeout_seconds: float = 60,
+        poll_interval_seconds: float = 1.0,
+        pool_acquisition_timeout_seconds: float | None = None,
+        workload_created: bool = False,
+        *,
+        include_status: bool = False,
+    ) -> Dict[str, Any] | tuple[Dict[str, Any], Dict[str, Any]]:
         """
         Wait until the workload reports Running (or pool-Allocated), raising
         early on terminal failure states.
@@ -561,6 +587,8 @@ class KubernetesSandboxService(
                         last_message = current_message
 
                     if current_state in ("Running", "Allocated"):
+                        if include_status:
+                            return workload, status_info
                         return workload
                     if _is_unschedulable_status(status_info):
                         raise HTTPException(
@@ -1256,17 +1284,24 @@ class KubernetesSandboxService(
             try:
                 kubernetes_config = self.app_config.kubernetes
                 assert kubernetes_config is not None
-                workload = await self._wait_for_sandbox_ready(
+                ready_result = await self._wait_for_sandbox_ready(
                     sandbox_id=sandbox_id,
                     timeout_seconds=kubernetes_config.sandbox_create_timeout_seconds,
                     poll_interval_seconds=kubernetes_config.sandbox_create_poll_interval_seconds,
                     pool_acquisition_timeout_seconds=kubernetes_config.pool_acquisition_timeout_seconds,
                     workload_created=True,
+                    include_status=True,
                 )
-                
-                status_info = _normalize_create_status(
-                    self.workload_provider.get_status(workload)
-                )
+
+                if isinstance(ready_result, tuple):
+                    workload, status_info = ready_result
+                else:
+                    workload = ready_result
+                    status_info = _normalize_create_status(
+                        await asyncio.to_thread(
+                            self.workload_provider.get_status, workload
+                        )
+                    )
                 effective_platform = _extract_platform_from_workload(workload)
                 if isinstance(workload, dict):
                     annotations = workload.get("metadata", {}).get("annotations") or {}

@@ -4239,3 +4239,139 @@ async def test_create_wait_cleans_up_and_honors_deadlines(k8s_service, mock_work
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_agent_sandbox_deduplicates_and_offloads_status_lookup(
+    create_sandbox_request,
+):
+    """create_sandbox must reuse the status resolved by _wait_for_sandbox_ready
+    instead of repeating a synchronous K8s list_pods call on the event-loop thread."""
+    from opensandbox_server.config import (
+        AgentSandboxRuntimeConfig,
+        AppConfig,
+        KubernetesRuntimeConfig,
+        RuntimeConfig,
+        ServerConfig,
+    )
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    poll_attempt = 0
+
+    k8s_cfg = KubernetesRuntimeConfig(
+        kubeconfig_path="/tmp/fake-kubeconfig",
+        namespace="test-namespace",
+        workload_provider="agent-sandbox",
+        sandbox_create_timeout_seconds=10,
+        sandbox_create_poll_interval_seconds=0.01,
+    )
+    app_cfg = AppConfig(
+        server=ServerConfig(host="127.0.0.1", port=8080, api_key="test-key"),
+        runtime=RuntimeConfig(type="kubernetes", execd_image="ghcr.io/opensandbox/execd:test"),
+        kubernetes=k8s_cfg,
+        agent_sandbox=AgentSandboxRuntimeConfig(
+            template_file=None,
+            shutdown_policy="Delete",
+            ingress_enabled=True,
+        ),
+    )
+
+    def _list_pods(namespace: str, label_selector: str = ""):
+        nonlocal poll_attempt
+        observed_threads.append(threading.get_ident())
+        poll_attempt += 1
+        if poll_attempt == 1:
+            return [
+                {
+                    "metadata": {"name": "pod-1", "namespace": namespace},
+                    "status": {"phase": "Pending"},
+                }
+            ]
+        return [
+            {
+                "metadata": {"name": "pod-1", "namespace": namespace},
+                "status": {"phase": "Running", "podIP": "10.244.0.42"},
+            }
+        ]
+
+    with patch("opensandbox_server.services.k8s.kubernetes_service.K8sClient") as mock_client_cls:
+        mock_client = MagicMock()
+        mock_client.subscribe_custom_objects.return_value = None
+        mock_client.create_custom_object.side_effect = lambda **kw: {
+            "apiVersion": "agents.x-k8s.io/v1alpha1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": kw["body"]["metadata"]["name"],
+                "namespace": kw["namespace"],
+                "uid": "uid-agent-1",
+                "resourceVersion": "1",
+                "creationTimestamp": "2026-12-05T00:00:00Z",
+                "annotations": kw["body"]["metadata"].get("annotations") or {},
+            },
+            "spec": kw["body"].get("spec") or {},
+        }
+        mock_client.get_custom_object.side_effect = lambda **kw: {
+            "apiVersion": "agents.x-k8s.io/v1alpha1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": kw["name"],
+                "namespace": kw["namespace"],
+                "uid": "uid-agent-1",
+                "resourceVersion": "2",
+                "creationTimestamp": "2026-12-05T00:00:00Z",
+                "annotations": {},
+            },
+            "spec": {"operatingMode": "Running"},
+            "status": {
+                "conditions": [],
+                "selector": f"opensandbox.io/id={kw['name']}",
+                "podIPs": ["10.244.0.42"],
+            },
+        }
+        mock_client.list_pods.side_effect = _list_pods
+        mock_client_cls.return_value = mock_client
+
+        service = KubernetesSandboxService(app_cfg)
+        resp = await service.create_sandbox(create_sandbox_request)
+
+    assert resp.status.state == "Running"
+    assert resp.status.reason == "POD_READY"
+    # 1 Pending poll + 1 Running poll = 2 list_pods calls total (no 3rd post-wait duplicate).
+    assert mock_client.list_pods.call_count == 2
+    assert len(observed_threads) == 2
+    assert all(tid != loop_thread_id for tid in observed_threads)
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_fallback_status_lookup_offloaded_off_event_loop(
+    k8s_service, create_sandbox_request, mock_workload
+):
+    """When _wait_for_sandbox_ready is overridden/patched to return a bare workload dict,
+    create_sandbox still offloads get_status() via asyncio.to_thread instead of calling it
+    on the asyncio event-loop thread."""
+    loop_thread_id = threading.get_ident()
+    status_threads: list[int] = []
+
+    k8s_service.workload_provider.create_workload.return_value = {
+        "name": "test-sandbox-123",
+        "uid": "abc-123",
+    }
+
+    def _blocking_get_status(workload):
+        status_threads.append(threading.get_ident())
+        return {
+            "state": "Running",
+            "reason": "POD_READY",
+            "message": "Pod is running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+    k8s_service.workload_provider.get_status.side_effect = _blocking_get_status
+
+    with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+        resp = await k8s_service.create_sandbox(create_sandbox_request)
+
+    assert resp.status.state == "Running"
+    assert len(status_threads) == 1
+    assert status_threads[0] != loop_thread_id
