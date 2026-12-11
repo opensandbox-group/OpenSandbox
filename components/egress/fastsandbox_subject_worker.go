@@ -77,10 +77,11 @@ type fastSandboxSubjectDrain struct {
 }
 
 type fastSandboxSubjectEpoch struct {
-	client  *revision.SubjectLifecycleClient
-	handoff mitmproxy.SubjectRevisionIPCConfig
-	ctx     context.Context
-	cancel  context.CancelFunc
+	proxyPID int
+	client   *revision.SubjectLifecycleClient
+	handoff  mitmproxy.SubjectRevisionIPCConfig
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 type fastSandboxSubjectIntent struct {
@@ -236,7 +237,7 @@ func (d *fastSandboxSubjectDrain) signal() {
 // Publication and replay are one mu transaction, so later SETs follow replay.
 // fences mirrors successful registrations and actual Unregister/eviction,
 // independently of best-effort file purges. No registry lock is needed here.
-func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectLifecycleClient, handoff mitmproxy.SubjectRevisionIPCConfig) {
+func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.SubjectLifecycleClient, handoff mitmproxy.SubjectRevisionIPCConfig, pid int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
@@ -250,7 +251,7 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 	if handoff.TLSAdmission {
 		d.tlsAdmission = true
 	}
-	d.current = &fastSandboxSubjectEpoch{client: client, handoff: handoff, ctx: ctx, cancel: cancel}
+	d.current = &fastSandboxSubjectEpoch{proxyPID: pid, client: client, handoff: handoff, ctx: ctx, cancel: cancel}
 	d.revokeAllHTTPOriginsLocked()
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
 	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner

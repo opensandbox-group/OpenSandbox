@@ -402,7 +402,7 @@ At connection acceptance, pin the original address to an already observed, unexp
 
 Fast Sandbox selects a DNS evidence scope only for an acknowledged credential-bound snapshot with an explicit HTTP binding. It checks the live source attachment, registration, decision and effective network policy before giving that scope to the DNS query. Replacing the child, retiring the subject, publishing a new decision or applying an always-rule overlay revokes earlier scopes. When a control-plane writer prevents these checks, DNS still answers normally. A delivered answer can withdraw an earlier address or mark a shared address ambiguous. A new grant requires a subsequent answer under a confirmed scope.
 
-This foundation supplies DNS evidence to a trusted caller. Enabling HTTP credential injection also requires connection ownership, original-destination capture and per-request admission in the transparent proxy. Plain HTTP provides no server authentication.
+In Fast Sandbox credential-bound mode, the launched mitmdump process can check this association on the private Linux Unix socket. The check requires the kernel-reported peer PID, the current session token, and the exact acknowledged revision for the source attachment. The supplied connection accept timestamp uses the same Linux time namespace and must fall after the first delivered grant in an uninterrupted DNS association. A fresh answer after expiry or withdrawal cannot qualify an older connection. Enabling HTTP credential injection also requires connection ownership, original-destination capture and per-request admission in the transparent proxy. Plain HTTP provides no server authentication.
 
 ### Sidecar and Fast Sandbox Profiles
 

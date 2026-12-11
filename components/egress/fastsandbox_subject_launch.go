@@ -48,6 +48,7 @@ type fastSandboxSubjectSession struct {
 	parentInfo, directoryInfo os.FileInfo
 	cfg                       fastSandboxSubjectSessionConfig
 	handoff                   mitmproxy.SubjectRevisionIPCConfig
+	pid                       int
 	client                    *revision.SubjectLifecycleClient // used exclusively by the drain worker after publication
 }
 
@@ -265,6 +266,9 @@ func (o *fastSandboxSubjectLaunchOwner) launch(ctx context.Context, cfg mitmprox
 		return nil, fmt.Errorf("subject receiver startup: %w", err)
 	}
 	o.mu.Lock()
+	if running.Cmd != nil && running.Cmd.Process != nil {
+		session.pid = running.Cmd.Process.Pid
+	}
 	o.sessions[running] = session
 	o.mu.Unlock()
 	return running, nil
@@ -294,7 +298,7 @@ func (o *fastSandboxSubjectLaunchOwner) attach(s *fastSandboxPolicyServer, runni
 	defer o.mu.Unlock()
 	o.server = s
 	if session := o.sessions[running]; session != nil {
-		s.publishSubjectClient(session.client, session.handoff)
+		s.publishSubjectProcess(session.client, session.handoff, session.pid)
 	}
 }
 
@@ -309,7 +313,7 @@ func (o *fastSandboxSubjectLaunchOwner) published(running *mitmproxy.Running) {
 	defer o.mu.Unlock()
 	if o.server != nil {
 		if session := o.sessions[running]; session != nil {
-			o.server.publishSubjectClient(session.client, session.handoff)
+			o.server.publishSubjectProcess(session.client, session.handoff, session.pid)
 		}
 	}
 }

@@ -17,6 +17,7 @@ package dnsproxy
 import (
 	"math"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,7 @@ type HTTPOrigins struct {
 }
 
 type httpOriginState struct {
-	replyMu      sync.Mutex // orders scoped reply writes and observations without blocking Revoke on I/O
+	replyMu      sync.RWMutex // orders scoped reply writes and observations without blocking Revoke on I/O
 	mu           sync.Mutex
 	byIP         map[netip.Addr]*originLease
 	blockedUntil time.Time
@@ -47,6 +48,7 @@ const maxHTTPOriginTTL = 5 * time.Minute
 type originLease struct {
 	host       string    // empty while overlapping names make this address ambiguous
 	expires    time.Time // retain the observed name for ambiguity checks
+	grantSince time.Time // first delivered grant in this continuous association
 	grantUntil time.Time // only a fully validated observation may extend a grant
 }
 
@@ -58,7 +60,7 @@ type HTTPDestination struct {
 }
 
 func NewHTTPOrigins() *HTTPOrigins {
-	return &HTTPOrigins{httpOriginState: &httpOriginState{byIP: make(map[netip.Addr]*originLease), now: time.Now}}
+	return &HTTPOrigins{httpOriginState: &httpOriginState{byIP: make(map[netip.Addr]*originLease), now: originClockNow}}
 }
 
 // WithdrawalsOnly observes delivered replies in the same publication order as
@@ -78,14 +80,17 @@ func (o *HTTPOrigins) Revoke() {
 // Pin takes the original destination from the transparent transport. A zero
 // handle conveys no authority, including when DNS arrives after accept.
 func (o *HTTPOrigins) Pin(original netip.AddrPort) HTTPDestination {
-	if o.withdrawOnly || original.Port() != 80 || original.Addr().Zone() != "" {
-		return HTTPDestination{}
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.pinLocked(original, o.now())
+}
+
+func (o *HTTPOrigins) pinLocked(original netip.AddrPort, now time.Time) HTTPDestination {
+	if o.withdrawOnly || now.IsZero() || original.Port() != 80 || original.Addr().Zone() != "" {
+		return HTTPDestination{}
+	}
 	ip := original.Addr().Unmap()
 	lease := o.byIP[ip]
-	now := o.now()
 	if lease == nil || lease.host == "" || !now.Before(lease.grantUntil) || now.Before(o.blockedUntil) {
 		return HTTPDestination{}
 	}
@@ -99,10 +104,32 @@ func (o *HTTPOrigins) Allows(pin HTTPDestination, host string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.now()
-	if o.withdrawOnly || pin.lease == nil || o.byIP[pin.ip] != pin.lease || now.Before(o.blockedUntil) || !now.Before(pin.lease.grantUntil) {
+	if o.withdrawOnly || now.IsZero() || pin.lease == nil || o.byIP[pin.ip] != pin.lease || now.Before(o.blockedUntil) || !now.Before(pin.lease.grantUntil) {
 		return false
 	}
 	return host != "" && strings.EqualFold(pin.lease.host, host) && asciiHost(host)
+}
+
+// AllowsAt checks the association for a connection accepted by a trusted
+// listener in the same Linux time namespace. The timestamp uses CLOCK_BOOTTIME
+// nanoseconds and must follow publication of the first continuous grant.
+func (o *HTTPOrigins) AllowsAt(original netip.AddrPort, host string, acceptedBoot int64) bool {
+	if runtime.GOOS != "linux" || acceptedBoot <= 0 || !asciiHost(host) {
+		return false
+	}
+	// A reply can reach the client before the writer records its withdrawal.
+	// Share this lock with other checks and fail closed during publication.
+	if !o.replyMu.TryRLock() {
+		return false
+	}
+	defer o.replyMu.RUnlock()
+	accepted := time.Unix(0, acceptedBoot)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := o.now()
+	pin := o.pinLocked(original, now)
+	return pin.lease != nil && strings.EqualFold(pin.lease.host, host) &&
+		!accepted.After(now) && accepted.After(pin.lease.grantSince) && accepted.After(o.blockedUntil)
 }
 
 func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
@@ -116,6 +143,11 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		return
 	}
 	now := o.now()
+	if received.IsZero() || now.IsZero() {
+		// Without a clock we cannot bound a delivered alias or its expiry.
+		o.byIP = nil
+		return
+	}
 	// A replacement RRset withdraws omitted addresses immediately. NXDOMAIN
 	// withdraws both families for the queried name.
 	for ip, prior := range o.byIP {
@@ -175,6 +207,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 		}
 		lease := &originLease{host: host, expires: expiry}
 		if !o.withdrawOnly {
+			lease.grantSince = now
 			lease.grantUntil = expiry
 		}
 		o.byIP[ip] = lease
