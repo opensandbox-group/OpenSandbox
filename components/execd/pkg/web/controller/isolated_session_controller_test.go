@@ -1026,3 +1026,70 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "directory replaced")
 }
+
+// In overlay mode a directory that exists only in the workspace (lower) is
+// refused too, instead of being hidden by a file written to upper.
+func TestIsolatedUploadFileReturnsBadRequestForLowerDirectoryInOverlay(t *testing.T) {
+	// MergedView rejects symlinked path components, and t.TempDir() sits
+	// under the /var symlink on macOS.
+	upperRoot, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     upperRoot,
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	target := filepath.Join(workspace, "target")
+	require.NoError(t, os.Mkdir(target, 0o755))
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: "overlay",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	metadata, err := writer.CreateFormFile("metadata", "metadata")
+	require.NoError(t, err)
+	_, err = metadata.Write([]byte(`{"path":"` + filepath.ToSlash(target) + `"}`))
+	require.NoError(t, err)
+	filePart, err := writer.CreateFormFile("file", "target")
+	require.NoError(t, err)
+	_, err = filePart.Write([]byte("payload"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/upload", body.Bytes())
+	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).UploadFile()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidFileMetadata, resp.Code)
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	require.True(t, info.IsDir(), "directory replaced")
+
+	statCtx, statRec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?path="+target, nil)
+	statCtx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(statCtx).GetFilesInfo()
+	require.Equal(t, http.StatusOK, statRec.Code, statRec.Body.String())
+	require.Contains(t, statRec.Body.String(), `"type":"directory"`)
+}
