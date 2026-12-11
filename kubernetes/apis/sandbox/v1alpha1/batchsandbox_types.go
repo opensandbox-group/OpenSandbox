@@ -194,6 +194,13 @@ type BatchSandboxStatus struct {
 	// +optional
 	PauseObservedGeneration int64 `json:"pauseObservedGeneration,omitempty"`
 
+	// FailedPodUIDs records the UIDs of Pods that caused a steady-state transition into Failed.
+	// Recovery from Failed is only permitted when every recorded Pod UID is observed Running and
+	// Ready with its main container Running. Resume failures and legacy failures omit or clear
+	// this field and remain terminal.
+	// +optional
+	FailedPodUIDs []string `json:"failedPodUIDs,omitempty"`
+
 	// Conditions records lifecycle and operational state details.
 	// +optional
 	// +listType=map
