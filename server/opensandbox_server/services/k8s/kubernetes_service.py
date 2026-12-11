@@ -18,9 +18,12 @@ import asyncio
 import logging
 import math
 import time
+from contextvars import copy_context
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from functools import partial
+from typing import Optional, Dict, Any, Callable, ParamSpec, TypeVar
 
+import anyio
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
 
@@ -158,6 +161,38 @@ def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -
             ),
         },
     )
+
+
+_WriteParams = ParamSpec("_WriteParams")
+_WriteResult = TypeVar("_WriteResult")
+
+
+async def _finish_kubernetes_write(
+    write: Callable[_WriteParams, _WriteResult],
+    /,
+    *args: _WriteParams.args,
+    **kwargs: _WriteParams.kwargs,
+) -> _WriteResult:
+    # Track the executor future directly. Server shutdown can cancel every
+    # asyncio task, but the Kubernetes write in the worker thread keeps running.
+    loop = asyncio.get_running_loop()
+    write_future = loop.run_in_executor(None, copy_context().run, partial(write, *args, **kwargs))
+    try:
+        return await asyncio.shield(write_future)
+    except asyncio.CancelledError:
+        # AnyIO cancels every subsequent await in the request scope. Shield
+        # that scope while settling the write, alongside direct task cancels.
+        with anyio.CancelScope(shield=True):
+            while not write_future.done():
+                try:
+                    await asyncio.shield(write_future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not write_future.cancelled() and (error := write_future.exception()) is not None:
+            logger.warning("Kubernetes write failed during sandbox cancellation", exc_info=error)
+        raise
 
 
 class KubernetesSandboxService(
@@ -1142,6 +1177,19 @@ class KubernetesSandboxService(
         # until pod teardown.
         workload_left_alive = False
         created_managed_pvcs: list[str] = []
+        provisioning_workload = False
+
+        def rollback_workload() -> None:
+            nonlocal workload_left_alive
+            try:
+                self.workload_provider.delete_workload(sandbox_id, self._resolve_namespace())
+            except Exception as exc:
+                workload_absent = exc.status == 404 if isinstance(exc, ApiException) else _is_not_found_error(exc)
+                if not workload_absent:
+                    logger.error("Failed to roll back sandbox %s", sandbox_id, exc_info=exc)
+                    return
+            workload_left_alive = False
+
         try:
             ensure_volumes_valid(
                 request.volumes,
@@ -1176,13 +1224,15 @@ class KubernetesSandboxService(
 
             if request.volumes:
                 managed_pvcs_may_exist = True
-                created_managed_pvcs = await asyncio.to_thread(
+                created_managed_pvcs = await _finish_kubernetes_write(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
 
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
+            provisioning_workload = True
+            workload_left_alive = True
             try:
-                workload_info = await asyncio.to_thread(
+                workload_info = await _finish_kubernetes_write(
                     self.workload_provider.create_workload,
                     sandbox_id=sandbox_id,
                     namespace=self._resolve_namespace(),
@@ -1200,45 +1250,18 @@ class KubernetesSandboxService(
                     volumes=request.volumes,
                     platform=request.platform,
                 )
-                workload_left_alive = True
             except ValueError:
                 # Preflight failed; no CR. PVCs are safe to sweep.
+                workload_left_alive = False
                 raise
             except Exception as create_ex:
-                # A 403 quota admission rejection is terminal and deserves a
-                # clean 4xx (not the generic 500 API_ERROR) — classify it up
-                # front, roll back as below, then raise the mapped error.
                 quota_error_message = _quota_rejection_message(create_ex)
-                # A rollback 404 is equivalent to successful deletion for PVC cleanup.
-                try:
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
-                    logger.info(
-                        f"Rolled back partial workload for sandbox {sandbox_id} "
-                        f"after create_workload failure: {create_ex}"
-                    )
-                except Exception as rb_ex:
-                    if _is_not_found_error(rb_ex):
-                        logger.info(
-                            f"Rollback found no workload for sandbox {sandbox_id} "
-                            f"(already gone); treating as deleted. create_ex={create_ex}"
-                        )
-                    else:
-                        # Retain PVCs when rollback fails: the workload may still use them.
-                        workload_left_alive = True
-                        logger.error(
-                            f"sandbox={sandbox_id} | create_workload raised and rollback "
-                            f"delete_workload also failed; managed PVCs will be left for "
-                            f"the next delete_sandbox to sweep. create_ex={create_ex}, "
-                            f"rollback_ex={rb_ex}"
-                        )
+                await _finish_kubernetes_write(rollback_workload)
                 if quota_error_message:
                     raise _build_quota_exceeded_error(quota_error_message)
                 raise
 
+            provisioning_workload = False
             logger.info(
                 f"Created sandbox: id={sandbox_id}, workload={workload_info.get('name')}"
             )
@@ -1321,6 +1344,10 @@ class KubernetesSandboxService(
                         logger.error(f"Failed to cleanup sandbox {sandbox_id}", exc_info=cleanup_ex)
                 raise
 
+        except asyncio.CancelledError:
+            if provisioning_workload and workload_left_alive:
+                await _finish_kubernetes_write(rollback_workload)
+            raise
         except HTTPException:
             raise
         except ValueError as e:
@@ -1372,7 +1399,7 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
+                    await _finish_kubernetes_write(self._cleanup_managed_pvcs, sandbox_id)
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         try:

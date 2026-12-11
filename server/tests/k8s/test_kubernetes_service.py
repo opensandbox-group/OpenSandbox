@@ -17,6 +17,7 @@ import copy
 import json
 import threading
 import time
+import anyio
 import pytest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -2741,6 +2742,87 @@ class TestEnsurePvcVolumes:
 
 class TestCreateSandboxPvcFailureCleanup:
     """Auto-created PVCs are swept when sandbox creation fails before returning."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
+    @pytest.mark.parametrize(
+        ("blocked_write", "delete_status"),
+        [("pvc", None), ("workload", None), ("workload", 404), ("workload", 503)],
+    )
+    async def test_cancellation_settles_in_flight_write_before_rollback(
+        self, k8s_service, blocked_write, delete_status, cancellation_mode
+    ):
+        request = self._request_with_pvc().model_copy(update={"timeout": None})
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        writes = []
+
+        def record_write(stage):
+            if stage == blocked_write:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(timeout=5):
+                    raise TimeoutError(f"test did not release {stage}")
+            writes.append(stage)
+
+        def create_pvc(*args):
+            record_write("pvc")
+            return ["auto-data"]
+
+        def create_workload(**kwargs):
+            record_write("workload")
+            return {"name": kwargs["sandbox_id"], "uid": "test-uid"}
+
+        def delete_workload(sandbox_id, namespace):
+            writes.append("delete")
+            if delete_status is not None:
+                raise ApiException(status=delete_status)
+
+        k8s_service.workload_provider.create_workload.side_effect = create_workload
+        k8s_service.workload_provider.delete_workload.side_effect = delete_workload
+        with (
+            patch.object(k8s_service, "_ensure_pvc_volumes", side_effect=create_pvc),
+            patch.object(k8s_service, "_attach_pvc_owner_references", side_effect=lambda *_: record_write("owner_reference")),
+            patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=lambda _: writes.append("sweep")),
+        ):
+            if cancellation_mode == "anyio":
+                try:
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(k8s_service.create_sandbox, request)
+                        await asyncio.wait_for(entered.wait(), timeout=5)
+                        group.cancel_scope.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.sleep(0)
+                            release.set()
+                finally:
+                    release.set()
+            else:
+                test_tasks = asyncio.all_tasks()
+                creation = asyncio.create_task(k8s_service.create_sandbox(request))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    creation.cancel()
+                    await asyncio.sleep(0)
+                    # Event-loop shutdown cancels the request and any tasks it spawned.
+                    for task in asyncio.all_tasks() - test_tasks:
+                        task.cancel()
+                    await asyncio.sleep(0)
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(creation, timeout=5)
+                finally:
+                    release.set()
+                    if not creation.done():
+                        creation.cancel()
+                        await asyncio.gather(creation, return_exceptions=True)
+
+        stages = ["pvc", "workload", "owner_reference"]
+        expected = stages[: stages.index(blocked_write) + 1]
+        if blocked_write != "pvc":
+            expected.append("delete")
+        if delete_status != 503:
+            expected.append("sweep")
+        assert writes == expected
 
     def _request_with_pvc(self):
         from opensandbox_server.api.schema import (
