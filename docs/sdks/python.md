@@ -325,6 +325,22 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 `RunCommandOpts.timeout` and the `timeout` of `commands.run_in_session` take a `timedelta` and are sent in whole milliseconds, rounded up: 500 microseconds is sent as 1 ms and 1.5 ms as 2 ms. An omitted timeout is left out of the request and `timedelta(0)` is sent as 0; ordinary commands then run without a deadline, and bash-session commands use their 24-hour default.
 
+#### Cancelling a foreground command
+
+By default, cancelling the asyncio task awaiting `sandbox.commands.run()` closes the output stream and the remote command can keep running. Set `interrupt_on_cancel=True` to have the async SDK request an interrupt when the task is cancelled.
+
+```python
+from datetime import timedelta
+from opensandbox.models.execd import RunCommandOpts
+
+result = await sandbox.commands.run(
+    "sleep 30",
+    opts=RunCommandOpts(interrupt_on_cancel=True, timeout=timedelta(seconds=45)),
+)
+```
+
+The SDK needs the command ID from the `init` event and skips the interrupt after a completion or error event. The SDK waits up to the configured `request_timeout` for the interrupt, then propagates `asyncio.CancelledError` even if the request failed or timed out. Set a server-side timeout to bound the command's lifetime even if cancellation happens before the ID arrives or the network is unavailable. This option has no effect on background commands or synchronous calls.
+
 #### Background commands
 
 Start a bounded command, read incremental logs, and check its exit status. Command timeout and sandbox TTL are separate settings. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.

@@ -310,9 +310,9 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 					return
 				default:
 				}
-				// Genuine cancellation (timeout, client disconnect,
-				// Interrupt). Kill the whole process group so children
-				// don't outlive the cancelled context.
+				// Execute gives the command its own context, independent
+				// of the SSE connection. Kill the group on cancellation
+				// so children don't outlive the command deadline.
 				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
 				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				// Record delivered cancellation, not a deadline observed after Wait.
