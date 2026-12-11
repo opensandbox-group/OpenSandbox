@@ -55,7 +55,7 @@ jobs:
       - name: Validate Helm chart
         run: |
           helm lint manifests/charts/node-agent
-          helm template nodeagent manifests/charts/node-agent \
+          helm template nodeagent manifests/charts/node-agent --kube-version 1.22.0 \
             > /tmp/nodeagent-default-sources.yaml
           grep -A1 'name: NODEAGENT_SOURCES' /tmp/nodeagent-default-sources.yaml \
             | grep -q 'value: "container-logs"'
@@ -84,7 +84,7 @@ jobs:
           helm template nodeagent manifests/charts/node-agent \
             --set 'config.sources={source-a,source-b}' \
             > /tmp/nodeagent-non-log-sources.yaml
-          helm template nodeagent manifests/charts/node-agent \
+          helm template nodeagent manifests/charts/node-agent --kube-version 1.22.0 \
             --set 'config.sources={syscalls}' \
             > /tmp/nodeagent-syscalls.yaml
           grep -A8 'capabilities:' /tmp/nodeagent-syscalls.yaml | grep -q -- '- BPF'
@@ -113,8 +113,22 @@ jobs:
               exit 1
             fi
           done
-          grep -q 'name: host-cgroup' /tmp/nodeagent-default-sources.yaml
-          grep -A2 'mountPath: /host/sys/fs/cgroup' /tmp/nodeagent-default-sources.yaml | grep -q 'readOnly: true'
+          helm template nodeagent manifests/charts/node-agent --kube-version 1.33.0 \
+            > /tmp/nodeagent-modern-default.yaml
+          if grep -q 'name: host-cgroup' /tmp/nodeagent-{default-sources,modern-default}.yaml; then
+            echo "host cgroup mount rendered by default" >&2
+            exit 1
+          fi
+          helm template nodeagent manifests/charts/node-agent --kube-version 1.33.0 \
+            --set hostPaths.cgroupRecursiveReadOnly=true > /tmp/nodeagent-recursive-cgroup.yaml
+          grep -A2 'mountPath: /host/sys/fs/cgroup' /tmp/nodeagent-recursive-cgroup.yaml | grep -q 'readOnly: true'
+          grep -A2 'mountPath: /host/sys/fs/cgroup' /tmp/nodeagent-recursive-cgroup.yaml | grep -q 'recursiveReadOnly: Enabled'
+          grep -A3 'name: host-cgroup' /tmp/nodeagent-recursive-cgroup.yaml | grep -q 'path: "/sys/fs/cgroup"'
+          if helm template nodeagent manifests/charts/node-agent --kube-version 1.32.0 \
+            --set hostPaths.cgroupRecursiveReadOnly=true >/dev/null 2>&1; then
+            echo "recursive read-only cgroup mount rendered on Kubernetes older than 1.33" >&2
+            exit 1
+          fi
           helm template nodeagent manifests/charts/node-agent \
             --set 'config.sources={container-logs,source-a}' \
             > /tmp/nodeagent-mixed-sources.yaml

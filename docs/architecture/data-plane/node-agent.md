@@ -95,6 +95,7 @@ The honesty is deliberate. If the Agent restarts while a stream is open, the rec
 - **Least-privilege credentials**: OSS collection credentials need append, read, and write permissions — never delete.
 - **Refuses unsafe targets**: bucket versioning or WORM, or an overlapping lifecycle rule, is a permanent startup error — configurations that would break the Agent's integrity assumptions are rejected, not worked around.
 - **Host reserves are validated at startup**: file-descriptor and inotify limits, disk headroom for state and output, and the queue budget against the cgroup memory limit are checked before collection begins — problems Helm's resource schema cannot express fail startup instead of failing collection later.
+- **Host cgroup access is opt-in**: startup checks use the cgroup limits visible inside the container by default. Set `hostPaths.cgroupRecursiveReadOnly=true` to check ancestors outside the container's cgroup namespace. This requires Kubernetes 1.33 or later on the control plane and target nodes, Linux 5.12 or later, and CRI and OCI runtimes that support recursive read-only mounts. The `syscalls` Source already mounts the host hierarchy and requires cgroup v2.
 - **Readiness means trustworthy**: `/readyz` aggregates a set of named, low-cardinality reasons (invalid config, target unreachable, retry loop active, …) and passes only when none apply. A not-ready Agent is visible and diagnosable, not silently dropping data.
 
 ## Observability

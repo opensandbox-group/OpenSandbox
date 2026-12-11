@@ -4,6 +4,11 @@
 {{- $containerLogsEnabled := has "container-logs" $sources }}
 {{- $syscallsEnabled := has "syscalls" $sources }}
 {{- $vmConsoleEnabled := has "vm-console" $sources }}
+{{- $recursiveCgroupMount := .Values.hostPaths.cgroupRecursiveReadOnly }}
+{{- $mountHostCgroup := or $syscallsEnabled $recursiveCgroupMount }}
+{{- if and $recursiveCgroupMount (not (semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version)) }}
+{{- fail "hostPaths.cgroupRecursiveReadOnly requires Kubernetes 1.33 or later" }}
+{{- end }}
 {{- $containerSecurityContext := deepCopy (default dict .Values.containerSecurityContext) }}
 {{- if $syscallsEnabled }}
 {{- $capabilities := deepCopy (default dict $containerSecurityContext.capabilities) }}
@@ -162,10 +167,13 @@ spec:
               mountPath: {{ required "hostPaths.logs is required when the container-logs Source is enabled" .Values.hostPaths.logs | quote }}
               readOnly: true
             {{- end }}
-            {{- if or $syscallsEnabled .Values.hostPaths.cgroup }}
+            {{- if $mountHostCgroup }}
             - name: host-cgroup
               mountPath: /host/sys/fs/cgroup
               readOnly: true
+              {{- if $recursiveCgroupMount }}
+              recursiveReadOnly: Enabled
+              {{- end }}
             {{- end }}
             {{- if $syscallsEnabled }}
             - name: host-tracing
@@ -191,19 +199,16 @@ spec:
             path: {{ required "hostPaths.logs is required when the container-logs Source is enabled" .Values.hostPaths.logs | quote }}
             type: Directory
         {{- end }}
-        {{- if $syscallsEnabled }}
+        {{- if $mountHostCgroup }}
         - name: host-cgroup
           hostPath:
-            path: {{ required "hostPaths.cgroup is required when the syscalls Source is enabled" .Values.hostPaths.cgroup | quote }}
+            path: {{ required "hostPaths.cgroup is required when syscalls or cgroupRecursiveReadOnly is enabled" .Values.hostPaths.cgroup | quote }}
             type: Directory
+        {{- end }}
+        {{- if $syscallsEnabled }}
         - name: host-tracing
           hostPath:
             path: {{ required "hostPaths.tracing is required when the syscalls Source is enabled" .Values.hostPaths.tracing | quote }}
-            type: Directory
-        {{- else if .Values.hostPaths.cgroup }}
-        - name: host-cgroup
-          hostPath:
-            path: {{ .Values.hostPaths.cgroup | quote }}
             type: Directory
         {{- end }}
         - name: state
