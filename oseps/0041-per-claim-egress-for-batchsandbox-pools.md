@@ -3,7 +3,7 @@ title: Per-Claim Egress for BatchSandbox Pools
 authors:
   - "@yangjj-iso"
 creation-date: 2026-12-01
-last-updated: 2026-12-07
+last-updated: 2026-12-12
 status: draft
 ---
 
@@ -57,7 +57,9 @@ A versioned Pool capability and operator-configured server allowlist permit the 
 - Server and admission tests cover explicit and omitted policies, an unavailable default, independent credentials, version skew, incompatible recycle modes, credentials absent from guest-visible metadata and wrong claim or namespace rejection.
 - Controller tests cover concurrent claims, failed acknowledgement, duplicate reconcile, stale epochs, policy and Pod identity mismatch, Pod deletion and recreation with the same name, and loss of the claim during stage or activation.
 - Egress tests cover management credential rotation and revocation, failed policy installation before activation, failure after policy update, crash and replay, and quarantine persistence across restart.
-- A real Kubernetes test uses independent claims with different allow rules, exercises both data and policy paths, then rotates and releases a claim. Verify no upstream traffic before activation or after revocation, no authorization via the prior credential, and no reuse of a partially initialized Pod.
+- In a real Kubernetes cluster, use a Pool of size one and two controlled receivers, A and B. Allow the first claim to reach only A and confirm that A records its marker. Release the claim and verify that the controller deletes the Pod before allocating a replacement with a different UID. Allow the second claim to reach only B. As soon as it reports Running, have its first workload send a fresh marker to A, then to B. Verify that A never records the second marker and B does.
+- Verify that neither receiver sees traffic before activation or after revocation. Rotate the active claim's credential and verify that only the current credential can read or update its policy. Reject the previous claim's credential and keep partially initialized Pods out of circulation.
+- Any future recycle mode that reuses a Pod must repeat the two-receiver test with the same Pod UID and a new allocation epoch.
 
 ## Review decisions
 
