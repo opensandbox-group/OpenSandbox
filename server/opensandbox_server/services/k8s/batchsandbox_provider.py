@@ -1226,7 +1226,8 @@ class BatchSandboxProvider(WorkloadProvider):
         - Paused + ResumeFailed=True: allowed (retry after failure, server internally patches nil->false)
         - Resuming/Pausing: not allowed (operation in progress)
         - Succeed: not allowed (not paused)
-        - Failed: not allowed (sandbox unavailable)
+        - Failed + ResumeFailed=True: allowed unless a terminal Pod failure was recorded
+        - Other Failed: not allowed (sandbox unavailable)
         - Completed: not allowed (workload finished, terminal)
         """
         batchsandbox = self.get_workload(sandbox_id, namespace)
@@ -1238,10 +1239,16 @@ class BatchSandboxProvider(WorkloadProvider):
         conditions = status.get("conditions", [])
 
         resume_failed = self._has_true_condition(conditions, "ResumeFailed")
+        if phase == "Failed" and any(
+            condition.get("type") == "PodFailed"
+            and condition.get("status") == "True"
+            # Match the controller's terminal Pod failure reasons.
+            and condition.get("reason") in {"PodFailed", "PodDisrupted", "ContainerFailed", "InitContainerFailed"}
+            for condition in conditions
+        ):
+            raise ValueError("Cannot resume: sandbox is not available after a terminal Pod failure")
 
-        # Allow resume when Paused (or Paused with ResumeFailed for retry)
-        if phase == "Paused":
-            # Always allowed, even if ResumeFailed=True (retry scenario)
+        if phase == "Paused" or (phase == "Failed" and resume_failed):
             pass
         elif phase == "Resuming":
             raise ValueError(f"Cannot resume: operation in progress (phase={phase})")
@@ -1253,10 +1260,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 f"Cannot resume sandbox in state {public_state}, expected Paused"
             )
         elif phase == "Failed":
-            if resume_failed:
-                raise ValueError("Cannot resume: sandbox is not available (resume caused pod start failure)")
-            else:
-                raise ValueError("Cannot resume: sandbox is not available")
+            raise ValueError("Cannot resume: sandbox is not available")
         elif phase == "Pending":
             raise ValueError(f"Cannot resume: sandbox is being created (phase={phase})")
         elif phase == "Completed":

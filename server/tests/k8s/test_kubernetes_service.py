@@ -4100,6 +4100,37 @@ class TestSharedNamespaceTenantIsolation:
             self._clear_tenant(previous)
 
 
+@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("PodDisrupted", 409), ("ErrImagePull", 202)])
+def test_resume_failed_batchsandbox_http_response(
+    k8s_service, client, auth_headers, monkeypatch, reason, expected_status
+):
+    k8s_client = MagicMock()
+    k8s_client.get_custom_object.return_value = {
+        "metadata": {"name": "sbx-001"},
+        "status": {
+            "phase": "Failed",
+            "conditions": [
+                {"type": "ResumeFailed", "status": "True", "reason": reason},
+                {"type": "PodFailed", "status": "True", "reason": reason},
+            ],
+        },
+    }
+    k8s_service.workload_provider = BatchSandboxProvider(k8s_client)
+    monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+
+    response = client.post("/v1/sandboxes/sbx-001/resume", headers=auth_headers)
+
+    assert response.status_code == expected_status
+    if expected_status == 409:
+        assert response.json()["code"] == SandboxErrorCodes.INVALID_STATE
+        k8s_client.patch_custom_object.assert_not_called()
+    else:
+        assert [call.kwargs["body"] for call in k8s_client.patch_custom_object.call_args_list] == [
+            {"spec": {"pause": None}},
+            {"spec": {"pause": False}},
+        ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notification", [
     "MODIFIED", "ADDED", "SYNC", "during_read", "DELETED", "replaced",
