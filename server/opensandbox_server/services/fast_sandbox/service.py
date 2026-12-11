@@ -486,7 +486,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 template_machine = resolved.machine
                 audit_shape = shape_from_template_spec(
                     resolved.source_image,
-                    resolved.resource_limits,
+                    resolved.machine,
                     artifact_refs={
                         "resolved_image": image_ref,
                         "template_id": template_id,
@@ -587,6 +587,23 @@ class FastSandboxService(SandboxService, ExtensionService):
             defaults = request.resolved_snapshot_limits or {}
             rootfs_request.source_limits.cpu = defaults.get("cpu", "")
             rootfs_request.source_limits.memory = defaults.get("memory", "")
+            if lifecycle_history_enabled() and limits:
+                caller_limits = {
+                    key: str(value)
+                    for key, value in limits.items()
+                    if key in {"cpu", "memory"} and str(value).strip()
+                }
+                if caller_limits:
+                    from opensandbox_server.api.schema import ResourceLimits
+                    from opensandbox_server.services.lifecycle_history import (
+                        LifecycleHistoryShape,
+                    )
+
+                    image = request.image.uri if request.image is not None else None
+                    audit_shape = LifecycleHistoryShape(
+                        image_uri=str(image) if image else None,
+                        resource_limits=ResourceLimits(root=caller_limits),
+                    )
 
         sandbox_id = create_request.request_id
         sync_started = time.perf_counter()

@@ -273,6 +273,9 @@ def load_sandbox_for_history_delete(load: Callable[[], Sandbox]) -> Sandbox | No
         return load()
     except HTTPException:
         return None
+    except Exception:
+        logger.warning("lifecycle history pre-delete read failed", exc_info=True)
+        return None
 
 
 def schedule_lifecycle_history_create(

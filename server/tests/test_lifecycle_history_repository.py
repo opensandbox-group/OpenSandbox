@@ -37,8 +37,13 @@ def postgresql_dsn() -> str:
 
 
 def _truncate_history(dsn: str) -> None:
-    with psycopg.connect(dsn) as conn:
-        conn.execute(f"TRUNCATE TABLE {_HISTORY_TABLE}")
+    # Schema is created by the repository. A fresh CI database has no table yet.
+    repo = PostgreSQLLifecycleHistoryRepository(dsn, min_pool_size=1, max_pool_size=1)
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"TRUNCATE TABLE {_HISTORY_TABLE}")
+    finally:
+        repo.close()
 
 
 def _fetch_row(dsn: str, sandbox_id: str) -> dict | None:

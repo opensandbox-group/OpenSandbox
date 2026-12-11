@@ -258,7 +258,11 @@ class PostgreSQLLifecycleHistoryRepository:
                 ON CONFLICT (sandbox_id) DO UPDATE SET
                     tenant_name = COALESCE(NULLIF(EXCLUDED.tenant_name, ''), {t}.tenant_name),
                     namespace = COALESCE(NULLIF(EXCLUDED.namespace, ''), {t}.namespace),
-                    state = EXCLUDED.state,
+                    state = CASE
+                        WHEN {t}.state = 'Failed' AND EXCLUDED.state <> 'Failed'
+                        THEN {t}.state
+                        ELSE EXCLUDED.state
+                    END,
                     image_uri = COALESCE(EXCLUDED.image_uri, {t}.image_uri),
                     lifecycle_created_at = COALESCE(
                         EXCLUDED.lifecycle_created_at, {t}.lifecycle_created_at

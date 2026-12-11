@@ -199,6 +199,17 @@ def test_delete_lookup_is_skipped_when_audit_is_disabled(monkeypatch) -> None:
     assert called is False
 
 
+def test_delete_lookup_swallows_non_http_errors(monkeypatch) -> None:
+    from opensandbox_server.services import lifecycle_history as audit_module
+
+    monkeypatch.setattr(audit_module, "lifecycle_history_enabled", lambda: True)
+
+    def load():
+        raise RuntimeError("informer timeout")
+
+    assert load_sandbox_for_history_delete(load) is None
+
+
 def test_pool_manifest_shape_uses_the_sandbox_container() -> None:
     shape = shape_from_pool_manifest(
         {
