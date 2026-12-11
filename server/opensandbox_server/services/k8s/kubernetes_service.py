@@ -1650,9 +1650,13 @@ class KubernetesSandboxService(
                 return None
         elif scope != default_ns and scope in self._RESERVED_JWKS_NAMESPACES:
             return None
+        # Never lazily spawn a namespace WorkloadInformer from unauthenticated
+        # JWKS lookups: consult an already-running informer if present, else fall
+        # back to a single direct GET.
         workload = self.workload_provider.get_workload(
             sandbox_id=sandbox_id,
             namespace=scope,
+            allow_informer_start=False,
         )
         if not workload:
             return None

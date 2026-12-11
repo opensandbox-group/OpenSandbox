@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterable
 
 from .jwks import (
     DEFAULT_MAX_CACHE_AGE_SECONDS,
+    DEFAULT_MAX_CONCURRENT_FETCHES,
     DEFAULT_NEGATIVE_TTL_SECONDS,
     JWKSClient,
     Transport,
@@ -49,6 +50,7 @@ class CredentialVaultCallerAuth:
         max_cache_age: float = DEFAULT_MAX_CACHE_AGE_SECONDS,
         negative_ttl: float = DEFAULT_NEGATIVE_TTL_SECONDS,
         fetch_timeout: float = 5.0,
+        max_concurrent_fetches: int = DEFAULT_MAX_CONCURRENT_FETCHES,
     ) -> None:
         if expected_aud is not None and expected_audience is not None and expected_aud != expected_audience:
             raise ValueError("Pass either expected_aud or expected_audience, not two different values")
@@ -70,6 +72,7 @@ class CredentialVaultCallerAuth:
             max_cache_age=max_cache_age,
             negative_ttl=negative_ttl,
             fetch_timeout=fetch_timeout,
+            max_concurrent_fetches=max_concurrent_fetches,
         )
 
     @property

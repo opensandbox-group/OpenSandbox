@@ -133,6 +133,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
     ) -> Response:
         import asyncio
 
+        assert self.tenant_provider is not None
         try:
             tenant = await asyncio.to_thread(self.tenant_provider.lookup, api_key)
         except TenantProviderUnavailable as e:

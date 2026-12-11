@@ -161,7 +161,11 @@ def test_k8s_sidecar_jwks_lookup_is_o1_scoped_never_cluster_wide():
     # Matching namespace + sandbox_id + incarnation succeeds via O(1) get_workload.
     jwk = service.get_egress_signing_jwk("tenant-a", "sbx-1", material.kid)
     assert jwk == material.jwk
-    provider.get_workload.assert_called_once_with(sandbox_id="sbx-1", namespace="tenant-a")
+    provider.get_workload.assert_called_once_with(
+        sandbox_id="sbx-1",
+        namespace="tenant-a",
+        allow_informer_start=False,
+    )
     provider.list_workloads_all_namespaces.assert_not_called()
 
     # Unknown namespace rejected locally without touching K8s.
@@ -209,7 +213,11 @@ def test_k8s_sidecar_jwks_lookup_supports_non_enumerable_http_tenant_provider():
 
     # Cold replica resolves tenant-cold directly via O(1) get_workload without false 404.
     assert service.get_egress_signing_jwk("tenant-cold", "sbx-http-1", material.kid) == material.jwk
-    provider.get_workload.assert_called_once_with(sandbox_id="sbx-http-1", namespace="tenant-cold")
+    provider.get_workload.assert_called_once_with(
+        sandbox_id="sbx-http-1",
+        namespace="tenant-cold",
+        allow_informer_start=False,
+    )
     http_provider.list_tenants.assert_not_called()
 
     # Reserved system namespace is still rejected without touching K8s.
@@ -225,6 +233,84 @@ def test_k8s_sidecar_jwks_lookup_supports_non_enumerable_http_tenant_provider():
         "metadata": {"annotations": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json}}
     }
     assert service.get_egress_signing_jwk("tenant-cold", "sbx-http-1", material.kid) is None
+
+
+def test_k8s_jwks_lookup_never_spawns_informer_threads_for_arbitrary_scopes():
+    import threading
+    from unittest.mock import MagicMock
+
+    from kubernetes.client import ApiException
+
+    from opensandbox_server.services.constants import (
+        EGRESS_SIGNING_JWK_ANNOTATION,
+        SANDBOX_TENANT_LABEL,
+    )
+    from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
+    from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+    from opensandbox_server.services.k8s.client import K8sClient
+    from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+
+    k8s_client = K8sClient.__new__(K8sClient)
+    k8s_client._informers_lock = threading.Lock()
+    k8s_client._informers = {}
+    k8s_client._read_limiter = None
+    custom_api = MagicMock()
+    custom_api.get_namespaced_custom_object.side_effect = ApiException(status=404, reason="Not Found")
+    k8s_client.get_custom_objects_api = MagicMock(return_value=custom_api)
+    k8s_client._get_informer = MagicMock(side_effect=AssertionError("must never spawn informer"))
+
+    http_provider = MagicMock()
+    http_provider.supports_enumeration = False
+
+    # 1. BatchSandboxProvider: arbitrary attacker scopes never spawn any informer.
+    bs_provider = BatchSandboxProvider.__new__(BatchSandboxProvider)
+    bs_provider.k8s_client = k8s_client
+    bs_provider.group = "sandbox.opensandbox.io"
+    bs_provider.version = "v1alpha1"
+    bs_provider.plural = "batchsandboxes"
+
+    svc = KubernetesSandboxService.__new__(KubernetesSandboxService)
+    svc.namespace = "default"
+    svc._tenant_provider = http_provider
+    svc.workload_provider = bs_provider
+
+    for idx in range(5):
+        ns = f"attacker-ns-{idx}"
+        assert svc.get_egress_signing_jwk(ns, "sbx1", f"sbx.{ns}.sbx1.a1b2c3d4") is None
+    assert k8s_client._informers == {}
+    k8s_client._get_informer.assert_not_called()
+
+    # 2. If an informer for a real namespace is ALREADY running & synced, it is reused without API call.
+    material = generate_sidecar_signing_material("sbx-cached", scope="tenant-live")
+    synced_informer = MagicMock()
+    synced_informer.get_if_synced.return_value = {
+        "metadata": {
+            "labels": {SANDBOX_TENANT_LABEL: "team-live"},
+            "annotations": {EGRESS_SIGNING_JWK_ANNOTATION: material.jwk_json},
+        }
+    }
+    k8s_client._informers[("sandbox.opensandbox.io", "v1alpha1", "batchsandboxes", "tenant-live")] = (
+        synced_informer
+    )
+    custom_api.get_namespaced_custom_object.reset_mock()
+    assert svc.get_egress_signing_jwk("tenant-live", "sbx-cached", material.kid) == material.jwk
+    custom_api.get_namespaced_custom_object.assert_not_called()
+    k8s_client._get_informer.assert_not_called()
+
+    # 3. AgentSandboxProvider also never spawns informers on unauthenticated JWKS lookups.
+    as_provider = AgentSandboxProvider.__new__(AgentSandboxProvider)
+    as_provider.k8s_client = k8s_client
+    as_provider.group = "agents.x-k8s.io"
+    as_provider.version = "v1alpha1"
+    as_provider.plural = "sandboxes"
+    svc.workload_provider = as_provider
+    assert (
+        svc.get_egress_signing_jwk(
+            "attacker-agent-ns", "sbx1", "sbx.attacker-agent-ns.sbx1.a1b2c3d4"
+        )
+        is None
+    )
+    k8s_client._get_informer.assert_not_called()
 
 
 def test_build_k8s_secret_reader_decodes_handles_404_bad_base64_and_5xx():

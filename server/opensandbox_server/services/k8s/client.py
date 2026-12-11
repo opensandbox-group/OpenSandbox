@@ -243,14 +243,22 @@ class K8sClient:
         name: str,
         *,
         use_cache: bool = True,
+        allow_informer_start: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
         Tries the informer cache first when available and synced, unless
-        ``use_cache`` is False. Returns None on 404.
+        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
+        already-running informer is consulted so unauthenticated paths (such as
+        JWKS lookups) never lazily spawn background informer threads/watches.
+        Returns None on 404.
         """
         if use_cache:
-            informer = self._get_informer(group, version, plural, namespace)
+            informer = (
+                self._get_informer(group, version, plural, namespace)
+                if allow_informer_start
+                else self._lookup_informer(group, version, plural, namespace)
+            )
             if informer:
                 cached = informer.get_if_synced(name)
                 if cached is not None:

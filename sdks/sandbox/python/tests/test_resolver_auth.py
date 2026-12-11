@@ -321,6 +321,72 @@ def test_jwks_client_prechecks_before_http_and_requires_jti_and_closes():
     assert owned_auth._client._owned_transport._client.is_closed
 
 
+def test_jwks_client_caps_cross_kid_concurrent_fetches():
+    import threading
+
+    key = ec.generate_private_key(ec.SECP521R1())
+    aud = canonical_resolver_audience("https://resolver.internal")
+    now_ts = 1790000100
+    kid_a = "sbx.default.sbx-a.a1b2c3d4"
+    kid_b = "sbx.default.sbx-b.a1b2c3d4"
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    def transport(url: str, *, timeout: float) -> tuple[int, bytes]:
+        if url.endswith(kid_a):
+            entered_a.set()
+            release_a.wait(timeout=2.0)
+            return 200, json.dumps({"keys": [_pub_jwk(key, kid_a)]}).encode("utf-8")
+        return 200, json.dumps({"keys": [_pub_jwk(key, kid_b)]}).encode("utf-8")
+
+    auth = CredentialVaultCallerAuth(
+        jwks_base="https://server.internal/v1/credential-vault",
+        expected_aud=aud,
+        transport=transport,
+        now=lambda: float(now_ts),
+        fetch_timeout=0.05,
+        max_concurrent_fetches=1,
+    )
+
+    def make_tok(kid: str, sub: str) -> str:
+        return _mint_es512(
+            key,
+            header={"alg": "ES512", "typ": "JWT", "kid": kid},
+            claims={
+                "iss": DEFAULT_ISSUER,
+                "aud": aud,
+                "sub": sub,
+                "iat": now_ts - 10,
+                "exp": now_ts + 890,
+                "jti": f"nonce-{sub}",
+            },
+        )
+
+    result_a: list[str] = []
+    thread_a = threading.Thread(
+        target=lambda: result_a.append(
+            auth.verify_caller(make_tok(kid_a, "sbx-a"), document_subject="sbx-a")
+        )
+    )
+    thread_a.start()
+    assert entered_a.wait(timeout=2.0)
+
+    # Distinct kid_b exceeds max_concurrent_fetches=1 -> fails closed without negative-caching.
+    with pytest.raises(VerifyError) as exc_info:
+        auth.verify_caller(make_tok(kid_b, "sbx-b"), document_subject="sbx-b")
+    assert exc_info.value.code == "unknown_kid"
+    assert "concurrency budget" in exc_info.value.detail
+    assert auth._client._misses == {}
+
+    release_a.set()
+    thread_a.join(timeout=2.0)
+    assert result_a == ["sbx-a"]
+
+    # Once slot frees, kid_b succeeds immediately.
+    assert auth.verify_caller(make_tok(kid_b, "sbx-b"), document_subject="sbx-b") == "sbx-b"
+
+
 def test_tls_cannot_be_disabled_and_jwks_base_must_be_https():
     with pytest.raises(ValueError, match="https://"):
         CredentialVaultCallerAuth(

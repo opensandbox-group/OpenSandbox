@@ -992,13 +992,20 @@ class BatchSandboxProvider(WorkloadProvider):
             callback=callback,
         )
 
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         workload = self.k8s_client.get_custom_object(
             group=self.group,
             version=self.version,
             namespace=namespace,
             plural=self.plural,
             name=sandbox_id,
+            allow_informer_start=allow_informer_start,
         )
         if workload:
             return workload
@@ -1011,6 +1018,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 namespace=namespace,
                 plural=self.plural,
                 name=legacy_name,
+                allow_informer_start=allow_informer_start,
             )
 
         return None
