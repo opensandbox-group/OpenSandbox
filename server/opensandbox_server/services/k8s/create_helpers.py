@@ -210,7 +210,9 @@ def _build_create_workload_context(
             dns_upstreams=egress_config.dns_upstreams if forward_mode else None,
             sandbox_namespace=validated_namespace,
             tenant_name=validated_tenant,
-            signing_key_secret_name=build_egress_signing_secret_name(sandbox_id),
+            signing_key_secret_name=build_egress_signing_secret_name(
+                sandbox_id, incarnation=signing_material.incarnation
+            ),
             signing_kid=signing_material.kid,
         )
 

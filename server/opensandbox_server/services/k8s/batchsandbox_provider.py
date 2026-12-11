@@ -72,6 +72,7 @@ from opensandbox_server.services.egress_signing import (
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_egress_signing_rotation_patch,
+    current_egress_signing_secret_name,
     reject_quarantine_pause_resume,
     validate_egress_signing_pod_spec,
     validate_forward_mode_pod_spec,
@@ -708,6 +709,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="BatchSandbox",
                 owner_name=created["metadata"]["name"],
+                secret_name=egress_settings.signing_key_secret_name,
             )
             try:
                 self.k8s_client.create_secret(namespace=namespace, body=signing_secret)
@@ -1316,9 +1318,15 @@ class BatchSandboxProvider(WorkloadProvider):
 
         reject_quarantine_pause_resume(batchsandbox, "template")
         rotation_patch: Optional[Dict[str, Any]] = None
+        new_secret_name: Optional[str] = None
+        old_secret_name: Optional[str] = None
         if workload_has_egress_signing(batchsandbox, "template"):
+            old_secret_name = current_egress_signing_secret_name(batchsandbox, "template")
             material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
             metadata = batchsandbox.get("metadata") or {}
+            new_secret_name = build_egress_signing_secret_name(
+                sandbox_id, incarnation=material.incarnation
+            )
             secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=material.private_pem,
@@ -1326,28 +1334,49 @@ class BatchSandboxProvider(WorkloadProvider):
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="BatchSandbox",
                 owner_name=metadata["name"],
+                secret_name=new_secret_name,
             )
-            self.k8s_client.upsert_secret(
-                namespace=namespace,
-                name=build_egress_signing_secret_name(sandbox_id),
-                body=secret,
-            )
+            # Create an immutable per-incarnation Secret so concurrent resumes
+            # never overwrite each other's private key in place.
+            self.k8s_client.create_secret(namespace=namespace, body=secret)
             rotation_patch = build_egress_signing_rotation_patch(
                 batchsandbox,
                 "template",
                 new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
+                new_secret_name=new_secret_name,
             )
-        if resume_failed:
-            if rotation_patch is not None:
-                self.patch_workload(sandbox_id, namespace, rotation_patch)
-            self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
-            logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
-        else:
-            patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
-            patch_body.setdefault("spec", {})["pause"] = False
-            self.patch_workload(sandbox_id, namespace, patch_body)
-            logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
+        try:
+            if resume_failed:
+                if rotation_patch is not None:
+                    self.patch_workload(sandbox_id, namespace, rotation_patch)
+                self._patch_pause_with_retry_bridge(sandbox_id, namespace, False)
+                logger.info(f"Patched BatchSandbox {sandbox_id} retry bridge spec.pause=nil->false")
+            else:
+                patch_body: Dict[str, Any] = rotation_patch if rotation_patch is not None else {"spec": {}}
+                patch_body.setdefault("spec", {})["pause"] = False
+                self.patch_workload(sandbox_id, namespace, patch_body)
+                logger.info(f"Patched BatchSandbox {sandbox_id} spec.pause=false")
+        except Exception as exc:
+            if new_secret_name is not None:
+                try:
+                    self.k8s_client.delete_secret(namespace=namespace, name=new_secret_name)
+                except Exception as del_exc:
+                    logger.warning(
+                        f"Failed to cleanup unused egress signing Secret {new_secret_name}: {del_exc}"
+                    )
+            if isinstance(exc, ApiException) and exc.status == 409:
+                raise ValueError(
+                    f"Cannot resume sandbox '{sandbox_id}': concurrent update conflict; retry"
+                ) from exc
+            raise
+        if old_secret_name and new_secret_name and old_secret_name != new_secret_name:
+            try:
+                self.k8s_client.delete_secret(namespace=namespace, name=old_secret_name)
+            except Exception as del_exc:
+                logger.warning(
+                    f"Failed to delete retired egress signing Secret {old_secret_name}: {del_exc}"
+                )
 
     def get_expiration(self, workload: Dict[str, Any]) -> Optional[datetime]:
         """Parse expiration timestamp from `spec.expireTime`."""

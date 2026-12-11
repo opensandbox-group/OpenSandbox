@@ -44,6 +44,7 @@ from opensandbox_server.services.egress_signing import (
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
     build_egress_signing_rotation_patch,
+    current_egress_signing_secret_name,
     reject_quarantine_pause_resume,
     validate_egress_signing_pod_spec,
     validate_forward_mode_pod_spec,
@@ -307,6 +308,7 @@ class AgentSandboxProvider(WorkloadProvider):
                 owner_name=created["metadata"]["name"],
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="Sandbox",
+                secret_name=egress_settings.signing_key_secret_name,
             )
             try:
                 self.k8s_client.create_secret(namespace=namespace, body=signing_secret)
@@ -585,9 +587,15 @@ class AgentSandboxProvider(WorkloadProvider):
 
         reject_quarantine_pause_resume(sandbox, "podTemplate")
         rotation_patch: Optional[Dict[str, Any]] = None
+        new_secret_name: Optional[str] = None
+        old_secret_name: Optional[str] = None
         if workload_has_egress_signing(sandbox, "podTemplate"):
+            old_secret_name = current_egress_signing_secret_name(sandbox, "podTemplate")
             material = generate_sidecar_signing_material(sandbox_id, scope=namespace)
             metadata = sandbox.get("metadata") or {}
+            new_secret_name = build_egress_signing_secret_name(
+                sandbox_id, incarnation=material.incarnation
+            )
             secret = build_egress_signing_secret(
                 sandbox_id=sandbox_id,
                 private_pem=material.private_pem,
@@ -595,26 +603,45 @@ class AgentSandboxProvider(WorkloadProvider):
                 owner_name=metadata["name"],
                 owner_api_version=f"{self.group}/{self.version}",
                 owner_kind="Sandbox",
+                secret_name=new_secret_name,
             )
-            self.k8s_client.upsert_secret(
-                namespace=namespace,
-                name=build_egress_signing_secret_name(sandbox_id),
-                body=secret,
-            )
+            self.k8s_client.create_secret(namespace=namespace, body=secret)
             rotation_patch = build_egress_signing_rotation_patch(
                 sandbox,
                 "podTemplate",
                 new_kid=material.kid,
                 new_jwk_json=material.jwk_json,
+                new_secret_name=new_secret_name,
             )
 
-        self._patch_operating_mode(
-            sandbox,
-            namespace,
-            sandbox_id,
-            "Running",
-            extra_patch=rotation_patch,
-        )
+        try:
+            self._patch_operating_mode(
+                sandbox,
+                namespace,
+                sandbox_id,
+                "Running",
+                extra_patch=rotation_patch,
+            )
+        except Exception as exc:
+            if new_secret_name is not None:
+                try:
+                    self.k8s_client.delete_secret(namespace=namespace, name=new_secret_name)
+                except Exception as del_exc:
+                    logger.warning(
+                        f"Failed to cleanup unused egress signing Secret {new_secret_name}: {del_exc}"
+                    )
+            if isinstance(exc, ApiException) and exc.status == 409:
+                raise ValueError(
+                    f"Cannot resume sandbox '{sandbox_id}': concurrent update conflict; retry"
+                ) from exc
+            raise
+        if old_secret_name and new_secret_name and old_secret_name != new_secret_name:
+            try:
+                self.k8s_client.delete_secret(namespace=namespace, name=old_secret_name)
+            except Exception as del_exc:
+                logger.warning(
+                    f"Failed to delete retired egress signing Secret {old_secret_name}: {del_exc}"
+                )
         logger.info(f"Patched Sandbox {sandbox_id} spec.operatingMode=Running")
 
     def _patch_operating_mode(

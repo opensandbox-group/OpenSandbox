@@ -66,29 +66,103 @@ func (s *ResolverCredentialSigner) Mint(subject, audience string, now time.Time)
 	return mintResolverCredential(s.key, s.kid, subject, audience, now.Unix(), now.Add(CredentialTTLMax).Unix(), jti)
 }
 
+const maxSignerReadAttempts = 4
+
+type signerDirSnapshot struct {
+	dirTarget  string
+	dataTarget string
+	keyInfo    os.FileInfo
+	kidInfo    os.FileInfo
+}
+
+func (a signerDirSnapshot) equal(b signerDirSnapshot) bool {
+	return a.dirTarget == b.dirTarget &&
+		a.dataTarget == b.dataTarget &&
+		sameFileSnapshot(a.keyInfo, b.keyInfo) &&
+		sameFileSnapshot(a.kidInfo, b.kidInfo)
+}
+
+func realSignerDirSnapshot(dir, keyPath, kidPath string) signerDirSnapshot {
+	snap := signerDirSnapshot{}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		snap.dirTarget = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Join(dir, "..data")); err == nil {
+		snap.dataTarget = resolved
+	}
+	if info, err := os.Stat(keyPath); err == nil {
+		snap.keyInfo = info
+	}
+	if info, err := os.Stat(kidPath); err == nil {
+		snap.kidInfo = info
+	}
+	return snap
+}
+
 // LoadResolverCredentialSigner loads the ES512 signer from the read-only key
 // directory specified by OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR. Returns
 // (nil, nil) when the directory env is unset so unix:// and inline vaults keep
 // serving without caller-auth provisioning.
 func LoadResolverCredentialSigner() (*ResolverCredentialSigner, error) {
-	return loadResolverCredentialSigner(os.Getenv, os.ReadFile)
+	return loadResolverCredentialSignerWithGen(os.Getenv, os.ReadFile, realSignerDirSnapshot)
 }
 
 func loadResolverCredentialSigner(getenv func(string) string, readFile func(string) ([]byte, error)) (*ResolverCredentialSigner, error) {
+	return loadResolverCredentialSignerWithGen(getenv, readFile, nil)
+}
+
+func loadResolverCredentialSignerWithGen(
+	getenv func(string) string,
+	readFile func(string) ([]byte, error),
+	snapshotGen func(dir, keyPath, kidPath string) signerDirSnapshot,
+) (*ResolverCredentialSigner, error) {
 	dir := strings.TrimSpace(getenv(constants.EnvCredentialResolverSigningKeyDir))
 	if dir == "" {
 		return nil, nil
 	}
 	keyPath := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
-	data, err := readFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", keyPath, err)
-	}
-	kid := strings.TrimSpace(getenv(constants.EnvCredentialResolverSigningKid))
-	if kid == "" {
-		kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)
-		if kidData, kidErr := readFile(kidPath); kidErr == nil {
-			kid = strings.TrimSpace(string(kidData))
+	kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)
+	kidEnv := strings.TrimSpace(getenv(constants.EnvCredentialResolverSigningKid))
+
+	var (
+		data []byte
+		kid  string
+		err  error
+	)
+	if kidEnv != "" {
+		data, err = readFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", keyPath, err)
+		}
+		kid = kidEnv
+	} else {
+		// Pin signing.key and kid reads to a single directory generation so an
+		// atomic Secret/directory swap cannot pair an old key with a new kid.
+		consistent := false
+		for attempt := 0; attempt < maxSignerReadAttempts; attempt++ {
+			var before signerDirSnapshot
+			if snapshotGen != nil {
+				before = snapshotGen(dir, keyPath, kidPath)
+			}
+			data, err = readFile(keyPath)
+			if err != nil {
+				return nil, fmt.Errorf("resolver caller-auth signing key: read %s: %w", keyPath, err)
+			}
+			kidData, kidErr := readFile(kidPath)
+			if snapshotGen != nil {
+				after := snapshotGen(dir, keyPath, kidPath)
+				if !before.equal(after) {
+					continue
+				}
+			}
+			if kidErr == nil {
+				kid = strings.TrimSpace(string(kidData))
+			}
+			consistent = true
+			break
+		}
+		if !consistent {
+			return nil, fmt.Errorf("resolver caller-auth signing key: directory %s rotated concurrently while reading signing.key and kid", dir)
 		}
 	}
 	if kid == "" {

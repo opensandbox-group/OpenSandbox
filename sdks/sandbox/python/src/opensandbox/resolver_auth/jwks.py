@@ -72,6 +72,11 @@ class _HTTPXTransport:
         verify: bool | ssl.SSLContext = True
         if ca_cert is not None:
             if isinstance(ca_cert, ssl.SSLContext):
+                if ca_cert.verify_mode != ssl.CERT_REQUIRED or not ca_cert.check_hostname:
+                    raise ValueError(
+                        "TLS verification cannot be disabled; supplied SSLContext must set "
+                        "verify_mode=CERT_REQUIRED and check_hostname=True"
+                    )
                 verify = ca_cert
             else:
                 ca_path = os.fspath(ca_cert)

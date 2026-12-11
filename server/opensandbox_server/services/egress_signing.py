@@ -168,8 +168,15 @@ def parse_public_key_bytes_to_jwk(raw: bytes, kid: str) -> Optional[dict[str, An
             parsed = json.loads(stripped.decode("utf-8"))
         except Exception:
             return None
-        if isinstance(parsed, dict) and "kid" not in parsed:
-            parsed = {**parsed, "kid": kid}
+        if isinstance(parsed, dict):
+            # Normalize standard P-521 public JWKs (e.g. PyJWT ECAlgorithm.to_jwk)
+            # that omit optional kid/alg/use, while still rejecting mismatched values.
+            parsed = {
+                "kid": kid,
+                "alg": "ES512",
+                "use": "sig",
+                **parsed,
+            }
         return validate_public_jwk(parsed, expected_kid=kid)
     try:
         pub = load_pem_public_key(stripped)
@@ -187,6 +194,10 @@ class SidecarSigningMaterial:
     kid: str
     private_pem: str
     jwk: dict[str, Any]
+
+    @property
+    def incarnation(self) -> str:
+        return self.kid.rsplit(".", 1)[-1]
 
     @property
     def jwk_json(self) -> str:
@@ -215,8 +226,14 @@ def generate_sidecar_signing_material(
     return SidecarSigningMaterial(kid=kid, private_pem=private_pem, jwk=jwk)
 
 
-def build_egress_signing_secret_name(sandbox_id: str) -> str:
-    """Derive a deterministic per-sandbox signing Secret name."""
+def build_egress_signing_secret_name(
+    sandbox_id: str,
+    *,
+    incarnation: Optional[str] = None,
+) -> str:
+    """Derive a per-incarnation signing Secret name (RFC 1123 subdomain <= 253 chars)."""
+    if incarnation:
+        return f"{EGRESS_SIGNING_SECRET_PREFIX}-{sandbox_id}-{incarnation}"
     return f"{EGRESS_SIGNING_SECRET_PREFIX}-{sandbox_id}"
 
 
@@ -228,15 +245,19 @@ def build_egress_signing_secret(
     owner_api_version: str,
     owner_kind: str,
     owner_name: Optional[str] = None,
+    incarnation: Optional[str] = None,
+    secret_name: Optional[str] = None,
 ) -> V1Secret:
-    """Build the owned per-sandbox K8s Secret carrying only signing.key."""
-    secret_name = build_egress_signing_secret_name(sandbox_id)
+    """Build an owned per-incarnation K8s Secret carrying only signing.key."""
+    resolved_name = secret_name or build_egress_signing_secret_name(
+        sandbox_id, incarnation=incarnation
+    )
     key_b64 = base64.b64encode(private_pem.encode("ascii")).decode("ascii")
     return V1Secret(
         api_version="v1",
         kind="Secret",
         metadata=V1ObjectMeta(
-            name=secret_name,
+            name=resolved_name,
             owner_references=[
                 V1OwnerReference(
                     api_version=owner_api_version,

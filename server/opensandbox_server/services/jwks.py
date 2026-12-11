@@ -130,12 +130,20 @@ class JWKSService:
         if isinstance(parsed, ParsedPoolKid):
             if not self._secret_names:
                 return None
+            refresh_err: Optional[JWKSBackendError] = None
             with self._lock:
                 needs_refresh = now - self._refreshed_at > self._cache_ttl
             if needs_refresh:
-                self._refresh_pool_keys(now)
+                refresh_err = self._refresh_pool_keys(now)
             with self._lock:
-                return self._pool_keys.get(kid)
+                jwk = self._pool_keys.get(kid)
+                if jwk is not None:
+                    return jwk
+                if refresh_err is not None or now - self._refreshed_at > self._cache_ttl:
+                    raise refresh_err or JWKSBackendError(
+                        "jwks: pool signing Secret index is stale after refresh failure"
+                    )
+                return None
         assert isinstance(parsed, ParsedSidecarKid)
         with self._lock:
             cached = self._sidecar_cache.get(kid)
@@ -143,26 +151,25 @@ class JWKSService:
                 return cached[0]
         return self._sidecar_lookup(parsed, now)
 
-    def _refresh_pool_keys(self, now: float) -> None:
+    def _refresh_pool_keys(self, now: float) -> Optional[JWKSBackendError]:
         with self._refresh_flight:
             with self._lock:
                 if now - self._refreshed_at <= self._cache_ttl:
-                    return
+                    return None
             try:
                 keys = self._read_pool_secrets()
-            except JWKSBackendError:
+            except JWKSBackendError as exc:
                 logger.warning(
-                    "jwks: signing Secret refresh failed; serving cached keys",
+                    "jwks: signing Secret refresh failed; preserving last successful refresh timestamp",
                     exc_info=True,
                 )
-                with self._lock:
-                    if not self._pool_keys:
-                        raise
-                    self._refreshed_at = now
-                return
+                # Keep _refreshed_at at the last successful refresh so misses
+                # return 503 (never a cached 404) while cached keys stay usable.
+                return exc
             with self._lock:
                 self._pool_keys = keys
                 self._refreshed_at = now
+            return None
 
     def _sidecar_lookup(self, parsed: ParsedSidecarKid, now: float) -> Optional[dict]:
         kid = parsed.raw
@@ -273,7 +280,9 @@ def build_k8s_secret_reader(
                 return None
             raise
         decoded: dict[str, bytes] = {}
-        for key, value in (secret.data or {}).items():
+        allowed_keys = (SIGNING_PUBLIC_KEY_ENTRY, KID_ENTRY)
+        for key in allowed_keys:
+            value = (secret.data or {}).get(key)
             if isinstance(value, str):
                 try:
                     decoded[key] = base64.b64decode(value)

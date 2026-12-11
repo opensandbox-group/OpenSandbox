@@ -626,3 +626,61 @@ func TestLiveExternalResolverLoop(t *testing.T) {
 	require.Equal(t, subject, decision.Headers["x-verified-subject"])
 	require.Equal(t, signer.Kid(), decision.Headers["x-verified-kid"])
 }
+
+func TestLoadSignerRetriesOnConcurrentDirectoryGenerationSwap(t *testing.T) {
+	key1 := testP521Key(t)
+	key2 := testP521Key(t)
+	der1, err := x509.MarshalPKCS8PrivateKey(key1)
+	require.NoError(t, err)
+	der2, err := x509.MarshalPKCS8PrivateKey(key2)
+	require.NoError(t, err)
+	pem1 := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der1})
+	pem2 := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der2})
+
+	getenv := func(k string) string {
+		if k == constants.EnvCredentialResolverSigningKeyDir {
+			return "/run/signing"
+		}
+		return ""
+	}
+
+	// Simulate an atomic directory switch between reading signing.key (gen1)
+	// and reading kid (gen2) on the first attempt, settling on gen2 on retry.
+	gen := 1
+	readFile := func(path string) ([]byte, error) {
+		if strings.HasSuffix(path, constants.CredentialResolverSigningKeyFile) {
+			if gen == 1 {
+				gen = 2 // rotation happens right after signing.key is read!
+				return pem1, nil
+			}
+			return pem2, nil
+		}
+		if gen == 1 {
+			return []byte("pool.pool-a.v1\n"), nil
+		}
+		return []byte("pool.pool-a.v2\n"), nil
+	}
+	snapshot := func(_, _, _ string) signerDirSnapshot {
+		return signerDirSnapshot{dataTarget: fmt.Sprintf("..2026_gen_%d", gen)}
+	}
+
+	signer, err := loadResolverCredentialSignerWithGen(getenv, readFile, snapshot)
+	require.NoError(t, err)
+	require.NotNil(t, signer)
+	require.Equal(t, "pool.pool-a.v2", signer.Kid())
+	require.True(t, signer.key.PublicKey.Equal(&key2.PublicKey), "must pair v2 private key with v2 kid, never v1+v2")
+
+	// Continuous rotation past max attempts fails closed instead of returning a torn signer.
+	tick := 0
+	alwaysChanging := func(_, _, _ string) signerDirSnapshot {
+		tick++
+		return signerDirSnapshot{dataTarget: fmt.Sprintf("..gen_%d", tick)}
+	}
+	_, err = loadResolverCredentialSignerWithGen(getenv, func(path string) ([]byte, error) {
+		if strings.HasSuffix(path, constants.CredentialResolverSigningKeyFile) {
+			return pem1, nil
+		}
+		return []byte("pool.pool-a.v2\n"), nil
+	}, alwaysChanging)
+	require.ErrorContains(t, err, "rotated concurrently")
+}
