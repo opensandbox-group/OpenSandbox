@@ -214,56 +214,29 @@ func TestDir(t *testing.T) {
 	}
 }
 
-func TestSubmountCoverage(t *testing.T) {
+func TestMountHasNoSubmounts(t *testing.T) {
+	const mountPoint = "/sys/fs/cgroup"
 	const mountinfo = `33 31 0:15 /delegated /sys/fs/cgroup rw - cgroup2 cgroup rw
 31 24 0:15 / /sys/fs/cgroup rw - cgroup2 cgroup rw
 32 31 0:15 /elsewhere /sys/fs/cgroup/hidden rw - cgroup2 cgroup rw
-34 33 0:16 / /sys/fs/cgroup/child\040dir rw - tmpfs tmpfs rw
-35 34 0:17 / /sys/fs/cgroup/child\040dir/nested rw - tmpfs tmpfs rw
-36 33 0:15 /elsewhere/cpu.max /sys/fs/cgroup/base/cpu.max rw - cgroup2 cgroup rw
 37 24 0:18 / /sys/fs/cgroup-other rw - tmpfs tmpfs rw
-38 33 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
-39 33 0:15 /elsewhere/cpu.max /sys/fs/cgroup/child dir/cpu.max ro - cgroup2 cgroup rw
-40 33 0:15 /delegated/base/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
-41 40 0:15 /elsewhere/pids.max /sys/fs/cgroup/base/pids.max ro - cgroup2 cgroup rw
-42 33 0:19 /delegated/other/memory.max /sys/fs/cgroup/other/memory.max ro - tmpfs tmpfs rw
-43 38 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
-44 31 0:15 /elsewhere/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw
-45 31 0:15 /delegated/base/cpu.max /sys/fs/cgroup/base/cpu.max ro - cgroup2 cgroup rw
 `
-	covers := SubmountCoverage([]byte(mountinfo), "/sys/fs/cgroup")
-	if covers == nil {
-		t.Fatal("mount missing from coverage")
+	if !MountHasNoSubmounts([]byte(mountinfo), mountPoint) {
+		t.Error("a submount hidden by the visible mount must not count")
 	}
-	if got := Dir([]byte(mountinfo), "/sys/fs/cgroup", "/delegated/base"); got != "/sys/fs/cgroup/base" {
+	if got := Dir([]byte(mountinfo), mountPoint, "/delegated/base"); got != "/sys/fs/cgroup/base" {
 		t.Errorf("Dir used the covered mount: %s", got)
 	}
-	for _, tt := range []struct {
-		path string
-		want bool
-	}{
-		{"/sys/fs/cgroup", false},
-		{"/sys/fs/cgroup/child dir", true},
-		{"/sys/fs/cgroup/child dir/nested/base", true},
-		{"/sys/fs/cgroup/child dir-other/base", false},
-		{"/sys/fs/cgroup/hidden/base", false},
-		{"/sys/fs/cgroup/base", false},
-		{"/sys/fs/cgroup/base/cpu.max", true},
-		{"/sys/fs/cgroup/base/memory.max", false},
-		{"/sys/fs/cgroup/base/pids.max", true},
-		{"/sys/fs/cgroup/child\u00a0dir/cpu.max", true},
-		{"/sys/fs/cgroup/other/memory.max", true},
-		{"/sys/fs/cgroup-other", false},
+	for _, submount := range []string{
+		`34 33 0:16 / /sys/fs/cgroup/child\040dir rw - tmpfs tmpfs rw`,
+		`34 33 0:15 /delegated/base/memory.max /sys/fs/cgroup/base/memory.max ro - cgroup2 cgroup rw`,
 	} {
-		if got := covers(tt.path, true); got != tt.want {
-			t.Errorf("coverage of %q = %t, want %t", tt.path, got, tt.want)
+		if MountHasNoSubmounts([]byte(mountinfo+submount), mountPoint) {
+			t.Errorf("visible submount %q must count", submount)
 		}
 	}
-	if !covers("/sys/fs/cgroup/base/memory.max", false) {
-		t.Error("self-bind must count as a submount when checking the hierarchy")
-	}
-	if SubmountCoverage([]byte(mountinfo), "/missing") != nil || SubmountCoverage(nil, "/sys/fs/cgroup") != nil {
-		t.Error("coverage available without a matching mountinfo entry")
+	if MountHasNoSubmounts([]byte(mountinfo), "/missing") || MountHasNoSubmounts(nil, mountPoint) {
+		t.Error("mountinfo must identify the mount")
 	}
 }
 

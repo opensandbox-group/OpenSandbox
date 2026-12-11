@@ -219,7 +219,7 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 	tests := []struct {
 		name                      string
 		base, parent, root        limits
-		submounts, selfBinds      []string
+		submount                  string
 		noMountinfo, noMeminfo    bool
 		reserve                   int64
 		wantCPU, wantMax, wantLow string
@@ -264,22 +264,14 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
 		},
 		{
-			name: "directory submount uses base only", submounts: []string{"parent"},
+			name: "directory submount uses base only", submount: "parent",
 			base: limits{"200000 100000", "536870912"}, parent: limits{"50000 50000", "268435456"},
 			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
 		},
 		{
-			name:      "single file bind mounts leave other controls visible",
-			submounts: []string{"parent/base/cpu.max", "parent/memory.max"},
-			base:      limits{"1000 100000", "max"}, parent: limits{"50000 100000", "1"},
-			root:    limits{"100000 100000", "536870912"},
-			wantCPU: "25000 100000", wantMax: "469762048", wantLow: "33554432",
-		},
-		{
-			name:      "read-only base controls mounted onto themselves remain usable",
-			selfBinds: []string{"parent/base/cpu.max", "parent/base/memory.max"},
-			base:      limits{"100000 100000", "268435456"},
-			wantCPU:   "50000 100000", wantMax: "234881024", wantLow: "16777216",
+			name: "unrelated file submount uses base only", submount: "other/memory.events",
+			base: limits{"200000 100000", "536870912"}, parent: limits{"50000 50000", "268435456"},
+			wantCPU: "100000 100000", wantMax: "469762048", wantLow: "33554432",
 		},
 		{
 			name: "no finite limits",
@@ -334,11 +326,8 @@ func TestInitCgroupQoS_AncestorBudgets(t *testing.T) {
 			write(filepath.Join(base, "pids.max"), "256")
 			write(cgroupQoSProcCgroup, "0::/delegated/parent/base")
 			mountinfo := fmt.Sprintf("17 10 0:15 /delegated %s rw - cgroup2 cgroup rw", mount)
-			for i, submount := range tt.submounts {
-				mountinfo += fmt.Sprintf("\n%d 17 0:15 /other %s rw - cgroup2 cgroup rw", 18+i, filepath.Join(mount, submount))
-			}
-			for i, submount := range tt.selfBinds {
-				mountinfo += fmt.Sprintf("\n%d 17 0:15 /delegated/%s %s ro - cgroup2 cgroup rw", 18+len(tt.submounts)+i, submount, filepath.Join(mount, submount))
+			if tt.submount != "" {
+				mountinfo += fmt.Sprintf("\n18 17 0:15 /other %s rw - cgroup2 cgroup rw", filepath.Join(mount, tt.submount))
 			}
 			write(cgroupQoSProcMountinfo, mountinfo)
 			if tt.noMountinfo {
