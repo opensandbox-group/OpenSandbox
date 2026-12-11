@@ -512,6 +512,8 @@ osb config set defaults.timeout 30m
 
 `osb config set` validates the key and the value (for example, `connection.protocol` must be `http` or `https`), so a typo fails immediately instead of breaking every later command. Setting an unknown key prints the full list of supported keys.
 
+`config set connection.api_key` stores the supplied value in the config file and masks it in the success message, using the same redaction as `config show` for all output formats.
+
 The optional `connection`, `output`, and `defaults` sections must be TOML tables (for example, `[connection]`), not scalar values or arrays. Invalid section types produce a configuration error naming the section. Omitted sections use defaults.
 
 Example config file:
