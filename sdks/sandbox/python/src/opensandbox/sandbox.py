@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
+from opensandbox._httpx import aclose_services
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
@@ -429,12 +430,28 @@ class Sandbox:
         issues in context manager cleanup.
         """
         try:
-            await self._connection_config.close_transport_if_owned()
-            logger.debug(f"Closed resources for sandbox {self.id}")
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+            await aclose_services(
+                (
+                    self._sandbox_service,
+                    self._filesystem_service,
+                    self._command_service,
+                    self._health_service,
+                    self._metrics_service,
+                    self._egress_service,
+                    self._diagnostics_service,
+                    self._isolated_service,
+                ),
+                log=logger,
+                context=f"sandbox {self.id}",
             )
+        finally:
+            try:
+                await self._connection_config.close_transport_if_owned()
+                logger.debug(f"Closed resources for sandbox {self.id}")
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+                )
 
     async def destroy(self) -> None:
         """
@@ -574,12 +591,12 @@ class Sandbox:
             )
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
+        if inherit_snapshot_resources and not snapshot_id:
+            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
         config = (connection_config or ConnectionConfig()).with_transport_if_missing()
         env = env or {}
         metadata = metadata or {}
-        if inherit_snapshot_resources and not snapshot_id:
-            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
         if image is not None:
             entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
         if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
@@ -701,6 +718,19 @@ class Sandbox:
             origin=SandboxOrigin.TEMPLATE,
         )
 
+    @staticmethod
+    async def _cleanup_failed_init(
+        sandbox: "Sandbox | None",
+        services: tuple[object, ...],
+        config: ConnectionConfig,
+        context: str,
+    ) -> None:
+        if sandbox is not None:
+            await sandbox.close()
+        else:
+            await aclose_services(services, log=logger, context=context)
+            await config.close_transport_if_owned()
+
     @classmethod
     async def _launch(
         cls,
@@ -719,6 +749,8 @@ class Sandbox:
         factory = AdapterFactory(config)
         sandbox_id: str | None = None
         sandbox_service: Sandboxes | None = None
+        egress_service: Egress | None = None
+        sandbox: Sandbox | None = None
         create_started = time.monotonic()
 
         try:
@@ -819,7 +851,12 @@ class Sandbox:
                         exc_info=cleanup_ex,
                     )
 
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox,
+                (sandbox_service, egress_service),
+                config,
+                f"sandbox {sandbox_id or 'uninitialized'}",
+            )
             if isinstance(e, asyncio.CancelledError):
                 raise
             if isinstance(e, SandboxException):
@@ -867,6 +904,9 @@ class Sandbox:
 
         logger.info(f"Connecting to sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
+        sandbox_service: Sandboxes | None = None
+        egress_service: Egress | None = None
+        sandbox: Sandbox | None = None
 
         try:
             sandbox_service = factory.create_sandbox_service()
@@ -913,7 +953,9 @@ class Sandbox:
             logger.info(f"Connected to sandbox {sandbox_id}")
             return sandbox
         except BaseException as e:
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox, (sandbox_service, egress_service), config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             logger.debug("Unexpected exception during sandbox connection", exc_info=e)
@@ -953,6 +995,9 @@ class Sandbox:
 
         logger.info(f"Resuming sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
+        sandbox_service: Sandboxes | None = None
+        egress_service: Egress | None = None
+        sandbox: Sandbox | None = None
 
         try:
             sandbox_service = factory.create_sandbox_service()
@@ -1000,7 +1045,9 @@ class Sandbox:
 
             return sandbox
         except BaseException as e:
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox, (sandbox_service, egress_service), config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             logger.debug("Unexpected exception during sandbox resume", exc_info=e)

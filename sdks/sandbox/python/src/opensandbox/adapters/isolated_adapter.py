@@ -21,10 +21,14 @@ Adapter for /v1/isolated/* endpoints using direct httpx + SSE streaming.
 
 import json
 import logging
+import weakref
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.execution_event_dispatcher import (
@@ -160,7 +164,7 @@ class IsolationSessionHandle(IsolationSession):
     def __init__(self, info: IsolatedSessionInfo, adapter: "IsolatedSessionsAdapter"):
         self._info = info
         self._adapter = adapter
-        self._files: Filesystem | None = None
+        self._files: IsolatedFilesystemAdapter | None = None
 
     @property
     def session_id(self) -> str:
@@ -178,6 +182,7 @@ class IsolationSessionHandle(IsolationSession):
                 self._adapter.execd_endpoint,
                 self._info.session_id,
             )
+            self._adapter._register_session_files(self._files)
         return self._files
 
     async def run(
@@ -212,8 +217,16 @@ class IsolationSessionHandle(IsolationSession):
     async def get(self) -> IsolatedSessionState:
         return await self._adapter._get(self._info.session_id)
 
+    async def aclose(self) -> None:
+        """Close the lazily created session filesystem client, if any."""
+        if self._files is not None:
+            await self._files.aclose()
+
     async def delete(self) -> None:
-        return await self._adapter._delete(self._info.session_id)
+        try:
+            await self._adapter._delete(self._info.session_id)
+        finally:
+            await self.aclose()
 
 
 class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
@@ -249,7 +262,7 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -268,9 +281,34 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
                 write=timeout_seconds,
                 pool=None,
             ),
-            transport=streaming_transport(self.connection_config.transport),
+            transport=non_closing_async_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
+        self._session_files: weakref.WeakSet[IsolatedFilesystemAdapter] = (
+            weakref.WeakSet()
+        )
+
+    def _register_session_files(self, files: IsolatedFilesystemAdapter) -> None:
+        self._session_files.add(files)
+
+    async def aclose(self) -> None:
+        """Close adapter-owned HTTP, SSE, and session filesystem clients."""
+        try:
+            await self._httpx_client.aclose()
+        finally:
+            try:
+                await self._sse_client.aclose()
+            finally:
+                for files_adapter in list(self._session_files):
+                    try:
+                        await files_adapter.aclose()
+                    except Exception:
+                        logger.debug(
+                            "Error closing isolated session filesystem adapter",
+                            exc_info=True,
+                        )
 
     def _get_url(self, path: str) -> str:
         protocol = self.connection_config.protocol

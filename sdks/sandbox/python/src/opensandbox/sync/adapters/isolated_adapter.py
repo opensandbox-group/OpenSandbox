@@ -19,10 +19,14 @@ Synchronous isolated session adapter implementation.
 
 import json
 import logging
+import weakref
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
@@ -52,6 +56,9 @@ from opensandbox.models.isolated import (
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
+)
+from opensandbox.sync.adapters.isolated_filesystem_adapter import (
+    IsolatedFilesystemAdapterSync,
 )
 from opensandbox.sync.services.isolated import (
     IsolationServiceSync,
@@ -97,7 +104,7 @@ class IsolationSessionHandleSync(IsolationSessionSync):
     ):
         self._info = info
         self._adapter = adapter
-        self._files = None
+        self._files: IsolatedFilesystemAdapterSync | None = None
 
     @property
     def session_id(self) -> str:
@@ -110,15 +117,12 @@ class IsolationSessionHandleSync(IsolationSessionSync):
     @property
     def files(self):
         if self._files is None:
-            from opensandbox.sync.adapters.isolated_filesystem_adapter import (
-                IsolatedFilesystemAdapterSync,
-            )
-
             self._files = IsolatedFilesystemAdapterSync(
                 self._adapter.connection_config,
                 self._adapter.execd_endpoint,
                 self._info.session_id,
             )
+            self._adapter._register_session_files(self._files)
         return self._files
 
     def run(
@@ -153,8 +157,16 @@ class IsolationSessionHandleSync(IsolationSessionSync):
     def get(self) -> IsolatedSessionState:
         return self._adapter._get(self._info.session_id)
 
+    def close(self) -> None:
+        """Close the lazily created session filesystem client, if any."""
+        if self._files is not None:
+            self._files.close()
+
     def delete(self) -> None:
-        return self._adapter._delete(self._info.session_id)
+        try:
+            self._adapter._delete(self._info.session_id)
+        finally:
+            self.close()
 
 
 class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSync):
@@ -190,7 +202,7 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -209,9 +221,36 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
                 write=timeout_seconds,
                 pool=None,
             ),
-            transport=streaming_transport(self.connection_config.transport),
+            transport=non_closing_sync_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
             **build_redirect_client_options(self.connection_config, base_url),
         )
+        self._session_files: weakref.WeakSet[IsolatedFilesystemAdapterSync] = (
+            weakref.WeakSet()
+        )
+
+    def _register_session_files(
+        self, files: IsolatedFilesystemAdapterSync
+    ) -> None:
+        self._session_files.add(files)
+
+    def close(self) -> None:
+        """Close adapter-owned HTTP, SSE, and session filesystem clients."""
+        try:
+            self._httpx_client.close()
+        finally:
+            try:
+                self._sse_client.close()
+            finally:
+                for files_adapter in list(self._session_files):
+                    try:
+                        files_adapter.close()
+                    except Exception:
+                        logger.debug(
+                            "Error closing isolated session filesystem adapter",
+                            exc_info=True,
+                        )
 
     def _get_url(self, path: str) -> str:
         return (

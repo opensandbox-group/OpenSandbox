@@ -19,7 +19,10 @@ import logging
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.diagnostic_model_converter import (
     DiagnosticModelConverter,
 )
@@ -66,13 +69,17 @@ class DiagnosticsAdapterSync(DiagnosticsSync):
             base_url=self.connection_config.get_base_url(),
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(
                 self.connection_config,
                 self.connection_config.get_base_url(),
             ),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _get_client(self):
         return self._client
