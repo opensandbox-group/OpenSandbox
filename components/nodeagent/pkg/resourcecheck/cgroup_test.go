@@ -311,7 +311,7 @@ func TestCgroupMemoryLimit(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			limit, limited, err := cgroupFixtureProber(tt.files, tt.readErrs).memoryLimit()
+			limit, limited, err := cgroupFixtureProber(t, tt.files, tt.readErrs).memoryLimit()
 			if tt.wantErrPath != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrPath) {
 					t.Fatalf("memoryLimit() error = %v, want path %q", err, tt.wantErrPath)
@@ -328,7 +328,13 @@ func TestCgroupMemoryLimit(t *testing.T) {
 	}
 }
 
-func cgroupFixtureProber(files map[string]string, readErrs map[string]error) cgroupProber {
+func cgroupFixtureProber(t *testing.T, files map[string]string, readErrs map[string]error) cgroupProber {
+	t.Helper()
+	// These fixtures model matching namespace and host views of an existing leaf.
+	dirInfo, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	fixture := make(fstest.MapFS, len(files)+len(readErrs))
 	for filePath, contents := range files {
 		fixture[strings.TrimPrefix(filePath, "/")] = &fstest.MapFile{Data: []byte(contents)}
@@ -346,7 +352,11 @@ func cgroupFixtureProber(files map[string]string, readErrs map[string]error) cgr
 			return fixture.ReadFile(strings.TrimPrefix(filePath, "/"))
 		},
 		stat: func(filePath string) (fs.FileInfo, error) {
-			return fixture.Stat(strings.TrimPrefix(filePath, "/"))
+			info, err := fixture.Stat(strings.TrimPrefix(filePath, "/"))
+			if err == nil && info.IsDir() {
+				return dirInfo, nil
+			}
+			return info, err
 		},
 	}
 }
@@ -423,6 +433,48 @@ func TestPrivateCgroupNamespaceVirtualizedMountInfoResolvesViaSameFile(t *testin
 	}
 	if !limited || limit != 134217728 {
 		t.Fatalf("prober.memoryLimit() = (%d, %t), want (134217728, true)", limit, limited)
+	}
+}
+
+func TestPrivateCgroupNamespaceRejectsCollidingHostLeaf(t *testing.T) {
+	const service = "nodeagent.service"
+	tmp := t.TempDir()
+	hostRoot := filepath.ToSlash(filepath.Join(tmp, "host-cgroup"))
+	delegatedRoot := filepath.Join(hostRoot, "delegated.slice", "outer.scope")
+	subtree := filepath.Join(delegatedRoot, "system.slice")
+	for dir, limit := range map[string]string{
+		filepath.Join(hostRoot, "system.slice", service): "67108864\n",
+		filepath.Join(subtree, service):                  "max\n",
+		delegatedRoot:                                    "536870912\n",
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(limit), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nsRoot := filepath.ToSlash(filepath.Join(tmp, "ns-cgroup"))
+	if err := os.Symlink(subtree, nsRoot); err != nil {
+		t.Fatal(err)
+	}
+	prober := cgroupProber{
+		nsCgroupRoot:     nsRoot,
+		hostCgroupRoot:   hostRoot,
+		findHostRelative: defaultFindHostCgroupRelative,
+		readFile: func(p string) ([]byte, error) {
+			switch p {
+			case procCgroupPath:
+				return []byte("0::/system.slice/" + service + "\n"), nil
+			case procMountInfoPath:
+				return fmt.Appendf(nil, "36 25 0:31 /system.slice %s ro - cgroup2 cgroup2 rw\n37 25 0:31 /../.. %s ro - cgroup2 cgroup2 rw\n", nsRoot, hostRoot), nil
+			default:
+				return os.ReadFile(p)
+			}
+		},
+	}
+	if limit, limited, err := prober.memoryLimit(); err != nil || !limited || limit != 512<<20 {
+		t.Fatalf("memoryLimit() = (%d, %t, %v), want (%d, true, nil)", limit, limited, err, 512<<20)
 	}
 }
 
