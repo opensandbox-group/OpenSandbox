@@ -648,11 +648,23 @@ type RenewExpirationResponse struct {
 }
 
 type PolicyStatusResponse struct {
-	Status          string         `json:"status,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	EnforcementMode string         `json:"enforcementMode,omitempty"`
-	Reason          string         `json:"reason,omitempty"`
-	Policy          *NetworkPolicy `json:"policy,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Mode               string         `json:"mode,omitempty"`
+	EnforcementMode    string         `json:"enforcementMode,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	Policy             *NetworkPolicy `json:"policy,omitempty"`
+	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
+}
+
+// PolicyMutationOptions configures optional parameters for egress policy rule
+// mutations (PATCH and DELETE).
+type PolicyMutationOptions struct {
+	// DropEstablished asks a dns+nft egress sidecar to tear down established
+	// and related flows to destinations removed by the mutation
+	// (query parameter dropEstablished=true). Omitted when false.
+	// Unsupported sidecar configurations return HTTP 501 without changing the
+	// policy; template-backed (Fsb) sandboxes ignore this parameter.
+	DropEstablished bool
 }
 
 type CredentialSourceType string
