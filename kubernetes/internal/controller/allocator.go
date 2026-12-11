@@ -39,7 +39,7 @@ type allocationStore interface {
 	GetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool) (*poolAllocation, error)
 	SetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool, allocation *poolAllocation) error
 	ClearAllocation(ctx context.Context, ns string, poolName string) error
-	ReleaseAllocation(ctx context.Context, ns string, poolName string, pods []string)
+	ReleaseAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
 	UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
 	// ReleaseSandboxAllocation releases all pods allocated to the given sandbox name.
 	// This is used when a BatchSandbox is deleted and its allocation needs to be cleaned up.
@@ -174,14 +174,18 @@ func (store *inMemoryAllocationStore) SetAllocation(ctx context.Context, pool *s
 	return nil
 }
 
-func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns string, poolName string, pods []string) {
+// ReleaseAllocation removes only reservations still owned by sandboxName. An empty
+// sandboxName is reserved for pool-level cleanup of orphan or foreign pods.
+func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string) {
 	entry := store.getOrCreatePool(ns, poolName)
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	for _, podName := range pods {
-		delete(entry.data, podName)
+		if sandboxName == "" || entry.data[podName] == sandboxName {
+			delete(entry.data, podName)
+		}
 	}
 }
 
@@ -601,7 +605,7 @@ func (allocator *defaultAllocator) ClearPoolAllocation(ctx context.Context, ns s
 }
 
 func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string) {
-	allocator.store.ReleaseAllocation(ctx, ns, poolName, pods)
+	allocator.store.ReleaseAllocation(ctx, ns, poolName, "", pods)
 }
 
 // SyncSandboxAllocation updates the in-memory allocation store and then persists to the sandbox annotation.
@@ -647,7 +651,7 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
 	}
 
 	// Phase 2: release from in-memory store only after the annotation is durably committed.
-	allocator.store.ReleaseAllocation(ctx, sandbox.Namespace, poolRef, pods)
+	allocator.store.ReleaseAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
 	return nil
 }
 
