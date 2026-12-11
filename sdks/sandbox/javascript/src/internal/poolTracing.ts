@@ -21,7 +21,7 @@ import {
   type Span,
   type Tracer,
 } from "@opentelemetry/api";
-import { ConnectionConfig } from "../config/connection.js";
+import { cloneConnectionConfig, type ConnectionConfig } from "../config/connection.js";
 
 const INSTRUMENTATION_NAME = "com.alibaba.opensandbox.sandbox";
 
@@ -65,20 +65,7 @@ export class PoolTracer {
     } catch {
       return config;
     }
-    return new ConnectionConfig({
-      domain: config.domain,
-      protocol: config.protocol,
-      apiKey: config.apiKey,
-      headers,
-      requestTimeoutSeconds: config.requestTimeoutSeconds,
-      debug: config.debug,
-      useServerProxy: config.useServerProxy,
-      endpointCacheTtlMs: config.endpointCacheTtlMs,
-      endpointCacheSize: config.endpointCacheSize,
-      endpointCacheDisabled: config.endpointCacheDisabled,
-      disableMetrics: config.disableMetrics,
-      enableTracing: config.enableTracing,
-    });
+    return cloneConnectionConfig(config, { headers });
   }
 
   private async runSpan<T>(
