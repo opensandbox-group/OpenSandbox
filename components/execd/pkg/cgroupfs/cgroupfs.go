@@ -146,7 +146,7 @@ func V1RelPath(entries []Entry, names ...string) string {
 // absent there, or the path lies outside its root, the path is joined to
 // the mount point unchanged.
 func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
-	if root := mountAt(mountinfo, mountPoint, "").root; root != "" && root != "/" {
+	if root := mountAt(mountinfo, mountPoint).root; root != "" && root != "/" {
 		cgroupPath = cleanSlash(cgroupPath)
 		if cgroupPath == root {
 			return mountPoint
@@ -158,15 +158,13 @@ func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
 	return filepath.Join(mountPoint, filepath.FromSlash(cgroupPath))
 }
 
-// SubmountCoverage reports whether paths under mountPoint are covered by
-// another mount. Callers checking control files can allow an exact self-bind.
-// A nil function means mountinfo does not identify the mount.
-func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, allowSelfBind bool) bool {
-	mount := mountAt(mountinfo, mountPoint, "")
+// MountHasNoSubmounts reports whether mountinfo identifies the visible mount at
+// mountPoint and no mounts are attached below it.
+func MountHasNoSubmounts(mountinfo []byte, mountPoint string) bool {
+	mount := mountAt(mountinfo, mountPoint)
 	if mount.id == "" {
-		return nil
+		return false
 	}
-	var submounts []string
 	for line := range strings.SplitSeq(string(mountinfo), "\n") {
 		fields := strings.SplitN(line, " ", 6)
 		// A deeper mount is already covered by its first mount below point.
@@ -176,41 +174,21 @@ func SubmountCoverage(mountinfo []byte, mountPoint string) func(path string, all
 		}
 		rel, err := filepath.Rel(mount.point, unescapeMountField(fields[4]))
 		if err == nil && rel != "." && filepath.IsLocal(rel) {
-			submounts = append(submounts, rel)
-		}
-	}
-	return func(path string, allowSelfBind bool) bool {
-		rel, err := filepath.Rel(mountPoint, path)
-		if err != nil {
 			return false
 		}
-		for _, submount := range submounts {
-			if strings.HasPrefix(rel, submount+string(filepath.Separator)) || (rel == submount && !allowSelfBind) {
-				return true
-			}
-			if rel == submount {
-				// The top mount must expose the same filesystem and file as the uncovered path.
-				visible := mountAt(mountinfo, filepath.Join(mount.point, rel), mount.id)
-				if visible.device != mount.device || visible.root != filepath.ToSlash(filepath.Join(mount.root, rel)) {
-					return true
-				}
-			}
-		}
-		return false
 	}
+	return true
 }
 
-type mountEntry struct{ id, parent, device, root, point string }
+type mountEntry struct{ id, parent, root, point string }
 
-// mountAt finds the visible entry for mountPoint. When parentID is known,
-// only mounts reachable from that parent at the given point are visible.
-func mountAt(mountinfo []byte, mountPoint, parentID string) mountEntry {
+// mountAt finds the visible entry for mountPoint. Stacked mounts name the
+// mount they cover as their parent at the same path.
+func mountAt(mountinfo []byte, mountPoint string) mountEntry {
 	var matches []mountEntry
 	targets := []string{filepath.Clean(mountPoint)}
-	if parentID == "" {
-		if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
-			targets = append(targets, resolved)
-		}
+	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
+		targets = append(targets, resolved)
 	}
 	for line := range strings.SplitSeq(string(mountinfo), "\n") {
 		// mountinfo separates fields with ASCII spaces and leaves Unicode whitespace in paths.
@@ -219,20 +197,7 @@ func mountAt(mountinfo []byte, mountPoint, parentID string) mountEntry {
 			continue
 		}
 		if target := unescapeMountField(fields[4]); slices.Contains(targets, target) {
-			matches = append(matches, mountEntry{fields[0], fields[1], fields[2], cleanSlash(unescapeMountField(fields[3])), target})
-		}
-	}
-	if parentID != "" {
-		var visible mountEntry
-		for {
-			child := slices.IndexFunc(matches, func(entry mountEntry) bool {
-				return entry.parent == parentID && entry.id != parentID
-			})
-			if child < 0 {
-				return visible
-			}
-			visible = matches[child]
-			parentID = visible.id
+			matches = append(matches, mountEntry{fields[0], fields[1], cleanSlash(unescapeMountField(fields[3])), target})
 		}
 	}
 	for i := len(matches) - 1; i >= 0; i-- {
