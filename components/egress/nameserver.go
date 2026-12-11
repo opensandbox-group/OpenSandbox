@@ -52,6 +52,10 @@ func AllowIPsForNft(resolvPath string) []netip.Addr {
 }
 
 func isValidNameserverIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
 	if ip.IsUnspecified() {
 		return false
 	}
