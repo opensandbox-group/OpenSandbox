@@ -34,12 +34,13 @@ func requestPath(path string) (string, error) {
 
 // absRequestPath is requestPath made absolute.
 func absRequestPath(path string) (string, error) {
-	if !flag.LiteralFilePaths {
-		return pathutil.ExpandAbsPath(path)
+	resolved, err := requestPath(path)
+	if err != nil {
+		return "", err
 	}
 	// filepath.Abs("") is the working directory, which no caller asked for.
-	if path == "" {
+	if resolved == "" {
 		return "", errors.New("path is empty")
 	}
-	return filepath.Abs(path)
+	return filepath.Abs(resolved)
 }

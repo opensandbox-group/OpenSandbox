@@ -15,7 +15,6 @@
 package pathutil
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -110,18 +109,6 @@ func ExpandPathWithEnv(path string, envOverrides map[string]string) (string, err
 // It supports "~", "~/" and "~\" prefixes.
 func ExpandPath(path string) (string, error) {
 	return ExpandPathWithEnv(path, nil)
-}
-
-func ExpandAbsPath(path string) (string, error) {
-	expanded, err := ExpandPathWithEnv(path, nil)
-	if err != nil {
-		return "", err
-	}
-	// filepath.Abs("") is the working directory, which no caller asked for.
-	if expanded == "" {
-		return "", errors.New("path is empty")
-	}
-	return filepath.Abs(expanded)
 }
 
 // EnvKey normalizes environment variable names for the current platform.

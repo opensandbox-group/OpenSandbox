@@ -47,6 +47,7 @@ func literalFixture(t *testing.T) string {
 
 func TestRequestPath(t *testing.T) {
 	t.Setenv("EXECD_TEST_DIR", "/expanded")
+	t.Setenv("EXECD_TEST_EMPTY", "")
 
 	literalFilePaths(t, false)
 	got, err := requestPath("/base/$EXECD_TEST_DIR/file.txt")
@@ -54,6 +55,10 @@ func TestRequestPath(t *testing.T) {
 	require.Equal(t, "/base//expanded/file.txt", got)
 	_, err = absRequestPath("/base/$EXECD_TEST_UNDEFINED/file.txt")
 	require.Error(t, err)
+	for _, path := range []string{"", "$EXECD_TEST_EMPTY", "${EXECD_TEST_EMPTY}"} {
+		_, err = absRequestPath(path)
+		require.Error(t, err, "path %q", path)
+	}
 
 	literalFilePaths(t, true)
 	got, err = requestPath("/base/$EXECD_TEST_DIR/file.txt")
