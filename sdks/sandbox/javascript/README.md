@@ -48,12 +48,16 @@ try {
     readyTimeoutSeconds: 30,
   });
 
-  const execution = await sandbox.commands.run("echo 'Hello Sandbox!'");
-  console.log(execution.logs.stdout[0]?.text);
-
-  // Optional but recommended: terminate the remote instance when you are done.
-  await sandbox.kill();
-  await sandbox.close();
+  try {
+    const execution = await sandbox.commands.run("echo 'Hello Sandbox!'");
+    console.log(execution.logs.stdout[0]?.text);
+  } finally {
+    try {
+      await sandbox.kill();
+    } finally {
+      await sandbox.close();
+    }
+  }
 } catch (err) {
   if (err instanceof SandboxException) {
     console.error(
