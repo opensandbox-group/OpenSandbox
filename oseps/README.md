@@ -42,3 +42,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0034](0034-fast-sandbox-overlaybd-benchmark-and-tracing.md) | Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD) | implementing | 2026-11-26 |
 | [OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md)    |      Near-End Runtime Initialization for Fast Sandbox             | implementing  |  2026-11-26  |
 | [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |
+| [OSEP-0037](0037-sandbox-termination-confirmation.md) |      Sandbox Termination Confirmation                                     |     draft     |  2026-11-11 |
