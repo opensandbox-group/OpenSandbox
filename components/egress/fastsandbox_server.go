@@ -79,7 +79,7 @@ type fastSandboxPolicyServer struct {
 	// Never acquire mu while holding a registry lock (including callbacks).
 	// Registry lookups also stay outside mu so kernel I/O cannot pin mu.
 	// Pre-read identities are validated against subjFence under mu.
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	rebinds map[subject.Subject]*subjectRebind
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
@@ -116,7 +116,7 @@ type fastSandboxPolicyServer struct {
 	// policyCommitMu serializes policy file-commit operations process-wide
 	// (relay writers from different server replicas do not serialize with
 	// each other or with a concurrent SET_BINDING commit).
-	policyCommitMu sync.Mutex
+	policyCommitMu sync.RWMutex
 
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
@@ -525,9 +525,9 @@ func (s *fastSandboxPolicyServer) resolveVaultAccess(r *http.Request) (credentia
 	if admission != nil {
 		return s.resolveAdmittedVaultAccess(*admission)
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	credentialBound := s.subjectDrain != nil && s.subjectDrain.tlsAdmission
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if credentialBound {
 		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "resolve admission required"}
 	}
@@ -567,8 +567,8 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 	subj := subject.Subject(admission.SubjectKey)
 	fence, registered := s.reg.Fence(subj)
 	denied := &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	d := s.subjectDrain
 	if !registered || d == nil || !s.fenceMatchesLocked(subj, fence) || s.subjectRebindingLocked(subj) ||
 		s.vaultSealedLocked(subj) || !s.subjectSnapshotAcknowledgedLocked(subj, fence) ||
@@ -597,6 +597,7 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	s.replaceHTTPOrigins(subj)
 	eff := s.reg.EffectiveOf(pol)
 	// Bounded (policyApplyTimeout): every applyPolicy caller runs under
 	// policyCommitMu, so one slow nft transaction would head-of-line-block
@@ -678,6 +679,7 @@ func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.Egress
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 
+	s.replaceOverlayHTTPOrigins()
 	pols := make(map[subject.Subject]*policy.NetworkPolicy)
 	for _, subj := range s.reg.List() {
 		if state, ok := s.reg.Get(subj); !ok || state != subject.StateActive {
@@ -1110,6 +1112,7 @@ func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.Ne
 // sandbox must be fully blocked again). nft commits before the registry
 // state, so the transition stays fail-closed.
 func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att actionhandler.NetworkAttachment) error {
+	s.replaceHTTPOrigins(subj)
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
