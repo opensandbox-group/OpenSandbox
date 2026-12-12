@@ -19,6 +19,8 @@ import type { Execution, ExecutionHandlers } from "@alibaba-group/opensandbox";
 import {
   ExecutionEventDispatcher,
   InvalidArgumentException,
+  SandboxError,
+  SandboxException,
 } from "@alibaba-group/opensandbox";
 
 import type { Codes } from "../services/codes.js";
@@ -203,6 +205,12 @@ export class CodesAdapter implements Codes {
       await dispatcher.dispatch(ev as any);
     }
     execution.exitCode = inferExecutionExitCode(execution);
+    if (execution.complete == null && execution.error == null) {
+      throw new SandboxException({
+        message: "Foreground code execution stream ended without a terminal event",
+        error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+      });
+    }
 
     return execution;
   }

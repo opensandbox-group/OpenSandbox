@@ -46,6 +46,10 @@ The script creates a Sandbox + CodeInterpreter, runs a Python code snippet and p
 
 For `Execution` objects returned by the synchronous and asynchronous Python code-interpreter adapters, `execution.text` joins stdout fragments without inserting separators, so `"Loading"` followed by `"...done\n"` produces `"Loading...done"`. Formatted stdout and stderr retain the existing display normalization: CR/CRLF line endings become `\n` and trailing newlines are stripped; raw log messages and command-execution formatting are unchanged. The private formatting flag is not serialized: reconstructing an `Execution` from `model_dump()` or `model_dump_json()` output restores the default line formatting.
 
+## Incomplete execution streams
+
+All code-interpreter SDKs (Kotlin/Java, Python, JavaScript/TypeScript, and C#) raise a `SandboxException` with error code `COMMAND_STREAM_INCOMPLETE` when the `/code` SSE response ends normally without an `execution_complete` or execution `error` event, instead of returning a partial `Execution`. Streaming handlers may already have received partial stdout or stderr; register the `onStdout` and `onStderr` handlers (or their language equivalents) before calling run if the caller needs to keep that partial output. Explicit `execution_complete` and `error` events, and transport or HTTP failures, keep their existing behavior.
+
 ## Environment variables
 
 | Variable | Default | Description |
