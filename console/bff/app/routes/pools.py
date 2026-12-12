@@ -23,82 +23,71 @@ from app.deps import get_session_payload, require_admin_session
 from app.lifecycle import LifecycleClient
 from app.query_params import forwarded_query_params
 from app.routes.proxy_utils import passthrough_json
-from app.tenants import load_tenants
+from app.tenants import TenantRecord, get_tenant_by_name
 
 router = APIRouter(prefix="/pools", tags=["pools"])
 
 
-async def _pool_proxy(method: str, path: str, **kwargs: Any) -> Any:
-    """Pool API is not tenant-scoped. Try each configured key until one is accepted.
+def _pool_tenant(tenant: str, namespace: str, payload: dict = Depends(get_session_payload)) -> TenantRecord:
+    require_admin_session(payload)
+    record = get_tenant_by_name(get_settings().tenants_toml_path, tenant)
+    if record is None or record.namespace != namespace:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "POOL_TENANT_CHANGED", "message": "Tenant configuration changed. Reload the Pools page."},
+        )
+    return record
 
-    A revoked or rotated first key must not fail every pool call while another
-    key in tenants.toml is still valid. 401/403 tries the next key; other
-    statuses are the upstream answer.
-    """
-    settings = get_settings()
-    tenants = load_tenants(settings.tenants_toml_path)
-    if not tenants:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "NO_TENANTS", "message": "No tenants configured for pool proxy"},
-        )
-    client = LifecycleClient(settings)
-    last = None
-    for tenant in tenants:
-        for api_key in tenant.api_keys or (tenant.api_key,):
-            resp = await client.request(api_key, method, path, **kwargs)
-            if resp.status_code not in (401, 403):
-                return await passthrough_json(resp)
-            last = resp
-    if last is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "NO_TENANTS", "message": "No tenants configured for pool proxy"},
-        )
-    return await passthrough_json(last)
+
+async def _pool_proxy(tenant: TenantRecord, method: str, path: str, **kwargs: Any) -> Any:
+    client = LifecycleClient(get_settings())
+    for api_key in tenant.api_keys or (tenant.api_key,):
+        resp = await client.request(api_key, method, path, **kwargs)
+        if resp.status_code not in (401, 403):
+            return await passthrough_json(resp)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"code": "POOL_TENANT_FORBIDDEN", "message": "The lifecycle server rejected this tenant's keys."},
+    )
 
 
 @router.get("")
 async def list_pools(
     request: Request,
-    payload: dict = Depends(get_session_payload),
+    tenant: TenantRecord = Depends(_pool_tenant),
 ) -> Any:
-    require_admin_session(payload)
-    return await _pool_proxy("GET", "/pools", params=forwarded_query_params(request))
+    params = forwarded_query_params(request, exclude={"tenant", "namespace"})
+    return await _pool_proxy(tenant, "GET", "/pools", params=params)
 
 
 @router.post("")
 async def create_pool(
     body: dict[str, Any],
-    payload: dict = Depends(get_session_payload),
+    tenant: TenantRecord = Depends(_pool_tenant),
 ) -> Any:
-    require_admin_session(payload)
-    return await _pool_proxy("POST", "/pools", json_body=body)
+    return await _pool_proxy(tenant, "POST", "/pools", json_body=body)
 
 
 @router.get("/{pool_name}")
 async def get_pool(
     pool_name: str,
-    payload: dict = Depends(get_session_payload),
+    tenant: TenantRecord = Depends(_pool_tenant),
 ) -> Any:
-    require_admin_session(payload)
-    return await _pool_proxy("GET", f"/pools/{pool_name}")
+    return await _pool_proxy(tenant, "GET", f"/pools/{pool_name}")
 
 
 @router.put("/{pool_name}")
 async def update_pool(
     pool_name: str,
     body: dict[str, Any],
-    payload: dict = Depends(get_session_payload),
+    tenant: TenantRecord = Depends(_pool_tenant),
 ) -> Any:
-    require_admin_session(payload)
-    return await _pool_proxy("PUT", f"/pools/{pool_name}", json_body=body)
+    return await _pool_proxy(tenant, "PUT", f"/pools/{pool_name}", json_body=body)
 
 
 @router.delete("/{pool_name}")
 async def delete_pool(
     pool_name: str,
-    payload: dict = Depends(get_session_payload),
+    tenant: TenantRecord = Depends(_pool_tenant),
 ) -> Any:
-    require_admin_session(payload)
-    return await _pool_proxy("DELETE", f"/pools/{pool_name}")
+    return await _pool_proxy(tenant, "DELETE", f"/pools/{pool_name}")

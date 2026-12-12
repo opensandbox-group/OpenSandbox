@@ -16,13 +16,37 @@ import { Alert, Button, Input, Modal, Space, Table, Typography, message } from '
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
 
+import { AdminTenantSelect } from '../components/AdminTenantSelect';
 import { SandboxStateTag } from '../components/SemanticTags';
 import { ApiError, poolApi } from '../api/client';
-import type { PoolItem, PoolUpsertRequest } from '../api/types';
+import type { ConsoleTenant, PoolItem, PoolUpsertRequest } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 
 export function PoolsPage() {
   const { user } = useAuth();
+  const [tenant, setTenant] = useState<ConsoleTenant>();
+  if (user?.role !== 'admin') {
+    return <Typography.Text type="secondary">The Pools page is only available to admins.</Typography.Text>;
+  }
+
+  return (
+    <div>
+      <Space style={{ marginBottom: 16 }}>
+        <Typography.Title level={4} style={{ margin: 0 }}>Pools</Typography.Title>
+        <AdminTenantSelect
+          value={tenant?.name}
+          onChange={(_, selected) => setTenant(selected)}
+          includeAll={false}
+          placeholder="Select a tenant"
+        />
+      </Space>
+      {tenant && <TenantPools key={JSON.stringify([tenant.name, tenant.namespace])} tenant={tenant} />}
+    </div>
+  );
+}
+
+function TenantPools({ tenant }: { tenant: ConsoleTenant }) {
+  const [modal, modalContext] = Modal.useModal();
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<PoolItem[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -34,7 +58,7 @@ export function PoolsPage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await poolApi.list();
+      const data = await poolApi.list(tenant);
       setItems(data.items ?? []);
     } catch (e) {
       setItems([]);
@@ -49,13 +73,8 @@ export function PoolsPage() {
   };
 
   useEffect(() => {
-    if (user?.role !== 'admin') return;
     void load();
-  }, [user?.role]);
-
-  if (user?.role !== 'admin') {
-    return <Typography.Text type="secondary">The Pools page is only available to admins.</Typography.Text>;
-  }
+  }, [tenant]);
 
   const openCreate = () => {
     setEditing(null);
@@ -65,7 +84,7 @@ export function PoolsPage() {
 
   const openEdit = async (name: string) => {
     try {
-      const pool = await poolApi.get(name);
+      const pool = await poolApi.get(tenant, name);
       setEditing(pool);
       setJsonBody(JSON.stringify(pool, null, 2));
       setModalOpen(true);
@@ -93,10 +112,10 @@ export function PoolsPage() {
     }
     try {
       if (editing) {
-        await poolApi.update(editing.name, body);
+        await poolApi.update(tenant, editing.name, body);
         message.success('Updated');
       } else {
-        await poolApi.create(body);
+        await poolApi.create(tenant, body);
         message.success('Created');
       }
       setModalOpen(false);
@@ -107,12 +126,12 @@ export function PoolsPage() {
   };
 
   const onDelete = (name: string) => {
-    Modal.confirm({
-      title: `Delete pool ${name}?`,
+    modal.confirm({
+      title: `Delete pool ${name} in ${tenant.namespace}?`,
       okType: 'danger',
       onOk: async () => {
         try {
-          await poolApi.remove(name);
+          await poolApi.remove(tenant, name);
           message.success('Deleted');
           await load();
         } catch (e) {
@@ -124,7 +143,7 @@ export function PoolsPage() {
 
   const columns: ColumnsType<PoolItem> = [
     { title: 'Name', dataIndex: 'name' },
-    { title: 'Namespace', dataIndex: 'namespace', render: (v) => v ?? '—' },
+    { title: 'Namespace', render: () => tenant.namespace },
     {
       title: 'Status',
       render: (_, r) => <SandboxStateTag state={r.status?.state} />,
@@ -146,21 +165,8 @@ export function PoolsPage() {
 
   return (
     <div>
-      <Space style={{ marginBottom: 16, width: '100%', justifyContent: 'space-between' }}>
-        <Typography.Title level={4} style={{ margin: 0 }}>
-          Pool
-        </Typography.Title>
-        <Button type="primary" onClick={openCreate}>
-          Create Pool
-        </Button>
-      </Space>
-      <Alert
-        type="warning"
-        showIcon
-        style={{ marginBottom: 16 }}
-        message="Platform-level API; not tenant-isolated"
-        description="As noted in tenants-configmap, /v1/pools targets the server’s default namespace."
-      />
+      {modalContext}
+      <Button type="primary" style={{ marginBottom: 16 }} onClick={openCreate}>Create Pool</Button>
       {error && <Alert type="info" message={error} style={{ marginBottom: 16 }} />}
       <Table rowKey="name" loading={loading} columns={columns} dataSource={items} pagination={false} />
 
