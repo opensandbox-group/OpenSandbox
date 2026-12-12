@@ -203,6 +203,8 @@ func TestGetContext_NotFoundReturns404(t *testing.T) {
 
 func TestRunCode_UnknownContextReturns404(t *testing.T) {
 	previous := codeRunner
+	// Jupyter counts as configured; nothing is sent to it, since the
+	// context lookup fails first.
 	codeRunner = runtime.NewController("http://127.0.0.1:1", "token")
 	t.Cleanup(func() { codeRunner = previous })
 
