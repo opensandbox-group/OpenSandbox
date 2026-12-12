@@ -382,6 +382,13 @@ func (c *IsolatedSessionController) RenameFiles() {
 	}
 
 	for _, item := range request {
+		// As on POST /files/mv, a move does not replace what is at its
+		// destination.
+		if _, err := mv.Stat(item.Dest); err == nil {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("%v: %s", errDestinationExists, item.Dest))
+			return
+		}
 		if err := mv.Rename(item.Src, item.Dest); err != nil {
 			if os.IsNotExist(err) {
 				c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
