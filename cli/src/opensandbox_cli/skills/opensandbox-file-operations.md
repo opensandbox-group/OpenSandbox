@@ -139,8 +139,10 @@ Set permissions:
 
 ```bash
 osb file chmod <sandbox-id> /path/to/script --mode 755 -o json
-osb file chmod <sandbox-id> /path/to/file --mode 644 --owner root --group root -o json
+osb file chmod <sandbox-id> /path/to/file --mode 0644 --owner root --group root -o json
 ```
+
+Use octal digits from `0` through `7777` for `--mode` on `write`, `mkdir`, and `chmod`. Leading zeros are optional.
 
 Use `info` after `chmod` when the user needs to confirm mode, ownership, or timestamps changed as expected.
 
