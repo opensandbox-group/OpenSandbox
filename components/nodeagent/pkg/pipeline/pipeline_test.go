@@ -18,8 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2007,4 +2010,926 @@ func containsReason(reasons []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestPipelineSlowStreamDoesNotBlockHealthyNeighbors(t *testing.T) {
+	const (
+		logKind      api.RecordKind = "test-container-log"
+		consoleKind  api.RecordKind = "test-vm-console"
+		slowCount                   = 160
+		healthyCount                = 500
+	)
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	slowSource := &muxPipelineSource{
+		kind:  logKind,
+		acked: make(chan []api.AckResult, slowCount),
+		ended: make(chan api.EndToken, 1),
+	}
+	healthySource := &muxPipelineSource{
+		kind:  consoleKind,
+		acked: make(chan []api.AckResult, healthyCount),
+		ended: make(chan api.EndToken, 1),
+	}
+	mux, err := sourcepkg.NewMux([]sourcepkg.Child{
+		{Name: "logs", Source: slowSource},
+		{Name: "console", Source: healthySource},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slowRef := api.StreamRef{ID: "logs/sb-slow", Kind: logKind}
+	healthyRef := api.StreamRef{ID: "console/sb-healthy", Kind: consoleKind}
+	slowFirstStarted := make(chan struct{})
+	var slowFirstOnce sync.Once
+	releaseSlow := make(chan struct{})
+
+	var sinkMu sync.Mutex
+	var slowDelivered []string
+	var healthyDelivered []string
+
+	baseSink := &fakeSink{
+		consumeHook: func(ctx context.Context, batch api.Batch) error {
+			if batch.StreamRef.ID == slowRef.ID {
+				slowFirstOnce.Do(func() { close(slowFirstStarted) })
+				select {
+				case <-releaseSlow:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			sinkMu.Lock()
+			for _, item := range batch.Items {
+				if batch.StreamRef.ID == slowRef.ID {
+					slowDelivered = append(slowDelivered, item.RecordID)
+				} else {
+					healthyDelivered = append(healthyDelivered, item.RecordID)
+				}
+			}
+			sinkMu.Unlock()
+			return nil
+		},
+	}
+	sink := &multiKindSink{fakeSink: baseSink, kinds: []api.RecordKind{logKind, consoleKind}}
+	log, err := logger.New(logger.Config{Level: "error", OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		BatchMaxItems:        16,
+		FlushInterval:        time.Millisecond,
+		SinkTimeout:          5 * time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    8 << 20,
+		PerSandboxQueueBytes: 2 << 20,
+		DropPolicy:           "block",
+	}
+	p, err := New(cfg, mux, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-bind stream kinds so measurement isolates pipeline dispatch from one-time DB setup.
+	if err := db.BindStreamKind(slowRef); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BindStreamKind(healthyRef); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan api.SourceEvent, 64)
+	if err := mux.Start(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx, events) }()
+
+	// Warm healthy worker before timing the 500-record burst while Stream A blocks.
+	warmID := "warm"
+	healthySource.events <- api.SourceEvent{Delivery: &api.Delivery{
+		StreamRef: healthyRef,
+		AckToken:  api.AckToken{ID: warmID, Source: "console", StreamRef: healthyRef},
+		RecordID:  warmID,
+		Record:    api.Record{Kind: consoleKind, Body: []byte("warm"), Resource: api.Resource{SandboxID: "sb-healthy"}},
+	}}
+	select {
+	case <-healthySource.acked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("warm healthy record timed out")
+	}
+
+	// Fill Stream A's first batch so Stream A's worker enters Sink.Consume and blocks on releaseSlow,
+	// then keep emitting slowCount additional records on Stream A within its PerSandboxQueueBytes.
+	go func() {
+		for i := range slowCount {
+			id := fmt.Sprintf("slow-%d", i)
+			slowSource.events <- api.SourceEvent{Delivery: &api.Delivery{
+				StreamRef: slowRef,
+				AckToken:  api.AckToken{ID: id, Source: "logs", StreamRef: slowRef},
+				RecordID:  id,
+				Record:    api.Record{Kind: logKind, Body: []byte("slow-payload"), Resource: api.Resource{SandboxID: "sb-slow"}},
+			}}
+		}
+	}()
+
+	select {
+	case <-slowFirstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow stream did not enter Sink.Consume")
+	}
+
+	// Stream B now emits 500 records while Stream A is completely blocked on its first batch.
+	healthyStart := time.Now()
+	go func() {
+		for i := range healthyCount {
+			id := fmt.Sprintf("healthy-%d", i)
+			healthySource.events <- api.SourceEvent{Delivery: &api.Delivery{
+				StreamRef: healthyRef,
+				AckToken:  api.AckToken{ID: id, Source: "console", StreamRef: healthyRef},
+				RecordID:  id,
+				Record:    api.Record{Kind: consoleKind, Body: []byte("healthy-payload"), Resource: api.Resource{SandboxID: "sb-healthy"}},
+			}}
+		}
+	}()
+
+	ackedHealthy := 0
+	for ackedHealthy < healthyCount {
+		select {
+		case batchAck := <-healthySource.acked:
+			for _, res := range batchAck {
+				wantID := fmt.Sprintf("healthy-%d", ackedHealthy)
+				if res.Token.ID != wantID || res.Disposition != api.AckDelivered {
+					t.Fatalf("healthy ack[%d] = %+v, want ID %q delivered", ackedHealthy, res, wantID)
+				}
+				ackedHealthy++
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("healthy stream stalled behind slow stream after %d/%d records", ackedHealthy, healthyCount)
+		}
+	}
+	healthyElapsed := time.Since(healthyStart)
+	// Confirm Stream A is still blocked on its very first batch when all 500 healthy records finish.
+	sinkMu.Lock()
+	gotSlowWhileBlocked := len(slowDelivered)
+	sinkMu.Unlock()
+	if gotSlowWhileBlocked != 0 {
+		t.Fatalf("slow stream unexpectedly completed %d records before barrier release", gotSlowWhileBlocked)
+	}
+	if healthyElapsed > 250*time.Millisecond {
+		t.Fatalf("healthy stream 500 records took %v while neighbor was stalled", healthyElapsed)
+	}
+
+	// Unblock Stream A, finalize both streams, and verify strict per-stream FIFO order and zero budget leak.
+	close(releaseSlow)
+	ackedSlow := 0
+	for ackedSlow < slowCount {
+		select {
+		case batchAck := <-slowSource.acked:
+			for _, res := range batchAck {
+				wantID := fmt.Sprintf("slow-%d", ackedSlow)
+				if res.Token.ID != wantID || res.Disposition != api.AckDelivered {
+					t.Fatalf("slow ack[%d] = %+v, want ID %q delivered", ackedSlow, res, wantID)
+				}
+				ackedSlow++
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("slow stream drain timed out at %d/%d", ackedSlow, slowCount)
+		}
+	}
+
+	slowSource.events <- api.SourceEvent{End: &api.StreamEnd{
+		StreamRef:         slowRef,
+		EndToken:          api.EndToken{ID: "end-slow", Source: "logs", StreamRef: slowRef},
+		Revision:          1,
+		CoverageStartedAt: pipelineTestCoverageStartedAt,
+		Resource:          api.Resource{SandboxID: "sb-slow"},
+	}}
+	healthySource.events <- api.SourceEvent{End: &api.StreamEnd{
+		StreamRef:         healthyRef,
+		EndToken:          api.EndToken{ID: "end-healthy", Source: "console", StreamRef: healthyRef},
+		Revision:          1,
+		CoverageStartedAt: pipelineTestCoverageStartedAt,
+		Resource:          api.Resource{SandboxID: "sb-healthy"},
+	}}
+	for range 2 {
+		select {
+		case <-slowSource.ended:
+		case <-healthySource.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stream finalization timed out")
+		}
+	}
+
+	cancel()
+	if err := <-runDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	if err := mux.Stop(stopCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Close(stopCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	sinkMu.Lock()
+	defer sinkMu.Unlock()
+	if len(slowDelivered) != slowCount {
+		t.Fatalf("slowDelivered = %d, want %d", len(slowDelivered), slowCount)
+	}
+	for i, id := range slowDelivered {
+		if want := fmt.Sprintf("slow-%d", i); id != want {
+			t.Fatalf("slowDelivered[%d] = %q, want %q", i, id, want)
+		}
+	}
+	if len(healthyDelivered) != healthyCount+1 {
+		t.Fatalf("healthyDelivered = %d, want %d", len(healthyDelivered), healthyCount+1)
+	}
+	for i := range healthyCount {
+		if want := fmt.Sprintf("healthy-%d", i); healthyDelivered[i+1] != want {
+			t.Fatalf("healthyDelivered[%d] = %q, want %q", i+1, healthyDelivered[i+1], want)
+		}
+	}
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+		t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+	}
+}
+
+func TestPipelinePerSandboxRateLimitIsolatesHealthyStreams(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	source := &fakeSource{
+		acked: make(chan []api.AckResult, 64),
+		ended: make(chan api.EndToken, 2),
+	}
+	sink := &fakeSink{}
+	log, err := logger.New(logger.Config{Level: "error", OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rate limit = 5 rec/s (burst 5). Emitting 10 records on sb-throttled requires
+	// ~1.0s of rate-limit pacing for records 5..9, while sb-fast-0..3 stay within burst.
+	cfg := Config{
+		BatchMaxItems:        4,
+		FlushInterval:        5 * time.Millisecond,
+		SinkTimeout:          time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    2 << 20,
+		PerSandboxQueueBytes: 512 << 10,
+		PerSandboxRateLimit:  5,
+		DropPolicy:           "block",
+	}
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	throttledRef := api.StreamRef{ID: "logs/throttled", Kind: api.RecordKindContainerLog}
+	fastRefs := make([]api.StreamRef, 4)
+	for i := range fastRefs {
+		fastRefs[i] = api.StreamRef{ID: fmt.Sprintf("logs/fast-%d", i), Kind: api.RecordKindContainerLog}
+		if err := db.BindStreamKind(fastRefs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.BindStreamKind(throttledRef); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan api.SourceEvent, 64)
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx, events) }()
+
+	// Push 10 records for sb-throttled first, then 20 records across 4 healthy sandboxes (5 each <= burst 5).
+	for i := range 10 {
+		id := fmt.Sprintf("throttled-%d", i)
+		events <- api.SourceEvent{Delivery: &api.Delivery{
+			StreamRef: throttledRef,
+			AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: throttledRef},
+			RecordID:  id,
+			Record:    api.Record{Kind: api.RecordKindContainerLog, Body: []byte("throttled"), Resource: api.Resource{SandboxID: "sb-throttled"}},
+		}}
+	}
+	started := time.Now()
+	const wantFast = 20
+	for i := range wantFast {
+		sIdx := i % len(fastRefs)
+		ref := fastRefs[sIdx]
+		id := fmt.Sprintf("fast-%d", i)
+		events <- api.SourceEvent{Delivery: &api.Delivery{
+			StreamRef: ref,
+			AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: ref},
+			RecordID:  id,
+			Record:    api.Record{Kind: api.RecordKindContainerLog, Body: []byte("fast"), Resource: api.Resource{SandboxID: fmt.Sprintf("sb-fast-%d", sIdx)}},
+		}}
+	}
+
+	gotFast := 0
+	gotThrottledBurst := 0
+	for gotFast < wantFast || gotThrottledBurst < 5 {
+		select {
+		case batch := <-source.acked:
+			for _, res := range batch {
+				if strings.HasPrefix(res.Token.ID, "fast-") {
+					gotFast++
+				} else if strings.HasPrefix(res.Token.ID, "throttled-") {
+					gotThrottledBurst++
+				}
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for unthrottled streams: fast=%d/%d throttled=%d", gotFast, wantFast, gotThrottledBurst)
+		}
+	}
+	// All 20 healthy records AND sb-throttled's 5th partial-batch burst item (flushed via timer.C while
+	// record 6 waits on rateTimer.C!) must complete well before sb-throttled's 1.0s rate-limit tail.
+	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
+		t.Fatalf("healthy streams stalled behind per-sandbox rate limiter: elapsed=%v", elapsed)
+	}
+
+	// Cancel while sb-throttled still holds queued rate-limited items; verify 0 budget leak.
+	cancel()
+	if err := <-runDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer closeCancel()
+	_ = p.Close(closeCtx)
+
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+		t.Fatalf("rate-limited cancellation leaked budget: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+	}
+}
+
+func TestPipelineCancelReturnsQueuedBytesAcrossMultipleStreams(t *testing.T) {
+	p, _, sink, reader := newMetricsTestPipeline(t)
+	p.cfg.BatchMaxItems = 8
+	p.cfg.MemoryBudgetBytes = 8 << 20
+	p.cfg.PerSandboxQueueBytes = 1 << 20
+
+	blockSink := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var enterOnce sync.Once
+	sink.consumeHook = func(ctx context.Context, _ api.Batch) error {
+		enterOnce.Do(func() { close(firstEntered) })
+		select {
+		case <-blockSink:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan api.SourceEvent, 128)
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx, events) }()
+
+	// Push 80 records per stream across 4 streams (>64 exercises ring growth and drain).
+	const streams = 4
+	const perStream = 80
+	for i := range streams * perStream {
+		sIdx := i % streams
+		ref := api.StreamRef{ID: fmt.Sprintf("logs/stream-%d", sIdx), Kind: api.RecordKindContainerLog}
+		id := fmt.Sprintf("rec-%d", i)
+		events <- api.SourceEvent{Delivery: &api.Delivery{
+			StreamRef: ref,
+			AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: ref},
+			RecordID:  id,
+			Record:    api.Record{Kind: api.RecordKindContainerLog, Body: []byte("queued-payload"), Resource: api.Resource{SandboxID: fmt.Sprintf("sb-%d", sIdx)}},
+		}}
+	}
+
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("workers did not enter Sink.Consume")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p.budgetMu.Lock()
+		activeSandboxes := len(p.sandboxBytes)
+		global := p.globalBytes
+		p.budgetMu.Unlock()
+		if activeSandboxes == streams && global > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected all %d sandboxes queued, got %d (global=%d)", streams, activeSandboxes, global)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer closeCancel()
+	if err := p.Close(closeCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close() error = %v, want DeadlineExceeded", err)
+	}
+	cancel()
+	<-runDone
+
+	p.budgetMu.Lock()
+	globalAfter := p.globalBytes
+	sandboxesAfter := len(p.sandboxBytes)
+	p.budgetMu.Unlock()
+	if globalAfter != 0 || sandboxesAfter != 0 {
+		t.Fatalf("budget leaked after multi-stream cancel: global=%d sandboxes=%d", globalAfter, sandboxesAfter)
+	}
+	metrics := collectPipelineMetrics(t, reader)
+	assertPipelineSum(t, metrics, "queue.bytes", 0)
+}
+
+func TestPipelineEventQueueWrapShrinkAndDropIsolation(t *testing.T) {
+	q := newEventQueue()
+	// Exercise circular wrap-around, growth past 64, full pop shrink, and push-after-close rejection.
+	for i := range 10 {
+		if !q.push(admittedEvent{bytes: int64(i + 1)}) {
+			t.Fatal("push failed on open queue")
+		}
+	}
+	for i := range 5 {
+		got, ok, closed := q.pop()
+		if !ok || closed || got.bytes != int64(i+1) {
+			t.Fatalf("pop[%d] = (%+v, %t, %t)", i, got, ok, closed)
+		}
+	}
+	for i := 10; i < 90; i++ {
+		if !q.push(admittedEvent{bytes: int64(i + 1)}) {
+			t.Fatal("push failed during growth")
+		}
+	}
+	for i := 5; i < 90; i++ {
+		got, ok, closed := q.pop()
+		if !ok || closed || got.bytes != int64(i+1) {
+			t.Fatalf("pop[%d] = (%+v, %t, %t)", i, got, ok, closed)
+		}
+	}
+	if _, ok, closed := q.pop(); ok || closed {
+		t.Fatalf("empty open pop = (%t, %t), want (false, false)", ok, closed)
+	}
+	if cap(q.buf) != 0 {
+		t.Fatalf("oversized backing buffer retained after drain: cap=%d", cap(q.buf))
+	}
+	if drained := q.drain(); drained != nil {
+		t.Fatalf("empty drain = %v, want nil", drained)
+	}
+	q.close()
+	if q.push(admittedEvent{bytes: 1}) {
+		t.Fatal("push succeeded after close")
+	}
+	if _, ok, closed := q.pop(); ok || !closed {
+		t.Fatalf("closed empty pop = (%t, %t), want (false, true)", ok, closed)
+	}
+
+	// Verify OverflowDrop isolates a stalled over-budget sandbox while healthy neighbor delivers cleanly.
+	db, err := state.Open(t.TempDir(), "target", 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := &fakeSource{acked: make(chan []api.AckResult, 32), ended: make(chan api.EndToken, 2)}
+	releaseSlow := make(chan struct{})
+	slowStarted := make(chan struct{})
+	var slowOnce sync.Once
+	sink := &fakeSink{
+		consumeHook: func(ctx context.Context, batch api.Batch) error {
+			if batch.StreamRef.ID == "logs/noisy" {
+				slowOnce.Do(func() { close(slowStarted) })
+				select {
+				case <-releaseSlow:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+	log, _ := logger.New(logger.Config{Level: "error", OutputPaths: []string{"stdout"}})
+	sample := metricTestDelivery("noisy-0")
+	recBytes := eventBytes(sample)
+	cfg := Config{
+		BatchMaxItems:        1,
+		FlushInterval:        5 * time.Millisecond,
+		SinkTimeout:          time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    recBytes * 10,
+		PerSandboxQueueBytes: recBytes * 2,
+		DropPolicy:           "drop",
+	}
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan api.SourceEvent, 16)
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx, events) }()
+
+	noisyRef := api.StreamRef{ID: "logs/noisy", Kind: api.RecordKindContainerLog}
+	healthyRef := api.StreamRef{ID: "logs/clean", Kind: api.RecordKindContainerLog}
+	// Send 3 records on noisy (budget holds 2 -> 3rd drops with pipeline-queue-limit), then 2 on clean.
+	for i := range 3 {
+		id := fmt.Sprintf("noisy-%d", i)
+		events <- api.SourceEvent{Delivery: &api.Delivery{
+			StreamRef: noisyRef,
+			AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: noisyRef},
+			RecordID:  id,
+			Record:    api.Record{Kind: api.RecordKindContainerLog, Body: []byte("record"), Resource: api.Resource{SandboxID: "sb-noisy"}},
+		}}
+	}
+	<-slowStarted
+	for i := range 2 {
+		id := fmt.Sprintf("clean-%d", i)
+		events <- api.SourceEvent{Delivery: &api.Delivery{
+			StreamRef: healthyRef,
+			AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: healthyRef},
+			RecordID:  id,
+			Record:    api.Record{Kind: api.RecordKindContainerLog, Body: []byte("record"), Resource: api.Resource{SandboxID: "sb-clean"}},
+		}}
+	}
+
+	gotDrop := false
+	gotClean := 0
+	for !gotDrop || gotClean < 2 {
+		select {
+		case batch := <-source.acked:
+			for _, res := range batch {
+				if res.Disposition == api.AckIntentionalDrop && res.Reason == "pipeline-queue-limit" {
+					gotDrop = true
+				}
+				if strings.HasPrefix(res.Token.ID, "clean-") && res.Disposition == api.AckDelivered {
+					gotClean++
+				}
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for drop/clean acks: gotDrop=%t gotClean=%d", gotDrop, gotClean)
+		}
+	}
+	close(releaseSlow)
+	cancel()
+	<-runDone
+	_ = p.Close(context.Background())
+}
+
+type benchSource struct {
+	onAck func([]api.AckResult)
+}
+
+func (*benchSource) Capabilities() api.Capabilities {
+	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindContainerLog}}
+}
+func (*benchSource) Start(context.Context, chan<- api.SourceEvent) error { return nil }
+func (*benchSource) AcknowledgeEnd(context.Context, api.EndToken) error  { return nil }
+func (*benchSource) Stop(context.Context) error                          { return nil }
+func (s *benchSource) Acknowledge(_ context.Context, r []api.AckResult) error {
+	s.onAck(r)
+	return nil
+}
+
+type benchLatencySink struct {
+	slowStreamID   string
+	slowLatency    time.Duration
+	healthyLatency time.Duration
+}
+
+func (*benchLatencySink) Capabilities() api.Capabilities {
+	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindContainerLog}}
+}
+func (*benchLatencySink) Guarantee() api.DeliveryGuarantee                    { return api.GuaranteeDurable }
+func (*benchLatencySink) Finalize(context.Context, api.FinalizeRequest) error { return nil }
+func (*benchLatencySink) Close(context.Context) error                         { return nil }
+func (s *benchLatencySink) Consume(ctx context.Context, batch api.Batch) error {
+	delay := s.healthyLatency
+	if batch.StreamRef.ID == s.slowStreamID {
+		delay = s.slowLatency
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func percentileMillis(samples []time.Duration, q float64) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	idx := int(q * float64(len(sorted)-1))
+	if idx < 0 {
+		idx = 0
+	} else if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return float64(sorted[idx].Microseconds()) / 1000.0
+}
+
+func BenchmarkPipelineSlowNeighborIsolation(b *testing.B) {
+	const healthyStreamCount = 15
+	db, err := state.Open(b.TempDir(), "target", 4<<20)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = db.Close() })
+
+	slowRef := api.StreamRef{ID: "logs/slow", Kind: api.RecordKindContainerLog}
+	if err := db.BindStreamKind(slowRef); err != nil {
+		b.Fatal(err)
+	}
+	healthyRefs := make([]api.StreamRef, healthyStreamCount)
+	healthyResources := make([]api.Resource, healthyStreamCount)
+	for i := range healthyStreamCount {
+		healthyRefs[i] = api.StreamRef{ID: fmt.Sprintf("logs/healthy-%d", i), Kind: api.RecordKindContainerLog}
+		healthyResources[i] = api.Resource{SandboxID: fmt.Sprintf("sb-healthy-%d", i)}
+		if err := db.BindStreamKind(healthyRefs[i]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	slowResource := api.Resource{SandboxID: "sb-slow"}
+	payload := []byte("2026-12-05T14:00:00Z stdout F benchmark log line payload")
+
+	emitTimes := make([]int64, b.N)
+	latencies := make([]time.Duration, b.N)
+	var remaining atomic.Int64
+	remaining.Store(int64(b.N))
+	var warmRemaining atomic.Int64
+	warmRemaining.Store(healthyStreamCount)
+	warmDone := make(chan struct{})
+	allHealthyDone := make(chan struct{})
+
+	source := &benchSource{
+		onAck: func(results []api.AckResult) {
+			for _, res := range results {
+				if res.Token.StreamRef.ID == slowRef.ID {
+					continue
+				}
+				if strings.HasPrefix(res.Token.ID, "warm-") {
+					if warmRemaining.Add(-1) == 0 {
+						close(warmDone)
+					}
+					continue
+				}
+				idx, parseErr := strconv.Atoi(res.Token.ID)
+				if parseErr == nil && idx >= 0 && idx < len(emitTimes) {
+					sentNano := atomic.LoadInt64(&emitTimes[idx])
+					latencies[idx] = time.Duration(time.Now().UnixNano() - sentNano)
+				}
+				if remaining.Add(-1) == 0 {
+					close(allHealthyDone)
+				}
+			}
+		},
+	}
+	sink := &benchLatencySink{
+		slowStreamID:   slowRef.ID,
+		slowLatency:    50 * time.Millisecond,
+		healthyLatency: 100 * time.Microsecond,
+	}
+	log, err := logger.New(logger.Config{Level: "error", OutputPaths: []string{"stdout"}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	cfg := Config{
+		BatchMaxItems:        4,
+		FlushInterval:        time.Millisecond,
+		SinkTimeout:          2 * time.Second,
+		RetryMaxInterval:     time.Second,
+		MemoryBudgetBytes:    64 << 20,
+		PerSandboxQueueBytes: 16 << 20,
+		DropPolicy:           "block",
+	}
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	healthyEvents := make([]api.SourceEvent, b.N)
+	for i := range b.N {
+		sIdx := i % healthyStreamCount
+		id := strconv.Itoa(i)
+		ref := healthyRefs[sIdx]
+		healthyEvents[i] = api.SourceEvent{
+			Delivery: &api.Delivery{
+				StreamRef: ref,
+				AckToken:  api.AckToken{ID: id, Source: "logs", StreamRef: ref},
+				RecordID:  id,
+				Record: api.Record{
+					Kind:     api.RecordKindContainerLog,
+					Body:     payload,
+					Resource: healthyResources[sIdx],
+				},
+			},
+		}
+	}
+	slowCount := (b.N + healthyStreamCount - 1) / healthyStreamCount
+	slowEvents := make([]api.SourceEvent, slowCount)
+	for i := range slowCount {
+		id := fmt.Sprintf("slow-%d", i)
+		slowEvents[i] = api.SourceEvent{
+			Delivery: &api.Delivery{
+				StreamRef: slowRef,
+				AckToken:  api.AckToken{ID: id, Source: "logs", StreamRef: slowRef},
+				RecordID:  id,
+				Record: api.Record{
+					Kind:     api.RecordKindContainerLog,
+					Body:     payload,
+					Resource: slowResource,
+				},
+			},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan api.SourceEvent, 32)
+	runDone := make(chan error, 1)
+	go func() { runDone <- p.Run(ctx, events) }()
+
+	// Pre-warm active workers so bbolt stream-registration fsyncs are outside the timed loop.
+	for i := range healthyStreamCount {
+		id := fmt.Sprintf("warm-%d", i)
+		ref := healthyRefs[i]
+		events <- api.SourceEvent{
+			Delivery: &api.Delivery{
+				StreamRef: ref,
+				AckToken:  api.AckToken{ID: id, Source: "logs", StreamRef: ref},
+				RecordID:  id,
+				Record:    api.Record{Kind: api.RecordKindContainerLog, Body: payload, Resource: healthyResources[i]},
+			},
+		}
+	}
+	<-warmDone
+	if _, err := p.getWorker(slowRef, slowResource, nil); err != nil {
+		b.Fatal(err)
+	}
+	p.activeSends.Done()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	started := time.Now()
+
+	go func() {
+		slowIdx := 0
+		for i := range b.N {
+			if i%healthyStreamCount == 0 && slowIdx < len(slowEvents) {
+				select {
+				case events <- slowEvents[slowIdx]:
+					slowIdx++
+				case <-ctx.Done():
+					return
+				}
+			}
+			atomic.StoreInt64(&emitTimes[i], time.Now().UnixNano())
+			select {
+			case events <- healthyEvents[i]:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	if b.N > 0 {
+		<-allHealthyDone
+	}
+	elapsed := time.Since(started)
+	b.StopTimer()
+
+	if elapsed > 0 && b.N > 0 {
+		b.ReportMetric(float64(b.N)/elapsed.Seconds(), "healthy_rec/s")
+		b.ReportMetric(percentileMillis(latencies, 0.50), "healthy_p50_ms")
+		b.ReportMetric(percentileMillis(latencies, 0.99), "healthy_p99_ms")
+	}
+
+	cancel()
+	<-runDone
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer closeCancel()
+	_ = p.Close(closeCtx)
+}
+
+func TestEventQueueShrinksPartiallyDrainedBurstWithoutLosingFIFO(t *testing.T) {
+	q := newEventQueue()
+	const burstItems = 4096
+
+	makeEvent := func(seq int) admittedEvent {
+		id := fmt.Sprintf("ev-%d", seq)
+		return admittedEvent{
+			event: api.SourceEvent{
+				Delivery: &api.Delivery{
+					RecordID: id,
+					Record:   api.Record{Kind: api.RecordKindContainerLog, Body: []byte(id)},
+				},
+			},
+			bytes:     64,
+			sandboxID: "sb-shrink",
+		}
+	}
+
+	nextPush := 0
+	nextPop := 0
+	for range burstItems {
+		if !q.push(makeEvent(nextPush)) {
+			t.Fatalf("push(%d) failed on open queue", nextPush)
+		}
+		nextPush++
+	}
+	if len(q.buf) < burstItems {
+		t.Fatalf("peak len(q.buf)=%d, want >= %d", len(q.buf), burstItems)
+	}
+
+	// Drain down to 2 live items (never hitting q.size == 0).
+	for q.size > 2 {
+		got, ok, closed := q.pop()
+		if !ok || closed {
+			t.Fatalf("pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+		}
+		wantID := fmt.Sprintf("ev-%d", nextPop)
+		if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+			t.Fatalf("pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+		}
+		nextPop++
+	}
+	if q.size != 2 {
+		t.Fatalf("q.size=%d, want 2", q.size)
+	}
+	if len(q.buf) > 64 || cap(q.buf) > 64 {
+		t.Fatalf("partially drained queue retained oversized buffer: len=%d cap=%d, want <= 64", len(q.buf), cap(q.buf))
+	}
+
+	// Maintain a steady trickle oscillating between 1 and 3 live items across multiple ring wraparounds.
+	for step := range 256 {
+		if step%2 == 0 {
+			if !q.push(makeEvent(nextPush)) {
+				t.Fatalf("trickle push(%d) failed", nextPush)
+			}
+			nextPush++
+		} else {
+			// Pop twice, push twice so size visits 3 -> 2 -> 1 -> 2 -> 3 without ever reaching 0.
+			for range 2 {
+				got, ok, closed := q.pop()
+				if !ok || closed {
+					t.Fatalf("trickle pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+				}
+				wantID := fmt.Sprintf("ev-%d", nextPop)
+				if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+					t.Fatalf("trickle pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+				}
+				nextPop++
+			}
+			if q.size == 0 {
+				t.Fatal("queue unexpectedly hit size 0 during trickle phase")
+			}
+			if !q.push(makeEvent(nextPush)) {
+				t.Fatalf("trickle refill push(%d) failed", nextPush)
+			}
+			nextPush++
+		}
+		if q.size < 1 || q.size > 3 {
+			t.Fatalf("step %d: q.size=%d, want in [1, 3]", step, q.size)
+		}
+		if len(q.buf) > 64 || cap(q.buf) > 64 {
+			t.Fatalf("step %d: len(q.buf)=%d cap(q.buf)=%d, want <= 64", step, len(q.buf), cap(q.buf))
+		}
+	}
+
+	// Drain remaining live items and verify exact FIFO completion.
+	for q.size > 0 {
+		got, ok, closed := q.pop()
+		if !ok || closed {
+			t.Fatalf("final pop(%d): ok=%v closed=%v", nextPop, ok, closed)
+		}
+		wantID := fmt.Sprintf("ev-%d", nextPop)
+		if got.event.Delivery == nil || got.event.Delivery.RecordID != wantID {
+			t.Fatalf("final pop(%d) got %+v, want RecordID %q", nextPop, got.event.Delivery, wantID)
+		}
+		nextPop++
+	}
+	if nextPop != nextPush {
+		t.Fatalf("popped %d events, pushed %d", nextPop, nextPush)
+	}
 }

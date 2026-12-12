@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -60,10 +61,6 @@ type Config struct {
 	PerSandboxRateLimit  float64
 	DropPolicy           string
 }
-
-// perStreamQueueSize keeps worker input channels effectively unbuffered so
-// the global admission budget in admit is the single backpressure point.
-const perStreamQueueSize = 1
 
 // Pipeline connects one Source to one Sink. Run consumes events until an
 // unrecoverable error or ctx cancellation; Close drains and releases workers.
@@ -112,11 +109,133 @@ type worker struct {
 	streamRef   api.StreamRef
 	resource    api.Resource
 	metadata    api.StreamMetadata
+	queue       *eventQueue
 	input       chan admittedEvent
 	done        chan struct{}
 	predecessor <-chan struct{}
 	outcomeMu   sync.Mutex
 	dropOutcome api.SourceOutcome
+}
+
+// eventQueue buffers already-admitted events for one stream worker in strict
+// FIFO order. In-flight byte consumption is bounded upstream by
+// PerSandboxQueueBytes and MemoryBudgetBytes before push is called, preventing
+// a slow or rate-limited neighbor stream from head-of-line blocking Run().
+type eventQueue struct {
+	mu     sync.Mutex
+	buf    []admittedEvent
+	head   int
+	size   int
+	closed bool
+	ready  chan struct{}
+}
+
+func newEventQueue() *eventQueue {
+	return &eventQueue{ready: make(chan struct{}, 1)}
+}
+
+func (q *eventQueue) signal() {
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+func nextQueueCap(minCap int) int {
+	if minCap <= 16 {
+		return 16
+	}
+	return 1 << bits.Len(uint(minCap-1))
+}
+
+func (q *eventQueue) resize(newCap int) {
+	next := make([]admittedEvent, newCap)
+	for i := 0; i < q.size; i++ {
+		next[i] = q.buf[(q.head+i)%len(q.buf)]
+	}
+	q.buf = next
+	q.head = 0
+}
+
+func (q *eventQueue) grow() {
+	newCap := 16
+	if len(q.buf) > 0 {
+		newCap = len(q.buf) * 2
+	}
+	q.resize(newCap)
+}
+
+func (q *eventQueue) push(item admittedEvent) bool {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
+	if q.size == len(q.buf) {
+		q.grow()
+	}
+	tail := (q.head + q.size) % len(q.buf)
+	q.buf[tail] = item
+	q.size++
+	q.mu.Unlock()
+	q.signal()
+	return true
+}
+
+func (q *eventQueue) pop() (admittedEvent, bool, bool) {
+	q.mu.Lock()
+	if q.size == 0 {
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			q.signal()
+		}
+		return admittedEvent{}, false, closed
+	}
+	item := q.buf[q.head]
+	q.buf[q.head] = admittedEvent{}
+	q.head = (q.head + 1) % len(q.buf)
+	q.size--
+	if q.size == 0 {
+		q.head = 0
+		if len(q.buf) > 16 {
+			q.buf = nil
+		}
+	} else if len(q.buf) > 64 && q.size*4 <= len(q.buf) {
+		q.resize(nextQueueCap(q.size * 2))
+	}
+	hasMore := q.size > 0 || q.closed
+	q.mu.Unlock()
+	if hasMore {
+		q.signal()
+	}
+	return item, true, false
+}
+
+func (q *eventQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *eventQueue) drain() []admittedEvent {
+	q.mu.Lock()
+	if q.size == 0 {
+		q.buf = nil
+		q.head = 0
+		q.mu.Unlock()
+		return nil
+	}
+	out := make([]admittedEvent, q.size)
+	for i := 0; i < q.size; i++ {
+		out[i] = q.buf[(q.head+i)%len(q.buf)]
+	}
+	q.buf = nil
+	q.head = 0
+	q.size = 0
+	q.mu.Unlock()
+	return out
 }
 
 type admittedEvent struct {
@@ -249,6 +368,26 @@ func (p *Pipeline) sendEvent(ctx context.Context, worker *worker, event api.Sour
 	if admitted == nil {
 		return nil
 	}
+	if worker.queue != nil {
+		if err := sendCtx.Err(); err != nil {
+			p.release(admitted.bytes, admitted.sandboxID)
+			return err
+		}
+		select {
+		case <-worker.done:
+			p.release(admitted.bytes, admitted.sandboxID)
+			return fmt.Errorf("stream worker %s stopped", worker.streamRef.ID)
+		default:
+		}
+		if !worker.queue.push(*admitted) {
+			p.release(admitted.bytes, admitted.sandboxID)
+			if err := sendCtx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("stream worker %s stopped", worker.streamRef.ID)
+		}
+		return nil
+	}
 	select {
 	case worker.input <- *admitted:
 	case <-worker.done:
@@ -353,7 +492,7 @@ func (p *Pipeline) getWorker(streamRef api.StreamRef, resource api.Resource, met
 	}
 	predecessor := p.handoffs[streamRef.ID]
 	delete(p.handoffs, streamRef.ID)
-	w := &worker{streamRef: streamRef, resource: resource, metadata: metadata.Clone(), input: make(chan admittedEvent, perStreamQueueSize), done: make(chan struct{}), predecessor: predecessor}
+	w := &worker{streamRef: streamRef, resource: resource, metadata: metadata.Clone(), queue: newEventQueue(), done: make(chan struct{}), predecessor: predecessor}
 	p.workers[streamRef.ID] = w
 	p.retainLimiter(resource.SandboxID)
 	p.wg.Add(1)
@@ -381,18 +520,28 @@ func (p *Pipeline) getWorker(streamRef api.StreamRef, resource api.Resource, met
 func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 	var items []pending
 	defer func() {
+		if worker.queue != nil {
+			worker.queue.close()
+		}
 		for _, item := range items {
 			p.release(item.bytes, item.sandboxID)
 		}
-		for {
-			select {
-			case admitted, ok := <-worker.input:
-				if !ok {
+		if worker.queue != nil {
+			for _, admitted := range worker.queue.drain() {
+				p.release(admitted.bytes, admitted.sandboxID)
+			}
+		}
+		if worker.input != nil {
+			for {
+				select {
+				case admitted, ok := <-worker.input:
+					if !ok {
+						return
+					}
+					p.release(admitted.bytes, admitted.sandboxID)
+				default:
 					return
 				}
-				p.release(admitted.bytes, admitted.sandboxID)
-			default:
-				return
 			}
 		}
 	}()
@@ -405,6 +554,15 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 	}
 	timer := time.NewTimer(p.cfg.FlushInterval)
 	defer timer.Stop()
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(p.cfg.FlushInterval)
+	}
 	flush := func() error {
 		if len(items) == 0 {
 			return nil
@@ -418,6 +576,73 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 		items = items[:0]
 		return nil
 	}
+	waitRateLimit := func(sandboxID string) error {
+		if p.cfg.PerSandboxRateLimit <= 0 || p.cfg.DropPolicy != "block" {
+			return nil
+		}
+		res := p.limiter(sandboxID).Reserve()
+		if !res.OK() {
+			return p.limiter(sandboxID).Wait(ctx)
+		}
+		delay := res.Delay()
+		if delay <= 0 {
+			return nil
+		}
+		rateTimer := time.NewTimer(delay)
+		defer rateTimer.Stop()
+		for {
+			if len(items) == 0 {
+				select {
+				case <-rateTimer.C:
+					return nil
+				case <-ctx.Done():
+					res.Cancel()
+					return ctx.Err()
+				}
+			}
+			select {
+			case <-rateTimer.C:
+				return nil
+			case <-timer.C:
+				if err := flush(); err != nil {
+					res.Cancel()
+					return err
+				}
+				timer.Reset(p.cfg.FlushInterval)
+			case <-ctx.Done():
+				res.Cancel()
+				return ctx.Err()
+			}
+		}
+	}
+	handleAdmitted := func(admitted admittedEvent) (bool, error) {
+		event := admitted.event
+		if event.Delivery != nil {
+			if err := waitRateLimit(admitted.sandboxID); err != nil {
+				p.release(admitted.bytes, admitted.sandboxID)
+				return false, err
+			}
+			items = append(items, pending{item: api.BatchItem{Record: event.Delivery.Record, RecordID: event.Delivery.RecordID}, token: event.Delivery.AckToken, bytes: admitted.bytes, sandboxID: admitted.sandboxID})
+			if len(items) >= p.cfg.BatchMaxItems {
+				if err := flush(); err != nil {
+					return false, err
+				}
+				resetTimer()
+			}
+			return false, nil
+		}
+		if err := flush(); err != nil {
+			return false, err
+		}
+		if err := p.finalize(ctx, worker, event.End); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	var queueReady <-chan struct{}
+	if worker.queue != nil {
+		queueReady = worker.queue.ready
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -427,34 +652,31 @@ func (p *Pipeline) runWorker(ctx context.Context, worker *worker) error {
 				return err
 			}
 			timer.Reset(p.cfg.FlushInterval)
+		case <-queueReady:
+			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				admitted, ok, closed := worker.queue.pop()
+				if !ok {
+					if closed {
+						return flush()
+					}
+					break
+				}
+				finished, err := handleAdmitted(admitted)
+				if err != nil || finished {
+					return err
+				}
+			}
 		case admitted, ok := <-worker.input:
 			if !ok {
 				return flush()
 			}
-			event := admitted.event
-			if event.Delivery != nil {
-				items = append(items, pending{item: api.BatchItem{Record: event.Delivery.Record, RecordID: event.Delivery.RecordID}, token: event.Delivery.AckToken, bytes: admitted.bytes, sandboxID: admitted.sandboxID})
-				if len(items) >= p.cfg.BatchMaxItems {
-					if err := flush(); err != nil {
-						return err
-					}
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(p.cfg.FlushInterval)
-				}
-				continue
-			}
-			if err := flush(); err != nil {
+			finished, err := handleAdmitted(admitted)
+			if err != nil || finished {
 				return err
 			}
-			if err := p.finalize(ctx, worker, event.End); err != nil {
-				return err
-			}
-			return nil
 		}
 	}
 }
@@ -757,10 +979,20 @@ func (p *Pipeline) Close(ctx context.Context) error {
 		drainCanceledWorkers := p.workerCtx.Err() != nil
 		p.mu.Lock()
 		for _, worker := range p.workers {
-			close(worker.input)
-			if drainCanceledWorkers {
-				for admitted := range worker.input {
-					p.release(admitted.bytes, admitted.sandboxID)
+			if worker.queue != nil {
+				worker.queue.close()
+				if drainCanceledWorkers {
+					for _, admitted := range worker.queue.drain() {
+						p.release(admitted.bytes, admitted.sandboxID)
+					}
+				}
+			}
+			if worker.input != nil {
+				close(worker.input)
+				if drainCanceledWorkers {
+					for admitted := range worker.input {
+						p.release(admitted.bytes, admitted.sandboxID)
+					}
 				}
 			}
 		}
@@ -794,9 +1026,9 @@ func (p *Pipeline) fail(err error) {
 }
 
 // admit charges the event against the global and per-sandbox byte budgets
-// and applies the per-sandbox rate limit. Under the "drop" policy, rejected
-// events are acknowledged as intentional drops; under "block", admission
-// waits for budget release.
+// and enforces non-blocking rate-limit drops under the "drop" policy. Under
+// "block", per-sandbox rate pacing runs inside the stream's own worker so one
+// throttled sandbox cannot stall Run() for healthy streams.
 func (p *Pipeline) admit(ctx context.Context, worker *worker, event api.SourceEvent) (*admittedEvent, error) {
 	if event.End != nil {
 		return &admittedEvent{event: event}, nil
@@ -810,14 +1042,9 @@ func (p *Pipeline) admit(ctx context.Context, worker *worker, event api.SourceEv
 		}
 		return nil, fmt.Errorf("record requires %d bytes and cannot fit configured queue budgets", bytes)
 	}
-	if p.cfg.PerSandboxRateLimit > 0 {
-		limiter := p.limiter(sandboxID)
-		if p.cfg.DropPolicy == "drop" {
-			if !limiter.Allow() {
-				return nil, p.drop(ctx, worker, delivery, "pipeline-rate-limit")
-			}
-		} else if err := limiter.Wait(ctx); err != nil {
-			return nil, err
+	if p.cfg.PerSandboxRateLimit > 0 && p.cfg.DropPolicy == "drop" {
+		if !p.limiter(sandboxID).Allow() {
+			return nil, p.drop(ctx, worker, delivery, "pipeline-rate-limit")
 		}
 	}
 	for {
