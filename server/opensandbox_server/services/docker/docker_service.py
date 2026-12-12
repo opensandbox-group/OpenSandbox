@@ -64,8 +64,11 @@ from opensandbox_server.services.docker.networking import (
     HOST_NETWORK_MODE,
     DockerNetworkingMixin,
 )
-from opensandbox_server.services.docker.container_ops import DockerContainerOpsMixin
-from opensandbox_server.services.docker.metadata import DockerMetadataStore
+from opensandbox_server.services.docker.container_ops import (
+    DockerContainerOpsMixin,
+    sandbox_lifecycle_lock,
+)
+from opensandbox_server.services.docker.metadata import DockerMetadataStore, snapshot_freeze_dir
 from opensandbox_server.services.docker.port_allocator import (
     MAX_PORT_PUBLISH_ATTEMPTS,
     allocate_port_bindings,
@@ -188,8 +191,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             )
         self._expiration_lock = Lock()
-        self._lifecycle_locks_guard = Lock()
-        self._lifecycle_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._execd_archive_lock = Lock()
         self._sandbox_expirations: Dict[str, datetime] = {}
         self._expiration_timers: Dict[str, Timer] = {}
@@ -208,19 +209,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return cfg
         return 180
 
-    @contextmanager
-    def _sandbox_lifecycle_lock(self, sandbox_id: str):
-        # Order runtime mutations and transition records within this service
-        # instance only, not across service instances or processes. Keep this
-        # separate from the metadata store's non-reentrant file-write lock.
-        with self._lifecycle_locks_guard:
-            lock = self._lifecycle_locks.get(sandbox_id)
-            if lock is None:
-                lock = Lock()
-                self._lifecycle_locks[sandbox_id] = lock
-        # Active and waiting calls retain the lock; idle entries disappear.
-        with lock:
-            yield
+    _sandbox_lifecycle_lock = staticmethod(sandbox_lifecycle_lock)
 
     def _persist_transition(self, sandbox_id: str, state: str) -> None:
         try:
@@ -615,26 +604,22 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return sandbox_id, created_at, expires_at
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
-        if request.lifecycle is not None:
+        if request.lifecycle is not None and request.lifecycle.idle_policy is not None:
             # renewalPolicy (OSEP-0009) is control-plane state, persisted as a
-            # label; hooks and idlePolicy stay unsupported on docker.
-            unsupported: list[str] = []
-            if request.lifecycle.has_hooks:
-                unsupported.append("lifecycle.preStart/periodic hooks")
-            if request.lifecycle.idle_policy is not None:
-                unsupported.append("lifecycle.idlePolicy")
-            if unsupported:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": (
-                            f"{', '.join(unsupported)} not supported by the Docker "
-                            "provider; only lifecycle.renewalPolicy (OSEP-0009) is "
-                            "accepted on the lifecycle object."
-                        ),
-                    },
-                )
+            # label; preStart/periodic hooks (OSEP-0020) are transported via
+            # OPENSANDBOX_LIFECYCLE; idlePolicy (OSEP-0024) stays fsb-only.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "lifecycle.idlePolicy is not supported by the Docker "
+                        "provider; only lifecycle.preStart/periodic hooks "
+                        "(OSEP-0020) and lifecycle.renewalPolicy (OSEP-0009) "
+                        "are accepted on the lifecycle object."
+                    ),
+                },
+            )
         if (request.extensions or {}).get("poolRef", "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -647,6 +632,21 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
+        if (
+            request.lifecycle is not None
+            and request.lifecycle.has_hooks
+            and is_windows_platform(request.platform)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "Windows sandbox profile does not support lifecycle.preStart "
+                        "or lifecycle.periodic hooks."
+                    ),
+                },
+            )
         ensure_timeout_within_limit(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,
@@ -1279,6 +1279,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         try:
             with self._docker_operation("pause sandbox container", sandbox_id):
+                # The source is running, so any previous snapshot freeze has ended.
+                for marker in snapshot_freeze_dir(sandbox_id).glob("*"):
+                    marker.unlink()
                 container.pause()
         except DockerException as exc:
             self._raise_if_lifecycle_race(sandbox_id, exc, "pause")
