@@ -1720,7 +1720,10 @@ spec:
                     }
                 ],
             },
-            "metadata": {"creationTimestamp": "2025-12-24T10:00:00Z"},
+            "metadata": {
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+                "annotations": {"sandbox.opensandbox.io/endpoints": '["10.0.0.1"]'},
+            },
         }
 
         result = provider.get_status(workload)
@@ -3111,8 +3114,11 @@ spec:
     def test_get_status_succeed_phase_maps_to_running_state(self):
         provider = BatchSandboxProvider(MagicMock())
         workload = {
-            "status": {"phase": "Succeed"},
-            "metadata": {"creationTimestamp": "2025-12-24T10:00:00Z"},
+            "status": {"phase": "Succeed", "replicas": 1, "ready": 1, "allocated": 1},
+            "metadata": {
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+                "annotations": {"sandbox.opensandbox.io/endpoints": '["10.0.0.1"]'},
+            },
         }
 
         result = provider.get_status(workload)
@@ -3120,6 +3126,50 @@ spec:
         assert result["state"] == "Running"
         assert result["reason"] == "RUNNING"
         assert result["message"] == "Sandbox is running"
+
+    def test_get_status_succeed_phase_without_pod_ip_is_not_running(self):
+        """The controller patches phase and endpoints separately; Succeed alone
+        must not hide a missing Pod IP from GetEndpoint."""
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Succeed", "replicas": 1, "ready": 1, "allocated": 1},
+            "metadata": {"creationTimestamp": "2025-12-24T10:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Pending"
+        assert result["reason"] == "POD_SCHEDULED"
+        assert "waiting for IP" in result["message"]
+
+    def test_get_status_legacy_running_phase_without_pod_ip_is_not_running(self):
+        """The legacy Running phase also requires a published Pod IP."""
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Running", "replicas": 1, "ready": 1, "allocated": 1},
+            "metadata": {"creationTimestamp": "2025-12-24T10:00:00Z"},
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Pending"
+        assert result["reason"] == "POD_SCHEDULED"
+        assert "waiting for IP" in result["message"]
+
+    def test_get_status_succeed_phase_without_ready_pod_is_allocated(self):
+        provider = BatchSandboxProvider(MagicMock())
+        workload = {
+            "status": {"phase": "Succeed", "replicas": 1, "ready": 0, "allocated": 1},
+            "metadata": {
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+                "annotations": {"sandbox.opensandbox.io/endpoints": '["10.0.0.1"]'},
+            },
+        }
+
+        result = provider.get_status(workload)
+
+        assert result["state"] == "Allocated"
+        assert result["reason"] == "IP_ASSIGNED"
 
     def test_get_status_completed_phase_maps_to_terminated_state(self):
         """A workload whose main container exited 0 is terminal, not running."""

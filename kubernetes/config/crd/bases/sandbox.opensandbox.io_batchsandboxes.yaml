@@ -219,7 +219,8 @@ spec:
               phase:
                 description: |-
                   Phase is the overall phase of the BatchSandbox, aggregated and written by Controller.
-                  Server reads this field directly without combining multiple fields.
+                  Server combines this field with status.ready and the sandbox.opensandbox.io/endpoints
+                  annotation to decide when a sandbox is Running.
                 enum:
                 - Pending
                 - Succeed

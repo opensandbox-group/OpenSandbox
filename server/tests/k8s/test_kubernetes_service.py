@@ -317,7 +317,7 @@ spec:
         }
 
     @pytest.mark.asyncio
-    async def test_create_sandbox_normalizes_allocated_status_to_running(
+    async def test_create_sandbox_waits_for_ready_after_allocation(
         self, k8s_service, create_sandbox_request, mock_workload
     ):
         k8s_service.workload_provider.create_workload.return_value = {
@@ -325,18 +325,33 @@ spec:
             "uid": "abc-123",
         }
         k8s_service.workload_provider.get_workload.return_value = mock_workload
-        k8s_service.workload_provider.get_status.return_value = {
-            "state": "Allocated",
-            "reason": "IP_ASSIGNED",
-            "message": "Pod has IP assigned but not ready",
-            "last_transition_at": datetime.now(timezone.utc),
-        }
+        k8s_service.app_config.kubernetes.sandbox_create_poll_interval_seconds = 0.01
+        k8s_service.workload_provider.get_status.side_effect = [
+            {
+                "state": "Allocated",
+                "reason": "IP_ASSIGNED",
+                "message": "Pod has IP assigned but not ready",
+                "last_transition_at": datetime.now(timezone.utc),
+            },
+            {
+                "state": "Running",
+                "reason": "POD_READY_WITH_IP",
+                "message": "Pod is ready with IP",
+                "last_transition_at": datetime.now(timezone.utc),
+            },
+            {
+                "state": "Running",
+                "reason": "POD_READY_WITH_IP",
+                "message": "Pod is ready with IP",
+                "last_transition_at": datetime.now(timezone.utc),
+            },
+        ]
 
         response = await k8s_service.create_sandbox(create_sandbox_request)
 
         assert response.status.state == "Running"
-        assert response.status.reason == "IP_ASSIGNED"
-        assert response.status.message == "Pod has IP assigned and sandbox is ready for requests"
+        assert response.status.reason == "POD_READY_WITH_IP"
+        assert k8s_service.workload_provider.get_status.call_count == 3
 
     @pytest.mark.asyncio
     async def test_create_sandbox_uses_configured_timeout_and_poll_interval(
@@ -1439,21 +1454,34 @@ class TestWaitForSandboxReady:
         result = await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=10, poll_interval_seconds=0.1)
         
         assert result == mock_workload
-        assert k8s_service.workload_provider.get_status.call_count == 2
-    
+        assert k8s_service.workload_provider.get_status.call_count == 3
+
     @pytest.mark.asyncio
-    async def test_wait_for_allocated_pod_returns_immediately(self, k8s_service, mock_workload):
+    async def test_wait_for_allocated_pod_waits_for_running(
+        self, k8s_service, mock_workload
+    ):
         k8s_service.workload_provider.get_workload.return_value = mock_workload
-        k8s_service.workload_provider.get_status.return_value = {
-            "state": "Allocated",
-            "reason": "IP_ASSIGNED",
-            "message": "Pod has IP assigned",
-            "last_transition_at": datetime.now(timezone.utc),
-        }
-        
-        result = await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=10)
-        
+        k8s_service.workload_provider.get_status.side_effect = [
+            {
+                "state": "Allocated",
+                "reason": "IP_ASSIGNED",
+                "message": "Pod has IP assigned",
+                "last_transition_at": datetime.now(timezone.utc),
+            },
+            {
+                "state": "Running",
+                "reason": "POD_READY_WITH_IP",
+                "message": "Pod is ready with IP",
+                "last_transition_at": datetime.now(timezone.utc),
+            },
+        ]
+
+        result = await k8s_service._wait_for_sandbox_ready(
+            "test-sandbox-id", timeout_seconds=10, poll_interval_seconds=0.01
+        )
+
         assert result == mock_workload
+        assert k8s_service.workload_provider.get_status.call_count == 2
 
     @pytest.mark.asyncio
     async def test_wait_fails_immediately_for_terminal_pod(self, k8s_service, mock_workload):

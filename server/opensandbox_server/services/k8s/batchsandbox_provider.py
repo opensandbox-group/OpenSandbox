@@ -1398,8 +1398,6 @@ class BatchSandboxProvider(WorkloadProvider):
             }
         phase_map = {
             "Pending": ("CREATING", "Sandbox is being created"),
-            "Succeed": ("RUNNING", "Sandbox is running"),
-            "Running": ("RUNNING", "Sandbox is running"),
             "Pausing": ("PAUSING", "Pausing sandbox"),
             "Paused": ("PAUSED", "Sandbox is paused"),
             "Resuming": ("RESUMING", "Resuming sandbox"),
@@ -1426,6 +1424,20 @@ class BatchSandboxProvider(WorkloadProvider):
             expired = self._expired_status(workload)
             if expired is not None:
                 return expired
+            # Succeed means the controller observed a Ready Pod, but its IP is
+            # published in a separate annotation patch. Do not report Running
+            # to the server until both are visible, or CreateSandbox returns a
+            # sandbox whose immediately-following GetEndpoint 404s with
+            # KUBERNETES::POD_IP_NOT_AVAILABLE.
+            ready = int(status.get("ready") or 0)
+            pod_ip = self._parse_pod_ip(workload)
+            if ready > 0 and pod_ip:
+                return {
+                    "state": "Running",
+                    "reason": "RUNNING",
+                    "message": "Sandbox is running",
+                    "last_transition_at": creation_timestamp,
+                }
 
         if phase in phase_map and phase != "Pending":
             reason, message = phase_map[phase]
@@ -1487,7 +1499,7 @@ class BatchSandboxProvider(WorkloadProvider):
             if expired is not None:
                 return expired
 
-        if ready == 1 and pod_ip:
+        if ready > 0 and pod_ip:
             state = "Running"
             reason = "POD_READY_WITH_IP"
             message = f"Pod is ready with IP ({ready}/{replicas} ready)"
