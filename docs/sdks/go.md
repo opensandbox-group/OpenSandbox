@@ -150,7 +150,9 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 ### Background commands
 
-Reuse the `exec` client from the streaming example to poll status and incremental logs. Command timeout is in milliseconds and is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
+Use the same `Sandbox` to poll status, read incremental logs, and interrupt the command.
+
+Command timeout is in milliseconds and is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```go
 execution, err := sandbox.RunCommandWithOpts(ctx, opensandbox.RunCommandRequest{
@@ -168,17 +170,17 @@ cursor := int64(0)
 deadline := time.Now().Add(45 * time.Second)
 for {
     if time.Now().After(deadline) {
-        if err := exec.InterruptCommand(ctx, execution.ID); err != nil {
+        if err := sandbox.InterruptCommand(ctx, execution.ID); err != nil {
             return err
         }
         return fmt.Errorf("command did not finish")
     }
-    status, err := exec.GetCommandStatus(ctx, execution.ID)
+    status, err := sandbox.GetCommandStatus(ctx, execution.ID)
     if err != nil {
         return err
     }
     for {
-        logs, err := exec.GetCommandLogs(ctx, execution.ID, &cursor)
+        logs, err := sandbox.GetCommandLogs(ctx, execution.ID, &cursor)
         if err != nil {
             return err
         }
@@ -228,6 +230,8 @@ if err != nil {
 }
 fmt.Println(result.Text())
 ```
+
+Use `sandbox.CreateSessionWithOpts(ctx, opensandbox.CreateSessionRequest{Cwd: path})` to set the working directory.
 
 ### Persistent environment variables
 
@@ -354,6 +358,8 @@ Use `ConnectSandbox(ctx, config, id, opensandbox.ReadyOptions{})` to attach to a
 ### Resource metrics
 
 Use `metrics, err := sandbox.GetMetrics(ctx)` to read current sandbox resource usage. This is separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+
+Use `sandbox.WatchMetrics(ctx, handler)` to receive live metrics events instead of a single snapshot.
 
 ### Check egress policy
 

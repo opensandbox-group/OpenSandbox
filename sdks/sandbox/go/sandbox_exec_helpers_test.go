@@ -78,3 +78,15 @@ func TestSandboxExecHelpers(t *testing.T) {
 		t.Fatalf("default session = %#v, %v", session, err)
 	}
 }
+
+func TestSandboxWatchMetricsWithoutExecd(t *testing.T) {
+	s := &Sandbox{}
+	called := false
+	err := s.WatchMetrics(context.Background(), func(StreamEvent) error {
+		called = true
+		return nil
+	})
+	if err == nil || called {
+		t.Fatalf("WatchMetrics without execd: err = %v, callback called = %v", err, called)
+	}
+}
