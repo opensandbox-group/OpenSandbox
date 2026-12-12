@@ -435,6 +435,8 @@ Read current sandbox resource usage with `sandbox.getMetrics()`. This is separat
 
 `SandboxPool` provides four acquire policies and staged warmup controls. Use `InMemoryPoolStateStore` in one process, or the optional `com.alibaba.opensandbox:sandbox-pool-redis` module with a caller-managed Jedis client for distributed deployments. See [Client Pool](/guides/client-pool) for configuration, examples, cleanup, and namespace retirement.
 
+If the state store becomes unavailable, including after an idle sandbox fails to connect, `DIRECT_CREATE` and `RETRY_NEXT_IDLE_THEN_CREATE` can fall back to direct creation. `FAIL_FAST` and `RETRY_NEXT_IDLE` surface `PoolStateStoreUnavailableException`. A namespace known to be destroying or destroyed still rejects acquisition with `PoolDestroyedException` under every policy.
+
 Set `ConnectionConfig.builder().enableTracing(true)` to emit [pool warmup traces](/sdks/observability#pool-warmup-tracing).
 The JVM SDK also adds trace IDs to SLF4J MDC. For remote logs/events, use
 `SandboxManager.getDiagnosticContext`, `getDiagnosticLogs`, and

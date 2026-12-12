@@ -20,8 +20,10 @@ import com.alibaba.opensandbox.sandbox.Sandbox
 import com.alibaba.opensandbox.sandbox.SandboxManager
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolAcquireFailedException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolDestroyedException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolEmptyException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolNotRunningException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolStateStoreUnavailableException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Host
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
@@ -53,6 +55,8 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
 import java.io.InterruptedIOException
 import java.time.Duration
 import java.time.Instant
@@ -1559,6 +1563,130 @@ class SandboxPoolTest {
             val sandbox = pool.acquire(policy = AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE)
             assertSame(createdSandbox, sandbox)
         } finally {
+            pool.shutdown(graceful = false)
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AcquirePolicy::class)
+    fun `idle connect failure honors acquire policy when the state store becomes unavailable`(policy: AcquirePolicy) {
+        val delegate = InMemoryPoolStateStore()
+        val outage = AtomicBoolean(false)
+        val outageFailure = PoolStateStoreUnavailableException("getDestroyState", RuntimeException("redis unavailable"))
+        val store =
+            object : PoolStateStore by delegate {
+                override fun getDestroyState(poolName: String): PoolDestroyState {
+                    if (outage.get()) throw outageFailure
+                    return delegate.getDestroyState(poolName)
+                }
+
+                override fun removeIdle(
+                    poolName: String,
+                    sandboxId: String,
+                ) {
+                    if (outage.get()) throw outageFailure
+                    delegate.removeIdle(poolName, sandboxId)
+                }
+
+                override fun tryTakeIdle(
+                    poolName: String,
+                    minRemainingTtl: Duration,
+                ): TakeIdleResult {
+                    if (outage.get()) throw outageFailure
+                    return delegate.tryTakeIdle(poolName, minRemainingTtl)
+                }
+            }
+        val manager = mockk<SandboxManager>(relaxed = true)
+        val createdSandbox = mockk<Sandbox>(relaxed = true)
+        val created = AtomicInteger(0)
+        val killed = CountDownLatch(1)
+        every { manager.killSandbox("stale-idle") } answers { killed.countDown() }
+        val pool =
+            SandboxPool(
+                config =
+                    PoolConfig.builder()
+                        .poolName("idle-connect-outage")
+                        .ownerId("test-owner")
+                        .maxIdle(0)
+                        .stateStore(store)
+                        .connectionConfig(ConnectionConfig.builder().build())
+                        .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                        .sandboxCreator(
+                            PooledSandboxCreator {
+                                created.incrementAndGet()
+                                createdSandbox
+                            },
+                        )
+                        .build(),
+                sandboxManagerFactory = { manager },
+                idleSandboxConnector = {
+                    outage.set(true)
+                    throw IllegalStateException("idle endpoint unavailable")
+                },
+            )
+
+        pool.start()
+        delegate.putIdle("idle-connect-outage", "stale-idle")
+        try {
+            if (policy == AcquirePolicy.DIRECT_CREATE || policy == AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE) {
+                assertSame(createdSandbox, pool.acquire(policy = policy))
+                assertEquals(1, created.get())
+            } else {
+                assertSame(outageFailure, assertThrows(PoolStateStoreUnavailableException::class.java) { pool.acquire(policy = policy) })
+                assertEquals(0, created.get())
+            }
+            assertTrue(killed.await(5, TimeUnit.SECONDS))
+            assertEquals(0, delegate.snapshotCounters("idle-connect-outage").idleCount)
+            awaitCondition { pool.snapshot().inFlightOperations == 0 }
+        } finally {
+            outage.set(false)
+            pool.shutdown(graceful = false)
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AcquirePolicy::class)
+    fun `destroyed namespace after idle connect failure never falls through to create`(policy: AcquirePolicy) {
+        val store = InMemoryPoolStateStore()
+        val destroyed = AtomicBoolean(false)
+        val namespaceStore =
+            object : PoolStateStore by store {
+                override fun getDestroyState(poolName: String): PoolDestroyState =
+                    if (destroyed.get()) PoolDestroyState.DESTROYED else store.getDestroyState(poolName)
+            }
+        val manager = mockk<SandboxManager>(relaxed = true)
+        val created = AtomicInteger(0)
+        val pool =
+            SandboxPool(
+                config =
+                    PoolConfig.builder()
+                        .poolName("idle-connect-destroyed")
+                        .ownerId("test-owner")
+                        .maxIdle(0)
+                        .stateStore(namespaceStore)
+                        .connectionConfig(ConnectionConfig.builder().build())
+                        .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                        .sandboxCreator(
+                            PooledSandboxCreator {
+                                created.incrementAndGet()
+                                mockk<Sandbox>(relaxed = true)
+                            },
+                        )
+                        .build(),
+                sandboxManagerFactory = { manager },
+                idleSandboxConnector = {
+                    destroyed.set(true)
+                    throw IllegalStateException("idle endpoint unavailable")
+                },
+            )
+        pool.start()
+        store.putIdle("idle-connect-destroyed", "stale-idle")
+        try {
+            assertThrows(PoolDestroyedException::class.java) { pool.acquire(policy = policy) }
+            assertEquals(0, created.get())
+            awaitCondition { pool.snapshot().inFlightOperations == 0 }
+        } finally {
+            destroyed.set(false)
             pool.shutdown(graceful = false)
         }
     }
