@@ -24,6 +24,7 @@ from opensandbox_server.config import AppConfig, get_config
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.k8s import KubernetesSandboxService
 from opensandbox_server.services.fast_sandbox import FastSandboxService
+from opensandbox_server.services.sandswap import SandswapService
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.composite_service import CompositeSandboxService
 
@@ -47,6 +48,7 @@ def create_sandbox_service(
     implementations = {
         "docker": DockerSandboxService,
         "kubernetes": KubernetesSandboxService,
+        "sandswap": SandswapService,
     }
 
     if selected_type not in implementations:

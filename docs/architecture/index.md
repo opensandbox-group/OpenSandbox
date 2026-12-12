@@ -40,6 +40,7 @@ The implementation is documented by architectural layer under `architecture/`:
 | Data plane | In-sandbox execution, node-side collection | [Execd](/architecture/data-plane/execd), [Node Agent](/architecture/data-plane/node-agent) |
 | Network | Inbound access, outbound policy | [Ingress](/architecture/network/ingress), [Egress](/architecture/network/egress), [Single-Host Network](/architecture/network/single-host-network) |
 | Backend integration | Template-backed sandboxes on the fast-sandbox platform | [Fast Sandbox](/architecture/fast-sandbox/) |
+| Backend integration | Time-shared KVM tinyVMs with persistent per-sandbox storage on Sandswap | [Sandswap](/architecture/sandswap/) |
 
 ## 1. Client Surface
 
@@ -159,7 +160,7 @@ The server selects its lifecycle implementation based on `[runtime].type`:
 - `docker` -> `DockerSandboxService`
 - `kubernetes` -> `CompositeSandboxService`, which combines `KubernetesSandboxService` (backed by BatchSandbox or agent-sandbox providers) with `FastSandboxService` for template-based microVM execution.
 
-The top-level `runtime.type` configuration option remains strictly `docker` or `kubernetes`. All implementations satisfy the same `SandboxService` interface, keeping API routes thin and delegating behavior to services. Under Kubernetes mode, `CompositeSandboxService` inspects creation requests: requests specifying a `templateId` dispatch to `FastSandboxService`, while container requests specifying an `image` or `snapshotId` dispatch to `KubernetesSandboxService`. Operations on existing sandboxes are routed by their ID prefix (IDs starting with `fsb-` route to `FastSandboxService`). Runtime-specific details stay behind the service boundary.
+With `runtime.type = "sandswap"`, the server selects `SandswapService`, which drives SandFS lifecycle on an external Sandswap gateway and leaves the execd data plane to the separate `sandswap-adapter` component (see [Sandswap](/architecture/sandswap/)). All implementations satisfy the same `SandboxService` interface, keeping API routes thin and delegating behavior to services. Under Kubernetes mode, `CompositeSandboxService` inspects creation requests: requests specifying a `templateId` dispatch to `FastSandboxService`, while container requests specifying an `image` or `snapshotId` dispatch to `KubernetesSandboxService`. Operations on existing sandboxes are routed by their ID prefix (IDs starting with `fsb-` route to `FastSandboxService`). Runtime-specific details stay behind the service boundary.
 
 ### 3.3 Server Persistence
 
@@ -230,7 +231,11 @@ For supported single-replica BatchSandbox workloads, the rootfs pause/resume pat
 
 The public snapshot API supports Docker and compatible `BatchSandbox` workloads. `DockerSnapshotRuntime` commits containers to local images, while `KubernetesSnapshotRuntime` creates a public `SandboxSnapshot` CR to commit and push images to an OCI registry. This is distinct from internal pause/resume, which releases compute while preserving sandbox continuity. Public snapshot support does not extend to every Kubernetes provider or VM runtime.
 
-### 4.4 FastSandbox Integration
+### 4.4 Sandswap
+
+`runtime.type = "sandswap"` connects OpenSandbox to the external Sandswap platform: pools of warm KVM tinyVMs time-shared across sandboxes, each sandbox being a persistent SandFS directory mounted into a VM only while a command runs. `SandswapService` maps lifecycle operations onto the gateway's human API (create is a SandFS record, delete removes it, pause/resume are refused because Sandswap has no pause), and the `sandswap-adapter` serves the execd contract outside the VMs by translating it to the agent API. See [Sandswap](/architecture/sandswap/).
+
+### 4.5 FastSandbox Integration
 
 In Kubernetes mode, `FastSandboxService` connects OpenSandbox to the external `fast-sandbox` platform for template-backed microVM provisioning:
 

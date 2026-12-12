@@ -35,6 +35,7 @@ from opensandbox_server.config import (
     KubernetesRuntimeConfig,
     RenewIntentConfig,
     RuntimeConfig,
+    SandswapRuntimeConfig,
     ServerConfig,
     StoreConfig,
     StorageConfig,
@@ -183,6 +184,8 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
             origin = getattr(ann, "__origin__", None)
             if ann is list or origin is list:
                 return "[]"
+            if origin is dict:
+                return "{}"
         return '""'  # string placeholder for scalars/bool/int; user must replace
 
     def _render_section(
@@ -282,6 +285,11 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
             "agent_sandbox",
             AgentSandboxRuntimeConfig,
             extra_comments=["Requires kubernetes.workload_provider = \"agent-sandbox\""],
+        ),
+        _render_section(
+            "sandswap",
+            SandswapRuntimeConfig,
+            extra_comments=["Only used when runtime.type = \"sandswap\""],
         ),
         _render_section("ingress", IngressConfig),
         _render_section("storage", StorageConfig),

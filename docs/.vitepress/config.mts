@@ -166,6 +166,10 @@ export default withMermaid(defineConfig({
           ],
         },
         {
+          text: "Sandswap",
+          items: [{ text: "Overview", link: "/architecture/sandswap/" }],
+        },
+        {
           text: "Fast Sandbox",
           items: [
             { text: "Overview", link: "/architecture/fast-sandbox/" },
@@ -233,6 +237,7 @@ export default withMermaid(defineConfig({
               link: "/guides/fast-sandbox-system-auth",
             },
             { text: "Secure Container", link: "/guides/secure-container" },
+            { text: "Sandswap Runtime", link: "/guides/sandswap" },
             {
               text: "Sandbox Network Security",
               link: "/guides/network-security",

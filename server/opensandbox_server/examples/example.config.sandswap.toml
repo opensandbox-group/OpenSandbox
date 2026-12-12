@@ -1,0 +1,73 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Example Sandswap Runtime Configuration for OpenSandbox Server (OSEP-0037)
+#
+# Sandswap is an external platform: the server drives SandFS lifecycle through
+# the gateway human API, and the sandswap-adapter component serves the execd
+# API that SDKs call. Neither [kubernetes] nor [secure_runtime] applies, and
+# runtime.execd_image is not needed (no execd runs inside a Sandswap tinyVM).
+#
+# Guide: https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/guides/sandswap.md
+
+[server]
+host = "127.0.0.1"
+port = 8080
+max_sandbox_timeout_seconds = 86400
+api_key = "your-secret-api-key"
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "sandswap"
+
+[sandswap]
+# Human API (control plane) of the Sandswap gateway. Single-node deployments
+# serve it on :3100; with OIDC enabled on the human listener, also mount a
+# bearer token and point human_api_token_file at it.
+gateway_url = "http://sandswap.local:3100"
+
+# Where SDK clients reach the sandswap-adapter (host[:port]). Every sandbox
+# endpoint resolves to "<adapter_endpoint>/sandboxes/<sandbox-id>".
+adapter_endpoint = "sandswap-adapter.opensandbox.svc:8080"
+
+# Sandswap agent that owns the SandFS volumes OpenSandbox creates. Create it
+# once with `sandctl api agent create --name opensandbox` (or POST /human/agent)
+# and give the adapter the same key (--agent-api-key-file).
+agent_id = "agent-00000000"
+agent_api_key_file = "/etc/opensandbox/sandswap-agent-key"
+# human_api_token_file = "/etc/opensandbox/sandswap-human-token"
+# ca_cert_file = "/etc/opensandbox/sandswap-ca.crt"
+
+# Request images map to Sandswap templates, which must already be registered
+# on the Sandswap storage plane (`template-tool import` + push). An image with
+# no entry falls back to default_template.
+default_template = "ubuntu:24.04"
+# Or as an inline table: template_map = { "python:3.12" = "python-312:v1" }
+template_map = { "python:3.12" = "python-312:v1", "node:20" = "node-20:v1" }
+
+# overlay: shared read-only template + a writable /workspace (recommended).
+# flat: a full writable copy of the template per sandbox (OS package installs work).
+mode = "overlay"
+create_timeout_seconds = 60.0
+
+# The server and the adapter share this key ring: the server derives a per-sandbox
+# X-EXECD-ACCESS-TOKEN returned by endpoint lookups, the adapter verifies it.
+[execd]
+auth_signing_key_file = "/etc/opensandbox/execd-keys.json"
+
+[store]
+type = "sqlite"
+path = "~/.opensandbox/opensandbox.db"

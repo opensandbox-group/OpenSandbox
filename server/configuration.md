@@ -18,16 +18,17 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 6. [`[docker]`](#docker--only-when-runtime--docker)
 7. [`[kubernetes]`](#kubernetes--only-when-runtime--kubernetes)
 8. [`[agent_sandbox]`](#agent_sandbox--only-with-kubernetes--agent-sandbox)
-9. [`[ingress]`](#ingress)
-10. [`[egress]`](#egress)
-11. [`[storage]`](#storage)
-12. [`[store]`](#store)
-13. [`[secure_runtime]`](#secure_runtime)
-14. [`[renew_intent]`](#renew_intent)
-15. [`[automation]`](#automation)
-16. [`[otel]`](#otel)
-17. [Environment variables (outside TOML)](#environment-variables-outside-toml)
-18. [Cross-field validation rules](#cross-field-validation-rules)
+9. [`[sandswap]`](#sandswap--only-when-runtime--sandswap)
+10. [`[ingress]`](#ingress)
+11. [`[egress]`](#egress)
+12. [`[storage]`](#storage)
+13. [`[store]`](#store)
+14. [`[secure_runtime]`](#secure_runtime)
+15. [`[renew_intent]`](#renew_intent)
+16. [`[automation]`](#automation)
+17. [`[otel]`](#otel)
+18. [Environment variables (outside TOML)](#environment-variables-outside-toml)
+19. [Cross-field validation rules](#cross-field-validation-rules)
 
 ---
 
@@ -101,8 +102,8 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `type` | string | — | **`docker`** or **`kubernetes`**. |
-| `execd_image` | string | — | OCI image containing the **execd** binary (in-sandbox bootstrap). |
+| `type` | string | — | **`docker`**, **`kubernetes`**, or **`sandswap`** (OSEP-0037). |
+| `execd_image` | string | — | OCI image containing the **execd** binary (in-sandbox bootstrap). Required for `docker` and `kubernetes`; the `sandswap` runtime does not use it because its execd-compatible data plane is the external `sandswap-adapter`. |
 | `execd_run_as_init` | boolean | `true` | Run execd as sandbox init (OSEP-0018): execd becomes PID 1 owning child reaping, signal forwarding, and the container lifecycle. This switch only injects `EXECD_INIT=1`; the hardening floor (cap-drop/seccomp/no-new-privileges) is **not** included by default — it stays off unless an execd isolation config enables it (`[hardening] enabled = true`, staged via `EXECD_ISOLATION_CONFIG`). Set `false` for the classic background-and-wait topology. fsb template builds bake `EXECD_INIT=1` into the golden image instead: execd runs as a subreaper under the fsb guest init, so reaping and signal forwarding still apply but the PID 1 signal shield does not. |
 | `execd_isolation_config` | string | unset | Path to the operator's isolation TOML inside Docker and Kubernetes pod-based sandboxes (not `templateId`/fsb fast-sandbox sandboxes). When set for supported sandbox types, the server injects this path as `EXECD_ISOLATION_CONFIG` and ignores request values for that key. The file must be provisioned at that path. Omit this setting to allow creator-managed paths. |
 
@@ -190,6 +191,27 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `template_file` | string \| omitted | `null` | Sandbox CR YAML template path. |
 | `shutdown_policy` | string | `"Delete"` | **`Delete`** or **`Retain`** when the sandbox expires. |
 | `ingress_enabled` | boolean | `true` | Whether ingress routing to agent-sandbox pods is expected. |
+
+---
+
+## `[sandswap]` — only when `runtime.type = "sandswap"`
+
+Selects the [Sandswap](https://github.com/ChaoyiHuang/sandswap) runtime ([guide](../docs/guides/sandswap.md), [OSEP-0037](../oseps/0037-sandswap-runtime-support.md)). The server drives SandFS lifecycle through the gateway's human API; the `sandswap-adapter` component (separately deployed) serves the execd API that SDKs call.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `gateway_url` | string | — | Base URL of the Sandswap gateway human API (control plane), e.g. `http://sandswap.local:3100`. |
+| `adapter_endpoint` | string | `"127.0.0.1:8080"` | Public `host[:port]` of the `sandswap-adapter`; every sandbox endpoint resolves to `<adapter_endpoint>/sandboxes/<sandbox-id>`. |
+| `agent_id` | string | — | Sandswap agent that owns the SandFS volumes OpenSandbox creates. |
+| `agent_api_key_file` | string \| omitted | `null` | File holding that agent's API key; when set, the server verifies the agent identity at startup. |
+| `human_api_token_file` | string \| omitted | `null` | Bearer token for the human API when the gateway requires OIDC auth (anonymous mode needs none). |
+| `ca_cert_file` | string \| omitted | `null` | CA bundle verifying the gateway TLS certificate. |
+| `default_template` | string \| omitted | `null` | Sandswap template ref (`name:version`) used when the request image has no `template_map` entry. |
+| `template_map` | table | `{}` | Maps request image URIs to Sandswap template refs; refs must be single tokens already registered on the Sandswap storage plane. |
+| `mode` | string | `"overlay"` | SandFS mode: `overlay` (shared read-only template plus a writable `/workspace`) or `flat` (a full writable copy per sandbox). |
+| `create_timeout_seconds` | float | `60.0` | Per-request timeout for Sandswap human API calls. |
+
+Supported request fields: `image` (through `template_map`/`default_template`), `resourceLimits.cpu`/`memory`, `env`, `metadata`, `timeout`, and an idling `entrypoint` (`tail -f /dev/null`, `sleep infinity`). Everything else is rejected with 400. `resourceLimits` must fit a pooled VM spec on the Sandswap side, otherwise commands fail with `NO_AVAILABLE_SANDBOX`. Set `[execd].auth_signing_key_file` to the key ring the adapter verifies; the server derives a per-sandbox `X-EXECD-ACCESS-TOKEN` returned with the execd endpoint.
 
 ---
 
@@ -436,7 +458,8 @@ Enforced when `AppConfig` is parsed (`AppConfig.validate_runtime_blocks` in `con
 2. **`runtime.type = "kubernetes"`** — `[kubernetes]` defaulted if missing; `[agent_sandbox]` only when `workload_provider = "agent-sandbox"` (case-insensitive).
 3. **`ingress.mode = "gateway"`** — `[ingress.gateway]` required; `address`/`route.mode` validated (wildcard domain for `wildcard`, no scheme, etc.); `secure_access` requires this mode.
 4. **`[automation.idle_pause]`** — `redis.dsn` required (non-empty) when `enabled = true`.
-5. **`[execd].auth_signing_key_file`** — requires `runtime.type = "kubernetes"`.
+5. **`[execd].auth_signing_key_file`** — requires `runtime.type = "kubernetes"` or `"sandswap"`.
+6. **`runtime.type = "sandswap"`** — `[sandswap]` required; `[kubernetes]` / `[agent_sandbox]` / `[secure_runtime]` / `[tenants]` forbidden; `ingress.mode` must be `"direct"`; `runtime.execd_image` may be omitted (required for the other runtimes).
 
 ---
 

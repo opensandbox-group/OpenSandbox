@@ -37,7 +37,7 @@ def validate_tenant_config(app_config) -> None:
     """Validate tenant configuration against runtime and auth settings.
 
     Raises ValueError if:
-    - runtime is docker (multi-tenancy requires Kubernetes namespaces)
+    - runtime is docker (multi-tenancy requires Kubernetes namespaces) or sandswap
     - server.api_key is set (conflicts with tenant-managed keys)
     """
     if app_config.tenants is None:
@@ -46,6 +46,11 @@ def validate_tenant_config(app_config) -> None:
         raise ValueError(
             "[tenants] configured but runtime.type='docker'. "
             "Multi-tenancy requires Kubernetes namespaces."
+        )
+    if app_config.runtime.type == "sandswap":
+        raise ValueError(
+            "[tenants] configured but runtime.type='sandswap'. "
+            "Multi-tenancy is not supported by the sandswap runtime."
         )
     api_key = getattr(app_config.server, "api_key", None)
     if api_key and api_key.strip():

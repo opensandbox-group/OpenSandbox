@@ -940,7 +940,7 @@ class ExecdConfig(BaseModel):
         description=(
             "Path to a JSON key ring file (typically mounted read-only from a K8s Secret) "
             "containing versioned HMAC master keys ({'active': '<kid>', 'keys': {'<kid>': '<base64>'}}, "
-            "each key >= 32 decoded bytes). Supported on runtime.type = 'kubernetes' only: server injects "
+            "each key >= 32 decoded bytes). Supported on runtime.type = 'kubernetes' and 'sandswap': server injects "
             "a one-way verifier (sha256:<kid>:<nonce>:<verifier>) into EXECD_ACCESS_TOKEN and derives the "
             "raw token on GetEndpoint(44772). Rotation contract: retain old key IDs in 'keys' until all "
             "sandboxes minted under them have terminated."
@@ -1417,21 +1417,90 @@ def _is_literal_ip_upstream(value: str) -> bool:
     return True
 
 
+class SandswapRuntimeConfig(BaseModel):
+    """Settings for the sandswap runtime, read by the server only.
+
+    The execd-compatible data plane is a separate component (sandswap-adapter)
+    with its own flags; this block covers the lifecycle (human API) side.
+    """
+
+    gateway_url: str = Field(
+        ...,
+        min_length=1,
+        description="Base URL of the Sandswap gateway human API (control plane), e.g. http://sandswap.local:3100.",
+    )
+    adapter_endpoint: str = Field(
+        default="127.0.0.1:8080",
+        min_length=1,
+        description="Public host[:port] of the sandswap-adapter; returned as the base of sandbox endpoint lookups.",
+    )
+    agent_id: str = Field(
+        ...,
+        min_length=1,
+        description="Sandswap agent identity that owns the SandFS volumes created for OpenSandbox sandboxes.",
+    )
+    agent_api_key_file: Optional[str] = Field(
+        default=None,
+        description="File holding the Sandswap agent API key; when set, startup verifies the agent identity with it.",
+    )
+    human_api_token_file: Optional[str] = Field(
+        default=None,
+        description="File holding a bearer token for the Sandswap human API when the gateway requires OIDC auth.",
+    )
+    ca_cert_file: Optional[str] = Field(
+        default=None,
+        description="CA bundle verifying the Sandswap gateway TLS certificate.",
+    )
+    default_template: Optional[str] = Field(
+        default=None,
+        description="Sandswap template ref (name:version) used when the request image has no template_map entry.",
+    )
+    template_map: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Maps request image URIs to pre-registered Sandswap template refs (name:version).",
+    )
+    mode: Literal["overlay", "flat"] = Field(
+        default="overlay",
+        description="SandFS volume mode for new sandboxes. overlay: shared read-only template plus a writable workspace.",
+    )
+    create_timeout_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        description="Per-request HTTP timeout (seconds) for Sandswap human API calls.",
+    )
+
+    @model_validator(mode="after")
+    def validate_template_refs(self) -> "SandswapRuntimeConfig":
+        # Sandswap refs are single tokens resolved as path elements on the
+        # storage plane; a separator would be a path traversal there.
+        refs = [("default_template", self.default_template)]
+        refs.extend((f"template_map[{image!r}]", ref) for image, ref in self.template_map.items())
+        for field, ref in refs:
+            if ref is None:
+                continue
+            if not ref.strip() or any(token in ref for token in ("/", "\\", "..", "\x00")):
+                raise ValueError(
+                    f"sandswap.{field} must be a single Sandswap template ref "
+                    f"(name:version) without path separators; got {ref!r}."
+                )
+        return self
+
+
 class RuntimeConfig(BaseModel):
-    type: Literal["docker", "kubernetes"] = Field(
+    type: Literal["docker", "kubernetes", "sandswap"] = Field(
         ...,
         description="Active sandbox runtime implementation.",
     )
     execd_image: str = Field(
-        ...,
+        default="",
         description=(
             "Container image that contains the execd binary for sandbox "
-            "initialization. Docker/Kubernetes run it in-sandbox; the fsb "
-            "runtime injects it into SandboxTemplate golden-image builds "
-            "(the template builder bakes the runtime files into the guest "
-            "rootfs)."
+            "initialization. Required for the docker and kubernetes runtimes: "
+            "Docker/Kubernetes run it in-sandbox, and the fsb runtime injects it "
+            "into SandboxTemplate golden-image builds (the template builder bakes "
+            "the runtime files into the guest rootfs). The sandswap runtime does "
+            "not use it (its data plane is the external sandswap-adapter)."
         ),
-        min_length=1,
     )
     execd_run_as_init: bool = Field(
         default=True,
@@ -1829,6 +1898,7 @@ class AppConfig(BaseModel):
     )
     runtime: RuntimeConfig = Field(..., description="Sandbox runtime configuration.")
     kubernetes: Optional[KubernetesRuntimeConfig] = None
+    sandswap: Optional[SandswapRuntimeConfig] = None
     agent_sandbox: Optional["AgentSandboxRuntimeConfig"] = None
     ingress: Optional[IngressConfig] = None
     docker: DockerConfig = Field(default_factory=DockerConfig)
@@ -1868,8 +1938,30 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     "agent_sandbox block requires kubernetes.workload_provider = 'agent-sandbox'."
                 )
+        elif self.runtime.type == "sandswap":
+            # Sandswap is an external platform with its own control plane: the
+            # server only talks to its gateway, so none of the pod-oriented
+            # blocks apply, and isolation comes from the tinyVM itself.
+            if self.sandswap is None:
+                raise ValueError("[sandswap] block is required when runtime.type = 'sandswap'.")
+            if self.kubernetes is not None:
+                raise ValueError("Kubernetes block must be omitted when runtime.type = 'sandswap'.")
+            if self.agent_sandbox is not None:
+                raise ValueError("agent_sandbox block must be omitted when runtime.type = 'sandswap'.")
+            if self.secure_runtime is not None:
+                raise ValueError(
+                    "secure_runtime block must be omitted when runtime.type = 'sandswap'; "
+                    "Sandswap sandboxes are tinyVMs already."
+                )
+            if self.ingress is not None and self.ingress.mode != INGRESS_MODE_DIRECT:
+                raise ValueError("ingress.mode must be 'direct' when runtime.type = 'sandswap'.")
         else:
             raise ValueError(f"Unsupported runtime type '{self.runtime.type}'.")
+        if self.runtime.type != "sandswap" and not self.runtime.execd_image.strip():
+            raise ValueError(
+                "runtime.execd_image is required when runtime.type = "
+                f"'{self.runtime.type}'."
+            )
         upstream_proxy = self.egress.upstream_proxy if self.egress else None
         if upstream_proxy is not None:
             if self.runtime.type == "docker" and upstream_proxy.ca_secret_name is not None:
@@ -1885,10 +1977,11 @@ class AppConfig(BaseModel):
         if (
             self.execd is not None
             and self.execd.auth_signing_key_file is not None
-            and self.runtime.type != "kubernetes"
+            and self.runtime.type not in ("kubernetes", "sandswap")
         ):
             raise ValueError(
-                "execd.auth_signing_key_file is only supported when runtime.type = 'kubernetes'"
+                "execd.auth_signing_key_file is only supported when runtime.type = "
+                "'kubernetes' or 'sandswap'"
             )
         return self
 

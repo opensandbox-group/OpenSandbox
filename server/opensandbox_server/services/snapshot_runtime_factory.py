@@ -232,6 +232,13 @@ def create_snapshot_runtime(
         )
         return CompositeSnapshotRuntime(kubernetes_runtime, fsb_runtime)
 
+    if runtime_type == "sandswap":
+        # Sandswap has no snapshot primitive (OSEP-0037 non-goal): a SandFS is
+        # already persistent storage, and nothing captures a point-in-time copy.
+        from opensandbox_server.services.snapshot_runtime import NoopSnapshotRuntime
+
+        return NoopSnapshotRuntime()
+
     raise ValueError(f"Unsupported snapshot runtime type: {runtime_type}")
 
 
