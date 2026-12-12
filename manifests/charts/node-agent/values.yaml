@@ -93,8 +93,10 @@ hostPaths:
   vmConsole: /var/lib/fast-sandbox/firecracker
   # -- Pod-log host path used only by the container-logs Source.
   logs: /var/log/pods
-  # -- Host cgroup v2 hierarchy used only by the syscalls Source.
+  # -- Host cgroup hierarchy used by the cgroup-v2-only syscalls Source or when cgroupRecursiveReadOnly is enabled.
   cgroup: /sys/fs/cgroup
+  # -- Mount the host cgroup hierarchy recursively read-only for ancestor memory-limit validation. Requires Kubernetes 1.33+ on the control plane and target nodes, Linux 5.12+, and CRI and OCI runtimes with recursive read-only support.
+  cgroupRecursiveReadOnly: false
   # -- Host tracefs used only by the syscalls Source.
   tracing: /sys/kernel/tracing
   # -- Host path for checkpoint state (must match config.stateDir).

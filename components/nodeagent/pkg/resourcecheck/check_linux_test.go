@@ -17,125 +17,56 @@
 package resourcecheck
 
 import (
-	"errors"
-	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
 )
 
-const procCgroupPath = "/proc/self/cgroup"
-
-func TestCgroupMemoryLimitWithReadFile(t *testing.T) {
-	tests := []struct {
-		name        string
-		files       map[string]string
-		readErrs    map[string]error
-		wantLimit   uint64
-		wantLimited bool
-		wantErrPath string
-	}{
-		{
-			name: "finite v2 limit",
-			files: map[string]string{
-				procCgroupPath: "0::/kubepods/pod-a\n",
-				"/sys/fs/cgroup/kubepods/pod-a/memory.max": "536870912\n",
-			},
-			wantLimit:   536870912,
-			wantLimited: true,
-		},
-		{
-			name: "v2 max is unlimited",
-			files: map[string]string{
-				procCgroupPath: "0::/kubepods/pod-a\n",
-				"/sys/fs/cgroup/kubepods/pod-a/memory.max": "max\n",
-			},
-		},
-		{
-			name: "v1 sentinel is unlimited",
-			files: map[string]string{
-				procCgroupPath: "5:memory:/kubepods/pod-a\n",
-				"/sys/fs/cgroup/memory/kubepods/pod-a/memory.limit_in_bytes": "1152921504606846976\n",
-			},
-		},
-		{
-			name: "missing candidates are unlimited",
-			files: map[string]string{
-				procCgroupPath: "0::/kubepods/pod-a\n",
-			},
-		},
-		{
-			name: "invalid exact candidate fails despite valid fallback",
-			files: map[string]string{
-				procCgroupPath: "0::/kubepods/pod-a\n",
-				"/sys/fs/cgroup/kubepods/pod-a/memory.max": "not-a-number\n",
-				"/sys/fs/cgroup/memory.max":                "268435456\n",
-			},
-			wantErrPath: "/sys/fs/cgroup/kubepods/pod-a/memory.max",
-		},
-		{
-			name: "unreadable exact candidate fails despite valid fallback",
-			files: map[string]string{
-				procCgroupPath:              "0::/kubepods/pod-a\n",
-				"/sys/fs/cgroup/memory.max": "max\n",
-			},
-			readErrs: map[string]error{
-				"/sys/fs/cgroup/kubepods/pod-a/memory.max": errors.New("permission denied"),
-			},
-			wantErrPath: "/sys/fs/cgroup/kubepods/pod-a/memory.max",
-		},
-		{
-			name: "proc cgroup read failure",
-			readErrs: map[string]error{
-				procCgroupPath: errors.New("I/O error"),
-			},
-			wantErrPath: procCgroupPath,
-		},
-		{
-			name: "invalid sole candidate",
-			files: map[string]string{
-				procCgroupPath: "0::/kubepods/pod-a\n",
-				"/sys/fs/cgroup/kubepods/pod-a/memory.max": "not-a-number\n",
-			},
-			wantErrPath: "/sys/fs/cgroup/kubepods/pod-a/memory.max",
-		},
-		{
-			name: "unreadable sole candidate",
-			files: map[string]string{
-				procCgroupPath: "5:memory:/kubepods/pod-a\n",
-			},
-			readErrs: map[string]error{
-				"/sys/fs/cgroup/memory/kubepods/pod-a/memory.limit_in_bytes": errors.New("permission denied"),
-			},
-			wantErrPath: "/sys/fs/cgroup/memory/kubepods/pod-a/memory.limit_in_bytes",
-		},
+func TestReadUintAndDiskReserveLinux(t *testing.T) {
+	dir := t.TempDir()
+	validFile := filepath.Join(dir, "uint")
+	if err := os.WriteFile(validFile, []byte("2048\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readUint(validFile)
+	if err != nil || got != 2048 {
+		t.Fatalf("readUint() = %d, err = %v", got, err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			readFile := func(path string) ([]byte, error) {
-				if err, ok := tt.readErrs[path]; ok {
-					return nil, err
-				}
-				if contents, ok := tt.files[path]; ok {
-					return []byte(contents), nil
-				}
-				return nil, fmt.Errorf("%s: %w", path, os.ErrNotExist)
-			}
+	invalidFile := filepath.Join(dir, "invalid")
+	if err := os.WriteFile(invalidFile, []byte("abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readUint(invalidFile); err == nil || !strings.Contains(err.Error(), invalidFile) {
+		t.Fatalf("readUint(invalid) error = %v", err)
+	}
 
-			limit, limited, err := cgroupMemoryLimitWithReadFile(readFile)
-			if tt.wantErrPath != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErrPath) {
-					t.Fatalf("cgroupMemoryLimitWithReadFile() error = %v, want path %q", err, tt.wantErrPath)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("cgroupMemoryLimitWithReadFile() error = %v", err)
-			}
-			if limit != tt.wantLimit || limited != tt.wantLimited {
-				t.Fatalf("cgroupMemoryLimitWithReadFile() = (%d, %t), want (%d, %t)", limit, limited, tt.wantLimit, tt.wantLimited)
-			}
-		})
+	if err := checkDiskReserve(dir, 1); err != nil {
+		t.Fatalf("checkDiskReserve(1) = %v", err)
+	}
+}
+
+func TestValidateHostDockerHostCgroupNamespaceMemoryBudget(t *testing.T) {
+	memoryLimit := func(hostCgroupRoot string) (uint64, bool, error) {
+		prober := cgroupFixtureProber(t, hostNamespaceV2CgroupFiles(), nil)
+		prober.hostCgroupRoot = hostCgroupRoot
+		return prober.memoryLimit()
+	}
+	cfg := config.Config{
+		StateDir:          t.TempDir(),
+		SyscallCgroupRoot: defaultHostCgroupRoot,
+		MemoryBudgetBytes: 256 << 20,
+	}
+	wantErr := "queue memory budget 268435456 exceeds 75% of cgroup memory limit 134217728"
+	if err := validateHostWithCgroupMemoryLimit(cfg, memoryLimit); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("validateHost with a 256 MiB budget = %v, want %q", err, wantErr)
+	}
+
+	cfg.MemoryBudgetBytes = 96 << 20
+	if err := validateHostWithCgroupMemoryLimit(cfg, memoryLimit); err != nil {
+		t.Fatalf("validateHost with a 96 MiB budget = %v", err)
 	}
 }

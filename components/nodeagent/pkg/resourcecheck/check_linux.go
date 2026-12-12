@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -30,6 +29,10 @@ import (
 )
 
 func validateHost(cfg config.Config) error {
+	return validateHostWithCgroupMemoryLimit(cfg, cgroupMemoryLimit)
+}
+
+func validateHostWithCgroupMemoryLimit(cfg config.Config, memoryLimitForRoot func(string) (uint64, bool, error)) error {
 	var errs []error
 	var limit unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
@@ -58,7 +61,7 @@ func validateHost(cfg config.Config) error {
 			errs = append(errs, fmt.Errorf("durable-file disk reserve: %w", err))
 		}
 	}
-	if memoryLimit, limited, err := cgroupMemoryLimit(); err != nil {
+	if memoryLimit, limited, err := memoryLimitForRoot(cfg.SyscallCgroupRoot); err != nil {
 		errs = append(errs, err)
 	} else if limited && cfg.MemoryBudgetBytes > int64(memoryLimit*3/4) {
 		errs = append(errs, fmt.Errorf("queue memory budget %d exceeds 75%% of cgroup memory limit %d", cfg.MemoryBudgetBytes, memoryLimit))
@@ -90,92 +93,11 @@ func checkDiskReserve(path string, reserve uint64) error {
 	return nil
 }
 
-// reserveFor derives the disk reserve required before accepting a byte
-// budget: 5% of the limit, clamped to [16 MiB, 256 MiB], so a small state
-// directory still keeps headroom and a huge budget never withholds too much
-// of the disk from other workloads.
-func reserveFor(limit int64) uint64 {
-	reserve := uint64(limit / 20)
-	if reserve < 16<<20 {
-		reserve = 16 << 20
-	}
-	if reserve > 256<<20 {
-		reserve = 256 << 20
-	}
-	return reserve
-}
-
-func cgroupMemoryLimit() (uint64, bool, error) {
-	return cgroupMemoryLimitWithReadFile(os.ReadFile)
-}
-
-func cgroupMemoryLimitWithReadFile(readFile func(string) ([]byte, error)) (uint64, bool, error) {
-	const procCgroupPath = "/proc/self/cgroup"
-	rawCgroup, err := readFile(procCgroupPath)
-	if err != nil {
-		return 0, false, fmt.Errorf("read %s: %w", procCgroupPath, err)
-	}
-	type candidate struct {
-		path  string
-		exact bool
-	}
-	var paths []candidate
-	for _, line := range strings.Split(strings.TrimSpace(string(rawCgroup)), "\n") {
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		relative := strings.TrimPrefix(filepath.Clean("/"+parts[2]), "/")
-		if parts[0] == "0" && parts[1] == "" {
-			paths = append(paths, candidate{path: filepath.Join("/sys/fs/cgroup", relative, "memory.max"), exact: true})
-		}
-		for _, controller := range strings.Split(parts[1], ",") {
-			if controller == "memory" {
-				paths = append(paths, candidate{path: filepath.Join("/sys/fs/cgroup/memory", relative, "memory.limit_in_bytes"), exact: true})
-			}
-		}
-	}
-	paths = append(paths,
-		candidate{path: "/sys/fs/cgroup/memory.max"},
-		candidate{path: "/sys/fs/cgroup/memory/memory.limit_in_bytes"},
-	)
-	seen := make(map[string]struct{}, len(paths))
-	var errs []error
-	for _, item := range paths {
-		path := item.path
-		if _, ok := seen[path]; ok {
-			continue
-		}
-		seen[path] = struct{}{}
-		raw, err := readFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			wrapped := fmt.Errorf("read %s: %w", path, err)
-			if item.exact {
-				return 0, false, wrapped
-			}
-			errs = append(errs, wrapped)
-			continue
-		}
-		value := strings.TrimSpace(string(raw))
-		if value == "max" {
-			return 0, false, nil
-		}
-		limit, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			wrapped := fmt.Errorf("parse %s: %w", path, err)
-			if item.exact {
-				return 0, false, wrapped
-			}
-			errs = append(errs, wrapped)
-			continue
-		}
-		if limit >= 1<<60 {
-			return 0, false, nil
-		}
-		return limit, true, nil
-	}
-	return 0, false, errors.Join(errs...)
+func cgroupMemoryLimit(hostCgroupRoot string) (uint64, bool, error) {
+	return (cgroupProber{
+		nsCgroupRoot:     defaultNsCgroupRoot,
+		hostCgroupRoot:   hostCgroupRoot,
+		readFile:         os.ReadFile,
+		findHostRelative: defaultFindHostCgroupRelative,
+	}).memoryLimit()
 }
