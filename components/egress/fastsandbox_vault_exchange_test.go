@@ -21,6 +21,7 @@ package main
 // isolation across IP takeover.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -60,8 +61,7 @@ func bindExchangeSubject(t *testing.T, srv *fastSandboxPolicyServer, uid, name, 
 	require.Equal(t, http.StatusOK, rec.Code)
 	rec = doAction(t, srv, hookBody(t, uid, runtimeID, attID, constants.HookRuntimeReady))
 	require.Equal(t, http.StatusOK, rec.Code)
-	rec = doAction(t, srv, hookBody(t, uid, runtimeID, attID, constants.HookDataPlaneReady))
-	require.Equal(t, http.StatusOK, rec.Code)
+	waitReadiness(t, srv, uid, runtimeID, attID)
 	return subject.FromSandboxUID(uid)
 }
 
@@ -463,6 +463,36 @@ func TestFastSandboxSubjectExchangeReadiness(t *testing.T) {
 	require.NotContains(t, s.subjectLifecycleDegraded(), "subject_prepare_rejected")
 }
 
+func TestFastSandboxSubjectExchangeRecreatedVaultRejectsOldACK(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	readinessDrain(t, s)
+	readinessReceiver(t, s)
+	subj := bindExchangeSubject(t, s, testUID, "exchange-sandbox", testIP, testFenceR, testFenceA, 1)
+	require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, testUID, exchangeVaultBody(deadResolverEndpoint), "").Code)
+	waitReadinessACK(t, s)
+
+	// Leave subsequent installs queued so only the original ACK is available.
+	s.subjectDrain.cancel()
+	<-s.subjectDrain.done
+	s.mu.RLock()
+	ack := s.subjectDrain.acked[subj]
+	s.mu.RUnlock()
+	admission := credentialvault.ResolveAdmission{SubjectKey: string(subj), Revision: ack.identity}
+	_, accessErr := s.resolveAdmittedVaultAccess(admission)
+	require.Nil(t, accessErr)
+
+	require.Equal(t, http.StatusNoContent, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+	replacement := startFakeResolverServer(t, 0)
+	require.Equal(t, http.StatusCreated, doVault(t, s, http.MethodPost, testUID, exchangeVaultBody(replacement.endpoint()), "").Code)
+	current := latestSubjectSnapshot(t, s, testUID)
+	require.Equal(t, int64(1), current.vaultRevision)
+	require.Equal(t, ack.digest, current.digest)
+	require.NotEqual(t, ack.vaultTag, current.vaultTag)
+	_, accessErr = s.resolveAdmittedVaultAccess(admission)
+	require.NotNil(t, accessErr)
+	require.Equal(t, http.StatusConflict, accessErr.Status)
+}
+
 func TestFastSandboxSubjectExchangeResolveAdmission(t *testing.T) {
 	s, _, _ := fastSandboxTestServer(t)
 	mutationPersistence(t, s)
@@ -480,6 +510,13 @@ func TestFastSandboxSubjectExchangeResolveAdmission(t *testing.T) {
 	s.mu.Lock()
 	admission := credentialvault.ResolveAdmission{SubjectKey: string(subj), Revision: s.subjectDrain.acked[subj].identity}
 	s.mu.Unlock()
+	access, accessErr := s.resolveAdmittedVaultAccess(admission)
+	require.Nil(t, accessErr)
+	_, tag, _, err := access.Store.ActiveSnapshotIfChanged(context.Background(), "")
+	require.NoError(t, err)
+	require.NotEmpty(t, tag)
+	require.Equal(t, tag, access.ExpectedVaultTag)
+
 	handler := resolveHandlerFor(s)
 	resolve := func(value credentialvault.ResolveAdmission, clientIP bool) *httptest.ResponseRecorder {
 		raw, err := json.Marshal(value)

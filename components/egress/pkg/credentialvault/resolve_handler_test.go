@@ -80,8 +80,13 @@ type resolveHarness struct {
 
 func newResolveHarness(t *testing.T) *resolveHarness {
 	t.Helper()
+	return newResolveHarnessWithVault(t, testExchangeVaultRequest())
+}
+
+func newResolveHarnessWithVault(t *testing.T, vault CreateRequest) *resolveHarness {
+	t.Helper()
 	store := testResolverReadyStore()
-	_, createErr := store.Create(testExchangeVaultRequest(), testExchangePolicy(t))
+	_, createErr := store.Create(vault, testExchangePolicy(t))
 	require.NoError(t, createErr)
 	harness := &resolveHarness{
 		store:   store,
@@ -226,6 +231,54 @@ func TestResolveHandlerHappyPath(t *testing.T) {
 	require.Equal(t, "internal-api", h.audits[0].Binding)
 	require.Equal(t, "api.internal.example.com", h.audits[0].TargetHost)
 	require.Equal(t, "sbx_01HZYEXAMPLE", h.audits[0].Subject)
+}
+
+func TestResolveHandlerPinnedVaultTag(t *testing.T) {
+	group := strings.Replace(validResolveBody(), `"binding":"internal-api"`, `"bindings":["internal-api","extra-api"]`, 1)
+	for _, tc := range []struct {
+		name, body              string
+		changeOnRead, wantCalls int
+	}{
+		{"capture", validResolveBody(), 1, 0},
+		{"recheck", validResolveBody(), 2, 1},
+		{"group/capture", group, 1, 0},
+		{"group/recheck", group, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vault := testExchangeVaultRequest()
+			extra := vault.Bindings[0]
+			extra.Name = "extra-api"
+			vault.Bindings = append(vault.Bindings, extra)
+			h := newResolveHarnessWithVault(t, vault)
+			snapshot, tag, _, err := h.store.ActiveSnapshotIfChanged(context.Background(), "")
+			require.NoError(t, err)
+			require.NotEmpty(t, tag)
+			h.access.ExpectedRevision = &snapshot.Revision
+			h.access.ExpectedVaultTag = tag
+			reads := 0
+			h.handler.access = func(*http.Request) (ResolveAccess, *ResolveAccessError) {
+				reads++
+				if reads == tc.changeOnRead {
+					// Recreate between admission and the Store read. At recheck,
+					// keep even the endpoint identical so fingerprints also match.
+					require.NoError(t, h.store.Delete())
+					if reads == 1 {
+						vault.Credentials[0].Source = mustMarshal(map[string]string{"type": "exchange", "endpoint": "unix:///run/spi/new.sock"})
+					}
+					state, err := h.store.Create(vault, testExchangePolicy(t))
+					require.NoError(t, err)
+					require.Equal(t, snapshot.Revision, state.Revision)
+				}
+				return h.access, nil
+			}
+			h.client.decision = &ResolverDecision{Headers: map[string]string{"authorization": "test-header"}}
+			h.client.unblock()
+			result := h.postResolve(tc.body)
+			require.Equal(t, http.StatusConflict, result.Code, result.Body.String())
+			require.NotContains(t, result.Body.String(), "test-header")
+			require.Len(t, h.client.recorded(), tc.wantCalls)
+		})
+	}
 }
 
 func TestResolveHandlerPortAuthorityNormalization(t *testing.T) {

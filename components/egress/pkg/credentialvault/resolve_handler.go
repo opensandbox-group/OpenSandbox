@@ -55,6 +55,13 @@ type ResolveAccess struct {
 	Store     *Store
 	// ExpectedRevision fences a live request to its pinned decision snapshot.
 	ExpectedRevision *int64
+	// ExpectedVaultTag pins fast-sandbox access across Store reads when revisions repeat.
+	ExpectedVaultTag string
+}
+
+func (a ResolveAccess) matchesVault(revision int64, tag string) bool {
+	return (a.ExpectedRevision == nil || *a.ExpectedRevision == revision) &&
+		(a.ExpectedVaultTag == "" || a.ExpectedVaultTag == tag)
 }
 
 // ResolveAccessError is a fixed-vocabulary access failure.
@@ -272,7 +279,7 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResolveError(w, http.StatusNotFound, "binding not found")
 		return
 	}
-	if access.ExpectedRevision != nil && capture.Revision != *access.ExpectedRevision {
+	if !access.matchesVault(capture.Revision, capture.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -329,7 +336,7 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	recheck, err := recheckAccess.Store.CaptureResolve(document.Binding)
 	if err != nil || recheck.Fingerprint != capture.Fingerprint ||
-		access.ExpectedRevision != nil && recheck.Revision != *access.ExpectedRevision {
+		!access.matchesVault(recheck.Revision, recheck.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -392,7 +399,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		writeResolveError(w, http.StatusNotFound, "binding not found")
 		return
 	}
-	if access.ExpectedRevision != nil && group.Revision != *access.ExpectedRevision {
+	if !access.matchesVault(group.Revision, group.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -497,7 +504,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	}
 	recheck, err := recheckAccess.Store.CaptureResolveGroup(document.Bindings, document.SiblingBindings)
 	if err != nil ||
-		(access.ExpectedRevision != nil && recheck.Revision != *access.ExpectedRevision) ||
+		!access.matchesVault(recheck.Revision, recheck.vaultTag) ||
 		!group.matchesRecheck(recheck) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
@@ -929,16 +936,16 @@ func writeResolveJSON(w http.ResponseWriter, status int, document resolveEndpoin
 }
 
 // ResolveCapture is the per-binding resolve state captured under the Store
-// read lock and released before the resolver call. Fingerprint digests the
-// binding plus the referenced credential's source: same-name replacement and
-// delete/recreate wraparound are detectable, unrelated mutations do not
-// invalidate (D12). No active-snapshot tag — it flips on unrelated mutations.
+// read lock and released before the resolver call. Fingerprint covers the
+// binding and its credential source. Admitted Fast Sandbox requests also
+// match vaultTag against the acknowledged Store commit.
 type ResolveCapture struct {
 	Credential  string
 	Endpoint    string
 	Revision    int64
 	Fingerprint [sha256.Size]byte
 	BodyDigest  string
+	vaultTag    string
 }
 
 func (capture ResolveCapture) requestFrame(frame ResolveRequestFrame) (ResolveRequestFrame, error) {
@@ -978,6 +985,7 @@ func (v *Store) CaptureResolve(bindingName string) (ResolveCapture, error) {
 		Revision:    v.revision,
 		Fingerprint: resolveFingerprint(binding, credential.raw),
 		BodyDigest:  binding.Auth.BodyDigest,
+		vaultTag:    v.activeTag,
 	}, nil
 }
 
@@ -988,6 +996,7 @@ type ResolveGroupCapture struct {
 	Revision            int64
 	Exchanges           []ResolveCapture
 	SiblingFingerprints [][sha256.Size]byte
+	vaultTag            string
 }
 
 func (g ResolveGroupCapture) matchesRecheck(other ResolveGroupCapture) bool {
@@ -1053,6 +1062,7 @@ func (v *Store) CaptureResolveGroup(exchangeBindings, siblingBindings []string) 
 		Revision:            v.revision,
 		Exchanges:           exchanges,
 		SiblingFingerprints: siblings,
+		vaultTag:            v.activeTag,
 	}, nil
 }
 
