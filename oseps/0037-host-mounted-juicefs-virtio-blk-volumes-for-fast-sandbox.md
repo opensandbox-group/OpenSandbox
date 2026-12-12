@@ -39,6 +39,8 @@ status: draft
 - [Alternatives](#alternatives)
 - [Infrastructure Needed](#infrastructure-needed)
 - [Upgrade & Migration Strategy](#upgrade--migration-strategy)
+  - [Legacy template compatibility matrix](#legacy-template-compatibility-matrix)
+  - [Rollout steps](#rollout-steps)
 <!-- /toc -->
 
 ## Summary
@@ -84,7 +86,7 @@ Placing a sparse `ext4` image file on a single node-shared host JuiceFS mount an
 - **`ReadWriteMany` (`RWX`) multi-writer sharing**: Concurrent read-write mounting of a single `ext4` block image across multiple VMs corrupts filesystem metadata without a clustered filesystem; `RWX` is explicitly rejected in Phase 1.
 - **JuiceFS multi-tenancy, quota enforcement, or per-request backend credentials**: Host JuiceFS is mounted once per node by the cluster operator; tenant isolation in Phase 1 relies on Kubernetes namespace directory scoping enforced by `opensandbox-server`.
 - **Lifecycle management or tutorials for third-party JuiceFS backends**: Provisioning Redis/TiKV/PostgreSQL, S3/OSS buckets, or JuiceFS Enterprise clusters remains operator-owned.
-- **`Full` memory-checkpoint snapshots (`CreateSandboxSnapshot(mode=Full)`) on sandboxes with attached volumes**: Capturing a `Full` cloneable snapshot of a VM with external `virtio-blk` drives is rejected in Phase 1 (`400`) and deferred to Phase 2 coordinated `copy_file_range` disk forking (`Pause -> Resume` and `RootfsOnly` snapshots are supported in Phase 1).
+- **`Full` memory-checkpoint snapshots (`CreateSandboxSnapshot(mode=Full)`) on sandboxes with attached volumes**: Capturing a `Full` cloneable snapshot of a VM with external `virtio-blk` drives is rejected in Phase 1 (`409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`) and deferred to Phase 2 coordinated `copy_file_range` disk forking (`Pause -> Resume` and `RootfsOnly` snapshots are supported in Phase 1).
 - **`Volume.host` or `Volume.ossfs` backends on Fast Sandbox**: `host` and `ossfs` remain rejected on `fsb` in Phase 1.
 - **Any `components/execd` or `components/ingress` modification**: Guest block discovery and `mount(2)` belong to the VM runtime layer, not the user-space execution daemon.
 
@@ -154,7 +156,7 @@ flowchart TB
     FCVol -->|"4. VirtIO-PCI drive attach"| GVdb
     GCtrl -.->|"PCI rescan + superblock UUID match"| GVdb
     GVdb -->|"5. Tier-1 mount: ext4 (rw,commit=30 | ro,noload)"| GStage
-    GStage -->|"6. Tier-2 subPath: os.OpenRoot check + MS_BIND (+ MS_RDONLY)"| GUser
+    GStage -->|"6. Tier-2 subPath & mountPath: os.OpenRoot checks + fd MS_BIND (+ MS_RDONLY)"| GUser
 
     classDef guest fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1B5E20
     classDef vmm fill:#E3F2FD,stroke:#1565C0,stroke-width:2px,color:#0D47A1
@@ -191,14 +193,14 @@ sequenceDiagram
     FP->>FL: Persist Sandbox CR & dispatch CreateSandbox (ResolveEndpoint gated: Ready=false)
 
     FL->>JFS: Non-blocking flock(lock, LOCK_EX or LOCK_SH) + inspect leases/
-    alt Conflicting active or Paused lease exists (and holder Sandbox CR is still alive)
+    alt Conflicting active or Paused lease exists (verified live via flock or NodeJanitor uncached K8s GET)
         JFS-->>FL: Lease conflict
         FL-->>S: AlreadyExists (REASON_VOLUME_IN_USE)
         S-->>C: 409 Conflict (VOLUME::IN_USE)
-    else Lease acquired
+    else Lease acquired (or orphaned dead-CR lease reclaimed via NodeJanitor)
         alt First creation (createIfNotExists=true and disk.ext4 absent)
             FL->>JFS: copy_file_range(.seeds/ext4-20Gi.seed -> disk.ext4.tmp) (0 S3 PUTs)
-            FL->>JFS: Pure-Go overwrite superblock s_uuid + CRC32C, fdatasync, write meta.json, rename -> disk.ext4
+            FL->>JFS: Pure-Go overwrite superblock s_uuid (+0x68) & s_checksum (+0x3FC, ^CRC32C), fdatasync, write meta.json, rename -> disk.ext4
         else Existing volume
             FL->>JFS: Validate sizeBytes & fsUuid; bump meta.json.volumeEpoch (if RWO)
         end
@@ -215,10 +217,10 @@ sequenceDiagram
         Note over GC: Guest PID 1 starts fsb-guest-control & pauses on /run/fsb-boot-mounts.ready before cd WORKDIR / execd
     end
 
-    FL->>GC: CONNECT 1234 over guest-control.sock -> mount_volumes(epoch, volumes=[{fsUuid, mounts}])
+    FL->>GC: CONNECT 1234 over guest-control.sock -> mount_volumes(epoch, volumes=[{fsUuid, needsRecovery, mounts}])
     GC->>GC: Echo 1 > /sys/bus/pci/rescan, ensure /dev/vd[b-z], read offset 1024 superblock matching fsUuid
-    GC->>GC: Tier-1 mount: mount -t ext4 /dev/vdb -> /.fast/volumes/<fsUuid> (ro,noload if ROX)
-    GC->>GC: Tier-2 mount: os.OpenRoot validate/mkdir subPath -> MS_BIND onto /mnt/workspace (+ MS_RDONLY if ROX)
+    GC->>GC: Optional in-guest e2fsck -fp (if needsRecovery) + Tier-1 mount: ext4 /dev/vdb -> /.fast/volumes/<fsUuid>
+    GC->>GC: Tier-2 mount: os.OpenRoot validate/mkdir subPath & mountPath -> fd MS_BIND onto /mnt/workspace (+ MS_RDONLY if ROX)
     alt Any mount step fails
         GC->>GC: Reverse-order umount(/mnt/workspace, /.fast/volumes/<fsUuid>)
         GC-->>FL: Error response -> VMMEngine kills VMM, detaches jail bind & releases lease
@@ -290,13 +292,13 @@ sequenceDiagram
 | --- | --- | --- |
 | Host JuiceFS mount | Cluster operator (`systemd` recommended) | Mounts CE (`>= v1.2.1`) or EE (`>= v5.1+`) at `runtime.juicefs.mountPath` (default `/var/lib/fast-sandbox/juicefs`) with `writeback=false` and CE `--open-cache=0` |
 | Node admission & seeds | `firecracker-agent` (`fast-sandbox`) | Runs `CheckJuiceFSMount` (`FUSE_SUPER_MAGIC`, distinct `st_dev`, `.jfs.config`/`.config` flag audit, `copy_file_range` probe, `.seeds/` init) and manages node label `fast-sandbox.io/juicefs-ready=true` |
-| Public API & pool check | `opensandbox-server` (`schema.py`, `cr_reader.py`, `create_mapping.py`) | Accepts `Volume.pvc` (`RWO`/`ROX`) on `fsb` Firecracker pools advertising `juicefs`, computes deterministic `UUIDv5`, and emits a single authoritative `FastPath` `volumes[]` spec (zero `ActionBinding` duplication) |
-| Block image & VMM lifecycle | `Fastlet` + `VMMEngine` + `NodeJanitor` (`fast-sandbox`) | Enforces `flock` + `leases/` + `volumeEpoch`, clones `.seeds/` via `copy_file_range`, stamps ext4 `UUIDv5` + `CRC32C`, pre-binds into `jailRoot/volumes/`, invokes `PUT /drives`, drives `vsock` mount, runs boundary `fdatasync` + `FADV_DONTNEED`, and cleans orphaned leases |
-| Guest filesystem mount | `fsb-guest-control` + `sandbox-init` (`fast-sandbox`) | Receives `mount_volumes` over private `virtio-vsock:1234` (host `CID == 2`), rescans PCI, matches `/dev/vd[b-z]` raw `ext4` superblock UUID in pure Go, mounts `/.fast/volumes/<fsUuid>`, validates `subPath` via `os.OpenRoot`, and bind-mounts `mountPath` (`components/execd` untouched) |
+| Public API & pool check | `opensandbox-server` (`schema.py`, `cr_reader.py`, `create_mapping.py`, `constants.py`, `config.py`) | Accepts `Volume.pvc` (`RWO`/`ROX`) on `fsb` Firecracker pools advertising `juicefs`, scopes `OSEP-0003` with block-volume `RWO`/`ROX` lease error codes (`VOLUME::IN_USE`, `VOLUME::CAPACITY_MISMATCH`), computes deterministic `UUIDv5`, and emits a single authoritative `FastPath` `volumes[]` spec (zero `ActionBinding` duplication) |
+| Block image & VMM lifecycle | `Fastlet` + `VMMEngine` + `NodeJanitor` (`fast-sandbox`) | Enforces `flock` + `leases/` + `volumeEpoch` (keeping `Fastlet` zero-RBAC while `NodeJanitor` reclaims dead-CR leases via uncached K8s `GET` without running host `e2fsck`), clones `.seeds/` via `copy_file_range`, stamps `ext4` `UUIDv5` + `^CRC32C`, pre-binds into `jailRoot/volumes/`, invokes `PUT /drives`, drives `vsock` mount, and runs boundary `fdatasync` + `FADV_DONTNEED` |
+| Guest filesystem mount | `fsb-guest-control` + `sandbox-init` (`fast-sandbox`) | Receives `mount_volumes` over private `virtio-vsock:1234` (host `CID == 2`, `30s` deadline), rescans PCI, matches `/dev/vd[b-z]` raw `ext4` superblock UUID in pure Go, runs in-guest `e2fsck -fp` when `needsRecovery` is set, mounts `/.fast/volumes/<fsUuid>`, validates both `subPath` and `mountPath` via `os.OpenRoot`, and bind-mounts via `/proc/self/fd` (`components/execd` untouched) |
 
 ### Phase 0 bare-metal KVM benchmark evidence
 
-Before drafting this OSEP, all eight functional and performance gates were verified on a bare-metal KVM host running the two-node `fast-sandbox` integration environment ([PR #3593](https://github.com/opensandbox-group/OpenSandbox/pull/3593), `scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh`) with JuiceFS CE `v1.3.0` backed by Redis + RustFS S3 and a PCI-enabled Firecracker build (`opensandbox-group/fast-sandbox#261`) on a `4 GiB` volume (`5,000 × 4 KiB` small files + `200` explicit `fsync`s):
+Before drafting this OSEP, all eight functional and performance gates were verified on a bare-metal KVM host running the two-node `fast-sandbox` integration environment (standalone harness submitted in companion [PR #3593](https://github.com/opensandbox-group/OpenSandbox/pull/3593), `scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh`, to land before advancing this OSEP past `draft`) with JuiceFS CE `v1.3.0` backed by Redis + RustFS S3 and a PCI-enabled Firecracker build (`opensandbox-group/fast-sandbox#261`) on a `4 GiB` volume (`5,000 × 4 KiB` small files + `200` explicit `fsync`s):
 
 | Stage / Metric | Host Direct JuiceFS POSIX | **Firecracker `virtio-blk` (`juicefs-blk` Default)** | Firecracker `virtio-blk` (`juicefs-blk-sync`) |
 | --- | --- | --- | --- |
@@ -324,7 +326,8 @@ Before drafting this OSEP, all eight functional and performance gates were verif
 - **Host JuiceFS daemon OOM kill or Pod-lifecycle coupling**: Embedding JuiceFS inside `firecracker-runtime` or `Fastlet` Pods is prohibited; the reference `systemd` unit runs with `OOMScoreAdjust=-999`, bounded `MemoryMax` + `GOMEMLIMIT` (on CE), and `Before=kubelet.service`, while `helm` chart documentation raises `nodeReadiness.minMemory` to `6GiB–8GiB` when `runtime.juicefs.enabled=true`.
 - **Local NVMe cache starving `stateRoot` (`minFree: 10GiB`)**: When JuiceFS `--cache-dir` shares a disk with `runtime.stateRoot`, operators configure explicit `--cache-size` alongside `--free-space-ratio=0.15` so JuiceFS LRU eviction triggers well above `firecracker-agent`'s `10GiB` readiness floor.
 - **JuiceFS CE local background compaction noisy-neighbor spikes**: Using `juicefs-blk` (`cache_type: "Unsafe"`) coalesces random 4 KiB guest writes into contiguous slices before hitting FUSE (`298` FUSE ops vs `55,021` on direct POSIX), eliminating 99% of slice fragmentation at the source; operators running heavy random-overwrite workloads on CE can offload `juicefs gc --compact` to non-compute maintenance hosts or adopt JuiceFS EE centralized compaction workers.
-- **Malicious symlink inside a pre-existing volume escaping `subPath` onto the guest rootfs**: `fsb-guest-control` resolves and creates `subPath` strictly inside `os.OpenRoot("/.fast/volumes/<fsUuid>")` before bind-mounting `/proc/self/fd/<fd>` to `mountPath`, rejecting any `..` or symlink traversal outside the volume root and failing sandbox creation closed.
+- **Malicious symlink inside a pre-existing volume or custom guest rootfs escaping onto protected guest paths**: `fsb-guest-control` resolves and creates `subPath` strictly inside `os.OpenRoot("/.fast/volumes/<fsUuid>")` **and** resolves/creates `target.MountPath` strictly inside `os.OpenRoot("/")`, re-verifying the canonical target path against reserved guest prefixes (`/`, `/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, `/.fast`) before bind-mounting `/proc/self/fd/<srcFd>` onto `/proc/self/fd/<dstFd>`.
+- **Crafted `ext4` block image attacking privileged host userspace tools (`libext2fs`)**: Once `disk.ext4` has been exposed to any microVM, neither host `Fastlet` nor `NodeJanitor` ever mounts it or runs `e2fsck`/`resize2fs` on the host (offline `resize2fs` runs solely on freshly cloned, never-mounted trusted `.seeds/` files during initial creation); post-crash filesystem checks (`e2fsck -fp` / kernel JBD2 replay) execute strictly inside the target Firecracker microVM via `fsb-guest-control`.
 
 ## Design Details
 
@@ -348,7 +351,7 @@ When `juicefs.mountPath` is configured in `agent.yaml`, `firecracker-agent`'s `h
 
 1. **Active FUSE mount verification**: Calls `unix.Statfs(mountPath)` and `os.Stat` on both `mountPath` and `filepath.Dir(mountPath)`. Requires `statfs.Type == 0x65735546` (`FUSE_SUPER_MAGIC`) and `st_mp.Dev != st_parent.Dev` (preventing silent writes to the host root disk when unmounted or `ENOTCONN`).
 2. **Client flag audit**: Probes `filepath.Join(mountPath, ".jfs.config")` then `filepath.Join(mountPath, ".config")` (covering JuiceFS CE `v1.2+` `--prefix-internal` defaults as well as older CE and EE layouts). When readable JSON is present, rejects readiness with an actionable diagnostic if `Writeback == true` or (when CE fields are present without EE active invalidation) `OpenCache > 0`.
-3. **Seed pool initialization and `copy_file_range` probe**: Under an advisory `flock` on `<mountPath>/.seeds/.init.lock`, ensures `<mountPath>/.seeds/` contains read-only sparse `ext4` seed files for configured standard tiers (e.g., `1Gi`, `10Gi`, `20Gi`, `50Gi`, formatted once with `mkfs.ext4 -F -m 0 -O metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` and atomically renamed from `.tmp`), and verifies a 4 KiB `unix.CopyFileRange` probe succeeds.
+3. **Seed pool initialization and `copy_file_range` probe**: Under an advisory `flock` on `<mountPath>/.seeds/.init.lock`, ensures `<mountPath>/.seeds/` contains read-only sparse `ext4` seed files for configured standard tiers (e.g., `1Gi`, `10Gi`, `20Gi`, `50Gi`, formatted once with `mkfs.ext4 -F -m 0 -O metadata_csum,metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` and atomically renamed from `.tmp`), and verifies a 4 KiB `unix.CopyFileRange` probe succeeds.
 4. **Node scheduling label**: Publishes `fast-sandbox.io/juicefs-ready=true` on the Kubernetes `Node` object when all checks pass, and removes the label (without tearing down `fast-sandbox.io/firecracker-node=true` for non-volume pools) whenever the mount becomes unhealthy.
 
 ### 2. Public API mapping on Volume.pvc (OpenAPI and opensandbox-server)
@@ -360,6 +363,7 @@ No new request structs or fields are added to `specs/sandbox-lifecycle.yml`:
 - Update description prose on `PVC` (`specs/sandbox-lifecycle.yml`) and `CreateSandboxRequest.template_id` (`api/schema.py`) to document Fast Sandbox (`fsb`) behavior:
   - In `schema.py`, remove `"volumes": self.volumes is not None` from `CreateSandboxRequest.validate_source_and_entrypoint`'s `templateId` static conflict map. Because attached data volumes are mounted outside the Golden rootfs (`/dev/vda`) by `fsb-guest-control` after snapshot load, they do not mutate the Golden template's baked rootfs shape.
   - Backend-specific restrictions (`Volume.pvc` supported on `juicefs`-enabled `fsb` pools; `Volume.host` and `Volume.ossfs` rejected with `400 FSB::API_NOT_SUPPORTED`) remain enforced authoritatively in `create_mapping.py`.
+- Scoped refinement of [OSEP-0003](0003-volume-and-volumebinding-support.md) non-goals and new server surface: while `OSEP-0003` left cross-sandbox locking out of scope for directory/CSI container mounts, raw `ext4` block images on `fsb` physically require single-writer / multi-reader fencing to prevent filesystem corruption. `opensandbox-server` therefore adds `SandboxErrorCodes.VOLUME_IN_USE = "VOLUME::IN_USE"` (`409 Conflict`) and `SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH = "VOLUME::CAPACITY_MISMATCH"` (`400 Bad Request`) in `services/constants.py`, plus `[storage].fsb_volume_max_size = "200Gi"` (paired with existing `[storage].volume_default_size`) in `config.py`.
 
 #### `Volume.pvc` field semantics on Fast Sandbox
 
@@ -371,7 +375,7 @@ No new request structs or fields are added to `specs/sandbox-lifecycle.yml`:
 | `pvc.storage` | Sparse `ext4` capacity (e.g., `"10Gi"`, `"20Gi"`); defaults to `[storage].volume_default_size` (`"1Gi"`) when omitted | Must be `>= 64Mi`, `<= [storage].fsb_volume_max_size` (default `"200Gi"`), whole MiB multiple; requesting `> existing sizeBytes` fails with `400 VOLUME::CAPACITY_MISMATCH` |
 | `pvc.storageClass` | `null` / `""` / `"juicefs-blk"` -> `cache_type: "Unsafe"` + boundary `fdatasync`; `"juicefs-blk-sync"` -> `cache_type: "Writeback"` | Any other `storageClass` value fails fast with `400 SANDBOX::INVALID_PARAMETER` |
 | `pvc.accessModes` & `readOnly` | `["ReadWriteOnce"]` (default when `readOnly: false`); `["ReadOnlyMany"]` (or omitted `accessModes` when `readOnly: true`) -> shared `ROX` reader lease | `"ReadWriteMany"` -> `400 SANDBOX::INVALID_PARAMETER`; `["ReadOnlyMany"]` with `readOnly: false` -> `400 SANDBOX::INVALID_PARAMETER` |
-| `mountPath` & `subPath` | Mounted inside guest by `fsb-guest-control` (`vsock:1234`) | `mountPath` must be normalized absolute path, must not be `/` or collide with reserved guest paths (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, `/.fast`), and must be unique across `volumes[]`; `subPath` must be relative without `..` |
+| `mountPath` & `subPath` | Mounted inside guest by `fsb-guest-control` (`vsock:1234`) | `mountPath` must be normalized absolute path, must not be `/` or collide with reserved guest paths (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, `/.fast`), and must be unique across `volumes[]` (re-verified canonically inside the guest via `os.OpenRoot("/")` against image symlinks); `subPath` must be relative without `..` |
 
 #### Deterministic filesystem UUID derivation
 
@@ -385,18 +389,18 @@ Both `Fastlet` (which stamps `fs_uuid` into `disk.ext4`'s superblock on creation
 
 ### 3. Pool capability discovery via PoolCRReader
 
-Extend `PoolSnapshot` in `server/opensandbox_server/services/fast_sandbox/cr_reader.py` (which already watches `sandboxpools.sandbox.fast.io/v1alpha2` in `O(1)` memory):
+Extend `PoolSnapshot` in `server/opensandbox_server/services/fast_sandbox/cr_reader.py` (which already watches `sandboxpools.sandbox.fast.io/v1alpha2` in `O(1)` memory) with two new projected fields (`runtime` and `juicefs_volumes_enabled`):
 
 ```python
 @dataclass(frozen=True)
 class PoolSnapshot:
     name: str
     namespace: str
-    runtime: str                       # spec.runtime (e.g. "firecracker", "container")
+    runtime: str                       # NEW: spec.runtime (e.g. "firecracker", "container")
     is_resource_aware: bool
     resources: dict[str, str]
     action_handlers: tuple[str, ...]
-    juicefs_volumes_enabled: bool      # True iff fastlet declares FAST_SANDBOX_JUICEFS_MOUNT_PATH
+    juicefs_volumes_enabled: bool      # NEW: True iff fastlet declares FAST_SANDBOX_JUICEFS_MOUNT_PATH
 ```
 
 - When `request.volumes` is non-empty on `fsb`, `create_mapping.py` verifies `pool_snapshot.runtime == "firecracker"` and `pool_snapshot.juicefs_volumes_enabled` — returning HTTP `400 FSB::API_NOT_SUPPORTED` with an explicit diagnostic (`"SandboxPool '<name>' does not enable JuiceFS virtio-blk volumes"`) if either prerequisite is absent. Volume mounting does not depend on `runtime-init` being declared on the pool, and composes seamlessly before `runtime-init` when both are enabled.
@@ -439,9 +443,9 @@ message SandboxVolume {
     └── <k8s-namespace>/
         └── <claimName>/
             ├── lock                       # distributed BSD flock (LOCK_EX for RWO, LOCK_SH for ROX)
-            ├── meta.json                  # {"fsUuid":"...","sizeBytes":...,"volumeEpoch":3,"createdBySandboxUID":"...","autoDelete":false}
+            ├── meta.json                  # {"fsUuid":"...","sizeBytes":...,"volumeEpoch":3,"createdBySandboxUID":"...","autoDelete":false,"needsRecovery":false}
             ├── leases/
-            │   ├── rw.json                # active or Paused RWO holder {"sandboxUID":"...","sandboxName":"...","node":"...","epoch":3}
+            │   ├── rw.json                # active or Paused RWO holder {"sandboxUID":"...","sandboxName":"...","node":"...","state":"Running","epoch":3,"updatedAt":"..."}
             │   └── ro-<sandboxUID>.json   # active or Paused ROX holders (0..N concurrent files when rw.json is absent)
             └── disk.ext4                  # sparse ext4 block image
 ```
@@ -450,8 +454,8 @@ message SandboxVolume {
 
 When `create_if_not_exists` is `true` and `disk.ext4` does not exist:
 
-1. **Seed selection or on-demand fallback**: If `.seeds/ext4-<exactSize>.seed` exists, `Fastlet` clones it into `disk.ext4.tmp` via `unix.CopyFileRange(seedFd, nil, dstFd, nil, sizeBytes, 0)` (~26 ms for 4 GiB, `0` S3 PUTs). For arbitrary sizes between seed tiers, `Fastlet` clones the largest seed `<= sizeBytes`, calls `os.Truncate(dstFd, sizeBytes)` + offline `resize2fs` (or runs `mkfs.ext4 -F -m 0 -O metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` for `< 1Gi` custom sizes).
-2. **Pure-Go `UUIDv5` superblock stamp (`< 0.1 ms`)**: Because `.seeds/` images are formatted with `EXT4_FEATURE_INCOMPAT_CSUM_SEED` (`0x2000`, `s_checksum_seed` stored at superblock offset `+0x110`), block-group descriptor checksums remain anchored to the original seed checksum seed rather than `s_uuid`. `Fastlet` reads the 1024-byte `ext4` primary superblock at file offset `1024`, verifies magic `0xEF53` (`+0x38`) and `INCOMPAT_CSUM_SEED`, overwrites the 16-byte `s_uuid` (`+0x68`) with `fs_uuid`, recomputes `s_checksum` (`+0xFC`, `crc32.Checksum(sb[:0xFC], crc32cTable)`), `pwrite`s those 1024 bytes back, `fdatasync`s `disk.ext4.tmp`, writes `meta.json`, and atomically `rename`s `disk.ext4.tmp` -> `disk.ext4`.
+1. **Seed selection or on-demand fallback**: If `.seeds/ext4-<exactSize>.seed` exists, `Fastlet` clones it into `disk.ext4.tmp` via `unix.CopyFileRange(seedFd, nil, dstFd, nil, sizeBytes, 0)` (~26 ms for 4 GiB, `0` S3 PUTs). For arbitrary sizes between seed tiers, `Fastlet` clones the largest seed `<= sizeBytes`, calls `os.Truncate(dstFd, sizeBytes)` + offline `resize2fs` on that freshly cloned, never-guest-mounted `.tmp` seed copy (or runs `mkfs.ext4 -F -m 0 -O metadata_csum,metadata_csum_seed -E lazy_itable_init=1,lazy_journal_init=1` for `< 1Gi` custom sizes). Once `disk.ext4` has been attached to any guest VM, host processes never run `resize2fs` or `e2fsck` on it.
+2. **Pure-Go `UUIDv5` superblock stamp (`< 0.1 ms`)**: Because `.seeds/` images are formatted with `EXT4_FEATURE_RO_COMPAT_METADATA_CSUM` (`0x0400` in `s_feature_ro_compat` at `+0x64`) and `EXT4_FEATURE_INCOMPAT_CSUM_SEED` (`0x2000` in `s_feature_incompat` at `+0x60`, storing `s_checksum_seed` at superblock offset `+0x270`), block-group descriptor checksums remain anchored to the original seed checksum seed rather than `s_uuid`. `Fastlet` reads the 1024-byte (`0x400`-byte) `ext4` primary superblock at file offset `1024`, verifies magic `0xEF53` (`+0x38`) plus `INCOMPAT_CSUM_SEED` and `RO_COMPAT_METADATA_CSUM`, overwrites the 16-byte `s_uuid` (`+0x68`) with `fs_uuid`, recomputes little-endian `s_checksum` at `+0x3FC` using `^crc32.Checksum(sb[:0x3FC], crc32cTable)` (inverting Go `hash/crc32`'s post-XOR to match Linux `ext4`'s raw `crc32c(~0, sb, 0x3FC)`), `pwrite`s those 1024 bytes back, `fdatasync`s `disk.ext4.tmp`, writes `meta.json`, and atomically `rename`s `disk.ext4.tmp` -> `disk.ext4`.
 
 #### Jail preparation and Firecracker VMM attachment across all three boot modes
 
@@ -476,7 +480,7 @@ Because `Fastlet` is a multi-threaded Go process (where Linux `setns(CLONE_NEWNS
 | **`RWO` (`read_only=false`)** | Non-blocking `flock(LOCK_EX \| LOCK_NB)` on `lock` | Allowed iff `leases/rw.json` is absent (or already owned by the same `sandbox.UID` on `Resume`/idempotent retry) **and** zero `leases/ro-*.json` files exist. Increments `meta.json.volumeEpoch`, writes `leases/rw.json`, `fdatasync`s both. | Returns `FastPath` `AlreadyExists` (`REASON_VOLUME_IN_USE`) -> `opensandbox-server` HTTP `409 VOLUME::IN_USE` |
 | **`ROX` (`read_only=true`)** | Non-blocking `flock(LOCK_SH \| LOCK_NB)` on `lock` | Allowed iff `leases/rw.json` is absent. Writes `leases/ro-<sandboxUID>.json` recording `meta.json.volumeEpoch`. | Returns HTTP `409 VOLUME::IN_USE` |
 
-- **Stale lease self-healing on live conflict**: Before returning `409 VOLUME::IN_USE`, if a conflicting `leases/*.json` entry exists, `Fastlet` (or `FastPath` reconciliation) checks the shared `Sandbox` informer for the holder's `sandboxName`/`sandboxUID` in the same namespace: if the holder `Sandbox` CR no longer exists (e.g., a node died abruptly before `Delete` cleanup ran) and no live `flock` blocks acquisition, `Fastlet` reclaims the stale lease file (`e2fsck -fp` pre-check on `RWO` takeover after an ungraceful crash) and proceeds.
+- **Stale lease self-healing via `NodeJanitor` (preserving zero K8s RBAC in `Fastlet`)**: `Fastlet` (`cmd/fastlet/main.go`) intentionally holds zero Kubernetes `client-go` informers or RBAC credentials, and relying on a lagging informer cache alone could misclassify a freshly `Paused` (flock-free) sandbox as deleted. Instead, when `Fastlet` encounters a conflicting `leases/*.json` owned by another `sandboxUID`, if a live `flock` blocks acquisition or the lease's `updatedAt` timestamp is within a minimum pause-settle grace window (`10s`), `Fastlet` immediately fails closed with `REASON_VOLUME_IN_USE` (`409 VOLUME::IN_USE`). Only when no live `flock` is held and the lease is older than `10s` does `Fastlet` request fenced orphan verification from node-local `NodeJanitor` over its existing Unix control socket (`/run/fast-sandbox/janitor/control.sock`, `internal/nodecleanup`). `NodeJanitor` (`cmd/janitor/main.go`, which holds Kubernetes `Sandbox` API access and mounts `juicefs.mountPath`) acquires non-blocking `flock(LOCK_EX | LOCK_NB)` on `<claimDir>/lock` and executes a **direct uncached Kubernetes API `GET`** on `(namespace, sandboxName)`: if and only if the API returns `404 NotFound` (or `CR.UID != lease.sandboxUID`), `NodeJanitor` deletes the orphaned lease file (and sets `meta.json.needsRecovery = true` when reclaiming an ungracefully crashed `state == "Running"` `RWO` lease, without running `e2fsck` on the host) so `Fastlet` can proceed (`FastPath` controller may also reject active/paused `(namespace, claimName)` conflicts early from its `Sandbox` CR index before scheduling, with JuiceFS `flock` + `leases/` remaining authoritative).
 - **Pause transition**: On `Pause`, `Fastlet` freezes vCPUs, captures `memory.snap`, calls `fdatasync(volFd)` + `unix.Fadvise(volFd, 0, 0, unix.FADV_DONTNEED)` on every RW drive, terminates the VMM (releasing the active `flock`), and **retains** `leases/rw.json` (or `leases/ro-<sandboxUID>.json`) stamped with `state: "Paused"` and `volumeEpoch`. Any other sandbox attempting to mount an `RWO`-paused volume (or acquire `RWO` on an `ROX`-paused volume) immediately receives `409 VOLUME::IN_USE`.
 - **Delete / Termination transition**: On `Delete` or TTL expiry, after VMM termination and final `fdatasync(volFd)` + `FADV_DONTNEED`, `Fastlet` removes its `leases/rw.json` (or `leases/ro-<sandboxUID>.json`). If `delete_on_termination == true` and `meta.json.createdBySandboxUID == sandbox.UID` and no other `leases/*` remain, `Fastlet` removes `<claimDir>` atomically (renaming `<claimName>` -> `.deleting-<claimName>-<uid>` under `LOCK_EX` before `os.RemoveAll`).
 
@@ -486,7 +490,7 @@ Because `Fastlet` is a multi-threaded Go process (where Linux `setns(CLONE_NEWNS
 
 #### `fsb-guest-control` wire extension (`internal/guestcontrol/protocol.go`)
 
-Raise `MaxRequestBytes` from `4096` to `16384` (16 KiB) and extend `Request` with `Volumes` for `method == "mount_volumes"` (echoing the discovered agent `Epoch`, identical to `settime`):
+Raise `MaxRequestBytes` from `4096` to `16384` (16 KiB), extend `ServeVSock` (`internal/guestcontrol/vsock_linux.go`) so `method == "mount_volumes"` operates under a `30s` connection deadline instead of the `5s` `settime`/`freeze` default (giving up to 8 cold-cache drives ample headroom for PCI rescan and journal recovery), and extend `Request` with `Volumes` (echoing the discovered agent `Epoch`, identical to `settime`):
 
 ```go
 type VolumeMountTarget struct {
@@ -496,9 +500,10 @@ type VolumeMountTarget struct {
 }
 
 type VolumeSpec struct {
-	FSUUID   string              `json:"fsUuid"`
-	ReadOnly bool                `json:"readOnly,omitempty"`
-	Mounts   []VolumeMountTarget `json:"mounts"`
+	FSUUID        string              `json:"fsUuid"`
+	ReadOnly      bool                `json:"readOnly,omitempty"`
+	NeedsRecovery bool                `json:"needsRecovery,omitempty"`
+	Mounts        []VolumeMountTarget `json:"mounts"`
 }
 ```
 
@@ -506,23 +511,27 @@ When `fsb-guest-control` handles `mount_volumes` under `s.mu`:
 
 1. **PCI rescan & block-node assurance**: Writes `"1\n"` to `/sys/bus/pci/rescan` (no-op if drives were pre-attached before cold boot). Polls `/sys/block/vd[b-z]` (up to 3 s, 25 ms backoff); if `devtmpfs` has not populated `/dev/vdX` yet, parses `major:minor` from `/sys/block/vdX/dev` and calls `unix.Mknod("/dev/vdX", unix.S_IFBLK|0660, dev)`.
 2. **Pure-Go raw `ext4` superblock matching**: Reads 256 bytes at offset `1024` from each `/dev/vd[b-z]`, checks `uint16(sb[0x38:0x3A]) == 0xEF53`, formats `sb[0x68:0x78]` as a canonical UUID string, and matches each `VolumeSpec.FSUUID` deterministically with zero external `blkid` dependency.
-3. **Tier-1 staging mount**: Creates `stagingDir := "/.fast/volumes/" + fsUUID` (`0755`). Checks `/proc/self/mountinfo` for idempotency; if not yet mounted, mounts `/dev/vdX` onto `stagingDir` (`fstype: "ext4"`, flags `MS_NOATIME|MS_NODIRATIME` plus `MS_RDONLY` and data `"noload"` when drive-level `ReadOnly`, or data `"commit=30"` when RW).
-4. **Tier-2 symlink-safe `subPath` bind-mount via `os.OpenRoot`**: For each target in `VolumeSpec.Mounts`:
-   - When `SubPath != ""`, opens `root, err := os.OpenRoot(stagingDir)`, calls `root.MkdirAll(cleanSubPath, 0755)` when `!target.ReadOnly` (refusing to traverse any escaping symlink), opens `subFile, err := root.Open(cleanSubPath)`, verifies `Fstat` is a directory, and bind-mounts `/proc/self/fd/<subFile.Fd()>` onto `target.MountPath` (`unix.Mount(fdPath, target.MountPath, "", unix.MS_BIND, "")`).
-   - When `SubPath == ""`, bind-mounts `stagingDir` onto `target.MountPath`.
-   - When `target.ReadOnly`, immediately executes `unix.Mount("", target.MountPath, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, "")`.
+3. **In-guest crash recovery & Tier-1 staging mount**: Creates `stagingDir := "/.fast/volumes/" + fsUUID` (`0755`). Checks `/proc/self/mountinfo` for idempotency; if not yet mounted:
+   - When `!ReadOnly && NeedsRecovery` (flagged after reclaiming an ungracefully crashed `Running` `RWO` lease), executes `e2fsck -fp /dev/vdX` **inside the Firecracker guest microVM** if `/sbin/e2fsck` or `/usr/sbin/e2fsck` exists (treating exit codes `0`, `1`, `2` as recovered and `>= 4` as fatal error, and falling back to guest-kernel `ext4` JBD2 journal replay during `mount(2)` on minimal images without `e2fsck`) so untrusted `ext4` metadata is never parsed in host userspace. Once `mount_volumes` returns success, `Fastlet` clears `meta.json.needsRecovery`.
+   - Mounts `/dev/vdX` onto `stagingDir` (`fstype: "ext4"`, flags `MS_NOATIME|MS_NODIRATIME` plus `MS_RDONLY` and data `"noload"` when drive-level `ReadOnly`, or data `"commit=30"` when RW).
+4. **Tier-2 symlink-safe `subPath` and `mountPath` bind-mount via `os.OpenRoot`**: Opens `guestRoot, err := os.OpenRoot("/")` once and, for each target in `VolumeSpec.Mounts`:
+   - Resolves the source directory fd (`srcFdPath`): when `SubPath != ""`, opens `volRoot, err := os.OpenRoot(stagingDir)`, calls `volRoot.MkdirAll(cleanSubPath, 0755)` when `!target.ReadOnly` (refusing escaping symlinks), opens `subFile, err := volRoot.Open(cleanSubPath)`, verifies `Fstat` is a directory, and sets `srcFdPath = fmt.Sprintf("/proc/self/fd/%d", subFile.Fd())`; when `SubPath == ""`, sets `srcFdPath = stagingDir`.
+   - Resolves and creates the guest mountpoint safely (`dstFdPath`): computes `relTarget := strings.TrimPrefix(target.MountPath, "/")`, calls `guestRoot.MkdirAll(relTarget, 0755)` and `dstFile, err := guestRoot.Open(relTarget)` (preventing `ENOENT` on missing directories and refusing escaping symlinks), verifies `Fstat` is a directory, sets `dstFdPath = fmt.Sprintf("/proc/self/fd/%d", dstFile.Fd())`, reads `os.Readlink(dstFdPath)` to re-verify the resolved canonical path does not equal `/` or fall under reserved guest prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, `/.fast`), and executes `unix.Mount(srcFdPath, dstFdPath, "", unix.MS_BIND, "")` (followed immediately by `unix.Mount("", dstFdPath, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, "")` when `target.ReadOnly`).
 5. **Cold-boot barrier release & fail-closed rollback**:
    - If every volume mounts cleanly and `/proc/cmdline` contains `fsb.vol_init=1`, atomically writes `/run/fsb-boot-mounts.ready` (`0600` on `/run` tmpfs) before returning `{ "protocol": "fsb-freeze-v1", "epoch": ... }`.
    - If any step fails, unmounts all mounts created during this call in reverse order and returns `{ "error": "..." }` over `vsock`; `VMMEngine` treats any `mount_volumes` error as a fatal boot/restore failure, terminating the VMM via its existing `defer` cleanup, detaching `jailRoot/volumes/*`, and releasing the JuiceFS volume lease.
 
 #### Early cold-boot PID 1 barrier (`cmd/sandboxtemplate-builder/inject.go`)
 
-In `renderGuestInitWithControl`, Guest PID 1 (`/usr/local/sbin/sandbox-init`) starts `fsb-guest-control` right before evaluating `cd $workingDir` and launching `/opt/opensandbox/bootstrap.sh` (`execd`) or `$ENTRYPOINT`. Adding a three-line conditional check gated on `fsb.vol_init=1` ensures cold-booted `RootfsOnly` VMs wait for `mount_volumes` *before* `WORKDIR` evaluation and process launch (while adding `0 ms` to volume-less boots):
+In `renderGuestInitWithControl` (`cmd/sandboxtemplate-builder/inject.go`, refactored from `convert.go`), Guest PID 1 (`/usr/local/sbin/sandbox-init`) starts `fsb-guest-control` right before evaluating `cd $workingDir` and launching `/opt/opensandbox/bootstrap.sh` (`execd`) or `$ENTRYPOINT`. Adding a conditional check gated on `fsb.vol_init=1` — polling with the builder-injected static BusyBox (`guestBusyboxPath = "/usr/local/lib/sandbox-busybox/busybox"`) `usleep 20000` inside an `if` guard so strict POSIX `set -eu` images without fractional `sleep` cleanly fall back to `sleep 1` up to the `30s` deadline — ensures cold-booted `RootfsOnly` VMs wait for `mount_volumes` *before* `WORKDIR` evaluation and process launch (while adding `0 ms` to volume-less boots):
 
 ```sh
 case " $(cat /proc/cmdline) " in
   *" fsb.vol_init=1 "*)
-    i=0; until [ -f /run/fsb-boot-mounts.ready ]; do i=$((i+1)); [ "$i" -le 600 ] || { echo "SANDBOX_STARTUP_FAILED volume_mount_timeout"; exit 1; }; sleep 0.02; done ;;
+    ms=0; until [ -f /run/fsb-boot-mounts.ready ]; do
+      [ "$ms" -lt 30000 ] || { echo "SANDBOX_STARTUP_FAILED volume_mount_timeout"; exit 1; }
+      if /usr/local/lib/sandbox-busybox/busybox usleep 20000 2>/dev/null || sleep 0.02 2>/dev/null; then ms=$((ms+20)); else sleep 1; ms=$((ms+1000)); fi
+    done ;;
 esac
 ```
 
@@ -535,8 +544,8 @@ Because Firecracker `v1.17.0` fixes the `v1.16.1` ARM64 bare-Resume `vsock` rese
 | **Manual `Pause` & `OSEP-0024` Idle Auto-Pause** | **Supported**. `Fastlet` pauses vCPUs, captures VM memory + rootfs delta (`disk.ext4` is **excluded** from checkpoint artifact upload), calls `fdatasync` + `POSIX_FADV_DONTNEED` on all RW volume fds, records `{claimName -> volumeEpoch}` in checkpoint metadata, and retains `leases/*.json`. |
 | **Manual `Resume` & `OSEP-0024` Wake-on-Access** | **Supported (same-node or cross-node)**. Target `Fastlet` re-acquires `flock`, verifies `meta.json.volumeEpoch` equals checkpoint `volumeEpoch` (failing closed if tampered externally), pre-binds `jailRoot/volumes/vol-<i>.img`, restores `vmstate` (guest VFS mounts remain intact in RAM; neither `PUT /drives` nor `mount_volumes` re-runs), and resumes open guest file handles seamlessly. |
 | **`CreateSandboxSnapshot(mode=RootfsOnly)`** | **Supported**. Freezes and publishes only `/dev/vda` (`rootfs`); attached `volumes[]` are not part of the snapshot image, matching `OSEP-0003` decoupling between container image snapshots and external PVCs. |
-| **`CreateSandboxSnapshot(mode=Full)`** | **Rejected in Phase 1 (`400 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`)**. A `Full` memory checkpoint encodes live guest `ext4` superblock/journal buffers in RAM; restoring `N` clones from that memory image against one `disk.ext4` would cause immediate block corruption. Phase 2 unlocks this via coordinated `copy_file_range` volume snapshots. |
-| **`NodeJanitor` Orphaned Lease Sweep** | When `runtime.juicefs.enabled=true`, the `janitor` container in `firecracker-runtime` mounts `juicefs.mountPath` (`HostToContainer`) and periodically scans `volumes/*/*/leases/*.json` older than a grace window (default `5m`), deleting leases whose `sandboxUID` no longer exists in the Kubernetes `Sandbox` API (and removing auto-delete claim dirs whose owner sandbox was garbage-collected while a node was offline). |
+| **`CreateSandboxSnapshot(mode=Full)`** | **Rejected in Phase 1 (`409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`)**. A `Full` memory checkpoint encodes live guest `ext4` superblock/journal buffers in RAM; restoring `N` clones from that memory image against one `disk.ext4` would cause immediate block corruption. Phase 2 unlocks this via coordinated `copy_file_range` volume snapshots. |
+| **`NodeJanitor` Orphaned Lease Sweep** | When `runtime.juicefs.enabled=true`, the `janitor` container in `firecracker-runtime` mounts `juicefs.mountPath` (`HostToContainer`), serves on-demand fenced orphan checks to `Fastlet` over `/run/fast-sandbox/janitor/control.sock` (after a `10s` pause-settle floor), and periodically scans `volumes/*/*/leases/*.json` older than a background grace window (default `5m`). Using non-blocking `flock` plus a **direct uncached Kubernetes API `GET`** on `(namespace, sandboxName)`, it removes leases whose `Sandbox` CR returns `404 NotFound` or a different `UID` (flagging `meta.json.needsRecovery = true` for crashed `Running` `RWO` leases without running host `e2fsck`, and removing auto-delete claim dirs whose creator sandbox was garbage-collected while a node was offline). |
 
 ### 8. Helm chart and SandboxPool configuration
 
@@ -561,12 +570,12 @@ When `runtime.juicefs.enabled=true`:
 ## Test Plan
 
 - **Unit Tests (`OpenSandbox`)**:
-  - `server/tests/test_fsb_volumes_mapping.py`: `schema.py` accepts `templateId + volumes` (and rejects non-`pvc` backends or `RWX` in `create_mapping.py` with `400`); deterministic `UUIDv5` stability; multi-mount same-claim deduplication into 1 `SandboxVolume` with N `SandboxVolumeMount` entries; conflicting `createIfNotExists`/`deleteOnSandboxTermination` rejection (`400`); 8-drive cap enforcement; `PoolSnapshot.juicefs_volumes_enabled` capability gating (`400` on unconfigured pools, independent of `runtime-init`); `Full` snapshot preflight rejection (`400`) vs `RootfsOnly` allowance on volume-attached sandboxes.
+  - Update existing blanket `volumes` rejection coverage in `server/tests/test_fsb_mapping.py` (`test_map_create_request_rejects_unsupported_fields`: keep rejecting `Volume.host` / `Volume.ossfs` and unconfigured pools with `400 FSB::API_NOT_SUPPORTED` while permitting `Volume.pvc` on `juicefs`-enabled Firecracker pools) and add `server/tests/test_fsb_volumes_mapping.py`: `schema.py` accepts `templateId + volumes`; deterministic `UUIDv5` stability; multi-mount same-claim deduplication into 1 `SandboxVolume` with N `SandboxVolumeMount` entries; conflicting `createIfNotExists`/`deleteOnSandboxTermination` rejection (`400`); 8-drive cap and `[storage].fsb_volume_max_size` enforcement (`400 VOLUME::CAPACITY_MISMATCH`); `VOLUME::IN_USE` mapping (`409`); `PoolSnapshot.runtime` and `PoolSnapshot.juicefs_volumes_enabled` capability gating (independent of `runtime-init`); `Full` snapshot preflight rejection (`409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`) vs `RootfsOnly` allowance on volume-attached sandboxes.
 - **Unit Tests (`fast-sandbox`)**:
-  - `internal/guestcontrol/mount_volumes_linux_test.go`: `mount_volumes` wire framing (`16 KiB` cap, `Epoch` check), pure-Go raw `ext4` superblock parser (valid `0xEF53` + UUID extraction, corrupt magic rejection, short file rejection), `os.OpenRoot` `subPath` creation and symlink-escape rejection (`../`, absolute symlinks, chained symlinks inside image), idempotent retry detection via `mountinfo`, reverse-order unmount rollback on partial failure, and `/run/fsb-boot-mounts.ready` cold-boot barrier release.
+  - `internal/guestcontrol/mount_volumes_linux_test.go`: `mount_volumes` wire framing (`16 KiB` cap, `30s` `ServeVSock` deadline, `Epoch` check), pure-Go raw `ext4` superblock parser (valid `0xEF53` + UUID extraction, corrupt magic rejection, short file rejection), in-guest `NeedsRecovery` `e2fsck -fp` exit-code gating (`0/1/2` pass, `>= 4` fail-closed), `os.OpenRoot` `subPath` **and** `os.OpenRoot("/")` `target.MountPath` auto-creation and symlink-escape rejection (`../`, absolute symlinks, image symlinks pointing into `/opt/opensandbox` or `/.fast`), idempotent retry detection via `mountinfo`, reverse-order unmount rollback on partial failure, and `/run/fsb-boot-mounts.ready` cold-boot barrier release (including POSIX `set -eu` fallback when fractional `sleep` is unavailable).
   - `CheckJuiceFSMount` preflight tests: rejects non-FUSE `statfs.Type`, rejects `st_dev == parent.st_dev`, parses both `.jfs.config` and `.config` and rejects `Writeback: true` or CE `OpenCache > 0`.
-  - Pure-Go superblock `UUIDv5` + `CRC32C` stamper verified against `e2fsck -fn` on `metadata_csum_seed` images.
-  - `RWO`/`ROX` lease manager state-transition matrix (`RWO` blocks `RWO` and `ROX`; `ROX` allows concurrent `ROX` and blocks `RWO`; `Paused` retains lease and enforces `volumeEpoch`; stale lease reclamation when holder `Sandbox` CR is absent; `deleteOnTermination` honors `createdBySandboxUID`).
+  - Pure-Go superblock `UUIDv5` + `+0x3FC` `^crc32.Checksum` stamper (`s_checksum_seed` at `+0x270`) verified against `e2fsck -fn` and offline `resize2fs` on `metadata_csum,metadata_csum_seed` images.
+  - `RWO`/`ROX` lease manager & `NodeJanitor` orphan-reclamation matrix (`RWO` blocks `RWO` and `ROX`; `ROX` allows concurrent `ROX` and blocks `RWO`; `Paused` retains flock-free lease and is never stolen during or after the `10s` settle window while its `Sandbox` CR exists; dead-CR lease reclamation via `NodeJanitor` direct uncached `GET` sets `needsRecovery = true` on crashed `Running` `RWO` leases without host `e2fsck`; `deleteOnTermination` honors `createdBySandboxUID`).
 - **Bare-Metal KVM Integration & E2E (`scripts/fast-sandbox-env`)**:
   - Standalone probe (`scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh`, [PR #3593](https://github.com/opensandbox-group/OpenSandbox/pull/3593)) already passing all 8 functional and small-file benchmark stages on `runs-on: kvm`.
   - Add SDK-driven E2E suite (`tests/python/tests/test_fsb_volumes_e2e.py`) exercising `POST /v1/sandboxes` with `Volume.pvc` (`RWO` create on both Golden Template and `RootfsOnly` cold boot with `WORKDIR` inside the mounted volume -> write 5,000 files -> cross-node `Pause -> Resume` -> digest check -> stop -> mount same `claimName` concurrently across 2 sandboxes as `ROX` -> verify `EROFS` & `409 VOLUME::IN_USE` against concurrent `RWO` -> `inotify` watch events via [OSEP-0036](0036-filesystem-watch-api.md) on mounted volume -> `deleteOnSandboxTermination` cleanup).
@@ -588,11 +597,15 @@ When `runtime.juicefs.enabled=true`:
 
 ## Infrastructure Needed
 
+- Companion Phase 0 benchmark & verification harness in `OpenSandbox` ([PR #3593](https://github.com/opensandbox-group/OpenSandbox/pull/3593), `scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh`; land prior to advancing this OSEP from `draft` to `provisional`/`implementable`, and reconcile the final sequential OSEP number against any concurrently merged `oseps/` PRs at merge time).
 - Upstream `opensandbox-group/fast-sandbox` PRs for:
   1. VirtIO-PCI template build & `--enable-pci` restore support (`opensandbox-group/fast-sandbox#261`, retaining MMIO backward compatibility via `VMManifest.pciEnabled`) on Firecracker `v1.17.0`.
-  2. `fsb-guest-control` `mount_volumes` over `virtio-vsock:1234` + `fsb.vol_init=1` cold-boot PID 1 barrier in `sandboxtemplate-builder`.
-  3. `firecracker-agent` `CheckJuiceFSMount` preflight, `FastPath` v2 `SandboxVolume` wiring, `Fastlet` `JuiceFSVolumeManager`, and `NodeJanitor` orphaned lease GC.
-- Vendored CRD & Protobuf sync in `OpenSandbox` (`manifests/charts/base/files/fast-sandbox-crds.yaml` and `server/opensandbox_server/services/fast_sandbox/generated/fastpath_pb2*.py`).
+  2. `fsb-guest-control` `mount_volumes` over `virtio-vsock:1234` (`30s` deadline, in-guest `NeedsRecovery` `e2fsck -fp`, `os.OpenRoot` `subPath` & `mountPath` hardening) + `fsb.vol_init=1` cold-boot PID 1 barrier in `cmd/sandboxtemplate-builder/inject.go`.
+  3. `firecracker-agent` `CheckJuiceFSMount` preflight, `FastPath` v2 `SandboxVolume` wiring, `Fastlet` `JuiceFSVolumeManager` (`+0x270`/`+0x3FC` `^crc32.Checksum` superblock stamper), and `NodeJanitor` uncached-`GET` orphaned lease reclamation (`/run/fast-sandbox/janitor/control.sock` + periodic sweep).
+- `OpenSandbox` server, spec, chart, and doc PRs for:
+  1. Vendored CRD & Protobuf sync (`manifests/charts/base/files/fast-sandbox-crds.yaml` and `server/opensandbox_server/services/fast_sandbox/generated/fastpath_pb2*.py`).
+  2. New volume error codes (`VOLUME::IN_USE`, `VOLUME::CAPACITY_MISMATCH` in `services/constants.py`), `[storage].fsb_volume_max_size` (`config.py`), `PoolSnapshot.runtime` & `PoolSnapshot.juicefs_volumes_enabled` (`cr_reader.py`), `Volume.pvc` mapping (`schema.py`, `create_mapping.py`), and `409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED` `Full` snapshot guard (`snapshot_runtime.py`).
+  3. `manifests/charts/fast-sandbox` `runtime.juicefs` values/templates, `specs/sandbox-lifecycle.yml` description updates, and `docs/architecture/fast-sandbox/storage.md` host JuiceFS mount-contract checklist.
 
 ## Upgrade & Migration Strategy
 
