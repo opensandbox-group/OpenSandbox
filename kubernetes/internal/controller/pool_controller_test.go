@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -200,6 +201,76 @@ var _ = Describe("Pool scale", func() {
 				g.Expect(pool.Status.Total).To(Equal(cnt))
 			}, timeout, interval).Should(Succeed())
 		})
+		DescribeTable("I-1: excludes a terminal idle pod and refills the buffer at poolMax", func(phase v1.PodPhase, reason string) {
+			pool := &sandboxv1alpha1.Pool{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+			pool.Spec.CapacitySpec = sandboxv1alpha1.CapacitySpec{BufferMin: 2, BufferMax: 2, PoolMax: 2}
+			pool.Spec.ScaleStrategy = &sandboxv1alpha1.ScaleStrategy{MaxUnavailable: ptr.To(intstr.FromInt(1))}
+			Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+
+			owner := kclient.MatchingFields{fieldindex.IndexNameForOwnerRefUID: string(pool.UID)}
+			waitForBuffer := func(total, available int32) []v1.Pod {
+				pods := &v1.PodList{}
+				Eventually(func(g Gomega) {
+					g.Expect(k8sClient.Get(ctx, typeNamespacedName, pool)).To(Succeed())
+					g.Expect(pool.Status.Total).To(Equal(total))
+					g.Expect(pool.Status.Updated).To(Equal(total))
+					g.Expect(pool.Status.Available).To(Equal(available))
+					g.Expect(pool.Status.Allocated).To(BeZero())
+					g.Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace), owner)).To(Succeed())
+					g.Expect(pods.Items).To(HaveLen(int(total)))
+				}, timeout).Should(Succeed())
+				return pods.Items
+			}
+			markPendingReady := func(pods []v1.Pod) {
+				var pod v1.Pod
+				Expect(pods).To(ContainElement(HaveField("Status.Phase", v1.PodPending), &pod))
+				Expect(pod.DeletionTimestamp).To(BeNil())
+				pod.Status.Phase = v1.PodRunning
+				pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+				Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+			}
+
+			By("filling both slots one pod at a time")
+			markPendingReady(waitForBuffer(1, 0))
+			markPendingReady(waitForBuffer(2, 1))
+			pods := waitForBuffer(2, 2)
+			idle, healthy := &pods[0], &pods[1]
+
+			// The replacement's add event can overwrite the reduced capacity before a poll sees it.
+			api, err := kclient.NewWithWatch(cfg, kclient.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			updates, err := api.Watch(ctx, &sandboxv1alpha1.PoolList{}, &kclient.ListOptions{
+				Namespace:     pool.Namespace,
+				FieldSelector: fields.OneTermEqualSelector("metadata.name", pool.Name),
+				Raw:           &metav1.ListOptions{ResourceVersion: pool.ResourceVersion},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			defer updates.Stop()
+
+			By("changing only the pod phase and reason, leaving a stale Ready condition")
+			idle.Status.Phase, idle.Status.Reason = phase, reason
+			Expect(k8sClient.Status().Update(ctx, idle)).To(Succeed())
+			Expect(idle.DeletionTimestamp).To(BeNil())
+
+			var change watch.Event
+			Eventually(updates.ResultChan(), timeout).Should(Receive(&change))
+			Expect(change.Type).To(Equal(watch.Modified))
+			status := change.Object.(*sandboxv1alpha1.Pool).Status
+			Expect(status.Total).To(Equal(int32(1)))
+			Expect(status.Updated).To(Equal(int32(1)))
+			Expect(status.Available).To(Equal(int32(1)))
+
+			By("keeping the healthy pod and crediting the replacement only once ready")
+			current := waitForBuffer(2, 1)
+			Expect(current).To(ContainElement(HaveField("UID", healthy.UID)))
+			Expect(current).NotTo(ContainElement(HaveField("UID", idle.UID)))
+			markPendingReady(current)
+			waitForBuffer(2, 2)
+		},
+			Entry("after eviction", v1.PodFailed, "Evicted"),
+			Entry("after completion", v1.PodSucceeded, ""),
+		)
 	})
 })
 
