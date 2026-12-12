@@ -145,18 +145,22 @@ func TestCodeExecutionStreamPreservesErrors(t *testing.T) {
 		{name: "read after complete", want: io.ErrUnexpectedEOF},
 		{name: "handler", want: callbackErr},
 		{name: "cancel", want: context.Canceled},
+		{name: "cancel at EOF", want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
-				body := "data: {\"type\":\"stdout\",\"text\":\"kept\"}\n\n"
-				if tc.name == "read after complete" {
-					body += "data: {\"type\":\"execution_complete\"}\n\n"
+				body := `data: {"type":"stdout","text":"kept"}`
+				if tc.name != "cancel at EOF" {
+					body += "\n\n"
+					if tc.name == "read after complete" {
+						body += "data: {\"type\":\"execution_complete\"}\n\n"
+					}
+					w.Header().Set("Content-Length", fmt.Sprint(len(body)+10))
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				w.Header().Set("Content-Length", fmt.Sprint(len(body)+10))
 				_, _ = io.WriteString(w, body)
 			}))
 			defer srv.Close()
@@ -165,7 +169,7 @@ func TestCodeExecutionStreamPreservesErrors(t *testing.T) {
 				switch tc.name {
 				case "handler":
 					return callbackErr
-				case "cancel":
+				case "cancel", "cancel at EOF":
 					cancel()
 				}
 				return nil
