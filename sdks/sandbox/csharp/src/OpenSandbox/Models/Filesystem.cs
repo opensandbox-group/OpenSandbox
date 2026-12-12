@@ -107,9 +107,11 @@ public class Permission
 {
     /// <summary>
     /// Gets or sets the file mode (permissions).
+    /// When unset, a permission update leaves the mode unchanged apart from any effects of changing ownership.
+    /// Set to <c>0</c> to request mode 0000.
     /// </summary>
     [JsonPropertyName("mode")]
-    public int Mode { get; set; }
+    public int? Mode { get; set; }
 
     /// <summary>
     /// Gets or sets the file owner.
@@ -277,8 +279,10 @@ public class SetPermissionEntry
 
     /// <summary>
     /// Gets or sets the file mode (permissions).
+    /// When unset, a permission update leaves the mode unchanged apart from any effects of changing ownership.
+    /// Set to <c>0</c> to request mode 0000.
     /// </summary>
-    public required int Mode { get; set; }
+    public int? Mode { get; set; }
 
     /// <summary>
     /// Gets or sets the file owner.

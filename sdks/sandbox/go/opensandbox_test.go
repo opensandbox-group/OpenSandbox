@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1558,6 +1559,8 @@ func TestSandboxManager_RenewSandbox(t *testing.T) {
 }
 
 func TestCreateDirectory(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]map[string]int
 	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			assert.Fail(t, fmt.Sprintf("expected POST, got %s", r.Method))
@@ -1567,20 +1570,30 @@ func TestCreateDirectory(t *testing.T) {
 		}
 
 		var body map[string]map[string]int
-		json.NewDecoder(r.Body).Decode(&body)
-		dirEntry, ok := body["/sandbox/mydir"]
-		if !ok {
-			assert.Fail(t, "expected /sandbox/mydir key in request body")
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if dirEntry["mode"] != 755 {
-			assert.Fail(t, fmt.Sprintf("mode = %d, want 755", dirEntry["mode"]))
-		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
 	})
 
-	err := client.CreateDirectory(context.Background(), "/sandbox/mydir", 755)
-	require.NoErrorf(t, err, "CreateDirectory")
+	ctx := context.Background()
+	defaultErr := client.CreateDirectory(ctx, "/sandbox/default", 0)
+	explicitErr := client.CreateDirectory(ctx, "/sandbox/mydir", 755)
+
+	want := []map[string]map[string]int{
+		{"/sandbox/default": {}},
+		{"/sandbox/mydir": {"mode": 755}},
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if defaultErr != nil || explicitErr != nil || !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("CreateDirectory request bodies = %v, want %v (default error %v, explicit error %v)", bodies, want, defaultErr, explicitErr)
+	}
 }
 
 func TestDeleteDirectory(t *testing.T) {
@@ -1755,23 +1768,24 @@ func TestSetPermissions(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected /files/permissions, got %s", r.URL.Path))
 		}
 
-		var req PermissionsRequest
-		json.NewDecoder(r.Body).Decode(&req)
-		perm, ok := req["/tmp/script.sh"]
-		if !ok {
-			assert.Fail(t, "expected /tmp/script.sh key in request")
+		var body map[string]map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if perm.Mode != 755 {
-			assert.Fail(t, fmt.Sprintf("Mode = %d, want 755", perm.Mode))
+		want := map[string]map[string]any{
+			"/tmp/owned.txt": {"owner": "alice"},
+			"/tmp/script.sh": {"owner": "root", "group": "root", "mode": float64(755)},
 		}
-		if perm.Owner != "root" {
-			assert.Fail(t, fmt.Sprintf("Owner = %q, want root", perm.Owner))
+		if !reflect.DeepEqual(body, want) {
+			t.Errorf("SetPermissions request body = %v, want %v", body, want)
 		}
 
 		w.WriteHeader(http.StatusOK)
 	})
 
 	err := client.SetPermissions(context.Background(), PermissionsRequest{
+		"/tmp/owned.txt": {Owner: "alice"},
 		"/tmp/script.sh": {Owner: "root", Group: "root", Mode: 755},
 	})
 	require.NoErrorf(t, err, "SetPermissions")

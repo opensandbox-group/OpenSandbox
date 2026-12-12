@@ -984,7 +984,10 @@ type FileInfo struct {
 type Permission struct {
 	Owner string `json:"owner,omitempty"`
 	Group string `json:"group,omitempty"`
-	Mode  int    `json:"mode"`
+
+	// Mode is omitted when zero, preserving existing permissions apart from
+	// any effects of changing ownership. Mode 0000 requires a raw API request.
+	Mode int `json:"mode,omitempty"`
 }
 
 // PermissionsRequest maps file paths to their desired permission settings.

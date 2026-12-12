@@ -58,22 +58,13 @@ func DeleteFile(filePath string) error {
 }
 
 func ChmodFile(file string, perms model.Permission) error {
+	perms.ModeSet = perms.ModeSet || perms.Mode != 0
 	abs, err := pathutil.ExpandAbsPath(file)
 	if err != nil {
 		return err
 	}
 
-	if perms.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perms.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		err = os.Chmod(abs, os.FileMode(mode))
-		if err != nil {
-			return err
-		}
-	}
-	return SetFileOwnership(abs, perms.Owner, perms.Group)
+	return applyFilePermission(abs, perms)
 }
 
 func SetFileOwnership(absPath string, owner string, group string) error {
@@ -81,40 +72,9 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 		return nil
 	}
 
-	uid := -1
-	if owner != "" {
-		userInfo, lookupErr := user.Lookup(owner)
-		if lookupErr == nil {
-			var err error
-			uid, err = strconv.Atoi(userInfo.Uid)
-			if err != nil {
-				return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
-			}
-		} else {
-			var ok bool
-			uid, ok = parseOwnershipID(owner)
-			if !ok {
-				return fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
-			}
-		}
-	}
-
-	gid := -1
-	if group != "" {
-		groupInfo, lookupErr := user.LookupGroup(group)
-		if lookupErr == nil {
-			var err error
-			gid, err = strconv.Atoi(groupInfo.Gid)
-			if err != nil {
-				return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
-			}
-		} else {
-			var ok bool
-			gid, ok = parseOwnershipID(group)
-			if !ok {
-				return fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
-			}
-		}
+	uid, gid, err := lookupOwnership(owner, group)
+	if err != nil {
+		return err
 	}
 
 	if err := os.Chown(absPath, uid, gid); err != nil {
@@ -128,6 +88,49 @@ func parseOwnershipID(value string) (int, bool) {
 	id, err := strconv.ParseUint(value, 10, 32)
 	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
 	return int(id), err == nil && id != 1<<32-1
+}
+
+// lookupOwnership resolves an owner and a group to numeric IDs without
+// changing anything. A name that is not a known user or group is accepted as a
+// numeric ID. An empty value resolves to -1, which os.Chown leaves as is.
+func lookupOwnership(owner string, group string) (int, int, error) {
+	uid := -1
+	if owner != "" {
+		userInfo, lookupErr := user.Lookup(owner)
+		if lookupErr == nil {
+			var err error
+			uid, err = strconv.Atoi(userInfo.Uid)
+			if err != nil {
+				return 0, 0, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+			}
+		} else {
+			var ok bool
+			uid, ok = parseOwnershipID(owner)
+			if !ok {
+				return 0, 0, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+			}
+		}
+	}
+
+	gid := -1
+	if group != "" {
+		groupInfo, lookupErr := user.LookupGroup(group)
+		if lookupErr == nil {
+			var err error
+			gid, err = strconv.Atoi(groupInfo.Gid)
+			if err != nil {
+				return 0, 0, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+			}
+		} else {
+			var ok bool
+			gid, ok = parseOwnershipID(group)
+			if !ok {
+				return 0, 0, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+			}
+		}
+	}
+
+	return uid, gid, nil
 }
 
 func RenameFile(item model.RenameFileItem) error {
@@ -211,6 +214,12 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 }
 
 func MakeDir(dir string, perm model.Permission) error {
+	perm.ModeSet = perm.ModeSet || perm.Mode != 0
+	if perm.ModeSet {
+		if _, err := permissionFileMode(perm.Mode); err != nil {
+			return err
+		}
+	}
 	abs, err := pathutil.ExpandAbsPath(dir)
 	if err != nil {
 		return err
@@ -226,12 +235,8 @@ func MakeDir(dir string, perm model.Permission) error {
 		return err
 	}
 
-	if !existed && perm.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		return os.Chmod(abs, os.FileMode(mode))
+	if !existed {
+		return applyFilePermission(abs, perm)
 	}
 	return nil
 }

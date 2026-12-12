@@ -878,6 +878,9 @@ paths:
           description: Files uploaded successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+          description: >-
+            An invalid mode or an unknown POSIX owner/group returns 400 INVALID_FILE_METADATA
+            before any target directory or file for that pair is touched.
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -1488,6 +1491,9 @@ paths:
           description: Files uploaded successfully
         "400":
           $ref: "#/components/responses/BadRequest"
+          description: >-
+            An invalid mode or an unknown POSIX owner/group returns 400 INVALID_FILE_METADATA
+            before any target directory or file for that pair is touched.
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -2324,6 +2330,8 @@ paths:
       responses:
         "200":
           description: Permissions changed
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2473,6 +2481,8 @@ paths:
       responses:
         "200":
           description: Directories created
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
     delete:
@@ -2833,6 +2843,15 @@ components:
       type: object
       description: File ownership and mode settings
       properties:
+        mode:
+          type: integer
+          description: >-
+            Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755).
+            The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000.
+            Omitting mode skips chmod on permission updates and uses the creation default on mkdir.
+            Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership.
+            Invalid digits or values outside this range return 400 INVALID_FILE_METADATA before any target changes.
+          example: 755
         owner:
           type: string
           description: Owner name or decimal UID string on ordinary Unix filesystem routes
@@ -2841,12 +2860,6 @@ components:
           type: string
           description: Group name or decimal GID string on ordinary Unix filesystem routes
           example: root
-        mode:
-          type: integer
-          description: Permission mode in octal format (e.g., 644, 755)
-          default: 755
-          example: 755
-      required: [mode]
 
     FileMetadata:
       type: object
@@ -2866,7 +2879,10 @@ components:
           example: admin
         mode:
           type: integer
-          description: File permissions in octal
+          description: >-
+            Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755).
+            The 4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 sets mode 0000;
+            omitting the field or sending null skips chmod, though chown can still clear existing special bits.
           example: 755
 
     RenameFileItem:
