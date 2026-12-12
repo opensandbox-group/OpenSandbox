@@ -34,6 +34,8 @@ For all Docker volume backends (`host`, `pvc`, and `ossfs`), `mountPath` must re
 | 3 | **Cross-sandbox sharing** | Two sandboxes share data through the same named volume |
 | 4 | **SubPath mount** | Mount only a subdirectory of a named volume (consistent with K8s PVC subPath) |
 
+For `local` driver volumes backed by a custom host directory or network mount, use Docker Engine 26.0 or newer (API 1.45+) with `subPath`. Docker mounts the named volume and resolves the subdirectory within it. Create the subdirectory in the volume before starting the sandbox.
+
 ## Prerequisites
 
 ### 1. Start OpenSandbox Server

@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, PropertyMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.models.containers import ContainerCollection
+from docker.types import HostConfig
 import pytest
 from fastapi import HTTPException, status
 from pydantic import SecretStr, ValidationError
@@ -4148,17 +4149,17 @@ def test_renew_waits_for_inflight_expiration_before_reporting_success():
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
-class TestBuildVolumeBinds:
+class TestBuildVolumeMounts:
 
     def test_none_volumes_returns_empty(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
         service = DockerSandboxService(config=_app_config())
-        assert service._build_volume_binds(None) == []
+        assert service._build_volume_mounts(None) == ([], [])
 
     def test_empty_volumes_returns_empty(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
         service = DockerSandboxService(config=_app_config())
-        assert service._build_volume_binds([]) == []
+        assert service._build_volume_mounts([]) == ([], [])
 
     def test_single_host_volume_rw(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4169,8 +4170,7 @@ class TestBuildVolumeBinds:
             mount_path="/mnt/work",
             read_only=False,
         )
-        binds = service._build_volume_binds([volume])
-        assert binds == ["/data/opensandbox/user-a:/mnt/work:rw"]
+        assert service._build_volume_mounts([volume]) == (["/data/opensandbox/user-a:/mnt/work:rw"], [])
 
     def test_single_host_volume_ro(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4181,8 +4181,7 @@ class TestBuildVolumeBinds:
             mount_path="/mnt/work",
             read_only=True,
         )
-        binds = service._build_volume_binds([volume])
-        assert binds == ["/data/opensandbox/user-a:/mnt/work:ro"]
+        assert service._build_volume_mounts([volume]) == (["/data/opensandbox/user-a:/mnt/work:ro"], [])
 
     def test_host_volume_with_subpath(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4194,9 +4193,10 @@ class TestBuildVolumeBinds:
             read_only=False,
             sub_path="task-001",
         )
-        binds = service._build_volume_binds([volume])
+        binds, mounts = service._build_volume_mounts([volume])
         expected_host = os.path.normpath("/data/opensandbox/user-a/task-001")
         assert binds == [f"{expected_host}:/mnt/work:rw"]
+        assert not mounts
 
     def test_multiple_host_volumes(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4215,7 +4215,8 @@ class TestBuildVolumeBinds:
                 read_only=True,
             ),
         ]
-        binds = service._build_volume_binds(volumes)
+        binds, mounts = service._build_volume_mounts(volumes)
+        assert not mounts
         assert len(binds) == 2
         assert "/data/work:/mnt/work:rw" in binds
         assert "/data/shared:/mnt/data:ro" in binds
@@ -4229,8 +4230,7 @@ class TestBuildVolumeBinds:
             mount_path="/mnt/data",
             read_only=False,
         )
-        binds = service._build_volume_binds([volume])
-        assert binds == ["my-shared-volume:/mnt/data:rw"]
+        assert service._build_volume_mounts([volume]) == (["my-shared-volume:/mnt/data:rw"], [])
 
     def test_single_pvc_volume_ro(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4241,12 +4241,11 @@ class TestBuildVolumeBinds:
             mount_path="/mnt/models",
             read_only=True,
         )
-        binds = service._build_volume_binds([volume])
-        assert binds == ["shared-models-pvc:/mnt/models:ro"]
+        assert service._build_volume_mounts([volume]) == (["shared-models-pvc:/mnt/models:ro"], [])
 
     def test_pvc_volume_with_subpath(self, mock_docker):
-        """PVC volume with subPath should resolve via cached Mountpoint and produce bind mount."""
-        mock_docker.from_env.return_value = MagicMock()
+        """Older Docker APIs use the cached Mountpoint for the subpath bind."""
+        mock_docker.from_env.return_value.api._version = "1.44"
         service = DockerSandboxService(config=_app_config())
         volume = Volume(
             name="datasets",
@@ -4262,11 +4261,12 @@ class TestBuildVolumeBinds:
                 "Mountpoint": "/var/lib/docker/volumes/my-vol/_data",
             }
         }
-        binds = service._build_volume_binds([volume], pvc_inspect_cache=cache)
+        binds, mounts = service._build_volume_mounts([volume], pvc_inspect_cache=cache)
         assert binds == ["/var/lib/docker/volumes/my-vol/_data/datasets/train:/mnt/train:rw"]
+        assert not mounts
 
     def test_pvc_volume_with_subpath_readonly(self, mock_docker):
-        mock_docker.from_env.return_value = MagicMock()
+        mock_docker.from_env.return_value.api._version = "1.44"
         service = DockerSandboxService(config=_app_config())
         volume = Volume(
             name="datasets",
@@ -4282,8 +4282,9 @@ class TestBuildVolumeBinds:
                 "Mountpoint": "/var/lib/docker/volumes/my-vol/_data",
             }
         }
-        binds = service._build_volume_binds([volume], pvc_inspect_cache=cache)
+        binds, mounts = service._build_volume_mounts([volume], pvc_inspect_cache=cache)
         assert binds == ["/var/lib/docker/volumes/my-vol/_data/datasets/eval:/mnt/eval:ro"]
+        assert not mounts
 
     def test_mixed_host_and_pvc_volumes(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4302,7 +4303,8 @@ class TestBuildVolumeBinds:
                 read_only=True,
             ),
         ]
-        binds = service._build_volume_binds(volumes)
+        binds, mounts = service._build_volume_mounts(volumes)
+        assert not mounts
         assert len(binds) == 2
         assert "/data/work:/mnt/work:rw" in binds
         assert "my-shared-volume:/mnt/data:ro" in binds
@@ -4323,8 +4325,7 @@ class TestBuildVolumeBinds:
             read_only=False,
             sub_path="task-001",
         )
-        binds = service._build_volume_binds([volume])
-        assert binds == ["/mnt/ossfs/bucket-test-3/task-001:/mnt/data:rw"]
+        assert service._build_volume_mounts([volume]) == (["/mnt/ossfs/bucket-test-3/task-001:/mnt/data:rw"], [])
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
 class TestDockerVolumeValidation:
@@ -5322,6 +5323,7 @@ class TestDockerVolumeValidation:
     @pytest.mark.asyncio
     async def test_pvc_subpath_symlink_escape_rejected(self, mock_docker):
         mock_client = MagicMock()
+        mock_client.api._version = "1.44"
         mock_client.containers.list.return_value = []
         mock_client.api.inspect_volume.return_value = {
             "Name": "my-vol",
@@ -5363,6 +5365,7 @@ class TestDockerVolumeValidation:
     @pytest.mark.asyncio
     async def test_pvc_subpath_binds_resolved_to_mountpoint(self, mock_docker):
         mock_client = MagicMock()
+        mock_client.api._version = "1.44"
         mock_client.containers.list.return_value = []
         mock_client.api.inspect_volume.return_value = {
             "Name": "my-vol",
@@ -5404,6 +5407,65 @@ class TestDockerVolumeValidation:
         binds = host_config_call.kwargs["binds"]
         assert len(binds) == 1
         assert binds[0] == "/var/lib/docker/volumes/my-vol/_data/datasets/train:/mnt/train:ro"
+
+    @pytest.mark.asyncio
+    async def test_pvc_subpath_mounts_custom_volume_by_name(self, mock_docker):
+        mock_client = MagicMock()
+        mock_client.api._version = "1.45"
+        mock_client.containers.list.return_value = []
+        mountpoint = "/var/lib/docker/volumes/my-vol/_data"
+        mock_client.api.inspect_volume.return_value = {
+            "Name": "my-vol",
+            "Driver": "local",
+            "Mountpoint": mountpoint,
+            "Options": {"type": "none", "o": "bind", "device": "/srv/training"},
+        }
+        mock_client.api.create_host_config.side_effect = lambda **kwargs: HostConfig(
+            version="1.45", **kwargs
+        )
+        mock_client.api.create_container.return_value = {"Id": "cid"}
+        mock_docker.from_env.return_value = mock_client
+
+        service = DockerSandboxService(config=_app_config())
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            timeout=120,
+            resourceLimits=ResourceLimits(root={}),
+            entrypoint=["python"],
+            volumes=[
+                Volume(
+                    name="train-data",
+                    pvc=PVC(claim_name="my-vol"),
+                    mount_path="/mnt/train",
+                    read_only=True,
+                    sub_path="datasets/train",
+                )
+            ],
+        )
+
+        with (
+            patch.object(service, "_ensure_image_available"),
+            patch.object(service, "_prepare_sandbox_runtime"),
+            patch("opensandbox_server.services.docker.volumes.os.path.realpath") as realpath,
+        ):
+            # The server sees a different path layout than the daemon's mounted volume.
+            realpath.side_effect = lambda path, **_: (
+                "/srv/training/datasets/train" if path == f"{mountpoint}/datasets/train" else path
+            )
+            await service.create_sandbox(request)
+
+        host_config = mock_client.api.create_container.call_args.kwargs["host_config"]
+        assert "Binds" not in host_config
+        assert host_config["Mounts"] == [
+            {
+                "Type": "volume",
+                "Source": "my-vol",
+                "Target": "/mnt/train",
+                "ReadOnly": True,
+                "VolumeOptions": {"NoCopy": True, "Subpath": "datasets/train"},
+            }
+        ]
+        mock_client.api.inspect_volume.assert_called_once_with("my-vol")
 
     @pytest.mark.asyncio
     async def test_host_path_not_found_rejected(self, mock_docker):

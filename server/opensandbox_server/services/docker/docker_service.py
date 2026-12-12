@@ -819,9 +819,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             effective_gpu_count = None if requested_windows_profile else gpu_count
             effective_disk_quota = None if requested_windows_profile else disk_quota
 
-            # pvc_inspect_cache carries Docker volume inspect data from the
-            # validation phase, avoiding a redundant API call.
-            volume_binds = self._build_volume_binds(request.volumes, pvc_inspect_cache)
+            volume_binds, volume_mounts = self._build_volume_mounts(
+                request.volumes, pvc_inspect_cache
+            )
 
             host_config_kwargs: Dict[str, Any]
             exposed_ports: Optional[list[str]] = ["44772", "8080"]
@@ -953,6 +953,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             all_binds = list(self.app_config.docker.sandbox_binds or []) + (volume_binds or [])
             if all_binds:
                 host_config_kwargs["binds"] = all_binds
+            if volume_mounts:
+                host_config_kwargs["mounts"] = volume_mounts
             if requested_windows_profile:
                 host_config_kwargs = apply_windows_runtime_host_config_defaults(
                     host_config_kwargs,
