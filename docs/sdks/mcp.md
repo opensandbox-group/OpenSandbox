@@ -126,7 +126,7 @@ The MCP server exposes the tool set below, not the complete Python SDK. It does 
 
 ### Command Execution
 
-- `command_run`: run a command inside a sandbox
+- `command_run`: run a command inside a sandbox, with optional `timeout_seconds` and foreground `max_output_bytes` (defaults to 64 KiB, max 4 MiB; sets `truncated` and `omitted_bytes` when output exceeds the budget)
 - `command_get_status`: get a command's running state, exit code, and error
 - `command_get_logs`: read combined stdout/stderr of a background command, with an optional `cursor` for incremental reads
 - `command_interrupt`: interrupt a running command
