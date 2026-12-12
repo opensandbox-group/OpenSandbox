@@ -43,7 +43,7 @@ type CodeInterpretingController struct {
 
 type codeExecutionRunner interface {
 	CreateContext(ctx context.Context, req *runtime.CreateContextRequest) (string, error)
-	Execute(request *runtime.ExecuteCodeRequest) error
+	ExecuteContext(ctx context.Context, request *runtime.ExecuteCodeRequest) error
 	GetContext(session string) (runtime.CodeContext, error)
 	GetCommandStatus(session string) (*runtime.CommandStatus, error)
 	ListContext(language string) ([]runtime.CodeContext, error)
@@ -143,7 +143,7 @@ func (c *CodeInterpretingController) RunCode() {
 	// SSE headers are committed lazily on the first event write
 	// (see writeSingleEvent), so a synchronous error from Execute below can
 	// still be surfaced as a structured JSON error response.
-	err = codeRunner.Execute(runCodeRequest)
+	err = codeRunner.ExecuteContext(ctx, runCodeRequest)
 	if err != nil {
 		tracker.record("failure")
 		c.respondRunError(runCodeRequest.Hooks, tracker.done, fmt.Sprintf("error running codes %v", err))

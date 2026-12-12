@@ -261,6 +261,8 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
+A foreground command stops on the sandbox when its call is cancelled or its stream is closed before the command finishes. Start work that must outlive the call as a background command.
+
 Poll status and incremental logs. The command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```ts
@@ -705,8 +707,9 @@ Both `Sandbox` and `SandboxManager` own a scoped HTTP agent when running on Node
 
 The companion `@alibaba-group/opensandbox-code-interpreter` SDK also releases each
 code execution response reader when streaming finishes or fails. Leaving a
-`codes.runStream()` loop early cancels its response body; a rejected `codes.run()`
-handler also cancels the body and propagates the handler's error. Use
+`codes.runStream()` loop early cancels its response body, which also interrupts
+the execution on the sandbox; a rejected `codes.run()` handler also cancels the
+body and propagates the handler's error. Use
 `codes.interrupt(executionId)` to request interruption of a running code execution.
 
 ## Browser Notes

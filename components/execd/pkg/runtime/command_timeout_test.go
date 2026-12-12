@@ -18,7 +18,9 @@ package runtime
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -191,6 +193,45 @@ func testCommandDelayedInit(t *testing.T, exited func(int) bool) {
 				require.Equal(t, tc.exitCode, *got.ExitCode)
 				require.NotEmpty(t, got.Traceback)
 			}
+		})
+	}
+}
+
+func TestExecuteFollowsCallerContext(t *testing.T) {
+	for _, tc := range []struct {
+		language Language
+		finishes bool
+	}{
+		// A foreground command stops with its caller, such as a request
+		// whose client has disconnected.
+		{Command, false},
+		// A background command outlives the request that started it.
+		{BackgroundCommand, true},
+	} {
+		t.Run(string(tc.language), func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "finished")
+			c := NewController("", "")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := &ExecuteCodeRequest{Language: tc.language, Code: "sleep 0.5; touch " + marker}
+			req.SetDefaultHooks()
+			req.Hooks.OnExecuteInit = func(string) {
+				if tc.language == Command {
+					cancel()
+				}
+			}
+			require.NoError(t, c.ExecuteContext(ctx, req))
+			cancel()
+
+			if tc.finishes {
+				require.Eventually(t, func() bool {
+					_, err := os.Stat(marker)
+					return err == nil
+				}, 5*time.Second, 50*time.Millisecond)
+				return
+			}
+			time.Sleep(time.Second)
+			require.NoFileExists(t, marker)
 		})
 	}
 }

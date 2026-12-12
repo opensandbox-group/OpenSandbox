@@ -38,6 +38,9 @@ type fakeCodeRunner struct {
 	execute                func(request *runtime.ExecuteCodeRequest) error
 	runInBashSession       func(_ context.Context, _ *runtime.ExecuteCodeRequest) error
 	validateBashSessionCwd func(_, _ string) error
+
+	// executeCtx is the context of the last ExecuteContext call.
+	executeCtx context.Context
 }
 
 func (f *fakeCodeRunner) CreateContext(ctx context.Context, req *runtime.CreateContextRequest) (string, error) {
@@ -47,7 +50,8 @@ func (f *fakeCodeRunner) CreateContext(ctx context.Context, req *runtime.CreateC
 	return "", nil
 }
 
-func (f *fakeCodeRunner) Execute(request *runtime.ExecuteCodeRequest) error {
+func (f *fakeCodeRunner) ExecuteContext(ctx context.Context, request *runtime.ExecuteCodeRequest) error {
+	f.executeCtx = ctx
 	if f.execute != nil {
 		return f.execute(request)
 	}

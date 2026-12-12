@@ -267,6 +267,8 @@ Native argv execution requires an updated execd. See [command execution modes](/
 
 #### Background commands
 
+A foreground command stops on the sandbox when its call is cancelled or its stream is closed before the command finishes. Start work that must outlive the call as a background command.
+
 Poll status and incremental logs. Command timeout is separate from sandbox TTL. Each log read returns at most 16 MiB; follow the returned cursor until it stops advancing so a longer log is fully drained.
 
 ```csharp
