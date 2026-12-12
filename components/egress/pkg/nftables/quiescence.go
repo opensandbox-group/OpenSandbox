@@ -25,6 +25,10 @@ var ErrQuiesced = errors.New("nftables manager is quiesced")
 func (m *Manager) Quiesce() {
 	m.quiesced.Store(true)
 	m.mu.Lock()
+	m.failPendingGrantsLocked(ErrQuiesced)
+	m.waitGrantDrainLocked()
+	m.committedExpiry = nil
+	m.committedPruneAt = 0
 	m.mu.Unlock()
 }
 
