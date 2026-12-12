@@ -194,7 +194,7 @@ func (c *ConfinedView) MkdirAll(path string, perm os.FileMode) error {
 		return err
 	}
 	defer root.Close()
-	if err := root.MkdirAll(name, perm); err != nil {
+	if err := mkdirWithParents(root, name, perm); err != nil {
 		return err
 	}
 	return c.chownNew(root, name)

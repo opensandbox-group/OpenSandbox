@@ -473,6 +473,31 @@ func (m *MergedView) RemoveAll(path string) error {
 	return nil
 }
 
+// Separate parent creation from the leaf mkdir so a concurrent parent removal
+// cannot cause a restrictive leaf mode to be reused for missing ancestors.
+func mkdirWithParents(root *os.Root, path string, mode os.FileMode) error {
+	mkdirAll, mkdir, stat := os.MkdirAll, os.Mkdir, os.Stat
+	if root != nil {
+		mkdirAll, mkdir, stat = root.MkdirAll, root.Mkdir, root.Stat
+	}
+	if mode == 0o755 {
+		return mkdirAll(path, mode)
+	}
+	if info, err := stat(path); err == nil && info.IsDir() {
+		return nil
+	}
+	if err := mkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	err := mkdir(path, mode)
+	if errors.Is(err, fs.ErrExist) {
+		if info, statErr := stat(path); statErr == nil && info.IsDir() {
+			return nil
+		}
+	}
+	return err
+}
+
 // MkdirAll creates directories in upper.
 func (m *MergedView) MkdirAll(path string, perm os.FileMode) error {
 	if m.Mode == WorkspaceRO {
@@ -487,7 +512,7 @@ func (m *MergedView) MkdirAll(path string, perm os.FileMode) error {
 		return err
 	}
 	upperPath := m.resolveUpper(rel)
-	if err := os.MkdirAll(upperPath, perm); err != nil {
+	if err := mkdirWithParents(nil, upperPath, perm); err != nil {
 		return err
 	}
 	return os.Chown(upperPath, int(m.Uid), int(m.Gid))

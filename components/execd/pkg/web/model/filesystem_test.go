@@ -16,6 +16,7 @@ package model
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -90,12 +91,8 @@ func TestPermission_UnmarshalJSONRejectsStringMode(t *testing.T) {
 }
 
 func TestFileInfo_JSONRoundTrip(t *testing.T) {
-	want := FileInfo{
-		Path: "/tmp/file", Type: "file", Size: 42,
-		ModifiedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
-		CreatedAt:  time.Date(2026, 1, 1, 3, 4, 5, 0, time.UTC),
-		Permission: Permission{Owner: "alice", Group: "staff", Mode: 640},
-	}
+	var want FileInfo
+	setFileInfoField(t, reflect.ValueOf(&want).Elem(), "FileInfo", 1)
 	data, err := json.Marshal(want)
 	if err != nil {
 		t.Fatal(err)
@@ -104,8 +101,40 @@ func TestFileInfo_JSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got != want {
+	// ModeSet is request bookkeeping and has no JSON representation.
+	want.ModeSet = false
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("round trip = %+v, want %+v", got, want)
+	}
+}
+
+func setFileInfoField(t *testing.T, value reflect.Value, name string, seed int) {
+	t.Helper()
+	if value.Type() == reflect.TypeFor[time.Time]() {
+		value.Set(reflect.ValueOf(time.Unix(int64(seed), 0).UTC()))
+		return
+	}
+	switch value.Kind() {
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			field := value.Type().Field(i)
+			if field.IsExported() {
+				setFileInfoField(t, value.Field(i), name+"."+field.Name, i+1)
+			}
+		}
+	case reflect.Pointer:
+		value.Set(reflect.New(value.Type().Elem()))
+		setFileInfoField(t, value.Elem(), name, seed)
+	case reflect.String:
+		value.SetString(name)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value.SetInt(int64(seed))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		value.SetUint(uint64(seed))
+	case reflect.Bool:
+		value.SetBool(true)
+	default:
+		t.Fatalf("cannot populate %s of type %s", name, value.Type())
 	}
 }
 

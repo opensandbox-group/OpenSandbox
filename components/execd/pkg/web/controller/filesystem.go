@@ -127,7 +127,7 @@ func (c *FilesystemController) ChmodFiles() {
 	}
 
 	if err := validatePermissionModes(request); err != nil {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 
@@ -196,7 +196,7 @@ func (c *FilesystemController) MakeDirs() {
 	}
 
 	if err := validatePermissionModes(request); err != nil {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 

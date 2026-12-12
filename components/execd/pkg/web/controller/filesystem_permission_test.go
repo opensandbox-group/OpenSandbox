@@ -46,7 +46,7 @@ func assertInvalidPermissionMode(t *testing.T, rec *httptest.ResponseRecorder) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	var resp model.ErrorResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, model.ErrorCodeInvalidFileMetadata, resp.Code)
+	assert.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 }
 
 func TestFilesystemPermissionModesRejectInvalidBeforeChanges(t *testing.T) {

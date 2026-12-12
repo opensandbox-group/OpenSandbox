@@ -36,7 +36,7 @@ class Permission:
             4000/2000/1000 digits apply setuid/setgid/sticky bits. Explicit 0 requests mode 0000. Omitting mode skips chmod
             on permission updates and uses the creation default on mkdir. Ordinary mkdir applies explicit modes only to new
             targets. Isolated-session operations keep session ownership. Invalid digits or values outside this range return
-            400 INVALID_FILE_METADATA before any target changes. Example: 755.
+            400 INVALID_REQUEST_BODY before any target changes. Example: 755.
         owner (str | Unset): Owner name or decimal UID string on ordinary Unix filesystem routes Example: root.
         group (str | Unset): Group name or decimal GID string on ordinary Unix filesystem routes Example: root.
     """

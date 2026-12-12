@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
@@ -409,7 +410,7 @@ func (c *IsolatedSessionController) ChmodFiles() {
 	}
 
 	if err := validatePermissionModes(request); err != nil {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 
@@ -526,7 +527,7 @@ func (c *IsolatedSessionController) MakeDirs() {
 	}
 
 	if err := validatePermissionModes(request); err != nil {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 
@@ -543,8 +544,8 @@ func (c *IsolatedSessionController) MakeDirs() {
 	c.RespondSuccess(nil)
 }
 
-// makeIsolatedDir keeps the view's ownership policy and creation default, then
-// applies an explicit mode to a new target after MkdirAll has assigned ownership.
+// The view creates traversable parents. Limit a new target's access until the
+// view has assigned ownership and the final chmod can install special bits.
 func makeIsolatedDir(mv vfs.FS, dir string, perm model.Permission) error {
 	perm.ModeSet = perm.ModeSet || perm.Mode != 0
 	mode := os.FileMode(0o755)
@@ -556,16 +557,18 @@ func makeIsolatedDir(mv vfs.FS, dir string, perm model.Permission) error {
 		}
 	}
 	_, statErr := mv.Stat(dir)
-	existed := statErr == nil
-	creationMode := mode
-	if perm.ModeSet && mode == 0 {
-		// Keep missing parents traversable until the final target is chmod'd.
-		creationMode = 0o755
+	if statErr == nil {
+		// An overlay may materialize a lower-only directory in upper here.
+		return mv.MkdirAll(dir, mode)
 	}
-	if err := mv.MkdirAll(dir, creationMode); err != nil {
+	// A lower non-directory can be shadowed by an upper directory.
+	if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, syscall.ENOTDIR) {
+		return statErr
+	}
+	if err := mv.MkdirAll(dir, mode.Perm()&0o755); err != nil {
 		return err
 	}
-	if !existed && perm.ModeSet {
+	if perm.ModeSet {
 		return mv.Chmod(dir, mode)
 	}
 	return nil
