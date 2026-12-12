@@ -145,6 +145,7 @@ func (a *App) newWorkerRunCmd() *cobra.Command {
 	cmd.Flags().IntVar(&opts.Cycles, "cycles", 1, "Number of consecutive benchmark cycles to execute")
 	cmd.Flags().IntVar(&opts.Warmup, "warmup", 2, "Unmeasured warmup sandbox creations per suite (0 disables warmup)")
 	cmd.Flags().StringVar(&opts.TemplateID, "template-id", "", "Use this server-catalog template ID as-is; the worker will not create templates")
+	cmd.Flags().StringVar(&opts.EgressEchoHost, "egress-echo-host", "", "In-cluster Service DNS host (port 80) for egress-scale dataplane verification")
 	cmd.Flags().BoolVar(&opts.NoLeakAudit, "no-leak-audit", false, "Skip the post-run leak audit (run 'worker leak-audit' around several runs instead)")
 	cmd.Flags().DurationVar(&opts.LeakAuditGrace, "leak-audit-grace", collector.DefaultLeakAuditGracePeriod, "Grace period to wait for async CR finalizer cleanup during LeakAudit")
 	cmd.Flags().DurationVar(&opts.InterSuiteCooldown, "inter-suite-cooldown", defaultInterSuiteCooldown, "Cooldown duration after pool replenishment between consecutive suites (0 disables cooldown)")

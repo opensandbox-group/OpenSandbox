@@ -63,6 +63,7 @@ func RenderSummaryMarkdown(r *Report) string {
 
 	renderOverlayBDMarkdown(&b, suiteNames, r.Suites)
 	renderDensityRampMarkdown(&b, suiteNames, r.Suites)
+	renderEgressScaleMarkdown(&b, suiteNames, r.Suites)
 	renderRootfsOnlyRestoreMarkdown(&b, suiteNames, r.Suites)
 	renderErrorBreakdownMarkdown(&b, suiteNames, r.Suites)
 
@@ -322,6 +323,169 @@ func renderDensityRampMarkdown(b *strings.Builder, suiteNames []string, suites m
 		if scope, ok := s.Extra["measurement_scope"].(string); ok && scope != "" {
 			fmt.Fprintf(b, "### Dataplane Microbench Scope (`%s`)\n\n- Measurement scope: `%s` (in-sandbox absolute compute, cold/hot OverlayBD storage, and network baseline; not a host bare-metal relative overhead ratio).\n\n", name, scope)
 		}
+	}
+}
+
+type egressScaleLoadView struct {
+	EgressCPUCores            float64 `json:"egress_cpu_cores"`
+	EgressCPUThrottledPeriods int64   `json:"egress_cpu_throttled_periods"`
+	EgressCgroupMemMiB        float64 `json:"egress_cgroup_mem_mib"`
+	EgressGoRSSMiB            float64 `json:"egress_go_rss_mib"`
+	EgressMitmRSSMiB          float64 `json:"egress_mitm_rss_mib"`
+	EgressOpenFDs             int64   `json:"egress_open_fds"`
+	EgressNftFastLines        int64   `json:"egress_nft_fast_sandbox_lines"`
+	FastletCPUCores           float64 `json:"fastlet_cpu_cores"`
+	FastletRSSMiB             float64 `json:"fastlet_rss_mib"`
+	FastletGoroutines         float64 `json:"fastlet_goroutines"`
+}
+
+type egressScaleMarginalView struct {
+	ProbesSucceeded  int                  `json:"probes_succeeded"`
+	ProbesAttempted  int                  `json:"probes_attempted"`
+	APIAck           *LatencyDist         `json:"api_ack"`
+	FirstPing        *LatencyDist         `json:"first_ping"`
+	EgressOnRegTotal *LatencyDist         `json:"egress_on_registered_total"`
+	EgressDenyFirst  *LatencyDist         `json:"egress_deny_first"`
+	Load             *egressScaleLoadView `json:"load"`
+}
+
+type egressScaleWaveView struct {
+	Succeeded            int                  `json:"succeeded"`
+	TargetCount          int                  `json:"target_count"`
+	WaveWallMs           float64              `json:"wave_wall_ms"`
+	APIAck               *LatencyDist         `json:"api_ack"`
+	DataplaneVerified    int                  `json:"dataplane_verified"`
+	DataplaneProbed      int                  `json:"dataplane_probed"`
+	EffectiveWindowMaxMs *float64             `json:"effective_window_max_ms"`
+	PostAckDeltaMaxMs    *float64             `json:"post_ack_delta_max_ms"`
+	Load                 *egressScaleLoadView `json:"load"`
+}
+
+type egressScaleCombinedView struct {
+	TargetCount          int                  `json:"target_count"`
+	PolicySucceeded      int                  `json:"policy_succeeded"`
+	VaultSucceeded       int                  `json:"vault_succeeded"`
+	WaveWallMs           float64              `json:"wave_wall_ms"`
+	PolicyAPIAck         *LatencyDist         `json:"policy_api_ack"`
+	VaultAPIAck          *LatencyDist         `json:"vault_api_ack"`
+	EffectiveWindowMaxMs *float64             `json:"effective_window_max_ms"`
+	PostAckDeltaMaxMs    *float64             `json:"post_ack_delta_max_ms"`
+	Load                 *egressScaleLoadView `json:"load"`
+}
+
+type egressScaleTierView struct {
+	TargetCount        int                      `json:"target_count"`
+	LiveSandboxes      int                      `json:"live_sandboxes"`
+	SingleFastletPin   bool                     `json:"single_fastlet_pinned"`
+	MarginalPlusOne    *egressScaleMarginalView `json:"marginal_plus_one"`
+	PolicyAllowWave    *egressScaleWaveView     `json:"policy_allow_wave"`
+	VaultPatchWave     *egressScaleWaveView     `json:"vault_patch_wave"`
+	CombinedUpdateWave *egressScaleCombinedView `json:"combined_update_wave"`
+	PolicyRevokeWave   *egressScaleWaveView     `json:"policy_revoke_wave"`
+}
+
+func formatDistP50P99(d *LatencyDist) string {
+	if d == nil || d.Count == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f / %.1f", d.P50Ms, d.P99Ms)
+}
+
+func formatOptMs(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f", *v)
+}
+
+func renderEgressScaleMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
+	for _, name := range suiteNames {
+		s := suites[name]
+		if s.Extra == nil {
+			continue
+		}
+		rawTiers, ok := s.Extra["tiers"]
+		if !ok || rawTiers == nil {
+			continue
+		}
+		encoded, err := json.Marshal(rawTiers)
+		if err != nil {
+			continue
+		}
+		var tiers []egressScaleTierView
+		if err := json.Unmarshal(encoded, &tiers); err != nil || len(tiers) == 0 {
+			continue
+		}
+
+		fmt.Fprintf(b, "### Egress Scale Benchmark (`%s`)\n\n", name)
+		if pod, ok := s.Extra["target_fastlet_pod"].(string); ok && pod != "" {
+			node, _ := s.Extra["target_node"].(string)
+			fmt.Fprintf(b, "- Target single Fastlet/Egress pod: `%s` (node `%s`)\n\n", pod, node)
+		}
+
+		b.WriteString("#### Marginal `+1` Sandbox Create on `N` Live Sandboxes\n\n")
+		b.WriteString("| Live N | Probes OK | `+1` API ACK P50/P99 (ms) | `+1` First Ping P50/P99 (ms) | Egress OnReg P50/P99 (ms) | Egress CPU (cores) / Mem (MiB) | Egress Go / Mitm RSS (MiB) | Egress NFT Lines | Fastlet CPU (cores) / RSS (MiB) / Goroutines |\n")
+		b.WriteString("|---|---|---|---|---|---|---|---|---|\n")
+		for _, t := range tiers {
+			m := t.MarginalPlusOne
+			if m == nil {
+				continue
+			}
+			egCPU, egMem, egGo, egMitm, egNft, flCPU, flRSS, flGo := "-", "-", "-", "-", "-", "-", "-", "-"
+			if m.Load != nil {
+				egCPU = fmt.Sprintf("%.2f", m.Load.EgressCPUCores)
+				egMem = fmt.Sprintf("%.1f", m.Load.EgressCgroupMemMiB)
+				egGo = fmt.Sprintf("%.1f", m.Load.EgressGoRSSMiB)
+				egMitm = fmt.Sprintf("%.1f", m.Load.EgressMitmRSSMiB)
+				egNft = fmt.Sprintf("%d", m.Load.EgressNftFastLines)
+				flCPU = fmt.Sprintf("%.2f", m.Load.FastletCPUCores)
+				flRSS = fmt.Sprintf("%.1f", m.Load.FastletRSSMiB)
+				flGo = fmt.Sprintf("%.0f", m.Load.FastletGoroutines)
+			}
+			fmt.Fprintf(b, "| %d | %d/%d | %s | %s | %s | %s / %s | %s / %s | %s | %s / %s / %s |\n",
+				t.LiveSandboxes, m.ProbesSucceeded, m.ProbesAttempted,
+				formatDistP50P99(m.APIAck), formatDistP50P99(m.FirstPing), formatDistP50P99(m.EgressOnRegTotal),
+				egCPU, egMem, egGo, egMitm, egNft, flCPU, flRSS, flGo)
+		}
+		b.WriteString("\n")
+
+		b.WriteString("#### Concurrent `NetworkPolicy` & `CredentialVault` Update Waves\n\n")
+		b.WriteString("| Live N | Wave | OK / Total | Wave Wall (ms) | Per-Req ACK P50/P99 (ms) | Dataplane Eff Max (ms) | Post-ACK Δ Max (ms) | Egress CPU (cores) / Throttle | Egress Mem (MiB) |\n")
+		b.WriteString("|---|---|---|---|---|---|---|---|---|\n")
+		writeWaveRow := func(live int, label string, w *egressScaleWaveView) {
+			if w == nil {
+				return
+			}
+			egCPU, egThr, egMem := "-", "-", "-"
+			if w.Load != nil {
+				egCPU = fmt.Sprintf("%.2f", w.Load.EgressCPUCores)
+				egThr = fmt.Sprintf("%d", w.Load.EgressCPUThrottledPeriods)
+				egMem = fmt.Sprintf("%.1f", w.Load.EgressCgroupMemMiB)
+			}
+			fmt.Fprintf(b, "| %d | `%s` | %d/%d | %.1f | %s | %s | %s | %s / %s | %s |\n",
+				live, label, w.Succeeded, w.TargetCount, w.WaveWallMs,
+				formatDistP50P99(w.APIAck), formatOptMs(w.EffectiveWindowMaxMs), formatOptMs(w.PostAckDeltaMaxMs),
+				egCPU, egThr, egMem)
+		}
+		for _, t := range tiers {
+			writeWaveRow(t.LiveSandboxes, "policy-allow", t.PolicyAllowWave)
+			writeWaveRow(t.LiveSandboxes, "vault-patch", t.VaultPatchWave)
+			if c := t.CombinedUpdateWave; c != nil {
+				egCPU, egThr, egMem := "-", "-", "-"
+				if c.Load != nil {
+					egCPU = fmt.Sprintf("%.2f", c.Load.EgressCPUCores)
+					egThr = fmt.Sprintf("%d", c.Load.EgressCPUThrottledPeriods)
+					egMem = fmt.Sprintf("%.1f", c.Load.EgressCgroupMemMiB)
+				}
+				fmt.Fprintf(b, "| %d | `combined-2N` | P:%d V:%d / %d | %.1f | P:%s V:%s | %s | %s | %s / %s | %s |\n",
+					t.LiveSandboxes, c.PolicySucceeded, c.VaultSucceeded, c.TargetCount, c.WaveWallMs,
+					formatDistP50P99(c.PolicyAPIAck), formatDistP50P99(c.VaultAPIAck),
+					formatOptMs(c.EffectiveWindowMaxMs), formatOptMs(c.PostAckDeltaMaxMs),
+					egCPU, egThr, egMem)
+			}
+			writeWaveRow(t.LiveSandboxes, "policy-revoke", t.PolicyRevokeWave)
+		}
+		b.WriteString("\n")
 	}
 }
 

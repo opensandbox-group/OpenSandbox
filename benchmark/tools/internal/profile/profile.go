@@ -185,6 +185,7 @@ type SuitesSpec struct {
 	DataplaneMicrobench *DataplaneMicrobenchSuiteSpec `yaml:"dataplaneMicrobench,omitempty" json:"dataplaneMicrobench,omitempty"`
 	NoisyNeighbor       *NoisyNeighborSuiteSpec       `yaml:"noisyNeighbor,omitempty" json:"noisyNeighbor,omitempty"`
 	RolloutDisruption   *RolloutDisruptionSuiteSpec   `yaml:"rolloutDisruption,omitempty" json:"rolloutDisruption,omitempty"`
+	EgressScale         *EgressScaleSuiteSpec         `yaml:"egressScale,omitempty" json:"egressScale,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
 }
 
@@ -342,6 +343,23 @@ type RolloutDisruptionSuiteSpec struct {
 	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
 	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
 	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+}
+
+type EgressScaleSuiteSpec struct {
+	Steps                     []int    `yaml:"steps,omitempty" json:"steps,omitempty"`
+	BatchCreateConcurrency    int      `yaml:"batchCreateConcurrency,omitempty" json:"batchCreateConcurrency,omitempty"`
+	MaxBatchFailureRate       float64  `yaml:"maxBatchFailureRate,omitempty" json:"maxBatchFailureRate,omitempty"`
+	MarginalProbeCount        int      `yaml:"marginalProbeCount,omitempty" json:"marginalProbeCount,omitempty"`
+	UpdateWaveConcurrency     int      `yaml:"updateWaveConcurrency,omitempty" json:"updateWaveConcurrency,omitempty"`
+	EnforcementProbeCount     int      `yaml:"enforcementProbeCount,omitempty" json:"enforcementProbeCount,omitempty"`
+	EnforcementPollIntervalMs int      `yaml:"enforcementPollIntervalMs,omitempty" json:"enforcementPollIntervalMs,omitempty"`
+	EnforcementTimeoutSeconds int      `yaml:"enforcementTimeoutSeconds,omitempty" json:"enforcementTimeoutSeconds,omitempty"`
+	EchoServiceHost           string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort            int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	ReadinessPollMs           int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	SandboxTimeoutSeconds     int      `yaml:"sandboxTimeoutSeconds,omitempty" json:"sandboxTimeoutSeconds,omitempty"`
+	SkipSingleNodeIsolation   bool     `yaml:"skipSingleNodeIsolation,omitempty" json:"skipSingleNodeIsolation,omitempty"`
+	TraceSamplerArg           *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 // Load reads and validates a BenchmarkProfile from a file path.
@@ -536,6 +554,38 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		}
 		if rd.ReadinessPollMs == 0 {
 			rd.ReadinessPollMs = 10
+		}
+	}
+	if es := p.Suites.EgressScale; es != nil {
+		if len(es.Steps) == 0 {
+			es.Steps = []int{32, 128, 512, 999}
+		}
+		if es.BatchCreateConcurrency == 0 {
+			es.BatchCreateConcurrency = 32
+		}
+		if es.MaxBatchFailureRate == 0 {
+			es.MaxBatchFailureRate = 0.05
+		}
+		if es.MarginalProbeCount == 0 {
+			es.MarginalProbeCount = 5
+		}
+		if es.EnforcementProbeCount == 0 {
+			es.EnforcementProbeCount = 4
+		}
+		if es.EnforcementPollIntervalMs == 0 {
+			es.EnforcementPollIntervalMs = 25
+		}
+		if es.EnforcementTimeoutSeconds == 0 {
+			es.EnforcementTimeoutSeconds = 45
+		}
+		if es.EchoListenPort == 0 {
+			es.EchoListenPort = 18088
+		}
+		if es.ReadinessPollMs == 0 {
+			es.ReadinessPollMs = 10
+		}
+		if es.SandboxTimeoutSeconds == 0 {
+			es.SandboxTimeoutSeconds = 3600
 		}
 	}
 }
@@ -796,6 +846,29 @@ func (p *BenchmarkProfile) Validate() error {
 			}
 		}
 	}
+	if es := p.Suites.EgressScale; es != nil {
+		validateSampler("egressScale", es.TraceSamplerArg)
+		for i, st := range es.Steps {
+			if st <= 0 {
+				errs = append(errs, fmt.Errorf("suites.egressScale.steps[%d] must be > 0, got %d", i, st))
+			}
+		}
+		if es.BatchCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.batchCreateConcurrency must be >= 0, got %d", es.BatchCreateConcurrency))
+		}
+		if es.MaxBatchFailureRate < 0 || es.MaxBatchFailureRate > 1 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.maxBatchFailureRate must be in [0, 1], got %v", es.MaxBatchFailureRate))
+		}
+		if es.MarginalProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.marginalProbeCount must be >= 0, got %d", es.MarginalProbeCount))
+		}
+		if es.UpdateWaveConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.updateWaveConcurrency must be >= 0, got %d", es.UpdateWaveConcurrency))
+		}
+		if es.EnforcementProbeCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.egressScale.enforcementProbeCount must be >= 0, got %d", es.EnforcementProbeCount))
+		}
+	}
 
 	return errors.Join(errs...)
 }
@@ -846,6 +919,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "rollout-disruption":
 		if p.Suites.RolloutDisruption != nil && p.Suites.RolloutDisruption.TraceSamplerArg != nil {
 			return *p.Suites.RolloutDisruption.TraceSamplerArg
+		}
+	case "egress-scale":
+		if p.Suites.EgressScale != nil && p.Suites.EgressScale.TraceSamplerArg != nil {
+			return *p.Suites.EgressScale.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg
