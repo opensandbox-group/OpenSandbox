@@ -28,7 +28,8 @@ import pytest
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.models.filesystem import WriteEntry
+from opensandbox.exceptions import SandboxApiException
+from opensandbox.models.filesystem import MoveEntry, WriteEntry
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.isolated_filesystem_adapter import (
     IsolatedFilesystemAdapterSync,
@@ -38,25 +39,29 @@ SESSION_ID = "12345678-1234-5678-1234-567812345678"
 
 
 class _CaptureAsyncTransport(httpx.AsyncBaseTransport):
-    def __init__(self) -> None:
+    def __init__(self, status_code: int = 200, content: bytes = b"{}") -> None:
         self.request: httpx.Request | None = None
         self.body: bytes = b""
+        self.status_code = status_code
+        self.content = content
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.request = request
         self.body = await request.aread()
-        return httpx.Response(200, request=request, content=b"{}")
+        return httpx.Response(self.status_code, request=request, content=self.content)
 
 
 class _CaptureSyncTransport(httpx.BaseTransport):
-    def __init__(self) -> None:
+    def __init__(self, status_code: int = 200, content: bytes = b"{}") -> None:
         self.request: httpx.Request | None = None
         self.body: bytes = b""
+        self.status_code = status_code
+        self.content = content
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self.request = request
         self.body = request.read()
-        return httpx.Response(200, request=request, content=b"{}")
+        return httpx.Response(self.status_code, request=request, content=self.content)
 
 
 def _endpoint() -> SandboxEndpoint:
@@ -108,3 +113,49 @@ def test_sync_write_files_encodes_str_with_declared_encoding() -> None:
     )
     payload = _multipart_file_bytes(transport.body)
     assert payload == "café".encode("latin-1")
+
+
+# The server's error body for a failed move reaches the caller: a JSON error
+# keeps its code and message, and anything else falls back to the raw body.
+MOVE_ERRORS = [
+    (
+        400,
+        b'{"code":"INVALID_REQUEST_BODY","message":"destination path already exists: /b"}',
+        "INVALID_REQUEST_BODY",
+        "destination path already exists: /b",
+    ),
+    (500, b"rename failed", "UNEXPECTED_RESPONSE", "rename failed"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "content", "code", "message"), MOVE_ERRORS)
+async def test_async_move_files_reports_server_error(
+    status: int, content: bytes, code: str, message: str
+) -> None:
+    transport = _CaptureAsyncTransport(status, content)
+    config = ConnectionConfig(domain="localhost:8080", transport=transport)
+    adapter = IsolatedFilesystemAdapter(config, _endpoint(), SESSION_ID)
+
+    with pytest.raises(SandboxApiException) as exc_info:
+        await adapter.move_files([MoveEntry(source="/a", destination="/b")])
+
+    assert exc_info.value.status_code == status
+    assert exc_info.value.error.code == code
+    assert message in str(exc_info.value)
+
+
+@pytest.mark.parametrize(("status", "content", "code", "message"), MOVE_ERRORS)
+def test_sync_move_files_reports_server_error(
+    status: int, content: bytes, code: str, message: str
+) -> None:
+    transport = _CaptureSyncTransport(status, content)
+    config = ConnectionConfigSync(domain="localhost:8080", transport=transport)
+    adapter = IsolatedFilesystemAdapterSync(config, _endpoint(), SESSION_ID)
+
+    with pytest.raises(SandboxApiException) as exc_info:
+        adapter.move_files([MoveEntry(source="/a", destination="/b")])
+
+    assert exc_info.value.status_code == status
+    assert exc_info.value.error.code == code
+    assert message in str(exc_info.value)
