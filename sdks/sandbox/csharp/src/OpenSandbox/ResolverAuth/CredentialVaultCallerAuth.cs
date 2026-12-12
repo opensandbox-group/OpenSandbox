@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -467,6 +468,8 @@ public sealed class JwksClient : IDisposable
 
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        // Require TLS Web Server Authentication EKU (reject clientAuth-only certs signed by the pinned CA).
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
 
         // Preserve any intermediate certificates sent by the server during TLS handshake.
         if (sslChain is not null)

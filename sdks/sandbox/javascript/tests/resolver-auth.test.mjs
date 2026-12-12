@@ -201,6 +201,50 @@ test("JWKSClient lifecycle, 15m refresh, 404/503, singleflight, and concurrency 
   assert.ok(maxActive <= 2);
   assert.equal(conc.jwksFetchCount, 3);
   await conc.close();
+
+  // Caller-supplied Set for allowedAlgs must still normalize allowedPools, default issuer, and validate alg allowlist.
+  const poolKid = "pool.pool-a.v1";
+  const poolJwk = await pubJwk(publicKey, poolKid);
+  const poolTok = await mintEs512(privateKey, poolKid, aud, nowSec);
+  const setAuth = new CredentialVaultCallerAuth({
+    jwksBase: "https://server.internal/v1/credential-vault",
+    expectedAud: aud,
+    allowedPools: ["pool-a"],
+    allowedAlgs: new Set(["ES512"]),
+    now: () => nowSec,
+    transport: async () => ({ status: 200, body: new TextEncoder().encode(JSON.stringify({ keys: [poolJwk] })) }),
+  });
+  assert.equal(await setAuth.verifyCaller(poolTok, { documentSubject: "sbx-1" }), "sbx-1");
+  await setAuth.close();
+
+  assert.equal(
+    await verifyCredential(poolTok, {
+      jwk: poolJwk,
+      documentSubject: "sbx-1",
+      config: {
+        jwksBase: "https://server.internal/v1/credential-vault",
+        expectedAudience: aud,
+        allowedPools: null,
+        allowedAlgs: new Set(["ES512"]),
+      },
+      now: nowSec,
+    }),
+    "sbx-1",
+  );
+  await assert.rejects(
+    () =>
+      verifyCredential(poolTok, {
+        jwk: poolJwk,
+        documentSubject: "sbx-1",
+        config: {
+          jwksBase: "https://server.internal/v1/credential-vault",
+          expectedAudience: aud,
+          allowedAlgs: new Set(["HS256"]),
+        },
+        now: nowSec,
+      }),
+    /allowedAlgs/,
+  );
 });
 
 test("JWKSClient real HTTPS with CA pinning and no redirects", async () => {

@@ -74,13 +74,20 @@ export type ParsedKid = ParsedSidecarKid | ParsedPoolKid;
 
 export function parseKid(kid: string): ParsedKid | null {
   if (typeof kid !== "string") return null;
-  const sbx = SIDECAR_KID_RE.exec(kid);
-  if (sbx) {
-    return { kind: "sidecar", raw: kid, scope: sbx[1]!, sandboxId: sbx[2]!, incarnation: sbx[3]! };
+  if (kid.startsWith("sbx.")) {
+    const sbx = SIDECAR_KID_RE.exec(kid);
+    if (sbx) {
+      return { kind: "sidecar", raw: kid, scope: sbx[1]!, sandboxId: sbx[2]!, incarnation: sbx[3]! };
+    }
+    return null;
   }
-  const poolMatch = POOL_KID_RE.exec(kid);
-  if (poolMatch && poolMatch[1]!.length <= MAX_POOL_NAME_LEN) {
-    return { kind: "pool", raw: kid, pool: poolMatch[1]!, version: `v${poolMatch[2]!}` };
+  if (kid.startsWith("pool.")) {
+    const vIdx = kid.lastIndexOf(".v");
+    if (vIdx <= 5 || vIdx - 5 > MAX_POOL_NAME_LEN) return null;
+    const poolMatch = POOL_KID_RE.exec(kid);
+    if (poolMatch && poolMatch[1]!.length <= MAX_POOL_NAME_LEN) {
+      return { kind: "pool", raw: kid, pool: poolMatch[1]!, version: `v${poolMatch[2]!}` };
+    }
   }
   return null;
 }
@@ -102,7 +109,8 @@ export function canonicalResolverAudience(endpoint: string): string {
   }
   const rest = trimmed.slice(schemeSep + 3);
   const slashIdx = rest.indexOf("/");
-  if ((slashIdx === -1 ? rest : rest.slice(0, slashIdx)).includes("@")) {
+  const rawAuthority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  if (rawAuthority.includes("@")) {
     throw new Error("Resolver endpoint must not carry userinfo");
   }
 
@@ -115,8 +123,16 @@ export function canonicalResolverAudience(endpoint: string): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error("Resolver endpoint must not carry userinfo");
   }
-  const rawHost = parsed.hostname.toLowerCase();
-  if (!rawHost) throw new Error(`Resolver endpoint missing host: ${JSON.stringify(endpoint)}`);
+  const parsedHost = parsed.hostname.toLowerCase();
+  if (!parsedHost) throw new Error(`Resolver endpoint missing host: ${JSON.stringify(endpoint)}`);
+  // Preserve configured bracketed IPv6 literal spelling to match Go egress signing.
+  let rawHost = parsedHost;
+  if (rawAuthority.startsWith("[")) {
+    const closeIdx = rawAuthority.indexOf("]");
+    if (closeIdx > 1) {
+      rawHost = rawAuthority.slice(0, closeIdx + 1).toLowerCase();
+    }
+  }
   if (scheme === "http" && !LOOPBACK_HOSTS.has(rawHost)) {
     throw new Error(`Plaintext http:// resolver endpoint must target loopback: ${JSON.stringify(endpoint)}`);
   }
@@ -176,13 +192,20 @@ export interface VerifyCredentialOptions {
   readonly now: number;
 }
 
-function normalizeConfig(config: VerifierConfig | NormalizedVerifierConfig): NormalizedVerifierConfig {
-  if (config.allowedAlgs instanceof Set) return config as NormalizedVerifierConfig;
+const NORMALIZED_CONFIG = Symbol("opensandbox.normalizedVerifierConfig");
+
+interface InternalNormalizedConfig extends NormalizedVerifierConfig {
+  readonly [NORMALIZED_CONFIG]: true;
+}
+
+function normalizeConfig(config: VerifierConfig | NormalizedVerifierConfig): InternalNormalizedConfig {
+  if (NORMALIZED_CONFIG in config) return config as InternalNormalizedConfig;
   const allowedAlgs = new Set<string>(config.allowedAlgs ?? DEFAULT_ALLOWED_ALGS);
   if (allowedAlgs.size === 0 || [...allowedAlgs].some((a) => !SUPPORTED_ALGS.has(a))) {
     throw new Error(`allowedAlgs must be a non-empty subset of ${JSON.stringify([...SUPPORTED_ALGS])}`);
   }
   return {
+    [NORMALIZED_CONFIG]: true,
     jwksBase: config.jwksBase,
     expectedIssuer: config.expectedIssuer ?? DEFAULT_ISSUER,
     expectedAudience: config.expectedAudience,

@@ -223,6 +223,7 @@ func main() {
 			{Endpoint: "http://localhost:80/", Expected: "credential-resolver@http://localhost"},
 			{Endpoint: "http://localhost:0080/", Expected: "credential-resolver@http://localhost"},
 			{Endpoint: "http://[::1]:80/api", Expected: "credential-resolver@http://[::1]/api"},
+			{Endpoint: "https://[0:0:0:0:0:0:0:1]/vault", Expected: "credential-resolver@https://[0:0:0:0:0:0:0:1]/vault"},
 		},
 		InvalidAudienceCases: []string{
 			"http://resolver.internal",
@@ -247,6 +248,7 @@ func main() {
 				"pool.a.v0",
 				"pool.pool-a.v1\n",
 				"sbx.default.sbx-1.a1b2c3d4e5f6\n",
+				"pool." + strings.Repeat("a.", 1500) + "a.v1",
 			},
 		},
 		Keys: map[string]jwkItem{

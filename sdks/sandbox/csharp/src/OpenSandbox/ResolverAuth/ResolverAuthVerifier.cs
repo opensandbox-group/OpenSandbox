@@ -170,10 +170,19 @@ public static class ResolverAuthVerifier
             return new ParsedSidecarKid(kid!, sidecar.Groups[1].Value, sidecar.Groups[2].Value, sidecar.Groups[3].Value);
         }
 
-        var poolMatch = PoolKidRegex.Match(kid);
-        if (poolMatch.Success && poolMatch.Groups[1].Value.Length <= MaxPoolNameLen)
+        if (kid!.StartsWith("pool.", StringComparison.Ordinal))
         {
-            return new ParsedPoolKid(kid!, poolMatch.Groups[1].Value, "v" + poolMatch.Groups[2].Value);
+            var vIdx = kid.LastIndexOf(".v", StringComparison.Ordinal);
+            if (vIdx <= 5 || vIdx - 5 > MaxPoolNameLen)
+            {
+                return null;
+            }
+
+            var poolMatch = PoolKidRegex.Match(kid);
+            if (poolMatch.Success && poolMatch.Groups[1].Value.Length <= MaxPoolNameLen)
+            {
+                return new ParsedPoolKid(kid, poolMatch.Groups[1].Value, "v" + poolMatch.Groups[2].Value);
+            }
         }
 
         return null;
@@ -208,7 +217,8 @@ public static class ResolverAuthVerifier
 
         var afterScheme = trimmed.Substring(schemeSep + 3);
         var slashIdx = afterScheme.IndexOf('/');
-        if ((slashIdx < 0 ? afterScheme : afterScheme.Substring(0, slashIdx)).IndexOf('@') >= 0)
+        var rawAuthority = slashIdx < 0 ? afterScheme : afterScheme.Substring(0, slashIdx);
+        if (rawAuthority.IndexOf('@') >= 0)
         {
             throw new ArgumentException("Resolver endpoint must not carry userinfo", nameof(endpoint));
         }
@@ -227,14 +237,25 @@ public static class ResolverAuthVerifier
             throw new ArgumentException($"Resolver endpoint missing host: {endpoint}", nameof(endpoint));
         }
 
-        if (scheme == "http" && !LoopbackHosts.Contains(bareHost))
+        // Preserve the configured bracketed IPv6 literal spelling to match Go egress signing.
+        var hostLiteral = bareHost;
+        if (rawAuthority.StartsWith("[", StringComparison.Ordinal))
+        {
+            var closeBracket = rawAuthority.IndexOf(']');
+            if (closeBracket > 1)
+            {
+                hostLiteral = rawAuthority.Substring(1, closeBracket - 1).ToLowerInvariant();
+            }
+        }
+
+        if (scheme == "http" && !LoopbackHosts.Contains(hostLiteral))
         {
             throw new ArgumentException($"Plaintext http:// resolver endpoint must target loopback: {endpoint}", nameof(endpoint));
         }
 
         var port = uri.Port;
         var omitPort = port <= 0 || (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
-        var hostDisplay = bareHost.IndexOf(':') >= 0 ? $"[{bareHost}]" : bareHost;
+        var hostDisplay = hostLiteral.IndexOf(':') >= 0 ? $"[{hostLiteral}]" : hostLiteral;
         var authority = omitPort ? hostDisplay : $"{hostDisplay}:{port.ToString(CultureInfo.InvariantCulture)}";
         // Uri.AbsolutePath percent-encodes non-ASCII UTF-8 bytes per RFC 3986.
         var encodedPath = uri.AbsolutePath.TrimEnd('/');
