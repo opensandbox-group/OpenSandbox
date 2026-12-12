@@ -523,8 +523,13 @@ func (v *Store) validateCandidate(credentials map[string]record, bindings map[st
 	if len(bindings) > 0 && pol == nil {
 		return fmt.Errorf("credential vault bindings require an egress policy")
 	}
-	if len(bindings) > 0 && pol.DefaultAction != policy.ActionDeny {
-		log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
+	if len(bindings) > 0 {
+		if err := pol.ValidateClassicDomainPorts(); err != nil {
+			return fmt.Errorf("invalid egress policy: %w", err)
+		}
+		if pol.DefaultAction != policy.ActionDeny {
+			log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
+		}
 	}
 	if err := v.validateExchangeAdmission(credentials); err != nil {
 		return err
@@ -1268,6 +1273,11 @@ func explicitAllowCoversHost(pol *policy.NetworkPolicy, host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" {
 		return false
+	}
+	if pol.HasDomainPorts() {
+		// No scheme port is supplied here. Use the same portless selector
+		// proof as FreezeForPolicy, not DNS admission for one probe name.
+		return pol.AllowsEntireHostSelector(host)
 	}
 	if strings.HasPrefix(host, "*.") {
 		return pol.Evaluate("probe."+strings.TrimPrefix(host, "*.")) == policy.ActionAllow

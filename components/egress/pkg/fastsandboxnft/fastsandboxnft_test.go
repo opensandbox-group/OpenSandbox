@@ -1645,3 +1645,70 @@ func TestReRegistrationGatewayFamilyAndMappedIPv4(t *testing.T) {
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_input_v6 { fd00::5 : jump subj_s_u_1_in }")
 	require.Contains(t, script, "add element inet opensandbox-fast-sandbox mitm_gw_drop_v6 { fd00::5 . fd00::1 }")
 }
+
+func TestFastSandboxRejectsDomainPortPolicies(t *testing.T) {
+	runner := &fakeRunner{}
+	a := NewApplier(runner.Run)
+	ctx := context.Background()
+	s := subject.FromSandboxUID("u-1")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, testSlot("u-1", "10.0.0.5")))
+	plain, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"8.8.8.8"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicy(ctx, s, plain))
+
+	scoped, err := policy.ParseClassicPolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com","ports":[443]}]}`)
+	require.NoError(t, err)
+	before := runner.count()
+	err = a.ApplyPolicy(ctx, s, scoped)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: scoped})
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Mutating an already-parsed portless rule to add Ports must still fail closed.
+	mutated, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	require.NoError(t, err)
+	mutated.Egress[0].Ports = []int{443}
+	err = a.ApplyPolicy(ctx, s, mutated)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: mutated})
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Hand-constructed struct-literal domain-port rules must also fail closed as unsupported.
+	literalScoped := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionDeny, Target: "api.example.com", Ports: []int{443}},
+		},
+	}
+	err = a.ApplyPolicy(ctx, s, literalScoped)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(ctx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: literalScoped})
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	require.Equal(t, before, runner.count(), "rejected domain-port policies must not submit nft scripts")
+
+	// Pre-run unknown-subject and rejected-lease failures also report ApplyUnchanged while preserving sentinel errors.
+	err = a.ApplyPolicy(ctx, subject.FromSandboxUID("ghost"), plain)
+	require.ErrorIs(t, err, ErrUnknownSubject)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.AddResolvedIPs(ctx, s, "denied.example.com", []nftables.ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: time.Minute}})
+	require.ErrorIs(t, err, ErrLeaseRejected)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+
+	// Canceled contexts must fail fast as ApplyUnchanged before validating policies.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	beforeCancel := runner.count()
+	err = a.ApplyPolicy(canceledCtx, s, literalScoped)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	err = a.ApplyAlwaysRulesReload(canceledCtx, []policy.PortRange{{Lo: 1, Hi: 21}}, map[subject.Subject]*policy.NetworkPolicy{s: literalScoped})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, nftables.ApplyUnchanged, nftables.ApplyEffectOf(err))
+	require.Equal(t, beforeCancel, runner.count())
+}

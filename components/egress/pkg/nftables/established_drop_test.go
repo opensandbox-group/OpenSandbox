@@ -838,3 +838,55 @@ func TestPortlessIPPolicy_CachedAllowsAndZonedLiteral(t *testing.T) {
 	fe80 := netip.MustParsePrefix("fe80::/126")
 	require.Equal(t, []netip.Prefix{fe80}, removedPrefixParts(&ipPol, fe80))
 }
+
+func TestApplyStatic_RejectsDomainPortPoliciesUntilScopedBackendLands(t *testing.T) {
+	m, scripts := recordingManager()
+	scoped, err := policy.ParseClassicPolicy(`{"egress":[{"action":"allow","target":"api.example.com","ports":[443]}]}`)
+	require.NoError(t, err)
+	plain := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+
+	err = m.ApplyStatic(context.Background(), scoped)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	require.Empty(t, *scripts)
+
+	_, err = m.ApplyStaticComputingEstablishedDrops(context.Background(), scoped, plain)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	require.Empty(t, *scripts)
+
+	// Mutating an already-parsed portless rule to add Ports must still fail closed.
+	mutated := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	mutated.Egress[0].Ports = []int{443}
+	err = m.ApplyStatic(context.Background(), mutated)
+	require.ErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	require.Empty(t, *scripts)
+
+	// Malformed Classic domain-port semantics must fail semantic validation, not ErrDomainPortsUnsupported.
+	badScopedDeny := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress:        []policy.EgressRule{{Action: policy.ActionDeny, Target: "api.example.com", Ports: []int{443}}},
+	}
+	err = m.ApplyStatic(context.Background(), badScopedDeny)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	_, err = m.ApplyStaticComputingEstablishedDrops(context.Background(), badScopedDeny, plain)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, policy.ErrDomainPortsUnsupported)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	require.Empty(t, *scripts)
+
+	// Quiescence and context cancellation take precedence over policy validation.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	invalidPort := &policy.NetworkPolicy{DefaultAction: policy.ActionDeny, Egress: []policy.EgressRule{{Action: policy.ActionAllow, Target: "api.example.com", Ports: []int{70000}}}}
+	err = m.ApplyStatic(canceledCtx, invalidPort)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+	m.Quiesce()
+	err = m.ApplyStatic(context.Background(), invalidPort)
+	require.ErrorIs(t, err, ErrQuiesced)
+	require.Equal(t, ApplyUnchanged, ApplyEffectOf(err))
+}

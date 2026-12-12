@@ -99,7 +99,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	if m.domainPolicy == nil {
 		return fmt.Errorf("no nftables policy applied; dropping resolved domain %q", domain)
 	}
-	if domain == "" || m.domainPolicy.Evaluate(domain) != policy.ActionAllow {
+	if domain == "" || !m.domainPolicy.DomainPermissions(domain).Unrestricted {
 		return fmt.Errorf("resolved domain %q is no longer allowed", domain)
 	}
 	if m.domainPolicy.DefaultAction == policy.ActionAllow || len(ips) == 0 {

@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
 func TestPolicySnapshotPreservesRenderedVault(t *testing.T) {
@@ -107,6 +109,44 @@ func TestPolicySnapshotRevalidatesWholeVault(t *testing.T) {
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "secret-token")
 	}
+	mixed, err := policy.ParseClassicPolicy(`{"egress":[{"action":"allow","target":"*.example.com","ports":[443]},{"action":"deny","target":"private.example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, mixed.ValidateClassicDomainPorts())
+	_, err = NewStore(nil, nil).PrepareCreate(req, mixed)
+	require.Error(t, err, "one allowed probe is not proof for the whole binding")
+	_, err = store.FreezeForPolicy(mixed)
+	require.ErrorIs(t, err, ErrInvalidCandidate)
+	// Mutating an already-parsed portless allow to add Ports must not bypass via stale index.
+	mutated := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	mutated.Egress[0].Ports = []int{443}
+	_, err = NewStore(nil, nil).PrepareCreate(req, mutated)
+	require.Error(t, err)
+	_, err = store.FreezeForPolicy(mutated)
+	require.ErrorIs(t, err, ErrInvalidCandidate)
+	// Same stale-index check for an exact-domain binding.
+	exactStore := NewStore(nil, nil)
+	exactAllow := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	exactReq := testCredentialVaultRequest()
+	exactReq.Bindings[0].Match.Hosts = []string{"api.example.com"}
+	exactMutation, err := exactStore.PrepareCreate(exactReq, exactAllow)
+	require.NoError(t, err)
+	_, err = exactMutation.ActiveSnapshot(context.Background())
+	require.NoError(t, err)
+	_, err = exactStore.CommitCandidate(exactMutation)
+	require.NoError(t, err)
+	exactMutated := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	exactMutated.Egress[0].Ports = []int{443}
+	_, err = NewStore(nil, nil).PrepareCreate(exactReq, exactMutated)
+	require.Error(t, err)
+	_, err = exactStore.FreezeForPolicy(exactMutated)
+	require.ErrorIs(t, err, ErrInvalidCandidate)
+	// Invalid Classic scoped semantics (e.g. domain deny with ports) must fail even alongside a portless allow.
+	invalidScoped, err := policy.ParseClassicPolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"},{"action":"deny","target":"api.example.com","ports":[443]}]}`)
+	require.NoError(t, err)
+	_, err = NewStore(nil, nil).PrepareCreate(req, invalidScoped)
+	require.Error(t, err)
+	_, err = store.FreezeForPolicy(invalidScoped)
+	require.ErrorIs(t, err, ErrInvalidCandidate)
 	_, err = store.FreezeForPolicy(allow)
 	require.NoError(t, err)
 }

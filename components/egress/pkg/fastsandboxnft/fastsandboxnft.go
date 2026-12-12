@@ -347,16 +347,22 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: err}
+	}
 	inst, ok := a.subjects[s]
 	if !ok {
-		return ErrUnknownSubject
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: ErrUnknownSubject}
 	}
 	if pol == nil {
 		pol = policy.DefaultDenyPolicy()
 	}
+	if pol.HasDomainPorts() {
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
+	}
 	var b strings.Builder
 	if err := writeSubjectPolicySwapFragment(&b, s, pol, a.opts.MitmRedirectPort); err != nil {
-		return err
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: err}
 	}
 	if _, err := a.run(ctx, b.String()); err != nil {
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
@@ -384,13 +390,13 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
 	if !ok {
-		return ErrUnknownSubject
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: ErrUnknownSubject}
 	}
 	// Serialized with ApplyAlwaysRulesReload; inst.pol carries the always
-	// overlay and Evaluate is what the DNS selector used at query time.
+	// overlay and only Unrestricted rules may populate whole-IP sets.
 	// Deny-first subjects admit no leases.
-	if inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
-		return ErrLeaseRejected
+	if inst.pol == nil || !inst.pol.DomainPermissions(domain).Unrestricted {
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: ErrLeaseRejected}
 	}
 	var b strings.Builder
 	writeResolvedIPsFragment(&b, s, ips)
@@ -513,6 +519,17 @@ func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subje
 func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy.PortRange, pols map[subject.Subject]*policy.NetworkPolicy) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: err}
+	}
+	for subj, inst := range a.subjects {
+		if inst.pol == nil {
+			continue
+		}
+		if pol := pols[subj]; pol != nil && pol.HasDomainPorts() {
+			return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
+		}
+	}
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
 	// Stage the floor into opts so the script builders emit it; revert on
@@ -522,7 +539,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	var b strings.Builder
 	if err := a.writeTableHeader(&b); err != nil {
 		a.opts.PortFloorDenyRanges = previousFloor
-		return err
+		return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: err}
 	}
 	for subj, inst := range a.subjects {
 		// Kernel truth wins over the caller's snapshot: deny-first stays
@@ -539,7 +556,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 		}
 		if err != nil {
 			a.opts.PortFloorDenyRanges = previousFloor
-			return err
+			return &nftables.ApplyError{Effect: nftables.ApplyUnchanged, Err: err}
 		}
 	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {

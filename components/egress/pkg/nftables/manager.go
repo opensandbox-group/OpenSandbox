@@ -192,6 +192,17 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 	if newPol == nil {
 		newPol = policy.DefaultDenyPolicy()
 	}
+	if oldPol != nil {
+		if err := oldPol.ValidateClassicDomainPorts(); err != nil {
+			return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+		}
+	}
+	if err := newPol.ValidateClassicDomainPorts(); err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	if oldPol.HasDomainPorts() || newPol.HasDomainPorts() {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
+	}
 	flows := snapshotTeardownFlows()
 	buildDrops := func(at time.Time) (EstablishedDrops, time.Time) {
 		prior, live := m.snapshotResolvedDomainsLocked(at)
@@ -228,6 +239,12 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	if p == nil {
 		p = policy.DefaultDenyPolicy()
+	}
+	if err := p.ValidateClassicDomainPorts(); err != nil {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: err}
+	}
+	if p.HasDomainPorts() {
+		return 0, &ApplyError{Effect: ApplyUnchanged, Err: policy.ErrDomainPortsUnsupported}
 	}
 	ctx, finish := m.opts.DropTelemetry.BeginReplacement(ctx)
 	defer finish()
