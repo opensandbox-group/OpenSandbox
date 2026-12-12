@@ -636,6 +636,217 @@ var _ = Describe("BatchSandbox Task Scheduler", func() {
 			}, timeout, interval).Should(Succeed())
 		})
 	})
+
+	Context("When ShardTaskPatches contains malformed launch args", func() {
+		const (
+			malformedTimeout  = 30 * time.Second
+			malformedInterval = 200 * time.Millisecond
+		)
+
+		ctx := context.Background()
+
+		listOwnedPodsLive := func(namespace, sandboxName string, sandboxUID types.UID) ([]corev1.Pod, error) {
+			pods := &corev1.PodList{}
+			if err := k8sManager.GetAPIReader().List(
+				ctx,
+				pods,
+				client.InNamespace(namespace),
+				client.MatchingLabels{labelBatchSandboxNameKey: sandboxName},
+			); err != nil {
+				return nil, err
+			}
+			owned := make([]corev1.Pod, 0, len(pods.Items))
+			for i := range pods.Items {
+				if ctrlRef := metav1.GetControllerOf(&pods.Items[i]); ctrlRef != nil && ctrlRef.UID == sandboxUID {
+					owned = append(owned, pods.Items[i])
+				}
+			}
+			return owned, nil
+		}
+
+		registerCleanup := func(key types.NamespacedName) {
+			DeferCleanup(func() {
+				latest := &sandboxv1alpha1.BatchSandbox{}
+				if err := k8sManager.GetAPIReader().Get(ctx, key, latest); err != nil {
+					return
+				}
+				owned, _ := listOwnedPodsLive(key.Namespace, key.Name, latest.UID)
+				for i := range owned {
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &owned[i]))
+				}
+				if controllerutil.ContainsFinalizer(latest, finalizerTaskCleanup) {
+					patch := client.MergeFrom(latest.DeepCopy())
+					controllerutil.RemoveFinalizer(latest, finalizerTaskCleanup)
+					_ = k8sClient.Patch(ctx, latest, patch)
+				}
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, latest))
+			})
+		}
+
+		It("I-10: rejects malformed shardTaskPatches atomically on creation and cleans up owned pods on deletion", func() {
+			key := types.NamespacedName{
+				Name:      fmt.Sprintf("test-task-malformed-create-%s", rand.String(5)),
+				Namespace: "default",
+			}
+			registerCleanup(key)
+
+			resource := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      key.Name,
+					Namespace: key.Namespace,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(2)),
+					Template: &v1.PodTemplateSpec{
+						Spec: v1.PodSpec{
+							Containers: []v1.Container{{Name: "main", Image: "example.com"}},
+						},
+					},
+					TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+						Spec: sandboxv1alpha1.TaskSpec{
+							Process: &sandboxv1alpha1.ProcessTask{Command: []string{"sleep"}},
+						},
+					},
+					ShardTaskPatches: []runtime.RawExtension{
+						{Raw: []byte(`{"spec":{"process":{"args":["10"]}}}`)},
+						{Raw: []byte(`{"spec":{"process":{"args":[3600]}}}`)},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+
+			var sandboxUID types.UID
+			By("waiting for finalizer registration, pod creation, and observed generation")
+			Eventually(func(g Gomega) {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+				sandboxUID = bs.UID
+				g.Expect(controllerutil.ContainsFinalizer(bs, finalizerTaskCleanup)).To(BeTrue())
+				g.Expect(bs.Status.ObservedGeneration).To(Equal(bs.Generation))
+				g.Expect(bs.Status.Replicas).To(Equal(int32(2)))
+
+				owned, err := listOwnedPodsLive(key.Namespace, key.Name, sandboxUID)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(owned).To(HaveLen(2))
+			}, malformedTimeout, malformedInterval).Should(Succeed())
+
+			By("verifying the valid shard is not partially scheduled while shard 1 fails validation")
+			Consistently(func(g Gomega) {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+				g.Expect(bs.Status.TaskPending).To(BeZero())
+				g.Expect(bs.Status.TaskRunning).To(BeZero())
+				g.Expect(bs.Status.TaskSucceed).To(BeZero())
+				g.Expect(bs.Status.TaskFailed).To(BeZero())
+				g.Expect(bs.Status.TaskUnknown).To(BeZero())
+			}, time.Second, malformedInterval).Should(Succeed())
+
+			By("deleting the sandbox and verifying owned pods and finalizer clean up cleanly")
+			bs := &sandboxv1alpha1.BatchSandbox{}
+			Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, bs)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sManager.GetAPIReader().Get(ctx, key, &sandboxv1alpha1.BatchSandbox{})
+				g.Expect(errors.IsNotFound(err)).To(BeTrue())
+
+				owned, listErr := listOwnedPodsLive(key.Namespace, key.Name, sandboxUID)
+				g.Expect(listErr).NotTo(HaveOccurred())
+				g.Expect(owned).To(BeEmpty())
+			}, malformedTimeout, malformedInterval).Should(Succeed())
+		})
+
+		It("I-10: converges cleanup after patching a live task sandbox with malformed shardTaskPatches", func() {
+			key := types.NamespacedName{
+				Name:      fmt.Sprintf("test-task-malformed-patch-%s", rand.String(5)),
+				Namespace: "default",
+			}
+			registerCleanup(key)
+
+			resource := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      key.Name,
+					Namespace: key.Namespace,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: &v1.PodTemplateSpec{
+						Spec: v1.PodSpec{
+							Containers: []v1.Container{{Name: "main", Image: "example.com"}},
+						},
+					},
+					TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+						Spec: sandboxv1alpha1.TaskSpec{
+							Process: &sandboxv1alpha1.ProcessTask{Command: []string{"sleep"}},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+
+			var (
+				sandboxUID types.UID
+				initialGen int64
+			)
+			By("waiting for the live task sandbox to instantiate its cached task scheduler")
+			Eventually(func(g Gomega) {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+				sandboxUID = bs.UID
+				initialGen = bs.Generation
+				g.Expect(controllerutil.ContainsFinalizer(bs, finalizerTaskCleanup)).To(BeTrue())
+				g.Expect(bs.Status.ObservedGeneration).To(Equal(bs.Generation))
+				g.Expect(bs.Status.Replicas).To(Equal(int32(1)))
+				g.Expect(bs.Status.TaskPending).To(Equal(int32(1)))
+
+				owned, err := listOwnedPodsLive(key.Namespace, key.Name, sandboxUID)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(owned).To(HaveLen(1))
+			}, malformedTimeout, malformedInterval).Should(Succeed())
+
+			By("patching the live sandbox with malformed shardTaskPatches args")
+			var patchedGen int64
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				latest := &sandboxv1alpha1.BatchSandbox{}
+				if err := k8sManager.GetAPIReader().Get(ctx, key, latest); err != nil {
+					return err
+				}
+				patch := client.MergeFrom(latest.DeepCopy())
+				latest.Spec.ShardTaskPatches = []runtime.RawExtension{
+					{Raw: []byte(`{"spec":{"process":{"args":[3600]}}}`)},
+				}
+				if err := k8sClient.Patch(ctx, latest, patch); err != nil {
+					return err
+				}
+				patchedGen = latest.Generation
+				return nil
+			})).To(Succeed())
+			Expect(patchedGen).To(BeNumerically(">", initialGen))
+
+			By("verifying reconcile observes the patched generation while preserving task state")
+			Eventually(func(g Gomega) {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+				g.Expect(bs.Status.ObservedGeneration).To(Equal(patchedGen))
+				g.Expect(bs.Status.Replicas).To(Equal(int32(1)))
+				g.Expect(bs.Status.TaskPending).To(Equal(int32(1)))
+			}, malformedTimeout, malformedInterval).Should(Succeed())
+
+			By("deleting the patched sandbox and verifying cached-scheduler cleanup converges")
+			bs := &sandboxv1alpha1.BatchSandbox{}
+			Expect(k8sManager.GetAPIReader().Get(ctx, key, bs)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, bs)).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sManager.GetAPIReader().Get(ctx, key, &sandboxv1alpha1.BatchSandbox{})
+				g.Expect(errors.IsNotFound(err)).To(BeTrue())
+
+				owned, listErr := listOwnedPodsLive(key.Namespace, key.Name, sandboxUID)
+				g.Expect(listErr).NotTo(HaveOccurred())
+				g.Expect(owned).To(BeEmpty())
+			}, malformedTimeout, malformedInterval).Should(Succeed())
+		})
+	})
 })
 
 func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
