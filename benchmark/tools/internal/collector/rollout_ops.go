@@ -112,7 +112,7 @@ func (c *ClusterOps) TriggerFastletPoolRollout(ctx context.Context, opts Rollout
 	}
 
 	start := time.Now()
-	poolObj, gvr, err := c.resolveSandboxPool(ctx, opts.PoolName)
+	poolObj, gvr, err := c.resolveSandboxPool(ctx, c.cfg.ResourceNamespace, opts.PoolName)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func (c *ClusterOps) TriggerMultiFastletColocation(ctx context.Context, opts Rol
 	}
 
 	start := time.Now()
-	poolObj, gvr, err := c.resolveSandboxPool(ctx, opts.PoolName)
+	poolObj, gvr, err := c.resolveSandboxPool(ctx, c.cfg.ResourceNamespace, opts.PoolName)
 	if err != nil {
 		return nil, err
 	}
@@ -560,8 +560,7 @@ func (c *ClusterOps) TriggerRuntimeDaemonSetRollout(ctx context.Context, opts Ro
 	return res, nil
 }
 
-func (c *ClusterOps) resolveSandboxPool(ctx context.Context, poolName string) (*unstructured.Unstructured, schema.GroupVersionResource, error) {
-	ns := c.cfg.ResourceNamespace
+func (c *ClusterOps) resolveSandboxPool(ctx context.Context, ns, poolName string) (*unstructured.Unstructured, schema.GroupVersionResource, error) {
 	if ns == "" {
 		ns = DefaultResourceNamespace
 	}

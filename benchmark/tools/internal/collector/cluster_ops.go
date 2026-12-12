@@ -77,6 +77,53 @@ func NewClusterOps(cfg Config, clients *Clients) *ClusterOps {
 	}
 }
 
+type poolFastletPlacement struct {
+	node  string
+	ready bool
+}
+
+func (c *ClusterOps) benchmarkPoolPlacement(ctx context.Context, namespace, poolName string) (map[types.UID]poolFastletPlacement, int, error) {
+	listCtx, cancel := context.WithTimeout(ctx, c.cfg.ScrapeTimeout)
+	defer cancel()
+	pool, _, err := c.resolveSandboxPool(listCtx, namespace, poolName)
+	if err != nil {
+		return nil, 0, err
+	}
+	pods, err := c.listPoolFastletPods(listCtx, namespace, "")
+	if err != nil {
+		return nil, 0, fmt.Errorf("list Fastlets in %s: %w", namespace, err)
+	}
+	placement := make(map[types.UID]poolFastletPlacement)
+	readyNodes := make(map[string]struct{})
+	for i := range pods {
+		pod := &pods[i]
+		if pod.DeletionTimestamp != nil || !ownsPoolFastlet(pod, poolName, pool.GetUID()) {
+			continue
+		}
+		ready := pod.Status.Phase == corev1.PodRunning && isPodReady(pod)
+		placement[pod.UID] = poolFastletPlacement{node: pod.Spec.NodeName, ready: ready}
+		if ready && pod.Spec.NodeName != "" {
+			readyNodes[pod.Spec.NodeName] = struct{}{}
+		}
+	}
+	return placement, len(readyNodes), nil
+}
+
+func ownsPoolFastlet(pod *corev1.Pod, poolName string, poolUID types.UID) bool {
+	for _, owner := range pod.OwnerReferences {
+		group, _, _ := strings.Cut(owner.APIVersion, "/")
+		if owner.Kind == "SandboxPool" && group == FastSandboxCRDGroup {
+			return owner.Name == poolName && owner.UID == poolUID
+		}
+	}
+	for _, key := range []string{"sandbox.fast.io/pool", "fast-sandbox.io/pool", "sandbox-pool", "pool"} {
+		if name := pod.Labels[key]; name != "" {
+			return name == poolName
+		}
+	}
+	return false
+}
+
 // EvictOverlayBDCaches evicts fsb-vm blob-cache, manifest-cache, shared_snapfiles, and
 // overlaybd-ublkd block cache on runtime nodes, then waits for /v1/pool to re-warm to poolLow
 // so ublk device cold-create is not conflated with storage cache misses (OSEP-0034 §3).

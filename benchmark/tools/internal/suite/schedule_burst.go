@@ -16,8 +16,11 @@ package suite
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	opensandbox "github.com/alibaba/OpenSandbox/sdks/sandbox/go"
@@ -28,6 +31,7 @@ import (
 
 // ScheduleBurstLevelResult records per-concurrency-wave metrics for schedule-burst.
 type ScheduleBurstLevelResult struct {
+	report.ScheduleBurstPlacement
 	Concurrency             int                           `json:"concurrency"`
 	Attempts                int                           `json:"attempts"`
 	Succeeded               int                           `json:"succeeded"`
@@ -37,10 +41,15 @@ type ScheduleBurstLevelResult struct {
 	PendingFallbackRate     float64                       `json:"pending_fallback_rate"`
 	Rate429Count            int                           `json:"rate_429_count"`
 	Rate429Ratio            float64                       `json:"rate_429_ratio"`
+	CreatePOSTCount         int                           `json:"create_post_count"`
+	Create429Count          int                           `json:"create_429_count"`
+	Create429Ratio          *float64                      `json:"create_429_ratio"`
 	DurationSeconds         float64                       `json:"duration_seconds"`
 	SchedulingThroughputRPS float64                       `json:"scheduling_throughput_rps"`
 	Latencies               map[string]report.LatencyDist `json:"latencies"`
 	Errors                  map[string]int                `json:"errors,omitempty"`
+	createRedirected        bool
+	createReceipts          map[string]int
 }
 
 type scheduleBurstSuite struct {
@@ -69,7 +78,7 @@ func (s *scheduleBurstSuite) SupportedRuntimes() []string {
 func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.SuiteResult, []OperationSample, error) {
 	log := loggerFromRunContext(rc)
 	hooks := resolveHooks(ctx, s.cfg)
-	client := NewBenchClient(rc.SDKConfig, WithClientHooks(hooks), WithClientLogger(log))
+	client := newBenchClient(rc.SDKConfig, true, WithClientHooks(hooks), WithClientLogger(log))
 
 	spec := &profile.ScheduleBurstSuiteSpec{
 		Concurrencies:    []int{4, 8, 16, 32, 64, 128, 256, 512},
@@ -200,9 +209,27 @@ func (s *scheduleBurstSuite) Run(ctx context.Context, rc RunContext) (*report.Su
 			attempts = conc
 		}
 
+		var finishObservation func(context.Context, float64, map[string]int) report.ScheduleBurstPlacement
+		var nextReceipt func() string
+		if hooks.ObserveScheduleBurst != nil {
+			var verifyReceipts bool
+			verifyReceipts, finishObservation = hooks.ObserveScheduleBurst(ctx)
+			if verifyReceipts {
+				prefix := rand.Text() + "-"
+				var sequence atomic.Uint64
+				nextReceipt = func() string { return prefix + strconv.FormatUint(sequence.Add(1), 10) }
+			}
+		}
 		levelRes, levelSamples, acks, resolves, resolveDeltas, pings, pingWaitDeltas, execs := s.runWave(
-			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts,
+			ctx, client, rc, templateID, baseImage, limits, pollInterval, conc, attempts, nextReceipt,
 		)
+		if levelRes.createRedirected {
+			levelRes.TelemetryMissing = map[string]string{"placement": "Create request redirected to another origin"}
+		} else if finishObservation != nil {
+			levelRes.ScheduleBurstPlacement = finishObservation(ctx, levelRes.DurationSeconds, levelRes.createReceipts)
+		} else {
+			levelRes.TelemetryMissing = map[string]string{"placement": "cluster collector unavailable"}
+		}
 
 		levelResults = append(levelResults, levelRes)
 		activeWaveDurationSec += levelRes.DurationSeconds
@@ -308,6 +335,7 @@ func (s *scheduleBurstSuite) runWave(
 	limits opensandbox.ResourceLimits,
 	pollInterval time.Duration,
 	concurrency, attempts int,
+	nextReceipt func() string,
 ) (ScheduleBurstLevelResult, []OperationSample, []float64, []float64, []float64, []float64, []float64, []float64) {
 	waveStart := time.Now()
 	jobs := make(chan int, attempts)
@@ -330,12 +358,16 @@ func (s *scheduleBurstSuite) runWave(
 		firstPingMs            = make([]float64, 0, attempts)
 		firstPingWaitDeltaMs   = make([]float64, 0, attempts)
 		firstExecMs            = make([]float64, 0, attempts)
-		errCounts         = make(map[string]int)
-		succeeded         int
-		failed            int
-		runningAck        int
-		pendingAck        int
-		rate429Count      int
+		errCounts              = make(map[string]int)
+		succeeded              int
+		failed                 int
+		runningAck             int
+		pendingAck             int
+		rate429Count           int
+		createPOSTCount        int
+		create429Count         int
+		createRedirected       bool
+		receipts               = make(map[string]int)
 	)
 
 	var wg sync.WaitGroup
@@ -352,6 +384,8 @@ func (s *scheduleBurstSuite) runWave(
 					Image:                 baseImage,
 					ResourceLimits:        limits,
 					ReadinessPollInterval: pollInterval,
+					observeCreatePOST:     true,
+					nextCreateReceipt:     nextReceipt,
 					Metadata: map[string]string{
 						"bench-suite":       s.Name(),
 						"bench-run-id":      rc.RunID,
@@ -364,6 +398,14 @@ func (s *scheduleBurstSuite) runWave(
 				}
 
 				mu.Lock()
+				if cRes != nil {
+					createPOSTCount += cRes.CreatePOSTCount
+					create429Count += cRes.CreatePOST429Count
+					createRedirected = createRedirected || cRes.createRedirected
+					for _, receipt := range cRes.createReceipts {
+						receipts[receipt.id] += receipt.count
+					}
+				}
 				if err != nil {
 					failed++
 					errCode := "client_error"
@@ -443,6 +485,11 @@ func (s *scheduleBurstSuite) runWave(
 	if attempts > 0 {
 		rate429Ratio = float64(rate429Count) / float64(attempts)
 	}
+	var create429Ratio *float64
+	if createPOSTCount > 0 {
+		ratio := float64(create429Count) / float64(createPOSTCount)
+		create429Ratio = &ratio
+	}
 
 	levelRes := ScheduleBurstLevelResult{
 		Concurrency:             concurrency,
@@ -454,6 +501,11 @@ func (s *scheduleBurstSuite) runWave(
 		PendingFallbackRate:     pendingRate,
 		Rate429Count:            rate429Count,
 		Rate429Ratio:            rate429Ratio,
+		CreatePOSTCount:         createPOSTCount,
+		Create429Count:          create429Count,
+		Create429Ratio:          create429Ratio,
+		createRedirected:        createRedirected,
+		createReceipts:          receipts,
 		DurationSeconds:         durSec,
 		SchedulingThroughputRPS: rps,
 		Latencies: map[string]report.LatencyDist{

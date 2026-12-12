@@ -124,6 +124,63 @@ Key operational behavior:
 - **Target & credentials**: Defaults to `opensandbox-server.<environment.systemNamespace>.svc:80` (override with `--server`); `--api-key` is written into the pod as a `0600` file rather than exposed on process argv.
 - **Output safety & RBAC**: `--output` must be a new or empty non-symlink directory. `kubeconfig` needs `namespaces`, `pods`, `pods/exec`, and `nodes` (`get`) access; full host telemetry (`LoadSampler` / `LeakAudit`) requires read access to `pods/log`, `daemonsets`, `deployments`, `sandbox.fast.io`, and `sandbox.opensandbox.io` resources (and `rollout-disruption` / `worker rollout` additionally require `daemonsets` `patch`, `sandboxpools` `create`/`update`/`patch`/`delete`, and `pods` `delete`).
 
+### Schedule-burst placement observations
+
+Each entry in `suites["schedule-burst"].extra.levels[]` describes one requested concurrency level. The worker takes placement snapshots around each wave, after the warmup and existing pool-drain waits. Snapshot time is outside `duration_seconds`, which covers the wave's create, readiness, first-exec, and best-effort delete work.
+
+| Fields | Interpretation |
+|---|---|
+| `scheduling_throughput_rps` | Successful lifecycles (`succeeded`) divided by `duration_seconds`. |
+| `fastpath_intent_count`, `fastpath_intent_rps` | Wave increase in `fast_sandbox_create_accepted_latency_seconds_count{path="crd",result="OK"}` and that increase divided by `duration_seconds`. This measures FastPath create intent throughput under the current lifecycle load. FastPath records an intent after persisting the CRD and before Fastlet admission. Idempotent replays are excluded. |
+| `candidate_selection_p99_ms`, `candidate_selection_samples` | P99 estimated from the `candidate_selection` stage histogram bucket increases, and the increase in its sample count. Both cover initial selections and reselections, including success and error outcomes. |
+| `watched_samples`, `watched_mean`, `eligible_samples`, `eligible_mean` | The FastPath registry's candidate-count histogram observations for `watched` (before hard filtering) and `eligible` (after hard filtering). Each mean divides the increase in the corresponding sum by its sample count. |
+| `ready_fastlet_nodes_before`, `ready_fastlet_nodes_after`, `pool_topology_changed` | Counts of distinct nodes hosting non-terminating, Ready Fastlet Pods in the pool configured by the server, plus whether the pool's Pod membership, placement, or readiness differs between the two snapshots. Membership uses the SandboxPool owner or an exact pool label. Compare topology-changing waves separately. |
+| `pending_ack_count`, `pending_fallback_rate` | Pending create acknowledgments and their fraction of all Running and Pending acknowledgments, including requests that subsequently fail readiness or first exec. |
+| `create_post_count`, `create_429_count`, `create_429_ratio` | Create POSTs sent during the wave, HTTP 429 responses to those POSTs, and the latter divided by the former. Each redirect hop that sends a POST counts separately. A hop that switches to GET is excluded. The existing `rate_429_count` and `rate_429_ratio` still cover lifecycle failures classified as HTTP 429, including readiness and first exec. |
+
+`telemetry_missing` records collection issues by field or source. Unavailable values are `null`. An observed zero increase is reported as `0`. With zero observations the P99 or mean is `null`, and with zero Create POSTs the Create 429 ratio is `null`. If the controller scrape fails, the endpoint or process changes, or a counter drops, the affected metrics are unavailable. Client timings and outcomes are still reported under the suite's usual exit rules.
+
+Placement collection follows the effective `--server` address. Use a Kubernetes Service DNS address such as `opensandbox-server.other-namespace.svc:80` for an alternate deployment. The worker checks the Ready backends and target ports in the EndpointSlices. The OpenSandbox process must listen on the routed port and load its configuration from a read-only ConfigMap file mounted with `subPath`, as in the default Helm deployment. Each Ready server must resolve the configured FastPath name to the Service and have an established FastPath connection that the same controller sees on its gRPC port at both snapshots. The worker adds a unique query marker to each Create POST under observation and checks the sampled server Pods' access logs after the wave. A marked request remains verifiable after its HTTP connection closes. Use the default stdout access logs and warm up the FastPath connection before measuring. After a FastPath cutover, wait for the servers to reconnect to the selected controller before collecting placement. Missing request markers, unavailable logs, and unconfirmed or changing routes produce `null` placement fields with a `telemetry_missing.placement` reason. The benchmark still reports client results.
+
+For an existing benchmark installation, rerun `opensandbox-bench env up --only runner-rbac` to grant the runner permission to list EndpointSlices.
+
+Run the comparison in a dedicated Firecracker + OverlayBD benchmark environment. Keep the pinned images, template, per-Fastlet capacity, concurrency levels, attempts, and sampling settings fixed. The controller counters are process-wide, so other creation traffic on that controller will contribute to the wave deltas.
+
+From the repository root, copy the reference profile twice. Set `stack.fastSandbox.pool.minFastlets` and `maxFastlets` to `8` in `/tmp/schedule-8.yaml` and retain their reference value of `2` in `/tmp/schedule-2.yaml`. Use a cluster with enough eligible runtime nodes for both runs.
+
+```bash
+B=./benchmark/tools/bin/opensandbox-bench
+KCFG="$HOME/.kube/config"
+REF=benchmark/tools/profiles/fast-sandbox-overlaybd-ref.yaml
+cp "$REF" /tmp/schedule-2.yaml
+sed -e 's/minFastlets: 2$/minFastlets: 8/' -e 's/maxFastlets: 2$/maxFastlets: 8/' "$REF" > /tmp/schedule-8.yaml
+
+for n in 2 8; do
+  p="/tmp/schedule-$n.yaml"
+  "$B" profile validate --profile "$p" --json || break
+  "$B" env up --kubeconfig "$KCFG" --profile "$p" --json || break
+  "$B" env status --kubeconfig "$KCFG" --profile "$p" --wait --timeout 15m --json || break
+  kubectl --kubeconfig "$KCFG" -n opensandbox-dataplane get pods -o wide || break
+  "$B" run --kubeconfig "$KCFG" --profile "$p" --suite schedule-burst --output "/tmp/schedule-$n" --json || break
+done
+```
+
+Keep both `report.json` files. Match levels by `concurrency`, confirm the Ready Fastlet node counts against Pod placement, and compare the `eligible` samples and means. To verify the intent rate against raw counters, first run warmup traffic so each Ready server has an established connection to the FastPath controller. Let the warmup sandboxes drain before taking the first raw `/metrics` sample. Run a one-level copy of the profile with `--warmup 0`, scrape `/metrics` again, and divide the accepted-intent count increase by the reported `duration_seconds`. A cold server with `--warmup 0` reports missing placement for the first wave because the initial snapshot precedes the FastPath connection. Check the lifecycle rate using `succeeded / duration_seconds`. If only two runtime nodes are available, record that the eight-node case is unverified.
+
+For the capacity check, set `maxSandboxesPerPod: 1`, confirm the two Fastlets have converged to that capacity, and run the same suite with at least one concurrency level exceeding the two slots. A wave with failed lifecycles can produce a report and exit with code `2`. For restart handling, keep several concurrency levels and increase `attemptsPerLevel` to give the restart time to overlap a wave. Confirm that the affected level retains client results, its FastPath metrics are unavailable, and a later stable level has FastPath metrics again.
+
+```bash
+sed 's/maxSandboxesPerPod: 1000$/maxSandboxesPerPod: 1/' /tmp/schedule-2.yaml > /tmp/schedule-capacity.yaml
+"$B" env up --kubeconfig "$KCFG" --profile /tmp/schedule-capacity.yaml --json
+"$B" run --kubeconfig "$KCFG" --profile /tmp/schedule-capacity.yaml --suite schedule-burst --output /tmp/schedule-capacity --json
+
+sed 's/attemptsPerLevel: 128$/attemptsPerLevel: 1000/' /tmp/schedule-2.yaml > /tmp/schedule-restart.yaml
+"$B" env up --kubeconfig "$KCFG" --profile /tmp/schedule-restart.yaml --json
+"$B" run --kubeconfig "$KCFG" --profile /tmp/schedule-restart.yaml --suite schedule-burst --output /tmp/schedule-restart --json
+# In another terminal, during a wave.
+kubectl --kubeconfig "$KCFG" -n opensandbox-system rollout restart deployment/fast-sandbox-controller
+```
+
 ## CLI Contract for Automation
 
 Every command is designed to be composed by an agent or script: each one does a single thing, speaks JSON, and reports its outcome through the exit code.
