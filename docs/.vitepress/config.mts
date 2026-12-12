@@ -314,6 +314,7 @@ export default withMermaid(defineConfig({
             { text: "Apply Model Patches", link: "/examples/apply-patch" },
             { text: "OpenCode", link: "/examples/opencode" },
             { text: "Qwen Code", link: "/examples/qwen-code" },
+            { text: "Hermes Agent", link: "/examples/hermes-agent" },
             { text: "Kimi CLI", link: "/examples/kimi-cli" },
             { text: "LangGraph", link: "/examples/langgraph" },
             { text: "Google ADK", link: "/examples/google-adk" },
