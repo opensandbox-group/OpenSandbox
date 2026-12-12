@@ -32,6 +32,7 @@ type ServerFrame struct {
 	SessionID string `json:"session_id,omitempty"`
 	Mode      string `json:"mode,omitempty"`
 	Role      string `json:"role,omitempty"`
+	Heartbeat bool   `json:"heartbeat,omitempty"`
 	Data      string `json:"data,omitempty"`
 	Offset    int64  `json:"offset,omitempty"`
 	ExitCode  *int   `json:"exit_code,omitempty"`
