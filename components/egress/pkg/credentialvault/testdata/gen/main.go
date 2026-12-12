@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
@@ -39,11 +40,18 @@ const (
 )
 
 type vectorFile struct {
-	Contract        map[string]any     `json:"contract"`
-	AudienceCases   []audienceCase     `json:"audience_cases"`
-	Keys            map[string]jwkItem `json:"keys"`
-	PositiveVectors []positiveVector   `json:"positive_vectors"`
-	NegativeVectors []negativeVector   `json:"negative_vectors"`
+	Contract             map[string]any     `json:"contract"`
+	AudienceCases        []audienceCase     `json:"audience_cases"`
+	InvalidAudienceCases []string           `json:"invalid_audience_cases"`
+	KidCases             kidCases           `json:"kid_cases"`
+	Keys                 map[string]jwkItem `json:"keys"`
+	PositiveVectors      []positiveVector   `json:"positive_vectors"`
+	NegativeVectors      []negativeVector   `json:"negative_vectors"`
+}
+
+type kidCases struct {
+	Valid   []string `json:"valid"`
+	Invalid []string `json:"invalid"`
 }
 
 type audienceCase struct {
@@ -83,6 +91,7 @@ type negativeVector struct {
 	AllowedPools    []string       `json:"allowed_pools,omitempty"`
 	Now             int64          `json:"now"`
 	ExpectedError   string         `json:"expected_error"`
+	Precheck        bool           `json:"precheck,omitempty"`
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -215,6 +224,29 @@ func main() {
 			{Endpoint: "http://localhost:0080/", Expected: "credential-resolver@http://localhost"},
 			{Endpoint: "http://[::1]:80/api", Expected: "credential-resolver@http://[::1]/api"},
 		},
+		InvalidAudienceCases: []string{
+			"http://resolver.internal",
+			"unix:///run/spi.sock",
+			"https://user:pass@resolver.internal",
+			"https://resolver.internal?foo=1",
+			"https://resolver.internal#frag",
+			"https://resolver.internal?",
+		},
+		KidCases: kidCases{
+			Valid: []string{
+				"pool.team.a.v1",
+				"sbx.default.sbx-1.a1b2c3d4e5f6",
+				"pool." + strings.Repeat("a", 253) + ".v1",
+			},
+			Invalid: []string{
+				"pool." + strings.Repeat("a", 254) + ".v1",
+				"pool-a:v1",
+				"pool.team..a.v1",
+				"pool..a.v1",
+				"sbx.default.sbx-1.short",
+				"pool.a.v0",
+			},
+		},
 		Keys: map[string]jwkItem{
 			sidecarKid:    makeJWK(&sidecarKey.PublicKey, sidecarKid),
 			poolKid:       makeJWK(&poolKey.PublicKey, poolKid),
@@ -279,6 +311,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "alg_pinned",
+				Precheck:        true,
 			},
 			{
 				Name:            "alg_hs256",
@@ -289,6 +322,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "alg_pinned",
+				Precheck:        true,
 			},
 			{
 				Name:            "alg_eddsa",
@@ -299,6 +333,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "alg_pinned",
+				Precheck:        true,
 			},
 			{
 				Name:            "asn1_der_signature_rejected",
@@ -319,6 +354,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "typ_invalid",
+				Precheck:        true,
 			},
 			{
 				Name:            "unknown_header_jku",
@@ -329,6 +365,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "header_parameter",
+				Precheck:        true,
 			},
 			{
 				Name:            "kid_colon_rejected",
@@ -339,6 +376,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "kid_grammar",
+				Precheck:        true,
 			},
 			{
 				Name:            "sidecar_impersonates_other_sandbox",
@@ -349,6 +387,7 @@ func main() {
 				ExpectedAud:     aud,
 				Now:             iat + 10,
 				ExpectedError:   "kid_scope_mismatch",
+				Precheck:        true,
 			},
 			{
 				Name:            "sub_body_mismatch",
@@ -370,6 +409,7 @@ func main() {
 				AllowedPools:    []string{"pool-b"},
 				Now:             iat + 10,
 				ExpectedError:   "pool_not_allowed",
+				Precheck:        true,
 			},
 			{
 				Name:            "wrong_aud",
@@ -380,6 +420,42 @@ func main() {
 				ExpectedAud:     "credential-resolver@https://resolver.internal/other-prefix",
 				Now:             iat + 10,
 				ExpectedError:   "audience",
+			},
+			{
+				Name: "array_aud_rejected",
+				Credential: signES512(poolKey, map[string]any{"alg": "ES512", "typ": "JWT", "kid": poolKid}, map[string]any{
+					"iss": issuer, "aud": []string{aud}, "sub": sbxID, "iat": iat, "exp": exp, "jti": jti,
+				}),
+				Kid:             poolKid,
+				DocumentSubject: sbxID,
+				ExpectedIssuer:  issuer,
+				ExpectedAud:     aud,
+				Now:             iat + 10,
+				ExpectedError:   "audience",
+			},
+			{
+				Name: "missing_jti_rejected",
+				Credential: signES512(poolKey, map[string]any{"alg": "ES512", "typ": "JWT", "kid": poolKid}, map[string]any{
+					"iss": issuer, "aud": aud, "sub": sbxID, "iat": iat, "exp": exp,
+				}),
+				Kid:             poolKid,
+				DocumentSubject: sbxID,
+				ExpectedIssuer:  issuer,
+				ExpectedAud:     aud,
+				Now:             iat + 10,
+				ExpectedError:   "jti_missing",
+			},
+			{
+				Name: "float_exp_rejected",
+				Credential: signES512(poolKey, map[string]any{"alg": "ES512", "typ": "JWT", "kid": poolKid}, map[string]any{
+					"iss": issuer, "aud": aud, "sub": sbxID, "iat": iat, "exp": float64(exp) + 0.5, "jti": jti,
+				}),
+				Kid:             poolKid,
+				DocumentSubject: sbxID,
+				ExpectedIssuer:  issuer,
+				ExpectedAud:     aud,
+				Now:             iat + 10,
+				ExpectedError:   "window",
 			},
 			{
 				Name:            "expired_past_leeway",
@@ -408,6 +484,17 @@ func main() {
 				Credential:      signES512(poolKey, map[string]any{"alg": "ES512", "typ": "JWT", "kid": poolKid}, baseClaims(sbxID)),
 				Kid:             poolKid,
 				OverrideJWK:     map[string]any{"kty": "EC", "crv": "P-521", "x": makeJWK(&poolKey.PublicKey, poolKid).X, "y": makeJWK(&poolKey.PublicKey, poolKid).Y, "kid": poolKid, "alg": "ES256", "use": "sig"},
+				DocumentSubject: sbxID,
+				ExpectedIssuer:  issuer,
+				ExpectedAud:     aud,
+				Now:             iat + 10,
+				ExpectedError:   "unknown_kid",
+			},
+			{
+				Name:            "jwk_private_d_rejected",
+				Credential:      signES512(poolKey, map[string]any{"alg": "ES512", "typ": "JWT", "kid": poolKid}, baseClaims(sbxID)),
+				Kid:             poolKid,
+				OverrideJWK:     map[string]any{"kty": "EC", "crv": "P-521", "x": makeJWK(&poolKey.PublicKey, poolKid).X, "y": makeJWK(&poolKey.PublicKey, poolKid).Y, "d": "AA", "kid": poolKid, "alg": "ES512", "use": "sig"},
 				DocumentSubject: sbxID,
 				ExpectedIssuer:  issuer,
 				ExpectedAud:     aud,
