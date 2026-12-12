@@ -188,6 +188,7 @@ Core responsibilities:
 - Support network modes `host`, `bridge`, `none`, `pasta`, `slirp4netns`, and custom user-defined networks. The user-mode modes (`pasta`, `slirp4netns`) expose no host-routable container IP and are reached through the published host ports.
 - Allocate host ports for `execd` and user service endpoints in non-host network modes.
 - Schedule sandbox expiration with a shared deadline heap and a fixed number of cleanup workers. At startup, restore deadlines for existing managed containers and clean up already-expired containers before starting the workers. Docker skips containers removed during the startup listing. Other Docker errors during that listing cause startup to fail. A process supervisor such as systemd with `Restart=on-failure` or a container restart policy retries startup until the daemon is healthy again.
+- During background expiration, reserve one of the four workers for container termination. The other workers finish resource cleanup after container removal while holding the sandbox's lifecycle lock. This keeps slow sidecar or volume cleanup from occupying every worker.
 - Support host bind mounts, Docker named volumes via the `pvc` volume model, and OSSFS-backed mounts.
 - Attach an egress sidecar when `networkPolicy` is requested and Docker networking is compatible.
 - Create Docker-backed persistent snapshots as local images and restore sandboxes from those snapshot images.

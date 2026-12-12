@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from heapq import heapify, heappop, heappush
@@ -23,13 +24,15 @@ from typing import Callable
 
 logger = logging.getLogger(__name__)
 
+_Cleanup = Callable[[], None]
+
 
 @dataclass(order=True, frozen=True)
 class _ExpirationTask:
     run_at: datetime
     sequence: int
     sandbox_id: str = field(compare=False)
-    callback: Callable[["_ExpirationTask"], None] = field(compare=False)
+    callback: Callable[["_ExpirationTask"], _Cleanup | None] = field(compare=False)
 
 
 class _ExpirationScheduler:
@@ -45,6 +48,8 @@ class _ExpirationScheduler:
         self._sequence = count()
         self._heap: list[_ExpirationTask] = []
         self._current: dict[str, _ExpirationTask] = {}
+        self._cleanups: deque[tuple[str, _Cleanup]] = deque()
+        self._active_expirations = 0
         self._workers: list[Thread] = []
         self._enabled = False
         self._closed = False
@@ -59,12 +64,20 @@ class _ExpirationScheduler:
         if not self._enabled or self._workers or not self._heap:
             return
         for index in range(self._worker_count):
-            worker = Thread(target=self._run, name=f"docker-expiration-{index}", daemon=True)
+            # Leave one worker available even when every other worker is
+            # blocked on resources belonging to already-removed containers.
+            can_cleanup = index > 0 or self._worker_count == 1
+            worker = Thread(
+                target=self._run,
+                args=(can_cleanup,),
+                name=f"docker-expiration-{index}",
+                daemon=True,
+            )
             worker.start()
             self._workers.append(worker)
 
     def schedule(
-        self, sandbox_id: str, run_at: datetime, callback: Callable[[_ExpirationTask], None]
+        self, sandbox_id: str, run_at: datetime, callback: Callable[[_ExpirationTask], _Cleanup | None]
     ) -> None:
         with self._condition:
             if self._closed:
@@ -104,9 +117,17 @@ class _ExpirationScheduler:
             self._heap = [task for task in self._heap if self._current.get(task.sandbox_id) is task]
             heapify(self._heap)
 
-    def _take_due_task(self) -> _ExpirationTask | None:
+    def _take_work(self, can_cleanup: bool) -> _ExpirationTask | tuple[str, _Cleanup] | None:
         with self._condition:
-            while not self._closed:
+            while True:
+                if can_cleanup and self._cleanups:
+                    return self._cleanups.popleft()
+                if self._closed:
+                    # In-flight removals can still hand off cleanup after close.
+                    if not can_cleanup or not self._active_expirations:
+                        return None
+                    self._condition.wait()
+                    continue
                 if not self._heap:
                     self._condition.wait()
                     continue
@@ -118,20 +139,36 @@ class _ExpirationScheduler:
                 if delay <= 0:
                     # Keep claimed entries current until completion so that a
                     # lifecycle-locked caller can still replace or cancel them.
+                    self._active_expirations += 1
                     return heappop(self._heap)
                 # Condition uses elapsed time. Recheck absolute deadlines
                 # periodically in case the wall clock moves forward.
                 self._condition.wait(min(delay, 60))
-        return None
 
-    def _run(self) -> None:
-        while (task := self._take_due_task()) is not None:
-            try:
-                task.callback(task)
-            except Exception:
-                logger.exception(f"Unexpected expiration failure for sandbox {task.sandbox_id}")
-            finally:
-                with self._condition:
-                    if self._current.get(task.sandbox_id) is task:
-                        del self._current[task.sandbox_id]
-                        self._compact_heap()
+    def _run(self, can_cleanup: bool) -> None:
+        while (work := self._take_work(can_cleanup)) is not None:
+            if isinstance(work, _ExpirationTask):
+                self._run_expiration(work)
+            else:
+                sandbox_id, cleanup = work
+                try:
+                    cleanup()
+                except Exception:
+                    logger.exception(f"Unexpected expiration cleanup failure for sandbox {sandbox_id}")
+
+    def _run_expiration(self, task: _ExpirationTask) -> None:
+        cleanup = None
+        try:
+            cleanup = task.callback(task)
+        except Exception:
+            logger.exception(f"Unexpected expiration failure for sandbox {task.sandbox_id}")
+        finally:
+            with self._condition:
+                if self._current.get(task.sandbox_id) is task:
+                    del self._current[task.sandbox_id]
+                    self._compact_heap()
+                if cleanup is not None:
+                    self._cleanups.append((task.sandbox_id, cleanup))
+                self._active_expirations -= 1
+                if cleanup is not None or self._closed:
+                    self._condition.notify_all()

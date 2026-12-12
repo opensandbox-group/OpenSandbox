@@ -21,10 +21,10 @@ import logging
 import os
 import time
 from _thread import LockType
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from threading import Lock, Thread
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from weakref import WeakValueDictionary
 
 import docker
@@ -361,28 +361,39 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         fallback_mount_keys: Optional[list[str]] = None,
         *,
         task: Optional[_ExpirationTask] = None,
-    ) -> None:
-        with self._sandbox_lifecycle_lock(sandbox_id):
+    ) -> Callable[[], None] | None:
+        with ExitStack() as lifecycle:
+            lifecycle.enter_context(self._sandbox_lifecycle_lock(sandbox_id))
             if task is not None and not self._expiration_scheduler.is_current(task):
                 return
-            self._expire_sandbox_locked(sandbox_id, fallback_mount_keys)
+            cleanup = self._expire_sandbox_locked(sandbox_id, fallback_mount_keys)
+            if cleanup is None:
+                return
+            if task is None:
+                cleanup()
+                return
+
+            # Keep lifecycle operations serialized across the worker handoff.
+            # The threading.Lock held by this context can be released by another thread.
+            held_lifecycle = lifecycle.pop_all()
+
+            def finish_cleanup() -> None:
+                with held_lifecycle:
+                    cleanup()
+
+            return finish_cleanup
 
     def _expire_sandbox_locked(
         self,
         sandbox_id: str,
         fallback_mount_keys: Optional[list[str]] = None,
-    ) -> None:
+    ) -> Callable[[], None] | None:
         mount_keys: list[str] = []
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
-                self._cleanup_egress_sidecar(sandbox_id)
-                self._remove_expiration_tracking(sandbox_id)
-                self._cleanup_windows_oem_volume(sandbox_id, None)
-                if fallback_mount_keys:
-                    self._release_ossfs_mounts(fallback_mount_keys)
-                self._metadata_store.delete(sandbox_id)
+                return lambda: self._cleanup_missing_expired_sandbox(sandbox_id, fallback_mount_keys)
             else:
                 with self._expiration_lock:
                     current_expires = self._sandbox_expirations.get(sandbox_id)
@@ -449,6 +460,21 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             managed_volumes = []
 
         self._remove_expiration_tracking(sandbox_id)
+        return lambda: self._cleanup_removed_sandbox(sandbox_id, labels, mount_keys, managed_volumes)
+
+    def _cleanup_missing_expired_sandbox(
+        self, sandbox_id: str, fallback_mount_keys: Optional[list[str]]
+    ) -> None:
+        self._cleanup_egress_sidecar(sandbox_id)
+        self._remove_expiration_tracking(sandbox_id)
+        self._cleanup_windows_oem_volume(sandbox_id, None)
+        if fallback_mount_keys:
+            self._release_ossfs_mounts(fallback_mount_keys)
+        self._metadata_store.delete(sandbox_id)
+
+    def _cleanup_removed_sandbox(
+        self, sandbox_id: str, labels: dict[str, str], mount_keys: list[str], managed_volumes: list[str]
+    ) -> None:
         self._cleanup_egress_sidecar(sandbox_id)
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
@@ -507,12 +533,11 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             mount_keys = _parse_and_accumulate_mount_refs(labels)
 
-            if self._has_manual_cleanup(labels):
-                restored += 1
-                continue
-
             expires_at = self._get_tracked_expiration(sandbox_id, labels)
             if expires_at is None:
+                if self._has_manual_cleanup(labels):
+                    restored += 1
+                    continue
                 logger.warning(
                     f"Sandbox {sandbox_id} missing expires-at label; "
                     "skipping expiration scheduling."
@@ -1272,13 +1297,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             ) from exc
         self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        self._cleanup_removed_sandbox(sandbox_id, labels, mount_keys, managed_volumes)
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):

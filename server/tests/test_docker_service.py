@@ -3419,8 +3419,7 @@ def test_create_and_start_container_maps_image_label_inspect_failure(mock_docker
     mock_client.api.create_container.assert_not_called()
 
 
-@pytest.mark.parametrize("expires_at", ["", "2040-01-01T00:00:00+00:00"])
-def test_restore_existing_sandboxes_ignores_expiration_for_manual_cleanup(expires_at):
+def test_restore_existing_sandboxes_skips_manual_cleanup_without_expiration():
     service = DockerSandboxService(config=_app_config())
     container = MagicMock()
     container.attrs = {
@@ -3428,7 +3427,7 @@ def test_restore_existing_sandboxes_ignores_expiration_for_manual_cleanup(expire
             "Labels": {
                 SANDBOX_ID_LABEL: "restored-sandbox",
                 SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                SANDBOX_EXPIRES_AT_LABEL: expires_at,
+                SANDBOX_EXPIRES_AT_LABEL: "",
             }
         }
     }
@@ -4133,7 +4132,7 @@ def test_claimed_expiration_is_invalidated_before_docker_lookup(action):
         claimed.set()
         try:
             assert release_task.wait(5)
-            expire(*args, **kwargs)
+            return expire(*args, **kwargs)
         finally:
             finished.set()
 
@@ -4188,7 +4187,9 @@ def test_expiration_query_failure_retries_with_original_deadline_and_fallback():
         cleanup_sidecar.assert_not_called()
         release_mounts.assert_not_called()
 
-        task.callback(task)
+        cleanup = task.callback(task)
+        assert cleanup is not None
+        cleanup()
         release_mounts.assert_called_once_with(mount_keys)
         cleanup_sidecar.assert_called_once_with(sandbox_id)
         assert service._metadata_store.get_expiration(sandbox_id) is None

@@ -184,15 +184,17 @@ def test_worker_continues_after_callback_exception():
             scheduler.close()
 
 
-def test_close_has_one_budget_and_discards_pending_tasks(scheduler):
+def test_close_discards_pending_deadlines_but_finishes_in_flight_cleanup(scheduler):
     scheduler, clock = scheduler
     release = Event()
     entered = Queue()
+    cleaned = Queue()
     pending_ran = Event()
 
     def blocked(task):
         entered.put(task)
         assert release.wait(5)
+        return lambda: cleaned.put(task.sandbox_id)
 
     for index in range(4):
         scheduler.schedule(f"active-{index}", clock(), blocked)
@@ -222,3 +224,4 @@ def test_close_has_one_budget_and_discards_pending_tasks(scheduler):
         scheduler.close()
     assert not pending_ran.is_set()
     assert all(not worker.is_alive() for worker in scheduler._workers)
+    assert {cleaned.get_nowait() for _ in range(4)} == {f"active-{index}" for index in range(4)}

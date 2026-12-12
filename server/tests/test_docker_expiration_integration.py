@@ -40,9 +40,16 @@ from docker.errors import NotFound
 
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import AppConfig, RuntimeConfig
-from opensandbox_server.services.constants import SANDBOX_EXPIRES_AT_LABEL, SANDBOX_ID_LABEL
+from opensandbox_server.services.constants import (
+    SANDBOX_EXPIRES_AT_LABEL,
+    SANDBOX_ID_LABEL,
+    SANDBOX_MANAGED_VOLUMES_LABEL,
+    SANDBOX_MANUAL_CLEANUP_LABEL,
+    SANDBOX_OSSFS_MOUNTS_LABEL,
+)
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker import metadata as docker_metadata
+from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPENSANDBOX_TEST_DOCKER") != "1",
@@ -70,10 +77,15 @@ def docker_batch(tmp_path, monkeypatch):
                 container.remove(force=True)
             except NotFound:
                 pass
+        for volume in client.volumes.list(filters=filters):
+            try:
+                volume.remove()
+            except NotFound:
+                pass
         client.close()
 
 
-def seed_sandbox(client, run_id, index, expires_at):
+def seed_sandbox(client, run_id, index, expires_at, *, extra_labels=None):
     # Seed the same managed container format for both revisions. This keeps
     # execd bootstrap and image pulls out of the expiration measurement.
     sandbox_id = f"ttl-{run_id}-{index}"
@@ -83,13 +95,24 @@ def seed_sandbox(client, run_id, index, expires_at):
         name=f"sandbox-{sandbox_id}",
         labels={
             SANDBOX_ID_LABEL: sandbox_id,
-            SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
             RUN_LABEL: run_id,
+            **({SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat()} if expires_at else {}),
+            **(extra_labels or {}),
         },
         network_mode="none",
         detach=True,
     )
     return sandbox_id, container
+
+
+def wait_for_removal(container, deadline):
+    while time.time() < deadline:
+        try:
+            container.reload()
+        except NotFound:
+            return time.time()
+        time.sleep(0.05)
+    pytest.fail(f"container {container.name} was not removed before the deadline")
 
 
 def new_service():
@@ -173,7 +196,10 @@ def test_expiration_batch(docker_batch, monkeypatch, size, batch, round_number):
 
     def tracked_send(*args, **kwargs):
         nonlocal active_api_calls, peak_api_calls
-        if not getattr(in_expiration, "active", False):
+        if not (
+            getattr(in_expiration, "active", False)
+            or threading.current_thread().name.startswith("docker-expiration-")
+        ):
             return send(*args, **kwargs)
         with api_lock:
             active_api_calls += 1
@@ -346,3 +372,113 @@ finally:
         expired.reload()
     renewed.reload()
     assert renewed.status == "running"
+
+
+@pytest.mark.parametrize("expires_in", [-1, 4, None], ids=["overdue", "future", "manual-only"])
+def test_restart_restores_legacy_manual_cleanup_labels(docker_batch, expires_in):
+    client, run_id, _ = docker_batch
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        if expires_in is not None else None
+    )
+    # Old snapshot restores could inherit manual-cleanup=true from the image
+    # even when the newly created container had an explicit expiration.
+    sandbox_id, container = seed_sandbox(
+        client, run_id, 0, expires_at, extra_labels={SANDBOX_MANUAL_CLEANUP_LABEL: "true"}
+    )
+    service = new_service()
+    try:
+        if expires_in == -1:
+            with pytest.raises(NotFound):
+                container.reload()
+        else:
+            container.reload()
+            assert container.status == "running"
+            assert service.get_sandbox(sandbox_id).expires_at == expires_at
+            if expires_at is not None:
+                assert datetime.now(timezone.utc) < expires_at
+                observed = wait_for_removal(container, expires_at.timestamp() + 5)
+                assert observed >= expires_at.timestamp()
+    finally:
+        service.close()
+
+
+def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkeypatch):
+    client, run_id, _ = docker_batch
+    provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
+    slow = {}
+    for index in range(WORKER_LIMIT):
+        mount = f"/mnt/ossfs/{run_id}/{index}"
+        volume = client.volumes.create(
+            labels={RUN_LABEL: run_id, SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+        )
+        sandbox_id, app = seed_sandbox(
+            client, run_id, index, provisional,
+            extra_labels={
+                SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount]),
+                SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name]),
+            },
+        )
+        sidecar = client.containers.create(
+            "python:3.12-slim",
+            labels={RUN_LABEL: run_id, EGRESS_SIDECAR_LABEL: sandbox_id},
+            network_mode="none",
+        )
+        slow[mount] = (sandbox_id, app, sidecar, volume)
+    ordinary_id, ordinary = seed_sandbox(client, run_id, "ordinary", provisional)
+    service = new_service()
+    entered = Queue()
+    finished = Queue()
+    release = threading.Event()
+    release_mount = service._release_ossfs_mount
+    delete_metadata = service._metadata_store.delete
+
+    def wait_for_unmount(mount):
+        entered.put(mount)
+        assert release.wait(30), "timed out waiting to unblock OSSFS cleanup"
+        release_mount(mount)
+
+    def record_metadata_delete(sandbox_id):
+        delete_metadata(sandbox_id)
+        finished.put(sandbox_id)
+
+    monkeypatch.setattr(service, "_release_ossfs_mount", wait_for_unmount)
+    monkeypatch.setattr(service._metadata_store, "delete", record_metadata_delete)
+    try:
+        slow_deadline = datetime.now(timezone.utc) + timedelta(seconds=2)
+        for sandbox_id, _, _, _ in slow.values():
+            renew(service, sandbox_id, slow_deadline)
+
+        # Occupy all workers that can run cleanup and leave another slow job queued.
+        for _ in range(WORKER_LIMIT - 1):
+            mount = entered.get(timeout=10)
+            sandbox_id, app, sidecar, volume = slow[mount]
+            with pytest.raises(NotFound):
+                app.reload()
+            with pytest.raises(NotFound):
+                sidecar.reload()
+            volume.reload()
+            assert service._metadata_store.get_expiration(sandbox_id) == slow_deadline.isoformat()
+        for _, app, _, _ in slow.values():
+            wait_for_removal(app, slow_deadline.timestamp() + 5)
+
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=1)
+        renew(service, ordinary_id, deadline)
+        observed = wait_for_removal(ordinary, deadline.timestamp() + 5)
+        delay = observed - deadline.timestamp()
+        assert 0 <= delay <= 5
+        print(f"TTL_MIXED termination_delay_seconds={delay:.3f}", flush=True)
+
+        release.set()
+        expected = {ordinary_id, *(sandbox_id for sandbox_id, *_ in slow.values())}
+        assert {finished.get(timeout=10) for _ in expected} == expected
+        for sandbox_id, _, sidecar, volume in slow.values():
+            with pytest.raises(NotFound):
+                sidecar.reload()
+            with pytest.raises(NotFound):
+                volume.reload()
+            assert service._metadata_store.get_expiration(sandbox_id) is None
+        assert not service._ossfs_mount_ref_counts
+    finally:
+        release.set()
+        service.close()
