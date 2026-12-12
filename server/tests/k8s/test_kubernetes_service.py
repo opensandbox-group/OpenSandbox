@@ -17,6 +17,7 @@ import copy
 import json
 import threading
 import time
+import anyio
 import pytest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -2935,6 +2936,127 @@ class TestCreateSandboxPvcFailureCleanup:
                 with pytest.raises(HTTPException):
                     await k8s_service.create_sandbox(self._request_with_pvc())
 
+        mock_cleanup.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_workload_and_pvc_cleanup_run_when_create_is_cancelled(
+        self, k8s_service, mock_workload
+    ):
+        # A client disconnect cancels create_sandbox while it awaits readiness.
+        # CancelledError is a BaseException, so an ``except HTTPException``
+        # rollback misses it, leaving both the live workload and the managed
+        # PVCs behind with no sandbox id returned to the caller.
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = None
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-id",
+            "uid": "abc",
+        }
+        ready_started = asyncio.Event()
+
+        async def _wait_forever(*args, **kwargs):
+            ready_started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", _wait_forever):
+            with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+                task = asyncio.create_task(
+                    k8s_service.create_sandbox(self._request_with_pvc())
+                )
+                await asyncio.wait_for(ready_started.wait(), timeout=1)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        k8s_service.workload_provider.delete_workload.assert_called_once()
+        mock_cleanup.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cancel_phase", "rollback_status"),
+        [("readiness", None), ("owner-references", None), ("readiness", 404), ("readiness", 500)],
+    )
+    async def test_anyio_cancellation_rolls_back_created_workload_before_sweeping_pvcs(
+        self, k8s_service, cancel_phase, rollback_status
+    ):
+        k8s_service.k8s_client.get_pvc.return_value = None
+        provider = k8s_service.workload_provider
+        provider.create_workload.return_value = {"name": "test-id", "uid": "abc"}
+        phase_started = anyio.Event()
+        owner_refs_release = threading.Event()
+        loop = asyncio.get_running_loop()
+        cleanup_order = []
+
+        def attach_owner_refs(*args):
+            if cancel_phase == "owner-references":
+                loop.call_soon_threadsafe(phase_started.set)
+                owner_refs_release.wait(timeout=5)
+
+        async def wait_until_ready(*args, **kwargs):
+            if cancel_phase == "readiness":
+                phase_started.set()
+            await anyio.sleep_forever()
+
+        def delete_workload(*args):
+            cleanup_order.append("workload")
+            if rollback_status is not None:
+                reason = "Not Found" if rollback_status == 404 else "Internal Server Error"
+                raise ApiException(status=rollback_status, reason=reason)
+
+        def sweep_pvcs(*args):
+            cleanup_order.append("pvcs")
+
+        async def create_sandbox():
+            with pytest.raises(asyncio.CancelledError):
+                await k8s_service.create_sandbox(self._request_with_pvc())
+
+        provider.delete_workload.side_effect = delete_workload
+        with (
+            patch.object(k8s_service, "_attach_pvc_owner_references", attach_owner_refs),
+            patch.object(k8s_service, "_wait_for_sandbox_ready", wait_until_ready),
+            patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=sweep_pvcs) as mock_cleanup,
+        ):
+            try:
+                with anyio.fail_after(5):
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(create_sandbox)
+                        await phase_started.wait()
+                        tg.cancel_scope.cancel()
+            finally:
+                owner_refs_release.set()
+
+        sandbox_id = provider.create_workload.call_args.kwargs["sandbox_id"]
+        provider.delete_workload.assert_called_once_with(sandbox_id, k8s_service._resolve_namespace())
+        if rollback_status == 500:
+            mock_cleanup.assert_not_called()
+            assert cleanup_order == ["workload"]
+        else:
+            mock_cleanup.assert_called_once_with(sandbox_id)
+            assert cleanup_order == ["workload", "pvcs"]
+
+    @pytest.mark.asyncio
+    async def test_workload_and_pvc_cleanup_run_when_wait_for_ready_raises_non_http(
+        self, k8s_service, mock_workload
+    ):
+        # Non-HTTP failures from readiness polling (e.g. a Kubernetes
+        # ApiException) must also trigger the same rollback as HTTPException.
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = None
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-id",
+            "uid": "abc",
+        }
+
+        async def _raise_ready(*args, **kwargs):
+            raise ApiException(status=500, reason="pod read failed")
+
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", _raise_ready):
+            with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+                with pytest.raises(HTTPException) as exc_info:
+                    await k8s_service.create_sandbox(self._request_with_pvc())
+
+        assert exc_info.value.status_code == 500
+        k8s_service.workload_provider.delete_workload.assert_called_once()
         mock_cleanup.assert_called_once()
 
     @pytest.mark.asyncio
