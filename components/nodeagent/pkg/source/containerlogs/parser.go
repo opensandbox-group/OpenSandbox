@@ -74,6 +74,7 @@ type partial struct {
 	updatedAt time.Time
 	body      []byte
 	spans     []sourceSpan
+	pending   []*pendingSpan
 	truncated bool
 	spanLimit bool
 	fragments int
@@ -106,6 +107,7 @@ type assembled struct {
 	stream      string
 	body        []byte
 	spans       []sourceSpan
+	pending     []*pendingSpan
 	dropReasons []string
 }
 
@@ -114,6 +116,10 @@ func newAssembler(maxLineBytes int, timeout time.Duration) *assembler {
 }
 
 func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assembled {
+	return a.consumeWithPending(line, span, nil, now)
+}
+
+func (a *assembler) consumeWithPending(line criLine, span sourceSpan, ps *pendingSpan, now time.Time) *assembled {
 	key := partialKey{restart: span.restart, stream: line.Stream, repairGapID: span.RepairGapID}
 	current := a.streams[key]
 	if line.Partial {
@@ -125,6 +131,9 @@ func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assem
 		}
 		current.updatedAt = now
 		current.spans = appendSourceSpan(current.spans, span)
+		if ps != nil {
+			current.pending = append(current.pending, ps)
+		}
 		current.fragments++
 		before := len(current.body)
 		current.body = appendLimited(current.body, line.Body, a.maxLineBytes)
@@ -134,7 +143,7 @@ func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assem
 			delete(a.streams, key)
 			a.setContinuation(key, "[opensandbox: continuation-after-span-limit]")
 			body, reasons := finishPartial(current, "")
-			return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons}
+			return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, pending: current.pending, dropReasons: reasons}
 		}
 		return nil
 	}
@@ -149,15 +158,22 @@ func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assem
 			body = append([]byte(continuation), body...)
 			delete(a.continuation, key)
 		}
-		return &assembled{timestamp: line.Timestamp, stream: line.Stream, body: body, spans: []sourceSpan{span}, dropReasons: reasons}
+		var pending []*pendingSpan
+		if ps != nil {
+			pending = []*pendingSpan{ps}
+		}
+		return &assembled{timestamp: line.Timestamp, stream: line.Stream, body: body, spans: []sourceSpan{span}, pending: pending, dropReasons: reasons}
 	}
 	delete(a.streams, key)
 	before := len(current.body)
 	current.body = appendLimited(current.body, line.Body, a.maxLineBytes)
 	current.truncated = current.truncated || before+len(line.Body) > len(current.body)
 	current.spans = appendSourceSpan(current.spans, span)
+	if ps != nil {
+		current.pending = append(current.pending, ps)
+	}
 	body, reasons := finishPartial(current, "")
-	return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons}
+	return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, pending: current.pending, dropReasons: reasons}
 }
 
 func finishPartial(current *partial, terminal string) ([]byte, []string) {
@@ -180,6 +196,34 @@ func finishPartial(current *partial, terminal string) ([]byte, []string) {
 	return body, reasons
 }
 
+func (a *assembler) hasExpired(now time.Time) bool {
+	if len(a.streams) == 0 {
+		return false
+	}
+	for _, current := range a.streams {
+		if now.Sub(current.updatedAt) >= a.timeout {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *assembler) earliestExpiry() (time.Time, bool) {
+	if len(a.streams) == 0 {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	first := true
+	for _, current := range a.streams {
+		deadline := current.updatedAt.Add(a.timeout)
+		if first || deadline.Before(earliest) {
+			earliest = deadline
+			first = false
+		}
+	}
+	return earliest, true
+}
+
 func (a *assembler) expired(now time.Time) []assembled {
 	var out []assembled
 	for _, entry := range a.orderedPartials(func(current *partial) bool {
@@ -187,7 +231,7 @@ func (a *assembler) expired(now time.Time) []assembled {
 	}) {
 		key, current := entry.key, entry.current
 		body, reasons := finishPartial(current, "[opensandbox: partial-timeout]")
-		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, dropReasons: reasons})
+		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, pending: current.pending, dropReasons: reasons})
 		delete(a.streams, key)
 		a.setContinuation(key, "[opensandbox: continuation-after-timeout]")
 	}
@@ -199,7 +243,7 @@ func (a *assembler) finish() []assembled {
 	for _, entry := range a.orderedPartials(nil) {
 		key, current := entry.key, entry.current
 		body, reasons := finishPartial(current, "[opensandbox: incomplete-partial]")
-		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, dropReasons: reasons})
+		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, pending: current.pending, dropReasons: reasons})
 		delete(a.streams, key)
 	}
 	return out

@@ -125,18 +125,20 @@ type watchIdentity struct {
 }
 
 type streamRuntime struct {
-	mu          sync.Mutex
-	resource    streamResource
-	files       map[string]*fileRuntime
-	assembler   *assembler
-	pending     []*pendingSpan
-	ended       bool
-	endAcked    bool
-	latePending bool
-	revision    uint64
-	stableEOF   int
-	outcome     api.SourceOutcome
-	persisted   state.SourceStream
+	mu                    sync.Mutex
+	resource              streamResource
+	files                 map[string]*fileRuntime
+	assembler             *assembler
+	pending               []*pendingSpan
+	pendingByToken        map[string][]*pendingSpan
+	completedSinceCompact int
+	ended                 bool
+	endAcked              bool
+	latePending           bool
+	revision              uint64
+	stableEOF             int
+	outcome               api.SourceOutcome
+	persisted             state.SourceStream
 }
 
 type streamResource struct {
@@ -155,6 +157,7 @@ type fileRuntime struct {
 	modTimeUnixNano int64
 	fingerprint     fileFingerprint
 	repairGapID     string
+	unobservedWrite bool
 }
 
 type fileFingerprint struct {
@@ -189,6 +192,7 @@ type pendingSpan struct {
 	file        *fileRuntime
 	tokenID     string
 	complete    bool
+	committed   bool
 	dropReasons []string
 }
 
@@ -273,18 +277,20 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 			return api.Permanent(fmt.Errorf("unknown stream %q", group.streamRef))
 		}
 		runtime.mu.Lock()
-		oldGuarantee := runtime.persisted.Guarantee
-		oldComplete := make([]bool, len(runtime.pending))
-		oldReasons := make([][]string, len(runtime.pending))
-		for index, pending := range runtime.pending {
-			oldComplete[index] = pending.complete
-			oldReasons[index] = append([]string(nil), pending.dropReasons...)
+		type pendingUndo struct {
+			span        *pendingSpan
+			oldComplete bool
+			oldReasons  []string
 		}
+		oldGuarantee := runtime.persisted.Guarantee
+		undo := make([]pendingUndo, 0, len(group.items))
+		seenUndo := make(map[*pendingSpan]struct{}, len(group.items))
+		newlyCompleted := 0
 		rollback := func() {
 			runtime.persisted.Guarantee = oldGuarantee
-			for index, pending := range runtime.pending {
-				pending.complete = oldComplete[index]
-				pending.dropReasons = oldReasons[index]
+			for _, entry := range undo {
+				entry.span.complete = entry.oldComplete
+				entry.span.dropReasons = entry.oldReasons
 			}
 		}
 		for _, item := range group.items {
@@ -299,26 +305,33 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 				runtime.mu.Unlock()
 				return api.Permanent(fmt.Errorf("stream guarantee changed from %q to %q", runtime.persisted.Guarantee, result.Guarantee))
 			}
-			indices, err := runtime.pendingForToken(result.Token.ID, value.Spans)
+			matched, err := runtime.pendingForToken(result.Token.ID, value.Spans)
 			if err != nil {
-				if runtime.allCommitted(value.Spans) {
+				if runtime.allCommittedOrCoalesced(value.Spans, result, value.DropReasons) {
 					continue
 				}
 				rollback()
 				runtime.mu.Unlock()
 				return api.Permanent(err)
 			}
-			for _, index := range indices {
-				runtime.pending[index].complete = true
+			for _, p := range matched {
+				if _, seen := seenUndo[p]; !seen {
+					seenUndo[p] = struct{}{}
+					undo = append(undo, pendingUndo{span: p, oldComplete: p.complete, oldReasons: append([]string(nil), p.dropReasons...)})
+				}
+				if !p.complete {
+					newlyCompleted++
+				}
+				p.complete = true
 				for _, reason := range value.DropReasons {
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					p.dropReasons = api.AddLossReason(p.dropReasons, reason)
 				}
 				if result.Disposition == api.AckIntentionalDrop {
 					reason := result.Reason
 					if reason == "" {
 						reason = "pipeline-policy-drop"
 					}
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					p.dropReasons = api.AddLossReason(p.dropReasons, reason)
 				}
 			}
 			if runtime.persisted.Guarantee == "" {
@@ -329,6 +342,12 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 			rollback()
 			runtime.mu.Unlock()
 			return fmt.Errorf("commit source checkpoint: %w", err)
+		}
+		if len(runtime.pending) > 0 && newlyCompleted > 0 {
+			runtime.completedSinceCompact += newlyCompleted
+			if len(runtime.pending) >= 128 && runtime.completedSinceCompact*2 >= len(runtime.pending) {
+				runtime.compactPendingLocked()
+			}
 		}
 		runtime.mu.Unlock()
 	}
@@ -424,16 +443,28 @@ func (s *containerLogSource) acknowledgedEndState(current state.SourceStream, re
 	return next, true, nil
 }
 
-func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]int, error) {
-	var indices []int
-	for index, pending := range r.pending {
-		if pending.tokenID == tokenID {
-			indices = append(indices, index)
+func (r *streamRuntime) rebuildPendingIndexLocked() {
+	r.pendingByToken = make(map[string][]*pendingSpan, len(r.pending))
+	for _, pending := range r.pending {
+		if pending.tokenID != "" && !pending.committed {
+			r.pendingByToken[pending.tokenID] = append(r.pendingByToken[pending.tokenID], pending)
 		}
 	}
+}
+
+func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]*pendingSpan, error) {
+	if r.pendingByToken == nil {
+		r.rebuildPendingIndexLocked()
+	}
+	candidates := r.pendingByToken[tokenID]
+	var matched []*pendingSpan
 	var pendingSpans []sourceSpan
-	for _, index := range indices {
-		pendingSpans = appendSourceSpan(pendingSpans, r.pending[index].span)
+	for _, pending := range candidates {
+		if pending.committed || pending.tokenID != tokenID {
+			continue
+		}
+		matched = append(matched, pending)
+		pendingSpans = appendSourceSpan(pendingSpans, pending.span)
 	}
 	if len(pendingSpans) != len(spans) {
 		return nil, errors.New("ack token does not match pending source spans")
@@ -443,23 +474,152 @@ func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]i
 			return nil, errors.New("ack token source span identity mismatch")
 		}
 	}
-	return indices, nil
+	return matched, nil
+}
+
+func (r *streamRuntime) spanCommitted(span sourceSpan) bool {
+	var matched *fileRuntime
+	for _, file := range r.files {
+		if file.fileID == span.FileID {
+			matched = file
+			break
+		}
+	}
+	return matched != nil && matched.committed >= span.EndOffset && sameFingerprint(matched.fingerprint, span)
 }
 
 func (r *streamRuntime) allCommitted(spans []sourceSpan) bool {
 	for _, span := range spans {
-		var matched *fileRuntime
-		for _, file := range r.files {
-			if file.fileID == span.FileID {
-				matched = file
-				break
-			}
-		}
-		if matched == nil || matched.committed < span.EndOffset || !sameFingerprint(matched.fingerprint, span) {
+		if !r.spanCommitted(span) {
 			return false
 		}
 	}
 	return true
+}
+
+func (r *streamRuntime) allCommittedOrCoalesced(spans []sourceSpan, result api.AckResult, tokenDropReasons []string) bool {
+	if r.allCommitted(spans) {
+		return true
+	}
+	allowCoalescedClean := result.Disposition == api.AckDelivered && len(tokenDropReasons) == 0
+	var expectedReasons []string
+	for _, reason := range tokenDropReasons {
+		expectedReasons = api.AddLossReason(expectedReasons, reason)
+	}
+	if result.Disposition == api.AckIntentionalDrop {
+		reason := result.Reason
+		if reason == "" {
+			reason = "pipeline-policy-drop"
+		}
+		expectedReasons = api.AddLossReason(expectedReasons, reason)
+	}
+	for _, span := range spans {
+		if r.spanCommitted(span) {
+			continue
+		}
+		if !r.spanCompletedInPending(span, allowCoalescedClean, expectedReasons) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *streamRuntime) spanCompletedInPending(span sourceSpan, allowCoalescedClean bool, expectedReasons []string) bool {
+	cursor := span.StartOffset
+	for _, pending := range r.pending {
+		if !pending.complete || pending.span.FileID != span.FileID || pending.span.Path != span.Path ||
+			pending.span.RepairGapID != span.RepairGapID || !sameFingerprint(pending.span.fingerprint, span) {
+			continue
+		}
+		if allowCoalescedClean {
+			if len(pending.dropReasons) != 0 {
+				continue
+			}
+		} else if !sameReasonSet(pending.dropReasons, expectedReasons) {
+			continue
+		}
+		if pending.span.StartOffset <= cursor && pending.span.EndOffset > cursor {
+			cursor = pending.span.EndOffset
+			if cursor >= span.EndOffset {
+				return true
+			}
+		}
+	}
+	return cursor >= span.EndOffset
+}
+
+func sameReasonSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for _, reason := range left {
+		found := false
+		for _, candidate := range right {
+			if candidate == reason {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *streamRuntime) canCoalesceCompletedSpan(p *pendingSpan) bool {
+	return p != nil && p.complete && p.tokenID == ""
+}
+
+func (r *streamRuntime) retireCompletedTokensLocked() {
+	for tokenID, group := range r.pendingByToken {
+		allComplete := true
+		for _, p := range group {
+			if p != nil && !p.complete && !p.committed {
+				allComplete = false
+				break
+			}
+		}
+		if !allComplete {
+			continue
+		}
+		for _, p := range group {
+			if p != nil && p.tokenID == tokenID {
+				p.tokenID = ""
+			}
+		}
+		delete(r.pendingByToken, tokenID)
+	}
+}
+
+func (r *streamRuntime) compactPendingLocked() {
+	r.retireCompletedTokensLocked()
+	if len(r.pending) < 2 {
+		r.completedSinceCompact = 0
+		return
+	}
+	out := r.pending[:0]
+	for _, current := range r.pending {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			if r.canCoalesceCompletedSpan(prev) && r.canCoalesceCompletedSpan(current) &&
+				prev.file == current.file &&
+				prev.span.FileID == current.span.FileID &&
+				prev.span.Path == current.span.Path &&
+				prev.span.RepairGapID == current.span.RepairGapID &&
+				prev.span.EndOffset == current.span.StartOffset &&
+				sameFingerprint(prev.span.fingerprint, current.span) &&
+				sameReasonSet(prev.dropReasons, current.dropReasons) {
+				prev.span.EndOffset = current.span.EndOffset
+				current.committed = true
+				continue
+			}
+		}
+		out = append(out, current)
+	}
+	clear(r.pending[len(out):])
+	r.pending = out
+	r.completedSinceCompact = 0
 }
 
 func sameSpan(left, right sourceSpan) bool {
@@ -594,8 +754,63 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	var affectedTokens []string
+	var seenTokens map[string]struct{}
+	for _, pending := range runtime.pending[:count] {
+		pending.committed = true
+		if tokenID := pending.tokenID; tokenID != "" && len(runtime.pendingByToken) > 0 {
+			if len(affectedTokens) == 0 {
+				affectedTokens = append(affectedTokens, tokenID)
+			} else if len(affectedTokens) == 1 && affectedTokens[0] == tokenID {
+				continue
+			} else {
+				if seenTokens == nil {
+					seenTokens = make(map[string]struct{}, 4)
+					seenTokens[affectedTokens[0]] = struct{}{}
+				}
+				if _, exists := seenTokens[tokenID]; !exists {
+					seenTokens[tokenID] = struct{}{}
+					affectedTokens = append(affectedTokens, tokenID)
+				}
+			}
+		}
+	}
+	for _, tokenID := range affectedTokens {
+		allDone := true
+		for _, candidate := range runtime.pendingByToken[tokenID] {
+			if candidate != nil && !candidate.committed {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			delete(runtime.pendingByToken, tokenID)
+		}
+	}
+	clear(runtime.pending[:count])
 	runtime.pending = runtime.pending[count:]
+	if len(runtime.pending) == 0 {
+		runtime.completedSinceCompact = 0
+	}
 	return nil
+}
+
+func (s *containerLogSource) earliestPartialDeadline() (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var earliest time.Time
+	found := false
+	for _, runtime := range s.streams {
+		runtime.mu.Lock()
+		if runtime.assembler != nil {
+			if deadline, ok := runtime.assembler.earliestExpiry(); ok && (!found || deadline.Before(earliest)) {
+				earliest = deadline
+				found = true
+			}
+		}
+		runtime.mu.Unlock()
+	}
+	return earliest, found
 }
 
 func (s *containerLogSource) run(ctx context.Context) {
@@ -616,7 +831,25 @@ func (s *containerLogSource) run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
+	var partialTimer *time.Timer
+	defer func() {
+		if partialTimer != nil {
+			partialTimer.Stop()
+		}
+	}()
 	for {
+		var partialCh <-chan time.Time
+		if deadline, ok := s.earliestPartialDeadline(); ok {
+			wait := max(time.Duration(0), time.Until(deadline))
+			if partialTimer == nil {
+				partialTimer = time.NewTimer(wait)
+			} else {
+				partialTimer.Reset(wait)
+			}
+			partialCh = partialTimer.C
+		} else if partialTimer != nil {
+			partialTimer.Stop()
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -624,6 +857,7 @@ func (s *containerLogSource) run(ctx context.Context) {
 			if err := s.scanAll(ctx, watcher); err != nil {
 				s.fail(err)
 			}
+			s.flushExpired(ctx, time.Now())
 		case event, ok := <-watcher.Events:
 			if !ok {
 				if err := s.recordWatchDiscontinuityAll("event-channel-closed"); err != nil {
@@ -640,6 +874,7 @@ func (s *containerLogSource) run(ctx context.Context) {
 				if err := s.scanAll(ctx, watcher); err != nil {
 					s.fail(err)
 				}
+				s.flushExpired(ctx, time.Now())
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -659,6 +894,8 @@ func (s *containerLogSource) run(ctx context.Context) {
 					s.fail(scanErr)
 				}
 			}
+		case now := <-partialCh:
+			s.flushExpired(ctx, now)
 		case now := <-ticker.C:
 			if err := s.scanAll(ctx, watcher); err != nil {
 				s.fail(err)
@@ -673,13 +910,14 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 		return nil
 	}
 	missing := false
-	if _, err := os.Stat(event.Name); err != nil {
+	info, err := os.Stat(event.Name)
+	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		missing = true
 	}
-	if !missing && event.Op&(fsnotify.Remove|fsnotify.Rename) == 0 {
+	if !missing && event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
 		return nil
 	}
 	s.mu.Lock()
@@ -691,17 +929,52 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 	for _, runtime := range runtimes {
 		runtime.mu.Lock()
 		logDirectory := runtime.resource.LogDirectory
-		knownFile := runtime.files[event.Name] != nil
+		file := runtime.files[event.Name]
 		persistedStreamRef := runtime.persisted.StreamRef
 		runtime.mu.Unlock()
 		podDirectory := filepath.Dir(logDirectory)
 		relevantDirectory := event.Name == logDirectory || event.Name == podDirectory
 		relevantFile := filepath.Dir(event.Name) == logDirectory && isRecognizedLogArtifact(event.Name)
-		if (!relevantDirectory && !relevantFile) || knownFile {
+		if !relevantDirectory && !relevantFile {
+			continue
+		}
+		isCompressed := strings.HasSuffix(event.Name, ".gz")
+		if file != nil {
+			if !missing {
+				if !isCompressed && event.Op&(fsnotify.Create|fsnotify.Write) != 0 {
+					if err := s.observeKnownFileWatchMutation(runtime, event.Name, file, info); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if !isCompressed && event.Op&fsnotify.Write != 0 {
+				runtime.mu.Lock()
+				if runtime.files[event.Name] == file {
+					file.unobservedWrite = true
+				}
+				runtime.mu.Unlock()
+				if isRotatedLog(event.Name) {
+					scope := fmt.Sprintf("unobserved-event:%s:%s", event.Op.String(), event.Name)
+					if err := s.recordWatchDiscontinuity(runtime, scope); err != nil {
+						return err
+					}
+				} else if err := s.markLatePending(runtime); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if !missing {
+			if relevantFile && !isCompressed && event.Op&fsnotify.Write != 0 && isRotatedLog(event.Name) {
+				if err := s.observeRotatedCheckpointWatchWrite(runtime, event.Name, info); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		checkpointPath := strings.TrimSuffix(event.Name, ".gz")
-		if relevantFile && isRotatedLog(checkpointPath) {
+		if relevantFile && isRotatedLog(checkpointPath) && (isCompressed || event.Op&fsnotify.Write == 0) && s.state != nil {
 			checkpoint, found, err := s.state.GetFileCheckpoint(persistedStreamRef, checkpointPath)
 			if err != nil {
 				return err
@@ -715,6 +988,105 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 			return err
 		}
 	}
+	return nil
+}
+
+func (r *streamRuntime) isEndedOrFinalizingLocked() bool {
+	return r.ended || r.persisted.Ended || r.persisted.FinalizingRevision != 0
+}
+
+func (s *containerLogSource) markLatePendingLocked(runtime *streamRuntime) error {
+	if !runtime.isEndedOrFinalizingLocked() || runtime.latePending || s.state == nil || runtime.persisted.StreamRef == "" {
+		return nil
+	}
+	next := runtime.persisted
+	next.LatePending = true
+	if err := s.state.PutSourceStream(next); err != nil {
+		return err
+	}
+	runtime.persisted = next
+	runtime.latePending = true
+	return nil
+}
+
+func (s *containerLogSource) markLatePending(runtime *streamRuntime) error {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	return s.markLatePendingLocked(runtime)
+}
+
+func (s *containerLogSource) observeKnownFileWatchMutation(runtime *streamRuntime, path string, file *fileRuntime, info os.FileInfo) error {
+	device, inode, idErr := sourceFileIdentity(info)
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.files[path] != file {
+		return nil
+	}
+	if idErr == nil && (device != file.fingerprint.Device || inode != file.fingerprint.Inode) {
+		file.unobservedWrite = true
+		return s.markLatePendingLocked(runtime)
+	}
+	if info.Size() <= file.observedSize {
+		return nil
+	}
+	if file.fingerprint.HashBytes == 0 {
+		file.unobservedWrite = true
+		return s.markLatePendingLocked(runtime)
+	}
+	prevSize := file.observedSize
+	prevModTime := file.modTimeUnixNano
+	file.observedSize = info.Size()
+	file.modTimeUnixNano = info.ModTime().UnixNano()
+	if isRotatedLog(path) && s.state != nil && runtime.persisted.StreamRef != "" {
+		next := runtime.persisted
+		if runtime.isEndedOrFinalizingLocked() {
+			next.LatePending = true
+		}
+		checkpoint := checkpointFor(runtime.persisted.StreamRef, runtime.revision, file, file.committed)
+		if err := s.commitSource([]state.FileCheckpoint{checkpoint}, next); err != nil {
+			file.observedSize = prevSize
+			file.modTimeUnixNano = prevModTime
+			file.unobservedWrite = true
+			return err
+		}
+		runtime.persisted = next
+		runtime.latePending = next.LatePending
+		return nil
+	}
+	return s.markLatePendingLocked(runtime)
+}
+
+func (s *containerLogSource) observeRotatedCheckpointWatchWrite(runtime *streamRuntime, path string, info os.FileInfo) error {
+	if s.state == nil {
+		return nil
+	}
+	device, inode, idErr := sourceFileIdentity(info)
+	if idErr != nil {
+		return nil
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.persisted.StreamRef == "" {
+		return nil
+	}
+	checkpoint, found, err := s.state.GetFileCheckpoint(runtime.persisted.StreamRef, path)
+	if err != nil || !found || checkpoint.HashBytes == 0 || info.Size() <= checkpoint.ObservedSize {
+		return err
+	}
+	if device != checkpoint.Device || inode != checkpoint.Inode {
+		return nil
+	}
+	checkpoint.ObservedSize = info.Size()
+	checkpoint.ModTimeUnixNano = info.ModTime().UnixNano()
+	next := runtime.persisted
+	if runtime.isEndedOrFinalizingLocked() {
+		next.LatePending = true
+	}
+	if err := s.commitSource([]state.FileCheckpoint{checkpoint}, next); err != nil {
+		return err
+	}
+	runtime.persisted = next
+	runtime.latePending = next.LatePending
 	return nil
 }
 
@@ -944,13 +1316,19 @@ func (s *containerLogSource) recordWatchDiscontinuity(runtime *streamRuntime, sc
 		return nil
 	}
 	next := runtime.persisted
-	if !appendCoverageGapToStream(&next, s.epochID+":"+scope, "watch-discontinuity", runtime.resource.LogDirectory) {
+	changed := appendCoverageGapToStream(&next, s.epochID+":"+scope, "watch-discontinuity", runtime.resource.LogDirectory)
+	if runtime.isEndedOrFinalizingLocked() && !next.LatePending {
+		next.LatePending = true
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
 	if err := s.state.PutSourceStream(next); err != nil {
 		return err
 	}
 	runtime.persisted = next
+	runtime.latePending = next.LatePending
 	runtime.outcome = outcomeFromState(next)
 	return nil
 }
@@ -1116,6 +1494,14 @@ func (s *containerLogSource) scanAll(ctx context.Context, watcher *fsnotify.Watc
 		if stillEnded {
 			continue
 		}
+		preReconcileWatchActivity := false
+		if watcher != nil && (len(compressed) > 0 || runtimeHasMissingTrackedFiles(runtime, files)) {
+			var err error
+			preReconcileWatchActivity, err = s.drainWatcherSignals(watcher, runtime.resource.LogDirectory)
+			if err != nil {
+				return err
+			}
+		}
 		if err := s.recordCompressed(runtime, compressed); err != nil {
 			return err
 		}
@@ -1147,7 +1533,7 @@ func (s *containerLogSource) scanAll(ctx context.Context, watcher *fsnotify.Watc
 			if err != nil {
 				return err
 			}
-			if hadWatchActivity {
+			if preReconcileWatchActivity || hadWatchActivity {
 				runtime.mu.Lock()
 				runtime.stableEOF = 0
 				runtime.mu.Unlock()
@@ -1159,6 +1545,24 @@ func (s *containerLogSource) scanAll(ctx context.Context, watcher *fsnotify.Watc
 		}
 	}
 	return nil
+}
+
+func runtimeHasMissingTrackedFiles(runtime *streamRuntime, discovered []string) bool {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if len(runtime.files) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(discovered))
+	for _, path := range discovered {
+		seen[path] = struct{}{}
+	}
+	for path := range runtime.files {
+		if _, exists := seen[path]; !exists {
+			return true
+		}
+	}
+	return false
 }
 
 // hasProgressLocked reports whether runtime has read, dropped or finalized
@@ -1445,6 +1849,7 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 	}
 	fileState.observedSize = info.Size()
 	fileState.modTimeUnixNano = info.ModTime().UnixNano()
+	fileState.unobservedWrite = false
 	if err := s.commitCompletedLocked(runtime); err != nil {
 		runtime.mu.Unlock()
 		return false, err
@@ -1496,11 +1901,22 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			flushedMalformedLines = malformedLines
 			malformedLines = 0
 		}
-		runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: fileState})
-		record := runtime.assembler.consume(line, span, time.Now())
+		now := time.Now()
+		ps := &pendingSpan{span: span, file: fileState}
+		runtime.pending = append(runtime.pending, ps)
+		record := runtime.assembler.consumeWithPending(line, span, ps, now)
+		var expired []assembled
+		if runtime.assembler.hasExpired(now) {
+			expired = runtime.assembler.expired(now)
+		}
 		runtime.mu.Unlock()
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
+		}
+		for _, exp := range expired {
+			if err := s.emit(ctx, streamRef, runtime, exp); err != nil {
+				return false, err
+			}
 		}
 		if record != nil {
 			if err := s.emit(ctx, streamRef, runtime, *record); err != nil {
@@ -1524,7 +1940,8 @@ func appendCompletedDrop(runtime *streamRuntime, file *fileRuntime, span sourceS
 	if len(runtime.pending) > 0 {
 		last := runtime.pending[len(runtime.pending)-1]
 		if last.file == file && last.tokenID == "" && last.complete && last.span.EndOffset == span.StartOffset &&
-			last.span.Path == span.Path && sameFingerprint(last.span.fingerprint, span) &&
+			last.span.FileID == span.FileID && last.span.Path == span.Path && last.span.RepairGapID == span.RepairGapID &&
+			sameFingerprint(last.span.fingerprint, span) &&
 			len(last.dropReasons) == 1 && last.dropReasons[0] == reason {
 			last.span.EndOffset = span.EndOffset
 			return
@@ -1603,23 +2020,38 @@ func (s *containerLogSource) emit(ctx context.Context, streamRef api.StreamRef, 
 		return err
 	}
 	recordID := stableRecordID(streamRef.ID, record.spans)
-	assigned := 0
-	for _, pending := range runtime.pending {
-		if pending.tokenID != "" {
-			continue
+	if runtime.pendingByToken == nil {
+		runtime.pendingByToken = make(map[string][]*pendingSpan)
+	}
+	var assigned []*pendingSpan
+	if len(record.pending) > 0 {
+		assigned = make([]*pendingSpan, 0, len(record.pending))
+		for _, pending := range record.pending {
+			if pending == nil || pending.tokenID != "" || pending.committed {
+				continue
+			}
+			pending.tokenID = recordID
+			assigned = append(assigned, pending)
 		}
-		for _, span := range record.spans {
-			if pending.span.FileID == span.FileID && pending.span.Path == span.Path && pending.span.StartOffset >= span.StartOffset && pending.span.EndOffset <= span.EndOffset {
-				pending.tokenID = recordID
-				assigned++
-				break
+	} else {
+		for _, pending := range runtime.pending {
+			if pending.tokenID != "" || pending.committed {
+				continue
+			}
+			for _, span := range record.spans {
+				if pending.span.FileID == span.FileID && pending.span.Path == span.Path && pending.span.StartOffset >= span.StartOffset && pending.span.EndOffset <= span.EndOffset {
+					pending.tokenID = recordID
+					assigned = append(assigned, pending)
+					break
+				}
 			}
 		}
 	}
-	if assigned == 0 {
+	if len(assigned) == 0 {
 		runtime.mu.Unlock()
 		return errors.New("assembled record has no pending source spans")
 	}
+	runtime.pendingByToken[recordID] = assigned
 	for _, reason := range record.dropReasons {
 		runtime.outcome.HadDrops = true
 		runtime.outcome.LossReasons = api.AddLossReason(runtime.outcome.LossReasons, reason)
@@ -1897,15 +2329,16 @@ func (s *containerLogSource) hydrateFiles(runtime *streamRuntime) error {
 
 func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state.SourceStream) *streamRuntime {
 	return &streamRuntime{
-		resource:    resource,
-		files:       make(map[string]*fileRuntime),
-		assembler:   newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout),
-		revision:    persisted.Revision,
-		ended:       persisted.Ended && persisted.AcknowledgedRevision >= persisted.Revision,
-		endAcked:    persisted.AcknowledgedRevision >= persisted.Revision,
-		latePending: persisted.LatePending,
-		outcome:     outcomeFromState(persisted),
-		persisted:   persisted,
+		resource:       resource,
+		files:          make(map[string]*fileRuntime),
+		assembler:      newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout),
+		pendingByToken: make(map[string][]*pendingSpan),
+		revision:       persisted.Revision,
+		ended:          persisted.Ended && persisted.AcknowledgedRevision >= persisted.Revision,
+		endAcked:       persisted.AcknowledgedRevision >= persisted.Revision,
+		latePending:    persisted.LatePending,
+		outcome:        outcomeFromState(persisted),
+		persisted:      persisted,
 	}
 }
 
@@ -1993,7 +2426,17 @@ func (s *containerLogSource) runtimeHasNewCompressed(runtime *streamRuntime, pat
 					return false, err
 				}
 			}
-			if !found || !isRotatedLog(uncompressed) || checkpoint.Offset < checkpoint.ObservedSize {
+			observedSize := checkpoint.ObservedSize
+			unobservedWrite := false
+			if found {
+				for _, file := range runtime.files {
+					if file.fileID == checkpoint.FileID {
+						observedSize = max(observedSize, file.observedSize)
+						unobservedWrite = unobservedWrite || file.unobservedWrite
+					}
+				}
+			}
+			if !found || !isRotatedLog(uncompressed) || unobservedWrite || checkpoint.Offset < observedSize {
 				return true, nil
 			}
 		}
@@ -2110,7 +2553,16 @@ func (s *containerLogSource) recordCompressed(runtime *streamRuntime, paths []st
 			runtime.mu.Unlock()
 			continue
 		}
-		if found && checkpoint.Offset >= checkpoint.ObservedSize && trackedRotatedPath {
+		unobservedWrite := false
+		if found {
+			for _, file := range runtime.files {
+				if file.fileID == checkpoint.FileID {
+					checkpoint.ObservedSize = max(checkpoint.ObservedSize, file.observedSize)
+					unobservedWrite = unobservedWrite || file.unobservedWrite
+				}
+			}
+		}
+		if found && !unobservedWrite && checkpoint.Offset >= checkpoint.ObservedSize && trackedRotatedPath {
 			for runtimePath, file := range runtime.files {
 				if file.fileID == checkpoint.FileID {
 					delete(runtime.files, runtimePath)
@@ -2163,7 +2615,7 @@ func (s *containerLogSource) reconcileMissingFiles(runtime *streamRuntime, disco
 		}
 	}
 	for _, file := range missing {
-		coveredRotation := file.committed >= file.observedSize && isRotatedLog(file.path)
+		coveredRotation := !file.unobservedWrite && file.committed >= file.observedSize && isRotatedLog(file.path)
 		if !coveredRotation {
 			checkpoint := checkpointFor(runtime.persisted.StreamRef, runtime.revision, file, file.committed)
 			if err := s.addGapLocked(runtime, checkpoint, "file-reclaimed", false); err != nil {

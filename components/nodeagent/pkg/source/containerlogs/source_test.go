@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,8 +38,19 @@ import (
 )
 
 type fakeView struct {
+	mu        sync.Mutex
 	resources []streamResource
 	changes   chan struct{}
+}
+
+func (v *fakeView) terminate(index int) {
+	v.mu.Lock()
+	v.resources[index].Terminated = true
+	v.mu.Unlock()
+	select {
+	case v.changes <- struct{}{}:
+	default:
+	}
 }
 
 func testResource(resource api.Resource, logDirectory ...any) streamResource {
@@ -2948,6 +2960,8 @@ func commitFileCheckpointForTest(db *state.DB, checkpoint state.FileCheckpoint) 
 }
 
 func (v *fakeView) List() []store.Resource {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	resources := make([]store.Resource, 0, len(v.resources))
 	for _, resource := range v.resources {
 		resources = append(resources, store.Resource{Resource: resource.Resource, Terminated: resource.Terminated})
@@ -2955,6 +2969,8 @@ func (v *fakeView) List() []store.Resource {
 	return resources
 }
 func (v *fakeView) GetByUID(uid string) (store.Resource, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	for _, item := range v.resources {
 		if item.PodUID == uid {
 			return store.Resource{Resource: item.Resource, Terminated: item.Terminated}, true
@@ -2963,6 +2979,8 @@ func (v *fakeView) GetByUID(uid string) (store.Resource, bool) {
 	return store.Resource{}, false
 }
 func (v *fakeView) Forget(uid string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	for index, item := range v.resources {
 		if item.PodUID == uid && item.Terminated {
 			v.resources = append(v.resources[:index], v.resources[index+1:]...)
@@ -3018,5 +3036,835 @@ func TestSourceReadsCRIAndCommitsAck(t *testing.T) {
 	defer stopCancel()
 	if err := source.Stop(stopCtx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNormalRotationWithDelayedCreateRemainsComplete(t *testing.T) {
+	ctx := context.Background()
+	dir := testLogDirectory(t)
+	base := filepath.Join(dir, "0.log")
+	rotated := filepath.Join(dir, "0.log.20260723-100000")
+	const line = "2026-07-23T10:00:00Z stdout F initial\n"
+	if err := os.WriteFile(base, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Second}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 4)
+	source.out = events
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.Close()
+
+	if err := source.scanAll(ctx, watcher); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-events:
+		if event.Delivery == nil || string(event.Delivery.Record.Body) != "initial" {
+			t.Fatalf("expected initial delivery, got %+v", event)
+		}
+		if err := source.Acknowledge(ctx, []api.AckResult{{Token: event.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("scan did not deliver initial record")
+	}
+
+	if err := os.Rename(base, rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.scanAll(ctx, watcher); err != nil {
+		t.Fatal(err)
+	}
+	ref := streamRef(resource)
+	checkpoint, found, err := source.state.GetFileCheckpoint(ref.ID, rotated)
+	if err != nil || !found || checkpoint.Offset != int64(len(line)) || checkpoint.ObservedSize != checkpoint.Offset {
+		t.Fatalf("expected covered rotation checkpoint, got %+v found=%v err=%v", checkpoint, found, err)
+	}
+	if err := os.Remove(rotated); err != nil {
+		t.Fatal(err)
+	}
+	runtime := source.streams[ref.ID]
+	if err := source.reconcileMissingFiles(runtime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, tracked := runtime.files[rotated]; tracked {
+		t.Fatal("reconciliation left the rotated file in the runtime")
+	}
+	if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Create}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.finishStream(ctx, ref, runtime); err != nil {
+		t.Fatal(err)
+	}
+	end := waitEnd(t, events)
+	if end.Outcome.HadSourceGaps || end.Outcome.HadDrops || slices.Contains(end.Outcome.LossReasons, "watch-discontinuity") {
+		t.Fatalf("expected complete outcome after delayed rotation CREATE, got %+v", end.Outcome)
+	}
+}
+
+func TestAppendedTailOnKnownRotatedFileUnlinkedBeforeScanMarksIncomplete(t *testing.T) {
+	t.Run("deterministic-schedules", func(t *testing.T) {
+		for _, schedule := range []string{"stat-observed-grow-then-unlink", "write-enoent-after-unlink", "stat-observed-grow-then-compress"} {
+			t.Run(schedule, func(t *testing.T) {
+				dir := testLogDirectory(t)
+				rotated := filepath.Join(dir, "0.log.20260723-100000")
+				initial := "2026-07-23T10:00:00Z stdout F initial\n"
+				tail := "2026-07-23T10:00:01Z stdout F appended-tail\n"
+				if err := os.WriteFile(rotated, []byte(initial), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				db, err := state.Open(t.TempDir(), "target", 1<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir, true)
+				view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+				log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+				source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Second, EndedStateRetention: time.Hour}, view, db, log, nil)
+				events := make(chan api.SourceEvent, 4)
+				source.out = events
+				watcher, err := fsnotify.NewWatcher()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = watcher.Close() })
+
+				if err := source.scanAll(context.Background(), watcher); err != nil {
+					t.Fatal(err)
+				}
+				delivery := (<-events).Delivery
+				if delivery == nil || string(delivery.Record.Body) != "initial" {
+					t.Fatalf("delivery=%+v", delivery)
+				}
+				if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+					t.Fatal(err)
+				}
+				ref := delivery.StreamRef
+				runtime := source.streams[ref.ID]
+
+				f, err := os.OpenFile(rotated, os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.WriteString(tail); err != nil {
+					_ = f.Close()
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				switch schedule {
+				case "stat-observed-grow-then-unlink":
+					if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Write}); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(rotated); err != nil {
+						t.Fatal(err)
+					}
+					if err := source.reconcileMissingFiles(runtime, nil); err != nil {
+						t.Fatal(err)
+					}
+				case "write-enoent-after-unlink":
+					if err := os.Remove(rotated); err != nil {
+						t.Fatal(err)
+					}
+					if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Write}); err != nil {
+						t.Fatal(err)
+					}
+					if err := source.reconcileMissingFiles(runtime, nil); err != nil {
+						t.Fatal(err)
+					}
+				case "stat-observed-grow-then-compress":
+					if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Write}); err != nil {
+						t.Fatal(err)
+					}
+					compressed := rotated + ".gz"
+					if err := os.Rename(rotated, compressed); err != nil {
+						t.Fatal(err)
+					}
+					if err := source.recordCompressed(runtime, []string{compressed}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if err := source.finishStream(context.Background(), ref, runtime); err != nil {
+					t.Fatal(err)
+				}
+				end := waitEnd(t, events)
+				if !end.Outcome.HadSourceGaps {
+					t.Fatalf("schedule %s falsely finalized complete after losing appended rotated tail: %+v", schedule, end.Outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("live-fsnotify-append-and-unlink", func(t *testing.T) {
+		dir := testLogDirectory(t)
+		rotated := filepath.Join(dir, "0.log.20260723-100000")
+		if err := os.WriteFile(rotated, []byte("2026-07-23T10:00:00Z stdout F initial\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+		view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		source := newTestSource(t, sourceConfig{ReconcileInterval: 15 * time.Millisecond, MaxLineBytes: 1024, PartialTimeout: time.Second, EndedStateRetention: time.Hour}, view, db, log, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent, 8)
+		if err := source.Start(ctx, events); err != nil {
+			t.Fatal(err)
+		}
+		defer stopSource(t, source, cancel)
+
+		first := (<-events).Delivery
+		if first == nil || string(first.Record.Body) != "initial" {
+			t.Fatalf("first delivery=%+v", first)
+		}
+		if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: first.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Append one final CRI record and immediately unlink the rotated file.
+		f, err := os.OpenFile(rotated, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, writeErr := f.WriteString("2026-07-23T10:00:01Z stdout F tail-before-unlink\n")
+		closeErr := f.Close()
+		if writeErr != nil || closeErr != nil {
+			t.Fatalf("append tail writeErr=%v closeErr=%v", writeErr, closeErr)
+		}
+		if err := os.Remove(rotated); err != nil {
+			t.Fatal(err)
+		}
+		view.terminate(0)
+
+		sawTail := false
+		for {
+			select {
+			case event := <-events:
+				if event.Delivery != nil {
+					if string(event.Delivery.Record.Body) == "tail-before-unlink" {
+						sawTail = true
+					}
+					if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: event.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if event.End == nil {
+					t.Fatalf("unexpected event: %+v", event)
+				}
+				if !sawTail && !event.End.Outcome.HadSourceGaps {
+					t.Fatalf("lost appended rotated tail but finalized complete: %+v", event.End.Outcome)
+				}
+				return
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for stream end")
+			}
+		}
+	})
+
+	t.Run("normal-rotation-without-tail-loss-remains-complete", func(t *testing.T) {
+		dir := testLogDirectory(t)
+		base := filepath.Join(dir, "0.log")
+		rotated := filepath.Join(dir, "0.log.20260723-100000")
+		if err := os.WriteFile(base, []byte("2026-07-23T10:00:00Z stdout F first\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+		view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		source := newTestSource(t, sourceConfig{ReconcileInterval: 15 * time.Millisecond, MaxLineBytes: 1024, PartialTimeout: time.Second, EndedStateRetention: time.Hour}, view, db, log, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent, 8)
+		if err := source.Start(ctx, events); err != nil {
+			t.Fatal(err)
+		}
+		defer stopSource(t, source, cancel)
+
+		first := (<-events).Delivery
+		if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: first.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+			t.Fatal(err)
+		}
+		// Append to 0.log and immediately rotate 0.log -> 0.log.20260723-100000.
+		f, err := os.OpenFile(base, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("2026-07-23T10:00:01Z stdout F rotated-cleanly\n"); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		if err := os.Rename(base, rotated); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base, []byte("2026-07-23T10:00:02Z stdout F new-base\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			ev := <-events
+			if ev.Delivery == nil {
+				t.Fatalf("expected delivery, got %+v", ev)
+			}
+			if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Unlink the fully committed rotated file.
+		if err := os.Remove(rotated); err != nil {
+			t.Fatal(err)
+		}
+		view.terminate(0)
+		end := waitEnd(t, events)
+		if end.Outcome.HadSourceGaps || end.Outcome.HadDrops {
+			t.Fatalf("clean rotation produced false gap/drop: %+v", end.Outcome)
+		}
+	})
+
+	t.Run("ended-stream-missing-late-rotated-write-reopens-incomplete", func(t *testing.T) {
+		for _, schedule := range []string{"write-enoent-after-unlink", "stat-observed-grow-then-unlink"} {
+			t.Run(schedule, func(t *testing.T) {
+				dir := testLogDirectory(t)
+				rotated := filepath.Join(dir, "0.log.20260723-100000")
+				if err := os.WriteFile(rotated, []byte("2026-07-23T10:00:00Z stdout F initial\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				db, err := state.Open(t.TempDir(), "target", 1<<20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = db.Close() })
+				resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir, true)
+				view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+				log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+				source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Second, EndedStateRetention: time.Hour}, view, db, log, nil)
+				events := make(chan api.SourceEvent, 8)
+				source.out = events
+				watcher, err := fsnotify.NewWatcher()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = watcher.Close() })
+
+				if err := source.scanAll(context.Background(), watcher); err != nil {
+					t.Fatal(err)
+				}
+				first := (<-events).Delivery
+				if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: first.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+					t.Fatal(err)
+				}
+				drainWatcherEvents := func() {
+					for {
+						select {
+						case <-watcher.Events:
+						default:
+							return
+						}
+					}
+				}
+				scanUntilEnd := func() *api.StreamEnd {
+					t.Helper()
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						if err := source.scanAll(context.Background(), watcher); err != nil {
+							t.Fatal(err)
+						}
+						select {
+						case event := <-events:
+							if event.End == nil {
+								t.Fatalf("expected stream end, got %+v", event)
+							}
+							return event.End
+						default:
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("stream end timed out")
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+
+				// Poll scans until terminal StreamEnd for revision 1 is emitted, tolerating delayed watcher events.
+				end1 := scanUntilEnd()
+				if end1.Revision != 1 || end1.Outcome.HadSourceGaps {
+					t.Fatalf("initial end=%+v, want rev=1 complete", end1)
+				}
+				if err := source.AcknowledgeEnd(context.Background(), end1.EndToken); err != nil {
+					t.Fatal(err)
+				}
+
+				// Append late bytes to the rotated file and remove it before the next scan.
+				f, err := os.OpenFile(rotated, os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.WriteString("2026-07-23T10:00:05Z stdout F late-lost-tail\n"); err != nil {
+					_ = f.Close()
+					t.Fatal(err)
+				}
+				_ = f.Close()
+				// Best-effort drain of already-queued fsnotify events before applying the deterministic schedule.
+				drainWatcherEvents()
+				if schedule == "write-enoent-after-unlink" {
+					if err := os.Remove(rotated); err != nil {
+						t.Fatal(err)
+					}
+					if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Write}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: rotated, Op: fsnotify.Write}); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(rotated); err != nil {
+						t.Fatal(err)
+					}
+				}
+				drainWatcherEvents()
+
+				// Continue scanning until revision 2 reopens and emits a corrected incomplete StreamEnd.
+				end2 := scanUntilEnd()
+				if end2.Revision != 2 || !end2.Outcome.HadSourceGaps {
+					t.Fatalf("schedule %s end2=%+v, want rev=2 HadSourceGaps=true", schedule, end2)
+				}
+			})
+		}
+	})
+}
+
+func TestUnfinishedPartialBoundsPendingSpansAndAckScaling(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	const stderrCount = 2000
+	var builder strings.Builder
+	partialHead := "2026-07-23T10:00:00Z stdout P partial-head-"
+	builder.WriteString(partialHead + "\n")
+	for i := range stderrCount {
+		if i%2 == 0 {
+			// Multi-span CRI-fragmented stderr message (3 physical spans per token).
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr P frag-a-%04d-\n", i)
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr P frag-b-%04d-\n", i)
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F frag-c-%04d\n", i)
+		} else {
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F line-%04d\n", i)
+		}
+	}
+	initialPayload := builder.String()
+	if err := os.WriteFile(path, []byte(initialPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, stderrCount+4)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startScan := time.Now()
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	scanElapsed := time.Since(startScan)
+
+	var firstAckedToken api.AckToken
+	startAck := time.Now()
+	for i := range stderrCount {
+		ev := <-events
+		if ev.Delivery == nil || ev.Delivery.Record.Attributes["stream"] != "stderr" {
+			t.Fatalf("unexpected delivery %d: %+v", i, ev)
+		}
+		if i == 0 {
+			firstAckedToken = ev.Delivery.AckToken
+		}
+		if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+			t.Fatalf("ack %d failed: %v", i, err)
+		}
+	}
+	ackElapsed := time.Since(startAck)
+	t.Logf("1 unfinished stdout P + %d stderr F: scan+emit=%v, 1-by-1 ack=%v", stderrCount, scanElapsed, ackElapsed)
+
+	// Checkpoint offset MUST NOT cross the unacknowledged stdout P at offset 0.
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != 0 {
+		t.Fatalf("checkpoint crossed incomplete partial: checkpoint=%+v found=%v err=%v", checkpoint, found, err)
+	}
+
+	runtime.mu.Lock()
+	pendingLen := len(runtime.pending)
+	tokenIndexLen := len(runtime.pendingByToken)
+	runtime.mu.Unlock()
+	if pendingLen > 130 || tokenIndexLen > 64 {
+		t.Fatalf("unbounded pending retention: len(pending)=%d len(pendingByToken)=%d, want <=130 and <=64", pendingLen, tokenIndexLen)
+	}
+
+	// Idempotent duplicate ACK of a coalesced multi-span token while pending[0] is still open must succeed,
+	// while a conflicting disposition must still be rejected.
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstAckedToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatalf("idempotent duplicate ACK of coalesced multi-span token failed: %v", err)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstAckedToken, Disposition: api.AckIntentionalDrop, Reason: "conflict", Guarantee: api.GuaranteeDurable}}); err == nil {
+		t.Fatal("conflicting duplicate ACK disposition on coalesced multi-span token unexpectedly succeeded")
+	}
+
+	// Complete stdout P and verify checkpoint advances to full EOF.
+	finalStdout := "2026-07-23T10:00:02Z stdout F tail\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(finalStdout); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	completed := <-events
+	if completed.Delivery == nil || string(completed.Delivery.Record.Body) != "partial-head-tail" {
+		t.Fatalf("completed partial=%+v", completed.Delivery)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: completed.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, found, err = db.GetFileCheckpoint(ref.ID, path)
+	wantEOF := int64(len(initialPayload) + len(finalStdout))
+	if err != nil || !found || checkpoint.Offset != wantEOF {
+		t.Fatalf("checkpoint=%+v found=%v err=%v, want offset=%d", checkpoint, found, err, wantEOF)
+	}
+	runtime.mu.Lock()
+	remainingPending := len(runtime.pending)
+	runtime.mu.Unlock()
+	if remainingPending != 0 {
+		t.Fatalf("remaining pending=%d, want 0", remainingPending)
+	}
+}
+
+func TestFragmentedCRIRecordRetiresTokenInSinglePass(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	const partialFragments = 4095
+	var builder strings.Builder
+	for range partialFragments {
+		builder.WriteString("2026-07-23T10:00:00Z stdout P x\n")
+	}
+	builder.WriteString("2026-07-23T10:00:00Z stdout F y\n")
+	payload := builder.String()
+	if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1 << 20, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 4)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	ev := <-events
+	if ev.Delivery == nil || len(ev.Delivery.Record.Body) != partialFragments+1 {
+		t.Fatalf("unexpected fragmented delivery: %+v", ev.Delivery)
+	}
+	runtime.mu.Lock()
+	beforePending := len(runtime.pending)
+	beforeTokenSpans := len(runtime.pendingByToken[ev.Delivery.AckToken.ID])
+	runtime.mu.Unlock()
+	if beforePending != partialFragments+1 || beforeTokenSpans != partialFragments+1 {
+		t.Fatalf("pending=%d tokenSpans=%d, want %d", beforePending, beforeTokenSpans, partialFragments+1)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mu.Lock()
+	afterPending := len(runtime.pending)
+	afterTokens := len(runtime.pendingByToken)
+	runtime.mu.Unlock()
+	if afterPending != 0 || afterTokens != 0 {
+		t.Fatalf("after commit pending=%d pendingByToken=%d, want 0", afterPending, afterTokens)
+	}
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != int64(len(payload)) {
+		t.Fatalf("checkpoint=%+v found=%v err=%v, want offset=%d", checkpoint, found, err, len(payload))
+	}
+}
+
+func TestUnfinishedPartialCoalescesReasonBearingSpans(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	const perReasonCount = 1000
+	var builder strings.Builder
+	builder.WriteString("2026-07-23T10:00:00Z stdout P partial-head-\n")
+	oversized := strings.Repeat("x", 96)
+	for i := range perReasonCount {
+		if i%2 == 0 {
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr P %s\n", oversized)
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F end-%04d\n", i)
+		} else {
+			fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F %s-%04d\n", oversized, i)
+		}
+	}
+	for i := range perReasonCount {
+		fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F drop-%04d\n", i)
+	}
+	initialPayload := builder.String()
+	if err := os.WriteFile(path, []byte(initialPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 64, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+	events := make(chan api.SourceEvent, 2*perReasonCount+4)
+	source.out = events
+	ref := streamRef(resource)
+	runtime, err := source.getOrCreateRuntime(ref, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	var firstTruncatedToken, firstDroppedToken api.AckToken
+	for i := range 2 * perReasonCount {
+		ev := <-events
+		if ev.Delivery == nil {
+			t.Fatalf("unexpected event %d: %+v", i, ev)
+		}
+		ack := api.AckResult{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}
+		if i == 0 {
+			firstTruncatedToken = ev.Delivery.AckToken
+		}
+		if i >= perReasonCount {
+			ack.Disposition = api.AckIntentionalDrop
+			ack.Reason = "rate-limit-drop"
+			if i == perReasonCount {
+				firstDroppedToken = ev.Delivery.AckToken
+			}
+		}
+		if err := source.Acknowledge(context.Background(), []api.AckResult{ack}); err != nil {
+			t.Fatalf("ack %d failed: %v", i, err)
+		}
+	}
+	runtime.mu.Lock()
+	pendingLen := len(runtime.pending)
+	tokenIndexLen := len(runtime.pendingByToken)
+	_, truncatedStillIndexed := runtime.pendingByToken[firstTruncatedToken.ID]
+	_, droppedStillIndexed := runtime.pendingByToken[firstDroppedToken.ID]
+	runtime.mu.Unlock()
+	if pendingLen > 130 || tokenIndexLen > 128 || truncatedStillIndexed || droppedStillIndexed {
+		t.Fatalf("reason-bearing pending spans not compacted: len(pending)=%d len(pendingByToken)=%d truncIndexed=%v dropIndexed=%v", pendingLen, tokenIndexLen, truncatedStillIndexed, droppedStillIndexed)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstTruncatedToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatalf("duplicate ACK of coalesced truncated token failed: %v", err)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstTruncatedToken, Disposition: api.AckIntentionalDrop, Reason: "conflict", Guarantee: api.GuaranteeDurable}}); err == nil {
+		t.Fatal("conflicting duplicate ACK of coalesced truncated token unexpectedly succeeded")
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstDroppedToken, Disposition: api.AckIntentionalDrop, Reason: "rate-limit-drop", Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatalf("duplicate ACK of coalesced dropped token failed: %v", err)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: firstDroppedToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err == nil {
+		t.Fatal("conflicting duplicate ACK of coalesced dropped token unexpectedly succeeded")
+	}
+
+	finalStdout := "2026-07-23T10:00:02Z stdout F tail\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(finalStdout); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+		t.Fatal(err)
+	}
+	completed := <-events
+	if completed.Delivery == nil || string(completed.Delivery.Record.Body) != "partial-head-tail" {
+		t.Fatalf("completed partial=%+v", completed.Delivery)
+	}
+	if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: completed.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+		t.Fatal(err)
+	}
+	wantEOF := int64(len(initialPayload) + len(finalStdout))
+	checkpoint, found, err := db.GetFileCheckpoint(ref.ID, path)
+	if err != nil || !found || checkpoint.Offset != wantEOF {
+		t.Fatalf("checkpoint=%+v found=%v err=%v, want offset=%d", checkpoint, found, err, wantEOF)
+	}
+	stream, found, err := db.GetSourceStream(ref.ID)
+	if err != nil || !found || !stream.HadDrops || !slices.Equal(stream.LossReasons, []string{"line-truncated", "rate-limit-drop"}) || len(stream.Drops) == 0 || len(stream.Drops) > 130 || stream.Drops[0].Reason != "line-truncated" {
+		t.Fatalf("stream=%+v found=%v err=%v, want bounded coalesced drops and both loss reasons", stream, found, err)
+	}
+}
+
+func TestPartialTimeoutExpiresUnderContinuousStderrWrites(t *testing.T) {
+	dir := testLogDirectory(t)
+	path := filepath.Join(dir, "0.log")
+	if err := os.WriteFile(path, []byte("2026-07-23T10:00:00Z stdout P stuck-partial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := state.Open(t.TempDir(), "target", 2<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+	view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	// ReconcileInterval is 1 hour so ticker.C never fires; PartialTimeout must still expire under continuous stderr activity.
+	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: 60 * time.Millisecond, EndedStateRetention: time.Hour}, view, db, log, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan api.SourceEvent, 256)
+	if err := source.Start(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	defer stopSource(t, source, cancel)
+
+	writerDone := make(chan struct{})
+	stopWriter := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		f, openErr := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if openErr != nil {
+			return
+		}
+		defer func() { _ = f.Close() }()
+		seq := 0
+		for {
+			select {
+			case <-stopWriter:
+				return
+			case <-time.After(5 * time.Millisecond):
+				_, _ = fmt.Fprintf(f, "2026-07-23T10:00:01Z stderr F busy-%d\n", seq)
+				seq++
+			}
+		}
+	}()
+	defer func() {
+		select {
+		case <-stopWriter:
+		default:
+			close(stopWriter)
+		}
+		<-writerDone
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if ev.Delivery == nil {
+				continue
+			}
+			if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Delivery.Record.Attributes["stream"] == "stdout" && string(ev.Delivery.Record.Body) == "stuck-partial[opensandbox: partial-timeout]" {
+				close(stopWriter)
+				<-writerDone
+				return
+			}
+		case <-deadline:
+			t.Fatal("stdout partial timeout was starved under continuous stderr writes")
+		}
+	}
+}
+
+func BenchmarkAcknowledgeWithBlockedPartial(b *testing.B) {
+	dir := filepath.Join(b.TempDir(), "ns_pod_uid", "sandbox")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(dir, "0.log")
+	const stderrCount = 5000
+	var builder strings.Builder
+	builder.WriteString("2026-07-23T10:00:00Z stdout P partial-head\n")
+	for i := range stderrCount {
+		fmt.Fprintf(&builder, "2026-07-23T10:00:01Z stderr F line-%04d\n", i)
+	}
+	if err := os.WriteFile(path, []byte(builder.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		db, err := state.Open(b.TempDir(), "target", 4<<20)
+		if err != nil {
+			b.Fatal(err)
+		}
+		resource := testResource(api.Resource{SandboxID: "sb", ClusterName: "cluster", Namespace: "ns", PodName: "pod", PodUID: "uid", NodeName: "node", Container: "sandbox"}, dir)
+		view := &fakeView{resources: []streamResource{resource}, changes: make(chan struct{}, 1)}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		source := newTestSource(b, sourceConfig{ReconcileInterval: time.Hour, MaxLineBytes: 1024, PartialTimeout: time.Hour, EndedStateRetention: time.Hour}, view, db, log, nil)
+		events := make(chan api.SourceEvent, stderrCount+4)
+		source.out = events
+		ref := streamRef(resource)
+		runtime, err := source.getOrCreateRuntime(ref, resource)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if _, err := source.scanFile(context.Background(), ref, runtime, path); err != nil {
+			b.Fatal(err)
+		}
+		for range stderrCount {
+			ev := <-events
+			if err := source.Acknowledge(context.Background(), []api.AckResult{{Token: ev.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		_ = db.Close()
 	}
 }
