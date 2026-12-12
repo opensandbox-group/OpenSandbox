@@ -349,10 +349,7 @@ class RetryInterceptor
                     policy.overallDeadline != null -> maxOf(policy.overallDeadline!! - elapsed, Duration.ZERO)
                     else -> null
                 }
-            return limit?.let {
-                val ms = it.toMillis()
-                if (ms <= 0) null else ms
-            }
+            return limit?.toMillis()?.coerceAtLeast(1L)
         }
 
         /**
