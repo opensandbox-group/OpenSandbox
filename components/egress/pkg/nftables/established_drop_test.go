@@ -190,6 +190,7 @@ func TestApplyStaticDropEstablished_EmitsDropsBeforeEstablishedAccept(t *testing
 	require.GreaterOrEqual(t, established, 0, script)
 	require.GreaterOrEqual(t, blanket, 0, script)
 	require.Less(t, dynAllow, dropIP, "dyn allow must bypass teardown drops")
+	require.Less(t, dynAllow, dropCIDR)
 	require.Less(t, dropIP, blanket)
 	require.Less(t, dropCIDR, blanket)
 }
@@ -212,6 +213,7 @@ func TestApplyStaticDropEstablished_CatchAllEmitsDrop(t *testing.T) {
 	require.Contains(t, script, "ip daddr 1.1.1.1 ct state established,related accept")
 	require.Contains(t, script, "add rule inet opensandbox egress ct state established,related drop\n")
 	require.NotContains(t, script, "add rule inet opensandbox egress ct state established,related accept\n")
+	require.Less(t, ruleIndex(t, script, "ip daddr 1.1.1.1 ct state established,related accept"), ruleIndex(t, script, "ct state established,related drop"))
 }
 
 func TestApplyStaticDropEstablished_PortDropRule(t *testing.T) {
@@ -414,6 +416,7 @@ func TestBuildRuleset_InfraAcceptsPrecedeEstablishedTeardown(t *testing.T) {
 
 	firstDrop := ruleIndex(t, script, "ip daddr 9.9.9.9 ct state established,related drop")
 	blanketDrop := ruleIndex(t, script, "ct state established,related drop")
+	require.Less(t, firstDrop, blanketDrop)
 	for _, infra := range []string{
 		"meta mark 0x1 accept",
 		`oifname "lo" accept`,
@@ -598,6 +601,7 @@ func TestApplyStatic_ReemitsStillRelevantDrops(t *testing.T) {
 	oldPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"203.0.113.10"},{"action":"allow","target":"example.com"}]}`)
 	newPol := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
 	dropRule := "add rule inet opensandbox egress ip daddr 203.0.113.10 ct state established,related drop\n"
+	carriedRule := strings.Replace(dropRule, " egress ", " "+withdrawalChain+" ", 1)
 
 	_, err := m.ApplyStaticComputingEstablishedDrops(context.Background(), oldPol, newPol)
 	require.NoError(t, err)
@@ -609,7 +613,7 @@ func TestApplyStatic_ReemitsStillRelevantDrops(t *testing.T) {
 	require.NoError(t, m.AddResolvedDomain(context.Background(), "example.com", []ResolvedIP{{Addr: lease}, {Addr: unaffected}}))
 	require.NoError(t, m.ApplyStatic(context.Background(), newPol))
 	script := (*scripts)[len(*scripts)-1]
-	require.Contains(t, script, dropRule, "plain ApplyStatic must keep the teardown")
+	require.Contains(t, script, carriedRule, "plain ApplyStatic must keep the teardown")
 	require.NotContains(t, m.lastDrops.KeepAddrs, lease)
 	require.NotContains(t, m.lastDrops.wholeDNSKeeps, unaffected)
 	require.False(t, m.lastDrops.MatchesFlow(unaffected, 443), "no exemption is needed outside the withdrawal")
@@ -620,6 +624,7 @@ func TestApplyStatic_ReemitsStillRelevantDrops(t *testing.T) {
 	// Re-allowing the destination retires the drop.
 	require.NoError(t, m.ApplyStatic(context.Background(), oldPol))
 	require.NotContains(t, (*scripts)[len(*scripts)-1], dropRule)
+	require.NotContains(t, (*scripts)[len(*scripts)-1], carriedRule)
 	m.mu.Lock()
 	require.True(t, m.lastDrops.Empty())
 	m.mu.Unlock()

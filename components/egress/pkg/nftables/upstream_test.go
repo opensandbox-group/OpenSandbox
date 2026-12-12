@@ -28,7 +28,7 @@ import (
 // so the sandbox allow sets — which are IP-only — cannot be abused to reach
 // the proxy directly and bounce CONNECT requests to denied destinations.
 func TestBuildRulesetWithUpstreamProxyScopesAccept(t *testing.T) {
-	rendered, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
+	rendered, _, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
 		BlockDoT: true,
 		UpstreamProxy: &UpstreamProxyEndpoint{
 			Port: 8443,
@@ -50,7 +50,7 @@ func TestBuildRulesetWithUpstreamProxyScopesAccept(t *testing.T) {
 // Forward mode (OSEP-0030) scopes the gateway accept to the forwarder socket
 // mark rather than a UID, and exempts the forwarder's redirect target.
 func TestBuildRulesetForwardModeScopesGatewayByMark(t *testing.T) {
-	rendered, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
+	rendered, _, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
 		UpstreamProxy: &UpstreamProxyEndpoint{
 			Port: 3000,
 			Mark: 0x4,
@@ -70,7 +70,7 @@ func TestBuildRulesetForwardModeScopesGatewayByMark(t *testing.T) {
 }
 
 func TestBuildRulesetForwardModeScopesTelemetryByMark(t *testing.T) {
-	rendered, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
+	rendered, _, err := buildRuleset(policy.DefaultDenyPolicy(), Options{
 		UpstreamProxy: &UpstreamProxyEndpoint{
 			Port: 3000,
 			Mark: 0x4,
@@ -112,7 +112,7 @@ func TestAddTelemetryIPsFeedsScopedSets(t *testing.T) {
 }
 
 func TestBuildRulesetWithoutUpstreamProxyOmitsScopedSets(t *testing.T) {
-	rendered, err := buildRuleset(policy.DefaultDenyPolicy(), Options{BlockDoT: true}, EstablishedDrops{})
+	rendered, _, err := buildRuleset(policy.DefaultDenyPolicy(), Options{BlockDoT: true}, EstablishedDrops{})
 	require.NoError(t, err)
 	require.NotContains(t, rendered, "upstream_proxy")
 	// OSEP-0025 D16: no automatic OUTPUT exception for the egress's own dials

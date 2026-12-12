@@ -40,6 +40,13 @@ func packWholeDNSPorts(dst []byte, ports tcpSpans) ([]byte, int) {
 	return dst, wireBytes
 }
 
+func wholeDNSGroupName(id int) string { return wholeDNSGroupPrefix + strconv.Itoa(id) }
+
+func wholeDNSGroupWireBytes(ports tcpSpans, wireBytes int) int {
+	batches := (len(ports) + wholeDNSBatchSize - 1) / wholeDNSBatchSize
+	return 256 + 80*batches + wireBytes
+}
+
 func writeWholeDNSGroup(b *strings.Builder, name string, ports tcpSpans) {
 	set := name + "_ports"
 	fmt.Fprintf(b, "add set inet %s %s { type inet_service; flags interval; }\n", tableName, set)
@@ -61,50 +68,73 @@ func writeWholeDNSGroup(b *strings.Builder, name string, ports tcpSpans) {
 	fmt.Fprintf(b, "add chain inet %s %s\nadd rule inet %s %s tcp dport @%s accept\n", tableName, name, tableName, name, set)
 }
 
-func writeWholeDNSElements(b *strings.Builder, set string, addrs []netip.Addr, keeps map[netip.Addr]wholeDNSEstablishedKeep, byBacking map[wholeDNSBacking]int, verdict bool) {
-	var address [64]byte
-	n := 0
-	for _, addr := range addrs {
-		keep := keeps[addr]
-		if verdict && len(keep.ports) == 0 || !verdict && !keep.other {
-			continue
-		}
-		if n == 0 {
-			fmt.Fprintf(b, "add element inet %s %s { ", tableName, set)
-		} else {
-			b.WriteString(", ")
-		}
-		b.Write(addr.AppendTo(address[:0]))
-		if verdict {
-			b.WriteString(" : jump " + wholeDNSGroupPrefix)
-			group := byBacking[wholeDNSBacking{&keep.ports[0], len(keep.ports)}]
-			b.Write(strconv.AppendInt(address[:0], int64(group), 10))
-		}
-		n++
-		if n == wholeDNSBatchSize {
-			b.WriteString(" }\n")
-			n = 0
-		}
+type wholeDNSElementWriter struct {
+	b         *strings.Builder
+	verb, set string
+	n         int
+}
+
+func (w *wholeDNSElementWriter) add(addr netip.Addr, group int) {
+	if w.n == 0 {
+		fmt.Fprintf(w.b, "%s element inet %s %s { ", w.verb, tableName, w.set)
+	} else {
+		w.b.WriteString(", ")
 	}
-	if n != 0 {
-		b.WriteString(" }\n")
+	var buf [64]byte
+	w.b.Write(addr.AppendTo(buf[:0]))
+	if group != 0 {
+		w.b.WriteString(" : jump " + wholeDNSGroupPrefix)
+		w.b.Write(strconv.AppendInt(buf[:0], int64(group), 10))
+	}
+	w.n++
+	if w.n == wholeDNSBatchSize {
+		w.finish()
 	}
 }
 
-func writeWholeDNSEstablishedKeeps(b *strings.Builder, keeps map[netip.Addr]wholeDNSEstablishedKeep, blockDoT bool) {
+func (w *wholeDNSElementWriter) finish() {
+	if w.n != 0 {
+		w.b.WriteString(" }\n")
+		w.n = 0
+	}
+}
+
+func wholeDNSAddressBytes(addr netip.Addr) int {
+	if addr.Is6() {
+		return 40 + len(addr.Zone())
+	}
+	return 15
+}
+
+func writeWholeDNSElements(b *strings.Builder, set string, addrs []netip.Addr, keeps map[netip.Addr]wholeDNSEstablishedKeep, byBacking map[wholeDNSBacking]int, verdict bool) {
+	w := wholeDNSElementWriter{b: b, verb: "add", set: set}
+	for _, addr := range addrs {
+		keep := keeps[addr]
+		if verdict {
+			if len(keep.ports) != 0 {
+				w.add(addr, byBacking[wholeDNSBacking{&keep.ports[0], len(keep.ports)}])
+			}
+		} else if keep.other {
+			w.add(addr, 0)
+		}
+	}
+	w.finish()
+}
+
+func writeWholeDNSEstablishedKeeps(b *strings.Builder, keeps map[netip.Addr]wholeDNSEstablishedKeep, blockDoT bool) wholeDNSGroupRefs {
 	for _, family := range wholeDNSKeepSets {
 		fmt.Fprintf(b, "add map inet %s %s { type %s : verdict; }\n", tableName, family.tcp, family.addrType)
 		fmt.Fprintf(b, "add set inet %s %s { type %s; }\n", tableName, family.other, family.addrType)
 		// A port miss in the jump target returns to inherited late drops.
-		fmt.Fprintf(b, "add rule inet %s %s ct state established,related meta l4proto tcp %s vmap @%s\n", tableName, chainName, family.addr, family.tcp)
+		fmt.Fprintf(b, "add rule inet %s %s ct state established,related meta l4proto tcp %s vmap @%s\n", tableName, withdrawalChain, family.addr, family.tcp)
 		// TCP port zero follows the portless companion, not positive TCP.
-		fmt.Fprintf(b, "add rule inet %s %s %s @%s tcp dport 0 ct state established,related accept\n", tableName, chainName, family.addr, family.other)
+		fmt.Fprintf(b, "add rule inet %s %s %s @%s tcp dport 0 ct state established,related accept\n", tableName, withdrawalChain, family.addr, family.other)
 		nonTCP := "meta l4proto != tcp"
 		if blockDoT {
-			fmt.Fprintf(b, "add rule inet %s %s %s @%s udp dport != 853 ct state established,related accept\n", tableName, chainName, family.addr, family.other)
+			fmt.Fprintf(b, "add rule inet %s %s %s @%s udp dport != 853 ct state established,related accept\n", tableName, withdrawalChain, family.addr, family.other)
 			nonTCP = "meta l4proto != { tcp, udp }"
 		}
-		fmt.Fprintf(b, "add rule inet %s %s %s %s @%s ct state established,related accept\n", tableName, chainName, nonTCP, family.addr, family.other)
+		fmt.Fprintf(b, "add rule inet %s %s %s %s @%s ct state established,related accept\n", tableName, withdrawalChain, nonTCP, family.addr, family.other)
 	}
 	addrs := make([]netip.Addr, 0, len(keeps))
 	for addr := range keeps {
@@ -112,18 +142,21 @@ func writeWholeDNSEstablishedKeeps(b *strings.Builder, keeps map[netip.Addr]whol
 	}
 	slices.SortFunc(addrs, netip.Addr.Compare)
 	byBacking := make(map[wholeDNSBacking]int)
-	byValue := make(map[string]int)
+	byPorts := make(map[string]wholeDNSGroupRef)
 	var scratch []byte
-	var groups []tcpSpans
+	type group struct {
+		key   string
+		ports tcpSpans
+		count int
+	}
+	var groups []group
 	v4Count := 0
 	verdictBytes := len(" : jump , ") + len(wholeDNSGroupPrefix) + len(strconv.Itoa(len(keeps)))
 	payloadBytes := 0
 	for _, addr := range addrs {
 		keep := keeps[addr]
-		addressBytes := 15
-		if addr.Is6() {
-			addressBytes = 40 + len(addr.Zone())
-		} else {
+		addressBytes := wholeDNSAddressBytes(addr)
+		if !addr.Is6() {
 			v4Count++
 		}
 		if keep.other {
@@ -131,31 +164,36 @@ func writeWholeDNSEstablishedKeeps(b *strings.Builder, keeps map[netip.Addr]whol
 		}
 		if ports := keep.ports; len(ports) != 0 {
 			key := wholeDNSBacking{&ports[0], len(ports)}
-			if byBacking[key] == 0 {
+			id := byBacking[key]
+			if id == 0 {
 				var wireBytes int
 				scratch, wireBytes = packWholeDNSPorts(scratch, ports)
-				group := byValue[string(scratch)]
-				if group == 0 {
-					groups = append(groups, ports)
-					group = len(groups)
-					// Keep a copy of the exact key only for a distinct vector.
-					byValue[string(scratch)] = group
-					batches := (len(ports) + wholeDNSBatchSize - 1) / wholeDNSBatchSize
-					payloadBytes += 256 + 80*batches + wireBytes
+				id = byPorts[string(scratch)].id
+				if id == 0 {
+					// Retain the exact key only for a distinct vector.
+					packed := string(scratch)
+					id = len(groups) + 1
+					groups = append(groups, group{key: packed, ports: ports})
+					byPorts[packed] = wholeDNSGroupRef{id: id}
+					payloadBytes += wholeDNSGroupWireBytes(ports, wireBytes)
 				}
-				byBacking[key] = group
+				byBacking[key] = id
 			}
+			groups[id-1].count++
 			payloadBytes += addressBytes + verdictBytes
 		}
 	}
 	// Reserve for distinct port vectors and address entries, not per-host port ranges.
 	b.Grow(payloadBytes)
-	for i, ports := range groups {
-		writeWholeDNSGroup(b, wholeDNSGroupPrefix+strconv.Itoa(i+1), ports)
+	for i, group := range groups {
+		id := i + 1
+		writeWholeDNSGroup(b, wholeDNSGroupName(id), group.ports)
+		byPorts[group.key] = wholeDNSGroupRef{id: id, count: group.count}
 	}
 	for i, addrs := range [2][]netip.Addr{addrs[:v4Count], addrs[v4Count:]} {
 		family := wholeDNSKeepSets[i]
 		writeWholeDNSElements(b, family.tcp, addrs, keeps, byBacking, true)
 		writeWholeDNSElements(b, family.other, addrs, keeps, byBacking, false)
 	}
+	return wholeDNSGroupRefs{byPorts: byPorts, nextID: len(groups) + 1}
 }

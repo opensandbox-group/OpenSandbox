@@ -114,7 +114,13 @@ jobs:
             TestNftRealMissingTableFallback \
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
-            TestNftOrdinaryPortDenyPreservesLiveDNSStream
+            TestNftOrdinaryPortDenyPreservesLiveDNSStream \
+            TestNftFirstPortlessDNSAfterWidening \
+            TestNftWholeDNSVerdictGroupsMoveAndRetire \
+            TestNftExpiredDNSHistoryQuotaReclaimsBeforeGrant \
+            TestNftPartialWithdrawalRetiresOnlyCoveredDNSHistory \
+            TestNftPartialWithdrawalRetiresOnlyCoveredDNSHistoryDynamic \
+            TestNftUnacknowledgedFirstDNSHistoryDoesNotSurviveRepair
           bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS

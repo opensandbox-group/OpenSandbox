@@ -113,6 +113,17 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	if len(deadlines) > maxDomainAddresses {
 		return fmt.Errorf("too many DNS addresses to track for %q (limit %d)", domain, maxDomainAddresses)
 	}
+	if err := m.installResolvedDomainLocked(ctx, domain, deadlines, now, false); err != nil {
+		now, err = m.reclaimDNSHistoryQuotaLocked(ctx, deadlines, err)
+		if err != nil {
+			return err
+		}
+		return m.installResolvedDomainLocked(ctx, domain, deadlines, now, true)
+	}
+	return nil
+}
+
+func (m *Manager) installResolvedDomainLocked(ctx context.Context, domain string, deadlines map[netip.Addr]time.Time, now time.Time, afterRetirement bool) error {
 	entry := &resolvedDomain{addresses: make(map[netip.Addr]domainLease, len(deadlines))}
 	for addr, expiry := range deadlines {
 		entry.addresses[addr] = domainLease{dnsUntil: expiry, renewable: true}
@@ -162,7 +173,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 			return fmt.Errorf("no expired DNS domain slot for %q (limit %d)", domain, maxResolvedDomains)
 		}
 	}
-	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
+	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now, observedDNSGrant, afterRetirement); err != nil {
 		return err
 	}
 	if victim != "" {
@@ -327,7 +338,7 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 		return nil
 	}
 	now := m.tracker.now()
-	var confirmed, updates map[netip.Addr]time.Time
+	var confirmed map[netip.Addr]time.Time
 	for _, ip := range ips {
 		addr := ip.Addr.Unmap()
 		if !entry.addresses[addr].renewable {
@@ -340,19 +351,18 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 		if expiry.After(confirmed[addr]) {
 			confirmed[addr] = expiry
 		}
-		if !m.tracker.dynamicIPs[addr].After(expiry) && expiry.After(updates[addr]) {
-			if updates == nil {
-				updates = make(map[netip.Addr]time.Time)
-			}
-			updates[addr] = expiry
-		}
 	}
-	if len(updates) != 0 {
+	if len(confirmed) != 0 {
 		updateCtx, cancel := context.WithTimeout(ctx, domainLookupTimeout)
-		err := m.addResolvedDeadlinesLocked(updateCtx, updates, now)
-		cancel()
-		if err != nil {
-			return err
+		defer cancel()
+		if err := m.addResolvedDeadlinesLocked(updateCtx, confirmed, now, renewedDNSGrant, false); err != nil {
+			now, err = m.reclaimDNSHistoryQuotaLocked(updateCtx, confirmed, err)
+			if err != nil {
+				return err
+			}
+			if err := m.addResolvedDeadlinesLocked(updateCtx, confirmed, now, renewedDNSGrant, true); err != nil {
+				return err
+			}
 		}
 	}
 	for addr, lease := range entry.addresses {
@@ -376,6 +386,14 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 	entry.retryAt = time.Time{}
 	return nil
 }
+
+type dnsGrantKind uint8
+
+const (
+	directDNSGrant dnsGrantKind = iota
+	observedDNSGrant
+	renewedDNSGrant
+)
 
 const (
 	dynAllowV4Set  = "dyn_allow_v4"
@@ -460,7 +478,10 @@ func buildResolvedIPElementsScript(table string, elements []ResolvedIP) string {
 // exists succeeds without changing its kernel expiry on some kernels (#1738),
 // so the element is added, deleted and added again within the same script.
 func WriteTimedElement(b *strings.Builder, table, set string, addr netip.Addr, ttl time.Duration) {
-	fmt.Fprintf(b, "add element inet %s %s { %s }\n", table, set, addr)
-	fmt.Fprintf(b, "delete element inet %s %s { %s }\n", table, set, addr)
-	fmt.Fprintf(b, "add element inet %s %s { %s timeout %ds }\n", table, set, addr, int(ttl/time.Second))
+	writeTimedElementPrefix(b, table, set, addr)
+	fmt.Fprintf(b, "%ds }\n", int(ttl/time.Second))
+}
+
+func writeTimedElementPrefix(b *strings.Builder, table, set string, addr netip.Addr) {
+	fmt.Fprintf(b, "add element inet %[1]s %[2]s { %[3]s }\ndelete element inet %[1]s %[2]s { %[3]s }\nadd element inet %[1]s %[2]s { %[3]s timeout ", table, set, addr)
 }

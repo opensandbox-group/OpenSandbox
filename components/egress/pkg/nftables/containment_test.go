@@ -42,12 +42,12 @@ func TestContainmentControlRepliesBeforeTeardown(t *testing.T) {
 	require.NoError(t, manager.ApplyStatic(context.Background(), policy.DefaultDenyPolicy()))
 	require.Contains(t, rendered, "ct original proto-dst 19090 accept")
 	for _, options := range []Options{{}, {ContainmentIngressPorts: []uint16{18080}}, {ControlTraffic: true}} {
-		text, err := buildRuleset(policy.DefaultDenyPolicy(), options, EstablishedDrops{CatchAll: true})
+		text, _, err := buildRuleset(policy.DefaultDenyPolicy(), options, EstablishedDrops{CatchAll: true})
 		require.NoError(t, err)
 		require.NotContains(t, text, "ct original proto-dst")
 	}
 	for _, ports := range [][]uint16{{0}, make([]uint16, 65)} {
-		_, err := buildRuleset(policy.DefaultDenyPolicy(), Options{ControlTraffic: true, ContainmentIngressPorts: ports}, EstablishedDrops{})
+		_, _, err := buildRuleset(policy.DefaultDenyPolicy(), Options{ControlTraffic: true, ContainmentIngressPorts: ports}, EstablishedDrops{})
 		require.Error(t, err)
 	}
 }

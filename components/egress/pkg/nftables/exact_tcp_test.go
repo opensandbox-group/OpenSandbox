@@ -55,11 +55,12 @@ func TestTCPSpansSubtractCoverageWalksSingleWindowGaps(t *testing.T) {
 func TestWholeDNSStaticVectorsDistinguishSharedPrefixes(t *testing.T) {
 	ports := tcpSpans{{Lo: 7, Hi: 8}, {Lo: 10, Hi: 11}}
 	var b strings.Builder
-	writeWholeDNSEstablishedKeeps(&b, map[netip.Addr]wholeDNSEstablishedKeep{
+	refs := writeWholeDNSEstablishedKeeps(&b, map[netip.Addr]wholeDNSEstablishedKeep{
 		netip.MustParseAddr("192.0.2.2"):   {ports: ports[:1]},
 		netip.MustParseAddr("192.0.2.10"):  {ports: ports},
-		netip.MustParseAddr("2001:db8::1"): {ports: tcpSpans{{Lo: 7, Hi: 8}}},
-	}, false)
+		netip.MustParseAddr("2001:db8::1"): {ports: tcpSpans{{Lo: 7, Hi: 8}}, other: true},
+		netip.MustParseAddr("2001:db8::2"): {other: true},
+	}, true)
 	script := b.String()
 	v4 := regexp.MustCompile(`established_whole_tcp_v4 \{ 192\.0\.2\.2 : jump (\w+), 192\.0\.2\.10 : jump (\w+) \}`).FindStringSubmatch(script)
 	require.Len(t, v4, 3, "the map must give each host a target in numeric address order")
@@ -67,6 +68,15 @@ func TestWholeDNSStaticVectorsDistinguishSharedPrefixes(t *testing.T) {
 	require.NotEqual(t, short, long, "shared backing storage cannot give a host another host's ports")
 	require.Contains(t, script, "established_whole_tcp_v6 { 2001:db8::1 : jump "+short+" }",
 		"equal masks share one group across families and independently of backing storage")
+	require.Equal(t, short, historyGroup(t, refs, ports[:1], 2))
+	require.Equal(t, long, historyGroup(t, refs, ports, 1))
+	require.Contains(t, script, "established_whole_other_v6 { 2001:db8::1, 2001:db8::2 }")
+	require.NotContains(t, script, "add element inet opensandbox established_whole_other_v4")
+	for _, family := range wholeDNSKeepSets {
+		require.Contains(t, script, family.addr+" @"+family.other+" tcp dport 0 ct state established,related accept")
+		require.Contains(t, script, family.addr+" @"+family.other+" udp dport != 853 ct state established,related accept")
+		require.Contains(t, script, "meta l4proto != { tcp, udp } "+family.addr+" @"+family.other+" ct state established,related accept")
+	}
 	for group, ports := range map[string]string{short: "7-8", long: "7-8, 10-11"} {
 		set := group + "_ports"
 		require.Contains(t, script, "add rule inet "+tableName+" "+group+" tcp dport @"+set+" accept\n")
