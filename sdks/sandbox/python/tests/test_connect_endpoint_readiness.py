@@ -69,7 +69,7 @@ async def test_async_connect_resume(resume):
         health_check_polling_interval=timedelta(milliseconds=1),
     )
     assert len([p for p in calls if p.endswith("/44772")]) == 3
-    assert len([p for p in calls if p.endswith("/18080")]) == 1
+    assert len([p for p in calls if p.endswith("/18080")]) == 0
     await sb.close()
 
 
@@ -94,7 +94,7 @@ def test_sync_connect_resume(resume):
         health_check_polling_interval=timedelta(milliseconds=1),
     )
     assert len([p for p in calls if p.endswith("/44772")]) == 3
-    assert len([p for p in calls if p.endswith("/18080")]) == 1
+    assert len([p for p in calls if p.endswith("/18080")]) == 0
     assert 0 < timeouts[-1] < timeouts[0] <= 30
     sb.close()
 
@@ -177,7 +177,7 @@ def test_sync_rejects_late_custom_results_on_calling_thread(
             )
         assert threads == [caller_thread]
         endpoints = [path.rsplit("/", 1)[-1] for path in calls if "/endpoints/" in path]
-        assert endpoints == (["44772", "18080"] if phase == "health" else ["44772"])
+        assert endpoints == ["44772"]
         assert not closed, "caller-provided transports must remain open"
         request = httpx.Request("GET", "http://localhost")
         readiness.constrain_readiness_request(request)
@@ -267,7 +267,7 @@ async def test_async_shared_budget_bounds_slow_health(monkeypatch):
     async def observe_wait(tasks, *, timeout):
         nonlocal now
         waits.append(timeout)
-        if len(waits) == 3:
+        if len(waits) == 2:
             now = 30
             return await wait(tasks, timeout=0)
         return await wait(tasks, timeout=timeout)
@@ -289,21 +289,21 @@ async def test_async_shared_budget_bounds_slow_health(monkeypatch):
             ),
             connect_timeout=timedelta(seconds=30),
         )
-    assert waits == [30, 22, 22]
+    assert waits == [30, 22]
 
 
 @pytest.mark.asyncio
-async def test_egress_retry_does_not_refetch_execd(connect):
+async def test_connect_succeeds_without_querying_unavailable_egress_endpoint(connect):
     calls = []
 
     def handle(request):
         calls.append(request.url.path.rsplit("/", 1)[-1])
-        if calls[-1] == "18080" and len(calls) < 4:
-            return httpx.Response(404, json={"code": CODE, "message": "starting"})
+        if calls[-1] == "18080":
+            return httpx.Response(503, json={"code": "EGRESS_DOWN", "message": "down"})
         return httpx.Response(200, json={"endpoint": "localhost:44772", "headers": {}})
 
     await connect(handle)
-    assert calls == ["44772", "18080", "18080", "18080"]
+    assert calls == ["44772"]
 
 
 @pytest.mark.asyncio

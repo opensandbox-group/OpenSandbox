@@ -120,7 +120,7 @@ test("instance resume gives the resumed sandbox its own transport", async () => 
 });
 
 test("failed instance resume does not close the original sandbox transport", async () => {
-  const { adapterFactory } = createAdapterFactory({ endpointFailureAfter: 2 });
+  const { adapterFactory } = createAdapterFactory({ endpointFailureAfter: 1 });
 
   const original = await Sandbox.connect({
     sandboxId: "sbx-resume-fail",
@@ -145,8 +145,8 @@ test("failed instance resume does not close the original sandbox transport", asy
     await protoClose.call(this);
   };
 
-  // Resume fails at the endpoint lookup (calls 3+); the SDK must tear down
-  // only the transport it allocated for the resumed instance.
+  // Resume fails at the execd endpoint lookup (calls 2+); the SDK must tear
+  // down only the transport it allocated for the resumed instance.
   try {
     await assert.rejects(original.resume({ skipHealthCheck: true }));
   } finally {

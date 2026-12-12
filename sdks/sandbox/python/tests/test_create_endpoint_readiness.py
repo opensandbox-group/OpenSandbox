@@ -189,7 +189,7 @@ async def test_async_create_retries_transient_endpoint_unavailability():
     )
     assert sb.id == "sbx-created"
     assert len(endpoint_calls(calls, 44772)) == 3
-    assert len(endpoint_calls(calls, 18080)) == 3
+    assert len(endpoint_calls(calls, 18080)) == 0
     assert "/ping" in calls
     await sb.close()
 
@@ -216,7 +216,7 @@ def test_sync_create_retries_transient_endpoint_unavailability():
     )
     assert sb.id == "sbx-created"
     assert len(endpoint_calls(calls, 44772)) == 3
-    assert len(endpoint_calls(calls, 18080)) == 3
+    assert len(endpoint_calls(calls, 18080)) == 0
     assert "/ping" in calls
     assert 0 < timeouts[-1] < timeouts[0] <= 30
     sb.close()
@@ -302,7 +302,7 @@ async def test_skip_health_check_still_awaits_endpoint_publication(create):
     calls = []
     await create(responder(calls))
     assert len(endpoint_calls(calls, 44772)) == 3
-    assert len(endpoint_calls(calls, 18080)) == 3
+    assert len(endpoint_calls(calls, 18080)) == 0
     assert "/ping" not in calls
 
 
@@ -341,9 +341,9 @@ async def test_async_shared_budget_bounds_slow_health(monkeypatch):
         health_check_polling_interval=timedelta(milliseconds=1),
     )
     await sb.close()
-    # Two endpoint requests through the budget, then the health probe receives
+    # One execd endpoint request through the budget, then the health probe receives
     # only the remaining budget (30s - 16s consumed by the execd endpoint).
-    assert len(waits) == 3
+    assert len(waits) == 2
     assert waits[-1] == 14
     assert all(wait_ <= 30 for wait_ in waits)
 
@@ -372,63 +372,7 @@ async def test_cancel_during_endpoint_poll_sleep_stops_requests():
 
 
 @pytest.mark.asyncio
-async def test_async_create_cancels_sibling_endpoint_retry_on_permanent_failure(
-    monkeypatch,
-):
-    from types import SimpleNamespace
-
-    from opensandbox.internal import readiness
-
-    calls = []
-    now = 0.0
-    monkeypatch.setattr(readiness, "time", SimpleNamespace(monotonic=lambda: now))
-
-    def handle(request):
-        nonlocal now
-        calls.append(request.url.path)
-        if request.method == "DELETE":
-            return httpx.Response(204)
-        if request.method == "POST":
-            return httpx.Response(202, json=CREATE_RESPONSE)
-        if request.url.path.endswith("/44772"):
-            # Fail permanently only once the sibling retry loop is running, so
-            # the test exercises cancelling an active poller.
-            if len(endpoint_calls(calls, 18080)) >= 1:
-                return httpx.Response(403, json={"code": CODE, "message": "denied"})
-            return httpx.Response(404, json={"code": CODE, "message": "starting"})
-        now += 0.1  # each egress poll drains the fake readiness clock
-        return httpx.Response(404, json={"code": CODE, "message": "starting"})
-
-    with pytest.raises(SandboxApiException) as caught:
-        await Sandbox.create(
-            "python:3.11",
-            connection_config=ConnectionConfig(
-                domain="localhost:8080",
-                transport=httpx.MockTransport(handle),
-                disable_metrics=True,
-            ),
-            ready_timeout=timedelta(seconds=10),
-            health_check_polling_interval=timedelta(milliseconds=10),
-            skip_health_check=True,
-        )
-    assert caught.value.status_code == 403
-    # Let any leaked sibling coroutine betray itself before asserting.
-    await asyncio.sleep(0.2)
-    egress = endpoint_calls(calls, 18080)
-    # At 0.1s of fake time per poll, spinning to the 10s shared deadline
-    # would need ~100 egress requests; a cancelled loop stops after a couple.
-    assert 1 <= len(egress) <= 3
-    assert now < 10
-    # The sibling is joined before create() cleans up: no endpoint request is
-    # issued against the sandbox after its deletion.
-    assert calls.count("/v1/sandboxes/sbx-created") == 1
-    assert max(calls.index(path) for path in egress) < calls.index(
-        "/v1/sandboxes/sbx-created"
-    )
-
-
-@pytest.mark.asyncio
-async def test_async_create_sibling_cancellation_preserves_original_error():
+async def test_create_succeeds_without_querying_unavailable_egress_endpoint(create):
     calls = []
 
     def handle(request):
@@ -437,28 +381,15 @@ async def test_async_create_sibling_cancellation_preserves_original_error():
             return httpx.Response(204)
         if request.method == "POST":
             return httpx.Response(202, json=CREATE_RESPONSE)
-        if request.url.path.endswith("/44772"):
+        if request.url.path.endswith("/18080"):
             return httpx.Response(
-                403, json={"code": "ACCESS_DENIED", "message": "denied"}
+                503, json={"code": "EGRESS_DOWN", "message": "sidecar down"}
             )
-        return httpx.Response(404, json={"code": CODE, "message": "starting"})
-
-    with pytest.raises(SandboxApiException) as caught:
-        await Sandbox.create(
-            "python:3.11",
-            connection_config=ConnectionConfig(
-                domain="localhost:8080",
-                transport=httpx.MockTransport(handle),
-                disable_metrics=True,
-            ),
-            ready_timeout=timedelta(seconds=10),
-            health_check_polling_interval=timedelta(milliseconds=10),
-            skip_health_check=True,
+        return httpx.Response(
+            200,
+            json={"endpoint": "localhost:44772", "headers": {"x-endpoint-token": "new"}},
         )
-    # The permanent execd failure surfaces, not the sibling's CancelledError
-    # and not a readiness timeout from awaiting the retrying egress loop.
-    assert caught.value.status_code == 403
-    assert caught.value.error.code == "ACCESS_DENIED"
-    # The sibling was genuinely mid-retry when the failure surfaced.
-    assert endpoint_calls(calls, 18080)
-    assert calls.count("/v1/sandboxes/sbx-created") == 1
+
+    await create(handle)
+    assert len(endpoint_calls(calls, 44772)) == 1
+    assert endpoint_calls(calls, 18080) == []
