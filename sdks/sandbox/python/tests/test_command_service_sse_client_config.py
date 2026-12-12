@@ -24,6 +24,7 @@ import httpx
 import pytest
 
 from opensandbox import transport as transport_module
+from opensandbox._httpx import NonClosingAsyncTransport
 from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
@@ -209,8 +210,12 @@ def test_sse_client_keeps_only_wake_retry() -> None:
     endpoint = SandboxEndpoint(endpoint="localhost:44772", port=44772)
     adapter = CommandsAdapter(cfg, endpoint)
 
-    client_transport = adapter._httpx_client._transport
-    sse_transport = adapter._sse_client._transport
+    client_proxy = adapter._httpx_client._transport
+    sse_proxy = adapter._sse_client._transport
+    assert isinstance(client_proxy, NonClosingAsyncTransport)
+    assert isinstance(sse_proxy, NonClosingAsyncTransport)
+    client_transport = client_proxy.inner
+    sse_transport = sse_proxy.inner
     assert isinstance(client_transport, RetryAsyncTransport)
     assert isinstance(sse_transport, RetryAsyncTransport)
     assert sse_transport is not client_transport

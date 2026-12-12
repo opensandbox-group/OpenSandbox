@@ -24,13 +24,17 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
 from io import IOBase, TextIOBase
 from typing import TypedDict
 
 import httpx
 
-from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox._httpx import (
+    build_async_redirect_client_options,
+    non_closing_async_transport,
+)
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
@@ -127,7 +131,7 @@ class FilesystemAdapter(Filesystem):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_async_transport(self.connection_config.transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -137,14 +141,30 @@ class FilesystemAdapter(Filesystem):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_async_httpx_client(self._httpx_client)
+        self._derived_adapters: weakref.WeakSet[FilesystemAdapter] = weakref.WeakSet()
 
     def with_identity(self, uid: int, gid: int) -> "FilesystemAdapter":
         """Create an independent filesystem client with explicit Linux credentials."""
-        return FilesystemAdapter(
+        adapter = FilesystemAdapter(
             self.connection_config,
             self.execd_endpoint,
             _identity_prefix=filesystem_identity_path(uid, gid),
         )
+        self._derived_adapters.add(adapter)
+        return adapter
+
+    async def aclose(self) -> None:
+        """Close adapter-owned HTTP client and any derived identity clients."""
+        try:
+            await self._httpx_client.aclose()
+        finally:
+            for adapter in list(self._derived_adapters):
+                try:
+                    await adapter.aclose()
+                except Exception:
+                    logger.debug(
+                        "Error closing derived filesystem adapter", exc_info=True
+                    )
 
     def _get_execd_base_url(self) -> str:
         protocol = self.connection_config.protocol
