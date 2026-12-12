@@ -23,7 +23,7 @@ import time
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Lock, Thread, Timer
+from threading import Lock, Thread
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
@@ -65,6 +65,10 @@ from opensandbox_server.services.docker.networking import (
     DockerNetworkingMixin,
 )
 from opensandbox_server.services.docker.container_ops import DockerContainerOpsMixin
+from opensandbox_server.services.docker.expiration_scheduler import (
+    _ExpirationScheduler,
+    _ExpirationTask,
+)
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.port_allocator import (
     MAX_PORT_PUBLISH_ATTEMPTS,
@@ -197,7 +201,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._lifecycle_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._execd_archive_lock = Lock()
         self._sandbox_expirations: Dict[str, datetime] = {}
-        self._expiration_timers: Dict[str, Timer] = {}
+        self._expiration_scheduler = _ExpirationScheduler()
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
         self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
@@ -206,6 +210,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         self.resolver = SecureRuntimeResolver(self.app_config)
         self.docker_runtime = self.resolver.get_docker_runtime()
+        self._expiration_scheduler.start()
+
+    def close(self) -> None:
+        self._expiration_scheduler.close()
 
     def _resolve_api_timeout(self) -> int:
         """Docker API timeout in seconds: [docker].api_timeout if set, else default 180."""
@@ -310,32 +318,20 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         expires_at: datetime,
         *,
         update_expiration: bool = True,
-        **expire_kwargs,
+        fallback_mount_keys: Optional[list[str]] = None,
     ) -> None:
-        # Delay might already be negative if the timer should fire immediately
-        delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
-        timer = Timer(
-            delay,
-            self._expire_sandbox,
-            args=(sandbox_id,),
-            kwargs=expire_kwargs or None,
-        )
-        timer.daemon = True
         with self._expiration_lock:
-            # Replace existing timer (if any) so renew operations take effect immediately
-            existing = self._expiration_timers.pop(sandbox_id, None)
-            if existing:
-                existing.cancel()
             if update_expiration:
                 self._sandbox_expirations[sandbox_id] = expires_at
-            self._expiration_timers[sandbox_id] = timer
-        timer.start()
+            self._expiration_scheduler.schedule(
+                sandbox_id,
+                expires_at,
+                lambda task: self._expire_sandbox(sandbox_id, fallback_mount_keys, task=task),
+            )
 
     def _remove_expiration_tracking(self, sandbox_id: str) -> None:
         with self._expiration_lock:
-            timer = self._expiration_timers.pop(sandbox_id, None)
-            if timer:
-                timer.cancel()
+            self._expiration_scheduler.cancel(sandbox_id)
             self._sandbox_expirations.pop(sandbox_id, None)
 
     @staticmethod
@@ -363,9 +359,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self,
         sandbox_id: str,
         fallback_mount_keys: Optional[list[str]] = None,
+        *,
+        task: Optional[_ExpirationTask] = None,
     ) -> None:
-        """Timer callback to terminate expired sandboxes."""
         with self._sandbox_lifecycle_lock(sandbox_id):
+            if task is not None and not self._expiration_scheduler.is_current(task):
+                return
             self._expire_sandbox_locked(sandbox_id, fallback_mount_keys)
 
     def _expire_sandbox_locked(
@@ -459,12 +458,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._metadata_store.delete(sandbox_id)
 
     def _restore_existing_sandboxes(self) -> None:
-        """On startup, rebuild expiration timers for containers already running.
+        """On startup, restore expiration deadlines for existing containers.
 
         ``ignore_removed=True`` skips containers removed between the list
         summary and the per-container inspect (same race as ``list_sandboxes``).
         Any other Docker error is re-raised so startup fails instead of
-        serving with no expiration timers for existing sandboxes.
+        serving with no expiration scheduling for existing sandboxes.
         """
         try:
             containers = self.docker_client.containers.list(all=True, ignore_removed=True)
@@ -493,7 +492,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return keys
 
         # Pass 1: collect ref counts for ALL sandbox containers (alive + expired)
-        # and schedule timers for alive ones.  Expired sandboxes are deferred to
+        # and schedule deadlines for alive ones.  Expired sandboxes are deferred to
         # pass 2 so that ref counts are fully populated before any release.
         for container in containers:
             labels = container.attrs.get("Config", {}).get("Labels") or {}
@@ -508,11 +507,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             mount_keys = _parse_and_accumulate_mount_refs(labels)
 
+            if self._has_manual_cleanup(labels):
+                restored += 1
+                continue
+
             expires_at = self._get_tracked_expiration(sandbox_id, labels)
             if expires_at is None:
-                if self._has_manual_cleanup(labels):
-                    restored += 1
-                    continue
                 logger.warning(
                     f"Sandbox {sandbox_id} missing expires-at label; "
                     "skipping expiration scheduling."
@@ -551,7 +551,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     )
 
         if restored:
-            logger.info(f"Restored expiration timers for {restored} sandbox(es).")
+            logger.info(f"Restored {restored} existing sandbox(es).")
 
     def _container_to_sandbox(self, container, sandbox_id: Optional[str] = None) -> Sandbox:
         labels = container.attrs.get("Config", {}).get("Labels") or {}
