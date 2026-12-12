@@ -24,7 +24,7 @@ function tryParseJson(line: string): unknown | undefined {
 
 /**
  * Parses an SSE-like stream that may be either:
- * - standard SSE frames (`data: {...}\n\n`)
+ * - SSE frames with one or more `data:` lines per JSON object
  * - newline-delimited JSON (one JSON object per line)
  */
 export async function* parseJsonEventStream<T>(
@@ -53,46 +53,49 @@ export async function* parseJsonEventStream<T>(
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
+  const dataLines: string[] = [];
   let buf = "";
+  let afterCR = false;
 
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
-
-      buf += decoder.decode(value, { stream: true });
+      // A clean EOF also ends the last line and frame for unterminated responses.
+      buf += done ? decoder.decode() + "\n\n" : decoder.decode(value, { stream: true });
       let idx: number;
 
-      // SSE permits CRLF, LF, and CR. Empty lines from a split CRLF are skipped below.
       while ((idx = buf.search(/[\r\n]/)) >= 0) {
-        const rawLine = buf.slice(0, idx);
+        // Process CR immediately. Its optional LF can arrive in a later chunk
+        // and must not turn into a blank line ending a multiline event.
+        const skipLF = afterCR && idx === 0 && buf[idx] === "\n";
+        afterCR = buf[idx] === "\r";
+        const line = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 1);
+        if (skipLF) continue;
 
-        const line = rawLine.trim();
-        if (!line) continue;
-
-        // Support standard SSE "data:" prefix
-        if (line.startsWith(":")) continue;
-        if (line.startsWith("event:") || line.startsWith("id:") || line.startsWith("retry:")) continue;
-
-        const jsonLine = line.startsWith("data:") ? line.slice("data:".length).trim() : line;
-        if (!jsonLine) continue;
-
-        const parsed = tryParseJson(jsonLine);
-        if (!parsed) continue;
-        yield parsed as T;
+        let parsed: unknown;
+        if (idx === 0) {
+          if (!dataLines.length) continue;
+          parsed = tryParseJson(dataLines.join("\n"));
+          dataLines.length = 0;
+        } else if (line.startsWith("data:")) {
+          const data = line.slice("data:".length).trimStart();
+          if (dataLines.length) {
+            dataLines.push(data);
+            continue;
+          }
+          // Legacy streams send complete objects without blank separators.
+          // Once an object spans lines, even a valid JSON fragment belongs to it.
+          parsed = tryParseJson(data);
+          if (parsed === undefined && data.startsWith("{")) dataLines.push(data);
+        } else if (line.startsWith("{")) {
+          // execd writes bare JSON objects. Deliver each one immediately.
+          dataLines.length = 0;
+          parsed = tryParseJson(line);
+        }
+        if (parsed) yield parsed as T;
       }
-    }
-
-    // Flush any buffered UTF-8 bytes from the decoder.
-    buf += decoder.decode();
-
-    // flush last line if exists
-    const last = buf.trim();
-    if (last) {
-      const jsonLine = last.startsWith("data:") ? last.slice("data:".length).trim() : last;
-      const parsed = tryParseJson(jsonLine);
-      if (parsed) yield parsed as T;
+      if (done) break;
     }
   } finally {
     // Consumers (e.g. background commands) can stop iterating once
