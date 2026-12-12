@@ -39,7 +39,7 @@ func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, cert, 0o600))
 
 	var installedCA []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+	require.NoError(t, exportRootCA(confDir, "", exportDir, cert, func(snapshot []byte) error {
 		_, err := os.Lstat(dst)
 		require.ErrorIs(t, err, os.ErrNotExist, "the legitimate CA must stay private until trust is installed")
 		if err := os.WriteFile(dst, []byte("workload replacement CA"), 0o644); err != nil {
@@ -52,6 +52,7 @@ func TestExportRootCAInstallsOnlyPrivateSource(t *testing.T) {
 }
 
 func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
+	signer := generateTestCA(t, "shared-source-signer").certPEM
 	for _, alias := range []string{"direct", "symlink"} {
 		t.Run(alias, func(t *testing.T) {
 			root := t.TempDir()
@@ -65,7 +66,7 @@ func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
 				require.NoError(t, os.Symlink(exportDir, confDir))
 			}
 			var installed bool
-			err := exportRootCA(confDir, "", exportDir, func([]byte) error {
+			err := exportRootCA(confDir, "", exportDir, signer, func([]byte) error {
 				installed = true
 				return nil
 			})
@@ -76,6 +77,7 @@ func TestExportRootCARejectsSharedTrustSource(t *testing.T) {
 }
 
 func TestExportRootCARejectsSharedSelectionOfPrivateSource(t *testing.T) {
+	signer := generateTestCA(t, "shared-selector-signer").certPEM
 	for _, alias := range []string{"shared-file", "shared-directory-alias", "shared-parent-escape", "shared-directory-chain"} {
 		t.Run(alias, func(t *testing.T) {
 			root := t.TempDir()
@@ -105,7 +107,7 @@ func TestExportRootCARejectsSharedSelectionOfPrivateSource(t *testing.T) {
 			}
 
 			var installed bool
-			err := exportRootCA(confDir, "", exportDir, func([]byte) error {
+			err := exportRootCA(confDir, "", exportDir, signer, func([]byte) error {
 				installed = true
 				return nil
 			})
@@ -128,7 +130,7 @@ func TestExportRootCASnapshotSurvivesPrivateRotation(t *testing.T) {
 	require.NoError(t, os.WriteFile(src, before, 0o600))
 
 	var installedCA []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+	require.NoError(t, exportRootCA(confDir, "", exportDir, before, func(snapshot []byte) error {
 		next := filepath.Join(confDir, "next-ca.pem")
 		if err := os.WriteFile(next, after, 0o600); err != nil {
 			return err
@@ -156,7 +158,7 @@ func TestExportRootCAAllowsPrivateProjectedCertificate(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join("..data", mitmCACertName), filepath.Join(confDir, mitmCACertName)))
 
 	var installedCA []byte
-	require.NoError(t, exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+	require.NoError(t, exportRootCA(confDir, "", exportDir, cert, func(snapshot []byte) error {
 		installedCA = snapshot
 		return nil
 	}))
@@ -195,7 +197,7 @@ func TestExportRootCAHandlesAncestorDirectoryAliases(t *testing.T) {
 				}
 
 				var installedCA []byte
-				err := exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+				err := exportRootCA(confDir, "", exportDir, cert, func(snapshot []byte) error {
 					installedCA = snapshot
 					return nil
 				})
@@ -349,7 +351,7 @@ func TestExportRootCARejectsPrivateKeyInPublicSource(t *testing.T) {
 	exportDir := filepath.Join(t.TempDir(), "shared")
 	signer := generateTestCA(t, "source-ca")
 	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), combineCAPEM(signer.certPEM, signer.keyPEM), 0o600))
-	err := exportRootCA(confDir, "", exportDir, func([]byte) error {
+	err := exportRootCA(confDir, "", exportDir, signer.certPEM, func([]byte) error {
 		t.Fatal("private-key material must not be exported or installed")
 		return nil
 	})
@@ -367,7 +369,7 @@ func TestExportRootCAFallsBackOnlyForMissingSource(t *testing.T) {
 
 	optionalDir := filepath.Join(confDir, ".mitmproxy")
 	require.NoError(t, os.WriteFile(optionalDir, nil, 0600))
-	err := exportRootCA(confDir, home, exportDir, func([]byte) error {
+	err := exportRootCA(confDir, home, exportDir, cert, func([]byte) error {
 		t.Fatal("a non-directory source component must not fall back to the valid home CA")
 		return nil
 	})
@@ -377,7 +379,7 @@ func TestExportRootCAFallsBackOnlyForMissingSource(t *testing.T) {
 
 	require.NoError(t, os.Remove(optionalDir))
 	var installed []byte
-	require.NoError(t, exportRootCA(confDir, home, exportDir, func(snapshot []byte) error {
+	require.NoError(t, exportRootCA(confDir, home, exportDir, cert, func(snapshot []byte) error {
 		installed = snapshot
 		return nil
 	}))
@@ -403,7 +405,7 @@ func TestExportRootCARequiresReadablePrivateAncestors(t *testing.T) {
 
 	require.NoError(t, os.Chmod(ancestor, 0o100))
 	require.Equal(t, cert, readCAFixture(t, src), "search permission still permits reading the known filename")
-	err := exportRootCA(confDir, home, exportDir, func([]byte) error {
+	err := exportRootCA(confDir, home, exportDir, cert, func([]byte) error {
 		t.Fatal("an unreadable ancestor must stop trust installation even with a valid fallback")
 		return nil
 	})
@@ -413,7 +415,7 @@ func TestExportRootCARequiresReadablePrivateAncestors(t *testing.T) {
 	// Grant only the owner read access; neither the file nor any other identity's permissions change.
 	require.NoError(t, os.Chmod(ancestor, 0o500))
 	var installed []byte
-	require.NoError(t, exportRootCA(confDir, home, exportDir, func(snapshot []byte) error {
+	require.NoError(t, exportRootCA(confDir, home, exportDir, cert, func(snapshot []byte) error {
 		installed = snapshot
 		return nil
 	}))
@@ -425,7 +427,7 @@ func TestExportRootCATrustFailureLeavesCAInvisible(t *testing.T) {
 	confDir, exportDir := t.TempDir(), t.TempDir()
 	cert := generateTestCA(t, "failed-trust-ca").certPEM
 	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), cert, 0o600))
-	err := exportRootCA(confDir, "", exportDir, func([]byte) error { return os.ErrPermission })
+	err := exportRootCA(confDir, "", exportDir, cert, func([]byte) error { return os.ErrPermission })
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.NoFileExists(t, filepath.Join(exportDir, mitmCACertName))
 }

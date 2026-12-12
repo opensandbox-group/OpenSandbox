@@ -304,6 +304,10 @@ def load(_loader: Any) -> None:
     global _revision_receiver, _revision_server, _live_runtime
     if _revision_receiver is not None or _revision_server is not None or _live_runtime is not None:
         _fatal_revision_runtime()
+    if "OPENSANDBOX_EGRESS_SIGNER_CA_FD" in os.environ:
+        from signer_ca import install_signer_ca_reporter
+
+        install_signer_ca_reporter(ctx)
     configuration = _revision_configuration()
     if configuration is None:
         return

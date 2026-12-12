@@ -187,7 +187,7 @@ The `fast-sandbox` profile (`OPENSANDBOX_EGRESS_PROFILE=fast-sandbox`) replaces 
 export OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR=/var/egress/mitm-ca-seed
 ```
 
-The superseded fast-sandbox mechanisms are removed: the `mitm-ca` export directory egress used to publish for the fastlet to mount into sandboxes, guest trust-store seeding at bootstrap, and the stale-CA purge on restart. The export path (`SyncRootCA` + purge) remains **sidecar-only**.
+The superseded fast-sandbox mechanisms are removed: the `mitm-ca` export directory egress used to publish for the fastlet to mount into sandboxes, guest trust-store seeding at bootstrap, and the stale-CA purge on restart. Private CA preparation, bootstrap publication, and stale-export purge remain **sidecar-only**.
 
 ### 6) Chain Through an Upstream Proxy (Corporate/Forward Egress)
 

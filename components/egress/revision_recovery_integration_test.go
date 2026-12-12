@@ -144,7 +144,7 @@ func TestRevisionRecoveryIPCInstalledButStale(t *testing.T) {
 			defer cancel()
 			// Production launch/listen returns the real installed result. Keep
 			// final publication paused here while the shared owner changes.
-			result, err := f.mitm.launchAndListen(ctx, f.deps)
+			result, err := f.mitm.launchAndListen(ctx, f.deps, nil)
 			require.NoError(t, err)
 			child, session := f.children[0], f.sessions[0]
 			config, err := session.MitmproxyConfig()

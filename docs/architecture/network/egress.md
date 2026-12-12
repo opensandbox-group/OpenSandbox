@@ -82,6 +82,8 @@ Do not run a manual updater against the same store while Egress is updating it. 
 
 **Downgrade with a persistent trust store:** the older single-file installer does not remove the newer managed sources. Reusing them can keep a removed issuer trusted through both CAfile and CApath. Before starting the older version, rebuild the store with only the intended Egress and operator CAs rather than reusing the managed sources.
 
+Before Classic publishes its initial CA or reports readiness, the running mitmproxy child reports its loaded default signing certificate over a private inherited descriptor. That certificate must be valid at the time of use and match the first certificate in the private bundle. The final export rename and registration of the current child are serialized with exit recording. A restart with the same signer does not reinstall or republish the CA. If the signer changes, Egress stays unready rather than silently changing client trust; recreate the sandbox to use the new CA. Fast Sandbox retains its pinned CA flow.
+
 ::: warning Private and workload-writable storage must be isolated
 The private CA source tree must not also be reachable through any workload-writable mount. Distinct pathnames do not prove storage isolation: binding an export subtree or file into the private tree is unsupported. Path/symlink and matching-directory identity checks reject detectable aliases, but are not a complete mount-topology or cross-container access-control check. Deployments must keep the underlying private CA sources inaccessible to the workload.
 

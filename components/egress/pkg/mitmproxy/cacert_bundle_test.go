@@ -50,7 +50,7 @@ func TestExportRootCARejectsSkippedOrHeaderContent(t *testing.T) {
 			confDir := t.TempDir()
 			exportDir := filepath.Join(t.TempDir(), "shared")
 			require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), test.data, 0o600))
-			err := exportRootCA(confDir, "", exportDir, func([]byte) error {
+			err := exportRootCA(confDir, "", exportDir, ca.certPEM, func([]byte) error {
 				t.Fatal("unvalidated content must not reach trust installation")
 				return nil
 			})
@@ -83,7 +83,7 @@ func TestExportRootCARejectsTrailingTBSCertificateField(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), bytes.Join([][]byte{ca.certPEM, invalid}, nil), 0o600))
 	var installs int
-	err = exportRootCA(confDir, "", exportDir, func([]byte) error {
+	err = exportRootCA(confDir, "", exportDir, ca.certPEM, func([]byte) error {
 		installs++
 		return nil
 	})
@@ -105,7 +105,7 @@ func TestExportRootCAEmitsCanonicalDERBundle(t *testing.T) {
 		confDir, exportDir := t.TempDir(), filepath.Join(t.TempDir(), "shared")
 		require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), source, 0o600))
 		var installed []byte
-		require.NoError(t, exportRootCA(confDir, "", exportDir, func(cert []byte) error {
+		require.NoError(t, exportRootCA(confDir, "", exportDir, first.certPEM, func(cert []byte) error {
 			installed = cert
 			return nil
 		}))
@@ -142,7 +142,7 @@ func TestExportRootCABundleSizeLimits(t *testing.T) {
 			require.NoError(t, os.WriteFile(dst, previous, 0600))
 			require.NoError(t, os.WriteFile(filepath.Join(confDir, mitmCACertName), tc.input, 0600))
 			var installed []byte
-			err := exportRootCA(confDir, "", exportDir, func(snapshot []byte) error {
+			err := exportRootCA(confDir, "", exportDir, cert, func(snapshot []byte) error {
 				if tc.wantErr != "" {
 					t.Fatal("oversized bundle reached trust installation")
 				}

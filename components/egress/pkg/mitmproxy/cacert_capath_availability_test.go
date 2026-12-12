@@ -234,12 +234,12 @@ func TestMitmCApathPreservesConflictingSourceName(t *testing.T) {
 			var observed [3]string
 			if (location == "system" || location == "nested-owned-local") && os.Geteuid() != 0 {
 				require.NoError(t, os.Chmod(dir, 0))
-				err := exportRootCA(confDir, "", exportDir, install)
+				err := exportRootCA(confDir, "", exportDir, ca.certPEM, install)
 				require.NoError(t, os.Chmod(dir, 0755))
 				require.ErrorIs(t, err, os.ErrPermission)
 			}
 			for round := range observed {
-				require.NoError(t, exportRootCA(confDir, "", exportDir, install))
+				require.NoError(t, exportRootCA(confDir, "", exportDir, ca.certPEM, install))
 				paths, err := filepath.Glob(filepath.Join(s.local, "opensandbox-mitmproxy", "*.crt"))
 				require.NoError(t, err)
 				require.Len(t, paths, 1)

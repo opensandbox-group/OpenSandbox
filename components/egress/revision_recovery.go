@@ -229,6 +229,9 @@ func publishRevisionReady(ctx context.Context, m *mitmTransparent, result *revis
 	if m.launchExited {
 		return revision.ErrTransportUnavailable
 	}
+	if err := m.publishCALocked(); err != nil {
+		return err
+	}
 	m.running, m.revisionSession, m.currentGen = result.running, result.session, result.generation
 	m.pending, m.launchGen = nil, 0
 	result.running, result.session = nil, nil
