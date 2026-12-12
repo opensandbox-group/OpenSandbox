@@ -59,9 +59,9 @@ type ResolveAccess struct {
 	ExpectedVaultTag string
 }
 
-func (a ResolveAccess) matchesCapture(c ResolveCapture) bool {
-	return (a.ExpectedRevision == nil || *a.ExpectedRevision == c.Revision) &&
-		(a.ExpectedVaultTag == "" || a.ExpectedVaultTag == c.vaultTag)
+func (a ResolveAccess) matchesVault(revision int64, tag string) bool {
+	return (a.ExpectedRevision == nil || *a.ExpectedRevision == revision) &&
+		(a.ExpectedVaultTag == "" || a.ExpectedVaultTag == tag)
 }
 
 // ResolveAccessError is a fixed-vocabulary access failure.
@@ -279,7 +279,7 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResolveError(w, http.StatusNotFound, "binding not found")
 		return
 	}
-	if !access.matchesCapture(capture) {
+	if !access.matchesVault(capture.Revision, capture.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -336,7 +336,7 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	recheck, err := recheckAccess.Store.CaptureResolve(document.Binding)
 	if err != nil || recheck.Fingerprint != capture.Fingerprint ||
-		!access.matchesCapture(recheck) {
+		!access.matchesVault(recheck.Revision, recheck.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -399,7 +399,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 		writeResolveError(w, http.StatusNotFound, "binding not found")
 		return
 	}
-	if access.ExpectedRevision != nil && group.Revision != *access.ExpectedRevision {
+	if !access.matchesVault(group.Revision, group.vaultTag) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
 	}
@@ -504,7 +504,7 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	}
 	recheck, err := recheckAccess.Store.CaptureResolveGroup(document.Bindings, document.SiblingBindings)
 	if err != nil ||
-		(access.ExpectedRevision != nil && recheck.Revision != *access.ExpectedRevision) ||
+		!access.matchesVault(recheck.Revision, recheck.vaultTag) ||
 		!group.matchesRecheck(recheck) {
 		writeResolveError(w, http.StatusConflict, "resolution invalidated")
 		return
@@ -996,6 +996,7 @@ type ResolveGroupCapture struct {
 	Revision            int64
 	Exchanges           []ResolveCapture
 	SiblingFingerprints [][sha256.Size]byte
+	vaultTag            string
 }
 
 func (g ResolveGroupCapture) matchesRecheck(other ResolveGroupCapture) bool {
@@ -1061,6 +1062,7 @@ func (v *Store) CaptureResolveGroup(exchangeBindings, siblingBindings []string) 
 		Revision:            v.revision,
 		Exchanges:           exchanges,
 		SiblingFingerprints: siblings,
+		vaultTag:            v.activeTag,
 	}, nil
 }
 
