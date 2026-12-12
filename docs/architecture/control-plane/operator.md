@@ -33,7 +33,7 @@ Two contracts connect the reconcilers without coupling them:
 | `replicas` | Number of sandboxes (default 1) |
 | `template` | The pod template every replica starts from |
 | `podNamePrefix` | Optional prefix applied when creating a dedicated Pod. The controller appends a suffix derived from the BatchSandbox UID and the replica index. Existing Pods retain their names when the prefix changes. |
-| `poolRef` | Allocate from a named `Pool` instead of scheduling fresh pods; mutually exclusive with `template` |
+| `poolRef` | Allocate from a named `Pool` or use `"*"` to select one automatically |
 | `shardPatches` | Per-replica patches applied on top of `template` — one replica can differ in image, env, or resources |
 | `taskTemplate` | Optional process each replica runs after allocation, executed by an in-pod task executor |
 | `shardTaskPatches` | Per-replica variants of `taskTemplate` — heterogeneous tasks across one batch |
@@ -41,7 +41,7 @@ Two contracts connect the reconcilers without coupling them:
 | `expireTime` | Absolute expiration time at which the controller begins deletion |
 | `pause` | Pause/resume intent: `true` pauses, `false` resumes. The controller never clears the field; it acks progress via `status.pauseObservedGeneration`, which also gates re-entry |
 
-If `poolRef` is empty, the controller can still auto-select a pool using configurable profiles: predicate plugins (capacity, image, resource, node selector) filter candidates, then a scoring plugin (least-allocated by default) picks one (`internal/controller/poolassign/`).
+When `poolRef: "*"`, the controller uses a configurable profile to filter and score pools in the BatchSandbox namespace. An empty `poolRef` selects dedicated pod mode. See [Review BatchSandbox pool assignment](/guides/batchsandbox-pool-review) for comparing profiles against a snapshot.
 
 Status separates sandbox health from task progress: `replicas` / `allocated` / `ready` and `phase` / `conditions` describe the runtime; `taskRunning` / `taskSucceed` / `taskFailed` / `taskPending` / `taskUnknown` counters plus `taskLastErrorMessage` describe tasks.
 

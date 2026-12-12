@@ -17,6 +17,7 @@ package assign
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -338,4 +339,79 @@ func TestNoEligiblePoolErrorCapacityClassification(t *testing.T) {
 			t.Fatalf("multi-predicate mismatch was misclassified as capacity exhaustion: %#v", noEligible.Rejections)
 		}
 	})
+}
+
+func TestEvaluatePoolAssignmentMatchesAssigner(t *testing.T) {
+	ctx := context.Background()
+	profile := defaultProfile()
+	sbx := makeSBX("sbx-1", "nginx")
+	assigner := NewDefaultAssigner(profile)
+
+	for _, tt := range []struct {
+		name              string
+		pools             []*sandboxv1alpha1.Pool
+		winner            string
+		scores            map[string]float64
+		capacityExhausted bool
+	}{
+		{
+			name: "highest score",
+			pools: []*sandboxv1alpha1.Pool{
+				makePool("pool-a", "nginx", 8, 6),
+				makePool("pool-b", "nginx", 8, 2),
+				makePool("pool-full", "nginx", 8, 8),
+			},
+			winner: "pool-b",
+			scores: map[string]float64{"pool-a": 25, "pool-b": 75},
+		},
+		{
+			name: "tie",
+			pools: []*sandboxv1alpha1.Pool{
+				makePool("pool-b", "nginx", 8, 2),
+				makePool("pool-a", "nginx", 8, 2),
+			},
+			winner: "pool-a",
+			scores: map[string]float64{"pool-a": 75, "pool-b": 75},
+		},
+		{
+			name:              "capacity exhausted",
+			pools:             []*sandboxv1alpha1.Pool{makePool("pool-full", "nginx", 8, 8)},
+			scores:            map[string]float64{},
+			capacityExhausted: true,
+		},
+		{
+			name:   "capacity and image mismatch",
+			pools:  []*sandboxv1alpha1.Pool{makePool("pool-full", "redis", 8, 8)},
+			scores: map[string]float64{},
+		},
+		{
+			name:   "empty list",
+			scores: map[string]float64{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := EvaluatePoolAssignment(ctx, profile, sbx, tt.pools)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, assignErr := assigner.AssignPool(ctx, sbx, tt.pools)
+			if result.PoolName != tt.winner || name != tt.winner || !reflect.DeepEqual(result.Scores, tt.scores) {
+				t.Fatalf("AssignPool = %q, evaluation = %+v; want winner %q and scores %v", name, result, tt.winner, tt.scores)
+			}
+			if tt.winner != "" {
+				if assignErr != nil {
+					t.Fatal(assignErr)
+				}
+				return
+			}
+			var noEligible *NoEligiblePoolError
+			if !errors.As(assignErr, &noEligible) {
+				t.Fatalf("AssignPool error = %v, want NoEligiblePoolError", assignErr)
+			}
+			if noEligible.SandboxName != sbx.Name || noEligible.TotalPools != len(tt.pools) ||
+				noEligible.CapacityExhausted() != tt.capacityExhausted || !reflect.DeepEqual(noEligible.Rejections, result.Rejections) {
+				t.Fatalf("AssignPool error = %+v, evaluation rejections = %+v, want capacity exhaustion %t", noEligible, result.Rejections, tt.capacityExhausted)
+			}
+		})
+	}
 }
