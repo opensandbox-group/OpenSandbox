@@ -513,11 +513,37 @@ def tls_clienthello(data: ClientHelloData) -> None:
             pass
 
 
+def _install_upstream_failure_h2(data: Any) -> None:
+    """Install non-live H2 upstream-failure retirement before HttpLayer starts."""
+    try:
+        from credential_bound_h2 import UpstreamFailureH2Server
+        from mitmproxy.proxy.layers.http import HttpLayer
+
+        if data.layer is None:
+            addons = getattr(getattr(ctx, "master", None), "addons", None)
+            selector = addons.get("nextlayer") if addons is not None else None
+            if selector is None:
+                return
+            selector.next_layer(data)
+        selected = data.layer
+        client = data.context.client
+        if not isinstance(selected, HttpLayer) or client in selected.connections:
+            return
+        selected.connections[client] = UpstreamFailureH2Server(
+            selected.context.fork(), selected
+        )
+    except Exception:  # noqa: BLE001 - fall back to stock Http2Server unchanged
+        ctx.log.warn("credential proxy: H2 upstream-failure adapter unavailable")
+
+
 def next_layer(data: Any) -> None:
     """Install a fixed-version H2 instance before the selected HttpLayer starts."""
     live = _live_runtime
     client = data.context.client
-    if live is None or getattr(client, "alpn", None) != b"h2":
+    if getattr(client, "alpn", None) != b"h2":
+        return
+    if live is None:
+        _install_upstream_failure_h2(data)
         return
     token = live.token_for(client)
     if token is None:
