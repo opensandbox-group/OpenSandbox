@@ -188,6 +188,35 @@ type Applier struct {
 	// SeedUpstreamProxyIPs (injectable for tests). Past it the caller
 	// fails startup: fail closed, like every other initialization step.
 	upstreamSeedTimeout time.Duration
+
+	// ruleCount incrementally mirrors the sum of telemetry.NftRuleCountFromPolicy
+	// across all installed subjects so hot-path updates stay O(1) instead of O(N).
+	ruleCount int64
+
+	// policyBatchMu coordinates leader-follower micro-batching for concurrent
+	// ApplyPolicy mutations across distinct subjects. When a single caller
+	// arrives, it immediately leads with zero artificial delay; while a netlink
+	// commit is in flight, concurrent callers queue and commit together in one
+	// NFNL_MSG_BATCH transaction (bounded by maxPolicyBatch and wire bytes).
+	policyBatchMu     sync.Mutex
+	policyBatchActive bool
+	policyBatchQueue  []*policyBatchReq
+	maxPolicyBatch    int
+	maxPolicyBytes    int
+}
+
+const defaultMaxPolicyBatch = 16
+
+type policyBatchReq struct {
+	ctx  context.Context
+	subj subject.Subject
+	pol  *policy.NetworkPolicy
+	done chan error
+}
+
+type preparedPolicyReq struct {
+	req      *policyBatchReq
+	fragment string
 }
 
 // NewApplier returns an Applier using r (nil selects DefaultRunner). Pass
@@ -204,6 +233,8 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		upstreamSeedTimeout: upstreamProxySeedTimeout,
 		conntrack:           readConntrack,
 		now:                 time.Now,
+		maxPolicyBatch:      defaultMaxPolicyBatch,
+		maxPolicyBytes:      nftnetlink.MaxBatchWireBytes,
 	}
 	if len(opts) > 0 {
 		a.opts = opts[0]
@@ -241,23 +272,35 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 	a.tableReady = true
 	a.subjects = make(map[subject.Subject]installedSubject)
 	a.states = make(map[subject.Subject]*refreshState)
-	a.recordRuleCountLocked()
+	a.ruleCount = 0
+	telemetry.SetNftablesRuleCount(0)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
 
-// recordRuleCountLocked refreshes the egress.nftables.rules.count gauge:
-// summed across every installed subject's policy (0 for deny-first), so
-// deny-first installs, dispatch updates, and rebuilds never leave the gauge
-// drifting from the real rule count.
-func (a *Applier) recordRuleCountLocked() {
+// recomputeRuleCountLocked recalculates ruleCount from scratch after a
+// whole-table reload. Per-subject mutations adjust ruleCount incrementally.
+func (a *Applier) recomputeRuleCountLocked() {
 	var total int64
 	for _, inst := range a.subjects {
 		if inst.pol != nil {
 			total += telemetry.NftRuleCountFromPolicy(inst.pol)
 		}
 	}
+	a.ruleCount = total
 	telemetry.SetNftablesRuleCount(total)
+}
+
+func (a *Applier) adjustRuleCountLocked(oldPol, newPol *policy.NetworkPolicy) {
+	if oldPol != nil {
+		a.ruleCount -= telemetry.NftRuleCountFromPolicy(oldPol)
+	}
+	if newPol != nil {
+		a.ruleCount += telemetry.NftRuleCountFromPolicy(newPol)
+	}
+	if a.ruleCount < 0 {
+		a.ruleCount = 0
+	}
 }
 
 // applyWithMissingTableFallback runs the script; if the batch fails because
@@ -334,9 +377,11 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		return err
 	}
 	a.tableReady = true
+	prevPol := a.subjects[s].pol
 	a.subjects[s] = installedSubject{att: att}
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
-	a.recordRuleCountLocked()
+	a.adjustRuleCountLocked(prevPol, nil)
+	telemetry.SetNftablesRuleCount(a.ruleCount)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
@@ -344,29 +389,223 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 // ApplyPolicy swaps a subject's static sets and chain content atomically in
 // one transaction; dynamic DNS-learned sets are untouched. Deny-first
 // subjects move to active only via this call.
+//
+// Concurrent calls for distinct subjects automatically coalesce into a single
+// netlink batch (bounded by item count and wire bytes) with per-subject
+// fallback on batch error so an individual failure never aborts unrelated
+// subjects.
 func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	inst, ok := a.subjects[s]
-	if !ok {
-		return ErrUnknownSubject
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if pol == nil {
 		pol = policy.DefaultDenyPolicy()
 	}
-	var b strings.Builder
-	if err := writeSubjectPolicySwapFragment(&b, s, pol, a.opts.MitmRedirectPort); err != nil {
-		return err
+	req := &policyBatchReq{
+		ctx:  ctx,
+		subj: s,
+		pol:  pol,
+		done: make(chan error, 1),
 	}
-	if _, err := a.run(ctx, b.String()); err != nil {
-		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
-		return err
+
+	a.policyBatchMu.Lock()
+	a.policyBatchQueue = append(a.policyBatchQueue, req)
+	leader := !a.policyBatchActive
+	if leader {
+		a.policyBatchActive = true
 	}
+	a.policyBatchMu.Unlock()
+
+	if leader {
+		a.drainPolicyBatch()
+		return <-req.done
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *Applier) drainPolicyBatch() {
+	for {
+		// Acquire and release a.mu per batch so barrier operations (Remove,
+		// ApplyDenyFirst, ApplyAlwaysRulesReload, AddResolvedIPs) interleave
+		// fairly without starvation.
+		a.mu.Lock()
+		batch := a.popPolicyBatchLocked()
+		if len(batch) > 0 {
+			a.commitPolicyBatchLocked(batch)
+		}
+		a.mu.Unlock()
+
+		a.policyBatchMu.Lock()
+		if len(a.policyBatchQueue) == 0 {
+			a.policyBatchActive = false
+			a.policyBatchMu.Unlock()
+			return
+		}
+		a.policyBatchMu.Unlock()
+	}
+}
+
+func (a *Applier) popPolicyBatchLocked() []preparedPolicyReq {
+	a.policyBatchMu.Lock()
+	pending := a.policyBatchQueue
+	a.policyBatchQueue = nil
+	a.policyBatchMu.Unlock()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	maxItems := a.maxPolicyBatch
+	if maxItems <= 0 {
+		maxItems = defaultMaxPolicyBatch
+	}
+	maxBytes := a.maxPolicyBytes
+	if maxBytes <= 0 {
+		maxBytes = nftnetlink.MaxBatchWireBytes
+	}
+
+	prepared := make([]preparedPolicyReq, 0, min(len(pending), maxItems))
+	seen := make(map[subject.Subject]struct{}, min(len(pending), maxItems))
+	var (
+		remaining     []*policyBatchReq
+		batchBytes    = nftnetlink.BatchEnvelopeWireBytes
+		batchCompiled = true
+	)
+
+	for i, req := range pending {
+		if err := req.ctx.Err(); err != nil {
+			req.done <- err
+			continue
+		}
+		if _, ok := a.subjects[req.subj]; !ok {
+			req.done <- ErrUnknownSubject
+			continue
+		}
+		if _, dup := seen[req.subj]; dup {
+			remaining = append(remaining, pending[i:]...)
+			break
+		}
+		var b strings.Builder
+		if err := writeSubjectPolicySwapFragment(&b, req.subj, req.pol, a.opts.MitmRedirectPort); err != nil {
+			req.done <- err
+			continue
+		}
+		frag := b.String()
+		fragBytes, fragCompiled := nftnetlink.EstimateInnerWireBytes(frag)
+
+		if len(prepared) > 0 {
+			// Split before exceeding item limit, wire-byte netlink budget, or
+			// mixing a non-netlink script into a direct-netlink batch.
+			if len(prepared) >= maxItems || !batchCompiled || !fragCompiled || batchBytes+fragBytes > maxBytes {
+				remaining = append(remaining, pending[i:]...)
+				break
+			}
+		} else {
+			batchCompiled = fragCompiled
+		}
+		if fragCompiled {
+			batchBytes += fragBytes
+		}
+		seen[req.subj] = struct{}{}
+		prepared = append(prepared, preparedPolicyReq{req: req, fragment: frag})
+	}
+
+	if len(remaining) > 0 {
+		a.policyBatchMu.Lock()
+		a.policyBatchQueue = append(remaining, a.policyBatchQueue...)
+		a.policyBatchMu.Unlock()
+	}
+	return prepared
+}
+
+func (a *Applier) commitPolicyBatchLocked(batch []preparedPolicyReq) {
+	if len(batch) == 1 {
+		item := batch[0]
+		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
+			item.req.done <- err
+			return
+		}
+		a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+		telemetry.SetNftablesRuleCount(a.ruleCount)
+		telemetry.RecordNftablesUpdate()
+		item.req.done <- nil
+		return
+	}
+
+	var combined strings.Builder
+	totalLen := 0
+	for _, item := range batch {
+		totalLen += len(item.fragment)
+	}
+	combined.Grow(totalLen)
+	for _, item := range batch {
+		combined.WriteString(item.fragment)
+	}
+
+	batchCtx, cancel := batchContext(batch)
+	defer cancel()
+
+	if _, err := a.run(batchCtx, combined.String()); err == nil {
+		for _, item := range batch {
+			a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+			item.req.done <- nil
+		}
+		telemetry.SetNftablesRuleCount(a.ruleCount)
+		telemetry.RecordNftablesUpdate()
+		return
+	}
+
+	// Batch failed: fall back to per-subject transactions so a single bad
+	// subject never aborts unrelated subjects sharing the batch.
+	for _, item := range batch {
+		if err := item.req.ctx.Err(); err != nil {
+			item.req.done <- err
+			continue
+		}
+		if _, err := a.run(item.req.ctx, item.fragment); err != nil {
+			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
+			item.req.done <- err
+			continue
+		}
+		a.applyCommittedPolicyLocked(item.req.subj, item.req.pol)
+		telemetry.RecordNftablesUpdate()
+		item.req.done <- nil
+	}
+	telemetry.SetNftablesRuleCount(a.ruleCount)
+}
+
+func (a *Applier) applyCommittedPolicyLocked(s subject.Subject, pol *policy.NetworkPolicy) {
+	inst := a.subjects[s]
+	a.adjustRuleCountLocked(inst.pol, pol)
 	inst.pol = pol
 	a.subjects[s] = inst
-	a.recordRuleCountLocked()
-	telemetry.RecordNftablesUpdate()
-	return nil
+}
+
+func batchContext(batch []preparedPolicyReq) (context.Context, context.CancelFunc) {
+	var (
+		hasDeadline bool
+		latest      time.Time
+	)
+	for _, item := range batch {
+		d, ok := item.req.ctx.Deadline()
+		if !ok {
+			return context.Background(), func() {}
+		}
+		if !hasDeadline || d.After(latest) {
+			latest = d
+			hasDeadline = true
+		}
+	}
+	if !hasDeadline {
+		return context.Background(), func() {}
+	}
+	return context.WithDeadline(context.Background(), latest)
 }
 
 // AddResolvedIPs adds DNS-learned IPs to a subject's dynamic allow sets with
@@ -463,7 +702,8 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 	delete(a.subjects, s)
 	delete(a.states, s)
 	a.tableReady = true
-	a.recordRuleCountLocked()
+	a.adjustRuleCountLocked(inst.pol, nil)
+	telemetry.SetNftablesRuleCount(a.ruleCount)
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
@@ -557,7 +797,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 	}
 	a.states = make(map[subject.Subject]*refreshState) // leases cleared with the table; the refresh mirror renews, never re-learns
 	a.tableReady = true
-	a.recordRuleCountLocked()
+	a.recomputeRuleCountLocked()
 	telemetry.RecordNftablesUpdate()
 	return nil
 }

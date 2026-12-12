@@ -47,6 +47,66 @@ type policyDirSyncIdentity struct {
 // the parent directory after rename/unlink.
 var syncedPolicyDirs sync.Map
 
+// dirSyncGroups coalesces concurrent parent-directory fsyncs across distinct
+// files in the same directory so high-concurrency waves share a single journal
+// barrier without relaxing durability: every caller returns only after an fsync
+// that started strictly after its own rename/unlink completed.
+var dirSyncGroups sync.Map
+
+type dirSyncWaiter struct {
+	dir  *os.File
+	sync func(*os.File) error
+	done chan error
+}
+
+type dirSyncGroup struct {
+	mu      sync.Mutex
+	running bool
+	waiting []*dirSyncWaiter
+}
+
+func getDirSyncGroup(id policyDirSyncIdentity) *dirSyncGroup {
+	if existing, ok := dirSyncGroups.Load(id); ok {
+		return existing.(*dirSyncGroup)
+	}
+	created := &dirSyncGroup{}
+	actual, _ := dirSyncGroups.LoadOrStore(id, created)
+	return actual.(*dirSyncGroup)
+}
+
+func (g *dirSyncGroup) sync(dir *os.File, syncFn func(*os.File) error) error {
+	g.mu.Lock()
+	if g.running {
+		w := &dirSyncWaiter{dir: dir, sync: syncFn, done: make(chan error, 1)}
+		g.waiting = append(g.waiting, w)
+		g.mu.Unlock()
+		return <-w.done
+	}
+	g.running = true
+	g.mu.Unlock()
+
+	firstErr := syncFn(dir)
+	for {
+		g.mu.Lock()
+		batch := g.waiting
+		g.waiting = nil
+		if len(batch) == 0 {
+			g.running = false
+			g.mu.Unlock()
+			return firstErr
+		}
+		g.mu.Unlock()
+
+		// Every waiter in batch completed its rename/unlink before being popped,
+		// so one fsync now durably commits all of them. batch[0].dir remains
+		// open until its waiter receives from batch[0].done.
+		batchErr := batch[0].sync(batch[0].dir)
+		for _, w := range batch {
+			w.done <- batchErr
+		}
+	}
+}
+
 // AtomicPolicyFile is the experimental runtime's durable, single-file store.
 // The caller must exclusively own writes to the file and its parent directory,
 // and serialize Snapshot/Save/Restore across a transaction. This is not a lock
@@ -61,10 +121,11 @@ var syncedPolicyDirs sync.Map
 // User/ACL/capability and unknown xattrs, immutable integrity signatures, and
 // incompatible SELinux relabeling are rejected. Timestamps are not restored.
 type AtomicPolicyFile struct {
-	path string
-	dir  string
-	name string
-	ops  atomicFileOps
+	path         string
+	dir          string
+	name         string
+	ops          atomicFileOps
+	groupDirSync bool
 }
 
 type atomicTempFile interface {
@@ -97,14 +158,18 @@ type atomicFileOps struct {
 // Empty paths are unsupported; callers with persistence disabled should not
 // construct a store. It never creates directories or migrates host mounts.
 func NewAtomicPolicyFile(path string) (*AtomicPolicyFile, error) {
-	return newAtomicPolicyFileWithPreflight(path, defaultAtomicFileOps(), true)
+	return newAtomicPolicyFileWithOptions(path, defaultAtomicFileOps(), true, true)
 }
 
 func newAtomicPolicyFile(path string, ops atomicFileOps) (*AtomicPolicyFile, error) {
-	return newAtomicPolicyFileWithPreflight(path, ops, false)
+	return newAtomicPolicyFileWithOptions(path, ops, false, false)
 }
 
 func newAtomicPolicyFileWithPreflight(path string, ops atomicFileOps, cachePreflight bool) (*AtomicPolicyFile, error) {
+	return newAtomicPolicyFileWithOptions(path, ops, cachePreflight, false)
+}
+
+func newAtomicPolicyFileWithOptions(path string, ops atomicFileOps, cachePreflight, groupDirSync bool) (*AtomicPolicyFile, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, atomicFileError("validate", errors.New("empty policy path"))
@@ -118,7 +183,13 @@ func newAtomicPolicyFileWithPreflight(path string, ops atomicFileOps, cachePrefl
 	if err != nil {
 		return nil, atomicFileError("validate", err)
 	}
-	s := &AtomicPolicyFile{path: absolute, dir: filepath.Dir(absolute), name: filepath.Base(absolute), ops: ops}
+	s := &AtomicPolicyFile{
+		path:         absolute,
+		dir:          filepath.Dir(absolute),
+		name:         filepath.Base(absolute),
+		ops:          ops,
+		groupDirSync: groupDirSync,
+	}
 	if _, err := s.snapshot(true, cachePreflight); err != nil {
 		return nil, err
 	}
@@ -214,13 +285,35 @@ func (s *AtomicPolicyFile) Save(p *NetworkPolicy) (FileMutationState, error) {
 // Existing mode and ownership are copied to the temporary inode; a new file is
 // 0600. No path is ever opened with O_TRUNC, and the original is never chmodded.
 func (s *AtomicPolicyFile) SaveRaw(data []byte) (FileMutationState, error) {
+	return s.SaveRawWithSnapshot(data, nil)
+}
+
+// SaveRawWithSnapshot publishes exact bytes like SaveRaw, reusing current when
+// it is a valid snapshot of the same path captured by the serialized caller to
+// avoid a redundant file read on the commit hot path.
+func (s *AtomicPolicyFile) SaveRawWithSnapshot(data []byte, current *PolicyFileSnapshot) (FileMutationState, error) {
 	return s.withDirectory(func(dir *os.File) (FileMutationState, error) {
-		current, err := s.ops.snapshot(dir, s.name, s.path)
-		if err != nil {
-			return FileUnchanged, atomicFileError("snapshot", err)
+		meta := current
+		if meta == nil || meta.path != s.path {
+			var err error
+			meta, err = s.ops.snapshot(dir, s.name, s.path)
+			if err != nil {
+				return FileUnchanged, atomicFileError("snapshot", err)
+			}
 		}
-		return s.replace(dir, data, current)
+		return s.replace(dir, data, meta)
 	})
+}
+
+func (s *AtomicPolicyFile) syncParentDir(dir *os.File) error {
+	if !s.groupDirSync {
+		return s.ops.syncDir(dir)
+	}
+	id, ok := readPolicyDirSyncIdentity(s.dir, int(dir.Fd()))
+	if !ok {
+		return s.ops.syncDir(dir)
+	}
+	return getDirSyncGroup(id).sync(dir, s.ops.syncDir)
 }
 
 // SaveRawNonDurable publishes exact bytes by rename without any durability
@@ -315,7 +408,7 @@ func (s *AtomicPolicyFile) Delete() (FileMutationState, error) {
 		if err := s.ops.remove(dir, s.name); err != nil {
 			return FileUnknown, atomicFileError("unlink", err)
 		}
-		if err := s.ops.syncDir(dir); err != nil {
+		if err := s.syncParentDir(dir); err != nil {
 			return FileUnknown, atomicFileError("directory-sync", err)
 		}
 		return FileCommitted, nil
@@ -347,7 +440,7 @@ func (s *AtomicPolicyFile) Restore(snapshot *PolicyFileSnapshot) (FileMutationSt
 				return state, atomicFileError("unlink", err)
 			}
 		}
-		if err := s.ops.syncDir(dir); err != nil {
+		if err := s.syncParentDir(dir); err != nil {
 			return state, atomicFileError("directory-sync", err)
 		}
 		return FileCommitted, nil
@@ -430,7 +523,7 @@ func (s *AtomicPolicyFile) replace(dir *os.File, data []byte, metadata *PolicyFi
 		return FileUnknown, atomicFileError("rename", err)
 	}
 	tempName = ""
-	if err := s.ops.syncDir(dir); err != nil {
+	if err := s.syncParentDir(dir); err != nil {
 		return FileUnknown, atomicFileError("directory-sync", err)
 	}
 	return FileCommitted, nil

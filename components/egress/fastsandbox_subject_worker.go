@@ -92,7 +92,8 @@ type fastSandboxSubjectIntent struct {
 	sourceAddresses     []netip.Addr // frozen attachment keys; never part of Target identity
 	epoch               *fastSandboxSubjectEpoch
 	snapshot            *fastSandboxSubjectSnapshot
-	writeACK            chan bool // optional, for this install only; never carried into replay
+	writeACK            chan bool   // optional, for this install only; never carried into replay
+	extraWriteACKs      []chan bool // carried forward when a policy-only update supersedes a queued vault write of the same vaultRevision
 	registration        uint64
 	authorityGeneration uint64
 	// Observation only: set when child publication rebuilt this intent. It is
@@ -389,9 +390,20 @@ func (s *fastSandboxPolicyServer) awaitVaultWriteACK(ctx context.Context, intent
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
-	return d.current == intent.epoch && d.registrations[intent.subj] == intent.registration &&
-		d.authorityGenerations[intent.subj] == intent.authorityGeneration && d.snapshots[intent.subj] == intent.snapshot &&
-		s.subjectSnapshotAcknowledgedLocked(intent.subj, intent.fence)
+	if d.current != intent.epoch || d.registrations[intent.subj] != intent.registration ||
+		d.authorityGenerations[intent.subj] != intent.authorityGeneration ||
+		!s.subjectSnapshotAcknowledgedLocked(intent.subj, intent.fence) {
+		return false
+	}
+	latest := d.snapshots[intent.subj]
+	if latest == intent.snapshot {
+		return true
+	}
+	// A policy-only snapshot update for the same Vault revision may have coalesced
+	// this Vault write's ACK waiter; accept the acknowledged superset snapshot.
+	return latest != nil && intent.snapshot != nil &&
+		latest.vaultRevision == intent.snapshot.vaultRevision &&
+		latest.policyEpoch >= intent.snapshot.policyEpoch
 }
 
 func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subject, fence subject.Fencing, writeACK chan bool) fastSandboxSubjectIntent {
@@ -469,7 +481,24 @@ func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIn
 	next.enqueuedAt = time.Now()
 	if entry := d.queue.installs[next.subj]; entry != nil {
 		intent := entry.Value.(*fastSandboxSubjectIntent)
-		intent.finishWrite(false)
+		sameAuthority := intent.target == next.target &&
+			intent.epoch == next.epoch &&
+			intent.registration == next.registration &&
+			intent.authorityGeneration == next.authorityGeneration
+		// When a policy-only snapshot supersedes a queued Vault write for the
+		// same Vault revision, preserve its ACK waiters instead of failing them
+		// with a spurious 503. A competing Vault write (next.writeACK != nil) or
+		// different Vault revision still fails the superseded writer immediately.
+		if sameAuthority && next.writeACK == nil &&
+			intent.snapshot != nil && next.snapshot != nil &&
+			intent.snapshot.vaultRevision == next.snapshot.vaultRevision {
+			if intent.writeACK != nil {
+				next.extraWriteACKs = append(next.extraWriteACKs, intent.writeACK)
+			}
+			next.extraWriteACKs = append(next.extraWriteACKs, intent.extraWriteACKs...)
+		} else {
+			intent.finishWrite(false)
+		}
 		if intent.target == next.target && intent.epoch == next.epoch && intent.registration == next.registration {
 			*intent = next
 			d.signal()
@@ -485,6 +514,9 @@ func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIn
 func (intent fastSandboxSubjectIntent) finishWrite(confirmed bool) {
 	if intent.writeACK != nil {
 		intent.writeACK <- confirmed // buffered; never waits for the HTTP handler
+	}
+	for _, ch := range intent.extraWriteACKs {
+		ch <- confirmed
 	}
 }
 
