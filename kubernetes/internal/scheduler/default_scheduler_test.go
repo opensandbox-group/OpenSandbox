@@ -471,7 +471,7 @@ func Test_refreshFreePods(t *testing.T) {
 			expectedNames: []string{},
 		},
 		{
-			name: "pods without IP addresses or marked for deletion are not free",
+			name: "pods without IP addresses, marked for deletion, or in terminal phase are not free",
 			allPods: []*corev1.Pod{
 				{
 					ObjectMeta: metav1.ObjectMeta{Name: "pod-1"},
@@ -484,6 +484,14 @@ func Test_refreshFreePods(t *testing.T) {
 				{
 					ObjectMeta: metav1.ObjectMeta{Name: "pod-3", DeletionTimestamp: &deletingSince},
 					Status:     corev1.PodStatus{PodIP: "1.1.1.3"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-4"},
+					Status:     corev1.PodStatus{Phase: corev1.PodSucceeded, PodIP: "1.1.1.4"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-5"},
+					Status:     corev1.PodStatus{Phase: corev1.PodFailed, PodIP: "1.1.1.5"},
 				},
 			},
 			taskNodes: []*taskNode{

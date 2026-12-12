@@ -320,14 +320,20 @@ func (sch *defaultTaskScheduler) collectTaskStatus(taskNodes []*taskNode) {
 	}
 }
 
-// A terminating Pod can still report its IP after its network has been torn down.
+// A terminating or terminal-phase Pod can still report its IP after its
+// containers or network have been torn down.
 func hasTaskEndpoint(pod *corev1.Pod) bool {
-	return pod.DeletionTimestamp == nil && pod.Status.PodIP != ""
+	return pod != nil &&
+		pod.DeletionTimestamp == nil &&
+		pod.Status.PodIP != "" &&
+		pod.Status.Phase != corev1.PodSucceeded &&
+		pod.Status.Phase != corev1.PodFailed
 }
 
 // hasValidPodBinding reports whether the pod the task node is bound to still
 // exists with the same UID and IP. Name and IP alone can both be reused by a
-// replacement pod, and a terminating Pod can no longer safely serve requests.
+// replacement pod, and a terminating or terminal-phase Pod can no longer safely
+// serve requests.
 func (sch *defaultTaskScheduler) hasValidPodBinding(tNode *taskNode) bool {
 	for _, pod := range sch.allPods {
 		if pod.Name == tNode.PodName && pod.UID == tNode.PodUID && pod.Status.PodIP == tNode.IP && hasTaskEndpoint(pod) {
@@ -339,8 +345,8 @@ func (sch *defaultTaskScheduler) hasValidPodBinding(tNode *taskNode) bool {
 
 func (sch *defaultTaskScheduler) releaseMissingPod(tNode *taskNode) {
 	// Never send the cleanup request to the old IP: it may already belong to
-	// another executor. Keep a completed task's outcome when its pod disappears
-	// or is terminating.
+	// another executor. Keep a completed task's outcome when its pod disappears,
+	// terminates, or finishes.
 	if !tNode.isTaskCompleted() {
 		tNode.Status = nil
 		tNode.transTaskState(FailedTaskState, sch.logger)
