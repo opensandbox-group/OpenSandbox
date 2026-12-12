@@ -61,8 +61,8 @@ Relevant flags and defaults:
 | `--activity-min-interval` | `5s` | Per-sandbox write coalescing |
 | `--activity-ttl-seconds` | `1800` | Key TTL — keep equal to the server's `activity_ttl_seconds` |
 | `--wake-enabled` | `false` | Resume + request parking |
-| `--wake-park-budget` | `5s` | Park budget **Y** (operator-owned latency policy) |
-| `--wake-park-max` | `1024` | Parking-lot capacity (held requests) |
+| `--wake-park-budget` | `5s` | Per-request park budget **Y** while waiting on a shared wake flight (operator-owned latency policy) |
+| `--wake-park-max` | `1024` | Wake admission capacity per replica across pre-park probe/policy checks and parked waits (size with headroom for slow `GetSandbox`/policy reads) |
 | `--wake-restore-max` | `256` | Concurrent restore permits (must be ≤ `--wake-park-max`) |
 | `--wake-retry-interval` | `50ms` | First poll interval |
 | `--wake-retry-factor` | `1.3` | Poll backoff factor |
@@ -213,7 +213,7 @@ Exhaustion raises `SandboxWakeTimeoutException`.
   - `opensandbox.server.idlep.pause.requests` (`outcome` = accepted/gated/failed) — pause pipeline health.
   - `opensandbox.server.idlep.probe.outcome` — sustained `error` ⇒ broken probe endpoint on an opted-in workload.
   - `ingress.activity.writes_dropped` — Redis pressure on the producer side.
-  - `ingress.park.shed` — parking-lot overflows; sustained growth ⇒ raise `--wake-park-max` or investigate restore latency.
+  - `ingress.park.shed` — wake-lot admission overflows; `--wake-park-max` admits requests at wake entry before `GetSandbox`/policy reads, so sustained shedding while `ingress.park.active < --wake-park-max` points to slow `GetSandbox` or Kubernetes policy reads, whereas shedding near `--wake-park-max` points to parked-request capacity or restore latency.
   - `ingress.park.wait.duration` and `ingress.wake.restore.active` — wake health; same-node wake P95 target < 500 ms.
   - Flap ratio (pauses followed by a quick wake — the primary tuning signal for X) is not emitted as an instrument yet: derive it per sandbox by joining `pause.requests{outcome="accepted"}` with subsequent wake flights. Sustained flapping means traffic period ≈ X — raise X above the workload period.
 

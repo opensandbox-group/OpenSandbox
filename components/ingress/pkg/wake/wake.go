@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +37,9 @@ var (
 	// converged; the resume continues, only the wait ends.
 	ErrBudgetExhausted = errors.New("wake park budget exhausted")
 
-	// ErrParkingLotFull means the replica's park bound is reached; the
-	// request is shed before any ResumeSandbox is issued.
+	// ErrParkingLotFull means the replica's wake admission bound (ParkMax)
+	// is reached; the request is shed before any FastPath lifecycle or
+	// policy RPC is issued.
 	ErrParkingLotFull = errors.New("wake parking lot full")
 )
 
@@ -49,14 +51,18 @@ const (
 	DefaultRetryInterval  = 50 * time.Millisecond
 	DefaultRetryFactor    = 1.3
 	DefaultRetryJitter    = 0.1
+
+	fieldEpoch = "epoch"
 )
 
 // Config bounds the wake path; it maps onto the --wake-* flags.
 type Config struct {
-	// ParkBudget is the per-flight wait budget; late joiners share what is
-	// left of it.
+	// ParkBudget is the per-request wait budget across permit queueing and
+	// flight waiting; an active recovery flight outlives individual budgets.
 	ParkBudget time.Duration
-	// ParkMax bounds concurrently parked requests per replica.
+	// ParkMax bounds concurrent wake-path admissions per replica across
+	// pre-park lifecycle probes, idle-policy gate reads, permit queueing,
+	// and flight waiting.
 	ParkMax int
 	// RestoreMax bounds concurrent resume flights (permits are held to
 	// flight terminal). Must not exceed ParkMax.
@@ -101,6 +107,16 @@ func (allowAllPolicy) WakeAllowed(context.Context, string, string) bool { return
 // "opensandbox.ingress" logger at startup.
 var Logger = slogger.MustNew(slogger.Config{Level: "info"})
 
+type probeFlight struct {
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	doneClosed bool
+	gen        uint64
+	probe      sandbox.SandboxProbe
+	err        error
+}
+
 // Waker is the per-replica wake orchestrator, safe for concurrent use.
 type Waker struct {
 	cfg       Config
@@ -110,11 +126,13 @@ type Waker struct {
 	lot       *parkingLot
 	permits   chan struct{}
 	flights   flightRegistry
+	probesMu  sync.Mutex
+	probes    map[flightKey]*probeFlight
 	epoch     atomic.Uint64
 	// processUnique keeps request_ids collision-free across replicas; the
 	// epoch counter alone is process-local.
 	processUnique string
-	now           func() time.Time
+	clock         wakeClock
 }
 
 func logFor(target sandbox.EndpointTarget) slogger.Logger {
@@ -156,9 +174,7 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 	if cfg.MaxFlightLifetime <= 0 {
 		cfg.MaxFlightLifetime = DefaultFlightLifetime
 	}
-	// Waiters must give up before their flight does: a flight that outlives
-	// its own lifetime finishes with a context error, which the proxy cannot
-	// tell apart from a client disconnect.
+	// Waiters must give up before a fresh flight's lifetime elapses.
 	if cfg.ParkBudget >= cfg.MaxFlightLifetime {
 		return nil, fmt.Errorf("wake: park budget (%v) must be shorter than the max flight lifetime (%v)", cfg.ParkBudget, cfg.MaxFlightLifetime)
 	}
@@ -178,9 +194,10 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 		policy:        policy,
 		lot:           newParkingLot(cfg.ParkMax),
 		permits:       make(chan struct{}, cfg.RestoreMax),
-		flights:       flightRegistry{flights: make(map[flightKey]*flight)},
+		flights:       flightRegistry{flights: make(map[flightKey]*flight), waiters: make(map[flightKey]*flightWaiter)},
+		probes:        make(map[flightKey]*probeFlight),
 		processUnique: hex.EncodeToString(unique),
-		now:           time.Now,
+		clock:         realClock{},
 	}, nil
 }
 
@@ -196,110 +213,318 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
 func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
-	probe, err := w.lifecycle.ProbeSandbox(ctx, target)
-	if err != nil {
-		return err
-	}
-	switch probe.Phase {
-	case sandbox.SandboxPhaseReady:
-		return nil
-	case sandbox.SandboxPhaseTerminal:
-		return fmt.Errorf("%w: sandbox is stopped or expired", sandbox.ErrSandboxNotFound)
-	case sandbox.SandboxPhaseNotReady:
-		return fmt.Errorf("%w: sandbox runtime is %s", sandbox.ErrSandboxNotReady, probe.RuntimeState)
-	}
-
-	// Opt-in gate: no policy keeps today's permanent 503. Runs before
-	// admission so denial consumes no slot and no permit.
-	if !w.policy.WakeAllowed(ctx, target.Namespace, target.SandboxID) {
-		logFor(target).Debugf("wake denied: paused sandbox has no wake-on-access policy")
-		return fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady)
-	}
-
-	// Admission precedes flight creation.
+	// Wake-lot admission bounds concurrent wake-path entries before active-flight
+	// lookup, GetSandbox probing, or policy reads so a burst on a saturated
+	// replica sheds cleanly without issuing control-plane RPCs. Non-parked
+	// classifications (ready/terminal/not-ready/policy-denied) release their
+	// admission slot on return without incrementing ingress.park.active.
 	if !w.lot.tryAcquire() {
 		telemetry.RecordParkShed()
 		logFor(target).Debugf("wake shed: parking lot full")
 		return ErrParkingLotFull
 	}
-	start := w.now()
-	telemetry.RecordParkDelta(1)
+	parked := false
+	var start time.Time
 	defer func() {
 		w.lot.release()
-		telemetry.RecordParkDelta(-1)
-		telemetry.RecordParkWait(parkOutcome(err), w.now().Sub(start))
+		if parked {
+			telemetry.RecordParkDelta(-1)
+			telemetry.RecordParkWait(parkOutcome(err), w.clock.Now().Sub(start))
+		}
 	}()
 
-	// The request's own budget bounds the permit queue and the wait together.
-	deadline := start.Add(w.cfg.ParkBudget)
-	flight, joined, err := w.acquireFlight(ctx, target, probe.CheckpointID, deadline)
+	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
+	w.flights.pinKey(key)
+	defer w.flights.unpinKey(key)
+	if existing := w.flights.lookup(key); existing != nil {
+		start = w.clock.Now()
+		parked = true
+		telemetry.RecordParkDelta(1)
+		deadline := start.Add(w.cfg.ParkBudget)
+		logFor(target).Debugf("wake flight joined")
+		return w.waitOrSuccessor(ctx, target, existing, deadline)
+	}
+
+	probe, probeGen, err := w.probeSingleflight(ctx, target)
 	if err != nil {
 		return err
 	}
-	if joined {
-		logFor(target).Debugf("wake flight joined")
-	} else {
-		logFor(target).With(
-			slogger.Field{Key: "checkpoint_id", Value: probe.CheckpointID},
-			slogger.Field{Key: "epoch", Value: flight.epoch},
-		).Infof("wake flight started")
+	if nonWakeErr, done := classifyPreParkProbe(probe); done {
+		return nonWakeErr
 	}
 
-	return flight.wait(ctx, deadline)
+	// Opt-in gate: no policy keeps today's permanent 503. Non-parked denials
+	// release the admission slot on return without recording park metrics.
+	if !w.policy.WakeAllowed(ctx, target.Namespace, target.SandboxID) {
+		logFor(target).Debugf("wake denied: paused sandbox has no wake-on-access policy")
+		return fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady)
+	}
+
+	start = w.clock.Now()
+	parked = true
+	telemetry.RecordParkDelta(1)
+	deadline := start.Add(w.cfg.ParkBudget)
+	return w.parkAndAwait(ctx, target, probe, probeGen, deadline)
+}
+
+func classifyPreParkProbe(probe sandbox.SandboxProbe) (error, bool) {
+	switch probe.Phase {
+	case sandbox.SandboxPhaseReady:
+		return nil, true
+	case sandbox.SandboxPhaseTerminal:
+		return fmt.Errorf("%w: sandbox is stopped or expired", sandbox.ErrSandboxNotFound), true
+	case sandbox.SandboxPhaseNotReady:
+		return fmt.Errorf("%w: sandbox runtime is %s", sandbox.ErrSandboxNotReady, probe.RuntimeState), true
+	default:
+		return nil, false
+	}
+}
+
+func (w *Waker) parkAndAwait(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, probeGen uint64, deadline time.Time) error {
+	for {
+		f, joined, stale, err := w.acquireFlightFenced(ctx, target, probe, &probeGen, deadline)
+		if err != nil {
+			return err
+		}
+		if stale {
+			nextProbe, nextGen, done, probeErr := w.reprobeWithinPark(ctx, target, deadline, true)
+			if probeErr != nil || done {
+				return probeErr
+			}
+			probe, probeGen = nextProbe, nextGen
+			continue
+		}
+		if joined {
+			logFor(target).Debugf("wake flight joined")
+		} else {
+			logFor(target).With(
+				slogger.Field{Key: "checkpoint_id", Value: probe.CheckpointID},
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
+			).Infof("wake flight started")
+		}
+		return w.waitOrSuccessor(ctx, target, f, deadline)
+	}
+}
+
+// waitOrSuccessor waits on f up to deadline; if f reaches its own
+// MaxFlightLifetime while this caller still has remaining ParkBudget, the
+// caller re-probes and joins or starts the successor flight within deadline.
+func (w *Waker) waitOrSuccessor(ctx context.Context, target sandbox.EndpointTarget, f *flight, deadline time.Time) error {
+	err := f.wait(ctx, deadline)
+	if !errors.Is(err, errFlightLifetimeExpired) {
+		return err
+	}
+	probe, probeGen, done, probeErr := w.reprobeWithinPark(ctx, target, deadline, true)
+	if probeErr != nil || done {
+		return probeErr
+	}
+	return w.parkAndAwait(ctx, target, probe, probeGen, deadline)
+}
+
+func (w *Waker) reprobeWithinPark(ctx context.Context, target sandbox.EndpointTarget, deadline time.Time, checkPolicy bool) (sandbox.SandboxProbe, uint64, bool, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return sandbox.SandboxProbe{}, 0, false, ctxErr
+	}
+	remaining := deadline.Sub(w.clock.Now())
+	if remaining <= 0 {
+		return sandbox.SandboxProbe{}, 0, false, ErrBudgetExhausted
+	}
+	parkCtx, cancel := w.clock.WithTimeout(ctx, remaining)
+	defer cancel()
+
+	probe, probeGen, probeErr := w.probeSingleflight(parkCtx, target)
+	if probeErr != nil {
+		if ctx.Err() == nil && (errors.Is(probeErr, context.DeadlineExceeded) || parkCtx.Err() != nil) {
+			return sandbox.SandboxProbe{}, 0, false, ErrBudgetExhausted
+		}
+		return sandbox.SandboxProbe{}, 0, false, probeErr
+	}
+	if nonWakeErr, done := classifyPreParkProbe(probe); done {
+		return sandbox.SandboxProbe{}, 0, true, nonWakeErr
+	}
+	if checkPolicy {
+		allowed, policyErr := w.wakeAllowedWithinPark(ctx, parkCtx, target)
+		if policyErr != nil {
+			return sandbox.SandboxProbe{}, 0, false, policyErr
+		}
+		if !allowed {
+			return sandbox.SandboxProbe{}, 0, false, fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady)
+		}
+	}
+	return probe, probeGen, false, nil
+}
+
+// wakeAllowedWithinPark bounds the successor policy lookup by parkCtx even when
+// PolicySource detaches caller cancellation (e.g. CRPolicySource's 2s
+// context.WithoutCancel read), mapping park-deadline expiry to
+// ErrBudgetExhausted so the gateway preserves the wake-expired retry marker.
+func (w *Waker) wakeAllowedWithinPark(ctx, parkCtx context.Context, target sandbox.EndpointTarget) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if parkCtx.Err() != nil {
+		return false, ErrBudgetExhausted
+	}
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- w.policy.WakeAllowed(parkCtx, target.Namespace, target.SandboxID)
+	}()
+	select {
+	case allowed := <-resCh:
+		if !allowed {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if parkCtx.Err() != nil {
+				return false, ErrBudgetExhausted
+			}
+		}
+		return allowed, nil
+	case <-parkCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, ErrBudgetExhausted
+	}
+}
+
+func (w *Waker) probeSingleflight(ctx context.Context, target sandbox.EndpointTarget) (sandbox.SandboxProbe, uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return sandbox.SandboxProbe{}, 0, err
+	}
+	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
+
+	w.probesMu.Lock()
+	pf := w.probes[key]
+	if pf != nil {
+		pf.waiters++
+		w.probesMu.Unlock()
+	} else {
+		// Detach caller cancellation so one short-timeout caller does not abort
+		// a shared GetSandbox probe while co-waiters remain; cancel explicitly
+		// when all waiters leave.
+		probeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		pf = &probeFlight{
+			done:    make(chan struct{}),
+			cancel:  cancel,
+			waiters: 1,
+			gen:     w.flights.pinKey(key),
+		}
+		w.probes[key] = pf
+		w.probesMu.Unlock()
+		go w.runProbeFlight(probeCtx, key, target, pf)
+	}
+
+	select {
+	case <-pf.done:
+		return pf.probe, pf.gen, pf.err
+	case <-ctx.Done():
+		var cancelProbe bool
+		w.probesMu.Lock()
+		pf.waiters--
+		if pf.waiters == 0 && !pf.doneClosed {
+			cancelProbe = true
+			if w.probes[key] == pf {
+				delete(w.probes, key)
+			}
+		}
+		w.probesMu.Unlock()
+		if cancelProbe {
+			pf.cancel()
+		}
+		return sandbox.SandboxProbe{}, 0, ctx.Err()
+	}
+}
+
+func (w *Waker) runProbeFlight(probeCtx context.Context, key flightKey, target sandbox.EndpointTarget, pf *probeFlight) {
+	defer w.flights.unpinKey(key)
+	defer pf.cancel()
+	probe, err := w.lifecycle.ProbeSandbox(probeCtx, target)
+
+	w.probesMu.Lock()
+	if w.probes[key] == pf {
+		delete(w.probes, key)
+	}
+	pf.probe = probe
+	pf.err = err
+	pf.doneClosed = true
+	close(pf.done)
+	w.probesMu.Unlock()
 }
 
 // acquireFlight returns the active flight, creating it under a restore
 // permit when none is running; a queued starter is bounded by its own
 // deadline, and joiners take no permit.
-func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, checkpointID string, deadline time.Time) (*flight, bool, error) {
-	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
-	if existing := w.flights.lookup(key); existing != nil {
-		return existing, true, nil
-	}
+func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, deadline time.Time) (*flight, bool, error) {
+	f, joined, _, err := w.acquireFlightFenced(ctx, target, probe, nil, deadline)
+	return f, joined, err
+}
 
-	timer := time.NewTimer(deadline.Sub(w.now()))
-	defer timer.Stop()
-	// Re-check the registry while queued: with permits saturated (the very
-	// case they exist for), a joinable flight may appear at any moment and
-	// joining it beats queueing for a spare permit.
-	recheck := time.NewTicker(w.cfg.RetryInterval)
-	defer recheck.Stop()
+func (w *Waker) acquireFlightFenced(ctx context.Context, target sandbox.EndpointTarget, probe sandbox.SandboxProbe, probeGen *uint64, deadline time.Time) (*flight, bool, bool, error) {
+	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
+	var waiter *flightWaiter
+	defer func() {
+		w.flights.unwatch(key, waiter)
+	}()
+	existing, nextWaiter, stale := w.flights.lookupOrWatch(key, probeGen)
+	waiter = nextWaiter
+	if existing != nil || stale {
+		return existing, existing != nil, stale, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+	remaining := deadline.Sub(w.clock.Now())
+	if remaining <= 0 {
+		return nil, false, false, ErrBudgetExhausted
+	}
+	deadlineCh, stopDeadline := w.clock.After(remaining)
+	defer stopDeadline()
 
 	for {
+		recheckCh, stopRecheck := w.clock.After(w.cfg.RetryInterval)
 		select {
 		case w.permits <- struct{}{}:
-			// Another starter may have won while we queued; join and hand back.
-			w.flights.mu.Lock()
-			if existing := w.flights.active(key); existing != nil {
-				w.flights.mu.Unlock()
+			stopRecheck()
+			f, joined, staleGen := w.flights.getOrCreateFenced(key, probeGen, func() *flight {
+				return &flight{
+					key:     key,
+					target:  target,
+					epoch:   w.epoch.Add(1),
+					started: w.clock.Now(),
+					done:    make(chan struct{}),
+					waker:   w,
+				}
+			})
+			if joined || staleGen {
 				w.releasePermit()
-				return existing, true, nil
+				return f, joined, staleGen, nil
 			}
-			f := &flight{
-				key:      key,
-				target:   target,
-				epoch:    w.epoch.Add(1),
-				deadline: w.now().Add(w.cfg.ParkBudget),
-				started:  w.now(),
-				done:     make(chan struct{}),
-				waker:    w,
-			}
-			w.flights.flights[key] = f
-			w.flights.mu.Unlock()
 			telemetry.RecordRestoreDelta(1)
 			// Detach cancellation from the caller while inheriting its trace
 			// context so budget exhaustion or disconnect never cancels the
 			// resume, and FastPath ResumeSandbox/GetSandbox stay on one trace.
 			traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
-			go f.run(traceCtx, checkpointID)
-			return f, false, nil
+			go f.run(traceCtx, probe)
+			return f, false, false, nil
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		case <-timer.C:
-			return nil, false, ErrBudgetExhausted
-		case <-recheck.C:
+			stopRecheck()
+			return nil, false, false, ctx.Err()
+		case <-deadlineCh:
+			stopRecheck()
+			return nil, false, false, ErrBudgetExhausted
+		case <-waiter.ch:
+			stopRecheck()
+			w.flights.unwatch(key, waiter)
+			waiter = nil
+			existing, waiter, stale = w.flights.lookupOrWatch(key, probeGen)
+			if existing != nil || stale {
+				return existing, existing != nil, stale, nil
+			}
+		case <-recheckCh:
+			stopRecheck()
 			if existing := w.flights.lookup(key); existing != nil {
-				return existing, true, nil
+				return existing, true, false, nil
 			}
 		}
 	}

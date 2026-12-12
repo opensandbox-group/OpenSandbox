@@ -451,9 +451,9 @@ Emitted when wake-on-access is enabled. Restore saturation, parking-lot shedding
 | Metric | Type | Unit | Attributes | Description |
 |---|---|---|---|---|
 | `ingress.wake.duration` | Histogram | `s` | `outcome` (`ready`/`timeout`/`not_found`/`canceled`/`error`) | One measurement per completed local wake flight, including background completion after callers leave |
-| `ingress.park.active` | UpDownCounter | — | - | Requests holding a parking slot, including restore-permit queueing |
+| `ingress.park.active` | UpDownCounter | — | - | Requests currently in a parked wait (active-flight joiners or wake-allowed paused sandboxes, including restore-permit queueing; excludes pre-park probe/policy checks that also hold a `--wake-park-max` admission slot) |
 | `ingress.park.wait.duration` | Histogram | `s` | `outcome` (`served`/`budget_exhausted`/`canceled`/`error`) | Time from parking admission until exit, including permit queueing and all timeout/cancellation exits |
-| `ingress.park.shed` | Counter | — | - | Requests shed because the parking lot was full |
+| `ingress.park.shed` | Counter | — | - | Requests shed at wake entry because all `--wake-park-max` wake admission slots were in use |
 | `ingress.wake.restore.active` | UpDownCounter | — | - | Wake flights currently holding a restore permit (the concurrent-restore gauge) |
 | `ingress.idlep.policy.reads` | Counter | — | `outcome` (`allowed`/`denied`/`error`) | Idle-policy gate outcomes; sustained `error` means an RBAC or apiserver problem |
 | `ingress.activity.writes_dropped` | Counter | — | - | Dropped activity observations, including queue overflow and Redis write failures |

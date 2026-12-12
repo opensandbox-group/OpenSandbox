@@ -27,31 +27,41 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
+
+// errFlightLifetimeExpired marks a flight whose MaxFlightLifetime elapsed.
+// Wrapping ErrBudgetExhausted keeps flightOutcome as "timeout" while allowing
+// a late joiner with remaining ParkBudget to hand off to a successor flight.
+var errFlightLifetimeExpired = fmt.Errorf("%w: max flight lifetime elapsed", ErrBudgetExhausted)
 
 type flightKey struct {
 	namespace string
 	sandboxID string
 }
 
-// flight is one per-sandbox resume attempt: while its budget is live it is
-// the only flight for the sandbox on this replica, and all parked requests
-// share its outcome and remaining budget. A flight past its budget may
-// still be polling toward terminal (permit held) alongside a newer one.
+type keyGen struct {
+	gen  uint64
+	refs int
+}
+
+// flight is the single per-sandbox recovery attempt on this replica. It stays
+// joinable in the registry until it reaches a terminal outcome (Ready,
+// non-wakeable failure, or MaxFlightLifetime), while each parked caller
+// enforces its own independent ParkBudget.
 type flight struct {
-	key      flightKey
-	target   sandbox.EndpointTarget
-	epoch    uint64
-	deadline time.Time
-	started  time.Time
-	done     chan struct{}
-	err      error
+	key        flightKey
+	target     sandbox.EndpointTarget
+	epoch      uint64
+	started    time.Time
+	done       chan struct{}
+	err        error
+	finished   bool
+	finishOnce sync.Once
 
 	waker *Waker
-
-	removeOnce sync.Once
 }
 
 func (f *flight) requestID(attempt int) string {
@@ -61,37 +71,60 @@ func (f *flight) requestID(attempt int) string {
 		f.target.Namespace, f.target.SandboxID, f.waker.processUnique, f.epoch, attempt)
 }
 
-// wait blocks until the flight finishes, the caller's context is done, or
-// the shared budget or the caller's own deadline elapses. The flight keeps
-// running in every case.
+// wait blocks until the flight finishes, the caller's context is done, or the
+// caller's own park deadline elapses. The flight keeps running in every case.
 func (f *flight) wait(ctx context.Context, deadline time.Time) error {
-	if f.deadline.Before(deadline) {
-		deadline = f.deadline
+	select {
+	case <-f.done:
+		return f.err
+	default:
 	}
-	remaining := time.Until(deadline)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := deadline.Sub(f.waker.clock.Now())
 	if remaining <= 0 {
 		return ErrBudgetExhausted
 	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
+	timerCh, stopTimer := f.waker.clock.After(remaining)
+	defer stopTimer()
 	select {
 	case <-f.done:
 		return f.err
 	case <-ctx.Done():
 		// The client is gone; distinct from budget exhaustion.
 		return ctx.Err()
-	case <-timer.C:
-		return ErrBudgetExhausted
+	case <-timerCh:
+		select {
+		case <-f.done:
+			return f.err
+		default:
+			return ErrBudgetExhausted
+		}
 	}
 }
 
-// finish records the outcome and detaches the flight from the registry so
-// later requests start a fresh one.
+// finish records the terminal outcome and atomically detaches the flight from
+// the registry before waking waiters so later requests never join a finished
+// flight.
 func (f *flight) finish(err error) {
-	f.err = err
-	close(f.done)
-	f.removeOnce.Do(func() {
-		f.waker.flights.remove(f)
+	f.finishOnce.Do(func() {
+		r := &f.waker.flights
+		r.mu.Lock()
+		f.err = err
+		f.finished = true
+		if current, ok := r.flights[f.key]; ok && current == f {
+			delete(r.flights, f.key)
+		}
+		if g := r.gens[f.key]; g != nil {
+			if g.refs > 0 || r.waiters[f.key] != nil {
+				g.gen++
+			} else if r.active(f.key) == nil {
+				delete(r.gens, f.key)
+			}
+		}
+		close(f.done)
+		r.mu.Unlock()
 	})
 }
 
@@ -99,7 +132,7 @@ func (f *flight) finish(err error) {
 // context: never canceled by budget, disconnect, or slot release, so the
 // permit it holds bounds actual restores. MaxFlightLifetime caps the whole
 // phase so a stuck restore frees its permit instead of holding it forever.
-func (f *flight) run(parentCtx context.Context, checkpointID string) {
+func (f *flight) run(parentCtx context.Context, initialProbe sandbox.SandboxProbe) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -114,6 +147,7 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 		),
 	)
 	defer func() {
+		f.finish(errFlightLifetimeExpired)
 		outcome := flightOutcome(f.err)
 		span.SetAttributes(attribute.String("wake.outcome", outcome))
 		if f.err != nil {
@@ -121,27 +155,75 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 			span.SetStatus(otelcodes.Error, f.err.Error())
 		}
 		span.End()
-		telemetry.RecordWakeDuration(outcome, time.Since(f.started))
-		Logger.With(
-			slogger.Field{Key: "namespace", Value: f.target.Namespace},
-			slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-			slogger.Field{Key: "epoch", Value: f.epoch},
+		elapsed := f.waker.clock.Now().Sub(f.started)
+		telemetry.RecordWakeDuration(outcome, elapsed)
+		logFor(f.target).With(
+			slogger.Field{Key: fieldEpoch, Value: f.epoch},
 			slogger.Field{Key: "outcome", Value: outcome},
-			slogger.Field{Key: "waited_seconds", Value: time.Since(f.started).Seconds()},
+			slogger.Field{Key: "waited_seconds", Value: elapsed.Seconds()},
 		).Infof("wake flight finished")
 		f.waker.releasePermit()
 		telemetry.RecordRestoreDelta(-1)
 	}()
 
-	ctx, cancel := context.WithTimeout(ctx, f.waker.cfg.MaxFlightLifetime)
+	ctx, cancel := f.waker.clock.WithTimeout(ctx, f.waker.cfg.MaxFlightLifetime)
 	defer cancel()
 	w := f.waker
 	backoff := newBackoff(w.cfg)
-
-	if !f.establishResume(ctx, backoff, &checkpointID) {
-		return
+	pausing := initialProbe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+	checkpointID := initialProbe.CheckpointID
+	if pausing {
+		checkpointID = ""
 	}
-	f.pollUntilReady(ctx, backoff)
+
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			f.finish(errFlightLifetimeExpired)
+			return
+		}
+		if !f.establishResume(ctx, backoff, &checkpointID, &pausing, &attempt) {
+			return
+		}
+		backoff = newBackoff(w.cfg)
+		if !f.pollUntilReady(ctx, backoff, &checkpointID, &pausing) {
+			return
+		}
+		allowed, expired := f.wakeAllowed(ctx)
+		if expired {
+			f.finish(errFlightLifetimeExpired)
+			return
+		}
+		if !allowed {
+			logFor(f.target).With(
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
+				slogger.Field{Key: "checkpoint_id", Value: checkpointID},
+			).Infof("wake denied before re-resume: paused sandbox has no wake-on-access policy")
+			f.finish(fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady))
+			return
+		}
+		logFor(f.target).With(
+			slogger.Field{Key: fieldEpoch, Value: f.epoch},
+			slogger.Field{Key: "checkpoint_id", Value: checkpointID},
+		).Infof("sandbox re-paused during wake poll, re-establishing resume")
+		backoff = newBackoff(w.cfg)
+	}
+}
+
+func (f *flight) wakeAllowed(ctx context.Context) (allowed, expired bool) {
+	if ctx.Err() != nil {
+		return false, true
+	}
+	resCh := make(chan bool, 1)
+	go func() {
+		resCh <- f.waker.policy.WakeAllowed(ctx, f.target.Namespace, f.target.SandboxID)
+	}()
+	select {
+	case ok := <-resCh:
+		return ok, !ok && ctx.Err() != nil
+	case <-ctx.Done():
+		return false, true
+	}
 }
 
 func flightOutcome(err error) string {
@@ -162,12 +244,11 @@ func flightOutcome(err error) string {
 // establishResume submits the resume intent, restarting on the checkpoint
 // fence until it is accepted, joined, or the flight ends. It reports false
 // when the flight finished without reaching the poll phase.
-func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string) bool {
+func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string, pausing *bool, attempt *int) bool {
 	w := f.waker
-	attempt := 0
 	for {
-		attempt++
-		requestID := f.requestID(attempt)
+		*attempt++
+		requestID := f.requestID(*attempt)
 		outcome, err := w.lifecycle.ResumeSandbox(ctx, f.target, *checkpointID, requestID)
 
 		// With an empty fence, "not paused" may also mean the pause is
@@ -177,21 +258,17 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			(outcome == sandbox.ResumeAlreadyRunning && *checkpointID == "")
 
 		if err == nil && !needsReprobe {
-			Logger.With(
-				slogger.Field{Key: "namespace", Value: f.target.Namespace},
-				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-				slogger.Field{Key: "epoch", Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+			logFor(f.target).With(
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
+				slogger.Field{Key: "attempt", Value: *attempt},
 				slogger.Field{Key: "request_id", Value: requestID},
 			).Infof("ResumeSandbox accepted")
 			return true
 		}
 		if needsReprobe {
-			Logger.With(
-				slogger.Field{Key: "namespace", Value: f.target.Namespace},
-				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
-				slogger.Field{Key: "epoch", Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+			logFor(f.target).With(
+				slogger.Field{Key: fieldEpoch, Value: f.epoch},
+				slogger.Field{Key: "attempt", Value: *attempt},
 			).Warnf("resume fence conflict or ambiguous join, re-probing")
 		}
 		if err != nil {
@@ -202,7 +279,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				f.finish(err)
 				return false
 			default:
-				// Transient RPC failure: retry within the remaining budget.
+				// Transient RPC failure: retry within the flight lifetime.
 			}
 		} else {
 			// Fence conflict or ambiguous join: re-probe and restart with
@@ -213,9 +290,19 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 			case probeErr == nil && probe.Phase != sandbox.SandboxPhaseWakeable:
 				f.finish(phaseOutcome(probe.Phase))
 				return false
-			case probeErr == nil:
+			case probeErr == nil && probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING:
 				*checkpointID = probe.CheckpointID
-			case errors.Is(probeErr, sandbox.ErrSandboxNotFound):
+				*pausing = false
+				return true
+			case probeErr == nil:
+				*pausing = probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+				if *pausing {
+					*checkpointID = ""
+				} else {
+					*checkpointID = probe.CheckpointID
+				}
+			case errors.Is(probeErr, sandbox.ErrSandboxNotFound),
+				errors.Is(probeErr, sandbox.ErrSandboxLifecycleRejected):
 				f.finish(probeErr)
 				return false
 			default:
@@ -223,40 +310,93 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				// the fence fires again and the re-probe repeats.
 			}
 		}
-		if !sleepBackoff(ctx, backoff) {
-			f.finish(ctx.Err())
+		if !sleepBackoff(ctx, w.clock, backoff) {
+			f.finish(errFlightLifetimeExpired)
 			return false
 		}
 	}
 }
 
 // pollUntilReady polls until Ready or terminal; the park budget bounds the
-// waiters, never this loop.
-func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
+// waiters, never this loop. It reports true when an unobserved Ready -> pause
+// transition is detected so run re-submits ResumeSandbox instead of polling a
+// newly paused sandbox until MaxFlightLifetime.
+func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff, checkpointID *string, pausing *bool) bool {
 	w := f.waker
+	sawProgress := false
 	for {
 		probe, err := w.lifecycle.ProbeSandbox(ctx, f.target)
-		if err == nil {
-			switch probe.Phase {
-			case sandbox.SandboxPhaseReady:
-				if w.activity != nil {
-					w.activity.Record(f.target.Namespace, f.target.SandboxID)
-				}
-				f.finish(nil)
-				return
-			case sandbox.SandboxPhaseTerminal:
-				f.finish(fmt.Errorf("%w: sandbox became terminal while resuming", sandbox.ErrSandboxNotFound))
-				return
+		switch {
+		case err == nil:
+			done, reResume := f.handlePollProbe(probe, checkpointID, pausing, &sawProgress)
+			if done || reResume {
+				return reResume
 			}
-		} else if errors.Is(err, sandbox.ErrSandboxNotFound) || errors.Is(err, sandbox.ErrSandboxLifecycleRejected) {
+		case errors.Is(err, sandbox.ErrSandboxNotFound), errors.Is(err, sandbox.ErrSandboxLifecycleRejected):
 			f.finish(err)
-			return
+			return false
 		}
-		if !sleepBackoff(ctx, backoff) {
-			f.finish(ctx.Err())
-			return
+		if !sleepBackoff(ctx, w.clock, backoff) {
+			f.finish(errFlightLifetimeExpired)
+			return false
 		}
 	}
+}
+
+func (f *flight) handlePollProbe(probe sandbox.SandboxProbe, checkpointID *string, pausing, sawProgress *bool) (done, reResume bool) {
+	switch probe.Phase {
+	case sandbox.SandboxPhaseReady:
+		if f.waker.activity != nil {
+			f.waker.activity.Record(f.target.Namespace, f.target.SandboxID)
+		}
+		f.finish(nil)
+		return true, false
+	case sandbox.SandboxPhaseTerminal:
+		f.finish(fmt.Errorf("%w: sandbox became terminal while resuming", sandbox.ErrSandboxNotFound))
+		return true, false
+	case sandbox.SandboxPhaseNotReady:
+		if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY {
+			*sawProgress = true
+		}
+		return false, false
+	case sandbox.SandboxPhaseWakeable:
+		if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+			*sawProgress = true
+			*pausing = false
+			if probe.CheckpointID != "" {
+				*checkpointID = probe.CheckpointID
+			}
+			return false, false
+		}
+		if !needsReResume(probe, *checkpointID, *pausing, *sawProgress) {
+			return false, false
+		}
+		*pausing = probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING
+		if *pausing {
+			*checkpointID = ""
+		} else {
+			*checkpointID = probe.CheckpointID
+		}
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func needsReResume(probe sandbox.SandboxProbe, resumedCheckpointID string, resumedPausing, sawProgress bool) bool {
+	if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+		return false
+	}
+	if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING {
+		return !resumedPausing || sawProgress
+	}
+	if resumedPausing {
+		return probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED || probe.CheckpointID != ""
+	}
+	if probe.CheckpointID != "" && probe.CheckpointID != resumedCheckpointID {
+		return true
+	}
+	return sawProgress && probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED
 }
 
 func phaseOutcome(phase sandbox.SandboxPhase) error {
@@ -270,35 +410,127 @@ func phaseOutcome(phase sandbox.SandboxPhase) error {
 	}
 }
 
+type flightWaiter struct {
+	ch   chan struct{}
+	refs int
+}
+
 // flightRegistry is the per-replica singleflight registry keyed by
 // (namespace, sandbox_id). Cross-replica duplicates are harmless:
 // ResumeSandbox is an idempotent CAS patch, executed once by the controller.
 type flightRegistry struct {
 	mu      sync.Mutex
 	flights map[flightKey]*flight
+	waiters map[flightKey]*flightWaiter
+	gens    map[flightKey]*keyGen
 }
 
-// lookup returns the flight that may absorb a new arrival, or nil: a
-// flight whose budget elapsed no longer absorbs joiners.
+func (r *flightRegistry) pinKey(key flightKey) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gens == nil {
+		r.gens = make(map[flightKey]*keyGen)
+	}
+	g := r.gens[key]
+	if g == nil {
+		g = &keyGen{}
+		r.gens[key] = g
+	}
+	g.refs++
+	return g.gen
+}
+
+func (r *flightRegistry) unpinKey(key flightKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	g := r.gens[key]
+	if g == nil {
+		return
+	}
+	g.refs--
+	if g.refs <= 0 && r.active(key) == nil && r.waiters[key] == nil {
+		delete(r.gens, key)
+	}
+}
+
+func (r *flightRegistry) currentGenLocked(key flightKey) uint64 {
+	if g := r.gens[key]; g != nil {
+		return g.gen
+	}
+	return 0
+}
+
+// lookup returns the active flight that may absorb a new arrival, or nil.
 func (r *flightRegistry) lookup(key flightKey) *flight {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.active(key)
 }
 
-// active returns the flight for key if it still has wait budget left.
+func (r *flightRegistry) lookupOrWatch(key flightKey, probeGen *uint64) (*flight, *flightWaiter, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.active(key); existing != nil {
+		return existing, nil, false
+	}
+	if probeGen != nil && r.currentGenLocked(key) != *probeGen {
+		return nil, nil, true
+	}
+	if r.waiters == nil {
+		r.waiters = make(map[flightKey]*flightWaiter)
+	}
+	w := r.waiters[key]
+	if w == nil {
+		w = &flightWaiter{ch: make(chan struct{})}
+		r.waiters[key] = w
+	}
+	w.refs++
+	return nil, w, false
+}
+
+func (r *flightRegistry) unwatch(key flightKey, w *flightWaiter) {
+	if w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w.refs--
+	if w.refs <= 0 && r.waiters[key] == w {
+		delete(r.waiters, key)
+		if g := r.gens[key]; g != nil && g.refs <= 0 && r.active(key) == nil {
+			delete(r.gens, key)
+		}
+	}
+}
+
+func (r *flightRegistry) getOrCreate(key flightKey, build func() *flight) (*flight, bool) {
+	f, joined, _ := r.getOrCreateFenced(key, nil, build)
+	return f, joined
+}
+
+func (r *flightRegistry) getOrCreateFenced(key flightKey, probeGen *uint64, build func() *flight) (*flight, bool, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.active(key); existing != nil {
+		return existing, true, false
+	}
+	if probeGen != nil && r.currentGenLocked(key) != *probeGen {
+		return nil, false, true
+	}
+	f := build()
+	r.flights[key] = f
+	if w := r.waiters[key]; w != nil {
+		delete(r.waiters, key)
+		close(w.ch)
+	}
+	return f, false, false
+}
+
+// active returns the flight for key while it has not reached a terminal state.
 // Callers must hold r.mu.
 func (r *flightRegistry) active(key flightKey) *flight {
-	if existing, ok := r.flights[key]; ok && time.Until(existing.deadline) > 0 {
+	if existing, ok := r.flights[key]; ok && !existing.finished {
 		return existing
 	}
 	return nil
-}
-
-func (r *flightRegistry) remove(f *flight) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if current, ok := r.flights[f.key]; ok && current == f {
-		delete(r.flights, f.key)
-	}
 }
