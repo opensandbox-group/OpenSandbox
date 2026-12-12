@@ -95,6 +95,8 @@ func TestReviewDateLikeLabels(t *testing.T) {
 	for _, tt := range []struct{ name, sandboxLabel, poolLabel string }{
 		{"unquoted sandbox label", "2026-12-12", `"2026-12-12"`},
 		{"unquoted pool label", `"2026-12-12"`, "2026-12-12"},
+		{"tagged sandbox label", "!!timestamp 2026-12-12", `"2026-12-12"`},
+		{"tagged pool label", "2026-12-12", "!!timestamp 2026-12-12"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			sbx := reviseFixture(t, "batchsandbox.yaml", "spec:", "  labels:\n    release: "+tt.sandboxLabel+"\nspec:")
@@ -157,6 +159,7 @@ func TestReviewErrors(t *testing.T) {
 	}{
 		{"malformed YAML", "--batchsandbox", "batchsandbox.yaml", "spec:", "spec: [", "read YAML"},
 		{"duplicate YAML key", "--batchsandbox", "batchsandbox.yaml", "  replicas: 2", "  replicas: 2\n  replicas: 3", "read YAML"},
+		{"invalid tagged timestamp", "--batchsandbox", "batchsandbox.yaml", "spec:", "  labels:\n    release: !!timestamp invalid\nspec:", "as a !!timestamp"},
 		{"multiple YAML documents", "--batchsandbox", "batchsandbox.yaml", "  replicas: 2", "  replicas: 2\n---\nkind: Pool", "single YAML document"},
 		{"wrong BatchSandbox version", "--batchsandbox", "batchsandbox.yaml", "/v1alpha1", "/v1", "apiVersion"},
 		{"wrong BatchSandbox kind", "--batchsandbox", "batchsandbox.yaml", "kind: BatchSandbox", "kind: Pool", `kind must be "BatchSandbox"`},

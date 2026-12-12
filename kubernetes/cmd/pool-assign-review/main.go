@@ -101,7 +101,9 @@ func readObject(path, version, kind string) (map[string]any, error) {
 	if err := decoder.Decode(&document); err != nil {
 		return nil, fmt.Errorf("read YAML: %w", err)
 	}
-	preserveImplicitTimestamps(&document)
+	if err := preserveTimestampText(&document); err != nil {
+		return nil, fmt.Errorf("read YAML: %w", err)
+	}
 	var object map[string]any
 	if err := document.Decode(&object); err != nil {
 		return nil, fmt.Errorf("read YAML: %w", err)
@@ -117,14 +119,22 @@ func readObject(path, version, kind string) (map[string]any, error) {
 	return object, checkType(object, version, kind)
 }
 
-func preserveImplicitTimestamps(node *yaml.Node) {
-	// Kubernetes keeps the original text of date-like scalars when decoding manifests.
-	if node.Kind == yaml.ScalarNode && node.Tag == "!!timestamp" && node.Style&yaml.TaggedStyle == 0 {
+func preserveTimestampText(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!timestamp" {
+		// Decode against the original tag to validate it before keeping its text, as Kubernetes does.
+		var value string
+		if err := node.Decode(&value); err != nil {
+			return err
+		}
 		node.Tag = "!!str"
+		node.Value = value
 	}
 	for _, child := range node.Content {
-		preserveImplicitTimestamps(child)
+		if err := preserveTimestampText(child); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func checkType(object map[string]any, version, kind string) error {
