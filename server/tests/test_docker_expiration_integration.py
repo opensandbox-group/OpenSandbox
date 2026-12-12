@@ -16,6 +16,8 @@
 """Measure expiration against an isolated Docker daemon on either implementation.
 
 Set OPENSANDBOX_TEST_DOCKER=1 and DOCKER_HOST, and preload python:3.12-slim.
+Set OPENSANDBOX_TEST_SECOND_DOCKER_HOST to a second isolated daemon for the
+cross-daemon cleanup regression.
 Keep the daemon idle and run the baseline and candidate sequentially with -s.
 Pass the baseline pytest output as OPENSANDBOX_TTL_BASELINE_METRICS for the
 candidate to enforce the p95 budget for each batch size.
@@ -58,6 +60,7 @@ pytestmark = pytest.mark.skipif(
 RUN_LABEL = "opensandbox.io/ttl-integration-run"
 WORKER_LIMIT = 4
 METRICS_PREFIX = "TTL_METRICS "
+VOLUME_INSTANCE_ID_LABEL = "opensandbox.io/volume-instance-id"
 
 
 @pytest.fixture
@@ -114,6 +117,17 @@ def wait_for_removal(container, deadline):
             return time.time()
         time.sleep(0.05)
     pytest.fail(f"container {container.name} was not removed before the deadline")
+
+
+def create_managed_volume(client, run_id, **kwargs):
+    return client.volumes.create(
+        labels={
+            RUN_LABEL: run_id,
+            SANDBOX_MANAGED_VOLUMES_LABEL: "server",
+            VOLUME_INSTANCE_ID_LABEL: uuid4().hex,
+        },
+        **kwargs,
+    )
 
 
 def new_service():
@@ -410,9 +424,7 @@ def test_slow_ossfs_cleanup_leaves_a_worker_for_termination(docker_batch, monkey
     slow = {}
     for index in range(WORKER_LIMIT):
         mount = f"/mnt/ossfs/{run_id}/{index}"
-        volume = client.volumes.create(
-            labels={RUN_LABEL: run_id, SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
-        )
+        volume = create_managed_volume(client, run_id)
         sandbox_id, app = seed_sandbox(
             client, run_id, index, provisional,
             extra_labels={
@@ -492,9 +504,7 @@ def test_restart_recovers_cleanup_backlog_after_shutdown(docker_batch, tmp_path)
     provisional = datetime.now(timezone.utc) + timedelta(minutes=10)
     for index in range(WORKER_LIMIT - 1 + 10):
         slow = index < WORKER_LIMIT - 1
-        volume = client.volumes.create(
-            labels={RUN_LABEL: run_id, SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
-        )
+        volume = create_managed_volume(client, run_id)
         labels = {SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])}
         if slow:
             labels[SANDBOX_OSSFS_MOUNTS_LABEL] = json.dumps([f"/mnt/ossfs/{run_id}/{index}"])
@@ -583,3 +593,130 @@ finally:
 
     run_phase("restore")
     assert not client.volumes.list(filters=filters)
+
+
+def test_metadata_write_failure_only_defers_sandboxes_with_recoverable_resources(
+    docker_batch, monkeypatch
+):
+    client, run_id, _ = docker_batch
+    volume = create_managed_volume(client, run_id)
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=2)
+    _, ordinary = seed_sandbox(client, run_id, "ordinary", deadline)
+    _, managed = seed_sandbox(
+        client, run_id, "managed", deadline,
+        extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+        volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+    )
+    service = new_service()
+    attempted = threading.Event()
+
+    def fail_write(path, data):
+        attempted.set()
+        raise OSError("metadata directory is read-only")
+
+    monkeypatch.setattr(service._metadata_store, "_write_file", fail_write)
+    try:
+        assert attempted.wait(5)
+        wait_for_removal(ordinary, deadline.timestamp() + 5)
+        managed.reload()
+        assert managed.status == "running"
+        assert json.loads(managed.labels[SANDBOX_MANAGED_VOLUMES_LABEL]) == [volume.name]
+        volume.reload()
+    finally:
+        service.close()
+
+    restored = new_service()
+    try:
+        with pytest.raises(NotFound):
+            managed.reload()
+        with pytest.raises(NotFound):
+            volume.reload()
+    finally:
+        restored.close()
+
+
+def test_restart_preserves_replacement_volume(docker_batch, tmp_path):
+    client, run_id, _ = docker_batch
+    volume = create_managed_volume(client, run_id)
+    service = new_service()
+    try:
+        sandbox_id, app = seed_sandbox(
+            client, run_id, "replaced", datetime.now(timezone.utc) - timedelta(seconds=1),
+            extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+            volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+        )
+        assert service._expire_sandbox_locked(sandbox_id) is not None
+        with pytest.raises(NotFound):
+            app.reload()
+    finally:
+        service.close()
+    volume.remove()
+    replacement = create_managed_volume(client, run_id, name=volume.name)
+    restored = new_service()
+    try:
+        record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
+        deadline = time.monotonic() + 5
+        while record.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not record.exists()
+        replacement.reload()
+    finally:
+        restored.close()
+
+
+def test_restart_ignores_cleanup_from_another_daemon(docker_batch, monkeypatch, tmp_path):
+    other_host = os.environ.get("OPENSANDBOX_TEST_SECOND_DOCKER_HOST")
+    if not other_host:
+        pytest.skip("requires a second isolated Docker daemon")
+    client, run_id, _ = docker_batch
+    volume = create_managed_volume(client, run_id)
+    other = docker.DockerClient(base_url=other_host)
+    foreign_volume = None
+    try:
+        assert other.info()["ID"] != client.info()["ID"]
+        # Use the same name and labels, even the instance label, so only the
+        # daemon identity can prevent this volume from being reclaimed.
+        foreign_volume = other.volumes.create(name=volume.name, labels=volume.attrs["Labels"])
+
+        service = new_service()
+        try:
+            sandbox_id, _ = seed_sandbox(
+                client, run_id, "foreign", datetime.now(timezone.utc) - timedelta(seconds=1),
+                extra_labels={SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps([volume.name])},
+                volumes={volume.name: {"bind": "/test-volume", "mode": "rw"}},
+            )
+            assert service._expire_sandbox_locked(sandbox_id) is not None
+        finally:
+            service.close()
+        record = tmp_path / "_expiration_cleanup" / f"{sandbox_id}.json"
+        assert record.exists()
+
+        with monkeypatch.context() as context:
+            context.setattr(docker, "from_env", lambda: other)
+            elsewhere = new_service()
+            try:
+                # A daemon with no managed containers must not queue foreign cleanup.
+                assert not elsewhere._expiration_scheduler._workers
+                foreign_volume.reload()
+                assert record.exists()
+            finally:
+                elsewhere.close()
+
+        restored = new_service()
+        try:
+            deadline = time.monotonic() + 5
+            while record.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not record.exists()
+            with pytest.raises(NotFound):
+                volume.reload()
+            foreign_volume.reload()
+        finally:
+            restored.close()
+    finally:
+        if foreign_volume is not None:
+            try:
+                foreign_volume.remove()
+            except NotFound:
+                pass
+        other.close()

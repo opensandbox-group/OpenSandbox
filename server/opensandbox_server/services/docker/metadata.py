@@ -26,6 +26,7 @@ import json
 import logging
 import threading
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -34,7 +35,6 @@ from opensandbox_server.services.constants import (
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_METADATA_KEYS_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
-    SANDBOX_PLATFORM_OS_LABEL,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,8 +51,14 @@ DEFAULT_STORE_DIR = Path.home() / ".opensandbox" / "metadata"
 _CLEANUP_LABELS = (
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_OSSFS_MOUNTS_LABEL,
-    SANDBOX_PLATFORM_OS_LABEL,
 )
+
+
+@dataclass(frozen=True)
+class PendingExpirationCleanup:
+    daemon_id: str
+    labels: dict[str, str]
+    volume_ids: dict[str, str]
 
 
 def _is_user_label(key: str) -> bool:
@@ -142,31 +148,45 @@ class DockerMetadataStore:
                 {"expires_at": expires_at.isoformat()},
             )
 
-    def set_pending_cleanup(self, sandbox_id: str, labels: dict[str, str]) -> None:
+    def set_pending_cleanup(self, sandbox_id: str, cleanup: PendingExpirationCleanup) -> None:
         with self._lock:
             self._write_file(
                 self._cleanup_path(sandbox_id),
-                {key: labels[key] for key in _CLEANUP_LABELS if key in labels},
+                {
+                    "daemon_id": cleanup.daemon_id,
+                    "labels": {key: cleanup.labels[key] for key in _CLEANUP_LABELS if key in cleanup.labels},
+                    "volume_ids": cleanup.volume_ids,
+                },
             )
 
-    def get_pending_cleanup(self, sandbox_id: str) -> dict[str, str] | None:
-        return self._read_cleanup_labels(self._cleanup_path(sandbox_id))
+    def get_pending_cleanup(self, sandbox_id: str) -> PendingExpirationCleanup | None:
+        return self._read_pending_cleanup(self._cleanup_path(sandbox_id))
 
-    def list_pending_cleanups(self) -> dict[str, dict[str, str]]:
+    def list_pending_cleanups(self) -> dict[str, PendingExpirationCleanup]:
         records = {}
         for path in (self._root / "_expiration_cleanup").glob("*.json"):
-            labels = self._read_cleanup_labels(path)
-            if labels is not None:
-                records[path.stem] = labels
+            cleanup = self._read_pending_cleanup(path)
+            if cleanup is not None:
+                records[path.stem] = cleanup
         return records
 
-    def _read_cleanup_labels(self, path: Path) -> dict[str, str] | None:
+    def _read_pending_cleanup(self, path: Path) -> PendingExpirationCleanup | None:
         payload = self._read_file(path)
         if not isinstance(payload, dict):
             return None
-        return {
-            key: payload[key] for key in _CLEANUP_LABELS if isinstance(payload.get(key), str)
-        }
+        daemon_id = payload.get("daemon_id")
+        labels = payload.get("labels")
+        volume_ids = payload.get("volume_ids")
+        if (
+            not isinstance(daemon_id, str) or not daemon_id
+            or not isinstance(labels, dict) or not isinstance(volume_ids, dict)
+        ):
+            return None
+        return PendingExpirationCleanup(
+            daemon_id,
+            {key: labels[key] for key in _CLEANUP_LABELS if isinstance(labels.get(key), str)},
+            {name: identity for name, identity in volume_ids.items() if isinstance(identity, str) and identity},
+        )
 
     def get_transition_time(self, sandbox_id: str, state: str) -> str | None:
         payload = self._read_file(self._transition_path(sandbox_id))

@@ -517,7 +517,9 @@ class DockerNetworkingMixin:
         self._attach_egress_auth_headers(endpoint, labels, port)
         return endpoint
 
-    def _cleanup_egress_sidecar(self, sandbox_id: str) -> None:
+    def _cleanup_egress_sidecar(
+        self, sandbox_id: str, *, expected_volume_ids: dict[str, str] | None = None
+    ) -> None:
         """
         Remove egress sidecar associated with sandbox_id (best effort).
         """
@@ -549,7 +551,9 @@ class DockerNetworkingMixin:
 
         # The shared runtime volume can outlive a successfully removed app.
         # Removal is best effort and still checks the server-managed label.
-        self._cleanup_managed_volumes(sandbox_id, [f"opensandbox-runtime-{sandbox_id}"])
+        self._cleanup_managed_volumes(
+            sandbox_id, [f"opensandbox-runtime-{sandbox_id}"], expected_volume_ids=expected_volume_ids
+        )
 
     def _start_egress_sidecar(
         self,

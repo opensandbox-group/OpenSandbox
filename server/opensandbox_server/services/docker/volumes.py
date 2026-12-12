@@ -18,6 +18,7 @@ import logging
 import os
 import posixpath
 from typing import TYPE_CHECKING, Optional
+from uuid import uuid4
 
 from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
@@ -45,6 +46,12 @@ if TYPE_CHECKING:
     from opensandbox_server.api.schema import CreateSandboxRequest
 
 logger = logging.getLogger(__name__)
+
+_MANAGED_VOLUME_ID_LABEL = "opensandbox.io/volume-instance-id"
+
+
+def _managed_volume_labels() -> dict[str, str]:
+    return {SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: uuid4().hex}
 
 
 def _clean_mount_path(path: str) -> str:
@@ -247,7 +254,7 @@ class DockerVolumesMixin:
                 try:
                     self.docker_client.api.create_volume(
                         name=volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+                        labels=_managed_volume_labels(),
                     )
                     logger.info(f"Auto-created Docker named volume '{volume_name}'")
                     vol_info = self.docker_client.api.inspect_volume(volume_name)
@@ -459,7 +466,22 @@ class DockerVolumesMixin:
                 f"volume {volume_name}: {exc}"
             )
 
-    def _cleanup_managed_volumes(self, sandbox_id: str, volume_names: list[str]) -> None:
+    def _get_managed_volume_ids(self, volume_names: list[str]) -> dict[str, str]:
+        volume_ids = {}
+        for name in volume_names:
+            try:
+                labels = self.docker_client.api.inspect_volume(name).get("Labels") or {}
+            except DockerNotFound:
+                continue
+            volume_id = labels.get(_MANAGED_VOLUME_ID_LABEL)
+            if labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) == "server" and volume_id:
+                volume_ids[name] = volume_id
+        return volume_ids
+
+    def _cleanup_managed_volumes(
+        self, sandbox_id: str, volume_names: list[str], *,
+        expected_volume_ids: dict[str, str] | None = None,
+    ) -> None:
         """
         Remove Docker named volumes that were auto-created for this sandbox.
 
@@ -468,6 +490,8 @@ class DockerVolumesMixin:
         Errors are logged but do not propagate — volume cleanup is best-effort.
         """
         for name in volume_names:
+            if expected_volume_ids is not None and name not in expected_volume_ids:
+                continue
             try:
                 vol_info = self.docker_client.api.inspect_volume(name)
                 vol_labels = vol_info.get("Labels") or {}
@@ -475,6 +499,14 @@ class DockerVolumesMixin:
                     logger.debug(
                         f"sandbox={sandbox_id} | volume '{name}' not managed "
                         "by server, skipping removal"
+                    )
+                    continue
+                if (
+                    expected_volume_ids is not None
+                    and vol_labels.get(_MANAGED_VOLUME_ID_LABEL) != expected_volume_ids[name]
+                ):
+                    logger.warning(
+                        f"sandbox={sandbox_id} | volume '{name}' was replaced, skipping cleanup"
                     )
                     continue
                 self.docker_client.api.remove_volume(name)

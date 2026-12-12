@@ -18,7 +18,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
-from unittest.mock import MagicMock, PropertyMock, call, patch
+from unittest.mock import ANY, MagicMock, PropertyMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.models.containers import ContainerCollection
@@ -63,8 +63,9 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.docker import DockerSandboxService, docker_service
 from opensandbox_server.services.docker.expiration_scheduler import _ExpirationScheduler
-from opensandbox_server.services.docker.metadata import DockerMetadataStore
+from opensandbox_server.services.docker.metadata import DockerMetadataStore, PendingExpirationCleanup
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
+from opensandbox_server.services.docker.volumes import _MANAGED_VOLUME_ID_LABEL
 from opensandbox_server.services.helpers import (
     parse_gpu_request,
     parse_memory_limit,
@@ -1324,7 +1325,7 @@ async def test_egress_sidecar_injection_and_capabilities(mock_docker):
     runtime_volume = f"opensandbox-runtime-{sandbox_id}"
     mock_client.volumes.create.assert_called_once_with(
         name=runtime_volume,
-        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
     )
     sidecar_binds = sidecar_kwargs["host_config"].get("binds", [])
     assert f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw" in sidecar_binds
@@ -1410,7 +1411,7 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     ]
     mock_client.volumes.create.assert_called_once_with(
         name=runtime_volume,
-        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
     )
 
 
@@ -2547,6 +2548,7 @@ def test_expire_sandbox_removal_race_recovers_cleanup(tmp_path, docker_status, c
     })
 
     with (
+        patch.object(service, "_get_docker_daemon_id", return_value="test-daemon"),
         patch.object(
             service, "_get_container_by_sandbox_id",
             side_effect=[main, main, missing] if concurrent_delete else [main, missing],
@@ -2570,7 +2572,10 @@ def test_expire_sandbox_removal_race_recovers_cleanup(tmp_path, docker_status, c
             assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
             cleanup_sidecar.reset_mock()
         service._expire_sandbox("sandbox-id")
-        cleanup_sidecar.assert_called_once_with("sandbox-id")
+        if concurrent_delete:
+            cleanup_sidecar.assert_called_once_with("sandbox-id")
+        else:
+            cleanup_sidecar.assert_called_once_with("sandbox-id", expected_volume_ids={})
         release_mounts.assert_called_once_with(["shared-mount"])
         assert service._metadata_store.get_expiration("sandbox-id") is None
         assert service._metadata_store.get_pending_cleanup("sandbox-id") is None
@@ -2578,8 +2583,11 @@ def test_expire_sandbox_removal_race_recovers_cleanup(tmp_path, docker_status, c
 
 def test_expiration_retries_before_removing_container_if_cleanup_cannot_be_saved():
     service = DockerSandboxService(config=_app_config())
-    container = _mock_container("sandbox-id")
+    container = _mock_container(
+        "sandbox-id", extra_labels={SANDBOX_OSSFS_MOUNTS_LABEL: '["/mnt/ossfs"]'}
+    )
     with (
+        patch.object(service, "_get_docker_daemon_id", return_value="test-daemon"),
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
         patch.object(service._metadata_store, "set_pending_cleanup", side_effect=OSError("disk full")),
         patch.object(service, "_schedule_expiration") as schedule,
@@ -4260,7 +4268,7 @@ def test_workers_start_after_synchronous_restore(monkeypatch):
     assert background_done.wait(5)
 
 
-def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeypatch):
+def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeypatch, tmp_path):
     shared_mount = "/mnt/ossfs/shared-mount"
     labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([shared_mount])}
     live = _mock_container(
@@ -4271,9 +4279,18 @@ def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeyp
         },
     )
     store = DockerMetadataStore()
-    store.set_pending_cleanup("live", labels)
-    store.set_pending_cleanup("removed", {**labels, SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'})
+    live_cleanup = PendingExpirationCleanup("test-daemon", labels, {})
+    store.set_pending_cleanup("live", live_cleanup)
+    store.set_pending_cleanup(
+        "removed", PendingExpirationCleanup(
+            "test-daemon", {**labels, SANDBOX_MANAGED_VOLUMES_LABEL: '["owned"]'}, {"owned": "id"}
+        ),
+    )
+    # Previous records have no daemon identity, so they cannot authorize replay.
+    legacy = tmp_path / "metadata" / "_expiration_cleanup" / "legacy.json"
+    legacy.write_text(json.dumps({SANDBOX_MANAGED_VOLUMES_LABEL: '["unverified"]'}))
     client = MagicMock()
+    client.info.return_value = {"ID": "test-daemon"}
     client.containers.get.side_effect = DockerNotFound("container removed")
     client.containers.list.side_effect = lambda **kwargs: [] if "filters" in kwargs else [live]
     monkeypatch.setattr(docker_service.docker, "from_env", lambda: client)
@@ -4293,11 +4310,12 @@ def test_restore_pending_cleanup_preserves_live_sandbox_and_shared_mount(monkeyp
     ):
         service = DockerSandboxService(config=_app_config())
         assert finished.wait(5)
-        cleanup_volumes.assert_called_once_with("removed", ["owned"])
+        cleanup_volumes.assert_called_once_with("removed", ["owned"], expected_volume_ids={"owned": "id"})
         assert service._ossfs_mount_ref_counts == {shared_mount: 1}
         unmount.assert_not_called()
         live.remove.assert_not_called()
-        assert store.list_pending_cleanups() == {"live": labels}
+        assert store.list_pending_cleanups() == {"live": live_cleanup}
+        assert legacy.exists()
 
 
 def test_renew_waits_for_inflight_expiration_before_reporting_success():
@@ -4826,10 +4844,11 @@ class TestDockerVolumeValidation:
         )
         vol_info, auto_created = service._validate_pvc_volume(volume)
 
-        mock_client.api.create_volume.assert_called_once_with(
-            name="my-volume",
-            labels={"opensandbox.io/volume-managed-by": "server"},
-        )
+        mock_client.api.create_volume.assert_called_once()
+        create_args = mock_client.api.create_volume.call_args.kwargs
+        assert create_args["name"] == "my-volume"
+        assert create_args["labels"][SANDBOX_MANAGED_VOLUMES_LABEL] == "server"
+        assert create_args["labels"][_MANAGED_VOLUME_ID_LABEL]
         assert vol_info["Name"] == "my-volume"
         assert auto_created is True
 
@@ -7192,7 +7211,8 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     create_main.assert_not_called()
     runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
     client.volumes.create.assert_called_once_with(
-        name=runtime_volume, labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+        name=runtime_volume,
+        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", _MANAGED_VOLUME_ID_LABEL: ANY},
     )
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 
