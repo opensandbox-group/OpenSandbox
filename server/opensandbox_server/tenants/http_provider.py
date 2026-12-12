@@ -76,8 +76,10 @@ class _CacheEntry:
 class _FlightEvent(threading.Event):
     """Event with attached result/error for singleflight propagation."""
 
-    result: Optional[TenantEntry] = None
-    error: Optional[Exception] = None
+    def __init__(self) -> None:
+        super().__init__()
+        self.result: Optional[TenantEntry] = None
+        self.error: Optional[Exception] = None
 
 
 class HTTPTenantProvider:
@@ -108,36 +110,41 @@ class HTTPTenantProvider:
         with self._lock:
             cached = self._cache.get(api_key)
 
-        if cached is not None:
-            age = now - cached.fetched_at
-            if age <= cached.ttl:
-                return cached.tenant
+        if cached is not None and now - cached.fetched_at <= cached.ttl:
+            return cached.tenant
 
-            # TTL expired — sync refresh
-            try:
-                return self._fetch_and_cache(api_key, now)
-            except _Unauthorized:
-                with self._lock:
-                    self._cache.pop(api_key, None)
-                return None
-            except Exception:
-                if age > cached.ttl + self._config.max_stale_seconds:
-                    raise TenantProviderUnavailable(
-                        f"HTTP tenant endpoint unreachable and cache stale "
-                        f"beyond {self._config.max_stale_seconds}s"
-                    )
-                logger.warning(
-                    f"HTTP tenant fetch failed, serving stale entry (age={age:.1f}s)"
-                )
-                return cached.tenant
-
-        # Cache miss — sync fetch
         try:
-            return self._fetch_and_cache(api_key, now)
+            return self._fetch_and_cache(api_key)
         except _Unauthorized:
             return None
         except Exception as e:
-            raise TenantProviderUnavailable(f"HTTP tenant endpoint unreachable: {e}") from e
+            return self._serve_stale_or_raise(api_key, e)
+
+    def _serve_stale_or_raise(self, api_key: str, cause: Exception) -> TenantEntry:
+        with self._lock:
+            cached = self._cache.get(api_key)
+            now = time.monotonic()
+
+        if cached is None:
+            if isinstance(cause, TenantProviderUnavailable):
+                raise cause
+            raise TenantProviderUnavailable(
+                f"HTTP tenant endpoint unreachable: {cause}"
+            ) from cause
+
+        age = now - cached.fetched_at
+        if age <= cached.ttl:
+            return cached.tenant
+        if age > cached.ttl + self._config.max_stale_seconds:
+            raise TenantProviderUnavailable(
+                f"HTTP tenant endpoint unreachable and cache stale "
+                f"beyond {self._config.max_stale_seconds}s"
+            ) from cause
+
+        logger.warning(
+            f"HTTP tenant fetch failed, serving stale entry (age={age:.1f}s)"
+        )
+        return cached.tenant
 
     def list_tenants(self) -> List[TenantEntry]:
         with self._lock:
@@ -170,13 +177,16 @@ class HTTPTenantProvider:
     def on_reload(self, callback: Callable[[List[TenantEntry]], None]) -> None:
         self._callbacks.append(callback)
 
-    def _fetch_and_cache(self, api_key: str, now: float) -> Optional[TenantEntry]:
+    def _fetch_and_cache(self, api_key: str) -> TenantEntry:
         """Singleflight GET: only one fetch per key at a time, others wait.
 
         Propagates leader result (entry or exception) to all waiters so
         provider outages / 5xx errors don't masquerade as invalid credentials.
         """
         with self._lock:
+            cached = self._cache.get(api_key)
+            if cached is not None and time.monotonic() - cached.fetched_at <= cached.ttl:
+                return cached.tenant
             flight = self._inflight.get(api_key)
             if flight is not None:
                 is_leader = False
@@ -187,26 +197,48 @@ class HTTPTenantProvider:
 
         if not is_leader:
             flight.wait(timeout=self._config.timeout_seconds)
-            if flight.error is not None:
-                raise flight.error
             with self._lock:
-                cached = self._cache.get(api_key)
-            if cached:
-                return cached.tenant
-            raise TenantProviderUnavailable("Timed out waiting for in-flight tenant lookup")
+                error = flight.error
+                result = flight.result
+            if error is not None:
+                raise error
+            if result is not None:
+                return result
+            raise TimeoutError("Timed out waiting for in-flight tenant lookup")
 
+        result_entry: Optional[TenantEntry] = None
+        result_ttl = 0.0
+        fetch_error: Optional[Exception] = None
         try:
-            return self._do_fetch(api_key, now)
+            result_entry, result_ttl = self._do_fetch(api_key)
+            return result_entry
         except Exception as e:
-            flight.error = e
+            fetch_error = e
             raise
         finally:
             with self._lock:
-                self._inflight.pop(api_key, None)
+                if result_entry is not None:
+                    self._cache[api_key] = _CacheEntry(
+                        tenant=result_entry,
+                        fetched_at=time.monotonic(),
+                        ttl=result_ttl,
+                    )
+                    flight.result = result_entry
+                elif isinstance(fetch_error, _Unauthorized):
+                    self._cache.pop(api_key, None)
+                    flight.error = fetch_error
+                elif fetch_error is not None:
+                    flight.error = fetch_error
+                else:
+                    flight.error = TenantProviderUnavailable(
+                        "In-flight tenant lookup aborted"
+                    )
+                if self._inflight.get(api_key) is flight:
+                    self._inflight.pop(api_key, None)
             flight.set()
 
-    def _do_fetch(self, api_key: str, now: float) -> Optional[TenantEntry]:
-        """GET the endpoint for a single api_key. Returns TenantEntry or raises."""
+    def _do_fetch(self, api_key: str) -> tuple[TenantEntry, float]:
+        """GET the endpoint for a single api_key. Returns (TenantEntry, ttl) or raises."""
         assert self._client is not None
 
         headers: Dict[str, str] = {"OPEN-SANDBOX-API-KEY": api_key}
@@ -231,11 +263,7 @@ class HTTPTenantProvider:
             namespace=namespace,
             api_keys=(api_key,),
         )
-
-        with self._lock:
-            self._cache[api_key] = _CacheEntry(tenant=entry, fetched_at=now, ttl=ttl)
-
-        return entry
+        return entry, ttl
 
 
 _DEFAULT_TTL_SECONDS = 30.0

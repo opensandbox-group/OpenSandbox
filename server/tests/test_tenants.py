@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
+from typing import Any, List, Optional
 from unittest.mock import MagicMock
 
 import pytest
@@ -609,5 +611,545 @@ def test_startup_validation_http_provider_skipped_with_warning(monkeypatch):
             "Skipping tenant namespace startup validation" in message
             for message in warnings
         )
+    finally:
+        provider.close()
+
+
+class _FakeMonotonicClock:
+    """Thread-safe deterministic monotonic clock for singleflight simulations."""
+
+    def __init__(self, initial: float = 1000.0) -> None:
+        self._lock = threading.Lock()
+        self._now = initial
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, delta: float) -> float:
+        assert delta >= 0
+        with self._lock:
+            self._now += delta
+            return self._now
+
+
+def _run_lookup_thread(
+    provider: HTTPTenantProvider,
+    api_key: str,
+) -> tuple[threading.Thread, dict[str, Any]]:
+    outcome: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            outcome["result"] = provider.lookup(api_key)
+        except BaseException as exc:  # noqa: BLE001 - capture exact exception in test harness
+            outcome["error"] = exc
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    return t, outcome
+
+
+def test_http_provider_sim_schedule1_expired_beyond_max_stale_waiter_timeout_rejects(
+    monkeypatch,
+):
+    """Schedule 1: Cache age > ttl + max_stale_seconds; leader hits slow IAM returning 401;
+    waiter times out first -> waiter MUST raise TenantProviderUnavailable, never return
+    the expired/revoked TenantEntry."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=5.0,
+        timeout_seconds=2.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        stale_entry = TenantEntry(name="revoked-ns", namespace="revoked-ns", api_keys=("key-revoked",))
+        # Fetched at t=900, ttl=10, max_stale=5 -> stale deadline is t=915 (< 1000).
+        provider._cache["key-revoked"] = hp._CacheEntry(
+            tenant=stale_entry, fetched_at=900.0, ttl=10.0
+        )
+
+        leader_entered_http = threading.Event()
+        release_leader = threading.Event()
+        waiter_timed_out = threading.Event()
+
+        class _DeterministicFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                # Simulate waiter exhausting timeout_seconds while leader is still in flight.
+                clock.advance(timeout or 0.0)
+                waiter_timed_out.set()
+                return False
+
+        monkeypatch.setattr(hp, "_FlightEvent", _DeterministicFlight)
+
+        def _slow_iam_401(*args: Any, **kwargs: Any) -> Any:
+            leader_entered_http.set()
+            assert release_leader.wait(timeout=5.0)
+            resp = MagicMock()
+            resp.status_code = 401
+            return resp
+
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=_slow_iam_401)
+
+        leader_thread, leader_out = _run_lookup_thread(provider, "key-revoked")
+        assert leader_entered_http.wait(timeout=5.0)
+
+        waiter_thread, waiter_out = _run_lookup_thread(provider, "key-revoked")
+        assert waiter_timed_out.wait(timeout=5.0)
+        waiter_thread.join(timeout=5.0)
+        assert not waiter_thread.is_alive()
+
+        # Waiter timed out while leader is still blocked on IAM -> MUST reject, never admit stale/revoked key.
+        assert "result" not in waiter_out
+        assert isinstance(waiter_out.get("error"), TenantProviderUnavailable)
+
+        # Now let leader finish with 401 -> leader returns None and evicts cache.
+        release_leader.set()
+        leader_thread.join(timeout=5.0)
+        assert not leader_thread.is_alive()
+        assert leader_out == {"result": None}
+        assert "key-revoked" not in provider._cache
+        assert provider._client.get.call_count == 1
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("role", ["waiter", "leader"])
+def test_http_provider_sim_schedule2_crosses_max_stale_during_wait_rejected(
+    monkeypatch, role: str
+):
+    """Schedule 2: Cache starts just inside ttl + max_stale_seconds, then crosses
+    max_stale_seconds while blocked in flight.wait() (waiter) or slow HTTP GET (leader) ->
+    both MUST reject using post-wait monotonic time."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=5.0,
+        timeout_seconds=2.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        entry = TenantEntry(name="ns-edge", namespace="ns-edge", api_keys=("key-edge",))
+        # Fetched at t=986, ttl=10, max_stale=5 -> deadline is t=1001.0.
+        # At t=1000.0 (lookup start), age=14.0 <= 15.0 (still inside max_stale_seconds).
+        provider._cache["key-edge"] = hp._CacheEntry(
+            tenant=entry, fetched_at=986.0, ttl=10.0
+        )
+
+        if role == "leader":
+            def _slow_timeout(*args: Any, **kwargs: Any) -> Any:
+                clock.advance(2.0)  # t=1002.0 -> age=16.0 > 15.0
+                raise TimeoutError("upstream IAM read timed out")
+
+            assert provider._client is not None
+            provider._client.get = MagicMock(side_effect=_slow_timeout)
+            with pytest.raises(TenantProviderUnavailable, match="stale beyond"):
+                provider.lookup("key-edge")
+        else:
+            leader_in_http = threading.Event()
+            release_leader = threading.Event()
+
+            class _AdvancingTimeoutFlight(hp._FlightEvent):
+                def wait(self, timeout: Optional[float] = None) -> bool:
+                    clock.advance(timeout or 2.0)  # t=1002.0 -> age=16.0 > 15.0
+                    return False
+
+            monkeypatch.setattr(hp, "_FlightEvent", _AdvancingTimeoutFlight)
+
+            def _blocked_iam(*args: Any, **kwargs: Any) -> Any:
+                leader_in_http.set()
+                assert release_leader.wait(timeout=5.0)
+                raise TimeoutError("upstream IAM read timed out")
+
+            assert provider._client is not None
+            provider._client.get = MagicMock(side_effect=_blocked_iam)
+
+            leader_thread, leader_out = _run_lookup_thread(provider, "key-edge")
+            assert leader_in_http.wait(timeout=5.0)
+
+            waiter_thread, waiter_out = _run_lookup_thread(provider, "key-edge")
+            waiter_thread.join(timeout=5.0)
+            assert not waiter_thread.is_alive()
+            assert isinstance(waiter_out.get("error"), TenantProviderUnavailable)
+            assert "stale beyond" in str(waiter_out["error"])
+
+            release_leader.set()
+            leader_thread.join(timeout=5.0)
+            assert isinstance(leader_out.get("error"), TenantProviderUnavailable)
+    finally:
+        provider.close()
+
+
+def test_http_provider_sim_schedule3_transient_slowness_within_max_stale_consistent(
+    monkeypatch,
+):
+    """Schedule 3: Transient IAM timeout where cache remains within max_stale_seconds
+    post-wait -> both leader timeout and waiter timeout consistently serve the cached
+    TenantEntry per OSEP-0014, whereas a cold key with no prior valid cache raises
+    TenantProviderUnavailable."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=60.0,
+        timeout_seconds=2.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        valid_entry = TenantEntry(name="ns-ok", namespace="ns-ok", api_keys=("key-ok",))
+        # Fetched at t=980, ttl=10, max_stale=60 -> deadline is t=1050.0.
+        provider._cache["key-ok"] = hp._CacheEntry(
+            tenant=valid_entry, fetched_at=980.0, ttl=10.0
+        )
+
+        leader_in_http = threading.Event()
+        release_leader = threading.Event()
+
+        class _TimeoutFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                clock.advance(timeout or 2.0)  # t=1002.0 <= 1050.0
+                return False
+
+        monkeypatch.setattr(hp, "_FlightEvent", _TimeoutFlight)
+
+        def _transient_iam_timeout(*args: Any, **kwargs: Any) -> Any:
+            leader_in_http.set()
+            assert release_leader.wait(timeout=5.0)
+            clock.advance(1.0)  # t=1003.0 <= 1050.0
+            raise TimeoutError("IAM gateway timeout")
+
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=_transient_iam_timeout)
+
+        # Both waiter timeout and leader timeout serve the still-within-max_stale entry.
+        leader_thread, leader_out = _run_lookup_thread(provider, "key-ok")
+        assert leader_in_http.wait(timeout=5.0)
+
+        waiter_thread, waiter_out = _run_lookup_thread(provider, "key-ok")
+        waiter_thread.join(timeout=5.0)
+        release_leader.set()
+        leader_thread.join(timeout=5.0)
+
+        assert waiter_out == {"result": valid_entry}
+        assert leader_out == {"result": valid_entry}
+
+        # Cold key (never validated) under the exact same waiter timeout MUST fail closed (503).
+        leader_in_http.clear()
+        release_leader.clear()
+        cold_leader, cold_leader_out = _run_lookup_thread(provider, "never-valid-key")
+        assert leader_in_http.wait(timeout=5.0)
+
+        cold_waiter, cold_waiter_out = _run_lookup_thread(provider, "never-valid-key")
+        cold_waiter.join(timeout=5.0)
+        release_leader.set()
+        cold_leader.join(timeout=5.0)
+
+        assert isinstance(cold_waiter_out.get("error"), TenantProviderUnavailable)
+        assert isinstance(cold_leader_out.get("error"), TenantProviderUnavailable)
+    finally:
+        provider.close()
+
+
+def test_http_provider_sim_schedule4_leader_401_before_waiter_timeout_propagates_auth_rejection(
+    monkeypatch,
+):
+    """Schedule 4: Leader completes with 401 before waiter timeout -> waiter receives
+    auth rejection (None), never stale cache, even when stale cache was within max_stale_seconds."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=300.0,
+        timeout_seconds=5.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        cached_entry = TenantEntry(name="ns-rev", namespace="ns-rev", api_keys=("key-401",))
+        # Within max_stale_seconds (age=20, ttl=10, max_stale=300), so ONLY an explicit 401 rejects it.
+        provider._cache["key-401"] = hp._CacheEntry(
+            tenant=cached_entry, fetched_at=980.0, ttl=10.0
+        )
+
+        leader_in_http = threading.Event()
+        waiter_waiting = threading.Event()
+        release_leader = threading.Event()
+
+        class _InstrumentedFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                waiter_waiting.set()
+                return super().wait(timeout=timeout)
+
+        monkeypatch.setattr(hp, "_FlightEvent", _InstrumentedFlight)
+
+        def _iam_401(*args: Any, **kwargs: Any) -> Any:
+            leader_in_http.set()
+            assert release_leader.wait(timeout=5.0)
+            clock.advance(0.5)
+            resp = MagicMock()
+            resp.status_code = 401
+            return resp
+
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=_iam_401)
+
+        leader_thread, leader_out = _run_lookup_thread(provider, "key-401")
+        assert leader_in_http.wait(timeout=5.0)
+
+        waiter_thread, waiter_out = _run_lookup_thread(provider, "key-401")
+        assert waiter_waiting.wait(timeout=5.0)
+
+        release_leader.set()
+        leader_thread.join(timeout=5.0)
+        waiter_thread.join(timeout=5.0)
+
+        assert leader_out == {"result": None}
+        assert waiter_out == {"result": None}
+        assert "key-401" not in provider._cache
+        assert provider._client.get.call_count == 1
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("cache_state", ["cold", "expired"])
+def test_http_provider_sim_schedule5_twenty_concurrent_threads_single_upstream_request(
+    monkeypatch, cache_state: str
+):
+    """Schedule 5: 20 concurrent threads hitting a cold or expired key send
+    exactly 1 upstream HTTP request during the flight and all receive the refreshed TenantEntry."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=30.0,
+        timeout_seconds=5.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        if cache_state == "expired":
+            old_entry = TenantEntry(name="ns-old", namespace="ns-old", api_keys=("key-20",))
+            provider._cache["key-20"] = hp._CacheEntry(
+                tenant=old_entry, fetched_at=900.0, ttl=10.0
+            )
+
+        num_threads = 20
+        start_barrier = threading.Barrier(num_threads)
+        leader_in_http = threading.Event()
+        all_waiters_parked = threading.Event()
+        waiter_count_lock = threading.Lock()
+        parked_waiters = 0
+
+        class _CountingFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                nonlocal parked_waiters
+                with waiter_count_lock:
+                    parked_waiters += 1
+                    if parked_waiters == num_threads - 1:
+                        all_waiters_parked.set()
+                return super().wait(timeout=timeout)
+
+        monkeypatch.setattr(hp, "_FlightEvent", _CountingFlight)
+
+        def _single_upstream_200(*args: Any, **kwargs: Any) -> Any:
+            leader_in_http.set()
+            assert all_waiters_parked.wait(timeout=5.0)
+            clock.advance(0.2)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"namespace": "ns-fresh-20", "ttl": 60}
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=_single_upstream_200)
+
+        results: List[Optional[TenantEntry]] = [None] * num_threads
+        errors: List[BaseException] = []
+        errors_lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            try:
+                start_barrier.wait(timeout=5.0)
+                results[idx] = provider.lookup("key-20")
+            except BaseException as exc:  # noqa: BLE001
+                with errors_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_worker, args=(i,), daemon=True)
+            for i in range(num_threads)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+        assert errors == []
+        assert provider._client.get.call_count == 1
+        assert all(r is not None and r.namespace == "ns-fresh-20" for r in results)
+
+        # Follow-up lookup within refreshed TTL hits cache without another HTTP call.
+        clock.advance(10.0)
+        cached_hit = provider.lookup("key-20")
+        assert cached_hit is not None and cached_hit.namespace == "ns-fresh-20"
+        assert provider._client.get.call_count == 1
+    finally:
+        provider.close()
+
+
+def test_http_provider_sim_leader_base_exception_aborts_cleanly_for_waiter(monkeypatch):
+    """If the leader thread aborts with a BaseException (e.g., cancellation/interrupt),
+    inflight state is cleaned up and waiting threads fail closed with TenantProviderUnavailable."""
+    from opensandbox_server.tenants import http_provider as hp
+
+    class _SimulatedAbort(BaseException):
+        pass
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="http://localhost:9999/tenants",
+        max_stale_seconds=0.0,
+        timeout_seconds=5.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    provider.start()
+    try:
+        leader_in_http = threading.Event()
+        waiter_waiting = threading.Event()
+
+        class _InstrumentedFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                waiter_waiting.set()
+                return super().wait(timeout=timeout)
+
+        monkeypatch.setattr(hp, "_FlightEvent", _InstrumentedFlight)
+
+        def _aborting_get(*args: Any, **kwargs: Any) -> Any:
+            leader_in_http.set()
+            assert waiter_waiting.wait(timeout=5.0)
+            raise _SimulatedAbort("leader aborted")
+
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=_aborting_get)
+
+        leader_thread, leader_out = _run_lookup_thread(provider, "key-abort")
+        assert leader_in_http.wait(timeout=5.0)
+
+        waiter_thread, waiter_out = _run_lookup_thread(provider, "key-abort")
+        leader_thread.join(timeout=5.0)
+        waiter_thread.join(timeout=5.0)
+
+        assert isinstance(leader_out.get("error"), _SimulatedAbort)
+        assert isinstance(waiter_out.get("error"), TenantProviderUnavailable)
+        assert "key-abort" not in provider._inflight
+    finally:
+        provider.close()
+
+
+def test_http_provider_sim_double_checked_cache_and_concurrent_refresh_edges(monkeypatch):
+    """Cover remaining race edges:
+    1) Straggler arriving at _fetch_and_cache right after leader refreshed cache uses
+       double-checked locking without firing a 2nd upstream HTTP request.
+    2) Waiter timing out right before leader commits a fresh 200 entry returns the
+       fresh entry without logging a false stale-cache warning.
+    3) Empty namespace from upstream endpoint fails closed as TenantProviderUnavailable.
+    """
+    from opensandbox_server.tenants import http_provider as hp
+
+    clock = _FakeMonotonicClock(initial=1000.0)
+    monkeypatch.setattr(hp.time, "monotonic", clock)
+
+    cfg = HTTPTenantProviderConfig(
+        endpoint="https://iam.internal/tenants",
+        max_stale_seconds=0.0,
+        timeout_seconds=1.0,
+    )
+    provider = HTTPTenantProvider(cfg)
+    callbacks = []
+    provider.on_reload(lambda entries: callbacks.append(entries))
+    assert len(provider._callbacks) == 1
+    provider.start()
+    try:
+        # 1) Direct double-checked locking inside _fetch_and_cache when cache was just populated.
+        fresh_entry = TenantEntry(name="ns-dcl", namespace="ns-dcl", api_keys=("key-dcl",))
+        provider._cache["key-dcl"] = hp._CacheEntry(
+            tenant=fresh_entry, fetched_at=995.0, ttl=30.0
+        )
+        assert provider._client is not None
+        provider._client.get = MagicMock(side_effect=AssertionError("must not call HTTP"))
+        assert provider._fetch_and_cache("key-dcl") is fresh_entry
+
+        # 2) Waiter times out, and right before _serve_stale_or_raise checks _cache,
+        #    leader populates a fresh entry (even with max_stale_seconds=0).
+        refreshed_entry = TenantEntry(name="ns-race", namespace="ns-race", api_keys=("key-race",))
+        leader_in_http = threading.Event()
+        waiter_timed_out = threading.Event()
+        leader_committed = threading.Event()
+
+        class _RaceFlight(hp._FlightEvent):
+            def wait(self, timeout: Optional[float] = None) -> bool:
+                return False
+
+        orig_serve = provider._serve_stale_or_raise
+
+        def _delayed_serve(api_key: str, cause: Exception) -> TenantEntry:
+            waiter_timed_out.set()
+            assert leader_committed.wait(timeout=5.0)
+            return orig_serve(api_key, cause)
+
+        monkeypatch.setattr(hp, "_FlightEvent", _RaceFlight)
+        monkeypatch.setattr(provider, "_serve_stale_or_raise", _delayed_serve)
+
+        def _leader_200(*args: Any, **kwargs: Any) -> Any:
+            leader_in_http.set()
+            assert waiter_timed_out.wait(timeout=5.0)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"namespace": "ns-race", "ttl": 60}
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        provider._client.get = MagicMock(side_effect=_leader_200)
+        leader_t, leader_out = _run_lookup_thread(provider, "key-race")
+        assert leader_in_http.wait(timeout=5.0)
+        waiter_t, waiter_out = _run_lookup_thread(provider, "key-race")
+        leader_t.join(timeout=5.0)
+        leader_committed.set()
+        waiter_t.join(timeout=5.0)
+        assert leader_out == {"result": refreshed_entry}
+        assert waiter_out == {"result": refreshed_entry}
+
+        # 3) Empty namespace from upstream endpoint fails closed (503).
+        monkeypatch.setattr(provider, "_serve_stale_or_raise", orig_serve)
+        bad_resp = MagicMock()
+        bad_resp.status_code = 200
+        bad_resp.json.return_value = {"namespace": "   ", "ttl": 60}
+        bad_resp.raise_for_status = MagicMock()
+        provider._client.get = MagicMock(return_value=bad_resp)
+        with pytest.raises(TenantProviderUnavailable, match="empty namespace"):
+            provider.lookup("key-empty-ns")
     finally:
         provider.close()
