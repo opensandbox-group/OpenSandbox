@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -29,6 +30,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_TENANT_NAME,
     OPENSANDBOX_LIFECYCLE,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_ENTRYPOINT_ANNOTATION,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
@@ -84,7 +86,9 @@ def _build_create_workload_context(
     if request.metadata:
         labels.update(request.metadata)
 
-    annotations: Dict[str, str] = {}
+    annotations: Dict[str, str] = {
+        SANDBOX_ENTRYPOINT_ANNOTATION: json.dumps(request.entrypoint or []),
+    }
     secure_access_token = None
     if request.secure_access:
         secure_access_token = secure_access_token_factory()

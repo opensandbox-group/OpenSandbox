@@ -63,6 +63,45 @@ class TestBuildSandboxFromWorkload:
 
         assert sandbox.extensions == {"opensandbox.extensions.custom-label": "中文数据"}
 
+    def test_returns_entrypoint_recorded_at_create(self):
+        # Pool mode has no pod template; the entrypoint only survives in the annotation.
+        workload = {
+            "metadata": {
+                "labels": {"opensandbox.io/id": "sandbox-1"},
+                "annotations": {"opensandbox.io/entrypoint": '["python", "app.py"]'},
+                "creationTimestamp": "2026-06-22T00:00:00Z",
+            },
+            "spec": {"poolRef": "pool-runc"},
+        }
+
+        sandbox = _build_sandbox_from_workload(workload, _WorkloadProvider())
+
+        assert sandbox.entrypoint == ["python", "app.py"]
+
+    def test_strips_bootstrap_wrapper_from_entrypoint_without_annotation(self):
+        workload = {
+            "metadata": {
+                "labels": {"opensandbox.io/id": "sandbox-1"},
+                "creationTimestamp": "2026-06-22T00:00:00Z",
+            },
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "image": "python:3.11",
+                                "command": ["/opt/opensandbox/bootstrap.sh", "python", "app.py"],
+                            }
+                        ]
+                    }
+                }
+            },
+        }
+
+        sandbox = _build_sandbox_from_workload(workload, _WorkloadProvider())
+
+        assert sandbox.entrypoint == ["python", "app.py"]
+
     def test_returns_confirmed_pool_allocation_for_dict_workload(self):
         sandbox = _build_sandbox_from_workload(_allocated_workload(), _WorkloadProvider())
 

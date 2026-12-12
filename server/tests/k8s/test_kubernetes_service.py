@@ -38,6 +38,7 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_ENTRYPOINT_ANNOTATION,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
@@ -696,6 +697,26 @@ spec:
 
         _, kwargs = k8s_service.workload_provider.create_workload.call_args
         assert EXECD_ACCESS_TOKEN_ENV not in kwargs["env"]
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_records_entrypoint_annotation(
+        self, k8s_service, create_sandbox_request
+    ):
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-id", "uid": "uid-1"
+        }
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running", "reason": "", "message": "",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        await k8s_service.create_sandbox(create_sandbox_request)
+
+        _, kwargs = k8s_service.workload_provider.create_workload.call_args
+        assert json.loads(kwargs["annotations"][SANDBOX_ENTRYPOINT_ANNOTATION]) == (
+            create_sandbox_request.entrypoint
+        )
 
     @pytest.mark.asyncio
     async def test_create_sandbox_rejects_secure_access_without_gateway_ingress(

@@ -82,6 +82,7 @@ from opensandbox_server.services.k8s.runtime_class import (
     source_pod_runtime,
 )
 from opensandbox_server.services.k8s.provider_common import (
+    BOOTSTRAP_PATH,
     DEFAULT_ENTRYPOINT,
     _build_execd_init_container,
     _build_main_container,
@@ -916,7 +917,7 @@ class BatchSandboxProvider(WorkloadProvider):
         # Keep bootstrap as task-executor's direct child in both process
         # topologies, otherwise its shell writes a successful exit marker
         # before the sandbox has been cleaned up.
-        user_process_cmd = f"exec /opt/opensandbox/bootstrap.sh {escaped_entrypoint}"
+        user_process_cmd = f"exec {BOOTSTRAP_PATH} {escaped_entrypoint}"
 
         wrapped_command = ["/bin/sh", "-c", user_process_cmd]
 
