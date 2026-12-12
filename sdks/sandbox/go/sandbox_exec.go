@@ -79,6 +79,10 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 		return processStreamEvent(exec, event, handlers)
 	})
 	if isIncompleteExecutionStream(exec, err) {
+		// EOF can dispatch a pending event whose handler cancels the request.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return exec, ctxErr
+		}
 		err = ErrIncompleteCode
 	}
 	return exec, err
