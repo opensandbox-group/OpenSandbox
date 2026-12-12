@@ -445,18 +445,40 @@ class WorkloadProvider(ABC):
             return False
         if not isinstance(message, str):
             return False
-        normalized = message.lower()
-        transient_capacity_indicators = (
-            "insufficient cpu",
-            "insufficient memory",
-            "insufficient ephemeral-storage",
-            "too many pods",
-            "insufficient pods",
-            "preemption is not helpful",
-            "preemption: 0/",
+        # kube-scheduler appends a preemption summary to every FailedScheduling
+        # message ("... preemption: 0/1 nodes are available: 1 Preemption is not
+        # helpful for scheduling."). It says whether evicting pods could help,
+        # not why the pod did not fit, so only the filter summary before it counts.
+        normalized = message.lower().split("preemption:", 1)[0]
+        selector_mismatch_markers = (
+            "kubernetes.io/os",
+            "kubernetes.io/arch",
+            "didn't match pod's node affinity",
+            "didn't match pod's node selector",
+            "did not match pod's node affinity",
+            "did not match pod's node selector",
         )
-        if any(indicator in normalized for indicator in transient_capacity_indicators):
-            return False
+        _, has_node_summary, node_reasons = normalized.partition("nodes are available:")
+        if has_node_summary:
+            # "0/N nodes are available: <n> <reason>, <n> <reason>." Fail fast only
+            # when every node was filtered out by its selector or affinity: capacity,
+            # taints (a node that is still starting is tainted not-ready) and
+            # cordoned nodes can change.
+            reasons = [r.strip(" .") for r in node_reasons.split(",") if r.strip(" .")]
+            if not reasons or not all(
+                any(marker in r for marker in selector_mismatch_markers) for r in reasons
+            ):
+                return False
+        else:
+            transient_capacity_indicators = (
+                "insufficient cpu",
+                "insufficient memory",
+                "insufficient ephemeral-storage",
+                "too many pods",
+                "insufficient pods",
+            )
+            if any(indicator in normalized for indicator in transient_capacity_indicators):
+                return False
         if "kubernetes.io/os" in normalized or "kubernetes.io/arch" in normalized:
             return True
         # kube-scheduler often emits generic affinity/selector mismatch text
@@ -465,10 +487,4 @@ class WorkloadProvider(ABC):
         # selector/affinity keys that could have caused the mismatch.
         if workload_has_non_platform_constraints:
             return False
-        standard_patterns = (
-            "didn't match pod's node affinity",
-            "didn't match pod's node selector",
-            "did not match pod's node affinity",
-            "did not match pod's node selector",
-        )
-        return any(pattern in normalized for pattern in standard_patterns)
+        return any(marker in normalized for marker in selector_mismatch_markers[2:])

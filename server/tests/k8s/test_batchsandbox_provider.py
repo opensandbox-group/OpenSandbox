@@ -1812,6 +1812,99 @@ spec:
             label_selector="batch-sandbox.sandbox.opensandbox.io/name=sandbox-1",
         )
 
+    # What kube-scheduler actually writes: every FailedScheduling message ends
+    # with a preemption summary.
+    @pytest.mark.parametrize(
+        "message, expected_state",
+        [
+            (
+                "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+                "Failed",
+            ),
+            (
+                "0/2 nodes are available: 1 Insufficient cpu, "
+                "1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/2 nodes are available: 1 No preemption victims found for incoming pod, "
+                "1 Preemption is not helpful for scheduling.",
+                None,
+            ),
+            (
+                # A node that is still starting is tainted not-ready.
+                "0/2 nodes are available: 1 node(s) had untolerated taint "
+                "{node.kubernetes.io/not-ready: }, 1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.",
+                None,
+            ),
+            (
+                "0/2 nodes are available: 1 node(s) were unschedulable, "
+                "1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.",
+                None,
+            ),
+            (
+                "0/1 nodes are available: 1 Insufficient nvidia.com/gpu. "
+                "preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
+                None,
+            ),
+        ],
+        ids=[
+            "platform-only",
+            "capacity-and-platform",
+            "not-ready-taint",
+            "cordoned",
+            "extended-resource",
+        ],
+    )
+    def test_get_unschedulable_status_with_scheduler_preemption_summary(
+        self, message, expected_state
+    ):
+        mock_k8s_client = MagicMock()
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Pending",
+                    pod_ip=None,
+                    conditions=[
+                        SimpleNamespace(
+                            type="PodScheduled",
+                            status="False",
+                            reason="Unschedulable",
+                            message=message,
+                        )
+                    ],
+                )
+            )
+        ]
+        workload = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "nodeSelector": {
+                            "kubernetes.io/os": "linux",
+                            "kubernetes.io/arch": "amd64",
+                        }
+                    }
+                }
+            },
+            "status": {"phase": "Pending", "replicas": 1, "ready": 0, "allocated": 0},
+            "metadata": {
+                "name": "sandbox-1",
+                "namespace": "test-ns",
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+            },
+        }
+
+        result = provider.get_unschedulable_status(workload)
+
+        if expected_state is None:
+            assert result is None
+        else:
+            assert result is not None
+            assert result["state"] == expected_state
+            assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
+
     def test_get_unschedulable_status_is_none_for_generic_failed_scheduling(self):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
