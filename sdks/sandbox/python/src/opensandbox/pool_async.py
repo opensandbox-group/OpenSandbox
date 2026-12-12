@@ -323,23 +323,29 @@ class SandboxPoolAsync:
                             pool_name, (*pending_kill, sandbox_id), source="acquire"
                         )
                         raise
-                    # Connect / readiness / health-check failure — the idle candidate itself
-                    # is unusable. Remove it, fire-and-forget the remote kill so a slow DELETE
-                    # (up to the lifecycle client's request_timeout, 30s by default) does not
-                    # block the next retry iteration, then let the loop try the next candidate.
+                    # The atomic take already removed these IDs. Schedule their
+                    # cleanup before another store operation can fail or block.
                     last_idle_connect_failure = exc
-                    await self._state_store.remove_idle(pool_name, sandbox_id)
                     await self._schedule_kill_discarded_alive(
-                        pool_name, (sandbox_id,), source="acquire-stale"
+                        pool_name, (sandbox_id, *pending_kill), source="acquire-stale"
                     )
+                    pending_kill.clear()
                     try:
+                        await self._state_store.remove_idle(pool_name, sandbox_id)
                         await self._ensure_acquire_run_active(operation_generation)
+                        await self._ensure_pool_namespace_active()
                     except PoolNotRunningException as retired:
-                        await self._schedule_kill_discarded_alive(
-                            pool_name, tuple(pending_kill), source="acquire"
-                        )
                         raise retired from exc
-                    await self._ensure_pool_namespace_active()
+                    except PoolStateStoreUnavailableException:
+                        if not policy_falls_through_to_direct_create(policy):
+                            raise
+                        logger.warning(
+                            "acquire: state store unavailable after idle connect failure, "
+                            "falling through to direct create per policy=%s",
+                            policy.value,
+                        )
+                        loop_exhausted = False
+                        break
                     continue
                 # Connect + readiness succeeded. From here on the sandbox is a healthy,
                 # borrowable idle: any failure below (renew rejection, namespace fenced) is
