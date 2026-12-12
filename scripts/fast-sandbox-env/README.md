@@ -96,6 +96,12 @@ At fast-sandbox commit `96e41031`, the [template builder](https://github.com/ope
 
 The probe starts a named exec session, observes two ticks from one live command, then hotplugs a disposable ext4 image and rescans PCI in the guest. The original command must see the seeded marker at `/data`, write back to the disk, and finish with the same PID and an uninterrupted sequence. After unmount, the runner checks the write directly in the image. CSI provisioning and PVC lifetime are separate tests.
 
+### JuiceFS virtio-blk small-file I/O probe
+
+`verify/juicefs-virtioblk-poc.sh` extends the disk-hotplug probe above into a standalone functional and small-file I/O benchmark harness for host-mounted JuiceFS (CE or EE) backing Firecracker `virtio-blk` ext4 volume images. Run `sudo -E ./scripts/fast-sandbox-env/verify/juicefs-virtioblk-poc.sh` after `integration-env.sh up` on a PCI-capable fast-sandbox build (`--help` lists all overrides). The runner needs `e2fsprogs` (`mkfs.ext4`, `tune2fs`, `e2fsck`, `debugfs`), `util-linux` (`nsenter`, `flock`), `python3`, `jq` and `curl`.
+
+By default (`JFS_EXTERNAL_MOUNT` unset), the probe auto-bootstraps an ephemeral Redis container and formats a JuiceFS CE filesystem (`JFS_BLOCK_SIZE_KIB=4096`) against the environment's live RustFS S3 bucket, mounting isolated client instances inside the target Fastlet namespaces so zero-cache cross-node handoff is exercised without external setup; setting `JFS_EXTERNAL_MOUNT` consumes an operator-managed host JuiceFS path instead. Across eight stages it verifies consumer mount preflight (`fuse` fstype, distinct `st_dev`, `Writeback=false`, `OpenCache=0`), `copy_file_range` zero-copy seed cloning with `UUIDv5` superblock stamping, live `open_tree`/`move_mount` jail injection and PCI hotplug under an uninterrupted `execd` session, a small-file benchmark matrix (host direct JuiceFS POSIX vs `virtio-blk` `Unsafe` + boundary `fdatasync` vs `virtio-blk` `Writeback`), `RWO`/`ROX` distributed `flock` mutual exclusion with cold-cache `e2fsck -fn` and SHA-256 verification, concurrent multi-sandbox `ROX` mounts (`EROFS` enforced), and zero-downtime `juicefs mount -d` `/dev/fuse` fd handoff under live guest I/O, emitting JSON and Markdown reports under `$WORK/logs/juicefs-virtioblk-poc-<run-id>.{json,md}`.
+
 ## Layout
 
 ```
